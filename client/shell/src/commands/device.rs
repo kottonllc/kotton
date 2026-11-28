@@ -637,7 +637,7 @@ async fn kept_at(client: &KottonClient, user: &str, node: &kotton_wire::peer::Pa
 /// through `relay`'s own reading as `set` with the line handed (kottonllc/kotton#659).
 /// What they print is kottonllc/kotton#636's.
 fn relay_offer_lines(line: &str) -> Vec<String> {
-    let at = kotton_wire::line::InstanceLine::parse(line).map(|l| l.hint).unwrap_or_default();
+    let at = kotton_wire::line::InstanceLine::parse(line).map(|l| l.hint()).unwrap_or_default();
     vec![
         format!("this device stands at no relay, so your other devices reach it only on this network. The vault was met at {at}."),
         format!("to stand this device there too: `relay set {line}`"),
@@ -1741,7 +1741,7 @@ mod tests {
     /// Done-when (3)).
     #[test]
     fn an_offered_relay_is_said_with_the_command_that_takes_it() {
-        let line = format!("kotton-instance:relay:{}@http://relay.example:7700", "ab".repeat(32));
+        let line = format!("kotton-instance:relay:{}@0101001100031e1472656c61792e6578616d706c65", "ab".repeat(32));
         let said = relay_offer_lines(&line);
         assert!(said[0].contains("stands at no relay") && said[0].contains("http://relay.example:7700"), "{said:?}");
         assert_eq!(said[1], format!("to stand this device there too: `relay set {line}`"));
@@ -2067,11 +2067,7 @@ mod tests {
         // The relay's line as the daemon makes it, at the address that makes it the widest
         // a join prints; and identities a join's last line names, the longest a device
         // records among them (`kuserd`'s `validate_user_id`: 64 characters).
-        let relay = kotton_wire::line::InstanceLine {
-            kind: kotton_wire::ipc::OperatedService::Relay,
-            hint: "http://relay.example:7700".into(),
-            key: [0xab; 32],
-        }
+        let relay = kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Relay, "http://relay.example:7700", [0xab; 32]).unwrap()
         .to_text();
         let longest = format!("h{}", "0".repeat(63));
         let users = ["home", longest.as_str()];

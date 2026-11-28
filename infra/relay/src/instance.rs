@@ -146,13 +146,12 @@ pub fn holds_state(dir: &Path) -> bool {
         .any(|f| dir.join(f).symlink_metadata().is_ok())
 }
 
-/// The relay's line: its kind, the address it announces, its key.
-pub fn line(key: &RelayKey, advertise: &str) -> InstanceLine {
-    InstanceLine {
-        kind: OperatedService::Relay,
-        hint: advertise.to_owned(),
-        key: key.public(),
-    }
+/// The relay's line: its kind, the address it announces as a list of addresses in the one
+/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), its key. Refused where the address announced is no relay's address.
+pub fn line(key: &RelayKey, advertise: &str) -> anyhow::Result<InstanceLine> {
+    InstanceLine::new(OperatedService::Relay, advertise, key.public()).map_err(|why| {
+        anyhow::anyhow!("the address this relay announces cannot be written on its line: {why}")
+    })
 }
 
 /// `create`, as the state directory's owner: make the relay at `dir` for
@@ -194,5 +193,5 @@ pub fn create(dir: &Path, operator_hex: &str, advertise: &str) -> anyhow::Result
     crate::admission::write_operators(dir, &[operator_hex.to_owned()])?;
     tracing::info!(operator = %operator_hex, "a relay is created for its operator's key");
     // 8. The line.
-    Ok(line(&key, advertise))
+    line(&key, advertise)
 }

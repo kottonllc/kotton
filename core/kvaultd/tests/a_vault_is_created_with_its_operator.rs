@@ -154,7 +154,7 @@ fn a_services_start_prints_its_line_and_no_secret() {
     let last = stdout.lines().last().unwrap_or_default();
     let line = InstanceLine::parse(last).unwrap_or_else(|e| panic!("{e}: {}", said(&created)));
     assert_eq!(line.kind, OperatedService::Vault);
-    assert!(line.hint.ends_with(&format!(":{}", host.port)), "the line names the port the settings announce: {last}");
+    assert!(line.hint().ends_with(&format!(":{}", host.port)), "the line names the port the settings announce: {last}");
 
     let (mut child, log) = host.start();
     let text = serving(&mut child, &log);

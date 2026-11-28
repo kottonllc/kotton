@@ -134,11 +134,7 @@ impl VaultIdentity {
             .expect("the vault's key is hex")
             .try_into()
             .expect("the vault's key is 32 bytes");
-        kotton_wire::line::InstanceLine {
-            kind: kotton_wire::ipc::OperatedService::Vault,
-            hint: self.op_addr.to_string(),
-            key,
-        }
+        kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &self.op_addr.to_string(), key).unwrap()
         .to_text()
     }
 }
@@ -1506,8 +1502,13 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     .expect("the desktop's daemon answers")
     {
         UserResponse::PairAdvertising { code, .. } => match kotton_wire::line::InviteCode::parse(code.expose()) {
-            Ok(kotton_wire::line::InviteCode::Vault { relay_hint, .. }) => {
-                assert_eq!(relay_hint, bx.relay_url, "the invite names the vault's relay: {}", code.expose())
+            Ok(kotton_wire::line::InviteCode::Vault { relay_addresses, .. }) => {
+                assert_eq!(
+                    relay_addresses,
+                    kotton_wire::address::AddressList::of_relay_url(&bx.relay_url).unwrap(),
+                    "the invite names the vault's relay: {}",
+                    code.expose()
+                )
             }
             other => panic!("not a vault's invite in the grammar: {other:?} — {}", code.expose()),
         },
@@ -1595,10 +1596,10 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
         other => panic!("no invite: {other:?}"),
     };
     let without_its_key = match InviteCode::parse(&invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key, relay_hint, invited: carried } => {
+        InviteCode::Vault { key, words, relay_key, relay_addresses, invited: carried } => {
             assert_eq!(relay_key, bx.relay_id, "the invite names the vault's relay by its key: {invite}");
             assert_eq!(carried, Some(invited.to_bytes()), "the invite carries the relay's invited key: {invite}");
-            InviteCode::Vault { key, words, relay_key, relay_hint, invited: None }.to_text()
+            InviteCode::Vault { key, words, relay_key, relay_addresses, invited: None }.to_text()
         }
         other => panic!("not a vault's invite: {other:?}"),
     };
@@ -1714,8 +1715,8 @@ async fn a_relays_refusal_of_a_first_contact_dial_is_said_as_what_the_device_pre
         other => panic!("no invite: {other:?}"),
     };
     let without_its_key = match InviteCode::parse(&invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key, relay_hint, invited: Some(_) } => {
-            InviteCode::Vault { key, words, relay_key, relay_hint, invited: None }.to_text()
+        InviteCode::Vault { key, words, relay_key, relay_addresses, invited: Some(_) } => {
+            InviteCode::Vault { key, words, relay_key, relay_addresses, invited: None }.to_text()
         }
         other => panic!("not a vault's invite carrying the relay's key: {other:?}"),
     };
@@ -2268,7 +2269,7 @@ async fn a_desktop_holding_the_operator_credential_invites_and_sets_a_quota_and_
         UserResponse::PairAdvertising { code, .. } => {
             let code = code.expose().to_string();
             assert!(
-                code.starts_with("kotton-invite:vault:") && code.ends_with(&format!("@{relay_url}")),
+                code.starts_with("kotton-invite:vault:") && code.ends_with(&format!("@{}", kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap().to_hex())),
                 "the invite meets at the vault's relay: {code}"
             );
             code
@@ -2586,17 +2587,13 @@ async fn a_key_minted_on_the_desktop_is_enrolled_at_the_vault_by_its_public_half
 /// suite's own key, so a test's desktop key is enrolled at the door beside it
 /// and the line is composed from what the vault says of itself.
 fn vault_line(vault: &RunningVault, vault_key_hex: &str) -> String {
-    kotton_wire::line::InstanceLine {
-        kind: kotton_wire::ipc::OperatedService::Vault,
-        hint: format!("127.0.0.1:{}", vault.op_port),
-        key: hex::decode(vault_key_hex).expect("hex").try_into().expect("32 bytes"),
-    }
+    kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &format!("127.0.0.1:{}", vault.op_port), hex::decode(vault_key_hex).expect("hex").try_into().expect("32 bytes")).unwrap()
     .to_text()
 }
 
 /// The line the relay at `url` prints, under the key it proves.
 fn relay_line(url: &str, key: &[u8; 32]) -> String {
-    kotton_wire::line::InstanceLine { kind: kotton_wire::ipc::OperatedService::Relay, hint: url.to_string(), key: *key }.to_text()
+    kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Relay, url, *key).unwrap().to_text()
 }
 
 /// `enrol <line> [<line>…]` as the shell sends it: the lines, and no name
@@ -2971,8 +2968,13 @@ async fn a_vault_enrolled_after_its_relays_rule_is_admitted_under_only_my_device
     .expect("the desktop's daemon answers")
     {
         UserResponse::PairAdvertising { code, .. } => match kotton_wire::line::InviteCode::parse(code.expose()) {
-            Ok(kotton_wire::line::InviteCode::Vault { relay_hint, .. }) => {
-                assert_eq!(relay_hint, bx.relay_url, "the invite names the vault's relay: {}", code.expose())
+            Ok(kotton_wire::line::InviteCode::Vault { relay_addresses, .. }) => {
+                assert_eq!(
+                    relay_addresses,
+                    kotton_wire::address::AddressList::of_relay_url(&bx.relay_url).unwrap(),
+                    "the invite names the vault's relay: {}",
+                    code.expose()
+                )
             }
             other => panic!("not a vault's invite in the grammar: {other:?} — {}", code.expose()),
         },
@@ -3578,7 +3580,7 @@ async fn the_shell_invites_lists_and_drops_at_a_box_the_person_runs() {
     .await
     .expect("the vault minted an invite");
     assert!(
-        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{relay_url}")),
+        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{}", kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap().to_hex())),
         "the invite meets at the host's relay: {invite}"
     );
 
@@ -4652,8 +4654,12 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
     };
     let relay_id = crate::common::relay::key_of(&relay_addr).await;
     match kotton_wire::line::InviteCode::parse(&invite) {
-        Ok(kotton_wire::line::InviteCode::Vault { words, relay_key, relay_hint, .. }) => {
-            assert_eq!(relay_hint, relay_url, "the invite names the vault's relay: {invite}");
+        Ok(kotton_wire::line::InviteCode::Vault { words, relay_key, relay_addresses, .. }) => {
+            assert_eq!(
+                relay_addresses,
+                kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap(),
+                "the invite names the vault's relay: {invite}"
+            );
             assert_eq!(relay_key, relay_id, "by the key it proves: {invite}");
             assert_eq!(words.split('-').count(), 3, "and the words: {invite}");
         }
@@ -4732,7 +4738,7 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
     let offered = offered.expect("a device with no relay is offered the vault's");
     assert_eq!(
         offered,
-        kotton_wire::line::InstanceLine { kind: kotton_wire::ipc::OperatedService::Relay, hint: relay_url.clone(), key: relay_id }
+        kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Relay, &relay_url, relay_id).unwrap()
             .to_text()
     );
     assert_eq!(
@@ -4848,11 +4854,11 @@ async fn an_invite_for(
 fn the_invite_naming(invite: &str, vault_key: Option<[u8; 32]>, relay_key: Option<[u8; 32]>) -> String {
     use kotton_wire::line::InviteCode;
     match InviteCode::parse(invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key: relay, relay_hint, invited } => InviteCode::Vault {
+        InviteCode::Vault { key, words, relay_key: relay, relay_addresses, invited } => InviteCode::Vault {
             key: vault_key.unwrap_or(key),
             words,
             relay_key: relay_key.unwrap_or(relay),
-            relay_hint,
+            relay_addresses,
             invited,
         }
         .to_text(),
@@ -4977,7 +4983,11 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
     let invited = desk.runtime.reachability().relay_keys().offer_for("lee", &bx.relay_id).expect("the operator offers invited");
     assert_eq!(
         kotton_wire::line::InviteCode::parse(&invite).expect("in the grammar"),
-        kotton_wire::line::InviteCode::Relay { key: bx.relay_id, hint: bx.relay_url.clone(), invited: invited.to_bytes() },
+        kotton_wire::line::InviteCode::Relay {
+            key: bx.relay_id,
+            addresses: kotton_wire::address::AddressList::of_relay_url(&bx.relay_url).unwrap(),
+            invited: invited.to_bytes()
+        },
         "the invite names the relay by its key, its address, and the invited key"
     );
     assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "the relay reads a key now");
@@ -4988,8 +4998,8 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
 
     // A code naming another key for the relay is refused, and nothing changes.
     let forged = match kotton_wire::line::InviteCode::parse(&invite).unwrap() {
-        kotton_wire::line::InviteCode::Relay { hint, invited, .. } => {
-            kotton_wire::line::InviteCode::Relay { key: [9u8; 32], hint, invited }.to_text()
+        kotton_wire::line::InviteCode::Relay { addresses, invited, .. } => {
+            kotton_wire::line::InviteCode::Relay { key: [9u8; 32], addresses, invited }.to_text()
         }
         other => panic!("{other:?}"),
     };
@@ -5386,11 +5396,7 @@ async fn a_stand_in_at_the_address_receives_no_reach_set() {
     admit_public_at_the_door(&stand_in, &vault_public).await;
     let mut door = within("the vault's door", connect_when_ready(&vault.ipc, "door")).await;
     let (_, vault_key_hex) = within("the vault's identity", door.get_node_identity()).await.expect("the door says who the vault is");
-    let at_the_stand_in = kotton_wire::line::InstanceLine {
-        kind: OperatedService::Vault,
-        hint: format!("127.0.0.1:{}", stand_in.op_port),
-        key: hex::decode(&vault_key_hex).unwrap().try_into().unwrap(),
-    }
+    let at_the_stand_in = kotton_wire::line::InstanceLine::new(OperatedService::Vault, &format!("127.0.0.1:{}", stand_in.op_port), hex::decode(&vault_key_hex).unwrap().try_into().unwrap()).unwrap()
     .to_text();
     let came = enrol_lines(&mut desk.client, "lee", &[&at_the_stand_in]).await;
     let (line, said) = refused_line(&came);
@@ -6413,7 +6419,7 @@ async fn the_desktop_joins_a_network_with_one_invite_from_the_shells_world() {
     )
     .await;
     assert!(
-        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{relay_url}")),
+        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{}", kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap().to_hex())),
         "the invite names the relay and the words: {invite}"
     );
     {

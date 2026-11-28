@@ -120,7 +120,7 @@ mod tests {
 
     fn line() -> String {
         let key = [7u8; 32];
-        InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key }.to_text()
+        InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", key).unwrap().to_text()
     }
 
     fn asked(answers: &[&str]) -> (Result<Card, NotAsked>, usize) {
@@ -161,7 +161,7 @@ mod tests {
         assert!(why.contains("twenty-four words") && why.contains("nothing was changed"), "{why}");
         assert_eq!(left, 2, "the line was asked after words that are no phrase");
 
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [7; 32] }.to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [7; 32]).unwrap().to_text();
         for (bad, says) in [
             (relay.as_str(), "relay's line"),
             ("kotton-instance:vault:abcd@203.0.113.9:7710", "cut short"),

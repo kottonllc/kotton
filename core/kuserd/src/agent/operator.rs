@@ -1540,7 +1540,7 @@ pub(crate) fn completes(
     if let Some(c) = kept.iter().find(|c| c.service() == kind && instance_key(c) == Some(line.key)) {
         return Err(format!(
             "this desktop already operates the {word} at {} as '{}' — its line completes nothing more",
-            line.hint, c.name
+            line.hint(), c.name
         ));
     }
     let waiting = |n: &str| minted.iter().find(|t| minted_is(t, kind, n)).cloned();
@@ -1554,7 +1554,7 @@ pub(crate) fn completes(
         .collect();
     if let Some(name) = chosen {
         if let Some(c) = kept.iter().find(|c| is(c, kind, name)) {
-            return Err(reused(c, &line.hint));
+            return Err(reused(c, &line.hint()));
         }
         return waiting(name).map(|text| Completes::Key { name: name.to_string(), text }).ok_or_else(|| {
             format!(
@@ -1565,7 +1565,7 @@ pub(crate) fn completes(
     }
     match names.as_slice() {
         [] => match kept.iter().filter(|c| c.service() == kind).collect::<Vec<_>>().as_slice() {
-            [c] => Err(none_waiting_and_maybe_reused(c, &line.hint)),
+            [c] => Err(none_waiting_and_maybe_reused(c, &line.hint())),
             others => Err(format!(
                 "this desktop minted no key waiting for a {word}, so this line completes nothing here. A {word} is \
                  created for a key you mint first: `mint {word}{}`, then paste the line its creation returns.",
@@ -1739,7 +1739,7 @@ async fn enrol_one(
     let readout = |dialled, reached, matched, came_to| LineEnrolled {
         line: line.to_text(),
         kind: Some(line.kind),
-        hint: line.hint.clone(),
+        hint: line.hint(),
         dialled,
         reached,
         matched,
@@ -1875,14 +1875,14 @@ async fn held_to_the_line(
                     why: format!(
                         "the vault at {} did not answer under the key its line names, admitting the key minted for the \
                          {word} '{name}': {e:#} — {kept_nothing}",
-                        line.hint
+                        line.hint()
                     ),
                 }),
                 Err(_) => {
                     return Err(NotHeld {
                         reached: Some(false),
                         matched_not: false,
-                        why: format!("the vault at {} did not answer within {}s — {kept_nothing}", line.hint, WITHIN.as_secs()),
+                        why: format!("the vault at {} did not answer within {}s — {kept_nothing}", line.hint(), WITHIN.as_secs()),
                     })
                 }
             };
@@ -1922,7 +1922,7 @@ fn held_at_the_relays_door(
     said: Option<Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>>,
 ) -> Result<(), NotHeld> {
     use kotton_net::rendezvous::RendezvousError;
-    let (hint, name) = (&line.hint, &credential.name);
+    let (hint, name) = (&line.hint(), &credential.name);
     let kept_nothing = KEPT_NOTHING;
     match said {
         Some(Ok(RelayOperatorResponse::Rule { .. } | RelayOperatorResponse::Refused { .. })) => Ok(()),
@@ -1973,7 +1973,7 @@ fn held_by_the_vaults_answer(
     line: &kotton_wire::line::InstanceLine,
     said: Option<anyhow::Result<UserResponse>>,
 ) -> Result<(), NotHeld> {
-    let (hint, word, name) = (&line.hint, line.kind.word(), &credential.name);
+    let (hint, word, name) = (&line.hint(), line.kind.word(), &credential.name);
     let kept_nothing = "nothing is kept, and nothing was told to it";
     let presented = match &said {
         Some(Err(e)) => format!("{e:#}"),
@@ -2688,7 +2688,7 @@ pub fn commands_the_copy_tells_a_person_to_type(
                 ("an invite from a relay that showed no key", relay_showed_no_key_for_an_invite(name)),
                 ("an invite from a relay with no invite key", relay_has_no_invite_key(name)),
                 ("an invite from a relay for its operator's devices only", relay_admits_only_the_operators(name)),
-                ("a rule for a relay that showed no key", relay_showed_no_key_for_a_rule(name, &line.hint)),
+                ("a rule for a relay that showed no key", relay_showed_no_key_for_a_rule(name, &line.hint())),
                 ("a rotation at a relay that showed no key", relay_showed_no_key_for_a_rotation(name)),
                 ("a rotation at a relay with no keys kept", relay_has_no_key_to_rotate(name)),
                 ("a drop that ended unrotated at the relay", ended_unrotated_sentence(1, name)),
@@ -3419,10 +3419,15 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
     };
     match read_rule(net, credential).await {
         UserResponse::RelayRule { rule: AdmissionRule::OnlyMyDevices } => refused(relay_admits_only_the_operators(name)),
-        UserResponse::RelayRule { .. } => UserResponse::RelayInvite {
-            invite: SecretText::new(
-                kotton_wire::line::InviteCode::Relay { key: id, hint: url.clone(), invited: invited.to_bytes() }.to_text(),
-            ),
+        // The relay by the one address this credential holds for it, in the one writing
+        // (kotton-protocol, "An address says its kind, and a key may have more than one").
+        UserResponse::RelayRule { .. } => match kotton_wire::address::AddressList::of_relay_url(url) {
+            Ok(addresses) => UserResponse::RelayInvite {
+                invite: SecretText::new(
+                    kotton_wire::line::InviteCode::Relay { key: id, addresses, invited: invited.to_bytes() }.to_text(),
+                ),
+            },
+            Err(why) => refused(format!("the relay '{name}' is held at an address that is none of a relay's: {why}")),
         },
         other => other,
     }
@@ -3950,8 +3955,8 @@ mod tests {
         let minted = |kind, name: &str, seed: u8| {
             kotton_peer::operator::minted_text(kind, name, &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]), None).unwrap()
         };
-        let line = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [9u8; 32] };
-        let relay_line = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [8u8; 32] };
+        let line = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [9u8; 32]).unwrap();
+        let relay_line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap();
         let key = |name: &str, text: &str| Completes::Key { name: name.into(), text: text.into() };
 
         // One of each kind waiting: each line completes its own kind's key, under the mint's name.
@@ -4011,8 +4016,8 @@ mod tests {
         for name in ["home", "attic"] {
             assert!(matches!(mint(&users, "lee", OperatedService::Vault, Some(name), None), UserResponse::OperatorMinted { .. }));
         }
-        let vault = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [9u8; 32] }.to_text();
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [8u8; 32] }.to_text();
+        let vault = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [9u8; 32]).unwrap().to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap().to_text();
         let given = |line: &str, mint: Option<&str>| LineToEnrol { line: line.into(), mint: mint.map(str::to_string) };
         let answer = enrol_lines(&runtime, &users, &stores, "lee", &[given(&vault, None), given(&relay, None), given("kotton", None)]).await;
         let UserResponse::OperatorEnrolledLines { lines } = answer else { panic!("{answer:?}") };
@@ -4047,7 +4052,7 @@ mod tests {
         use kotton_net::rendezvous::RendezvousError;
         use kotton_wire::line::InstanceLine;
         let credential = a_relay("gate", "http://203.0.113.9:7700", [8u8; 32]);
-        let line = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [8u8; 32] };
+        let line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap();
         let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0 };
         assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(rule))).is_ok());
         let could_not = RelayOperatorResponse::Refused { reason: "a reason".into() };
@@ -4094,7 +4099,7 @@ mod tests {
     fn a_vault_is_held_to_the_minted_key_by_its_own_refusal_alone() {
         use kotton_wire::line::InstanceLine;
         let credential = a_vault("home");
-        let line = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.7:7444".into(), key: [2u8; 32] };
+        let line = InstanceLine::new(OperatedService::Vault, "203.0.113.7:7444", [2u8; 32]).unwrap();
         let read = UserResponse::VaultTenants { tenants: Vec::new() };
         assert!(held_by_the_vaults_answer(&credential, &line, Some(Ok(read))).is_ok());
 

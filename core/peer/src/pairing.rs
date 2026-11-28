@@ -1204,9 +1204,7 @@ impl Invite {
     /// derive the handle from them.
     pub fn of(code: &kotton_wire::line::InviteCode) -> Option<Self> {
         match code {
-            kotton_wire::line::InviteCode::Vault { words, relay_hint, .. } => {
-                Some(Self::meeting(relay_hint, words))
-            }
+            kotton_wire::line::InviteCode::Vault { words, .. } => Some(Self::meeting(&code.relay_hint(), words)),
             kotton_wire::line::InviteCode::Relay { .. } => None,
         }
     }
@@ -1219,7 +1217,8 @@ impl Invite {
     }
 
     /// The code a person is handed for this invite: the vault's `key`, the
-    /// words, this relay by `relay_key` with its URL as the hint, and the
+    /// words, this relay by `relay_key` with its list of addresses — the list
+    /// of the one address its URL is, in the one writing (kotton-protocol, "An address says its kind, and a key may have more than one") — and the
     /// relay's `invited` admission key when the minting node holds one to hand
     /// on — what the admitting device presents on the ceremony's dial, at a
     /// relay whose rule refuses a stranger.
@@ -1228,14 +1227,14 @@ impl Invite {
         key: [u8; 32],
         relay_key: [u8; 32],
         invited: Option<&kotton_net::rendezvous::AdmissionKey>,
-    ) -> kotton_wire::line::InviteCode {
-        kotton_wire::line::InviteCode::Vault {
+    ) -> Result<kotton_wire::line::InviteCode, String> {
+        Ok(kotton_wire::line::InviteCode::Vault {
             key,
             words: self.code.clone(),
             relay_key,
-            relay_hint: self.relay_url.clone(),
+            relay_addresses: kotton_wire::address::AddressList::of_relay_url(&self.relay_url)?,
             invited: invited.map(kotton_net::rendezvous::AdmissionKey::to_bytes),
-        }
+        })
     }
 }
 
@@ -3672,7 +3671,7 @@ mod relayed_tests {
         let inv = Invite::new("https://relay.example:7700/");
         assert_eq!(inv.relay_url, "https://relay.example:7700");
         assert_eq!(inv.code.split('-').count(), 3);
-        let code = inv.code_for([1; 32], [2; 32], None);
+        let code = inv.code_for([1; 32], [2; 32], None).unwrap();
         let text = code.to_text();
         assert!(text.starts_with("kotton-invite:vault:"), "{text}");
         let read = kotton_wire::line::InviteCode::parse(&text).unwrap();
@@ -3680,10 +3679,14 @@ mod relayed_tests {
         // The relay's invited key, when the minting node may hand it on, rides
         // in the code and reads back as it was handed.
         let invited = kotton_net::rendezvous::AdmissionKey::from_bytes([4; 32]);
-        let carrying = kotton_wire::line::InviteCode::parse(&inv.code_for([1; 32], [2; 32], Some(&invited)).to_text()).unwrap();
+        let carrying = kotton_wire::line::InviteCode::parse(&inv.code_for([1; 32], [2; 32], Some(&invited)).unwrap().to_text()).unwrap();
         assert!(matches!(carrying, kotton_wire::line::InviteCode::Vault { invited: Some(k), .. } if k == [4; 32]), "{carrying:?}");
         assert_eq!(Invite::of(&carrying), Some(inv));
-        let relay = kotton_wire::line::InviteCode::Relay { key: [2; 32], hint: "https://relay.example:7700".into(), invited: [3; 32] };
+        let relay = kotton_wire::line::InviteCode::Relay {
+            key: [2; 32],
+            addresses: kotton_wire::address::AddressList::of_relay_url("https://relay.example:7700").unwrap(),
+            invited: [3; 32],
+        };
         assert_eq!(Invite::of(&relay), None, "a relay's invite meets nobody");
     }
 

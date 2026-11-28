@@ -454,7 +454,7 @@ mod tests {
         i.reach = kotton_crypto::reach_note::next(
             None,
             "did:kel:alice",
-            &[kotton_crypto::reach_note::RelayRef { key: None, addr: "https://relay.alice".into(), admit: None }],
+            &[kotton_crypto::reach_note::RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.alice").unwrap(), admit: None }],
             &[],
             &alice,
             1_700_000_000,

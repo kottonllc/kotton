@@ -200,6 +200,17 @@ pub struct NatNetworkConfig {
     #[serde(default)]
     pub relay_key_previous: Option<String>,
 
+    /// The relay's list of addresses as the code that stood this device there wrote it,
+    /// hexadecimal (kotton-protocol, "An address says its kind, and a key may have more than one");
+    /// empty where the relay was named by a URL a person typed, whose one address is its list
+    /// ([`NatNetworkConfig::relay_list`]). `relay_url` is the address of it this device dials.
+    #[serde(default)]
+    pub relay_addresses: String,
+
+    /// The list of `relay_url_previous`, moved beside it when the device left it.
+    #[serde(default)]
+    pub relay_addresses_previous: String,
+
     /// The relay's own UDP STUN responder (`host:port`) — reflexive-address
     /// discovery without a 3rd-party STUN server. When set
     /// (with `relay_url`), the peer listener binds a STUN-probed socket and keeps
@@ -239,6 +250,8 @@ impl Default for NatNetworkConfig {
             relay_url_previous_until: 0,
             relay_key: None,
             relay_key_previous: None,
+            relay_addresses: String::new(),
+            relay_addresses_previous: String::new(),
             relay_stun_addr: None,
             turn_url: String::new(),
             turn_username: String::new(),
@@ -261,6 +274,31 @@ impl NatNetworkConfig {
             return None;
         }
         Some(self.relay_url_previous.as_str())
+    }
+
+    /// The list of addresses of the relay this device stands at, as written: the one its code
+    /// gave, or, for a relay named by a URL a person typed, the list of that one address.
+    /// `None` where there is no relay, or the URL is no relay's address.
+    pub fn relay_list(&self) -> Option<kotton_schemas::address::AddressList> {
+        list_of(&self.relay_addresses, &self.relay_url)
+    }
+
+    /// [`NatNetworkConfig::relay_list`] for the relay being left, while
+    /// [`NatNetworkConfig::forwarding_relay`] names it.
+    pub fn previous_relay_list(&self, now: i64) -> Option<kotton_schemas::address::AddressList> {
+        self.forwarding_relay(now)?;
+        list_of(&self.relay_addresses_previous, &self.relay_url_previous)
+    }
+}
+
+fn list_of(written: &str, url: &str) -> Option<kotton_schemas::address::AddressList> {
+    use kotton_schemas::address::AddressList;
+    if url.trim().is_empty() {
+        return None;
+    }
+    match written.trim() {
+        "" => AddressList::of_relay_url(url).ok(),
+        hex => AddressList::from_hex(hex),
     }
 }
 

@@ -699,9 +699,9 @@ pub(crate) fn contact_relays(
 ) -> Vec<String> {
     let mut relays: Vec<String> = Vec::new();
     let noted = reach.map(|n| n.relays_at(now)).unwrap_or_default();
-    for relay in noted.into_iter().chain(std::iter::once(own_relay)) {
+    for relay in noted.iter().map(String::as_str).chain(std::iter::once(own_relay)) {
         let relay = relay.trim();
-        if !relay.is_empty() && !relays.iter().any(|r| r == relay) {
+        if !relay.is_empty() && !relays.iter().any(|r| kotton_schemas::membership::same_relay_address(r, relay)) {
             relays.push(relay.to_string());
         }
     }
@@ -736,12 +736,12 @@ mod tests {
     /// `relay_url` a card stored before the note still carries.
     #[test]
     fn a_contacts_card_reads_the_relay_from_the_note_and_not_from_relay_url() {
-        let own = "http://relay.mine";
+        let own = "http://relay.mine:7700";
         let old = card(stored_card());
         assert_eq!(contact_relays(old.reach.as_ref(), own, NOW), vec![own], "no note: this node's own relay");
 
-        let bob = card(with_note(&["http://relay.bob.now"]));
-        assert_eq!(contact_relays(bob.reach.as_ref(), own, NOW), vec!["http://relay.bob.now", own]);
+        let bob = card(with_note(&["http://relay.bob.now:7700"]));
+        assert_eq!(contact_relays(bob.reach.as_ref(), own, NOW), vec!["http://relay.bob.now:7700", own]);
         let expires_at = bob.reach.as_ref().unwrap().expires_at;
         assert_eq!(
             contact_relays(bob.reach.as_ref(), own, expires_at),
@@ -754,11 +754,11 @@ mod tests {
     /// each once, so two people on one relay dial it once.
     #[test]
     fn a_contact_is_dialled_at_every_relay_in_their_note_and_at_this_nodes_own_once_each() {
-        let own = "http://relay.shared";
-        let bob = card(with_note(&["http://relay.bob.first", "http://relay.shared", "http://relay.bob.second"]));
+        let own = "http://relay.shared:7700";
+        let bob = card(with_note(&["http://relay.bob.first:7700", "http://relay.shared:7700", "http://relay.bob.second:7700"]));
         assert_eq!(
             contact_relays(bob.reach.as_ref(), own, NOW),
-            vec!["http://relay.bob.first", "http://relay.shared", "http://relay.bob.second"]
+            vec!["http://relay.bob.first:7700", "http://relay.shared:7700", "http://relay.bob.second:7700"]
         );
         assert_eq!(contact_relays(card(stored_card()).reach.as_ref(), "", NOW), Vec::<String>::new(), "no relay anywhere: no path");
     }
@@ -845,22 +845,28 @@ mod tests {
 
     fn with_note(relays: &[&str]) -> serde_json::Value {
         let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let relays: Vec<RelayRef> = relays.iter().map(|a| RelayRef { key: None, addr: a.to_string(), admit: None }).collect();
+        let relays: Vec<RelayRef> = relays.iter().map(|a| RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url(a).unwrap(), admit: None }).collect();
         let note = reach_note::next(None, "did:key:z6MkBob", &relays, &[], &key, NOW).unwrap();
         let mut stored = stored_card();
         stored["reach"] = serde_json::to_value(&note).unwrap();
         stored
     }
 
-    /// No string in a contact's note names the local network: an entry spelled
-    /// as the old sentinel was is one more relay, and without a way from this
-    /// device's open door there is no local-network path at all.
+    /// No entry in a contact's note names the local network: an entry whose bytes
+    /// spell the old sentinel is no list, and is passed over, and without a way from
+    /// this device's open door there is no local-network path at all.
     #[test]
     fn no_note_entry_is_the_local_network() {
-        let own = "http://relay.mine";
-        let bob = card(with_note(&["http://relay.bob.now", "the local network"]));
+        let own = "http://relay.mine:7700";
+        let mut bob = card(with_note(&["http://relay.bob.now:7700"]));
+        let note = bob.reach.as_mut().unwrap();
+        note.relays.push(RelayRef {
+            key: None,
+            addresses: kotton_crypto::reach_note::AddressList::written(b"the local network".to_vec()),
+            admit: None,
+        });
         let relays = contact_relays(bob.reach.as_ref(), own, NOW);
-        assert_eq!(relays, vec!["http://relay.bob.now", "the local network", own]);
+        assert_eq!(relays, vec!["http://relay.bob.now:7700", own]);
         let paths = contact_paths_from(relays, None);
         let ways: Vec<String> = paths
             .iter()
@@ -869,7 +875,7 @@ mod tests {
                 Way::LocalNetwork(_) => panic!("a note entry became the local network"),
             })
             .collect();
-        assert_eq!(ways, vec!["http://relay.bob.now", "the local network", own]);
+        assert_eq!(ways, vec!["http://relay.bob.now:7700", own]);
         assert_eq!(format!("{:?}", paths[0]), "Path(..)", "a path's Debug names nothing");
     }
 

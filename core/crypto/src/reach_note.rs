@@ -23,6 +23,7 @@
 //! rebuilt.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+pub use kotton_schemas::address::AddressList;
 pub use kotton_schemas::membership::{AdmitKey, ReachNote, RelayRef};
 
 /// Domain tag under a note's signature, so a signature over a note can never
@@ -54,8 +55,6 @@ pub const CLOCK_BEHIND_SLACK_SECS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_RELAYS: usize = 16;
 /// See [`MAX_RELAYS`].
 pub const MAX_DEVICES: usize = 64;
-/// See [`MAX_RELAYS`].
-pub const MAX_ADDR_LEN: usize = 512;
 
 /// What became of a note that was believed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,10 +177,10 @@ pub fn verify(note: &ReachNote, signer: &[u8; 32], did: &str, now: u64) -> Resul
     if note.devices.len() > MAX_DEVICES {
         return Err(format!("a reach note lists at most {MAX_DEVICES} devices"));
     }
+    // An entry's list of addresses is not checked here: an entry whose list is no list is
+    // refused whole by every reader of it (`ReachNote::entries_at`), and the note that holds
+    // it still verifies, is handed on as written and keeps its other entries (kotton-protocol, "An address says its kind, and a key may have more than one").
     for r in &note.relays {
-        if !is_relay_addr(&r.addr) {
-            return Err("a reach note names a relay that is not an http(s) address".to_string());
-        }
         if let Some(k) = &r.key {
             if !is_hex_key(k) {
                 return Err("a reach note names a relay key that is not a key".to_string());
@@ -236,12 +235,6 @@ pub fn accept(
     }
 }
 
-fn is_relay_addr(addr: &str) -> bool {
-    addr.len() <= MAX_ADDR_LEN
-        && (addr.starts_with("http://") || addr.starts_with("https://"))
-        && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
 /// 32 bytes, base64url without padding: 43 characters of its alphabet.
 fn is_admit_key(k: &str) -> bool {
     k.len() == 43 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -269,7 +262,9 @@ fn signed_bytes(note: &ReachNote) -> Vec<u8> {
             }
             None => out.push(0),
         }
-        frame(&mut out, r.addr.as_bytes());
+        // The list as it is written: its count, and each address with its kind and its
+        // length, the bytes of kinds this build cannot read included (kotton-protocol, "An address says its kind, and a key may have more than one").
+        frame(&mut out, r.addresses.as_bytes());
         // Written only when present, after a byte no relay's first byte can
         // be (a relay starts with 0 or 1, and the device count's first byte is
         // 0 under `MAX_DEVICES`), so a note that carries no key signs the bytes
@@ -301,7 +296,7 @@ mod tests {
     }
 
     fn relay(addr: &str) -> RelayRef {
-        RelayRef { key: None, addr: addr.to_string(), admit: None }
+        RelayRef { key: None, addresses: kotton_schemas::address::AddressList::of_relay_url(addr).unwrap(), admit: None }
     }
 
     fn device(seed: u8) -> String {
@@ -371,15 +366,16 @@ mod tests {
         let added = ReachNote { relays: vec![with], ..without.clone() };
         assert!(verify(&added, &pubkey(1), DID, NOW).is_err());
 
-        // The bytes a keyless note signs are the bytes it signed before: the
-        // key's frame is the only addition, and it is absent here.
+        // The bytes a keyless note signs: the key's frame is absent, and the
+        // relay's frame holds its list of addresses as written (kotton-protocol, "An address says its kind, and a key may have more than one").
+        let list = kotton_schemas::address::AddressList::of_relay_url("https://relay.one").unwrap();
         let mut before = REACH_NOTE_DOMAIN.to_vec();
         before.extend_from_slice(&(DID.len() as u32).to_be_bytes());
         before.extend_from_slice(DID.as_bytes());
         before.extend_from_slice(&1u32.to_be_bytes());
         before.push(0);
-        before.extend_from_slice(&("https://relay.one".len() as u32).to_be_bytes());
-        before.extend_from_slice(b"https://relay.one");
+        before.extend_from_slice(&(list.as_bytes().len() as u32).to_be_bytes());
+        before.extend_from_slice(list.as_bytes());
         before.extend_from_slice(&0u32.to_be_bytes());
         before.extend_from_slice(&7u64.to_be_bytes());
         before.extend_from_slice(&(NOW + 60).to_be_bytes());
@@ -460,8 +456,6 @@ mod tests {
 
     #[test]
     fn a_malformed_note_is_refused_before_its_signature() {
-        let bad_addr = sign(DID, vec![relay("relay.one")], vec![], 7, NOW + 60, &key(1));
-        assert!(verify(&bad_addr, &pubkey(1), DID, NOW).is_err());
         let bad_device = sign(DID, vec![], vec!["zz".to_string()], 7, NOW + 60, &key(1));
         assert!(verify(&bad_device, &pubkey(1), DID, NOW).is_err());
         let many = (0..=MAX_RELAYS).map(|i| relay(&format!("https://r{i}"))).collect();
@@ -557,5 +551,49 @@ mod tests {
             let refused = verify(&forged, &pubkey(1), DID, NOW);
             assert!(refused.as_ref().is_err_and(|e| e.contains("not signed by the person")), "{refused:?}");
         }
+    }
+
+    /// **A note that holds an entry whose list is no list still verifies**, is handed on as
+    /// written, and keeps its other entries: the entry is refused by its readers, whole, and
+    /// the rest of the note stands (kotton-protocol, "An address says its kind, and a key may have more than one").
+    #[test]
+    fn a_note_whose_entry_is_no_list_verifies_and_keeps_its_other_entries() {
+        use kotton_schemas::address::AddressList;
+        let no_list = RelayRef { key: None, addresses: AddressList::written(vec![2, 9, 0, 0, 9, 0, 0]), admit: None };
+        let note = sign(DID, vec![no_list, relay("https://relay.one:443")], vec![], 7, NOW + 60, &key(1));
+        assert_eq!(verify(&note, &pubkey(1), DID, NOW), Ok(()));
+        assert_eq!(note.relays_at(NOW), vec!["https://relay.one:443"], "the other entry stands");
+        let handed: ReachNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(handed, note, "handed on as written");
+        assert_eq!(verify(&handed, &pubkey(1), DID, NOW), Ok(()));
+    }
+
+    /// **An entry that holds an address of a kind not known**, one of no length among them,
+    /// is read, kept and written back as the same bytes, and the note signed over it verifies
+    /// as any note does; re-signing the note carries the list untouched.
+    #[test]
+    fn an_entry_with_an_address_of_a_kind_not_known_is_kept_and_signed_as_written() {
+        use kotton_schemas::address::{Address, AddressList};
+        let list = AddressList::write(&[
+            Address::relay_from_url("https://relay.one:443").unwrap(),
+            Address::Unknown { kind: 7, body: vec![] },
+            Address::Unknown { kind: 9, body: vec![1, 2, 3] },
+        ])
+        .unwrap();
+        let entry = RelayRef { key: None, addresses: list.clone(), admit: None };
+        let note = sign(DID, vec![entry.clone()], vec![], 7, NOW + 60, &key(1));
+        assert_eq!(verify(&note, &pubkey(1), DID, NOW), Ok(()));
+        let handed: ReachNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(handed.relays[0].addresses.as_bytes(), list.as_bytes());
+        assert_eq!(verify(&handed, &pubkey(1), DID, NOW), Ok(()));
+        let renewed = next(Some(&note), DID, &[entry], &[], &key(1), note.expires_at).expect("expired, so signed again");
+        assert_eq!(renewed.relays[0].addresses.as_bytes(), list.as_bytes(), "re-signed untouched");
+        assert_eq!(verify(&renewed, &pubkey(1), DID, note.expires_at), Ok(()));
+        // The signature covers the list as written: one byte changed, and it no longer verifies.
+        let mut bent = note.clone();
+        let mut bytes = list.as_bytes().to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        bent.relays[0].addresses = AddressList::written(bytes);
+        assert!(verify(&bent, &pubkey(1), DID, NOW).is_err());
     }
 }

@@ -491,7 +491,8 @@ pub fn complete_from_line(minted: &str, line: &kotton_wire::line::InstanceLine) 
             line.kind.word()
         );
     }
-    if line.hint.is_empty() {
+    let hint = line.hint();
+    if hint.is_empty() {
         bail!(
             "the {}'s line names no address to reach it at — it announces none; give it its address and paste \
              the line it prints then",
@@ -500,8 +501,8 @@ pub fn complete_from_line(minted: &str, line: &kotton_wire::line::InstanceLine) 
     }
     let key = hex::encode(line.key);
     let half = match line.kind {
-        OperatedService::Vault => format!("name={name}\nvault={key}\naddr={}\n", line.hint),
-        OperatedService::Relay => format!("name={name}\nrelay={}\nrelay_key={key}\n", line.hint),
+        OperatedService::Vault => format!("name={name}\nvault={key}\naddr={hint}\n"),
+        OperatedService::Relay => format!("name={name}\nrelay={hint}\nrelay_key={key}\n"),
     };
     complete(minted, &half)
 }
@@ -1002,8 +1003,8 @@ mod tests {
         let key = SigningKey::from_bytes(&[3u8; 32]);
         let vault = minted_text(OperatedService::Vault, "kotton", &key, None).unwrap();
         let relay = minted_text(OperatedService::Relay, "gate", &key, None).unwrap();
-        let v_line = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [7; 32] };
-        let r_line = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [5; 32] };
+        let v_line = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [7; 32]).unwrap();
+        let r_line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [5; 32]).unwrap();
 
         let v = OperatorCredential::parse(&complete_from_line(&vault, &v_line).unwrap()).unwrap();
         assert_eq!((v.name.as_str(), v.key.to_bytes()), ("kotton", key.to_bytes()));
@@ -1016,7 +1017,7 @@ mod tests {
 
         assert!(complete_from_line(&vault, &r_line).unwrap_err().to_string().contains("this is a relay's line"));
         assert!(complete_from_line(&relay, &v_line).unwrap_err().to_string().contains("this is a vault's line"));
-        let nowhere = InstanceLine { hint: String::new(), ..r_line };
+        let nowhere = InstanceLine { addresses: None, ..r_line };
         assert!(complete_from_line(&relay, &nowhere).unwrap_err().to_string().contains("names no address"));
     }
 

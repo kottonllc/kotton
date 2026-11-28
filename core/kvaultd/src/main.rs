@@ -880,7 +880,7 @@ async fn create(state_dir: &str, operator: &str) -> io::Result<()> {
     };
     let port = std::env::var("KOTTON_PEER_LISTEN_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
     let line = kvaultd::instance::create_recorded(&state_dir, provider, operator, kvaultd::instance::hint(public_ip, port)).await?;
-    if line.hint.is_empty() {
+    if line.hint().is_empty() {
         eprintln!(
             "this vault announces no address (KOTTON_PUBLIC_ADDR and KOTTON_PEER_LISTEN_PORT), so its line names \
              nowhere to reach it — a vault with no public address is not on 0.1's path"
@@ -919,20 +919,27 @@ async fn operator_enrol(key: &str) -> io::Result<()> {
         _ => None,
     };
     let port = std::env::var("KOTTON_PEER_LISTEN_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
-    let line = kvaultd::instance::line(kvaultd::instance::hint(public_ip, port), vault_key);
-    if line.hint.is_empty() {
+    // The relay the vault stands at, as its operator's desktop last told it, named on its line
+    // by its key and its list of addresses (kotton-protocol, "An address says its kind, and a key may have more than one") where the vault holds both.
+    let stands = match ask_door(&VaultRequest::NodeRelay { user_id: String::new() }).await? {
+        UserResponse::NodeRelayResult { relay_url: Some(url), relay_key, .. } => Some((url, relay_key)),
+        _ => None,
+    };
+    let named = stands.as_ref().and_then(|(url, key)| {
+        let key: [u8; 32] = hex::decode(key.as_deref()?).ok()?.try_into().ok()?;
+        Some((key, kotton_wire::address::AddressList::of_relay_url(url).ok()?))
+    });
+    let line = kvaultd::instance::line_standing_at(kvaultd::instance::hint(public_ip, port), vault_key, named);
+    if line.hint().is_empty() {
         eprintln!(
             "this vault announces no address (KOTTON_PUBLIC_ADDR), so its desktop has nowhere to reach it — \
              a vault with no public address is not on 0.1's path"
         );
     }
     println!("{}", line.to_text());
-    // Said, not printed as a line: the desktop tells it, after its `enrol`.
-    match ask_door(&VaultRequest::NodeRelay { user_id: String::new() }).await? {
-        UserResponse::NodeRelayResult { relay_url: Some(url), .. } => {
-            eprintln!("this vault stands at {url}, as its operator's desktop last told it")
-        }
-        _ => eprintln!("this vault stands at no relay until its operator's desktop tells it where — its `enrol <this line>` does"),
+    match stands {
+        Some((url, _)) => eprintln!("this vault stands at {url}, as its operator's desktop last told it"),
+        None => eprintln!("this vault stands at no relay until its operator's desktop tells it where — its `enrol <this line>` does"),
     }
     eprintln!("the operator credential is enrolled: its desktop may invite, list, resize and drop, and nothing else");
     Ok(())

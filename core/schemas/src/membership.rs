@@ -370,8 +370,13 @@ pub struct RelayRef {
     /// `None` when it showed none: a relay that keeps no key, or did not answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Where the relay was last found — a locator, not a trust anchor.
-    pub addr: String,
+    /// Where the relay is reached: its list of addresses, **as written** (kotton-protocol, "An address
+    /// says its kind, and a key may have more than one"). A locator, not a trust anchor. Kept
+    /// and handed on as these bytes, the bytes of kinds this build cannot read included; an
+    /// entry whose list is no list is passed over by every reader and kept
+    /// ([`ReachNote::relays_at`]), and the note that holds it still verifies.
+    #[serde(default)]
+    pub addresses: crate::address::AddressList,
     /// The relay's *invited* admission key, when the person is its operator
     /// and hands it to their contacts
     /// (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`):
@@ -400,14 +405,33 @@ impl ReachNote {
     /// prefer, while the note is unexpired at `now`. An expired note names
     /// nowhere — it fails closed rather than routing to a relay the person may
     /// have left, and the caller falls back to its own.
-    pub fn relays_at(&self, now: u64) -> Vec<&str> {
+    ///
+    /// Each relay is dialled at the first of its addresses of kind 1 (kotton-protocol, "An address says its kind, and a key may have more than one"): a relay is
+    /// reached at an address of kind 1, and every other address of its list is passed over
+    /// and kept. An entry whose list is no list is refused whole and names nowhere; the rest
+    /// of the note's entries stand. Where two entries name one relay by its key, the one
+    /// written later in the note is the one used ([`ReachNote::entries_at`]).
+    pub fn relays_at(&self, now: u64) -> Vec<String> {
+        self.entries_at(now).into_iter().filter_map(|r| r.relay_urls().into_iter().next()).collect()
+    }
+
+    /// Every entry of the note a reader takes at `now`, in the note's order: none once it has
+    /// expired; never one whose list is no list; and of two or more under one relay's key,
+    /// only the one written last. The entries themselves are kept as written.
+    pub fn entries_at(&self, now: u64) -> Vec<&RelayRef> {
         if now >= self.expires_at {
             return Vec::new();
         }
+        let later_under_its_key = |i: usize, r: &RelayRef| {
+            r.key.as_deref().is_some_and(|k| {
+                self.relays[i + 1..].iter().any(|o| o.key.as_deref() == Some(k) && o.addresses.read().is_ok())
+            })
+        };
         self.relays
             .iter()
-            .map(|r| r.addr.as_str())
-            .filter(|a| !a.trim().is_empty())
+            .enumerate()
+            .filter(|(i, r)| r.addresses.read().is_ok() && !later_under_its_key(*i, r))
+            .map(|(_, r)| r)
             .collect()
     }
 
@@ -418,11 +442,19 @@ impl ReachNote {
         if now >= self.expires_at {
             return None;
         }
-        self.relays
-            .iter()
-            .find(|r| same_relay_address(&r.addr, addr))
+        self.entries_at(now)
+            .into_iter()
+            .find(|r| r.relay_urls().iter().any(|u| same_relay_address(u, addr)))
             .and_then(|r| r.admit.as_ref())
             .map(|k| k.0.as_str())
+    }
+}
+
+impl RelayRef {
+    /// The URL each of this relay's addresses of kind 1 is dialled at, in its list's order;
+    /// none where the list is no list.
+    pub fn relay_urls(&self) -> Vec<String> {
+        self.addresses.relay_urls().unwrap_or_default()
     }
 }
 
@@ -454,7 +486,7 @@ impl Member {
     /// Where a delivery to this contact is dialled at `now`: every relay their
     /// held note names, and nothing else on the card. Empty when no note has
     /// arrived or the one held has expired.
-    pub fn reach_relays(&self, now: u64) -> Vec<&str> {
+    pub fn reach_relays(&self, now: u64) -> Vec<String> {
         self.reach.as_ref().map(|n| n.relays_at(now)).unwrap_or_default()
     }
 
@@ -477,7 +509,15 @@ impl Member {
 /// Not a relay's name: a relay is named by its key (RFC-0084 V9). An address
 /// is compared only where the question is *where*, not *who* — a forwarder in
 /// front of a relay proves that relay's key at an address that is not its own.
+///
+/// Two spellings that each read as a relay's address of kind 1 are one address where they
+/// are the one address of kind 1 ([`crate::address::Address::relay_from_url`]): `http://relay`
+/// and `http://relay:80` are the one address a list writes.
 pub fn same_relay_address(a: &str, b: &str) -> bool {
+    use crate::address::Address;
+    if let (Ok(x), Ok(y)) = (Address::relay_from_url(a), Address::relay_from_url(b)) {
+        return x == y;
+    }
     let bare = |s: &str| s.trim().trim_end_matches('/').to_string();
     let a = bare(a);
     !a.is_empty() && a == bare(b)
@@ -581,10 +621,14 @@ mod tests {
         assert_eq!(member_path("did:key:zABC"), "/network/members/did:key:zABC");
     }
 
+    fn entry(url: &str) -> RelayRef {
+        RelayRef { key: None, addresses: crate::address::AddressList::of_relay_url(url).unwrap(), admit: None }
+    }
+
     fn note(addr: &str, expires_at: u64) -> ReachNote {
         ReachNote {
             did: "did:key:z6MkExample".to_string(),
-            relays: vec![RelayRef { key: None, addr: addr.to_string(), admit: None }],
+            relays: vec![entry(addr)],
             devices: vec![],
             version: 1,
             expires_at,
@@ -613,7 +657,7 @@ mod tests {
         let mut with_note = stored;
         with_note["reach"] = serde_json::to_value(note("http://relay.they.use", 200)).unwrap();
         let card: Member = serde_json::from_value(with_note).unwrap();
-        assert_eq!(card.reach_relays(100), vec!["http://relay.they.use"]);
+        assert_eq!(card.reach_relays(100), vec!["http://relay.they.use:80"]);
     }
 
     /// An expired note names nowhere: the signed expiry is what bounds how long
@@ -621,19 +665,55 @@ mod tests {
     #[test]
     fn an_expired_note_names_no_relay() {
         let card = Member { reach: Some(note("http://relay.they.use", 200)), ..sample(Role::Contact, None) };
-        assert_eq!(card.reach_relays(199), vec!["http://relay.they.use"]);
+        assert_eq!(card.reach_relays(199), vec!["http://relay.they.use:80"]);
         assert!(card.reach_relays(200).is_empty());
         assert!(card.reach_relays(10_000).is_empty());
     }
 
     /// Every relay the note names is a way to reach them, in the order they
-    /// prefer; a blank address names nowhere and is not one.
+    /// prefer; an entry whose list is no list names nowhere, and the entries beside it stand.
     #[test]
     fn a_card_names_every_relay_in_the_note_in_order() {
-        let mut n = note("http://relay.first", 200);
-        n.relays.push(RelayRef { key: None, addr: "  ".to_string(), admit: None });
-        n.relays.push(RelayRef { key: None, addr: "http://relay.second".to_string(), admit: None });
+        let mut n = note("http://relay.first:7700", 200);
+        n.relays.push(RelayRef { key: None, addresses: crate::address::AddressList::written(vec![0]), admit: None });
+        n.relays.push(entry("http://relay.second:7700"));
         let card = Member { reach: Some(n), ..sample(Role::Contact, None) };
-        assert_eq!(card.reach_relays(100), vec!["http://relay.first", "http://relay.second"]);
+        assert_eq!(card.reach_relays(100), vec!["http://relay.first:7700", "http://relay.second:7700"]);
+    }
+
+    /// A relay is reached at an address of kind 1: the first of its list, as written, is the
+    /// one dialled, and an address of kind 2 or of a kind not known is passed over and kept.
+    #[test]
+    fn a_relay_is_dialled_at_its_first_address_of_kind_1_and_the_others_are_kept() {
+        use crate::address::{Address, AddressList, Host};
+        let list = AddressList::write(&[
+            Address::Vault { host: Host::Name("vault.example".into()), port: 7710 },
+            Address::relay_from_url("http://relay.b:7700").unwrap(),
+            Address::relay_from_url("http://relay.a:7700").unwrap(),
+            Address::Unknown { kind: 9, body: vec![1] },
+        ])
+        .unwrap();
+        let mut n = note("http://unused:1", 200);
+        n.relays = vec![RelayRef { key: None, addresses: list.clone(), admit: None }];
+        assert_eq!(n.relays_at(100), vec!["http://relay.a:7700"]);
+        assert_eq!(n.relays[0].relay_urls(), ["http://relay.a:7700", "http://relay.b:7700"]);
+        assert_eq!(n.relays[0].addresses, list, "kept as written");
+    }
+
+    /// Of two entries under one relay's key, the one written later in the note is the one
+    /// used, and the other is not an error.
+    #[test]
+    fn of_two_lists_under_one_relays_key_the_one_written_last_is_used() {
+        let key = Some("ab".repeat(32));
+        let mut n = note("http://relay.old:7700", 200);
+        n.relays[0].key = key.clone();
+        n.relays.push(entry("http://relay.other:7700"));
+        n.relays.push(RelayRef { key: key.clone(), ..entry("http://relay.new:7700") });
+        assert_eq!(n.relays_at(100), vec!["http://relay.other:7700", "http://relay.new:7700"]);
+        // An entry under that key written later whose list is no list is refused whole, and
+        // the list taken before it is still the one used.
+        n.relays.push(RelayRef { key, addresses: crate::address::AddressList::written(vec![0]), admit: None });
+        assert_eq!(n.relays_at(100), vec!["http://relay.other:7700", "http://relay.new:7700"]);
+        assert_eq!(n.entries_at(100).len(), 2);
     }
 }

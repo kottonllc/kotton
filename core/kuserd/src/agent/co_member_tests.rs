@@ -18,7 +18,7 @@ use kotton_msg::daemon::messages::{self as msgs, MessageHost as _, RosterMember}
 const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 const CHANNEL: &str = "did:key:zTheHousehold";
 const PAT: &str = "did:kel:pat";
-const SAMS_RELAY: &str = "https://relay.sam.example";
+const SAMS_RELAY: &str = "https://relay.sam.example:443";
 
 /// A daemon booted at `base` with alice created and unlocked — the boot
 /// `message_open_tests` uses.
@@ -80,7 +80,7 @@ async fn a_co_members_door_opens_and_a_hand_over_to_them_is_dialled_from_the_ros
     let sam_did = sam_log[0].aid.0.clone();
     let sam_did = sam_did.as_str();
     let now = kotton_peer::rendezvous::unix_now();
-    let relay = RelayRef { key: None, addr: SAMS_RELAY.into(), admit: None };
+    let relay = RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url(SAMS_RELAY).unwrap(), admit: None };
     let sams_note = reach_note::next(None, sam_did, &[relay], &[], &sam, now).expect("sam's note");
 
     // Alice's grant at epoch 1: her key, wrapped to her, and the roster.

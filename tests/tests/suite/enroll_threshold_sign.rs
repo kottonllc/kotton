@@ -1527,11 +1527,7 @@ async fn a_user_who_loses_every_device_recovers_everything_from_the_phrase() {
     let b_op_addr: SocketAddr = format!("127.0.0.1:{op_port_b}").parse().unwrap();
     // B's line, as the recovery card prints it: `Recover` adds B as the node
     // `vault`, and records it as the person's drive once the phrase proves.
-    let b_line = kotton_wire::line::InstanceLine {
-        kind: kotton_wire::ipc::OperatedService::Vault,
-        hint: b_op_addr.to_string(),
-        key: hex::decode(&pubkey_b_hex).expect("B's key is hex").try_into().expect("B's key is 32 bytes"),
-    }
+    let b_line = kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &b_op_addr.to_string(), hex::decode(&pubkey_b_hex).expect("B's key is hex").try_into().expect("B's key is 32 bytes")).unwrap()
     .to_text();
     // The phrase proves the identity against the chain the blind node kept, opens
     // the sealed copy of the data roots it kept beside it, and rotates the identity

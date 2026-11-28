@@ -81,10 +81,15 @@ impl Command for RelayCommand {
                     Some(false) => "unreachable",
                     None => "not yet contacted",
                 };
-                Ok(CommandOutput::shapes(vec![Out::Record(vec![
-                    ("relay".into(), url),
-                    ("status".into(), reach.into()),
-                ])]))
+                // Each address of the relay's list, as its code wrote it; one of a kind
+                // this build does not know as its kind and its length (kotton-protocol, "An address says its kind, and a key may have more than one").
+                let addresses = info.addresses.into_iter().map(|a| ("address".to_string(), a));
+                Ok(CommandOutput::shapes(vec![Out::Record(
+                    std::iter::once(("relay".to_string(), url))
+                        .chain(addresses)
+                        .chain(std::iter::once(("status".to_string(), reach.to_string())))
+                        .collect(),
+                )]))
             }
 
             // `relay set <code>` — a relay's line or a relay's invite: stand
@@ -97,9 +102,8 @@ impl Command for RelayCommand {
                     .map_err(|e| anyhow::anyhow!("relay set: {e}"))?;
                 let at = kotton_wire::line::Code::parse(code)
                     .map(|c| match c {
-                        kotton_wire::line::Code::Line(l) => l.hint,
-                        kotton_wire::line::Code::Invite(kotton_wire::line::InviteCode::Relay { hint, .. }) => hint,
-                        kotton_wire::line::Code::Invite(kotton_wire::line::InviteCode::Vault { relay_hint, .. }) => relay_hint,
+                        kotton_wire::line::Code::Line(l) => l.hint(),
+                        kotton_wire::line::Code::Invite(invite) => invite.relay_hint(),
                     })
                     .unwrap_or_default();
                 Ok(CommandOutput::shapes(vec![Out::Confirm {

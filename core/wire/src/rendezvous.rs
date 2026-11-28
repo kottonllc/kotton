@@ -119,8 +119,14 @@ pub struct RendezvousErrorResponse {
 /// `kotton node rendezvous status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RendezvousStatusInfo {
-    /// Relay server URL configured for this device, if any.
+    /// Relay server URL configured for this device, if any: the one of its addresses this
+    /// device dials.
     pub url: Option<String>,
+    /// Each address of that relay's list, as its code wrote it, in the text a line prints
+    /// (`kotton_wire::address::Address::text`): an address of a kind this build does not know
+    /// as its kind and its length (kotton-protocol, "An address says its kind, and a key may have more than one"). Empty where there is no relay.
+    #[serde(default)]
+    pub addresses: Vec<String>,
     /// ISO 8601 timestamp of the last successful push, if any.
     pub last_push: Option<String>,
     /// ISO 8601 timestamp of the last successful lookup, if any.

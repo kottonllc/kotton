@@ -308,7 +308,7 @@ fn a_verb_typed_bare_reaches_the_installed_vault_and_is_refused_in_one_sentence_
     let port = b.settings().into_iter().rev().find(|(k, _)| k == "KOTTON_PEER_LISTEN_PORT").unwrap().1;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = kotton_wire::line::InstanceLine::parse(stdout.lines().last().unwrap_or_default()).unwrap_or_else(|e| panic!("{e}: {}", said(&out)));
-    assert_eq!(line.hint, format!("127.0.0.1:{port}"), "{}", said(&out));
+    assert_eq!(line.hint(), format!("127.0.0.1:{port}"), "{}", said(&out));
     assert!(!stdout.contains("vault=") && !stdout.contains("addr="), "the lines the line replaced: {}", said(&out));
     // `operator` revoke reaches it too: every credential but the one kept is the
     // vault's answer, and `--all` alone is refused before the door is asked —

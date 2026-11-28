@@ -3,16 +3,25 @@
 //! the invite.
 //!
 //! ```text
-//! kotton-instance:<relay|vault>:<its public key, 64 hex>@<where it is reached>
-//! kotton-invite:relay:<the relay's key>:<its invited admission key>@<where it is reached>
-//! kotton-invite:vault:<the vault's key>:<three-spoken-words>:<its meeting relay's key>[:<that relay's invited admission key>]@<where that relay is reached>
+//! kotton-instance:relay:<its public key, 64 hex>@<its addresses>
+//! kotton-instance:vault:<its public key, 64 hex>[:<the relay it stands at's key>:<that relay's addresses>]@<its own addresses>
+//! kotton-invite:relay:<the relay's key>:<its invited admission key>@<the relay's addresses>
+//! kotton-invite:vault:<the vault's key>:<three-spoken-words>:<its meeting relay's key>[:<that relay's invited admission key>]@<that relay's addresses>
 //! ```
 //!
 //! Every code says, in its first word, what its holder becomes: nothing (an
 //! instance's *line*) or a member (an *invite*). Then the kind, the whole key,
-//! what the holder becomes there, and last a hint — last so whatever it
-//! contains is read as it, and never compared to decide what anything is: the
-//! key is.
+//! what the holder becomes there, and last where it is reached — last, and never
+//! compared to decide what anything is: the key is.
+//!
+//! **Where is a list of addresses in the one writing** (kotton-protocol, "An address says
+//! its kind, and a key may have more than one"; `kotton_wire::address`), written in a
+//! code as the list's bytes in hexadecimal: a relay's own addresses, of kind 1; a
+//! vault's own, of kind 2; and the relay a vault's line names, by its key and its
+//! list. A code whose list is no list is refused whole. A code is read and printed
+//! with its list as written: nothing here sorts it, drops an address from it, or
+//! writes one another way, and an address of a kind not known is kept. A line may
+//! name no address (an instance that announces none); an invite always names one.
 //!
 //! **The line confers nothing, so it is no secret.** An instance is created for
 //! its operator's public key (V18), and the key that operates it was the
@@ -38,6 +47,7 @@
 //! their parser and their prefixes, and nothing else
 //! (`the_code_module_exports_the_codes_and_nothing_else`).
 
+use crate::address::{Address, AddressList, KIND_RELAY, KIND_VAULT};
 use crate::ipc::OperatedService;
 
 /// A line's first word: the holder becomes nothing.
@@ -49,15 +59,19 @@ pub const INVITE_PREFIX: &str = "kotton-invite";
 /// How many spoken words a vault's invite carries (DEC-0068, RFC-0022's code).
 const WORDS: usize = 3;
 
-/// An instance's line: its kind, the address it announces, and its key.
+/// An instance's line: its kind, where it is reached, its key, and for a vault the relay
+/// it stands at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceLine {
     pub kind: OperatedService,
-    /// Where the instance is reached: a relay's URL, a vault's address and
-    /// peer port. A hint; empty when the instance announces none.
-    pub hint: String,
+    /// Where the instance is reached, as written: a relay's addresses of kind 1, a vault's
+    /// own of kind 2. `None` when the instance announces none.
+    pub addresses: Option<AddressList>,
     /// The instance's public key.
     pub key: [u8; 32],
+    /// The relay a vault's line names it stands at: that relay's key and its list, as
+    /// written. A relay's line names none.
+    pub relay: Option<([u8; 32], AddressList)>,
 }
 
 /// An invite: what an operator hands a person to make them a member.
@@ -68,8 +82,8 @@ pub enum InviteCode {
     Relay {
         /// The relay's key.
         key: [u8; 32],
-        /// Where the relay is reached, its URL.
-        hint: String,
+        /// Where the relay is reached: its list of addresses, as written.
+        addresses: AddressList,
         /// The *invited* admission key, 32 bytes.
         invited: [u8; 32],
     },
@@ -82,8 +96,8 @@ pub enum InviteCode {
         words: String,
         /// The key of the relay the vault meets its tenant at.
         relay_key: [u8; 32],
-        /// Where that relay is reached, its URL.
-        relay_hint: String,
+        /// Where that relay is reached: its list of addresses, as written.
+        relay_addresses: AddressList,
         /// That relay's *invited* admission key, 32 bytes, when the vault
         /// minting the invite holds one to hand on: what the admitting device
         /// presents on the ceremony's dial. Absent when the vault holds none —
@@ -102,39 +116,45 @@ pub enum Code {
 impl Code {
     /// The code as it is printed.
     pub fn to_text(&self) -> String {
-        let (prefix, kind, fields, hint) = match self {
-            Code::Line(l) => (LINE_PREFIX, l.kind, vec![hex::encode(l.key)], l.hint.as_str()),
-            Code::Invite(InviteCode::Relay { key, hint, invited }) => {
-                (INVITE_PREFIX, OperatedService::Relay, vec![hex::encode(key), hex::encode(invited)], hint.as_str())
+        let (prefix, kind, fields, at) = match self {
+            Code::Line(l) => (
+                LINE_PREFIX,
+                l.kind,
+                std::iter::once(hex::encode(l.key))
+                    .chain(l.relay.iter().flat_map(|(k, list)| [hex::encode(k), list.to_hex()]))
+                    .collect(),
+                l.addresses.as_ref().map(AddressList::to_hex).unwrap_or_default(),
+            ),
+            Code::Invite(InviteCode::Relay { key, addresses, invited }) => {
+                (INVITE_PREFIX, OperatedService::Relay, vec![hex::encode(key), hex::encode(invited)], addresses.to_hex())
             }
-            Code::Invite(InviteCode::Vault { key, words, relay_key, relay_hint, invited }) => (
+            Code::Invite(InviteCode::Vault { key, words, relay_key, relay_addresses, invited }) => (
                 INVITE_PREFIX,
                 OperatedService::Vault,
                 [hex::encode(key), words.clone(), hex::encode(relay_key)]
                     .into_iter()
                     .chain(invited.map(hex::encode))
-                    .collect(),
-                relay_hint.as_str(),
+                    .collect::<Vec<_>>(),
+                relay_addresses.to_hex(),
             ),
         };
-        format!("{prefix}:{}:{}@{hint}", kind.word(), fields.join(":"))
+        format!("{prefix}:{}:{}@{at}", kind.word(), fields.join(":"))
     }
 
     /// Read a pasted code. Whitespace around it is a paste's and is dropped.
     pub fn parse(text: &str) -> Result<Self, String> {
         let not = || {
             format!(
-                "this is not a code Kotton reads — a line reads `{LINE_PREFIX}:<relay|vault>:<key>@<address>`, \
-                 an invite `{INVITE_PREFIX}:<relay|vault>:<key>:…@<address>`, as it was given"
+                "this is not a code Kotton reads — a line reads `{LINE_PREFIX}:<relay|vault>:<key>@<addresses>`, \
+                 an invite `{INVITE_PREFIX}:<relay|vault>:<key>:…@<addresses>`, as it was given"
             )
         };
         let cut = |what: &str| format!("{what} is 64 hex characters — was the code cut short?");
         let text = text.trim();
-        let (head, hint) = text.split_once('@').ok_or_else(not)?;
-        if hint.chars().any(char::is_whitespace) {
+        let (head, at) = text.split_once('@').ok_or_else(not)?;
+        if at.chars().any(char::is_whitespace) {
             return Err(not());
         }
-        let hint = hint.to_string();
         let mut parts = head.split(':');
         let prefix = parts.next();
         let kind = match parts.next() {
@@ -144,14 +164,22 @@ impl Code {
         };
         let fields: Vec<&str> = parts.collect();
         match (prefix, kind, fields.as_slice()) {
-            (Some(LINE_PREFIX), kind, [key]) => {
+            (Some(LINE_PREFIX), kind, [key, relay @ ..]) if relay.is_empty() || (kind == OperatedService::Vault && relay.len() == 2) => {
                 let key = key32(key).ok_or_else(|| cut("an instance's key"))?;
-                Ok(Code::Line(InstanceLine { kind, hint, key }))
+                let addresses = if at.is_empty() { None } else { Some(list(at, "the instance's addresses")?) };
+                let relay = match relay {
+                    [relay_key, relay_list] => Some((
+                        key32(relay_key).ok_or_else(|| cut("the key of the relay the vault stands at"))?,
+                        list(relay_list, "the addresses of the relay the vault stands at")?,
+                    )),
+                    _ => None,
+                };
+                Ok(Code::Line(InstanceLine { kind, addresses, key, relay }))
             }
             (Some(LINE_PREFIX), ..) => Err(not()),
             (Some(INVITE_PREFIX), OperatedService::Relay, [key, invited]) => Ok(Code::Invite(InviteCode::Relay {
                 key: key32(key).ok_or_else(|| cut("a relay's key"))?,
-                hint,
+                addresses: list(at, "the relay's addresses")?,
                 invited: key32(invited).ok_or_else(|| cut("an invite's admission key"))?,
             })),
             (Some(INVITE_PREFIX), OperatedService::Vault, [key, words, relay_key, invited @ ..]) if invited.len() <= 1 => {
@@ -165,7 +193,7 @@ impl Code {
                     key,
                     words: (*words).to_string(),
                     relay_key: key32(relay_key).ok_or_else(|| cut("the meeting relay's key"))?,
-                    relay_hint: hint,
+                    relay_addresses: list(at, "the meeting relay's addresses")?,
                     invited: match invited {
                         [invited] => Some(key32(invited).ok_or_else(|| cut("an invite's admission key"))?),
                         _ => None,
@@ -182,6 +210,15 @@ fn key32(text: &str) -> Option<[u8; 32]> {
     (text.len() == 64).then(|| hex::decode(text).ok()).flatten()?.try_into().ok()
 }
 
+/// A list of addresses as a code carries it, read and checked, and kept as written; `what`
+/// names it in the refusal. A code whose list is no list is refused whole.
+fn list(text: &str, what: &str) -> Result<AddressList, String> {
+    let list = AddressList::from_hex(text)
+        .ok_or_else(|| format!("{what} are written in hexadecimal, and these are not — was the code cut short?"))?;
+    list.read().map_err(|e| format!("this code is refused, whole: {e}"))?;
+    Ok(list)
+}
+
 /// Whether `words` is the spoken words as a code carries them: lowercase,
 /// joined by `-`, and [`WORDS`] of them.
 fn spoken(words: &str) -> bool {
@@ -189,7 +226,50 @@ fn spoken(words: &str) -> bool {
     parts.len() == WORDS && parts.iter().all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
 }
 
+/// The text of the first address of `kind` in `list`, as a line prints it; empty where it
+/// holds none.
+fn first_of(list: Option<&AddressList>, kind: u8) -> String {
+    list.and_then(|l| l.read().ok())
+        .and_then(|all| all.into_iter().find(|a| a.kind() == kind))
+        .map(|a| a.text())
+        .unwrap_or_default()
+}
+
+/// The kind of address an instance of `kind` is reached at: a relay at kind 1, a vault at
+/// kind 2.
+fn reached_at(kind: OperatedService) -> u8 {
+    match kind {
+        OperatedService::Relay => KIND_RELAY,
+        OperatedService::Vault => KIND_VAULT,
+    }
+}
+
 impl InstanceLine {
+    /// The line of an instance of `kind` with key `key`, reached at the one address `at`
+    /// says, as a person or a setting gives it: a relay's URL, a vault's `<host>:<port>`.
+    /// Empty `at` is an instance that announces no address.
+    pub fn new(kind: OperatedService, at: &str, key: [u8; 32]) -> Result<Self, String> {
+        let addresses = match (at.trim(), kind) {
+            ("", _) => None,
+            (url, OperatedService::Relay) => Some(AddressList::of_relay_url(url)?),
+            (text, OperatedService::Vault) => Some(AddressList::of_vault_text(text)?),
+        };
+        Ok(Self { kind, addresses, key, relay: None })
+    }
+
+    /// The text of the first address of the line of the kind its instance is reached at
+    /// (kind 1 for a relay, kind 2 for a vault), as a line prints it: for a relay the URL it
+    /// is dialled at. Empty where the line names none.
+    pub fn hint(&self) -> String {
+        first_of(self.addresses.as_ref(), reached_at(self.kind))
+    }
+
+    /// The text of every address of the line, in its order, an address of a kind not known
+    /// as its kind and its length.
+    pub fn texts(&self) -> Vec<String> {
+        self.addresses.as_ref().and_then(|l| l.texts().ok()).unwrap_or_default()
+    }
+
     /// The line an instance prints.
     pub fn to_text(&self) -> String {
         Code::Line(self.clone()).to_text()
@@ -203,24 +283,26 @@ impl InstanceLine {
         }
     }
 
-    /// Read a vault's line as the vault a recovery dials: its key, and the
-    /// address the line names, `<ip>:<port>`. The one reading of the line the
-    /// recovery card prints, for the daemon that adds and records the vault
-    /// (`kotton_device::users::recover`) and for the doors that ask for it
-    /// before they send anything. Refused, with what is wrong, for anything
-    /// that is not a line, a relay's line, and a line whose address is not one
-    /// a device can dial.
+    /// Read a vault's line as the vault a recovery dials: its key, and the first of its
+    /// addresses of kind 2 whose host is an IP address, `<ip>:<port>`. The one reading of
+    /// the line the recovery card prints, for the daemon that adds and records the vault
+    /// (`kotton_device::users::recover`) and for the doors that ask for it before they send
+    /// anything. Refused, with what is wrong, for anything that is not a line, a relay's
+    /// line, and a line that names no address a device can dial.
     pub fn vault(text: &str) -> Result<([u8; 32], std::net::SocketAddr), String> {
         let line = Self::parse(text)?;
         if line.kind != OperatedService::Vault {
             return Err("this is a relay's line; recovery asks for the line of the vault that keeps your things".into());
         }
-        let addr = line.hint.parse().map_err(|_| {
-            if line.hint.is_empty() {
-                "the line names no address to reach the vault at".to_string()
-            } else {
-                format!("the line's address, `{}`, is not one a device can dial: it reads `<ip>:<port>`", line.hint)
-            }
+        let all = line.addresses.as_ref().and_then(|l| l.read().ok()).unwrap_or_default();
+        if all.is_empty() {
+            return Err("the line names no address to reach the vault at".to_string());
+        }
+        let addr = all.iter().find_map(Address::vault_socket).ok_or_else(|| {
+            format!(
+                "the line's addresses, {}, are none of them one a device can dial: a vault is dialled at `<ip>:<port>`",
+                line.texts().join(", ")
+            )
         })?;
         Ok((line.key, addr))
     }
@@ -250,31 +332,95 @@ impl InviteCode {
             Code::Line(_) => Err("this is an instance's line, not an invite: it is enrolled, not admitted".into()),
         }
     }
+
+    /// The URL of the first address of kind 1 of the relay the invite names, as a line
+    /// prints it: where a device dials that relay. Empty where its list holds none.
+    pub fn relay_hint(&self) -> String {
+        match self {
+            InviteCode::Relay { addresses, .. } | InviteCode::Vault { relay_addresses: addresses, .. } => {
+                first_of(Some(addresses), KIND_RELAY)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const RELAY: &str = "http://relay.example:7700";
+
+    fn relay_line(at: &str, key: [u8; 32]) -> InstanceLine {
+        InstanceLine::new(OperatedService::Relay, at, key).unwrap()
+    }
+
+    fn vault_line(at: &str, key: [u8; 32]) -> InstanceLine {
+        InstanceLine::new(OperatedService::Vault, at, key).unwrap()
+    }
+
+    fn list(url: &str) -> AddressList {
+        AddressList::of_relay_url(url).unwrap()
+    }
+
     /// The golden line: the printer writes it, and the parser reads it back
-    /// field for field. A hint with `@` and `:` in it stays the hint.
+    /// field for field, its list of addresses as hexadecimal after the `@`.
     #[test]
     fn an_instances_line_is_one_line_and_reads_back() {
-        let line = InstanceLine {
-            kind: OperatedService::Relay,
-            hint: "http://relay.example:7700".into(),
-            key: [0xab; 32],
-        };
+        let line = relay_line(RELAY, [0xab; 32]);
         let text = line.to_text();
         assert_eq!(
             text,
-            format!("kotton-instance:relay:{}@http://relay.example:7700", "ab".repeat(32))
+            format!("kotton-instance:relay:{}@0101001100031e1472656c61792e6578616d706c65", "ab".repeat(32))
         );
         assert_eq!(InstanceLine::parse(&format!("  {text}\n")).unwrap(), line);
-        let odd = InstanceLine { hint: "x@y:1".into(), kind: OperatedService::Vault, ..line.clone() };
-        assert_eq!(InstanceLine::parse(&odd.to_text()).unwrap(), odd);
-        let bare = InstanceLine { hint: String::new(), ..line };
-        assert_eq!(InstanceLine::parse(&bare.to_text()).unwrap(), bare, "a line with no hint");
+        assert_eq!(line.hint(), RELAY);
+        let bare = InstanceLine { addresses: None, ..line };
+        assert_eq!(InstanceLine::parse(&bare.to_text()).unwrap(), bare, "a line with no address");
+        assert_eq!(bare.hint(), "");
+    }
+
+    /// **A vault's line names the relay it stands at by key and addresses, and its own
+    /// addresses in kind 2** (kotton-protocol, "An address says its kind, and a key may have more than one"), each list as written.
+    #[test]
+    fn a_vaults_line_names_the_relay_it_stands_at_and_its_own_addresses_of_kind_2() {
+        let line = InstanceLine { relay: Some(([0xab; 32], list(RELAY))), ..vault_line("203.0.113.9:7710", [7; 32]) };
+        let text = line.to_text();
+        assert_eq!(
+            text,
+            format!(
+                "kotton-instance:vault:{}:{}:{}@{}",
+                "07".repeat(32),
+                "ab".repeat(32),
+                list(RELAY).to_hex(),
+                AddressList::of_vault_text("203.0.113.9:7710").unwrap().to_hex()
+            )
+        );
+        assert_eq!(InstanceLine::parse(&text).unwrap(), line);
+        assert_eq!(line.hint(), "203.0.113.9:7710");
+        assert!(AddressList::of_vault_text("203.0.113.9:7710").unwrap().to_hex().starts_with("0102"), "kind 2");
+        let relays = relay_line(RELAY, [0xab; 32]);
+        let named = InstanceLine { relay: Some(([1; 32], list(RELAY))), ..relays };
+        assert!(InstanceLine::parse(&named.to_text()).is_err(), "a relay's line names no relay");
+    }
+
+    /// **A code whose list is no list is refused whole**, and a code's list of an address of
+    /// a kind not known is read, kept, and printed back as the same bytes.
+    #[test]
+    fn a_code_whose_list_is_no_list_is_refused_and_one_of_a_kind_not_known_is_kept() {
+        let key = "ab".repeat(32);
+        for bad in ["00", "0201000800011e14cb00710901000800011e14cb007109", "0101000800010000cb007109", "zz", "010"] {
+            let text = format!("kotton-instance:relay:{key}@{bad}");
+            assert!(InstanceLine::parse(&text).is_err(), "{text}");
+            let invite = format!("kotton-invite:relay:{key}:{}@{bad}", "01".repeat(32));
+            assert!(InviteCode::parse(&invite).is_err(), "{invite}");
+        }
+        let kept = "0201000800011e14cb007109090003010203";
+        let line = InstanceLine::parse(&format!("kotton-instance:relay:{key}@{kept}")).unwrap();
+        assert_eq!(line.to_text(), format!("kotton-instance:relay:{key}@{kept}"), "printed back as written");
+        assert_eq!(line.texts(), ["http://203.0.113.9:7700", "kind 9, 3 bytes"]);
+        assert_eq!(line.hint(), "http://203.0.113.9:7700");
+        let upper = format!("kotton-instance:relay:{key}@{}", kept.to_ascii_uppercase());
+        assert_eq!(InstanceLine::parse(&upper).unwrap(), line, "hexadecimal in either case, as a key is");
     }
 
     /// **One parser for lines given space-separated and one per row**
@@ -284,8 +430,8 @@ mod tests {
     /// said beside them and does not stop them; nothing given is nothing read.
     #[test]
     fn lines_given_on_one_row_or_one_per_row_read_the_same() {
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [5; 32] };
-        let vault = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [7; 32] };
+        let relay = relay_line("http://203.0.113.9:7700", [5; 32]);
+        let vault = vault_line("203.0.113.9:7710", [7; 32]);
         let (r, v) = (relay.to_text(), vault.to_text());
         let read = |text: &str| -> Vec<(String, Result<InstanceLine, String>)> { InstanceLine::block(text) };
         let spaced = read(&format!("{v} {r}"));
@@ -302,48 +448,44 @@ mod tests {
     /// **The golden invites, one of each kind, beside the line** — the same
     /// printer writes them and the same parser reads them back field for field
     /// (`TASK-an-invite-is-the-codes-other-clause-and-its-relay-is-offered`,
-    /// Done-when (1)). A relay's carries its key, hint and *invited* admission
-    /// key; a vault's its key, its words, and its meeting relay's key and hint.
+    /// Done-when (1)). A relay's carries its key, its addresses and its *invited*
+    /// admission key; a vault's its key, its words, and its meeting relay's key and
+    /// addresses.
     #[test]
     fn an_invite_is_the_codes_other_clause_and_reads_back() {
-        let relay = InviteCode::Relay { key: [0xab; 32], hint: "http://relay.example:7700".into(), invited: [0x01; 32] };
+        let at = list(RELAY).to_hex();
+        let relay = InviteCode::Relay { key: [0xab; 32], addresses: list(RELAY), invited: [0x01; 32] };
         let text = relay.to_text();
-        assert_eq!(
-            text,
-            format!("kotton-invite:relay:{}:{}@http://relay.example:7700", "ab".repeat(32), "01".repeat(32))
-        );
+        assert_eq!(text, format!("kotton-invite:relay:{}:{}@{at}", "ab".repeat(32), "01".repeat(32)));
         assert_eq!(InviteCode::parse(&format!("  {text}\n")).unwrap(), relay);
-        assert_eq!(Code::parse(&text).unwrap(), Code::Invite(relay));
+        assert_eq!(Code::parse(&text).unwrap(), Code::Invite(relay.clone()));
+        assert_eq!(relay.relay_hint(), RELAY);
 
         let vault = InviteCode::Vault {
             key: [0xcd; 32],
             words: "fame-cheap-unfold".into(),
             relay_key: [0xab; 32],
-            relay_hint: "http://relay.example:7700".into(),
+            relay_addresses: list(RELAY),
             invited: None,
         };
         let text = vault.to_text();
         assert_eq!(
             text,
-            format!(
-                "kotton-invite:vault:{}:fame-cheap-unfold:{}@http://relay.example:7700",
-                "cd".repeat(32),
-                "ab".repeat(32)
-            )
+            format!("kotton-invite:vault:{}:fame-cheap-unfold:{}@{at}", "cd".repeat(32), "ab".repeat(32))
         );
         assert_eq!(InviteCode::parse(&text).unwrap(), vault);
         assert_eq!(Code::parse(&text).unwrap(), Code::Invite(vault.clone()));
 
         // A vault's invite carrying its meeting relay's invited key, after that
-        // relay's key and before the hint
+        // relay's key and before its addresses
         // (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
-        let InviteCode::Vault { key, words, relay_key, relay_hint, .. } = vault else { unreachable!() };
-        let carrying = InviteCode::Vault { key, words, relay_key, relay_hint, invited: Some([0x01; 32]) };
+        let InviteCode::Vault { key, words, relay_key, relay_addresses, .. } = vault else { unreachable!() };
+        let carrying = InviteCode::Vault { key, words, relay_key, relay_addresses, invited: Some([0x01; 32]) };
         let text = carrying.to_text();
         assert_eq!(
             text,
             format!(
-                "kotton-invite:vault:{}:fame-cheap-unfold:{}:{}@http://relay.example:7700",
+                "kotton-invite:vault:{}:fame-cheap-unfold:{}:{}@{at}",
                 "cd".repeat(32),
                 "ab".repeat(32),
                 "01".repeat(32)
@@ -354,19 +496,14 @@ mod tests {
 
         // The two clauses are told apart by their first word, and each refuses
         // the other's.
-        let line = InstanceLine { kind: OperatedService::Relay, hint: "http://relay.example:7700".into(), key: [0xab; 32] };
+        let line = relay_line(RELAY, [0xab; 32]);
         assert!(InviteCode::parse(&line.to_text()).unwrap_err().contains("enrolled, not admitted"));
         assert!(InstanceLine::parse(&text).unwrap_err().contains("admitted, not enrolled"));
     }
 
     #[test]
     fn a_text_that_is_not_a_line_is_refused() {
-        let good = InstanceLine {
-            kind: OperatedService::Vault,
-            hint: "vault.example:7710".into(),
-            key: [7; 32],
-        }
-        .to_text();
+        let good = vault_line("203.0.113.9:7710", [7; 32]).to_text();
         for bad in [
             "",
             "kotton-instance:vault",
@@ -381,19 +518,20 @@ mod tests {
     }
 
     /// An invite cut short, with a word too few, a key too short (the invited
-    /// key's too), a field too many, an address with a space in it, or the old
-    /// `relay#words` is no invite.
+    /// key's too), a field too many, an address with a space in it, an invite that
+    /// names no address, or the old `relay#words` is no invite.
     #[test]
     fn a_text_that_is_not_an_invite_is_refused() {
         let vault = InviteCode::Vault {
             key: [7; 32],
             words: "fame-cheap-unfold".into(),
             relay_key: [8; 32],
-            relay_hint: "http://relay.example:7700".into(),
+            relay_addresses: list(RELAY),
             invited: Some([6; 32]),
         }
         .to_text();
-        let relay = InviteCode::Relay { key: [7; 32], hint: "http://relay.example:7700".into(), invited: [9; 32] }.to_text();
+        let relay = InviteCode::Relay { key: [7; 32], addresses: list(RELAY), invited: [9; 32] }.to_text();
+        let (head, _) = relay.split_once('@').unwrap();
         for bad in [
             "http://relay.example:7700#fame-cheap-unfold",
             &vault.replace("fame-cheap-unfold", "fame-cheap"),
@@ -405,26 +543,27 @@ mod tests {
             &relay.replacen(&"09".repeat(32), &"09".repeat(31), 1),
             &relay.replace(":relay:", ":vault:"),
             &format!("{relay} and more"),
+            &format!("{head}@"),
         ] {
             assert!(InviteCode::parse(bad).is_err(), "read {bad:?}");
         }
     }
 
-    /// **A vault's line reads as the vault a recovery dials**: its key and its
-    /// `<ip>:<port>`. A relay's line, a line with no address or a name for one,
-    /// and a line cut short are refused, each saying what is wrong.
+    /// **A vault's line reads as the vault a recovery dials**: its key and the first of
+    /// its addresses of kind 2 that is `<ip>:<port>`. A relay's line, a line with no
+    /// address or only a name for one, and a line cut short are refused, each saying what
+    /// is wrong.
     #[test]
     fn a_vaults_line_reads_as_the_key_and_the_address_a_recovery_dials() {
         let key = [7u8; 32];
-        let line = |kind, hint: &str| InstanceLine { kind, hint: hint.into(), key }.to_text();
-        let (k, addr) = InstanceLine::vault(&format!("  {}\n", line(OperatedService::Vault, "203.0.113.9:7710")))
+        let (k, addr) = InstanceLine::vault(&format!("  {}\n", vault_line("203.0.113.9:7710", key).to_text()))
             .expect("a vault's line");
         assert_eq!((k, addr), (key, "203.0.113.9:7710".parse().unwrap()));
         for (bad, says) in [
-            (line(OperatedService::Relay, "http://203.0.113.9:7700"), "relay's line"),
-            (line(OperatedService::Vault, "vault.example:7710"), "<ip>:<port>"),
-            (line(OperatedService::Vault, ""), "names no address"),
-            ("kotton-instance:vault:abcd@203.0.113.9:7710".to_string(), "cut short"),
+            (relay_line("http://203.0.113.9:7700", key).to_text(), "relay's line"),
+            (vault_line("vault.example:7710", key).to_text(), "<ip>:<port>"),
+            (vault_line("", key).to_text(), "names no address"),
+            (format!("kotton-instance:vault:abcd@{}", AddressList::of_vault_text("203.0.113.9:7710").unwrap().to_hex()), "cut short"),
         ] {
             let why = InstanceLine::vault(&bad).expect_err(&bad);
             assert!(why.contains(says), "`{bad}`: {why}");
@@ -459,8 +598,9 @@ mod tests {
         assert_eq!(
             public,
             [
-                "LINE_PREFIX", "INVITE_PREFIX", "InstanceLine", "kind", "hint", "key", "InviteCode", "Code", "to_text",
-                "parse", "to_text", "parse", "vault", "block", "to_text", "parse"
+                "LINE_PREFIX", "INVITE_PREFIX", "InstanceLine", "kind", "addresses", "key", "relay", "InviteCode", "Code",
+                "to_text", "parse", "new", "hint", "texts", "to_text", "parse", "vault", "block", "to_text", "parse",
+                "relay_hint"
             ]
         );
     }

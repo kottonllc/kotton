@@ -1408,7 +1408,7 @@ mod reach_note_tests {
         let note = reach_note::next(
             None,
             ALICE,
-            &[RelayRef { key: None, addr: "https://relay.alice".into(), admit: None }],
+            &[RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.alice").unwrap(), admit: None }],
             &[],
             &alice(),
             reach_note::REACH_NOTE_TTL_SECS,
@@ -1718,7 +1718,7 @@ mod rotation_tests {
         let reach = note.then(|| {
             reach_note::sign(
                 &alice_did(),
-                vec![RelayRef { key: None, addr: "https://relay.alice".into(), admit: None }],
+                vec![RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.alice").unwrap(), admit: None }],
                 vec![],
                 version,
                 1_000 + reach_note::REACH_NOTE_TTL_SECS,

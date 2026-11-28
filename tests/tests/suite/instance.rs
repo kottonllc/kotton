@@ -127,7 +127,7 @@ async fn a_services_start_prints_its_line_and_no_secret() {
     assert!(created.status.success(), "{}", said(&created));
     let stdout = String::from_utf8_lossy(&created.stdout);
     let line = InstanceLine::parse(stdout.lines().last().unwrap_or_default()).unwrap_or_else(|e| panic!("{e}: {}", said(&created)));
-    assert_eq!((line.kind, line.hint.as_str()), (OperatedService::Relay, url));
+    assert_eq!((line.kind, line.hint().as_str()), (OperatedService::Relay, url));
 
     let (mut relay, addr, log) = crate::common::relay::relay_at(state.path(), "127.0.0.1:0", url).await;
     let key = crate::common::relay::key_of(&addr).await;

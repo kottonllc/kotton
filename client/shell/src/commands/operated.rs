@@ -891,7 +891,7 @@ fn kept_already(vault: &str) -> Out {
 /// What standing this device at the relay `line` came to: stood there, held
 /// to its key, or not, with the `relay set` that does it.
 fn stood_at(stood: std::io::Result<()>, line: &str) -> Out {
-    let at = kotton_wire::line::InstanceLine::parse(line).map(|l| l.hint).unwrap_or_default();
+    let at = kotton_wire::line::InstanceLine::parse(line).map(|l| l.hint()).unwrap_or_default();
     match stood {
         Ok(()) => Out::Confirm {
             action: "this device stands at your relay too, held to its key — your other devices reach it away from this network".into(),
@@ -2013,8 +2013,8 @@ mod tests {
     #[test]
     fn enrol_reads_a_hosts_one_line_as_the_relays_line_and_the_vaults() {
         use kotton_wire::line::InstanceLine;
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [5; 32] }.to_text();
-        let vault = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [7; 32] }.to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [5; 32]).unwrap().to_text();
+        let vault = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [7; 32]).unwrap().to_text();
         let host = format!("{relay} {vault}");
         let (sent, said) = parse_enrol(&host).expect("the host's line");
         assert_eq!(sent, vec![relay.clone(), vault.clone()]);
@@ -2031,7 +2031,7 @@ mod tests {
     fn the_relay_a_host_enrol_kept_is_stood_at_and_any_other_is_offered() {
         use kotton_wire::ipc::{LineCame, LineEnrolled};
         use kotton_wire::line::InstanceLine;
-        let line = |kind, key: u8, hint: &str| InstanceLine { kind, hint: hint.into(), key: [key; 32] }.to_text();
+        let line = |kind, key: u8, hint: &str| InstanceLine::new(kind, hint, [key; 32]).unwrap().to_text();
         let came = |text: String, kind, came_to| LineEnrolled {
             line: text,
             kind: Some(kind),
@@ -2313,8 +2313,8 @@ mod tests {
     #[test]
     fn relay_enrol_and_vault_enrol_are_gone_and_the_usage_says_enrol_a_line() {
         use kotton_wire::line::InstanceLine;
-        let vault = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [7; 32] }.to_text();
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [5; 32] }.to_text();
+        let vault = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [7; 32]).unwrap().to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [5; 32]).unwrap().to_text();
         let gone = |parsed: Parsed<'_>, word: &str| match parsed {
             Parsed::Refuse(why) => {
                 assert!(why.contains(&format!("`{word} enrol` is now `enrol <line>`")), "{why}");
@@ -2349,8 +2349,8 @@ mod tests {
     fn enrol_reads_lines_space_separated_or_one_per_row_with_one_parser() {
         use kotton_wire::ipc::LineCame;
         use kotton_wire::line::InstanceLine;
-        let vault = InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: [7; 32] }.to_text();
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://203.0.113.9:7700".into(), key: [5; 32] }.to_text();
+        let vault = InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", [7; 32]).unwrap().to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [5; 32]).unwrap().to_text();
         let (sent, said) = parse_enrol(&format!("{vault} {relay}")).expect("two lines");
         assert_eq!(sent, vec![vault.clone(), relay.clone()]);
         assert!(said.is_empty());

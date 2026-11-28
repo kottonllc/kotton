@@ -48,7 +48,7 @@ fn an_instance_is_created_for_its_operators_key_and_creation_prints_its_line() {
     let key = RelayKey::open_existing(&dir).unwrap().expect("its own key is made at creation");
     assert_eq!(
         line,
-        InstanceLine { kind: OperatedService::Relay, hint: "http://relay.example:7700".into(), key: key.public() }
+        InstanceLine::new(OperatedService::Relay, "http://relay.example:7700", key.public()).unwrap()
     );
     assert_eq!(InstanceLine::parse(&line.to_text()).unwrap(), line, "the line reads back");
     assert!(!dir.join("rule.json").exists(), "creation sets no rule: the operator's first set does");
@@ -67,7 +67,7 @@ fn creating_over_an_existing_instance_refuses_and_changes_nothing() {
     assert!(e.contains("has an operator") && e.contains("operator enrol"), "{e}");
     assert_eq!(everything(&dir), before, "a refused create changed the state");
     let key = RelayKey::open_existing(&dir).unwrap().unwrap();
-    assert_eq!(instance::line(&key, ""), line, "the line is the one creation printed");
+    assert_eq!(instance::line(&key, "").unwrap(), line, "the line is the one creation printed");
     let _ = std::fs::remove_dir_all(dir);
 }
 
