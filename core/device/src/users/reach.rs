@@ -183,7 +183,8 @@ pub fn relays_held(runtime: &DeviceRuntime, user_id: &str, now: u64) -> Vec<Rela
     // names the relay by its key and holds the address as a hint.
     //
     // Each relay's entry is its list of addresses as this device holds it: the list
-    // its code wrote, kept as written, or the one address a typed URL is (kotton-protocol, "An address says its kind, and a key may have more than one").
+    // its code wrote, kept as written, or the one address a typed URL is (kotton-protocol, "An
+    // address says its kind, and a key may have more than one").
     std::iter::once((nat.relay_list(), nat.relay_key.clone()))
         .chain(nat.forwarding_relay(now as i64).map(|_| (nat.previous_relay_list(now as i64), nat.relay_key_previous.clone())))
         .filter_map(|(list, key)| Some((list?, key)))
@@ -283,7 +284,8 @@ mod tests {
     }
 
     /// **A device that stands at a relay connects at one of its addresses at a time and
-    /// tries another where one does not answer** (kotton-protocol, "An address says its kind, and a key may have more than one"): of a list whose first address
+    /// tries another where one does not answer** (kotton-protocol, "An address says its kind, and a
+    /// key may have more than one"): of a list whose first address
     /// of kind 1 answers nothing, the device stands at the next, which proves the key the
     /// code names, and keeps the list as the code wrote it, an address of a kind not known
     /// included. A list with no address of kind 1 is said by name, and nothing is written.
@@ -356,6 +358,25 @@ mod tests {
         assert_eq!(info.addresses, [alive.clone(), "https://relay.example:443".to_string(), "kind 9, 3 bytes".to_string()]);
         ops::set_coord_url(&db, Some(&alive), Some("http://relay.typed:7700"), None).await.unwrap();
         assert_eq!(ops::coord_status(&db).await.unwrap().addresses, ["http://relay.typed:7700"], "a typed URL's one address");
+    }
+
+    /// **A relay stated for a daemon is held to an address of kind 1** as every relay named by
+    /// a URL is: refused by name otherwise, and the device's configuration is left as it was.
+    #[tokio::test]
+    async fn a_relay_stated_for_a_daemon_that_is_no_address_of_kind_1_is_refused() {
+        let db = device_config().await;
+        ops::set_coord_url(&db, None, Some("http://relay.kept:7700"), None).await.unwrap();
+        for stated in ["relay.example:7700", "http://relay.example:7700/path", "http://Relay_x:1"] {
+            let said = device_config_db::load_nat_config_with(&db, device_config_db::RelayChoice::At(stated.into()))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{stated}: {said}");
+        }
+        assert_eq!(ops::relay_url(&db).await.unwrap().as_deref(), Some("http://relay.kept:7700"), "nothing was written");
+        let silent = "http://127.0.0.1:1".to_string();
+        let nat = device_config_db::load_nat_config_with(&db, device_config_db::RelayChoice::At(silent.clone())).await.unwrap();
+        assert_eq!(nat.relay_url, silent, "an address of kind 1 is taken");
     }
 
     /// Clause 3: what every learning point does — ask the relay, record the key

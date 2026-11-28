@@ -124,7 +124,8 @@ pub struct RendezvousStatusInfo {
     pub url: Option<String>,
     /// Each address of that relay's list, as its code wrote it, in the text a line prints
     /// (`kotton_wire::address::Address::text`): an address of a kind this build does not know
-    /// as its kind and its length (kotton-protocol, "An address says its kind, and a key may have more than one"). Empty where there is no relay.
+    /// as its kind and its length (kotton-protocol, "An address says its kind, and a key may have
+    /// more than one"). Empty where there is no relay.
     #[serde(default)]
     pub addresses: Vec<String>,
     /// ISO 8601 timestamp of the last successful push, if any.

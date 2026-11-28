@@ -94,7 +94,7 @@ pub async fn set_coord_url(
 /// reaches a relay at nothing else, and its own note names the relay by that address's list
 /// (kotton-protocol, "An address says its kind, and a key may have more than one"). `None`
 /// or empty is no relay, and is not refused.
-fn named_by_a_relays_address(url: Option<&str>) -> io::Result<()> {
+pub(crate) fn named_by_a_relays_address(url: Option<&str>) -> io::Result<()> {
     match url.map(str::trim).filter(|u| !u.is_empty()) {
         None => Ok(()),
         Some(u) => kotton_schemas::address::Address::relay_from_url(u).map(|_| ()).map_err(|why| {
@@ -204,7 +204,8 @@ pub async fn name_relay(
 /// Stand this device at the relay a code names — a relay's line, or a relay's
 /// invite — held to the key the code names. The device connects at one of the
 /// list's addresses of kind 1 at a time, in the list's order, and tries the next
-/// where one does not answer or does not prove `key` (kotton-protocol, "An address says its kind, and a key may have more than one"); the first that
+/// where one does not answer or does not prove `key` (kotton-protocol, "An address says its kind,
+/// and a key may have more than one"); the first that
 /// proves it is the address this device dials, and the list is kept as the code
 /// wrote it. Where none proves it, nothing is written and the refusal says what
 /// each address answered. Nothing about the relay is first sight, because the

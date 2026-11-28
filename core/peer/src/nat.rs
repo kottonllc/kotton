@@ -268,7 +268,7 @@ impl NatNetworkConfig {
     /// not a disappearance.
     pub fn forwarding_relay(&self, now: i64) -> Option<&str> {
         if self.relay_url_previous.is_empty()
-            || self.relay_url_previous == self.relay_url
+            || kotton_schemas::membership::same_relay_address(&self.relay_url_previous, &self.relay_url)
             || now >= self.relay_url_previous_until
         {
             return None;
@@ -821,5 +821,21 @@ mod tests {
         };
         assert_eq!(off.keepalive(), None);
         assert_eq!(NatConfig::default().keepalive(), Some(Duration::from_secs(20)));
+    }
+
+    /// **The relay being left is held apart from the current one by the one comparison of a
+    /// relay's address**: two spellings of one address are one relay, and no forwarding relay.
+    #[test]
+    fn a_relay_left_that_is_the_current_one_by_the_one_comparison_is_no_forwarding_relay() {
+        let nat = |previous: &str| NatNetworkConfig {
+            relay_url: "http://relay.example:80".into(),
+            relay_url_previous: previous.into(),
+            relay_url_previous_until: 100,
+            ..Default::default()
+        };
+        assert_eq!(nat("http://Relay.Example/").forwarding_relay(0), None);
+        assert_eq!(nat("http://relay.example").forwarding_relay(0), None);
+        assert_eq!(nat("http://relay.other:80").forwarding_relay(0), Some("http://relay.other:80"));
+        assert_eq!(nat("http://relay.other:80").forwarding_relay(100), None, "the window closed");
     }
 }

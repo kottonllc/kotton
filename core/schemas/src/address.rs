@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An address says its kind, and a key's addresses are a list (kotton-protocol, *A device connects to
+//! An address says its kind, and a key's addresses are a list (kotton-protocol, *A device connects
+//! to
 //! the relay it stands at, and to nothing else beyond its own network*: "An address says its
 //! kind, and a key may have more than one").
 //!
@@ -12,7 +13,8 @@
 //!   address, 3 a name; the port, two bytes, never 0; and the host. An IPv6 address is never
 //!   an IPv4-mapped one. A name is 1 to 253 bytes of labels of 1 to 63 bytes, each of `a` to
 //!   `z`, the digits and `-`, neither beginning nor ending with `-`, joined by single dots,
-//!   and its last label is not all digits ([`is_name`]).
+//!   and its last label does not read as a number, so no name is the text of an IP address
+//!   ([`is_name`]).
 //! - **Kind 2, a vault's own, reached by QUIC**: the form of the host, the port and the host,
 //!   as kind 1 has them, and no byte before them.
 //!
@@ -70,6 +72,9 @@
 //!   its text is not decoded. Within that length an entry that is no list is refused on its
 //!   own, and the note verifies and is handed on as written. A code whose list is longer is
 //!   refused whole, as one that is no list is.
+//! - **A name's last label does not read as a number**, so no name is the text of an IP
+//!   address: neither all digits nor `0x` followed by hexadecimal digits or by nothing.
+//! - **A port typed by a person is digits only.**
 //! - **A reach note held from an earlier build**, whose entries carry no list, reads as one
 //!   whose entries are no list: it routes nowhere until the person's next note arrives.
 
@@ -146,7 +151,7 @@ impl Host {
         } else {
             Err(format!(
                 "`{text}` is not a host an address can name: an IPv4 address, an IPv6 address in brackets, or a \
-                 name of the letters a to z, the digits, `-` and `.`, whose last label is not all digits"
+                 name of the letters a to z, the digits, `-` and `.`, whose last label does not read as a number"
             ))
         }
     }
@@ -155,7 +160,8 @@ impl Host {
 /// Whether `name` is a name a kind-1 or kind-2 address may hold, as kotton-protocol fixes it: 1 to
 /// 253 bytes; labels of 1 to 63 bytes, each of `a` to `z`, the digits and `-`, neither
 /// beginning nor ending with `-`, joined by single dots, with no dot first or last; and the
-/// last label not all digits, so that no name is the text of an IPv4 address.
+/// last label does not read as a number, so no name is the text of an IP address: it is not
+/// all digits, and not `0x` followed by hexadecimal digits or by nothing.
 pub fn is_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 {
         return false;
@@ -168,7 +174,11 @@ pub fn is_name(name: &str) -> bool {
             && !l.starts_with('-')
             && !l.ends_with('-')
     };
-    labels.iter().all(label_ok) && !labels.last().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+    let reads_as_a_number = |l: &str| {
+        l.bytes().all(|b| b.is_ascii_digit())
+            || l.strip_prefix("0x").or_else(|| l.strip_prefix("0X")).is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    labels.iter().all(label_ok) && !labels.last().is_some_and(|l| reads_as_a_number(l))
 }
 
 /// One address, read.
@@ -292,6 +302,10 @@ fn split_port_required(text: &str) -> Result<(&str, u16), String> {
     let (host, port) = (&text[..i], &text[i + 1..]);
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
         return Err("an IPv6 host is written in brackets, `[<address>]:<port>`".into());
+    }
+    // Digits only: a sign or a space is no part of a port.
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("`{port}` is not a port"));
     }
     let port: u16 = port.parse().map_err(|_| format!("`{port}` is not a port"))?;
     if port == 0 {
@@ -583,6 +597,9 @@ mod tests {
             "http://relay_example:7700",
             "http://relay.123:7700",
             "http://2001:db8::1:7700",
+            "http://relay.example:+80",
+            "http://relay.example: 80",
+            "http://relay.example:",
             "http://",
         ] {
             assert!(Address::relay_from_url(bad).is_err(), "{bad}");
@@ -594,14 +611,14 @@ mod tests {
         assert_eq!(Address::vault_from_text("203.0.113.9:7710").unwrap().text(), "203.0.113.9:7710");
         assert_eq!(Address::vault_from_text("[2001:db8::2]:7710").unwrap().text(), "[2001:db8::2]:7710");
         assert_eq!(Address::vault_from_text("Vault.Example:7710").unwrap().text(), "vault.example:7710");
-        for bad in ["203.0.113.9", "203.0.113.9:0", "2001:db8::2:7710", ":7710", "vault.example:port"] {
+        for bad in ["203.0.113.9", "203.0.113.9:0", "2001:db8::2:7710", ":7710", "vault.example:port", "203.0.113.9:+7710"] {
             assert!(Address::vault_from_text(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn a_name_is_held_to_the_alphabet_the_rfc_fixes() {
-        for good in ["a", "relay.example", "a-b.c0", "xn--bcher-kva.example", &"a".repeat(63)] {
+        for good in ["a", "relay.example", "a-b.c0", "xn--bcher-kva.example", "relay.0xg", "relay.x0", &"a".repeat(63)] {
             assert!(is_name(good), "{good}");
         }
         let long = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)].join(".");
@@ -618,6 +635,10 @@ mod tests {
             "relay.",
             "192.0.2.1",
             "relay.42",
+            "relay.0x1f",
+            "relay.0x",
+            "0x7f000001",
+            "1.2.3.0x4",
             "bücher.example",
             &"a".repeat(64),
             &format!("{long}a"),

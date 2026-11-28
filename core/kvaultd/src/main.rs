@@ -920,7 +920,8 @@ async fn operator_enrol(key: &str) -> io::Result<()> {
     };
     let port = std::env::var("KOTTON_PEER_LISTEN_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
     // The relay the vault stands at, as its operator's desktop last told it, named on its line
-    // by its key and its list of addresses (kotton-protocol, "An address says its kind, and a key may have more than one") where the vault holds both.
+    // by its key and its list of addresses (kotton-protocol, "An address says its kind, and a key
+    // may have more than one") where the vault holds both.
     let stands = match ask_door(&VaultRequest::NodeRelay { user_id: String::new() }).await? {
         UserResponse::NodeRelayResult { relay_url: Some(url), relay_key, .. } => Some((url, relay_key)),
         _ => None,

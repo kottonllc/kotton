@@ -55,6 +55,23 @@ fn an_instance_is_created_for_its_operators_key_and_creation_prints_its_line() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// **A `create` whose announced address is not an address of kind 1 refuses before it takes
+/// the lock or writes anything**, so nothing is created; a `create` after it, with an address a
+/// line can name, makes the relay and returns its line.
+#[test]
+fn a_create_whose_address_is_no_relays_is_refused_and_leaves_nothing_created() {
+    let dir = state_dir();
+    for bad in ["relay.example:7700", "http://relay.example:7700/path", "http://relay_example:7700"] {
+        let e = instance::create(&dir, OPERATOR, bad).unwrap_err().to_string();
+        assert!(e.contains("nothing was created"), "{bad}: {e}");
+        assert!(!dir.exists() || everything(&dir).is_empty(), "{bad}: something was written: {:?}", everything(&dir));
+    }
+    let line = instance::create(&dir, OPERATOR, "http://relay.example:7700").unwrap();
+    assert_eq!(line.hint(), "http://relay.example:7700");
+    assert_eq!(operators(&dir), [OPERATOR]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// **A second `create`, with another key, over a relay that has an operator,
 /// refuses and changes nothing** — its key, its operators and its line are as
 /// they were.

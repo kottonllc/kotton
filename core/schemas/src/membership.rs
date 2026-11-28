@@ -370,7 +370,8 @@ pub struct RelayRef {
     /// `None` when it showed none: a relay that keeps no key, or did not answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Where the relay is reached: its list of addresses, **as written** (kotton-protocol, "An address
+    /// Where the relay is reached: its list of addresses, **as written** (kotton-protocol, "An
+    /// address
     /// says its kind, and a key may have more than one"). A locator, not a trust anchor. Kept
     /// and handed on as these bytes, the bytes of kinds this build cannot read included; an
     /// entry whose list is no list is passed over by every reader and kept
@@ -406,7 +407,8 @@ impl ReachNote {
     /// nowhere — it fails closed rather than routing to a relay the person may
     /// have left, and the caller falls back to its own.
     ///
-    /// Each relay is dialled at the first of its addresses of kind 1 (kotton-protocol, "An address says its kind, and a key may have more than one"): a relay is
+    /// Each relay is dialled at the first of its addresses of kind 1 (kotton-protocol, "An address
+    /// says its kind, and a key may have more than one"): a relay is
     /// reached at an address of kind 1, and every other address of its list is passed over
     /// and kept. An entry whose list is no list is refused whole and names nowhere; the rest
     /// of the note's entries stand. Where two entries name one relay by its key, the one
@@ -424,7 +426,9 @@ impl ReachNote {
         }
         let later_under_its_key = |i: usize, r: &RelayRef| {
             r.key.as_deref().is_some_and(|k| {
-                self.relays[i + 1..].iter().any(|o| o.key.as_deref() == Some(k) && o.addresses.read().is_ok())
+                self.relays[i + 1..]
+                    .iter()
+                    .any(|o| o.key.as_deref().is_some_and(|ok| same_relay_key(ok, k)) && o.addresses.read().is_ok())
             })
         };
         self.relays
@@ -447,6 +451,20 @@ impl ReachNote {
             .find(|r| r.relay_urls().iter().any(|u| same_relay_address(u, addr)))
             .and_then(|r| r.admit.as_ref())
             .map(|k| k.0.as_str())
+    }
+}
+
+/// Whether two relay keys, as a note writes them, are one relay: the 32 bytes each spells in
+/// hexadecimal, in either case (kotton-protocol: "A relay is one relay by its key"). Text that
+/// spells no 32 bytes is one key only with the same text.
+fn same_relay_key(a: &str, b: &str) -> bool {
+    let bytes = |k: &str| {
+        let list = crate::address::AddressList::from_hex(k.trim())?;
+        <[u8; 32]>::try_from(list.as_bytes()).ok()
+    };
+    match (bytes(a), bytes(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -715,5 +733,10 @@ mod tests {
         n.relays.push(RelayRef { key, addresses: crate::address::AddressList::written(vec![0]), admit: None });
         assert_eq!(n.relays_at(100), vec!["http://relay.other:7700", "http://relay.new:7700"]);
         assert_eq!(n.entries_at(100).len(), 2);
+        // One relay's key in either case is one key: the 32 bytes it spells.
+        let mut mixed = note("http://relay.old:7700", 200);
+        mixed.relays[0].key = Some("AB".repeat(32));
+        mixed.relays.push(RelayRef { key: Some("ab".repeat(32)), ..entry("http://relay.new:7700") });
+        assert_eq!(mixed.relays_at(100), vec!["http://relay.new:7700"], "the later list under the one key");
     }
 }

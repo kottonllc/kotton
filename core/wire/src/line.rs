@@ -385,7 +385,8 @@ mod tests {
     }
 
     /// **A vault's line names the relay it stands at by key and addresses, and its own
-    /// addresses in kind 2** (kotton-protocol, "An address says its kind, and a key may have more than one"), each list as written.
+    /// addresses in kind 2** (kotton-protocol, "An address says its kind, and a key may have more
+    /// than one"), each list as written.
     #[test]
     fn a_vaults_line_names_the_relay_it_stands_at_and_its_own_addresses_of_kind_2() {
         let line = InstanceLine { relay: Some(([0xab; 32], list(RELAY))), ..vault_line("203.0.113.9:7710", [7; 32]) };

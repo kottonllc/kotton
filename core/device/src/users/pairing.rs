@@ -1032,7 +1032,8 @@ fn adds_instead(posture: Posture) -> String {
 pub(crate) struct Invited {
     pub(crate) invite: Invite,
     /// The meeting relay's list of addresses, as the invite wrote it: what the relay
-    /// offered in the ceremony's last frame names it by (kotton-protocol, "An address says its kind, and a key may have more than one").
+    /// offered in the ceremony's last frame names it by (kotton-protocol, "An address says its
+    /// kind, and a key may have more than one").
     pub(crate) relay_addresses: kotton_wire::address::AddressList,
     pub(crate) relay_key: [u8; 32],
     pub(crate) vault_key: [u8; 32],
@@ -1695,14 +1696,16 @@ pub async fn handle_device_invite(
     // key its operator told it with its reach set (`StandAt`) — and does so
     // before the code is handed to anyone, so a relay that refuses this node
     // refuses the mint rather than the person handed the code.
-    let admission = runtime.reachability().present_at_own_relay();
-    let reserved = kotton_peer::pairing::reserve_invite(&invite, admission.as_ref())
-        .await
-        .map_err(|e| io::Error::other(not_minted(&invite.relay_url, &e)))?;
+    // The code is made first: an invite whose relay is at no address a code can name is
+    // refused before anything is reserved.
     let code = invite
         .code_for(node_key.verifying_key().to_bytes(), relay_key, invited.as_ref())
         .map_err(|e| io::Error::other(format!("the invite names its relay by an address that is none: {e}")))?
         .to_text();
+    let admission = runtime.reachability().present_at_own_relay();
+    let reserved = kotton_peer::pairing::reserve_invite(&invite, admission.as_ref())
+        .await
+        .map_err(|e| io::Error::other(not_minted(&invite.relay_url, &e)))?;
     let expires_at = (now_secs() as u64).checked_add(ttl_seconds).ok_or_else(|| {
         io::Error::other(format!("an invite of {ttl_seconds}s expires past any timestamp"))
     })?;

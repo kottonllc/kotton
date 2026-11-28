@@ -3417,17 +3417,19 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
     let Some(invited) = kept.iter().find(|k| k.relay() == Some(id)).and_then(|k| AdmissionKey::parse(&k.invited)) else {
         return refused(relay_has_no_invite_key(name));
     };
+    // The relay by the one address this credential holds for it, in the one writing
+    // (kotton-protocol, "An address says its kind, and a key may have more than one"), checked
+    // before the relay is asked anything.
+    let addresses = match kotton_wire::address::AddressList::of_relay_url(url) {
+        Ok(addresses) => addresses,
+        Err(why) => return refused(format!("the relay '{name}' is held at an address that is none of a relay's: {why}")),
+    };
     match read_rule(net, credential).await {
         UserResponse::RelayRule { rule: AdmissionRule::OnlyMyDevices } => refused(relay_admits_only_the_operators(name)),
-        // The relay by the one address this credential holds for it, in the one writing
-        // (kotton-protocol, "An address says its kind, and a key may have more than one").
-        UserResponse::RelayRule { .. } => match kotton_wire::address::AddressList::of_relay_url(url) {
-            Ok(addresses) => UserResponse::RelayInvite {
-                invite: SecretText::new(
-                    kotton_wire::line::InviteCode::Relay { key: id, addresses, invited: invited.to_bytes() }.to_text(),
-                ),
-            },
-            Err(why) => refused(format!("the relay '{name}' is held at an address that is none of a relay's: {why}")),
+        UserResponse::RelayRule { .. } => UserResponse::RelayInvite {
+            invite: SecretText::new(
+                kotton_wire::line::InviteCode::Relay { key: id, addresses, invited: invited.to_bytes() }.to_text(),
+            ),
         },
         other => other,
     }

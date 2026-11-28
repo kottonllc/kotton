@@ -615,7 +615,8 @@ mod peer_list_tests {
     /// [`kotton_wire::line::InstanceLine::vault`] as the row's key and first address,
     /// and handed by this shell's parser to `enrol` as its one word, which the one
     /// parser for lines reads as that line. At an IPv6 address, and at one with a zone,
-    /// which no address carries (kotton-protocol, "An address says its kind, and a key may have more than one"), so the line names the node's next address.
+    /// which no address carries (kotton-protocol, "An address says its kind, and a key may have
+    /// more than one"), so the line names the node's next address.
     #[test]
     fn peer_shows_the_line_of_a_node_at_an_ipv6_address_as_it_reads_back() {
         for (address, written) in [("[2001:db8::7]:7710", "[2001:db8::7]:7710"), ("[fe80::1%3]:7710", "203.0.113.84:7710")] {

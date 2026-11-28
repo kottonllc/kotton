@@ -171,6 +171,11 @@ pub async fn load_nat_config_with(
         // recorded by its address alone; one that answers with a key it cannot
         // prove refuses — here, the daemon's construction, with the reason.
         RelayChoice::At(url) => {
+            // Held to an address of kind 1, as every relay named by a URL is, and refused by
+            // name otherwise, with nothing written.
+            crate::config::ops::named_by_a_relays_address(Some(&url)).map_err(|e| {
+                io::Error::other(format!("the relay stated for this daemon cannot be named: {e}"))
+            })?;
             nat.relay_key = crate::config::ops::learn_relay_key(&url).await.map_err(|e| {
                 io::Error::other(format!("the relay stated for this daemon cannot be named: {e}"))
             })?;

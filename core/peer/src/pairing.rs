@@ -1218,7 +1218,8 @@ impl Invite {
 
     /// The code a person is handed for this invite: the vault's `key`, the
     /// words, this relay by `relay_key` with its list of addresses — the list
-    /// of the one address its URL is, in the one writing (kotton-protocol, "An address says its kind, and a key may have more than one") — and the
+    /// of the one address its URL is, in the one writing (kotton-protocol, "An address says its
+    /// kind, and a key may have more than one") — and the
     /// relay's `invited` admission key when the minting node holds one to hand
     /// on — what the admitting device presents on the ceremony's dial, at a
     /// relay whose rule refuses a stranger.

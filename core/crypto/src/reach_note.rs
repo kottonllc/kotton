@@ -271,7 +271,8 @@ fn signed_bytes(note: &ReachNote) -> Vec<u8> {
             None => out.push(0),
         }
         // The list as it is written: its count, and each address with its kind and its
-        // length, the bytes of kinds this build cannot read included (kotton-protocol, "An address says its kind, and a key may have more than one").
+        // length, the bytes of kinds this build cannot read included (kotton-protocol, "An address
+        // says its kind, and a key may have more than one").
         frame(&mut out, r.addresses.as_bytes());
         // Written only when present, after a byte no relay's first byte can
         // be (a relay starts with 0 or 1, and the device count's first byte is
@@ -375,7 +376,8 @@ mod tests {
         assert!(verify(&added, &pubkey(1), DID, NOW).is_err());
 
         // The bytes a keyless note signs: the key's frame is absent, and the
-        // relay's frame holds its list of addresses as written (kotton-protocol, "An address says its kind, and a key may have more than one").
+        // relay's frame holds its list of addresses as written (kotton-protocol, "An address says
+        // its kind, and a key may have more than one").
         let list = kotton_schemas::address::AddressList::of_relay_url("https://relay.one").unwrap();
         let mut before = REACH_NOTE_DOMAIN.to_vec();
         before.extend_from_slice(&(DID.len() as u32).to_be_bytes());
@@ -563,7 +565,8 @@ mod tests {
 
     /// **A note that holds an entry whose list is no list still verifies**, is handed on as
     /// written, and keeps its other entries: the entry is refused by its readers, whole, and
-    /// the rest of the note stands (kotton-protocol, "An address says its kind, and a key may have more than one").
+    /// the rest of the note stands (kotton-protocol, "An address says its kind, and a key may have
+    /// more than one").
     #[test]
     fn a_note_whose_entry_is_no_list_verifies_and_keeps_its_other_entries() {
         use kotton_schemas::address::AddressList;
@@ -627,7 +630,8 @@ mod tests {
         assert!(serde_json::from_str::<ReachNote>(&text).is_err(), "its text is not read as a note");
     }
 
-    /// The committed golden encodings of a reach note's entries (`core/wire/vectors/address-v1.txt`):
+    /// The committed golden encodings of a reach note's entries
+    /// (`core/wire/vectors/address-v1.txt`):
     /// a note signed from a fixed seed over an entry of two addresses, and over an entry holding
     /// addresses of kinds not known, one of length 0, signs the committed bytes, and its signature
     /// is the committed one; the note is read back and written again as the same bytes, and it

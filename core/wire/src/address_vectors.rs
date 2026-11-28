@@ -117,6 +117,40 @@ fn refusals() -> Vec<(&'static str, Vec<u8>, NoList)> {
             raw_list(1, &[raw_address(1, &[])]),
             not("has no bytes"),
         ),
+        (
+            "no_list_kind_1_name_whose_last_label_reads_as_a_number",
+            raw_list(1, &[raw_address(1, &relay_body(3, 443, b"relay.0x1f"))]),
+            not("names a host outside the alphabet"),
+        ),
+        (
+            "no_list_kind_1_neither_plain_nor_tls",
+            raw_list(1, &[raw_address(1, &{
+                let mut b = relay_body(1, 443, &[203, 0, 113, 9]);
+                b[0] = 2;
+                b
+            })]),
+            not("says neither plain nor TLS"),
+        ),
+        (
+            "no_list_kind_1_form_that_is_none",
+            raw_list(1, &[raw_address(1, &relay_body(4, 443, &[203, 0, 113, 9]))]),
+            not("says a form of host that is none"),
+        ),
+        (
+            "no_list_kind_1_ipv4_not_of_4_bytes",
+            raw_list(1, &[raw_address(1, &relay_body(1, 443, &[203, 0, 113]))]),
+            not("says IPv4 and is not 4 bytes of host"),
+        ),
+        (
+            "no_list_kind_2_of_no_length",
+            raw_list(1, &[raw_address(2, &[])]),
+            NoList::NotWritten { kind: 2, why: "is too short for its form and its port" },
+        ),
+        (
+            "no_list_kind_2_ipv4_mapped",
+            raw_list(1, &[raw_address(2, &relay_body(2, 7710, &Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped().octets())[1..])]),
+            NoList::NotWritten { kind: 2, why: "is an IPv4-mapped IPv6 address, a second spelling of an IPv4 address" },
+        ),
     ]
 }
 
@@ -135,6 +169,8 @@ fn made() -> Vec<(String, String)> {
         ("address_kind_1_ipv6".into(), hex(&relay_v6.to_bytes())),
         ("address_kind_1_name".into(), hex(&relay_name.to_bytes())),
         ("address_kind_2_ipv4".into(), hex(&vault_v4.to_bytes())),
+        ("address_kind_2_ipv6".into(), hex(&Address::Vault { host: v6(), port: 7710 }.to_bytes())),
+        ("address_kind_2_name".into(), hex(&Address::Vault { host: name(), port: 7710 }.to_bytes())),
         ("address_kind_not_known".into(), hex(&unknown.to_bytes())),
         ("address_kind_not_known_of_no_length".into(), hex(&unknown_empty.to_bytes())),
         ("list_of_two".into(), list_two.to_hex()),
@@ -201,7 +237,14 @@ fn a_notes_entry_is_signed_as_its_list_is_written_and_one_byte_changed_is_refuse
 
 #[test]
 fn each_address_of_a_kind_this_build_knows_is_read_back_byte_for_byte() {
-    for name in ["address_kind_1_ipv4", "address_kind_1_ipv6", "address_kind_1_name", "address_kind_2_ipv4"] {
+    for name in [
+        "address_kind_1_ipv4",
+        "address_kind_1_ipv6",
+        "address_kind_1_name",
+        "address_kind_2_ipv4",
+        "address_kind_2_ipv6",
+        "address_kind_2_name",
+    ] {
         let one = AddressList::from_hex(&format!("01{}", vector_hex(name))).expect("hex");
         let read = one.read().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(read.len(), 1);

@@ -29,8 +29,8 @@
 //! the first address of kind 1 in its list (the first a device reaches a relay
 //! at), unless the person names another of them with `--relay`, which must be
 //! one `host relay status` shows: the same flag and the same value as `contact
-//! join --relay`, as kotton-protocol's command line names it. A list with none of kind 1 is said by name. A
-//! device that stands at no relay shows none.
+//! join --relay`, as kotton-protocol's command line names it. A list with none of
+//! kind 1 is said by name. A device that stands at no relay shows none.
 
 use clap::Subcommand;
 use kotton::KottonClient;

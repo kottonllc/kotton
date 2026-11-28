@@ -432,7 +432,8 @@ pub fn recovery_card(
 
 /// The vault's line for a node that keeps a copy, and the address in it:
 /// `kotton-instance:vault:<its key>@<its address>`, the address of kind 2 in the one
-/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), printed by the one printer
+/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), printed
+/// by the one printer
 /// ([`kotton_wire::line::InstanceLine::to_text`]) and read back by the one parser
 /// `enrol` reads lines with. The key is the one the node presents and was paired
 /// under, the address the first one recorded for it that an address can be: an IPv6
