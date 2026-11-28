@@ -1472,7 +1472,7 @@ Start pairing: print a code to read to the other person, then wait
 * `--wait <WAIT>` — How long to wait for them, in seconds
 
   Default value: `180`
-* `--relay <RELAY>` — Which of your relay's addresses to show beside the code, as `host relay status` shows it. Defaults to the first of its list
+* `--relay <RELAY>` — Which of your relay's addresses to show beside the code, as `host relay status` shows it. Defaults to the first of its list that a device reaches a relay at
 
 
 

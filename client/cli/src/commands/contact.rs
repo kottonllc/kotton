@@ -26,9 +26,11 @@
 //!
 //! **`pair` shows one address beside the code** (kotton-protocol, "An address says its
 //! kind, and a key may have more than one"): of the relay this device stands at,
-//! the first address of its list as written, unless the person names another of
-//! them with `--relay`, which must be one `host relay status` shows. A device
-//! that stands at no relay shows none.
+//! the first address of kind 1 in its list (the first a device reaches a relay
+//! at), unless the person names another of them with `--relay`, which must be
+//! one `host relay status` shows: the same flag and the same value as `contact
+//! join --relay`, as kotton-protocol's command line names it. A list with none of kind 1 is said by name. A
+//! device that stands at no relay shows none.
 
 use clap::Subcommand;
 use kotton::KottonClient;
@@ -49,7 +51,7 @@ pub enum ContactCommand {
         #[arg(long, default_value_t = 180)]
         wait: u64,
         /// Which of your relay's addresses to show beside the code, as `host relay status`
-        /// shows it. Defaults to the first of its list.
+        /// shows it. Defaults to the first of its list that a device reaches a relay at.
         #[arg(long)]
         relay: Option<String>,
     },
@@ -280,22 +282,36 @@ fn list_line(did: &str, label: Option<&str>) -> String {
 }
 
 /// The address `pair` shows beside the code, of `addresses` — the relay's list as
-/// `host relay status` shows it, in its order: the one `named`, which must be one of them,
-/// or else the first as written. `None` where this device stands at no relay.
+/// `host relay status` shows it, in its order: the one `named`, which must be one of its
+/// addresses of kind 1, or else the first of kind 1, the first a device reaches a relay at.
+/// `None` where this device stands at no relay; refused, by name, where its list holds no
+/// address of kind 1.
 fn shown_address(addresses: &[String], named: Option<&str>) -> Result<Option<String>, String> {
-    let Some(named) = named else {
-        return Ok(addresses.first().cloned());
-    };
-    let same = |a: &str| a == named.trim() || kotton_schemas::membership::same_relay_address(a, named);
-    match addresses.iter().find(|a| same(a)) {
-        Some(a) => Ok(Some(a.clone())),
-        None if addresses.is_empty() => {
-            Err("this device stands at no relay, so it has no address to show beside the code".to_string())
-        }
-        None => Err(format!(
-            "`{named}` is not one of the addresses of the relay this device stands at, so nothing was started: \
-             it is reached at {}",
+    // The addresses a device reaches a relay at: those of kind 1, in the list's order.
+    let reached: Vec<&String> =
+        addresses.iter().filter(|a| kotton_schemas::address::Address::relay_from_url(a).is_ok()).collect();
+    if addresses.is_empty() {
+        return match named {
+            None => Ok(None),
+            Some(_) => Err("this device stands at no relay, so it has no address to show beside the code".to_string()),
+        };
+    }
+    if reached.is_empty() {
+        return Err(format!(
+            "the relay this device stands at names no address a device reaches a relay at (kind 1), so there is \
+             none to show beside the code and nothing was started: its addresses are {}",
             addresses.join(", ")
+        ));
+    }
+    let Some(named) = named else {
+        return Ok(Some(reached[0].clone()));
+    };
+    match reached.iter().find(|a| kotton_schemas::membership::same_relay_address(a, named)) {
+        Some(a) => Ok(Some((*a).clone())),
+        None => Err(format!(
+            "`{named}` is not one of the addresses the relay this device stands at is reached at, so nothing was \
+             started: it is reached at {}",
+            reached.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
         )),
     }
 }
@@ -324,16 +340,30 @@ fn ask(prompt: &str) -> io::Result<bool> {
 mod tests {
     use super::{address_line, compare_line, contact_did, list_line, paired_line, shown_address, Named};
 
-    /// **`pair` shows the first address of the relay's list as written, unless the person
-    /// names another of them** (kotton-protocol, "An address says its kind, and a key may have more than one"); one that is none of them is refused, naming them.
+    /// **`pair` shows the first address of kind 1 in the relay's list, the first a device
+    /// reaches a relay at, unless the person names another of them** (kotton-protocol, "An
+    /// address says its kind, and a key may have more than one"); one that is none of them is
+    /// refused, naming them, and a list with no address of kind 1 is said by name.
     #[test]
-    fn pair_shows_the_first_address_of_the_list_unless_the_person_names_another() {
-        let list = vec!["http://203.0.113.9:7700".to_string(), "https://relay.example:443".to_string()];
+    fn pair_shows_the_first_address_of_kind_1_unless_the_person_names_another() {
+        let list = vec![
+            "http://203.0.113.9:7700".to_string(),
+            "https://relay.example:443".to_string(),
+            "203.0.113.9:7710".to_string(),
+            "kind 9, 3 bytes".to_string(),
+        ];
         assert_eq!(shown_address(&list, None), Ok(Some(list[0].clone())));
         assert_eq!(shown_address(&list, Some("https://relay.example:443")), Ok(Some(list[1].clone())));
         assert_eq!(shown_address(&list, Some("https://relay.example")), Ok(Some(list[1].clone())), "the one address");
         let refused = shown_address(&list, Some("http://elsewhere.example:7700")).unwrap_err();
         assert!(refused.contains("http://203.0.113.9:7700, https://relay.example:443"), "{refused}");
+        assert!(shown_address(&list, Some("203.0.113.9:7710")).is_err(), "a vault's address is not one to show");
+        // A list whose first address as written is not of kind 1 shows the first that is.
+        let not_first = vec!["kind 0, 1 bytes".to_string(), "https://relay.example:443".to_string()];
+        assert_eq!(shown_address(&not_first, None), Ok(Some(not_first[1].clone())));
+        let none_of_kind_1 = vec!["203.0.113.9:7710".to_string(), "kind 9, 3 bytes".to_string()];
+        let said = shown_address(&none_of_kind_1, None).unwrap_err();
+        assert!(said.contains("names no address a device reaches a relay at (kind 1)"), "{said}");
         assert_eq!(shown_address(&[], None), Ok(None), "no relay, no address");
         assert!(shown_address(&[], Some("http://203.0.113.9:7700")).is_err());
         assert!(address_line(&list[0]).ends_with("    http://203.0.113.9:7700"));

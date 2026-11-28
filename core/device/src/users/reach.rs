@@ -316,6 +316,48 @@ mod tests {
         assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_url, alive, "nothing was written");
     }
 
+    /// **A relay named by a URL that is not an address of kind 1 is refused by name, and
+    /// nothing is written**: a device reaches a relay at an address of kind 1 and no other,
+    /// and its own note names the relay by that address's list.
+    #[tokio::test]
+    async fn a_relay_named_by_a_url_that_is_no_address_of_kind_1_is_refused_and_nothing_is_written() {
+        let db = device_config().await;
+        for typed in ["relay.example:7700", "http://relay.example:7700/path", "http://relay_example:7700", "ftp://r"] {
+            let said = ops::set_coord_url(&db, None, Some(typed), None).await.unwrap_err().to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
+            let said = ops::name_relay(&db, None, Some(typed)).await.unwrap_err().to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
+        }
+        assert_eq!(ops::relay_url(&db).await.unwrap(), None, "nothing was written");
+        ops::set_coord_url(&db, None, Some("http://relay.example:7700"), None).await.unwrap();
+        let nat = device_config_db::load_nat_config(&db).await.unwrap();
+        assert_eq!(nat.relay_list().unwrap().relay_urls().unwrap(), ["http://relay.example:7700"]);
+        ops::set_coord_url(&db, Some("http://relay.example:7700"), None, None).await.unwrap();
+        assert_eq!(ops::relay_url(&db).await.unwrap(), None, "clearing is not refused");
+    }
+
+    /// **The relay's status names each address of its list as its code wrote it**, one of a
+    /// kind not known as its kind and its length: what `relay status` prints.
+    #[tokio::test]
+    async fn the_relays_status_names_each_address_of_its_list_as_its_code_wrote_it() {
+        use kotton_schemas::address::{Address, AddressList};
+        let db = device_config().await;
+        let relay = SigningKey::from_bytes(&[1u8; 32]);
+        let alive = relay_proving(relay.clone()).await;
+        let list = AddressList::write(&[
+            Address::relay_from_url(&alive).unwrap(),
+            Address::relay_from_url("https://relay.example").unwrap(),
+            Address::Unknown { kind: 9, body: vec![1, 2, 3] },
+        ])
+        .unwrap();
+        ops::stand_at(&db, None, &list, relay.verifying_key().to_bytes()).await.unwrap();
+        let info = ops::coord_status(&db).await.unwrap();
+        assert_eq!(info.url.as_deref(), Some(alive.as_str()));
+        assert_eq!(info.addresses, [alive.clone(), "https://relay.example:443".to_string(), "kind 9, 3 bytes".to_string()]);
+        ops::set_coord_url(&db, Some(&alive), Some("http://relay.typed:7700"), None).await.unwrap();
+        assert_eq!(ops::coord_status(&db).await.unwrap().addresses, ["http://relay.typed:7700"], "a typed URL's one address");
+    }
+
     /// Clause 3: what every learning point does — ask the relay, record the key
     /// it proved beside the URL (`config relay set`, a relay paired by name, an
     /// invite's relay at `drive enrol` each call exactly these two). Leaving it

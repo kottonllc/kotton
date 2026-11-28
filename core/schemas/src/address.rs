@@ -60,8 +60,16 @@
 //! - **Two lists under one relay's key in one reach note**: the entry written later in the
 //!   note is the one used, and an entry that is no list shadows none
 //!   (`ReachNote::entries_at`).
-//! - **Which address `contact pair` shows**: the first of the list as written, or the one
-//!   `--relay <address>` names, which must be one of the list's.
+//! - **Which address `contact pair` shows**: the first of kind 1 in the list, the first a
+//!   device reaches a relay at, or the one `--relay <address>` names, which must be one of
+//!   those; a list with none of kind 1 is said by name. The flag is `contact pair --relay
+//!   <address>`, the same flag and the same value as `contact join --relay`, as kotton-protocol's
+//!   command line names it.
+//! - **A note's entry holds at most [`MAX_LIST_BYTES`]**, the longest bytes a list can be. A
+//!   longer one makes the note no note: it does not verify, and is neither kept nor handed on;
+//!   its text is not decoded. Within that length an entry that is no list is refused on its
+//!   own, and the note verifies and is handed on as written. A code whose list is longer is
+//!   refused whole, as one that is no list is.
 //! - **A reach note held from an earlier build**, whose entries carry no list, reads as one
 //!   whose entries are no list: it routes nowhere until the person's next note arrives.
 
@@ -487,11 +495,12 @@ impl AddressList {
     }
 
     /// The bytes `text` spells in hexadecimal, either case, as written and unchecked; `None`
-    /// where it is not hexadecimal.
+    /// where it is not hexadecimal, or where it spells more than [`MAX_LIST_BYTES`], the
+    /// longest a list can be. The length is read before anything is decoded.
     pub fn from_hex(text: &str) -> Option<Self> {
         let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
         let t = text.as_bytes();
-        if !t.len().is_multiple_of(2) {
+        if !t.len().is_multiple_of(2) || t.len() > 2 * MAX_LIST_BYTES {
             return None;
         }
         t.chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect::<Option<Vec<u8>>>().map(Self)
@@ -505,7 +514,8 @@ impl fmt::Debug for AddressList {
 }
 
 /// As its hexadecimal: written as it is held, and read as it was written, unchecked, so a note
-/// that carries a list another build wrote is kept and handed on as those bytes.
+/// that carries a list another build wrote is kept and handed on as those bytes. Bytes longer
+/// than [`MAX_LIST_BYTES`] are not read: what holds them is refused whole.
 impl Serialize for AddressList {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_hex())
@@ -515,7 +525,11 @@ impl Serialize for AddressList {
 impl<'de> Deserialize<'de> for AddressList {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
-        Self::from_hex(&text).ok_or_else(|| serde::de::Error::custom("a list of addresses is hexadecimal"))
+        Self::from_hex(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "a list of addresses is hexadecimal of at most {MAX_LIST_BYTES} bytes, the longest a list can be"
+            ))
+        })
     }
 }
 

@@ -73,23 +73,7 @@ impl Command for RelayCommand {
                     .node_rendezvous_status()
                     .await
                     .map_err(|e| anyhow::anyhow!("relay: {e}"))?;
-                let url = info
-                    .url
-                    .unwrap_or_else(|| "(none — direct connections only)".to_string());
-                let reach = match info.server_reachable {
-                    Some(true) => "reachable",
-                    Some(false) => "unreachable",
-                    None => "not yet contacted",
-                };
-                // Each address of the relay's list, as its code wrote it; one of a kind
-                // this build does not know as its kind and its length (kotton-protocol, "An address says its kind, and a key may have more than one").
-                let addresses = info.addresses.into_iter().map(|a| ("address".to_string(), a));
-                Ok(CommandOutput::shapes(vec![Out::Record(
-                    std::iter::once(("relay".to_string(), url))
-                        .chain(addresses)
-                        .chain(std::iter::once(("status".to_string(), reach.to_string())))
-                        .collect(),
-                )]))
+                Ok(CommandOutput::shapes(vec![status_record(info)]))
             }
 
             // `relay set <code>` — a relay's line or a relay's invite: stand
@@ -141,5 +125,59 @@ impl Command for RelayCommand {
                 None,
             )),
         }
+    }
+}
+
+/// What `relay status` prints: the relay this device dials, each address of its list as its
+/// code wrote it, an address of a kind this build does not know as its kind and its length
+/// (kotton-protocol, "An address says its kind, and a key may have more than one"), and
+/// whether it was reached.
+fn status_record(info: kotton_wire::rendezvous::RendezvousStatusInfo) -> Out {
+    let url = info.url.unwrap_or_else(|| "(none — direct connections only)".to_string());
+    let reach = match info.server_reachable {
+        Some(true) => "reachable",
+        Some(false) => "unreachable",
+        None => "not yet contacted",
+    };
+    let addresses = info.addresses.into_iter().map(|a| ("address".to_string(), a));
+    Out::Record(
+        std::iter::once(("relay".to_string(), url))
+            .chain(addresses)
+            .chain(std::iter::once(("status".to_string(), reach.to_string())))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_record;
+    use crate::out::{render_shape, Out};
+
+    /// **`relay status` shows each address of the relay's list, one of a kind not known as its
+    /// kind and its length**, in the order the list is written, from the answer
+    /// `coord_status` gives for a stored list (held by kotton-device's
+    /// `the_relays_status_names_each_address_of_its_list_as_its_code_wrote_it`).
+    #[test]
+    fn relay_status_shows_each_address_and_one_of_a_kind_not_known_as_its_kind_and_length() {
+        use kotton_wire::address::{Address, AddressList};
+        let list = AddressList::write(&[
+            Address::relay_from_url("http://203.0.113.9:7700").unwrap(),
+            Address::relay_from_url("https://relay.example").unwrap(),
+            Address::Unknown { kind: 9, body: vec![1, 2, 3] },
+        ])
+        .unwrap();
+        let info = kotton_wire::rendezvous::RendezvousStatusInfo {
+            url: Some("http://203.0.113.9:7700".into()),
+            addresses: list.texts().unwrap(),
+            last_push: None,
+            last_lookup: None,
+            server_reachable: None,
+        };
+        let Out::Record(pairs) = status_record(info) else { panic!("relay status is a record") };
+        let addresses: Vec<&str> = pairs.iter().filter(|(k, _)| k == "address").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(addresses, ["http://203.0.113.9:7700", "https://relay.example:443", "kind 9, 3 bytes"]);
+        assert_eq!(pairs[0], ("relay".to_string(), "http://203.0.113.9:7700".to_string()));
+        let shown = render_shape(&Out::Record(pairs));
+        assert!(shown.contains("kind 9, 3 bytes") && shown.contains("https://relay.example:443"), "{shown}");
     }
 }

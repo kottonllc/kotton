@@ -177,9 +177,17 @@ pub fn verify(note: &ReachNote, signer: &[u8; 32], did: &str, now: u64) -> Resul
     if note.devices.len() > MAX_DEVICES {
         return Err(format!("a reach note lists at most {MAX_DEVICES} devices"));
     }
-    // An entry's list of addresses is not checked here: an entry whose list is no list is
-    // refused whole by every reader of it (`ReachNote::entries_at`), and the note that holds
-    // it still verifies, is handed on as written and keeps its other entries (kotton-protocol, "An address says its kind, and a key may have more than one").
+    // An entry holds at most the longest bytes a list can be; a longer one makes the note no
+    // note. Within that length an entry's list is not checked here: an entry whose list is no
+    // list is refused whole by every reader of it (`ReachNote::entries_at`), and the note that
+    // holds it still verifies, is handed on as written and keeps its other entries
+    // (kotton-protocol, "An address says its kind, and a key may have more than one").
+    if note.relays.iter().any(|r| r.addresses.as_bytes().len() > kotton_schemas::address::MAX_LIST_BYTES) {
+        return Err(format!(
+            "a reach note's entry for a relay holds at most {} bytes of addresses, the longest a list can be",
+            kotton_schemas::address::MAX_LIST_BYTES
+        ));
+    }
     for r in &note.relays {
         if let Some(k) = &r.key {
             if !is_hex_key(k) {
@@ -595,5 +603,64 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         bent.relays[0].addresses = AddressList::written(bytes);
         assert!(verify(&bent, &pubkey(1), DID, NOW).is_err());
+    }
+
+    /// **A note's entry holds at most the longest bytes a list can be**: one byte longer makes
+    /// the note no note, refused whole whether it is read from its text or checked as held;
+    /// at exactly that length an entry that is no list is refused on its own, and the note
+    /// verifies, keeps its other entries and is handed on as written.
+    #[test]
+    fn an_entry_longer_than_any_list_makes_the_note_no_note_and_one_at_the_bound_does_not() {
+        use kotton_schemas::address::{AddressList, MAX_LIST_BYTES};
+        let at = |len: usize| RelayRef { key: None, addresses: AddressList::written(vec![0; len]), admit: None };
+        let longest = sign(DID, vec![at(MAX_LIST_BYTES), relay("https://relay.one:443")], vec![], 7, NOW + 60, &key(1));
+        assert_eq!(verify(&longest, &pubkey(1), DID, NOW), Ok(()));
+        assert_eq!(longest.relays_at(NOW), vec!["https://relay.one:443"], "the other entry stands");
+        let handed: ReachNote = serde_json::from_str(&serde_json::to_string(&longest).unwrap()).unwrap();
+        assert_eq!(handed, longest, "handed on as written");
+
+        let over = sign(DID, vec![at(MAX_LIST_BYTES + 1), relay("https://relay.one:443")], vec![], 7, NOW + 60, &key(1));
+        let why = verify(&over, &pubkey(1), DID, NOW).unwrap_err();
+        assert!(why.contains("the longest a list can be"), "{why}");
+        assert!(accept(None, &over, &pubkey(1), DID, NOW).is_err(), "not kept");
+        let text = serde_json::to_string(&over).unwrap();
+        assert!(serde_json::from_str::<ReachNote>(&text).is_err(), "its text is not read as a note");
+    }
+
+    /// The committed golden encodings of a reach note's entries (`core/wire/vectors/address-v1.txt`):
+    /// a note signed from a fixed seed over an entry of two addresses, and over an entry holding
+    /// addresses of kinds not known, one of length 0, signs the committed bytes, and its signature
+    /// is the committed one; the note is read back and written again as the same bytes, and it
+    /// still verifies.
+    #[test]
+    fn the_committed_note_entry_vectors_are_what_signing_makes() {
+        let vectors: std::collections::BTreeMap<&str, &str> = include_str!("../../wire/vectors/address-v1.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter_map(|l| l.split_once(" = "))
+            .collect();
+        let signer = SigningKey::from_bytes(&[0x11; 32]);
+        let mut made = vec![("note_signer_ed25519_public".to_string(), hex::encode(signer.verifying_key().to_bytes()))];
+        for (name, list) in [("note_entry_of_two", "list_of_two"), ("note_entry_with_kinds_not_known", "list_with_kinds_not_known")] {
+            let addresses = AddressList::from_hex(vectors[list]).expect("the committed list");
+            let note = sign(
+                "did:kel:Evector",
+                vec![RelayRef { key: None, addresses: addresses.clone(), admit: None }],
+                vec![],
+                1,
+                1_800_000_060,
+                &signer,
+            );
+            assert_eq!(verify(&note, &signer.verifying_key().to_bytes(), "did:kel:Evector", 1_800_000_000), Ok(()));
+            let again: ReachNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+            assert_eq!(again.relays[0].addresses.as_bytes(), addresses.as_bytes(), "{name}: written back as the same bytes");
+            assert_eq!(signed_bytes(&again), signed_bytes(&note));
+            made.push((format!("{name}_signed_bytes"), hex::encode(signed_bytes(&note))));
+            made.push((format!("{name}_signature"), note.sig.clone()));
+        }
+        let printed: String = made.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        for (k, v) in &made {
+            assert_eq!(vectors.get(k.as_str()), Some(&v.as_str()), "address-v1.txt differs from what is made:\n{printed}");
+        }
     }
 }

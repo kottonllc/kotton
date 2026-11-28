@@ -3772,6 +3772,7 @@ dependencies = [
  "chrono",
  "hex",
  "icu_properties",
+ "kotton-ed25519",
  "kotton-pair",
  "kotton-schemas",
  "serde",

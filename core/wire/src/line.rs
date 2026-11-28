@@ -214,7 +214,12 @@ fn key32(text: &str) -> Option<[u8; 32]> {
 /// names it in the refusal. A code whose list is no list is refused whole.
 fn list(text: &str, what: &str) -> Result<AddressList, String> {
     let list = AddressList::from_hex(text)
-        .ok_or_else(|| format!("{what} are written in hexadecimal, and these are not — was the code cut short?"))?;
+        .ok_or_else(|| {
+            format!(
+                "{what} are written in hexadecimal of at most {} bytes, and these are not — was the code cut short?",
+                crate::address::MAX_LIST_BYTES
+            )
+        })?;
     list.read().map_err(|e| format!("this code is refused, whole: {e}"))?;
     Ok(list)
 }

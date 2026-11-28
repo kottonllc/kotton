@@ -4,7 +4,7 @@
 //! is made here from fixed values, and the file is what is made, byte for byte. Each list that
 //! is no list is read and refused for the reason its name gives.
 
-use crate::address::{Address, AddressList, Host, NoList, MAX_BODY};
+use crate::address::{Address, AddressList, Host, NoList, MAX_BODY, MAX_LIST_BYTES};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const VECTORS: &str = include_str!("../vectors/address-v1.txt");
@@ -141,14 +141,62 @@ fn made() -> Vec<(String, String)> {
         ("list_with_kinds_not_known".into(), list_kept.to_hex()),
     ];
     made.extend(refusals().into_iter().map(|(n, b, _)| (n.to_string(), hex(&b))));
+    made.push(("no_note_entry_longer_than_any_list".into(), hex(&[0; MAX_LIST_BYTES + 1])));
     made
+}
+
+/// The bytes a committed vector spells, read without the bound a list's text is read under.
+fn raw_vector(name: &str) -> Vec<u8> {
+    let hex = vector_hex(name);
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex")).collect()
 }
 
 #[test]
 fn the_committed_address_vectors_are_what_the_encoding_makes() {
     let made = made();
     let printed: String = made.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
-    assert_eq!(vectors(), made, "vectors/address-v1.txt differs from what is made:\n{printed}");
+    // The `note_*` entries are signed, and made by kotton-crypto, which holds them too.
+    let committed: Vec<(String, String)> = vectors().into_iter().filter(|(k, _)| !k.starts_with("note_")).collect();
+    assert_eq!(committed, made, "vectors/address-v1.txt differs from what is made:\n{printed}");
+}
+
+/// **An entry longer than any list is not decoded**: its text is refused before it is read, so
+/// what holds it is no note, and bytes that long are no list either way.
+#[test]
+fn bytes_longer_than_any_list_are_not_read_as_a_list() {
+    let bytes = raw_vector("no_note_entry_longer_than_any_list");
+    assert_eq!(bytes.len(), MAX_LIST_BYTES + 1);
+    assert_eq!(AddressList::from_hex(&vector_hex("no_note_entry_longer_than_any_list")), None);
+    assert!(serde_json::from_value::<AddressList>(serde_json::json!(vector_hex("no_note_entry_longer_than_any_list"))).is_err());
+    assert!(AddressList::written(bytes).read().is_err());
+    let longest = hex(&[0; MAX_LIST_BYTES]);
+    assert!(AddressList::from_hex(&longest).is_some(), "the longest a list can be is read, and checked");
+}
+
+/// **A reach note's entry, signed as written** (kotton-protocol, "An address says its kind,
+/// and a key may have more than one"): the committed signature verifies over the committed
+/// signed bytes under the committed key; those bytes hold the entry's list framed as it is
+/// written, the bytes of kinds not known and the one of length 0 included; and a change of any
+/// one byte of them is refused.
+#[test]
+fn a_notes_entry_is_signed_as_its_list_is_written_and_one_byte_changed_is_refused() {
+    let key: [u8; 32] = raw_vector("note_signer_ed25519_public").try_into().expect("32 bytes");
+    let key = kotton_ed25519::VerifyingKey::from_bytes(&key).expect("a key");
+    for (name, list) in [("note_entry_of_two", "list_of_two"), ("note_entry_with_kinds_not_known", "list_with_kinds_not_known")] {
+        let signed = raw_vector(&format!("{name}_signed_bytes"));
+        let sig: [u8; 64] = raw_vector(&format!("{name}_signature")).try_into().expect("64 bytes");
+        let sig = kotton_ed25519::Signature::from_bytes(&sig);
+        assert_eq!(key.verify(&signed, &sig), Ok(()), "{name}");
+        let list = raw_vector(list);
+        let mut framed = (list.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&list);
+        assert!(signed.windows(framed.len()).any(|w| w == framed.as_slice()), "{name}: the list is signed as written");
+        for i in 0..signed.len() {
+            let mut bent = signed.clone();
+            bent[i] ^= 1;
+            assert!(key.verify(&bent, &sig).is_err(), "{name}: byte {i} changed still verifies");
+        }
+    }
 }
 
 #[test]

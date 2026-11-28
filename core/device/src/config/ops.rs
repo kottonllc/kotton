@@ -90,6 +90,22 @@ pub async fn set_coord_url(
     write_relay(db, leaving, same, url, key, None).await
 }
 
+/// Refuse, by name, a relay named by a URL that is not an address of kind 1: a device
+/// reaches a relay at nothing else, and its own note names the relay by that address's list
+/// (kotton-protocol, "An address says its kind, and a key may have more than one"). `None`
+/// or empty is no relay, and is not refused.
+fn named_by_a_relays_address(url: Option<&str>) -> io::Result<()> {
+    match url.map(str::trim).filter(|u| !u.is_empty()) {
+        None => Ok(()),
+        Some(u) => kotton_schemas::address::Address::relay_from_url(u).map(|_| ()).map_err(|why| {
+            io::Error::other(format!(
+                "{why}, so it is not an address a device reaches a relay at and nothing changed — a relay is named \
+                 `http://<host>:<port>` or `https://<host>:<port>`"
+            ))
+        }),
+    }
+}
+
 /// Whether `url` names the relay being left — the one comparison a relay's
 /// naming makes. It decides both the forwarding slot and whether the key
 /// recorded for that relay is expected: re-stating a recorded relay is not first sight.
@@ -105,6 +121,13 @@ async fn write_relay(
     key: Option<&str>,
     addresses: Option<&kotton_schemas::address::AddressList>,
 ) -> io::Result<()> {
+    // A relay named by a URL is stored only where the URL is an address of kind 1, whose
+    // list is that one address: a device reaches a relay at nothing else, and its own note
+    // names the relay by that list (kotton-protocol, "An address says its kind, and a key
+    // may have more than one").
+    if addresses.is_none() {
+        named_by_a_relays_address(url)?;
+    }
     let recorded = device_config_db::get_key(db, RELAY_KEY_KEY).await?;
     let recorded_list = device_config_db::get_key(db, RELAY_ADDRESSES_KEY).await?;
     if let (Some(prev), false) = (leaving, same) {
@@ -154,6 +177,7 @@ pub async fn name_relay(
     leaving: Option<&str>,
     url: Option<&str>,
 ) -> io::Result<Option<String>> {
+    named_by_a_relays_address(url)?;
     let leaving = leaving.filter(|u| !u.is_empty());
     let same = restates(leaving, url);
     let key = match url.map(str::trim).filter(|u| !u.is_empty()) {
