@@ -54,6 +54,16 @@
 //!   none of them.
 //! - **A list this build writes** is sorted and an address given twice is written once
 //!   ([`AddressList::write`]).
+//! - **An IPv6 address with a zone** is no address: a zone is the recording machine's own.
+//!   Where a vault's line is written from addresses a device recorded, one with a zone is
+//!   passed over for the next.
+//! - **Two lists under one relay's key in one reach note**: the entry written later in the
+//!   note is the one used, and an entry that is no list shadows none
+//!   (`ReachNote::entries_at`).
+//! - **Which address `contact pair` shows**: the first of the list as written, or the one
+//!   `--relay <address>` names, which must be one of the list's.
+//! - **A reach note held from an earlier build**, whose entries carry no list, reads as one
+//!   whose entries are no list: it routes nowhere until the person's next note arrives.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
