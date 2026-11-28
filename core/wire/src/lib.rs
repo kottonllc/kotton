@@ -50,8 +50,7 @@ macro_rules! variant_names {
 }
 
 /// kotton-protocol's addresses and their lists: the encoding is `kotton-schemas`', since a reach
-/// note's
-/// entry holds one, and its golden encodings are this crate's (`vectors/address-v1.txt`).
+/// note's entry holds one, and its golden encodings are this crate's (`vectors/address-v1.txt`).
 pub use kotton_schemas::address;
 #[cfg(test)]
 mod address_vectors;

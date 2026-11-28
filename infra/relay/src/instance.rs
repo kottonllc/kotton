@@ -155,7 +155,7 @@ pub fn line(key: &RelayKey, advertise: &str) -> anyhow::Result<InstanceLine> {
 
 fn line_at(advertise: &str, key: [u8; 32]) -> anyhow::Result<InstanceLine> {
     InstanceLine::new(OperatedService::Relay, advertise, key).map_err(|why| {
-        anyhow::anyhow!("the address this relay announces cannot be written on its line, so nothing was created: {why}")
+        anyhow::anyhow!("the address this relay announces cannot be written on its line: {why}")
     })
 }
 
@@ -169,7 +169,7 @@ pub fn create(dir: &Path, operator_hex: &str, advertise: &str) -> anyhow::Result
     );
     // 0. The address it announces is one a line can name, before anything is taken or written:
     //    a refusal leaves nothing created.
-    line_at(advertise, [0; 32])?;
+    line_at(advertise, [0; 32]).map_err(|why| anyhow::anyhow!("nothing was created: {why}"))?;
     // 1. The state's exclusive lock, held to the end of this function.
     let _held = StateLock::take(dir)?;
     // 2. Whether a relay is here, read from the state.

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An address says its kind, and a key's addresses are a list (kotton-protocol, *A device connects
-//! to
-//! the relay it stands at, and to nothing else beyond its own network*: "An address says its
+//! to the relay it stands at, and to nothing else beyond its own network*: "An address says its
 //! kind, and a key may have more than one").
 //!
 //! Every address this protocol writes for a machine to read is written one way: one byte of

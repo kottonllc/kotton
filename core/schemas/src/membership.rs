@@ -371,10 +371,9 @@ pub struct RelayRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Where the relay is reached: its list of addresses, **as written** (kotton-protocol, "An
-    /// address
-    /// says its kind, and a key may have more than one"). A locator, not a trust anchor. Kept
-    /// and handed on as these bytes, the bytes of kinds this build cannot read included; an
-    /// entry whose list is no list is passed over by every reader and kept
+    /// address says its kind, and a key may have more than one"). A locator, not a trust
+    /// anchor. Kept and handed on as these bytes, the bytes of kinds this build cannot read
+    /// included; an entry whose list is no list is passed over by every reader and kept
     /// ([`ReachNote::relays_at`]), and the note that holds it still verifies.
     #[serde(default)]
     pub addresses: crate::address::AddressList,
