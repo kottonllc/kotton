@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "The handshake every connection begins with: Noise XK over keys handed in in Montgomery form, as pure mechanism"
+description = "The handshake every connection begins with, Noise XK, and the relay's channel, Noise NX, over keys handed in in Montgomery form, as pure mechanism"
 
 [dependencies]
 kotton-wire = { path = "../wire" }
@@ -29,6 +29,10 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 kotton-crypto = { path = "../crypto" }
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }
+# The relay's channel's tests: a stand's signature is checked by the tree's one strict check,
+# and its tag is HMAC-SHA256, as the relay will check both.
+kotton-ed25519 = { path = "../ed25519" }
+hmac = "0.12"
 
 [lints]
 workspace = true

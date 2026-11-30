@@ -72,6 +72,10 @@ mod recorded_surface;
 /// reader; kotton-wire's tests only (xtask's `wire-check` has its own twin rule).
 #[cfg(test)]
 mod recorded_twin;
+pub mod relay;
+/// The relay's asks and answers held to their golden encodings, `vectors/relay-ask-v1.txt`.
+#[cfg(test)]
+mod relay_vectors;
 pub mod remote;
 pub mod rendezvous;
 pub mod runner;

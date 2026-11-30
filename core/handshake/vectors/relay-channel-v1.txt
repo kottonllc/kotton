@@ -1,0 +1,40 @@
+# kotton-handshake, the relay's channel, version 1: Noise_NX_25519_ChaChaPoly_SHA256
+# (kotton-protocol, *A device connects to the relay it stands at, and to nothing else beyond its
+# own network*: "A relay answers every ask under its key").
+# The caller has no static key. The relay's static key is the Montgomery form of its Ed25519
+# key, from the seed by kotton-crypto's conversion. The prologue is `kotton-relay-` and the
+# version byte. The fresh values are fixed: the caller's 33…33 and the relay's 44…44. These are
+# the fixed values of the seal of an open, so one channel serves both files.
+# `channel_first` is the version byte and the first frame; every frame is its two-byte length,
+# most significant first, then its bytes. `channel_second` is the second message's frame: the
+# relay's fresh value, its key sealed with a tag, and the payload sealed with a tag, 97 bytes;
+# `channel_second_payload` is that payload, the highest version the relay speaks.
+# `channel_hash` is Noise's `h` once the second message is read, which every ask is made over.
+# `ask_stand` is the caller's one ask, sealed: a stand (kotton-wire's `relay-ask-v1.txt` gives its
+# layout) by the door whose label is the Ed25519 key of `stand_label_ed25519_seed`, signed over
+# `kotton-relay-stand`, this channel's hash and the label, with a tag, HMAC-SHA256 under
+# `stand_admission_key` over `kotton-relay-stand-tag`, this channel's hash and the label; not for
+# strangers, 16 places. `answer_stands` is the relay's one answer, sealed: the holder stands.
+# Every value is hex but the protocol's name. Held by
+# `the_committed_channel_vectors_are_what_the_channel_makes`.
+version = 01
+channel_protocol = Noise_NX_25519_ChaChaPoly_SHA256
+channel_prologue = 6b6f74746f6e2d72656c61792d01
+relay_ed25519_seed = 2222222222222222222222222222222222222222222222222222222222222222
+relay_ed25519_public = a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0
+relay_static_private = 68c3eb1cd6dbdd0037d503e6655229500a83f464be62ca753bff884c43788778
+relay_static_public = 9d8d78b9c9e6661e552f2f1af02095ee2f8743fa2e6183f41bb7077ef51b5379
+caller_fresh_private = 3333333333333333333333333333333333333333333333333333333333333333
+caller_fresh_public = 7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14
+relay_fresh_private = 4444444444444444444444444444444444444444444444444444444444444444
+relay_fresh_public = ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b
+channel_first = 0100207b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14
+channel_second = 0061ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bfd08a1c7174c46e62a7c460319f1c3afb38f000551b8adf7e8709dbfb6444d87e148ca11336038fefb1da2ef6066fe18f1298f7103ffab972b2efe1c7c01d78075
+channel_second_payload = 01
+channel_hash = 887c1d69f83ec4cb6647e2ed73943a04552d8eee89193da24b3c30183f7ba577
+stand_label_ed25519_seed = 6666666666666666666666666666666666666666666666666666666666666666
+stand_admission_key = 7777777777777777777777777777777777777777777777777777777777777777
+ask_stand_plaintext = 0134b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746000010d6ff7fb85f7a134ba5f327afc1c92ecde843117e5c3efae5fc4598ba945c48de07e754e4897a2047ad37c6d29d01ee82335532671fd60018e945b2168fcbc10f016bf6c473605869aa8d2b498e613c3f1a41e4c67846393a5d938a77140abb6185
+ask_stand = 00956ead986d85d47e7f333f6f157abf8036b09ce5f4ab004550004ebf260fe963f2e3e1dfbd332943e295590e88b13e0147e32eddbaa58d1d6f1bc3c8c630890e17a1b26cc66661141ef8bf215e398d86fa1b21b63e4b361c33bcd05e4761e1a8915cdd98d7e9bca9913fb115fbd9872ba0c6e7bba7ed3c1b07e28a0f4732842090a42c5491976f31b4acfe721f429e8deed5b5f5ce01
+answer_stands_plaintext = 01
+answer_stands = 0011277b9e189983c1a2916969dc7fd1820c80

@@ -8,19 +8,19 @@ use rand::rngs::OsRng;
 
 const VECTORS: &str = include_str!("../vectors/v1.txt");
 
-fn ed(seed: u8) -> SigningKey {
+pub(crate) fn ed(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn mont(key: &SigningKey) -> StaticSecret {
+pub(crate) fn mont(key: &SigningKey) -> StaticSecret {
     kotton_crypto::x25519::ed25519_priv_to_x25519(key)
 }
 
-fn mont_pub(key: &SigningKey) -> PublicKey {
+pub(crate) fn mont_pub(key: &SigningKey) -> PublicKey {
     kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::verifying_key(key))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -253,7 +253,7 @@ fn windows(needle: &[u8], len: usize) -> Vec<&[u8]> {
         .collect()
 }
 
-fn holds_any(hay: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn holds_any(hay: &[u8], needle: &[u8]) -> bool {
     windows(needle, 8)
         .iter()
         .any(|w| hay.windows(w.len()).any(|h| h == *w))
@@ -396,7 +396,7 @@ fn a_first_frame_that_never_completes_is_the_state_the_caller_times() {
 ///   which fit below 2^255), and each of the seven with the top bit set, which X25519 masks.
 ///
 /// The check is on the exchange's output, so it refuses each.
-const LOW_ORDER: [[u8; 32]; 14] = [
+pub(crate) const LOW_ORDER: [[u8; 32]; 14] = [
     // canonical
     hex32("0000000000000000000000000000000000000000000000000000000000000000"),
     hex32("0100000000000000000000000000000000000000000000000000000000000000"),
@@ -435,9 +435,9 @@ const fn hex32(s: &str) -> [u8; 32] {
 
 /// A static key that claims a value of low order and computes with a scalar of its own. The
 /// first key the builder asks for is the static; the second, the ephemeral, is honest.
-struct Claims {
-    low: [u8; 32],
-    handed: std::sync::atomic::AtomicBool,
+pub(crate) struct Claims {
+    pub(crate) low: [u8; 32],
+    pub(crate) handed: std::sync::atomic::AtomicBool,
 }
 
 impl snow::resolvers::CryptoResolver for Claims {

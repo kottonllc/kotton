@@ -141,8 +141,9 @@ pub(crate) const OWED_FILE: &str = "xtask/debug-owed.toml";
 /// host's ops and replies to the runner; a pairing payload another device sent, and the
 /// joiner's answer at the end of pairing (`Answer`, the name the handshake responder's answer
 /// also bears); the handshake initiator's reply to an ask for events; a contact's answer to a
-/// delivery; a relay's answer to its operator; and a relay client's error, which carries the
-/// relay's own words.
+/// delivery; a relay's answer to its operator; a relay's answer to an ask in its channel
+/// (`Answer` again), and a far relay's answer a relay that carries passes back (`FarAnswer`);
+/// and a relay client's error, which carries the relay's own words.
 ///
 /// Every enum of the wire crate a `variant_names!` names, and every public one whose name ends
 /// in `Response`, `Answer` or `Reply`, is here or in the tests' `NOT_ANSWERS`: a test reads the
@@ -158,6 +159,7 @@ pub(crate) const ANSWERS: &[&str] = &[
     "ContactResponse",
     "RelayOperatorResponse",
     "Answer",
+    "FarAnswer",
     "AskReply",
     "RunnerHostReply",
     "RunnerOp",
