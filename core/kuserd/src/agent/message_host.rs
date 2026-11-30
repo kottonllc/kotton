@@ -186,6 +186,14 @@ impl MessageHost for DaemonMessageHost<'_> {
         self.store(user_id)?.outbox_entries().await
     }
 
+    async fn outbox_holds(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
+        crate::agent::outbox_shelf::outbox_holds(&*self.store(user_id)?, id).await
+    }
+
+    async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
+        crate::agent::outbox_shelf::outbox_entry(&*self.store(user_id)?, id).await
+    }
+
     async fn keep_outbox_entry(&self, user_id: &str, entry: &OutboxEntry) -> anyhow::Result<()> {
         self.store(user_id)?.keep_outbox_entry(entry).await
     }
@@ -349,6 +357,16 @@ impl MessageHost for DaemonMessageHost<'_> {
             .filter(|k| !k.ends_with('/'))
             .filter_map(|k| k.rsplit('/').next().map(str::to_owned))
             .collect())
+    }
+
+    async fn stream_holds(&self, user_id: &str, key: &str) -> Result<bool, String> {
+        // From the store's metadata: a listing of the shelf reads every range
+        // on it to learn its name (`outbox_shelf::outbox_holds` says why).
+        let store = self.store(user_id).map_err(|e| e.to_string())?;
+        store
+            .daemon_object_exists(&format!("{STREAMS_PREFIX}{key}"))
+            .await
+            .map_err(|e| format!("could not ask after part of a share: {e}"))
     }
 
     async fn stream_read(&self, user_id: &str, key: &str) -> Result<Vec<u8>, String> {

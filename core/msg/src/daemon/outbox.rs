@@ -414,11 +414,14 @@ pub async fn take_ack(
     // with — the one a channel's roster carries for them, signed by them.
     let note = super::messages::far_note(host, user_id, contact_did).await;
     kotton_crypto::delivery_ack::verify(ack, note.as_ref(), contact_did, &own, message_id, now_secs())?;
-    let entries = host
-        .outbox_entries(user_id)
+    // The one entry, read alone: a range is signed for as it lands, and
+    // reading every entry here — every other range's bytes among them — made
+    // each landing cost the whole stream.
+    let Some(entry) = host
+        .outbox_entry(user_id, message_id)
         .await
-        .map_err(|e| format!("could not read the outbox: {e}"))?;
-    let Some(entry) = entries.iter().find(|e| e.id == message_id && e.to_did == contact_did).cloned()
+        .map_err(|e| format!("could not read the outbox: {e}"))?
+        .filter(|e| e.to_did == contact_did)
     else {
         return Ok(false);
     };
@@ -447,6 +450,14 @@ pub async fn take_ack(
     drop(held);
     // A share signed for was filed whole, so nothing of its stream is owed:
     // a range still waiting is taken out with it, each under its own lock.
+    // Read once per message signed for, not once per range.
+    let entries = match host.outbox_entries(user_id).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::info!(user_id, error = %e, "the outbox could not be read for a signed-for share's ranges");
+            Vec::new()
+        }
+    };
     for part in entries.iter().filter(|e| e.part_of.as_deref() == Some(entry.id.as_str())) {
         let _part = filing::outbox_entry(user_id, &part.id).await;
         if let Err(e) = host.drop_outbox_entry(user_id, &part.id).await {
@@ -609,11 +620,9 @@ pub async fn send_share(
     // The manifest as the outbox now holds it — the first try changed its
     // count and its next time — or, when something took it out meanwhile,
     // signed for already.
-    match host.outbox_entries(user_id).await {
-        Ok(entries) => match entries.into_iter().find(|e| e.id == manifest.ephemeral_pub) {
-            Some(now_held) => attempt(host, user_id, now_held, retry).await,
-            None => Delivery::Delivered,
-        },
+    match host.outbox_entry(user_id, &manifest.ephemeral_pub).await {
+        Ok(Some(now_held)) => attempt(host, user_id, now_held, retry).await,
+        Ok(None) => Delivery::Delivered,
         Err(e) => {
             tracing::info!(user_id, error = %e, "the outbox could not be read after a share's ranges; its manifest is tried on the next pass");
             said
@@ -653,11 +662,13 @@ pub async fn attempt(
     // for ever again, so it is written back only while the outbox still holds
     // it, and otherwise answers what its door said.
     if entry.part_of.is_some() || entry.channel_did.is_some() {
-        match host.outbox_entries(user_id).await {
-            Ok(held) if !held.iter().any(|e| e.id == entry.id) => {
+        // Asked of this entry alone: whether it is held, not what every
+        // entry holds.
+        match host.outbox_holds(user_id, &entry.id).await {
+            Ok(false) => {
                 return if entry.part_of.is_some() { Delivery::Delivered } else { delivery };
             }
-            Ok(_) => {}
+            Ok(true) => {}
             Err(e) => {
                 tracing::info!(user_id, error = %e, "the outbox could not be read after a try; it is not written back");
                 return delivery;
@@ -690,6 +701,10 @@ pub async fn retry_due(host: &dyn MessageHost, user_id: &str, now: u64, retry: R
             return 0;
         }
     };
+    // Which share each range is part of, read now with the rest, so what is
+    // still owed after the pass is asked one range at a time.
+    let parts: Vec<(String, String)> =
+        entries.iter().filter_map(|e| e.part_of.clone().map(|of| (e.id.clone(), of))).collect();
     // Every message — a share's manifest among them — before any range, as a
     // share is first sent: a range is kept only for a share whose manifest the
     // recipient's node holds.
@@ -699,7 +714,9 @@ pub async fn retry_due(host: &dyn MessageHost, user_id: &str, now: u64, retry: R
         .filter(|e| e.next_at <= now && !Sending::is(user_id, e.part_of.as_deref().unwrap_or(&e.id)))
         .collect();
     due.sort_by_key(|e| e.part_of.is_some());
-    let streamed: Vec<String> = due.iter().filter_map(|e| e.part_of.clone()).collect();
+    let mut streamed: Vec<String> = due.iter().filter_map(|e| e.part_of.clone()).collect();
+    streamed.sort();
+    streamed.dedup();
     let mut tried = 0;
     for entry in due {
         tried += 1;
@@ -712,11 +729,17 @@ pub async fn retry_due(host: &dyn MessageHost, user_id: &str, now: u64, retry: R
     if streamed.is_empty() {
         return tried;
     }
-    let Ok(left) = host.outbox_entries(user_id).await else { return tried };
-    let owed = |id: &str| left.iter().any(|e| e.part_of.as_deref() == Some(id));
-    for manifest in left.iter().filter(|e| streamed.contains(&e.id) && !owed(&e.id)) {
+    'manifests: for manifest in &streamed {
+        for (id, _) in parts.iter().filter(|(_, of)| of == manifest) {
+            match host.outbox_holds(user_id, id).await {
+                Ok(false) => {}
+                // Still owed, or not known not to be: tried at its next turn.
+                Ok(true) | Err(_) => continue 'manifests,
+            }
+        }
+        let Ok(Some(manifest)) = host.outbox_entry(user_id, manifest).await else { continue };
         tried += 1;
-        attempt(host, user_id, manifest.clone(), retry).await;
+        attempt(host, user_id, manifest, retry).await;
     }
     tried
 }
