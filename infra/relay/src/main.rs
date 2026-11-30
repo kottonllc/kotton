@@ -285,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
         circuits: circuit::Circuits::new(),
         identity,
         advertise: cli.advertise,
+        clock: Default::default(),
     });
 
     let router = build_router(state);

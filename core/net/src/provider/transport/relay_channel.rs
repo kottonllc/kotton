@@ -32,6 +32,14 @@
 //! standing channel delivered, whose one ask is the value and nothing more. On the answer that
 //! joins, the connection carries the circuit's bytes as they are.
 //!
+//! **Choices this module makes, with the default taken.**
+//!
+//! - *A door at a relay whose key is not on record* takes the key delivered and keeps nothing;
+//!   a relay named in this build is recorded with its key. Each stand takes the key afresh.
+//! - *A coming* is held to the key its standing channel delivered, for that reservation's life.
+//! - *Places.* A device's door stands with [`PLACES`]; a ceremony's one-time handle with one.
+//! - *Each message* this side writes is at most one channel frame (`relayed::MAX_MESSAGE`).
+//!
 //! **What is said.** Not admitted is [`TransportError::AuthenticationFailed`], the one refusal
 //! a relay gives whatever the caller lacked; a relay that did not answer, full, and every other
 //! end are [`TransportError::ConnectionFailed`].

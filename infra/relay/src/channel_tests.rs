@@ -4,6 +4,7 @@
 //! half and `kotton_wire::relay`'s asks, and is what `rule_tests` stands and comes with.
 
 use super::*;
+use crate::channel::MAX_MESSAGE;
 use crate::admission::{Admission, RuleState, Tier};
 use crate::circuit::Circuits;
 use crate::server::{build_router, AppState};
@@ -146,14 +147,19 @@ pub(crate) async fn come(addr: &str, value: [u8; 32]) -> Result<Conn, Option<Ans
 }
 
 async fn serve(rule: AdmissionRule) -> (String, Arc<AppState>) {
+    serve_under(RuleState { rule, ..RuleState::default() }).await
+}
+
+async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
         store: RendezvousStore::new(),
         ttl_secs: 60,
         require_lookup_auth: true,
-        admission: Admission::in_memory(&"ab".repeat(32), RuleState { rule, ..RuleState::default() }),
+        admission: Admission::in_memory(&"ab".repeat(32), rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
         advertise: String::new(),
+        clock: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -182,10 +188,7 @@ fn open_header(sk: &SigningKey) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     let did = did_of(sk);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    let ts = crate::auth::Clock::default().now();
     let sig = URL_SAFE_NO_PAD.encode(sk.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
     format!("Ed25519 fingerprint={did} ts={ts} sig={sig}")
 }
@@ -293,7 +296,7 @@ async fn a_version_the_relay_does_not_speak_is_answered_on_its_byte_alone() {
 #[tokio::test]
 async fn the_route_takes_and_drops_the_kept_fresh_value_on_any_ask_and_when_its_wait_runs_out() {
     let relay = crate::identity::RelayKey::from_bytes([0x22; 32]);
-    let made = |ask: Option<Vec<u8>>| {
+    let made = |ask: Option<Vec<u8>>, ended: bool| {
         let x = relay.montgomery();
         async move {
             let (caller, opening) = Caller::open(None).unwrap();
@@ -302,6 +305,12 @@ async fn the_route_takes_and_drops_the_kept_fresh_value_on_any_ask_and_when_its_
             let (mut near, mut far) = tokio::io::duplex(4096);
             if let Some(ask) = ask {
                 near.write_all(&ch.channel().seal(&ask).unwrap()).await.unwrap();
+            }
+            if ended {
+                drop(near);
+                let (near, _) = tokio::io::duplex(1);
+                let read = take_ask(&mut far, &mut rc, Duration::from_secs(5)).await;
+                return (read, rc.take_fresh().is_none(), near);
             }
             let read = take_ask(&mut far, &mut rc, Duration::from_millis(200)).await;
             (read, rc.take_fresh().is_none(), near)
@@ -314,16 +323,16 @@ async fn the_route_takes_and_drops_the_kept_fresh_value_on_any_ask_and_when_its_
         ("an ask to be carried", vec![KIND_CARRY]),
         ("a kind not known", vec![KIND_NOT_KNOWN, 9]),
     ] {
-        let (read, dropped, _near) = made(Some(ask.clone())).await;
+        let (read, dropped, _near) = made(Some(ask.clone()), false).await;
         assert_eq!(read, Some(ask), "{what} is read");
         assert!(dropped, "{what}: the kept value is gone once the ask is read");
     }
-    let (read, dropped, _near) = made(None).await;
+    let (read, dropped, _near) = made(None, false).await;
     assert_eq!(read, None, "no ask came");
     assert!(dropped, "the kept value is gone when the wait runs out");
-    let (read, dropped, near) = made(None).await;
-    drop(near);
-    let _ = (read, dropped);
+    let (read, dropped, _near) = made(None, true).await;
+    assert_eq!(read, None, "the connection ended before an ask");
+    assert!(dropped, "the kept value is gone when the connection ends first");
 }
 
 const STAND_LEN_FOR_TEST: usize = kotton_wire::relay::STAND_LEN;
@@ -397,4 +406,100 @@ async fn a_holder_that_sends_after_its_stand_stands_no_longer() {
     assert_eq!(holder.conn.rest(Duration::from_secs(5)).await, Some(Vec::new()), "no answer, and closed");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(state.circuits.reservation_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Bounds, and what a stand may ask
+// ---------------------------------------------------------------------------
+
+/// What the route reads of a caller it has not admitted is bounded to the channel's frames: a
+/// message one byte past them ends the connection, and the relay answers nothing. A coming's
+/// circuit written in the largest messages a device sends passes whole.
+#[tokio::test]
+async fn a_message_past_the_channels_frame_ends_the_connection_and_the_largest_circuit_write_passes() {
+    let (addr, _) = serve(AdmissionRule::Anyone).await;
+    let mut conn = Conn::to(&addr).await;
+    // An opening the relay would answer, carried in a message one byte past the bound.
+    let (_, opening) = Caller::open(None).unwrap();
+    let mut past = opening;
+    past.resize(MAX_MESSAGE + 1, 0);
+    conn.send(&past).await;
+    assert_eq!(conn.rest(Duration::from_secs(5)).await, Some(Vec::new()), "ended, having answered nothing");
+
+    let (target, opener) = (key(0x66), key(0x67));
+    let mut holder = stand(&addr, &target, None).await.expect("the holder stands");
+    let mut open = open_to(&addr, &opener, &target).await.expect("the open");
+    let value = holder.value().await.unwrap();
+    let mut came = come(&addr, value).await.expect("the holder comes");
+    let largest: Vec<u8> = (0..MAX_MESSAGE).map(|i| i as u8).collect();
+    came.send(&largest).await;
+    let mut got = Vec::new();
+    while got.len() < largest.len() {
+        match open.next().await {
+            Some(Ok(TMessage::Binary(b))) => got.extend(b),
+            other => panic!("expected bytes, got {other:?}"),
+        }
+    }
+    assert_eq!(got, largest, "the largest message a coming's circuit is written in passes whole");
+}
+
+/// A stand asks for at most the places the relay gives one reservation, and a stand for a door
+/// for strangers is not admitted until that door is built.
+#[tokio::test]
+async fn a_stand_past_the_relays_places_or_for_strangers_is_not_admitted() {
+    let (addr, state) = serve(AdmissionRule::Anyone).await;
+    let holder = key(0x66);
+    let mut held = Vec::new();
+    for (what, places, for_strangers, answer) in [
+        ("the relay's places", crate::circuit::MAX_PLACES, false, Answer::Stands),
+        ("one place more", crate::circuit::MAX_PLACES + 1, false, Answer::NotAdmitted),
+        ("a door for strangers", 1, true, Answer::NotAdmitted),
+    ] {
+        let (mut conn, mut ch) = channel(&addr).await;
+        let stand = Stand {
+            places,
+            for_strangers,
+            ..stand_by(ch.hash(), &holder, None)
+        };
+        assert_eq!(ask(&mut conn, &mut ch, &stand.encode().unwrap()).await, Some(answer), "{what}");
+        held.push(conn);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state.circuits.reservation_count(), 1, "only the stand within the places stands");
+}
+
+/// The relay's clock a day ahead and a day behind: a header request is refused, which shows the
+/// clock moved, and a stand is admitted, and so is one carrying a tag under a narrowed rule. A
+/// stand reads no clock.
+#[tokio::test]
+async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
+    let mine = [0x77; 32];
+    let (addr, state) = serve_under(RuleState {
+        rule: AdmissionRule::OnlyMyDevices,
+        mine: Tier {
+            epoch: 1,
+            current: Some(mine),
+            previous: None,
+        },
+        ..RuleState::default()
+    })
+    .await;
+    for skew in [86_400, -86_400] {
+        state.clock.set_skew(skew);
+        let (status, _) =
+            crate::rule_tests::http(&addr, "GET", "/lookup/x", Some(&open_header(&key(0x67))), b"").await;
+        assert_eq!(status, 401, "{skew}: a header stamped by the machine's clock is refused");
+        let tagged = key(if skew > 0 { 0x68 } else { 0x69 });
+        assert!(stand(&addr, &tagged, Some(&mine)).await.is_ok(), "{skew}: a stand with a tag is admitted");
+        assert_eq!(
+            stand(&addr, &key(0x6a), None).await.err(),
+            Some(Some(Answer::NotAdmitted)),
+            "{skew}: the rule still reads the tag"
+        );
+    }
+    let (anyone, anyone_state) = serve(AdmissionRule::Anyone).await;
+    for skew in [86_400, -86_400] {
+        anyone_state.clock.set_skew(skew);
+        assert!(stand(&anyone, &key(0x6b), None).await.is_ok(), "{skew}: a stand is admitted");
+    }
 }

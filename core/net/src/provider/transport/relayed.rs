@@ -490,10 +490,16 @@ fn io_err(e: std::io::Error) -> TransportError {
 // WebSocket ↔ byte-stream adapter
 // ---------------------------------------------------------------------------
 
+/// The most bytes one message this stream sends carries: one channel frame, its two-byte
+/// length and the most a frame's body can be. A relay bounds what its route reads of a caller
+/// it has not admitted to the channel's frames, so no message to it is longer; a longer write
+/// is sent as several messages.
+pub const MAX_MESSAGE: usize = 2 + kotton_wire::handshake::MAX_FRAME_LEN;
+
 /// Presents a binary WebSocket as an `AsyncRead + AsyncWrite` byte stream, so the
 /// handshake and its channel run over the relay-bridged WebSocket.
 ///
-/// Each write is sent as one binary WebSocket frame; reads drain inbound binary
+/// Each write is sent as one binary WebSocket frame of at most [`MAX_MESSAGE`] bytes; reads drain inbound binary
 /// frames in order (buffering any bytes a single `poll_read` cannot take). The
 /// handshake frames its own bytes on top, so frame boundaries do not matter.
 /// Non-binary control frames (ping/pong/text) are ignored; a close frame or stream
@@ -572,6 +578,7 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(std::io::Error::other(e))),
             Poll::Pending => return Poll::Pending,
         }
+        let data = &data[..data.len().min(MAX_MESSAGE)];
         match Pin::new(&mut this.inner).start_send(Message::Binary(data.to_vec())) {
             Ok(()) => Poll::Ready(Ok(data.len())),
             Err(e) => Poll::Ready(Err(std::io::Error::other(e))),
@@ -1628,6 +1635,35 @@ mod tests {
             .map(|_| openings.admitting.clone().try_acquire_owned().expect("every admitting place free"))
             .collect();
         drop(held);
+    }
+
+    /// No message the byte stream sends is longer than one channel frame: a write of many
+    /// frames' worth leaves as several messages, in order and whole.
+    #[tokio::test]
+    async fn no_message_is_longer_than_one_channel_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut lens, mut got) = (Vec::new(), Vec::new());
+            while let Some(Ok(m)) = futures::StreamExt::next(&mut ws).await {
+                if let Message::Binary(b) = m {
+                    lens.push(b.len());
+                    got.extend(b);
+                }
+            }
+            (lens, got)
+        });
+        let (ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let mut stream = WsByteStream::new(ws);
+        let sent: Vec<u8> = (0..3 * MAX_MESSAGE + 5).map(|i| i as u8).collect();
+        stream.write_all(&sent).await.unwrap();
+        stream.flush().await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (lens, got) = server.await.unwrap();
+        assert!(lens.iter().all(|&n| n <= MAX_MESSAGE), "{lens:?}");
+        assert_eq!(got, sent);
     }
 
     /// A coming the relay never answers holds its opening place for [`DIAL_BACK_WAIT`] and

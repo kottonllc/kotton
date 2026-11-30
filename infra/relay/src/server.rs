@@ -60,6 +60,8 @@ pub struct AppState {
     /// signature so a dialler learns where the relay says it is. Empty when it
     /// announces none. A hint: nothing compares it to how the relay was dialled.
     pub advertise: String,
+    /// The relay's one clock, which a header's timestamp is read against.
+    pub clock: crate::auth::Clock,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -94,7 +96,7 @@ async fn push_handler(
     Json(payload): Json<RendezvousPushPayload>,
 ) -> Response {
     // 1. Validate timestamp
-    if let Err(e) = verify_timestamp(payload.timestamp) {
+    if let Err(e) = verify_timestamp(payload.timestamp, state.clock.now()) {
         warn!(error = %e, device = %tag(&payload.fingerprint), "push rejected: clock skew");
         return error_response(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -179,7 +181,7 @@ async fn lookup_handler(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        match verify_lookup_auth(auth) {
+        match verify_lookup_auth(auth, state.clock.now()) {
             Err(e) => {
                 warn!(error = %e, target = %tag(&fingerprint), "lookup rejected: bad auth");
                 return error_response(StatusCode::UNAUTHORIZED, e.to_string());
@@ -245,7 +247,7 @@ async fn operator_handler(
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let (key, ts) = match verify_operator_auth(auth, &body) {
+    let (key, ts) = match verify_operator_auth(auth, &body, state.clock.now()) {
         Ok(k) => k,
         Err(e) => {
             warn!(error = %e, "operator request rejected: bad auth");
@@ -313,7 +315,7 @@ async fn open_handler(
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let initiator = match verify_lookup_auth(auth) {
+    let initiator = match verify_lookup_auth(auth, state.clock.now()) {
         Ok(h) => h,
         Err(e) => return error_response(StatusCode::UNAUTHORIZED, e.to_string()),
     };

@@ -186,6 +186,7 @@ async fn serve(admission: Admission) -> (String, Arc<AppState>) {
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
         advertise: String::new(),
+        clock: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();

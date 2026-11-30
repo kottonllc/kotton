@@ -234,13 +234,9 @@ impl Caller {
         ))
     }
 
-    /// The version this caller opened under.
-    pub fn version(&self) -> u8 {
-        self.version
-    }
-
     /// Read the second message's frame body. Closes where it is not of the one length, does
-    /// not open, carries no version, delivers a key other than the one held, names a highest
+    /// not open, delivers a key other than the one held (read before anything the payload
+    /// says), carries no version, names a highest
     /// version below the one in use ([`Closed::EarlierVersion`]), or names one above it that
     /// this caller also speaks ([`Closed::LaterVersion`]).
     pub fn read_second(mut self, second: &[u8]) -> Result<CallerChannel, Closed> {
@@ -249,6 +245,16 @@ impl Caller {
         }
         let mut payload = vec![0u8; MAX_FRAME_LEN];
         let n = self.hs.read_message(second, &mut payload)?;
+        // The key first: what the payload says of versions is believed only from the key held.
+        let delivered: [u8; 32] = self
+            .hs
+            .get_remote_static()
+            .and_then(|s| s.try_into().ok())
+            .ok_or(Closed::Malformed)?;
+        let delivered = PublicKey::from(delivered);
+        if self.held.is_some_and(|held| held != delivered) {
+            return Err(Closed::AnotherKey);
+        }
         let highest = match payload.get(..n) {
             Some(&[v]) if v != 0 => v,
             _ => return Err(Closed::Malformed),
@@ -260,15 +266,6 @@ impl Caller {
         }
         if highest > self.version && self.highest > self.version {
             return Err(Closed::LaterVersion);
-        }
-        let delivered: [u8; 32] = self
-            .hs
-            .get_remote_static()
-            .and_then(|s| s.try_into().ok())
-            .ok_or(Closed::Malformed)?;
-        let delivered = PublicKey::from(delivered);
-        if self.held.is_some_and(|held| held != delivered) {
-            return Err(Closed::AnotherKey);
         }
         let relay_fresh: [u8; 32] = second
             .get(..32)

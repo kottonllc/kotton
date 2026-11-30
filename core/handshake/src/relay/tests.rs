@@ -458,3 +458,21 @@ fn a_caller_closes_a_channel_held_below_a_later_version_both_speak() {
     let (_, second) = RelayChannel::answer_with(fixed(1, 2, 0x44), &relay_key, &opening[3..]).expect("answer");
     assert_eq!(caller.read_second(&second[2..]).expect("kept").highest_version(), 2);
 }
+
+#[test]
+fn a_caller_that_holds_a_key_closes_on_another_whatever_the_payload_names() {
+    let (relay_key, other) = (mont(&ed(0x22)), mont_pub(&ed(0x23)));
+    // The caller speaks up to 2 and opens under 2; the relay names 1 (earlier), 3 (later) or 2.
+    for says in [1u8, 3, 2] {
+        let (caller, opening) = Caller::open_with(fixed(2, 3, 0x33), Some(&other)).expect("open");
+        let relay_run = Run {
+            says: Some(says),
+            ..fixed(2, 3, 0x44)
+        };
+        let (_, second) = RelayChannel::answer_with(relay_run, &relay_key, &opening[3..]).expect("answer");
+        assert!(
+            matches!(caller.read_second(&second[2..]), Err(Closed::AnotherKey)),
+            "names {says}: another key is read before the version"
+        );
+    }
+}

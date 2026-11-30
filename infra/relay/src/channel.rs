@@ -37,6 +37,19 @@
 //! **Full.** A stand the relay has no room for (its reservations, or a label's holders, at their
 //! bound) is answered full, which says to try again.
 //!
+//! **Places.** A stand asks for at most [`MAX_PLACES`] circuits at once; one that asks for more
+//! is answered not admitted. The relay bounds a reservation's places itself.
+//!
+//! **No door for strangers yet.** A stand that says its door is for strangers is answered not
+//! admitted until that door is built. The ask keeps the byte, and its golden encoding is
+//! unchanged.
+//!
+//! **The waits' starts.** The first wait is counted from the upgrade, when the relay takes the
+//! connection; the ask's ten seconds from the relay's second message.
+//!
+//! **What is bounded.** What the route reads of a caller it has not admitted is bounded to the
+//! channel's frames ([`MAX_MESSAGE`]).
+//!
 //! **No clock.** Nothing here reads the time to admit an ask: what a stand is made over is the
 //! channel's hash. The waits are the relay's own, on its connection.
 
@@ -54,7 +67,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 use tracing::info;
 
-use crate::circuit::{Leg, Presented};
+use crate::circuit::{Leg, Presented, MAX_PLACES};
 use crate::server::SharedState;
 
 /// How long the relay waits, from taking a connection, for the version byte and the first frame.
@@ -63,11 +76,19 @@ pub const FIRST_WAIT: Duration = Duration::from_secs(10);
 /// How long the relay waits, after its second message, for the one ask.
 pub const ASK_WAIT: Duration = Duration::from_secs(10);
 
+/// The most one message or frame on the route carries: one channel frame, its two-byte length
+/// and the most a frame's body can be. What the route reads of a caller it has not admitted is
+/// bounded to the channel's frames; a coming's circuit is written in messages no longer (the
+/// device's writer, `kotton_net`'s `WsByteStream`, sends none longer).
+pub const MAX_MESSAGE: usize = 2 + kotton_wire::handshake::MAX_FRAME_LEN;
+
 /// `GET /relay`: the channel.
 pub async fn channel_handler(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| async move {
-        answer(WsBytes::new(socket), state).await;
-    })
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            answer(WsBytes::new(socket), state).await;
+        })
 }
 
 /// One frame's body behind its two-byte length; `None` where the stream ended or failed first.
@@ -121,10 +142,11 @@ pub async fn answer<S: Leg + 'static>(mut stream: S, state: SharedState) -> Aske
             }
             // The channel ends with the answer that joins: what follows is the circuit's.
             drop(rc);
-            state.circuits.joined();
-            // The open that waits takes the connection and carries it; if it has gone, the
-            // connection ends here.
-            let _ = sender.send(Box::new(stream));
+            // The open that waits takes the connection and carries it, and that is a circuit
+            // bridged; if it has gone, the connection ends here and nothing is counted.
+            if sender.send(Box::new(stream)).is_ok() {
+                state.circuits.joined();
+            }
             Asked::Came
         }
     }
@@ -164,7 +186,11 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant) -> Run
     };
     match ask.first() {
         Some(&KIND_STAND) => match Stand::decode(&ask) {
-            Ok(stand) if verifies(rc.hash(), &stand) => Run::Stand(stand, rc),
+            // A door for strangers is not built yet, and a stand asks for at most the places
+            // the relay gives one reservation.
+            Ok(stand) if !stand.for_strangers && stand.places <= MAX_PLACES && verifies(rc.hash(), &stand) => {
+                Run::Stand(stand, rc)
+            }
             _ => Run::Closes(Answer::NotAdmitted, rc),
         },
         Some(&KIND_COME) => match Come::decode(&ask).ok().and_then(|c| state.circuits.come(&c.value)) {
@@ -214,6 +240,10 @@ async fn stand_at<S: Leg>(mut stream: S, mut rc: RelayChannel, stand: Stand, sta
         Ok(Some(_)) => Answer::Stands,
     };
     let Ok(frame) = rc.channel().seal(&answer.encode()) else {
+        if let Ok(Some((generation, _))) = reserved {
+            state.circuits.release(&stand.label, generation);
+        }
+        let _ = stream.shutdown().await;
         return Asked::Nothing;
     };
     let wrote = send(&mut stream, &frame).await;

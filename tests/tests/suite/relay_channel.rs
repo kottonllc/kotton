@@ -328,12 +328,12 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
     drop((other, reservation));
 }
 
-/// The relay's clock and a device's are a day apart, and the device stands. The skew is real:
-/// the same relay refuses an open whose header is stamped a day off, which is the clock the
-/// header route reads. A stand carries no time, so nothing in it is read against the relay's
-/// clock: it is made over the channel's hash. (The relay's own process clock is not moved here;
-/// the case holds the relay to reading no time for a stand, which is what makes a day's skew
-/// either way admit it.)
+/// The ask to stand has no field for a time: its length is its kind, the label, the strangers'
+/// byte, the places, the signature and the tag's place, and nothing else. A device whose clock
+/// is a day apart from the relay's stands, beside a control that a header stamped a day off is
+/// refused. The relay's own clock, moved a day ahead and a day behind, is held by the relay's
+/// own test, `channel::tests::a_relay_whose_clock_is_a_day_off_admits_a_stand`: this suite
+/// runs the built relay and cannot move its clock.
 #[tokio::test]
 async fn a_relay_whose_clock_is_a_day_off_admits_a_reservation() {
     let (_relay, relay_addr) = crate::common::relay::spawn().await;

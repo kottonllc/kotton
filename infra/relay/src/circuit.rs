@@ -18,8 +18,12 @@
 //! which says nothing of the value to whoever times a lookup, and the value itself is compared
 //! by `subtle`.
 //!
-//! **Places.** A stand says how many circuits its holder takes at once; a holder already told
-//! of as many values as its places, none of them come or ended, is not told of another.
+//! **A value is drawn from the OS** (`OsRng`), fresh for each holder told of each circuit.
+//!
+//! **Places.** A stand says how many circuits its holder takes at once, at most
+//! [`MAX_PLACES`]; a holder already told of as many values as its places, none of them come or
+//! ended, is not told of another. A place is checked and taken in one step, so opens that race
+//! never tell a holder of more.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +31,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
+use rand::RngCore as _;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -40,6 +45,10 @@ const MAX_RESERVATIONS: usize = 10_000;
 /// vault it handed its doors to — and the bound is here so a node that reconnects
 /// without releasing cannot grow the list without limit.
 const MAX_HOLDERS_PER_ADDRESS: usize = 8;
+
+/// The most places one reservation holds: as many circuits at once as a device's door holds
+/// opening. A stand that asks for more is answered not admitted.
+pub const MAX_PLACES: u16 = 16;
 
 /// How long a circuit's value is good for, from when it is drawn: the open waits this long for
 /// a holder to come, and the value ends with the wait.
@@ -176,7 +185,9 @@ impl Circuits {
             return None;
         }
         let places = usize::from(places);
-        let (tx, rx) = mpsc::channel(places);
+        // The queue holds as many as any reservation may take; a holder's own places are
+        // counted by `told`.
+        let (tx, rx) = mpsc::channel(usize::from(MAX_PLACES));
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let mut entry = self.reservations.entry(label).or_default();
         if entry.len() >= MAX_HOLDERS_PER_ADDRESS {
@@ -248,16 +259,19 @@ impl Circuits {
                     .collect()
             })?;
         let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
+        // Each holder with a place free takes one, checked and raised in one step, and is drawn
+        // a value of its own.
         let mut drawn = Vec::new();
-        let mut gone = Vec::new();
         for (generation, sender, places, told) in holders {
-            if told.load(Ordering::Relaxed) >= places {
+            if told
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |t| (t < places).then_some(t + 1))
+                .is_err()
+            {
                 continue;
             }
-            let value: Value = rand::random();
+            let mut value: Value = [0; 32];
+            rand::rngs::OsRng.fill_bytes(&mut value);
             let key = digest(&value);
-            told.fetch_add(1, Ordering::Relaxed);
             self.drawn.insert(
                 key,
                 Drawn {
@@ -266,8 +280,25 @@ impl Circuits {
                     told: Arc::clone(&told),
                 },
             );
+            drawn.push((key, value, generation, sender));
+        }
+        if drawn.is_empty() {
+            return None;
+        }
+        // The open waits before any holder is told, so a holder that comes at once finds it.
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(
+            circuit,
+            Waiting {
+                tx,
+                drawn: drawn.iter().map(|(k, ..)| *k).collect(),
+            },
+        );
+        let mut told_any = false;
+        let mut gone = Vec::new();
+        for (key, value, generation, sender) in drawn {
             match sender.try_send(value) {
-                Ok(()) => drawn.push(key),
+                Ok(()) => told_any = true,
                 Err(e) => {
                     self.end(&key);
                     if matches!(e, mpsc::error::TrySendError::Closed(_)) {
@@ -281,13 +312,10 @@ impl Circuits {
         for generation in gone {
             self.release(target, generation);
         }
-        if drawn.is_empty() {
+        if !told_any {
+            self.cancel(circuit);
             return None;
         }
-        self.waiting
-            .lock()
-            .unwrap()
-            .insert(circuit, Waiting { tx, drawn });
         Some((circuit, rx))
     }
 
@@ -421,6 +449,30 @@ mod tests {
         assert!(circuits.come(&near).is_none(), "one bit off");
         circuits.cancel(circuit);
         assert!(circuits.come(&value).is_none(), "a value ends with its circuit's wait");
+    }
+
+    /// Opens that race to one label never tell its holder of more circuits than its places.
+    #[test]
+    fn concurrent_opens_never_tell_a_holder_of_more_than_its_places() {
+        for _ in 0..200 {
+            let circuits = Circuits::new();
+            let door = [7u8; 32];
+            let (_, _rx) = circuits.reserve(door, Presented::default(), 3).unwrap();
+            let opened = std::sync::atomic::AtomicUsize::new(0);
+            let together = std::sync::Barrier::new(16);
+            std::thread::scope(|s| {
+                for _ in 0..16 {
+                    s.spawn(|| {
+                        together.wait();
+                        if circuits.open(&door).is_some() {
+                            opened.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            assert_eq!(opened.load(Ordering::SeqCst), 3, "exactly its places were told");
+            assert_eq!(circuits.drawn_count(), 3);
+        }
     }
 
     /// A holder is told of no more circuits at once than its places, and a place comes back
