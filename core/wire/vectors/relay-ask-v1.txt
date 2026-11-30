@@ -1,0 +1,36 @@
+# kotton-wire: the asks and answers inside a relay's channel, version 1 (kotton-protocol, *A
+# device connects to the relay it stands at, and to nothing else beyond its own network*: "A
+# relay answers every ask under its key" and "A reservation is made in the channel, and a holder
+# comes in one"). Every value is hex. Held by `the_committed_ask_vectors_are_what_is_made`.
+# The fixed values: a channel's hash of aa…aa, a door's label of 66…66, a circuit's value of
+# c1…c1. The signature (88…88) and the tag (99…99) are placeholders for the layout and are no
+# key's over anything; `kotton-handshake`'s `relay-channel-v1.txt` holds a stand made over a
+# channel's hash by real keys.
+# `stand_signing_input` is what a door's label signs to stand: `kotton-relay-stand`, the hash,
+# the label. `stand_tag_input` is what a stand's tag is HMAC-SHA256 over: `kotton-relay-stand-tag`,
+# the hash, the label.
+# An ask to stand is its kind (01), the label, 01 where the door is for strangers and 00 where
+# not, the places (two bytes, most significant first, never 0), the signature, then the tag's
+# place: 01 and the tag, or 00 and 32 zero bytes. 133 bytes with a tag or without.
+# `stand_with_tag`: not for strangers, 16 places. `stand_without_tag`: for strangers, 1 place.
+# An ask to come is its kind (02) and the circuit's value, and nothing more. `coming` is the frame
+# a relay sends a holder that stands: the circuit's value alone.
+# An answer is one byte, its kind: 01 stands, 02 joined, 03 nobody holds that door, 04 not
+# admitted, 05 full, 07 not reached; 06 is reached, whose bytes are the carry's. A far relay's
+# answer, as a relay that carries passes it back, is 08 and then that answer's byte.
+stand_signing_input = 6b6f74746f6e2d72656c61792d7374616e64aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6666666666666666666666666666666666666666666666666666666666666666
+stand_tag_input = 6b6f74746f6e2d72656c61792d7374616e642d746167aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6666666666666666666666666666666666666666666666666666666666666666
+stand_with_tag = 01666666666666666666666666666666666666666666666666666666666666666600001088888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888019999999999999999999999999999999999999999999999999999999999999999
+stand_without_tag = 01666666666666666666666666666666666666666666666666666666666666666601000188888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888000000000000000000000000000000000000000000000000000000000000000000
+come = 02c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1
+coming = c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1
+answer_stands = 01
+answer_joined = 02
+answer_nobody_holds = 03
+answer_not_admitted = 04
+answer_full = 05
+answer_not_reached = 07
+answer_far_joined = 0802
+answer_far_nobody_holds = 0803
+answer_far_not_admitted = 0804
+answer_far_full = 0805

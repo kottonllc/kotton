@@ -54,8 +54,14 @@
 //! with [`kotton_wire::handshake::RecoveryClaim::tag_matches`]. The responder keeps its
 //! ephemeral value for that and drops it with the [`Asked`]: once it has read the reply, or
 //! not at all where it answers without asking.
+//!
+//! **The relay's channel** is this crate's too ([`relay`]): `Noise_NX_25519_ChaChaPoly_SHA256`,
+//! in which a caller makes each ask of a relay. It shares the exchange, the frames and the
+//! transport with the handshake above, and nothing else: its own protocol name, its own
+//! prologue and its own vectors (`vectors/relay-channel-v1.txt`).
 
 mod dh;
+pub mod relay;
 
 use std::time::Duration;
 
@@ -116,6 +122,8 @@ pub enum Closed {
     TooLong,
     /// Both sides speak a later version than the one in use.
     LaterVersion,
+    /// A relay's channel delivered a key other than the one the caller holds for that relay.
+    AnotherKey,
 }
 
 impl From<snow::Error> for Closed {

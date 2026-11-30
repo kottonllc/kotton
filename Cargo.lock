@@ -3192,7 +3192,9 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hkdf",
+ "hmac 0.12.1",
  "kotton-crypto",
+ "kotton-ed25519",
  "kotton-wire",
  "rand 0.8.8",
  "sha2 0.10.9",
