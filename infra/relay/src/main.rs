@@ -38,6 +38,7 @@
 
 mod admission;
 mod auth;
+mod channel;
 mod circuit;
 mod identity;
 #[cfg(test)]

@@ -780,7 +780,9 @@ async fn hold_reservation(
         let client = RelayClient::new(&relay_url, fingerprint.clone(), reservation_key.clone())
         // Read at every attempt, so a key learned or rotated while this waited
         // is the one the next reservation presents.
-        .with_admission(relay.and_then(|r| keys.present_at(&r)));
+        .with_admission(relay.and_then(|r| keys.present_at(&r)))
+        // The relay's key from its line: a channel that delivers another is closed.
+        .holding(relay);
         // Held only once the relay has accepted the reservation: that is the
         // moment a dial by this handle lands, and the moment the readout counts.
         match client.reserve().await {

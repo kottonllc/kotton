@@ -8,8 +8,9 @@
 //! Alice (issuer)                relay                    Bob (joiner)
 //! code = three words
 //! handle, sid = HKDF(code)                               handle, sid = HKDF(code)
-//! reserve /relay/reserve as handle ─▶
+//! stand as handle, in the relay's channel ─▶
 //!                                    ◀─ open /relay/open?to=handle, as a one-time key
+//! come with the circuit's value, in a new channel ─▶
 //!            ◀════════ raw bridged bytes, mTLS-free ════════▶
 //! J: PairHello{sid} · PAKE keyed by the code · key confirmation
 //! I: commit  J: reveal  I: reveal  · both derive keys and six digits
@@ -310,7 +311,7 @@ pub async fn run_issuer(
 ) -> Result<PairedContact> {
     let code = normalize_code(code);
     let rv = rendezvous_for(&code)?;
-    let reservation = rendezvous_reserve(relay_url, &rv.handle, &rv.handle_key, admission.key())
+    let reservation = rendezvous_reserve(relay_url, &rv.handle_key, admission.key())
         .await
         .map_err(|e| match RefusedAtTheRelay::of(&e, relay_url, admission, FirstContact::SpokenCode) {
             Some(refused) => anyhow::Error::new(refused),

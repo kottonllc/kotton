@@ -39,10 +39,16 @@
 //! covers the prologue, so the version; both fresh values; and the relay's key as that message
 //! sealed it. So no two channels share one, and every ask is made over it.
 //!
-//! **What this half does not do yet**, and where it is done: a relay that reads a version byte it
-//! does not speak refuses here ([`Closed::Refused`]), and the one byte it writes in answer, and
-//! what a caller does with a later version the relay's payload names, land with the route that
-//! answers the channel. The waits are the caller's of this crate to time, as
+//! **Versions.** This crate speaks every version from [`LOWEST_VERSION`] to [`VERSION`], and a
+//! caller opens with the latest. A relay that reads a version byte it does not speak ([`speaks`])
+//! writes one byte, the highest version it speaks ([`version_answer`]), having read nothing after
+//! the version byte, and closes: the route that answers the channel does that before it waits for
+//! the first frame, so [`RelayChannel::answer`] refuses such a version ([`Closed::Refused`]) only
+//! as a second guard. A caller that reads one byte and then the end of the connection reads it
+//! with [`version_answered`]. Inside the channel, the relay's sealed payload names the highest
+//! version it speaks: a caller closes where that is below the version in use
+//! ([`Closed::EarlierVersion`]), and where both speak a version later than the one in use
+//! ([`Closed::LaterVersion`]). The waits are the caller's of this crate to time, as
 //! [`crate::FIRST_FRAME_WAIT`] is.
 //!
 //! **No socket, no clock, no authority**, as the crate is. Either side closes if an exchange
@@ -64,6 +70,55 @@ pub const PROLOGUE_PREFIX: &[u8] = b"kotton-relay-";
 
 /// The version of the relay's channel this crate speaks, and the highest.
 pub const VERSION: u8 = 1;
+
+/// The lowest version of the relay's channel this crate accepts. No version is 0.
+pub const LOWEST_VERSION: u8 = 1;
+
+/// Whether this crate speaks `version` of the relay's channel.
+pub fn speaks(version: u8) -> bool {
+    (LOWEST_VERSION..=VERSION).contains(&version)
+}
+
+/// The one byte a relay writes, having read a version byte it does not speak: the highest
+/// version it speaks. It is written in the clear and nothing follows it.
+pub fn version_answer() -> [u8; 1] {
+    [VERSION]
+}
+
+/// What a caller that sent one version reads in the one byte a relay answered it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionAnswered {
+    /// Begin again, on a new connection, from the version byte, under this version.
+    Again(u8),
+    /// The relay speaks a newer version than this device speaks. Not begun again.
+    Newer,
+    /// The relay speaks an older version than this device accepts. Not begun again.
+    Older,
+    /// A byte of 0, or the version sent: a relay that did not answer. So too is a second such
+    /// answer on the connection begun again, which is the caller's to count.
+    NoAnswer,
+}
+
+/// Read the one byte a relay answered the version `sent` with: `named` is the highest version
+/// the relay says it speaks. The byte crossed outside any channel, so it is believed for one
+/// thing, which version to try.
+pub fn version_answered(sent: u8, named: u8) -> VersionAnswered {
+    answered_within(sent, named, LOWEST_VERSION, VERSION)
+}
+
+fn answered_within(sent: u8, named: u8, lowest: u8, highest: u8) -> VersionAnswered {
+    if named == 0 || named == sent {
+        VersionAnswered::NoAnswer
+    } else if named > sent {
+        VersionAnswered::Newer
+    } else {
+        // The highest version this side speaks that is not above the one named.
+        match named.min(highest) {
+            v if v >= lowest => VersionAnswered::Again(v),
+            _ => VersionAnswered::Older,
+        }
+    }
+}
 
 /// The first message: the caller's fresh value, and nothing sealed, since nothing is keyed yet.
 pub const FIRST_LEN: usize = 32;
@@ -89,6 +144,10 @@ pub(crate) struct Run {
     pub(crate) highest: u8,
     #[cfg(test)]
     pub(crate) ephemeral: Option<Zeroizing<[u8; 32]>>,
+    /// The payload a relay's run writes in place of its highest version, for a test of what
+    /// a caller does with a word it did not expect.
+    #[cfg(test)]
+    pub(crate) says: Option<u8>,
 }
 
 impl Default for Run {
@@ -98,6 +157,8 @@ impl Default for Run {
             highest: VERSION,
             #[cfg(test)]
             ephemeral: None,
+            #[cfg(test)]
+            says: None,
         }
     }
 }
@@ -131,6 +192,8 @@ fn channel_hash(hs: &HandshakeState) -> Result<[u8; 32], Closed> {
 pub struct Caller {
     hs: HandshakeState,
     held: Option<PublicKey>,
+    version: u8,
+    highest: u8,
 }
 
 impl Caller {
@@ -138,6 +201,21 @@ impl Caller {
     /// or a line gave, or none. Returns the bytes to send: the version byte and the first frame.
     pub fn open(held: Option<&PublicKey>) -> Result<(Self, Vec<u8>), Closed> {
         Self::open_with(Run::default(), held)
+    }
+
+    /// Open under `version`, which this crate must speak: a caller that begins again on a
+    /// relay's answer to a version opens so. A version it does not speak is [`Closed::Refused`].
+    pub fn open_under(version: u8, held: Option<&PublicKey>) -> Result<(Self, Vec<u8>), Closed> {
+        if !speaks(version) {
+            return Err(Closed::Refused);
+        }
+        Self::open_with(
+            Run {
+                version,
+                ..Run::default()
+            },
+            held,
+        )
     }
 
     pub(crate) fn open_with(run: Run, held: Option<&PublicKey>) -> Result<(Self, Vec<u8>), Closed> {
@@ -149,13 +227,22 @@ impl Caller {
             Self {
                 hs,
                 held: held.copied(),
+                version: run.version,
+                highest: run.highest,
             },
             out,
         ))
     }
 
+    /// The version this caller opened under.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
     /// Read the second message's frame body. Closes where it is not of the one length, does
-    /// not open, carries no version, or delivers a key other than the one held.
+    /// not open, carries no version, delivers a key other than the one held, names a highest
+    /// version below the one in use ([`Closed::EarlierVersion`]), or names one above it that
+    /// this caller also speaks ([`Closed::LaterVersion`]).
     pub fn read_second(mut self, second: &[u8]) -> Result<CallerChannel, Closed> {
         if second.len() != SECOND_LEN {
             return Err(Closed::Malformed);
@@ -166,6 +253,14 @@ impl Caller {
             Some(&[v]) if v != 0 => v,
             _ => return Err(Closed::Malformed),
         };
+        // The relay's own word, sealed under its key: a channel held below what it says it
+        // speaks is not used, and neither is one held below a later version both speak.
+        if highest < self.version {
+            return Err(Closed::EarlierVersion);
+        }
+        if highest > self.version && self.highest > self.version {
+            return Err(Closed::LaterVersion);
+        }
         let delivered: [u8; 32] = self
             .hs
             .get_remote_static()
@@ -287,7 +382,11 @@ impl RelayChannel {
         if hs.read_message(first, &mut scratch)? != 0 {
             return Err(Closed::Malformed);
         }
-        let second = write(&mut hs, &[run.highest])?;
+        #[cfg(test)]
+        let says = run.says.unwrap_or(run.highest);
+        #[cfg(not(test))]
+        let says = run.highest;
+        let second = write(&mut hs, &[says])?;
         let private = kept_ephemeral(&slot, &second)?;
         // `kept_ephemeral` has held the private half to the value the frame carries.
         let public: [u8; 32] = second

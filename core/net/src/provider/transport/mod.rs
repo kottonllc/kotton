@@ -5,6 +5,7 @@ pub mod admits;
 pub mod bind;
 pub mod bluetooth;
 pub mod quic;
+pub mod relay_channel;
 pub mod relayed;
 pub mod tcp;
 pub mod turn;

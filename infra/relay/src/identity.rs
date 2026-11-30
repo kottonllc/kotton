@@ -92,6 +92,23 @@ impl RelayKey {
         self.sk.verifying_key().to_bytes()
     }
 
+    /// The Montgomery form of the key's private half: the relay's static key in its channel
+    /// (`crate::channel`), by the one conversion every caller makes of the public half. SHA-512
+    /// of the seed, its first 32 bytes, clamped. Made for each channel and zeroed when dropped;
+    /// it signs nothing.
+    pub fn montgomery(&self) -> x25519_dalek::StaticSecret {
+        use sha2::Digest as _;
+        use zeroize::Zeroize as _;
+        let mut hash: [u8; 64] = sha2::Sha512::digest(self.sk.as_bytes()).into();
+        let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
+        scalar.copy_from_slice(&hash[..32]);
+        hash.zeroize();
+        scalar[0] &= 248;
+        scalar[31] &= 127;
+        scalar[31] |= 64;
+        x25519_dalek::StaticSecret::from(*scalar)
+    }
+
     /// The public key, 64 hex.
     pub fn public_hex(&self) -> String {
         hex(self.sk.verifying_key().as_bytes())

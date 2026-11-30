@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 # Kotton schemas (wire types only — no runtime dep)
 kotton-wire = { path = "../../core/wire" }
+# The relay's channel (`src/channel.rs`): the relay's half of `Noise_NX_25519_ChaChaPoly_SHA256`,
+# its fresh value kept for one read. Pure mechanism, no socket.
+kotton-handshake = { path = "../../core/handshake" }
 
 # Web framework
 axum = { version = "0.7", features = ["ws"] }
@@ -36,6 +39,11 @@ rand = "0.8"
 sha2 = "0.10"
 # The admission tag (`src/admission.rs`): HMAC-SHA256 under the relay's admission key.
 hmac = "0.12"
+# The relay's key in Montgomery form, which its channel answers under (`src/identity.rs`).
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1"
+# A circuit's value compared in constant time (`src/circuit.rs`).
+subtle = "2"
 # `O_NOFOLLOW` and its errno, by name: the one file root opens in the state
 # directory (`give_back_what_root_left`, `src/admission.rs`). Constants only.
 libc = "0.2"

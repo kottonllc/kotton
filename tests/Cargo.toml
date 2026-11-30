@@ -30,6 +30,10 @@ kotton-identity = { path = "../core/identity" }
 kotton-peer = { path = "../core/peer", features = ["test-support"] }
 kotton-org = { path = "../core/org" }
 kotton-wire = { path = "../core/wire" }
+# The relay's channel, spoken byte by byte by `relay_channel`'s cases, over the WebSocket
+# its route upgrades to.
+kotton-handshake = { path = "../core/handshake" }
+tokio-tungstenite = "0.21"
 kotton-pair = { path = "../core/pair" }
 kotton-secret = { path = "../core/secret", features = ["test-utils"] }
 kotton-record = { path = "../core/record" }

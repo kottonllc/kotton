@@ -3,9 +3,10 @@
 //! (`TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`).
 //!
 //! Every test here runs the relay's own router on a real socket and speaks to it
-//! as a device does: a WebSocket upgrade for a reservation or a circuit, plain
-//! HTTP for a push, a lookup or an operator's request. A refusal is read off the
-//! status the upgrade was answered with, so "refused at the upgrade" means the
+//! as a device does: a stand in the relay's channel for a reservation, a WebSocket
+//! upgrade for a circuit, plain HTTP for a push, a lookup or an operator's request.
+//! A stand's refusal is the channel's one answer, not admitted; an open's is read off
+//! the status the upgrade was answered with, so "refused at the upgrade" means the
 //! socket never opened.
 
 use std::path::PathBuf;
@@ -23,7 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::admission::{self, Admission, RuleState, Tier};
+use crate::channel::tests::{stand, Holder};
 use crate::circuit::Circuits;
+use kotton_wire::relay::Answer;
 use crate::server::{build_router, AppState};
 use crate::store::RendezvousStore;
 
@@ -52,6 +55,16 @@ impl Handle {
         prefixed.extend_from_slice(sk.verifying_key().as_bytes());
         let did = format!("did:key:z{}", bs58::encode(&prefixed).into_string());
         Self { sk, did }
+    }
+
+    /// The handle's label: the key it signs with, which it stands under.
+    fn label(&self) -> [u8; 32] {
+        self.sk.verifying_key().to_bytes()
+    }
+
+    /// Stand under this handle, with a tag under `key` if given.
+    async fn stand(&self, addr: &str, key: Option<&[u8; 32]>) -> Result<Holder, Option<Answer>> {
+        stand(addr, &self.sk, key).await
     }
 
     /// The handle's `Authorization` header, with a tag under `key` if given.
@@ -254,16 +267,14 @@ fn answer(body: &str) -> RelayOperatorResponse {
 /// Each door a device passes, asked as `handle` with a tag under `key`.
 /// A reservation to open a circuit to is held by `target` first.
 struct Doors {
-    reserve: Result<(), u16>,
+    reserve: Result<(), Option<Answer>>,
     open: Result<(), u16>,
     lookup: u16,
     push: u16,
 }
 
 async fn doors(addr: &str, handle: &Handle, key: Option<&[u8; 32]>, target: &str) -> Doors {
-    let reserve = upgrade(addr, "/relay/reserve", &handle.header(key))
-        .await
-        .map(|_| ());
+    let reserve = handle.stand(addr, key).await.map(|_| ());
     let open = upgrade(
         addr,
         &format!("/relay/open?to={target}"),
@@ -297,9 +308,9 @@ async fn doors(addr: &str, handle: &Handle, key: Option<&[u8; 32]>, target: &str
 
 fn refused_everywhere(d: &Doors, who: &str) {
     assert_eq!(
-        d.reserve.err(),
-        Some(403),
-        "{who} was not refused a reservation at the upgrade"
+        d.reserve.as_ref().err(),
+        Some(&Some(Answer::NotAdmitted)),
+        "{who} was not refused a reservation in the channel"
     );
     assert_eq!(
         d.open.err(),
@@ -314,7 +325,7 @@ fn admitted_everywhere(d: &Doors, who: &str) {
     assert!(
         d.reserve.is_ok(),
         "{who} was refused a reservation: {:?}",
-        d.reserve
+        d.reserve.as_ref().err()
     );
     assert!(d.open.is_ok(), "{who} was refused a circuit: {:?}", d.open);
     assert_ne!(d.lookup, 403, "{who} was refused a lookup");
@@ -325,13 +336,11 @@ type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// A reservation held by one of the operator's own devices, for a circuit to be
-/// opened to. The socket is returned so the reservation lasts the test.
-async fn target(addr: &str, mine: &[u8; 32]) -> (Handle, Ws) {
+/// opened to. The holder is returned so the reservation lasts the test.
+async fn target(addr: &str, mine: &[u8; 32]) -> (Handle, Holder) {
     let t = Handle::new();
-    let ws = upgrade(addr, "/relay/reserve", &t.header(Some(mine)))
-        .await
-        .expect("the target reserves");
-    (t, ws)
+    let holder = t.stand(addr, Some(mine)).await.expect("the target stands");
+    (t, holder)
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +368,7 @@ async fn a_stranger_is_refused_at_the_upgrade_under_only_my_devices() {
         "a tag under a key nobody set",
     );
     assert_eq!(
-        state.circuits.holders_of(&stranger.did),
+        state.circuits.holders_of(&stranger.label()),
         0,
         "a refused handle holds a reservation anyway"
     );
@@ -452,9 +461,13 @@ async fn anyone_admits_every_signed_handle() {
     // does not admit is one the caller cannot prove it holds.
     let forger = Handle::new();
     let forged = forger.header(None).replace(&forger.did, &Handle::new().did);
+    let (mut conn, mut ch) = crate::channel::tests::channel(&addr).await;
+    let mut stand = crate::channel::tests::stand_by(ch.hash(), &forger.sk, None);
+    stand.label = Handle::new().label();
     assert_eq!(
-        upgrade(&addr, "/relay/reserve", &forged).await.err(),
-        Some(401)
+        crate::channel::tests::ask(&mut conn, &mut ch, &stand.encode().unwrap()).await,
+        Some(Answer::NotAdmitted),
+        "a stand its label did not sign"
     );
     assert_eq!(
         upgrade(&addr, &format!("/relay/open?to={}", t.did), &forged)
@@ -508,17 +521,13 @@ async fn a_tag_under_the_previous_epochs_key_is_admitted_and_one_older_is_refuse
     }
     let reserve = |k: [u8; 32]| {
         let addr = addr.clone();
-        async move {
-            upgrade(&addr, "/relay/reserve", &Handle::new().header(Some(&k)))
-                .await
-                .map(|_| ())
-        }
+        async move { Handle::new().stand(&addr, Some(&k)).await.map(|_| ()) }
     };
     assert!(reserve(k2).await.is_ok(), "the current key is refused");
     assert!(reserve(k1).await.is_ok(), "the previous epoch's key is refused, so a device that has not learned the new one is locked out in between");
     assert_eq!(
         reserve(k0).await.err(),
-        Some(403),
+        Some(Some(Answer::NotAdmitted)),
         "a key two rotations old is still admitted"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -672,12 +681,9 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
     let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
     let (t, _hold) = target(&addr, &mine).await;
 
-    // The operator's header on a device's door is no header at all.
+    // The operator's header on a device's door is no header at all. (A stand is made in
+    // the relay's channel, whose route reads no header.)
     let hdr = op.header(b"", now());
-    assert_eq!(
-        upgrade(&addr, "/relay/reserve", &hdr).await.err(),
-        Some(401)
-    );
     assert_eq!(
         upgrade(&addr, &format!("/relay/open?to={}", t.did), &hdr)
             .await
@@ -815,12 +821,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     // network's key; a contact speaks under a handle of its own. None of them
     // shows the relay anything but a handle and a tag.
     let (h1, h2) = (Handle::new(), Handle::new());
-    let _r1 = upgrade(&addr, "/relay/reserve", &h1.header(Some(&mine)))
-        .await
-        .expect("reserves");
-    let _r2 = upgrade(&addr, "/relay/reserve", &h2.header(Some(&mine)))
-        .await
-        .expect("reserves");
+    let _r1 = h1.stand(&addr, Some(&mine)).await.expect("stands");
+    let _r2 = h2.stand(&addr, Some(&mine)).await.expect("stands");
     assert_eq!(
         http(&addr, "POST", "/push", None, h1.push_body(Some(&mine)).as_bytes())
             .await
@@ -868,14 +870,17 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
 
     // Everything the relay holds in memory is keyed by handles, and only by
-    // the handles that reserved or pushed.
-    let mut held: Vec<String> = Vec::new();
-    held.extend(state.store.fingerprints());
-    held.extend(state.circuits.addresses());
-    for id in &held {
+    // the handles that stood or pushed.
+    for id in state.store.fingerprints() {
         assert!(
-            [&h1.did, &h2.did].contains(&id),
-            "the relay holds {id}, which is no handle a device reserved or pushed under"
+            [&h1.did, &h2.did].contains(&&id),
+            "the relay holds {id}, which is no handle a device pushed under"
+        );
+    }
+    for label in state.circuits.labels() {
+        assert!(
+            [h1.label(), h2.label()].contains(&label),
+            "the relay holds a label no device stood under"
         );
     }
 
@@ -972,21 +977,15 @@ async fn the_rule_and_its_keys_survive_a_restart() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Whether `ws`'s socket was closed by the relay within a few seconds.
-async fn closed_by_the_relay(ws: &mut Ws) -> bool {
-    use futures_util::StreamExt as _;
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await,
-        Ok(None | Some(Err(_)) | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
-    )
+/// Whether a holder's channel was closed by the relay within a few seconds, having been
+/// sent nothing more.
+async fn closed_by_the_relay(holder: &mut Holder) -> bool {
+    holder.conn().rest(std::time::Duration::from_secs(5)).await == Some(Vec::new())
 }
 
-/// Whether `ws` is still open: nothing arrives on it for a moment.
-async fn still_open(ws: &mut Ws) -> bool {
-    use futures_util::StreamExt as _;
-    tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
-        .await
-        .is_err()
+/// Whether a holder's channel is still open: nothing arrives on it for a moment.
+async fn still_open(holder: &mut Holder) -> bool {
+    holder.conn().rest(std::time::Duration::from_millis(300)).await.is_none()
 }
 
 async fn set(addr: &str, op: &Operator, rule: AdmissionRule, mine: Option<&[u8; 32]>, invited: Option<&[u8; 32]>, ts: i64) {
@@ -1028,41 +1027,38 @@ async fn a_reservation_the_narrowed_rule_no_longer_admits_is_dropped() {
     let (mine, invited) = (key(), key());
 
     let (stranger, contact, own) = (Handle::new(), Handle::new(), Handle::new());
-    let mut stranger_ws = upgrade(&addr, "/relay/reserve", &stranger.header(None))
-        .await
-        .expect("anyone reserves under the rule of anyone");
-    let mut contact_ws = upgrade(&addr, "/relay/reserve", &contact.header(Some(&invited)))
-        .await
-        .expect("a contact reserves under anyone");
-    let mut own_ws = upgrade(&addr, "/relay/reserve", &own.header(Some(&mine)))
-        .await
-        .expect("the operator's device reserves under anyone");
+    let mut stranger_ws = stranger.stand(&addr, None).await
+        .expect("anyone stands under the rule of anyone");
+    let mut contact_ws = contact.stand(&addr, Some(&invited)).await
+        .expect("a contact stands under anyone");
+    let mut own_ws = own.stand(&addr, Some(&mine)).await
+        .expect("the operator's device stands under anyone");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(state.circuits.reservation_count(), 3);
 
     set(&addr, &op, AdmissionRule::OnlyMyDevices, Some(&mine), Some(&invited), now()).await;
 
     assert_eq!(
-        state.circuits.holders_of(&stranger.did),
+        state.circuits.holders_of(&stranger.label()),
         0,
         "a handle presenting no tag was still carried after the rule narrowed"
     );
     assert_eq!(
-        state.circuits.holders_of(&contact.did),
+        state.circuits.holders_of(&contact.label()),
         0,
         "a contact was still carried under only my devices"
     );
-    assert_eq!(state.circuits.holders_of(&own.did), 1, "the operator's own device was dropped");
+    assert_eq!(state.circuits.holders_of(&own.label()), 1, "the operator's own device was dropped");
     assert_eq!(state.circuits.reservation_count(), 1, "the count kept what was dropped");
     assert!(closed_by_the_relay(&mut stranger_ws).await, "the stranger's socket was left open");
     assert!(closed_by_the_relay(&mut contact_ws).await, "the contact's socket was left open");
     assert!(still_open(&mut own_ws).await, "the operator's device's socket was closed");
 
-    // Its next upgrade meets the rule at the door, as before.
+    // Its next stand meets the rule at the door, as before.
     assert_eq!(
-        upgrade(&addr, "/relay/reserve", &stranger.header(None)).await.err(),
-        Some(403),
-        "the same handle's next upgrade did not meet the new rule"
+        stranger.stand(&addr, None).await.err(),
+        Some(Some(Answer::NotAdmitted)),
+        "the same handle's next stand did not meet the new rule"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1087,18 +1083,17 @@ async fn a_reservation_under_a_key_two_rotations_old_is_dropped() {
     set(&addr, &op, AdmissionRule::PeopleIInvite, Some(&mine), Some(&first), ts).await;
 
     let contact = Handle::new();
-    let mut ws = upgrade(&addr, "/relay/reserve", &contact.header(Some(&first)))
-        .await
-        .expect("a contact reserves with the invited key");
+    let mut ws = contact.stand(&addr, Some(&first)).await
+        .expect("a contact stands with the invited key");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&second), ts + 1).await;
-    assert_eq!(state.circuits.holders_of(&contact.did), 1, "the previous key's grace was not kept");
+    assert_eq!(state.circuits.holders_of(&contact.label()), 1, "the previous key's grace was not kept");
     assert!(still_open(&mut ws).await);
 
     set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&third), ts + 2).await;
     assert_eq!(
-        state.circuits.holders_of(&contact.did),
+        state.circuits.holders_of(&contact.label()),
         0,
         "a reservation under a key two rotations old was still carried"
     );
@@ -1125,15 +1120,17 @@ async fn a_created_relay_admits_nobody_before_its_operators_first_rule() {
     for (who, key) in [("a handle with no tag", None), ("a handle with a tag", Some(key()))] {
         let handle = Handle::new();
         refused_everywhere(&doors(&addr, &handle, key.as_ref(), &target.did).await, who);
-        assert_eq!(state.circuits.holders_of(&handle.did), 0, "{who} holds a reservation");
+        assert_eq!(state.circuits.holders_of(&handle.label()), 0, "{who} holds a reservation");
     }
     assert_eq!(state.circuits.reservation_count(), 0, "nothing reserved before the first rule");
 
     // The operator's first set, and the doors are its rule's.
     set(&addr, &op, AdmissionRule::Anyone, None, None, now()).await;
-    let (t, _hold) = upgrade(&addr, "/relay/reserve", &target.header(None))
+    let (t, _hold) = target
+        .stand(&addr, None)
         .await
-        .map(|ws| (target, ws))
+        .map(|holder| (target, holder))
+        
         .expect("a reservation under the rule the operator set");
     admitted_everywhere(&doors(&addr, &Handle::new(), None, &t.did).await, "a handle under anyone");
     let _ = std::fs::remove_dir_all(dir);

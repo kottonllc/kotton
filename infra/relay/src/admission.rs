@@ -43,6 +43,7 @@ use std::sync::RwLock;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
+use kotton_wire::relay::stand_tag_input;
 use kotton_wire::rendezvous::{
     admission_tag_input, AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
 };
@@ -127,11 +128,29 @@ impl RuleState {
         let Some(tag) = tag.and_then(|t| URL_SAFE_NO_PAD.decode(t).ok()) else {
             return false;
         };
-        let input = admission_tag_input(fingerprint, ts);
+        self.reads(&admission_tag_input(fingerprint, ts), &tag)
+    }
+
+    /// Whether this rule lets the holder of `label` stand, in the channel of `hash`, with
+    /// `tag`: HMAC-SHA256 over [`stand_tag_input`] of the hash and the label, under a key the
+    /// rule reads. Asked when a stand is read and, for what is held, when the rule changes.
+    /// No time enters it: what it is made over is the channel's hash.
+    pub fn admits_stand(&self, hash: &[u8; 32], label: &[u8; 32], tag: Option<&[u8; 32]>) -> bool {
+        if self.rule == AdmissionRule::Anyone {
+            return true;
+        }
+        let Some(tag) = tag else {
+            return false;
+        };
+        self.reads(&stand_tag_input(hash, label), tag)
+    }
+
+    /// Whether a key the rule reads made `tag` over `input`, compared in constant time.
+    fn reads(&self, input: &[u8], tag: &[u8]) -> bool {
         match self.rule {
-            AdmissionRule::OnlyMyDevices => self.mine.admits(&input, &tag),
+            AdmissionRule::OnlyMyDevices => self.mine.admits(input, tag),
             AdmissionRule::PeopleIInvite => {
-                self.mine.admits(&input, &tag) || self.invited.admits(&input, &tag)
+                self.mine.admits(input, tag) || self.invited.admits(input, tag)
             }
             AdmissionRule::Anyone => true,
         }
@@ -213,9 +232,9 @@ impl Admission {
 
     /// The door, and `then` run behind it while the rule it read is still the
     /// rule: a set waits for `then` to finish, and `then` never runs under a
-    /// rule that has already been replaced. `reserve_handler` holds a
-    /// reservation this way, so no reservation can be taken under the old rule
-    /// after the set's sweep has passed it by.
+    /// rule that has already been replaced. A stand holds a reservation the
+    /// same way ([`Self::admit_stand_then`]), so no reservation can be taken
+    /// under the old rule after the set's sweep has passed it by.
     pub fn admit_then<R>(
         &self,
         fingerprint: &str,
@@ -225,6 +244,25 @@ impl Admission {
     ) -> Result<R, Refusal> {
         let state = self.state.read().unwrap();
         if state.admits(fingerprint, ts, tag) {
+            Ok(then())
+        } else {
+            Err(Refusal::NotAdmitted)
+        }
+    }
+
+    /// **The door to stand.** Whether a stand by `label` in the channel of `hash`, carrying
+    /// `tag`, is admitted under the rule held now, and `then` run behind it while that rule is
+    /// still the rule, as [`Self::admit_then`] runs it. Called after the stand's signature is
+    /// verified.
+    pub fn admit_stand_then<R>(
+        &self,
+        hash: &[u8; 32],
+        label: &[u8; 32],
+        tag: Option<&[u8; 32]>,
+        then: impl FnOnce() -> R,
+    ) -> Result<R, Refusal> {
+        let state = self.state.read().unwrap();
+        if state.admits_stand(hash, label, tag) {
             Ok(then())
         } else {
             Err(Refusal::NotAdmitted)

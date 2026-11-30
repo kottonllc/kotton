@@ -56,7 +56,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use futures::{Sink, Stream, StreamExt};
+use futures::{Sink, Stream};
 use kotton_crypto::DidKeyMethod;
 use kotton_handshake::handshake::{split_message, Answer, AskReply, MessageReader};
 use kotton_handshake::{read_opening, Channel, Initiator, Opening, Responder};
@@ -70,6 +70,7 @@ use tracing::warn;
 use x25519_dalek::StaticSecret;
 
 use super::admits::Admits;
+use super::relay_channel::{self, Standing};
 
 pub use kotton_handshake::{AwaitingAnswer, FIRST_FRAME_WAIT};
 pub use kotton_wire::handshake::RecoveryClaim;
@@ -605,7 +606,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// The relay-bridged WebSocket type returned by `connect_async`.
-type RelayWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(super) type RelayWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The relay-bridged byte stream itself, before anything runs over it.
 pub type RelayedByteStream = WsByteStream<RelayWs>;
@@ -652,45 +653,38 @@ fn auth_header_for(
 /// (RFC-0022). What authenticates the stream is what runs over it — a PAKE
 /// keyed by the spoken code — and the handle itself is derived from that code,
 /// so the relay learns a label that names nobody and is never used twice.
+///
+/// Made in the relay's channel ([`relay_channel::stand`]), with one place: a ceremony's
+/// handle admits one party.
 pub struct RendezvousReservation {
     ws_base: String,
-    control: RelayWs,
+    standing: Standing<RelayedByteStream>,
 }
 
-/// Hold a reservation under `fingerprint` (a handle `signing_key` proves) at
-/// `relay_url`. Exists from the moment this returns.
+/// Stand at `relay_url` under the handle `signing_key` proves. Exists from the moment this
+/// returns. The device holds no key for the relay here, so the channel takes the key it
+/// delivers, and the coming is held to that key.
 pub async fn rendezvous_reserve(
     relay_url: &str,
-    fingerprint: &str,
     signing_key: &SigningKey,
     admission: Option<&AdmissionKey>,
 ) -> Result<RendezvousReservation, TransportError> {
     let ws_base = ws_base_of(relay_url);
-    let url = format!("{ws_base}/relay/reserve");
-    let control =
-        connect_ws(&url, Some(&auth_header_for(fingerprint, signing_key, admission)?)).await?;
-    Ok(RendezvousReservation { ws_base, control })
+    let standing = relay_channel::stand(&ws_base, None, signing_key, admission, 1).await?;
+    Ok(RendezvousReservation { ws_base, standing })
 }
 
 impl RendezvousReservation {
-    /// Wait for the first circuit to this handle, dial back its data leg, and
-    /// hand over the raw bridged stream. The reservation is consumed: a
-    /// ceremony handle admits exactly one party.
+    /// Wait for the first circuit to this handle, come to it in a channel of its own, and
+    /// hand over the raw bridged stream. The reservation is consumed: a ceremony handle admits
+    /// exactly one party.
     pub async fn accept_one(mut self) -> Result<RelayedByteStream, TransportError> {
-        while let Some(msg) = self.control.next().await {
-            let circuit_id = match msg {
-                Ok(Message::Text(id)) => id,
-                Ok(Message::Close(_)) => break,
-                Err(e) => return Err(TransportError::ConnectionFailed(e.to_string())),
-                Ok(_) => continue,
-            };
-            let accept_url = format!("{}/relay/accept?circuit={}", self.ws_base, circuit_id);
-            let data_ws = connect_ws(&accept_url, None).await?;
-            return Ok(WsByteStream::new(data_ws));
+        match self.standing.next().await? {
+            Some(value) => relay_channel::come(&self.ws_base, self.standing.relay_key(), value).await,
+            None => Err(TransportError::ConnectionFailed(
+                "relay closed the reservation before anyone arrived".into(),
+            )),
         }
-        Err(TransportError::ConnectionFailed(
-            "relay closed the reservation before anyone arrived".into(),
-        ))
     }
 }
 
@@ -708,9 +702,9 @@ pub async fn rendezvous_dial(
     Ok(WsByteStream::new(ws))
 }
 
-/// Client for the relay's circuit endpoints (`/relay/reserve`, `/relay/open`,
-/// `/relay/accept`) — the node's side of the relayed fallback (relay side in
-/// `infra/relay`), under one label: the handle it reserves or dials as.
+/// Client for the relay's circuits — the node's side of the relayed fallback (relay side in
+/// `infra/relay`), under one label: the handle it stands or dials as. A reservation is made in
+/// the relay's channel ([`relay_channel`]); a dial is still an open by its header.
 ///
 /// The label is how the relay routes and nothing more. Who answers inside a circuit is the
 /// handshake's: the key a dial names ([`Self::dial`]) and the [`Door`] a reservation
@@ -724,6 +718,8 @@ pub struct RelayClient {
     /// The relay's admission key this device holds, if any
     /// ([`Self::with_admission`]).
     admission: Option<AdmissionKey>,
+    /// The relay's key this device holds, Ed25519, if any ([`Self::holding`]).
+    relay: Option<[u8; 32]>,
 }
 
 impl RelayClient {
@@ -733,6 +729,7 @@ impl RelayClient {
             fingerprint,
             signing_key,
             admission: None,
+            relay: None,
         }
     }
 
@@ -740,6 +737,13 @@ impl RelayClient {
     /// makes.
     pub fn with_admission(mut self, key: Option<AdmissionKey>) -> Self {
         self.admission = key;
+        self
+    }
+
+    /// Hold `relay`, the relay's key as its line or a note gives it: a channel that delivers
+    /// another is closed. With none, a channel takes the key it delivers.
+    pub fn holding(mut self, relay: Option<[u8; 32]>) -> Self {
+        self.relay = relay;
         self
     }
 
@@ -763,14 +767,21 @@ impl RelayClient {
         RelayedConnection::connect(WsByteStream::new(ws), own, responder, offer).await
     }
 
-    /// Open a reservation on the relay. It exists from the moment this returns —
-    /// the relay routes circuits for this fingerprint to it until
-    /// [`Reservation::serve`] ends — which is what lets a holder say *held* as a
-    /// fact rather than *attempted* (RFC-0083 R6's readout reads this moment).
+    /// Stand at the relay, in its channel. The reservation exists from the moment this
+    /// returns — the relay sends this holder a value for each open to its label until
+    /// [`Reservation::serve`] ends — which is what lets a holder say *held* as a fact rather
+    /// than *attempted*.
     pub async fn reserve(&self) -> Result<Reservation<'_>, TransportError> {
-        let url = format!("{}/relay/reserve", self.ws_base);
-        let control = connect_ws(&url, Some(&self.auth_header()?)).await?;
-        Ok(Reservation { client: self, control })
+        let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
+        let standing = relay_channel::stand(
+            &self.ws_base,
+            held.as_ref(),
+            &self.signing_key,
+            self.admission.as_ref(),
+            relay_channel::PLACES,
+        )
+        .await?;
+        Ok(Reservation { client: self, standing })
     }
 
     /// Hold a reservation on the relay and answer inbound circuits at `door`, sending each
@@ -785,20 +796,20 @@ impl RelayClient {
     }
 }
 
-/// A reservation held on the relay: the open control socket circuits arrive on.
+/// A reservation held on the relay: the channel the circuits' values arrive on.
 pub struct Reservation<'a> {
     client: &'a RelayClient,
-    control: RelayWs,
+    standing: Standing<RelayedByteStream>,
 }
 
 impl Reservation<'_> {
     /// Answer inbound circuits at `door` for as long as the reservation holds, sending each
-    /// admitted connection to `out`. Returns when the relay closes the control socket or
-    /// `out` is closed.
+    /// admitted connection to `out`. Returns when the relay ends the channel or `out` is
+    /// closed.
     ///
-    /// Each circuit is answered on its own task, so one that sends nothing holds no other
+    /// Each circuit is come to on its own task, so one that sends nothing holds no other
     /// up. Its places and waits are the module's *Every stage at a door has a bound*: a
-    /// circuit past [`MAX_OPENING`] is not dialled back. A refused or expired circuit is
+    /// circuit past [`MAX_OPENING`] is not come to. A refused or expired circuit is
     /// dropped without a line: what it sent is nobody's record.
     pub async fn serve(
         mut self,
@@ -806,46 +817,41 @@ impl Reservation<'_> {
         out: mpsc::Sender<RelayedInbound>,
     ) -> Result<(), TransportError> {
         let ws_base = self.client.ws_base.clone();
+        let relay = *self.standing.relay_key();
         let openings = Openings::default();
-        while let Some(msg) = self.control.next().await {
-            let circuit_id = match msg {
-                Ok(Message::Text(id)) => id,
-                Ok(Message::Close(_)) => break,
-                Err(e) => return Err(TransportError::ConnectionFailed(e.to_string())),
-                Ok(_) => continue, // ping/pong/binary on the control channel: ignore
-            };
+        while let Some(value) = self.standing.next().await? {
             if out.is_closed() {
                 break; // consumer gone
             }
             let Some(place) = openings.admit() else {
                 continue;
             };
-            // Dial back the data leg; the circuit id is the capability (no auth).
-            let accept_url = format!("{ws_base}/relay/accept?circuit={circuit_id}");
-            tokio::spawn(answer_circuit(accept_url, Arc::clone(&door), place, out.clone()));
+            tokio::spawn(answer_circuit(ws_base.clone(), relay, value, Arc::clone(&door), place, out.clone()));
         }
         Ok(())
     }
 }
 
-/// Dial back one circuit's data leg at `accept_url`, within [`DIAL_BACK_WAIT`], holding
-/// `place` while it does; answer it at `door`, and send it to `out` if admitted.
+/// Come to one circuit in a channel of its own, within [`DIAL_BACK_WAIT`], holding `place`
+/// while it does; answer it at `door`, and send it to `out` if admitted.
 async fn answer_circuit(
-    accept_url: String,
+    ws_base: String,
+    relay: x25519_dalek::PublicKey,
+    value: [u8; 32],
     door: Arc<Door>,
     place: Place,
     out: mpsc::Sender<RelayedInbound>,
 ) {
-    let data_ws = match tokio::time::timeout(DIAL_BACK_WAIT, connect_ws(&accept_url, None)).await {
-        Ok(Ok(ws)) => ws,
+    let stream = match tokio::time::timeout(DIAL_BACK_WAIT, relay_channel::come(&ws_base, &relay, value)).await {
+        Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            warn!(error = %e, "relay accept dial-back failed");
+            warn!(error = %e, "coming to a relay's circuit failed");
             return;
         }
         // Expired: let go of the place, as every expiry does, without a line.
         Err(_) => return,
     };
-    if let Ok(conn) = RelayedConnection::accept(WsByteStream::new(data_ws), &door, place).await {
+    if let Ok(conn) = RelayedConnection::accept(stream, &door, place).await {
         let _ = out.send(conn).await;
     }
 }
@@ -859,7 +865,7 @@ async fn answer_circuit(
 /// [`TransportError::ConnectionFailed`]. A caller that says *why* to a person
 /// tells the two apart by the variant
 /// (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
-async fn connect_ws(url: &str, auth: Option<&str>) -> Result<RelayWs, TransportError> {
+pub(super) async fn connect_ws(url: &str, auth: Option<&str>) -> Result<RelayWs, TransportError> {
     let mut req = url
         .into_client_request()
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
@@ -1624,7 +1630,7 @@ mod tests {
         drop(held);
     }
 
-    /// A dial-back the relay never answers holds its opening place for [`DIAL_BACK_WAIT`] and
+    /// A coming the relay never answers holds its opening place for [`DIAL_BACK_WAIT`] and
     /// then lets it go, having sent nothing on.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_dial_back_lets_its_place_go_at_its_wait() {
@@ -1642,12 +1648,8 @@ mod tests {
         let place = openings.admit().expect("the last place");
         let (out, mut admitted) = mpsc::channel(1);
         let started = tokio::time::Instant::now();
-        let answering = tokio::spawn(answer_circuit(
-            format!("ws://{addr}/relay/accept?circuit=x"),
-            door,
-            place,
-            out,
-        ));
+        let relay = x25519_dalek::PublicKey::from(&StaticSecret::from([0x22; 32]));
+        let answering = tokio::spawn(answer_circuit(format!("ws://{addr}"), relay, [0xc1; 32], door, place, out));
         tokio::task::yield_now().await;
         assert!(openings.admit().is_none(), "the dial-back holds its place");
         answering.await.unwrap();

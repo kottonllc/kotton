@@ -1,103 +1,130 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Relay circuit registry + stream bridge — the relayed connectivity fallback
-//! (RFC-0024 sprint 07 item 2).
+//! Who stands at which door, the circuits opened to them, and the bridge that carries a
+//! circuit once its holder has come (kotton-protocol's *A device connects to the relay it
+//! stands at, and to nothing else beyond its own network*: "A reservation is made in the
+//! channel, and a holder comes in one").
 //!
-//! A `relayable` node holds a **reservation** (a control WebSocket on
-//! `/relay/reserve`). An initiator opens a circuit on `/relay/open?to=<DID>`; the
-//! relay tells the target (over its reservation) to dial back a **data** WebSocket
-//! on `/relay/accept?circuit=<id>`, then **bridges** the two streams byte-for-byte.
-//! The end-to-end TLS 1.3 mTLS runs *inside* the bridge, so the relay terminates no
-//! TLS and reads nothing — it forwards opaque frames.
+//! A holder **stands** at a door, its label, in a channel (`crate::channel`); the channel stays
+//! for as long as it stands. An open to that label (still the `/relay/open` header until opens
+//! are made in the channel) draws, for each holder told, a **circuit's value**: 32 bytes fresh
+//! from the OS, sent sealed on that holder's channel and to no other connection. The holder
+//! comes on a new channel whose one ask is that value; the relay answers that it joined, and
+//! then **bridges** the coming connection with the open's, byte for byte. The end-to-end
+//! handshake runs inside the bridge, so the relay reads nothing of it.
 //!
-//! The `circuit_id` is an unguessable UUID the relay sends only to the specific
-//! target over its (authenticated) reservation, so it doubles as the capability
-//! that authorises the data leg.
+//! **A value is good for one coming and for [`COME_WAIT`].** It ends when a holder comes with
+//! it, when another holder told of the same circuit came first, or when the open's wait runs
+//! out. A value is compared in constant time: the registry is keyed by the value's SHA-256,
+//! which says nothing of the value to whoever times a lookup, and the value itself is compared
+//! by `subtle`.
+//!
+//! **Places.** A stand says how many circuits its holder takes at once; a holder already told
+//! of as many values as its places, none of them come or ended, is not told of another.
 
-use std::sync::Arc;
-
-use axum::extract::ws::{Message, WebSocket};
-use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dashmap::DashMap;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 /// Cap on concurrent reservations — simple metering. Counts *holders*, not
-/// addresses, because an address may have more than one (see [`Circuits`]).
+/// labels, because a label may have more than one (see [`Circuits`]).
 const MAX_RESERVATIONS: usize = 10_000;
 
-/// Cap on holders of one address. Two is the case that exists — a device and the
+/// Cap on holders of one label. Two is the case that exists — a device and the
 /// vault it handed its doors to — and the bound is here so a node that reconnects
 /// without releasing cannot grow the list without limit.
 const MAX_HOLDERS_PER_ADDRESS: usize = 8;
 
-/// Identifier the relay hands a target to dial back the data leg of a circuit.
-pub type CircuitId = String;
+/// How long a circuit's value is good for, from when it is drawn: the open waits this long for
+/// a holder to come, and the value ends with the wait.
+pub const COME_WAIT: Duration = Duration::from_secs(20);
 
-/// Registry of live reservations and in-flight circuits awaiting their data leg.
-/// One address's holders: each a generation and the control channel that sends
-/// it [`CircuitId`]s to dial. Named because the type it is a field of is what
-/// clippy's `type_complexity` reads, and a reader needs the same two words
-/// clippy does.
-type Holders = Vec<Holder>;
+/// A door's label: the Ed25519 public key its holder signs with.
+pub type Label = [u8; 32];
 
-/// What a holder presented at `/relay/reserve`: the timestamp its handle signed
-/// and the admission tag beside it, if any. Kept for the reservation's life so
-/// that a rule set after it can ask the same door again, and drop a holder the
-/// new rule no longer admits
-/// (`TASK-a-tenant-with-no-key-reads-as-held-under-a-loaded-suite`).
-///
-/// It is nothing the door did not already read, bound to the one handle it came
-/// with — which the relay already holds as the reservation's address — and it
-/// goes with the reservation. A tag is a MAC under a key every member shares, so
-/// it says *a member*, never which, and two tags under two handles join nothing.
+/// A circuit's value, which admits one coming.
+pub type Value = [u8; 32];
+
+/// One end of a circuit, as the relay carries it: bytes each way.
+pub trait Leg: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Leg for T {}
+
+/// A coming connection, handed to the open that waits for it.
+pub type Coming = Box<dyn Leg>;
+
+/// What a holder presented when it stood: the channel's hash and the tag it carried, if any.
+/// Kept for the reservation's life so that a rule set after it can ask the same door again,
+/// and drop a holder the new rule no longer admits. Nothing the door did not already read,
+/// bound to the one channel it came in, and it goes with the reservation. A tag is a MAC
+/// under a key every member shares, so it says *a member*, never which.
 #[derive(Clone, Debug, Default)]
 pub struct Presented {
-    pub ts: i64,
-    pub tag: Option<String>,
+    pub hash: [u8; 32],
+    pub tag: Option<[u8; 32]>,
 }
 
-/// One node holding an address.
+/// One node holding a label.
 struct Holder {
     generation: u64,
-    tx: mpsc::Sender<CircuitId>,
+    tx: mpsc::Sender<Value>,
     presented: Presented,
+    places: usize,
+    /// How many values this holder was told of that have not been come with or ended.
+    told: Arc<AtomicUsize>,
 }
+
+/// One holder's value for one circuit, kept under the value's SHA-256.
+struct Drawn {
+    value: Value,
+    circuit: u64,
+    told: Arc<AtomicUsize>,
+}
+
+/// An open waiting for a holder to come: where to hand the coming connection, and the digests
+/// of every value drawn for it.
+struct Waiting {
+    tx: oneshot::Sender<Coming>,
+    drawn: Vec<[u8; 32]>,
+}
+
+/// One label's holders. Named because the type it is a field of is what clippy's
+/// `type_complexity` reads.
+type Holders = Vec<Holder>;
 
 #[derive(Clone, Default)]
 pub struct Circuits {
-    /// DID → **every** node holding that address, each with the generation that
-    /// names its reservation and the control channel that sends it [`CircuitId`]s
-    /// to dial.
+    /// Label → **every** node holding it, each with the generation that names its
+    /// reservation and the channel that sends it values.
     ///
-    /// A list rather than one holder, because one address legitimately has two:
-    /// a person's device reserves its own pair door, and the vault they rent
-    /// reserves the same door, since that is what a door is for (`DEC-0056`) —
-    /// the vault answers it while every device of theirs is asleep. Holding one
-    /// meant the two took the address from each other forever, and whenever the
-    /// live one went away the address answered nothing until the other's
-    /// reconnect interval elapsed. That gap is precisely when a message to a
-    /// sleeping device arrives.
-    ///
-    /// This widens nobody's reach: a holder still proves the address's signing
-    /// key to `/relay/reserve`, and both of these hold it by construction. What
-    /// changes is only that the relay stops forgetting one of them.
-    ///
-    /// The generation is what makes `release` safe — a holder removes its own
-    /// entry and never another's.
-    reservations: Arc<DashMap<String, Holders>>,
-    /// Total holders across every address, kept alongside the map so the capacity
-    /// check and the readout do not have to walk it.
+    /// A list rather than one holder, because one label legitimately has two: a person's
+    /// device stands at its own pair door, and the vault they rent stands at the same door,
+    /// since that is what a door is for — the vault answers it while every device of theirs is
+    /// asleep. Each holder proves the label's key in its own channel. The generation is what
+    /// makes `release` safe: a holder removes its own entry and never another's.
+    reservations: Arc<DashMap<Label, Holders>>,
+    /// Total holders across every label, kept alongside the map so the capacity check and the
+    /// readout do not have to walk it.
     holders: Arc<AtomicUsize>,
     /// Hands each reservation an identity of its own.
     next_generation: Arc<AtomicU64>,
-    /// circuit id → slot where the initiator awaits the target's data WebSocket.
-    pending: Arc<DashMap<CircuitId, oneshot::Sender<WebSocket>>>,
-    /// How many circuits have been bridged since start — a count and nothing
-    /// about whose, so two readings compose into nobody's history. It is the
-    /// one instrument outside this process that says a relay carried a dial,
-    /// which a sender dialling several relays at once is tested by.
+    /// SHA-256 of a value → the value and its circuit.
+    drawn: Arc<DashMap<[u8; 32], Drawn>>,
+    /// Circuit → the open waiting for its holder. A circuit's number never leaves this process.
+    waiting: Arc<Mutex<std::collections::HashMap<u64, Waiting>>>,
+    next_circuit: Arc<AtomicU64>,
+    /// How many circuits have been bridged since start — a count and nothing about whose, so
+    /// two readings compose into nobody's history.
     bridged: Arc<AtomicU64>,
+}
+
+fn digest(value: &Value) -> [u8; 32] {
+    Sha256::digest(value).into()
 }
 
 impl Circuits {
@@ -105,7 +132,7 @@ impl Circuits {
         Self::default()
     }
 
-    /// How many holders are live across every address.
+    /// How many holders are live across every label.
     pub fn reservation_count(&self) -> usize {
         self.holders.load(Ordering::Relaxed)
     }
@@ -115,40 +142,43 @@ impl Circuits {
         self.bridged.load(Ordering::Relaxed)
     }
 
-    /// How many nodes hold `did` — 0 when nothing answers there.
-    pub fn holders_of(&self, did: &str) -> usize {
-        self.reservations.get(did).map(|r| r.value().len()).unwrap_or(0)
+    /// How many nodes hold `label` — 0 when nothing answers there.
+    pub fn holders_of(&self, label: &Label) -> usize {
+        self.reservations.get(label).map(|r| r.value().len()).unwrap_or(0)
     }
 
-    /// Every address a reservation is held under, for a test that reads what
-    /// the relay holds.
+    /// Every label a reservation is held under, for a test that reads what the relay holds.
     #[cfg(test)]
-    pub fn addresses(&self) -> Vec<String> {
-        self.reservations.iter().map(|e| e.key().clone()).collect()
+    pub fn labels(&self) -> Vec<Label> {
+        self.reservations.iter().map(|e| *e.key()).collect()
     }
 
-    pub fn has_reservation(&self, did: &str) -> bool {
-        self.holders_of(did) > 0
+    /// How many values are drawn and not yet come with or ended, for a test.
+    #[cfg(test)]
+    pub fn drawn_count(&self) -> usize {
+        self.drawn.len()
     }
 
-    /// Add a holder for `did`. Returns **which** reservation this is and the
-    /// receiver of [`CircuitId`]s the node must dial back, or `None` if the relay
-    /// is at capacity or this address already has as many holders as it may.
-    ///
-    /// A second call for an address already held **joins** it rather than
-    /// replacing it — see the field. The caller must pass the returned generation
-    /// back to [`release`](Self::release).
+    pub fn has_reservation(&self, label: &Label) -> bool {
+        self.holders_of(label) > 0
+    }
+
+    /// Add a holder for `label`, taking `places` circuits at once. Returns **which**
+    /// reservation this is and the receiver of the values the holder is told of, or `None` if
+    /// the relay is at capacity or this label already has as many holders as it may.
     pub fn reserve(
         &self,
-        did: String,
+        label: Label,
         presented: Presented,
-    ) -> Option<(u64, mpsc::Receiver<CircuitId>)> {
-        if self.holders.load(Ordering::Relaxed) >= MAX_RESERVATIONS {
+        places: u16,
+    ) -> Option<(u64, mpsc::Receiver<Value>)> {
+        if self.holders.load(Ordering::Relaxed) >= MAX_RESERVATIONS || places == 0 {
             return None;
         }
-        let (tx, rx) = mpsc::channel(8);
+        let places = usize::from(places);
+        let (tx, rx) = mpsc::channel(places);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let mut entry = self.reservations.entry(did).or_default();
+        let mut entry = self.reservations.entry(label).or_default();
         if entry.len() >= MAX_HOLDERS_PER_ADDRESS {
             return None;
         }
@@ -156,20 +186,18 @@ impl Circuits {
             generation,
             tx,
             presented,
+            places,
+            told: Arc::default(),
         });
         drop(entry);
         self.holders.fetch_add(1, Ordering::Relaxed);
         Some((generation, rx))
     }
 
-    /// Drop one holder (its control WebSocket closed).
-    ///
-    /// Removes this generation and nothing else, so a node tearing down takes its
-    /// own reservation away and never another holder's — the address keeps
-    /// answering as long as anyone is still there.
-    pub fn release(&self, did: &str, generation: u64) {
+    /// Drop one holder (its channel closed). Removes this generation and nothing else.
+    pub fn release(&self, label: &Label, generation: u64) {
         let mut emptied = false;
-        if let Some(mut entry) = self.reservations.get_mut(did) {
+        if let Some(mut entry) = self.reservations.get_mut(label) {
             let before = entry.len();
             entry.retain(|h| h.generation != generation);
             let removed = before - entry.len();
@@ -179,29 +207,21 @@ impl Circuits {
             emptied = entry.is_empty();
         }
         if emptied {
-            // Only when nothing is left, and only if it is still empty — a holder
-            // may have joined between the two locks.
-            self.reservations.remove_if(did, |_, hs| hs.is_empty());
+            // Only when nothing is left, and only if it is still empty — a holder may have
+            // joined between the two locks.
+            self.reservations.remove_if(label, |_, hs| hs.is_empty());
         }
     }
 
-    /// Drop every holder `admits` no longer lets in, and say how many went.
-    ///
-    /// Called when the rule changes, with the rule as it now stands: a
-    /// reservation is a standing presence, and one held under a rule that has
-    /// since narrowed would otherwise be carried until its own socket ended —
-    /// which is whenever its holder chose. Removing a holder drops the only
-    /// long-lived sender of its control loop, so [`run_reservation`] ends and the
-    /// socket closes; the holder's next upgrade meets the rule at the door.
-    ///
-    /// This is what keeps `open_handler`'s reasoning true — *the target was
-    /// admitted at its own door* — under the rule held now, rather than asking
-    /// the target again at every open.
-    pub fn drop_unadmitted(&self, admits: impl Fn(&str, &Presented) -> bool) -> usize {
+    /// Drop every holder `admits` no longer lets stand, and say how many went. Called when the
+    /// rule changes, with the rule as it now stands. Removing a holder drops the only sender of
+    /// its values, so its channel's loop ends and the connection closes; the holder's next
+    /// stand meets the rule at the door.
+    pub fn drop_unadmitted(&self, admits: impl Fn(&Label, &Presented) -> bool) -> usize {
         let mut dropped = 0usize;
-        self.reservations.retain(|did, holders| {
+        self.reservations.retain(|label, holders| {
             let before = holders.len();
-            holders.retain(|h| admits(did, &h.presented));
+            holders.retain(|h| admits(label, &h.presented));
             dropped += before - holders.len();
             !holders.is_empty()
         });
@@ -211,124 +231,126 @@ impl Circuits {
         dropped
     }
 
-    /// Open a circuit to `target`: notify **every** node holding that address and
-    /// return the circuit id plus a receiver that resolves with the first data
-    /// WebSocket to arrive. `None` if nobody holds it, or if no holder could be
-    /// told.
+    /// Open a circuit to `target`: draw a value for **every** holder of that label with a place
+    /// free, tell each its own, and return the circuit and a receiver that resolves with the
+    /// first holder to come. `None` if nobody holds it, or no holder could be told.
     ///
-    /// Every holder is told rather than one chosen, and the race settles itself:
-    /// [`accept`](Self::accept) takes the pending slot exactly once, so the first
-    /// to dial back is bridged and any other is closed. That is the behaviour
-    /// `DEC-0056` wants without the relay having to model it — an awake device
-    /// answers its own door before the vault holding it does, and the vault
-    /// answers when nothing of theirs is awake.
-    pub async fn open(&self, target: &str) -> Option<(CircuitId, oneshot::Receiver<WebSocket>)> {
-        // Clone the senders and drop the DashMap guard *before* awaiting.
-        let holders: Vec<(u64, mpsc::Sender<CircuitId>)> = self
+    /// Every holder is told rather than one chosen, and the race settles itself: the first to
+    /// come takes the circuit, and every other value drawn for it ends.
+    pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
+        let holders: Vec<(u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>)> = self
             .reservations
             .get(target)
-            .map(|r| r.value().iter().map(|h| (h.generation, h.tx.clone())).collect())?;
-        if holders.is_empty() {
-            return None;
-        }
-        let circuit_id = uuid::Uuid::new_v4().to_string();
-        let (data_tx, data_rx) = oneshot::channel();
-        self.pending.insert(circuit_id.clone(), data_tx);
-
-        let mut told = 0usize;
-        let mut gone: Vec<u64> = Vec::new();
-        for (generation, sender) in holders {
-            if sender.send(circuit_id.clone()).await.is_ok() {
-                told += 1;
-            } else {
-                // That holder's control loop is gone; reap it rather than leaving
-                // an address that looks answered and is not.
-                gone.push(generation);
+            .map(|r| {
+                r.value()
+                    .iter()
+                    .map(|h| (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told)))
+                    .collect()
+            })?;
+        let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let mut drawn = Vec::new();
+        let mut gone = Vec::new();
+        for (generation, sender, places, told) in holders {
+            if told.load(Ordering::Relaxed) >= places {
+                continue;
+            }
+            let value: Value = rand::random();
+            let key = digest(&value);
+            told.fetch_add(1, Ordering::Relaxed);
+            self.drawn.insert(
+                key,
+                Drawn {
+                    value,
+                    circuit,
+                    told: Arc::clone(&told),
+                },
+            );
+            match sender.try_send(value) {
+                Ok(()) => drawn.push(key),
+                Err(e) => {
+                    self.end(&key);
+                    if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                        // That holder's channel is gone; reap it rather than leave a label
+                        // that looks held and is not.
+                        gone.push(generation);
+                    }
+                }
             }
         }
         for generation in gone {
             self.release(target, generation);
         }
-        if told == 0 {
-            self.pending.remove(&circuit_id);
+        if drawn.is_empty() {
             return None;
         }
-        Some((circuit_id, data_rx))
+        self.waiting
+            .lock()
+            .unwrap()
+            .insert(circuit, Waiting { tx, drawn });
+        Some((circuit, rx))
     }
 
-    /// The target delivers its data WebSocket for `circuit_id`. Returns `false` if
-    /// the circuit is unknown/expired (or the initiator already gave up).
-    pub fn accept(&self, circuit_id: &str, ws: WebSocket) -> bool {
-        match self.pending.remove(circuit_id) {
-            Some((_, tx)) => {
-                let bridged = tx.send(ws).is_ok();
-                if bridged {
-                    self.bridged.fetch_add(1, Ordering::Relaxed);
-                }
-                bridged
-            }
-            None => false,
+    /// End one drawn value, giving its holder's place back.
+    fn end(&self, key: &[u8; 32]) {
+        if let Some((_, d)) = self.drawn.remove(key) {
+            d.told.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
-    /// Drop a pending circuit (initiator gave up before the target dialed back).
-    pub fn cancel(&self, circuit_id: &str) {
-        self.pending.remove(circuit_id);
+    /// A holder comes with `value`. Returns where to hand the coming connection, once: every
+    /// value drawn for that circuit ends here. `None` where the value is not one drawn, has
+    /// ended, or was drawn for a circuit already taken. The value is compared in constant
+    /// time.
+    pub fn come(&self, value: &Value) -> Option<oneshot::Sender<Coming>> {
+        let key = digest(value);
+        let (_, d) = self
+            .drawn
+            .remove_if(&key, |_, d| bool::from(d.value.ct_eq(value)))?;
+        d.told.fetch_sub(1, Ordering::Relaxed);
+        let waiting = self.waiting.lock().unwrap().remove(&d.circuit)?;
+        waiting.drawn.iter().for_each(|k| self.end(k));
+        Some(waiting.tx)
+    }
+
+    /// Count one circuit bridged.
+    pub fn joined(&self) {
+        self.bridged.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// End a circuit no holder came to in time: every value drawn for it ends.
+    pub fn cancel(&self, circuit: u64) {
+        let waiting = self.waiting.lock().unwrap().remove(&circuit);
+        if let Some(w) = waiting {
+            w.drawn.iter().for_each(|k| self.end(k));
+        }
     }
 }
 
-/// Bridge two WebSocket streams until either side closes. The relay forwards
-/// opaque frames (the inner mTLS records); it never inspects content.
-pub async fn bridge(a: WebSocket, b: WebSocket) {
-    let (mut a_tx, mut a_rx) = a.split();
-    let (mut b_tx, mut b_rx) = b.split();
-
-    let a_to_b = async {
-        while let Some(Ok(msg)) = a_rx.next().await {
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
-            if b_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    };
-    let b_to_a = async {
-        while let Some(Ok(msg)) = b_rx.next().await {
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
-            if a_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    };
-
+/// Carry bytes between two legs until either side ends, then end the other. The relay
+/// forwards what crosses as it is; it never reads it.
+pub async fn bridge(a: Coming, b: Coming) {
+    let (mut a_r, mut a_w) = tokio::io::split(a);
+    let (mut b_r, mut b_w) = tokio::io::split(b);
+    let a_to_b = pump(&mut a_r, &mut b_w);
+    let b_to_a = pump(&mut b_r, &mut a_w);
     tokio::select! {
         _ = a_to_b => {}
         _ = b_to_a => {}
     }
+    let _ = a_w.shutdown().await;
+    let _ = b_w.shutdown().await;
     debug!("circuit bridge closed");
 }
 
-/// Pump circuit ids to a reserved node over its control socket until it
-/// disconnects. Each id tells the node to dial `/relay/accept?circuit=<id>`.
-pub async fn run_reservation(socket: WebSocket, mut rx: mpsc::Receiver<CircuitId>) {
-    let (mut sink, mut stream) = socket.split();
+async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(r: &mut R, w: &mut W) {
+    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        tokio::select! {
-            cid = rx.recv() => match cid {
-                Some(circuit_id) => {
-                    if sink.send(Message::Text(circuit_id)).await.is_err() {
-                        break; // node disconnected
-                    }
-                }
-                None => break, // registry dropped the sender
-            },
-            incoming = stream.next() => {
-                // The node closed (or errored) its control socket.
-                if matches!(incoming, None | Some(Ok(Message::Close(_))) | Some(Err(_))) {
-                    break;
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if w.write_all(&buf[..n]).await.is_err() || w.flush().await.is_err() {
+                    return;
                 }
             }
         }
@@ -337,211 +359,90 @@ pub async fn run_reservation(socket: WebSocket, mut rx: mpsc::Receiver<CircuitId
 
 #[cfg(test)]
 mod tests {
-    //! End-to-end test of the relay-side circuit: a target reserves, an initiator
-    //! opens a circuit, the target dials back the data leg, and the relay bridges
-    //! bytes both ways — exercising `reserve` → `open` → `accept` → `bridge`.
+    use super::*;
 
-    use super::{Circuits, Presented};
-    use crate::admission::{Admission, RuleState};
-    use crate::server::{build_router, AppState};
-    use crate::store::RendezvousStore;
-    use ed25519_dalek::{Signer, SigningKey};
-    use futures_util::{SinkExt, StreamExt};
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use tokio::net::TcpStream;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    use tokio_tungstenite::tungstenite::Message as TMessage;
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-
-    type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-    fn make_identity() -> (SigningKey, String) {
-        let sk = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
-        let vk = sk.verifying_key();
-        let mut prefixed = vec![0xed_u8, 0x01];
-        prefixed.extend_from_slice(vk.as_bytes());
-        let did = format!("did:key:z{}", bs58::encode(&prefixed).into_string());
-        (sk, did)
-    }
-
-    fn auth_header(sk: &SigningKey, did: &str) -> String {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine as _;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let msg = format!("{did}\n{ts}");
-        let sig = URL_SAFE_NO_PAD.encode(sk.sign(msg.as_bytes()).to_bytes());
-        format!("Ed25519 fingerprint={did} ts={ts} sig={sig}")
-    }
-
-    async fn connect(url: &str, auth: Option<&str>) -> Ws {
-        let mut req = url.into_client_request().unwrap();
-        if let Some(a) = auth {
-            req.headers_mut()
-                .insert("Authorization", a.parse().unwrap());
-        }
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws
-    }
-
-    /// Two holders, one address — and the address answers while any of them is there.
-    ///
-    /// This is not hypothetical. A person's device reserves its own pair door and
-    /// the vault they rent reserves the *same* door, because that is what a door
-    /// is for (`DEC-0056`): the vault answers it while every device of theirs is
-    /// asleep. So a second `reserve` is the ordinary case, not an error.
-    ///
-    /// **The order below is the whole test.** The device reserves, the vault joins,
-    /// and then the *vault* goes — the holder that a replacing registry would have
-    /// treated as the current one. That is the case that was broken: while the
-    /// registry kept a single holder, whichever node reserved last owned the
-    /// address and its departure emptied it, even though the other was still up
-    /// and still holding the same door. Releasing the *displaced* holder instead
-    /// passes against the broken code too, which is why an earlier draft of this
-    /// test proved nothing.
-    ///
-    /// Measured on the two-NAT scenario, 2026-09-09
-    /// (`TASK-a-vault-holds-the-doors-and-the-relay-answers-404`): the two nodes
-    /// took the address from each other on every reconnect, and a sender dialling
-    /// in the gap after the live one died was told 404.
+    /// Two holders, one label — and the label answers while any of them is there. The device
+    /// stands, the vault joins, and then the *vault* goes: the holder a replacing registry would
+    /// have treated as the current one.
     #[test]
     fn a_door_answers_while_any_of_its_holders_is_there() {
         let circuits = Circuits::new();
-        let door = "did:key:zDoorSharedByADeviceAndItsVault".to_string();
+        let door = [7u8; 32];
 
-        let (device, _device_rx) = circuits.reserve(door.clone(), Presented::default()).expect("the device reserves");
-        let (vault, _vault_rx) = circuits.reserve(door.clone(), Presented::default()).expect("the vault reserves it too");
+        let (device, _device_rx) = circuits.reserve(door, Presented::default(), 16).expect("the device stands");
+        let (vault, _vault_rx) = circuits.reserve(door, Presented::default(), 16).expect("the vault stands too");
         assert_ne!(device, vault, "each holder is told which one it is");
-        assert_eq!(
-            circuits.holders_of(&door),
-            2,
-            "the second holder joined the address rather than taking it"
-        );
+        assert_eq!(circuits.holders_of(&door), 2, "the second holder joined the label rather than taking it");
 
-        // The holder that arrived last goes away. The other is still there, so the
-        // door must keep answering with no reconnect in between.
         circuits.release(&door, vault);
         assert!(
             circuits.has_reservation(&door),
-            "one holder left and took the other's reservation with it, so this door \
-             now answers nothing while a node holding it is still up"
+            "one holder left and took the other's reservation with it"
         );
         assert_eq!(circuits.holders_of(&door), 1);
-
-        // Releasing a generation that is no longer there changes nothing — a
-        // holder that tears down twice must not take the other away.
         circuits.release(&door, vault);
-        assert_eq!(circuits.holders_of(&door), 1);
-
-        // And the last holder leaving empties it.
+        assert_eq!(circuits.holders_of(&door), 1, "a holder that tears down twice takes no other away");
         circuits.release(&door, device);
         assert!(!circuits.has_reservation(&door));
         assert_eq!(circuits.reservation_count(), 0, "no holder is left counted");
     }
 
+    /// Each holder told of a circuit is told a value of its own, and the first to come takes
+    /// the circuit: the other's value ends with it.
     #[tokio::test]
-    async fn relayed_circuit_bridges_bytes_end_to_end() {
-        // A relay whose rule is *anyone* (every signed handle is admitted).
-        let state = Arc::new(AppState {
-            store: RendezvousStore::new(),
-            ttl_secs: 60,
-            require_lookup_auth: true,
-            admission: Admission::in_memory(
-                &"ab".repeat(32),
-                RuleState { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, ..RuleState::default() },
-            ),
-            circuits: Circuits::new(),
-            identity: crate::identity::RelayKey::in_memory(),
-            advertise: String::new(),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
-
-        let (target_sk, target_did) = make_identity();
-        let (init_sk, init_did) = make_identity();
-
-        // Target holds a reservation.
-        let mut reservation = connect(
-            &format!("ws://{addr}/relay/reserve"),
-            Some(&auth_header(&target_sk, &target_did)),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Initiator opens a circuit to the target.
-        let mut initiator = connect(
-            &format!("ws://{addr}/relay/open?to={target_did}"),
-            Some(&auth_header(&init_sk, &init_did)),
-        )
-        .await;
-
-        // Target is told to accept circuit <id> over its reservation.
-        let circuit_id = match reservation.next().await {
-            Some(Ok(TMessage::Text(id))) => id,
-            other => panic!("expected circuit id, got {other:?}"),
-        };
-
-        // Target dials back the data leg.
-        let mut data = connect(&format!("ws://{addr}/relay/accept?circuit={circuit_id}"), None).await;
-
-        // Initiator → target.
-        initiator
-            .send(TMessage::Binary(b"hello".to_vec()))
-            .await
-            .unwrap();
-        match data.next().await {
-            Some(Ok(TMessage::Binary(b))) => assert_eq!(b, b"hello"),
-            other => panic!("expected binary hello, got {other:?}"),
-        }
-
-        // Target → initiator (reverse direction through the same bridge).
-        data.send(TMessage::Binary(b"world".to_vec()))
-            .await
-            .unwrap();
-        match initiator.next().await {
-            Some(Ok(TMessage::Binary(b))) => assert_eq!(b, b"world"),
-            other => panic!("expected binary world, got {other:?}"),
-        }
-
+    async fn each_holder_is_told_its_own_value_and_one_coming_takes_the_circuit() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        let (_, mut a) = circuits.reserve(door, Presented::default(), 4).unwrap();
+        let (_, mut b) = circuits.reserve(door, Presented::default(), 4).unwrap();
+        let (_, _rx) = circuits.open(&door).expect("an open is told to its holders");
+        let (va, vb) = (a.recv().await.unwrap(), b.recv().await.unwrap());
+        assert_ne!(va, vb, "a value is drawn for each holder told");
+        assert_eq!(circuits.drawn_count(), 2);
+        assert!(circuits.come(&vb).is_some(), "the first to come takes the circuit");
+        assert_eq!(circuits.drawn_count(), 0, "every value drawn for the circuit ended with the coming");
+        assert!(circuits.come(&va).is_none(), "the other's value ended with it");
+        assert!(circuits.come(&vb).is_none(), "a value is good for one coming");
+        assert_eq!(circuits.drawn_count(), 0);
     }
 
+    /// A value the relay did not draw is no coming, nor is one a bit off, nor one whose wait
+    /// ran out.
     #[tokio::test]
-    async fn open_to_unreserved_target_is_rejected() {
-        let state = Arc::new(AppState {
-            store: RendezvousStore::new(),
-            ttl_secs: 60,
-            require_lookup_auth: true,
-            admission: Admission::in_memory(
-                &"ab".repeat(32),
-                RuleState { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, ..RuleState::default() },
-            ),
-            circuits: Circuits::new(),
-            identity: crate::identity::RelayKey::in_memory(),
-            advertise: String::new(),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
+    async fn a_value_not_drawn_or_ended_admits_nothing() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        let (_, mut rx) = circuits.reserve(door, Presented::default(), 4).unwrap();
+        let (circuit, _w) = circuits.open(&door).unwrap();
+        let value = rx.recv().await.unwrap();
+        assert!(circuits.come(&rand::random()).is_none());
+        let mut near = value;
+        near[31] ^= 1;
+        assert!(circuits.come(&near).is_none(), "one bit off");
+        circuits.cancel(circuit);
+        assert!(circuits.come(&value).is_none(), "a value ends with its circuit's wait");
+    }
 
-        let (init_sk, init_did) = make_identity();
-        let (_t_sk, target_did) = make_identity();
-        let mut req = format!("ws://{addr}/relay/open?to={target_did}")
-            .into_client_request()
-            .unwrap();
-        req.headers_mut().insert(
-            "Authorization",
-            auth_header(&init_sk, &init_did).parse().unwrap(),
-        );
-        // No reservation for the target → the upgrade is refused (404).
-        assert!(tokio_tungstenite::connect_async(req).await.is_err());
-
+    /// A holder is told of no more circuits at once than its places, and a place comes back
+    /// when a value is come with or ends.
+    #[tokio::test]
+    async fn a_holder_is_told_of_no_more_circuits_at_once_than_its_places() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        let (_, mut rx) = circuits.reserve(door, Presented::default(), 2).unwrap();
+        let (c1, _w1) = circuits.open(&door).expect("one place");
+        let (_c2, _w2) = circuits.open(&door).expect("two places");
+        assert!(circuits.open(&door).is_none(), "no third place");
+        let (v1, v2) = (rx.recv().await.unwrap(), rx.recv().await.unwrap());
+        circuits.cancel(c1);
+        assert!(circuits.open(&door).is_some(), "a place came back");
+        assert!(circuits.come(&v1).is_none(), "the first circuit's value ended with it");
+        assert!(circuits.come(&v2).is_some());
+        let v3 = rx.recv().await.unwrap();
+        assert!(circuits.come(&v3).is_some());
+        assert_eq!(circuits.drawn_count(), 0, "a value is ended by its coming");
+        assert!(circuits.open(&door).is_some(), "a coming gives its place back");
+        assert!(circuits.open(&door).is_some(), "both places are free again");
+        assert!(circuits.open(&door).is_none());
     }
 }

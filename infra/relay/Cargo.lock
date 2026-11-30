@@ -1078,6 +1078,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotton-handshake"
+version = "0.1.0"
+dependencies = [
+ "hkdf",
+ "kotton-wire",
+ "sha2",
+ "snow",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "kotton-pair"
 version = "0.1.0"
 dependencies = [
@@ -1111,12 +1123,14 @@ dependencies = [
  "futures-util",
  "hmac",
  "kotton-ed25519",
+ "kotton-handshake",
  "kotton-wire",
  "libc",
  "rand",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.21.0",
@@ -1124,6 +1138,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1658,6 +1674,18 @@ name = "smallvec"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+
+[[package]]
+name = "snow"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "850948bee068e713b8ab860fe1adc4d109676ab4c3b621fd8147f06b261f2f85"
+dependencies = [
+ "rand_core",
+ "ring",
+ "rustc_version",
+ "subtle",
+]
 
 [[package]]
 name = "socket2"

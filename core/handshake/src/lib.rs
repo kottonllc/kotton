@@ -124,6 +124,8 @@ pub enum Closed {
     LaterVersion,
     /// A relay's channel delivered a key other than the one the caller holds for that relay.
     AnotherKey,
+    /// A relay's sealed word names a highest version below the one in use.
+    EarlierVersion,
 }
 
 impl From<snow::Error> for Closed {

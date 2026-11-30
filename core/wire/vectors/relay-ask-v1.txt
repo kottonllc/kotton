@@ -18,6 +18,9 @@
 # An answer is one byte, its kind: 01 stands, 02 joined, 03 nobody holds that door, 04 not
 # admitted, 05 full, 07 not reached; 06 is reached, whose bytes are the carry's. A far relay's
 # answer, as a relay that carries passes it back, is 08 and then that answer's byte.
+# Every ask begins with its kind. ff is never given, so no build knows it: `ask_of_a_kind_not_known`
+# is that kind and then 32 bytes, and `answer_to_an_ask_not_known` is the answer a relay gives it
+# whatever follows the kind, not admitted, in the one form.
 stand_signing_input = 6b6f74746f6e2d72656c61792d7374616e64aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6666666666666666666666666666666666666666666666666666666666666666
 stand_tag_input = 6b6f74746f6e2d72656c61792d7374616e642d746167aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6666666666666666666666666666666666666666666666666666666666666666
 stand_with_tag = 01666666666666666666666666666666666666666666666666666666666666666600001088888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888019999999999999999999999999999999999999999999999999999999999999999
@@ -34,3 +37,5 @@ answer_far_joined = 0802
 answer_far_nobody_holds = 0803
 answer_far_not_admitted = 0804
 answer_far_full = 0805
+ask_of_a_kind_not_known = ffc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1
+answer_to_an_ask_not_known = 04

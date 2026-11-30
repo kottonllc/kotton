@@ -60,6 +60,8 @@ fn the_committed_ask_vectors_are_what_is_made() {
         ("answer_far_nobody_holds", Answer::FarRelays(FarAnswer::NobodyHolds).encode()),
         ("answer_far_not_admitted", Answer::FarRelays(FarAnswer::NotAdmitted).encode()),
         ("answer_far_full", Answer::FarRelays(FarAnswer::Full).encode()),
+        ("ask_of_a_kind_not_known", ask_not_known()),
+        ("answer_to_an_ask_not_known", Answer::NotAdmitted.encode()),
     ];
     let made: Vec<(String, String)> = made
         .into_iter()
@@ -87,6 +89,24 @@ fn the_committed_ask_vectors_are_what_is_made() {
     ] {
         assert_eq!(Answer::decode(&vector(name)), Ok(answer), "{name}");
     }
+}
+
+/// An ask of the kind no build knows: its kind byte, then the bytes an ask to come would carry.
+fn ask_not_known() -> Vec<u8> {
+    [&[KIND_NOT_KNOWN][..], &VALUE].concat()
+}
+
+#[test]
+fn an_ask_of_a_kind_not_known_is_no_ask_of_any_kind_known() {
+    let ask = vector("ask_of_a_kind_not_known");
+    assert_eq!(ask[0], KIND_NOT_KNOWN, "an ask begins with its kind");
+    assert!(Stand::decode(&ask).is_err());
+    assert!(Come::decode(&ask).is_err());
+    for known in [KIND_STAND, KIND_COME, KIND_OPEN, KIND_CARRY] {
+        assert_ne!(known, KIND_NOT_KNOWN);
+        assert_ne!(known, 0, "no kind is 0");
+    }
+    assert_eq!(Answer::decode(&vector("answer_to_an_ask_not_known")), Ok(Answer::NotAdmitted));
 }
 
 #[test]
