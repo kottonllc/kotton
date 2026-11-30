@@ -168,6 +168,24 @@ pub trait MessageHost: Send + Sync {
     /// cannot be listed, never an empty one.
     async fn outbox_entries(&self, user_id: &str) -> anyhow::Result<Vec<OutboxEntry>>;
 
+    /// Whether `user_id`'s outbox still holds the entry `id`, asked without
+    /// reading it or any other. An error when the outbox cannot be asked.
+    ///
+    /// What a try asks of the outbox — whether this entry is still held, which
+    /// of a share's ranges are owed — is answered from this, never from
+    /// [`Self::outbox_entries`]: an entry holds its sealed bytes, a range of a
+    /// streamed share four MiB of them, and a try that read every entry to
+    /// ask after one made each pass over a stream cost its ranges squared.
+    async fn outbox_holds(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
+        Ok(self.outbox_entries(user_id).await?.iter().any(|e| e.id == id))
+    }
+
+    /// The entry under `id` in `user_id`'s outbox, read alone — `None` when the
+    /// outbox does not hold it, an error when it cannot be read.
+    async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
+        Ok(self.outbox_entries(user_id).await?.into_iter().find(|e| e.id == id))
+    }
+
     /// Keep `entry` in `user_id`'s outbox, replacing the one under its id.
     async fn keep_outbox_entry(&self, user_id: &str, entry: &OutboxEntry) -> anyhow::Result<()>;
 
@@ -256,6 +274,19 @@ pub trait MessageHost: Send + Sync {
     /// when it cannot be listed, since read as empty a stream would never be
     /// whole and a share never filed.
     async fn stream_keys(&self, user_id: &str) -> Result<Vec<String>, String>;
+
+    /// Whether `user_id`'s stream shelf holds `key`, asked without reading it
+    /// or anything else on the shelf — an error, never `false`, when it cannot
+    /// be asked.
+    ///
+    /// What a range's landing asks of the shelf — whether its manifest waits,
+    /// whether it is kept already, whether the stream is whole — is answered
+    /// from this, never from [`Self::stream_keys`]: what is on the shelf is
+    /// four MiB ranges, and a landing that took the shelf's every key to ask
+    /// after a few made each stream cost its ranges squared.
+    async fn stream_holds(&self, user_id: &str, key: &str) -> Result<bool, String> {
+        Ok(self.stream_keys(user_id).await?.iter().any(|k| k == key))
+    }
 
     /// What [`Self::stream_keep`] kept under `key`.
     async fn stream_read(&self, user_id: &str, key: &str) -> Result<Vec<u8>, String>;
@@ -4045,6 +4076,10 @@ pub(crate) mod test_node {
         /// This person's outbox: what waits for a device of its recipient's
         /// to sign for it — a streamed share's manifest and its ranges.
         pub outbox: Mutex<Vec<OutboxEntry>>,
+        /// How many times every entry of the outbox was read at once
+        /// ([`MessageHost::outbox_entries`]); asking after one entry, or
+        /// reading it alone, is not counted.
+        pub outbox_reads: std::sync::atomic::AtomicUsize,
         /// This person's stream shelf, by key.
         pub shelf: Mutex<Vec<(String, Vec<u8>)>>,
         /// Whether a door this node dials takes what it is handed, as a vault
@@ -4096,6 +4131,7 @@ pub(crate) mod test_node {
                 tree: Mutex::new(Vec::new()),
                 handed: Mutex::new(Vec::new()),
                 outbox: Mutex::new(Vec::new()),
+                outbox_reads: std::sync::atomic::AtomicUsize::new(0),
                 shelf: Mutex::new(Vec::new()),
                 takes: std::sync::atomic::AtomicBool::new(false),
                 fails_message_reads: std::sync::atomic::AtomicBool::new(false),
@@ -4221,7 +4257,14 @@ pub(crate) mod test_node {
             self.notes.lock().unwrap().iter().find(|n| n.did == self.did).cloned()
         }
         async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<OutboxEntry>> {
+            self.outbox_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.outbox.lock().unwrap().clone())
+        }
+        async fn outbox_holds(&self, _: &str, id: &str) -> anyhow::Result<bool> {
+            Ok(self.outbox.lock().unwrap().iter().any(|e| e.id == id))
+        }
+        async fn outbox_entry(&self, _: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
+            Ok(self.outbox.lock().unwrap().iter().find(|e| e.id == id).cloned())
         }
         async fn keep_outbox_entry(&self, _: &str, entry: &OutboxEntry) -> anyhow::Result<()> {
             if self.fails_outbox_keep.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5046,6 +5089,36 @@ mod tests_channel_share {
             assert_eq!((kept[0]["channel_did"].as_str(), kept[0]["type"].as_str()), (Some(CHANNEL), Some("share")));
             assert!(node.shelf.lock().unwrap().is_empty(), "{did}: the stream was left on the shelf");
         }
+    }
+
+    /// **A pass over a streamed share reads the whole outbox once, however
+    /// many ranges it hands.** Sam's share of six MiB waits in Sam's outbox,
+    /// a manifest and two ranges for each member, and a pass hands all six.
+    /// Each range's try asks only whether the outbox still holds it, and the
+    /// pass asks only which ranges are still owed: both are asked of one entry
+    /// at a time, so the one read of every entry is the one the pass begins
+    /// with. An entry holds its sealed bytes — a range of a stream four
+    /// MiB of them — so a read of every entry per range made one pass over a
+    /// stream cost its ranges squared, and on a slow store kept a stream of
+    /// four ranges from landing for minutes after its recipient came back.
+    ///
+    /// Red when a try reads every entry to ask after itself, as until
+    /// 2026-11-30: eight reads, one for each of the six entries — every piece
+    /// of a member's copy asks whether it is still held — and one at each end
+    /// of the pass.
+    #[tokio::test]
+    async fn a_pass_over_a_streamed_share_reads_the_whole_outbox_once_however_many_ranges_it_hands() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let household = Household::new();
+        let sam = household.node(SAM);
+        sam_shares(&sam, &a_photo(SIX_MIB)).await;
+        assert_eq!(sam.outbox.lock().unwrap().len(), 2 * 3, "a manifest and two ranges for each member");
+
+        sam.takes.store(true, SeqCst);
+        sam.outbox_reads.store(0, SeqCst);
+        assert_eq!(outbox::retry_due(&sam, "u", u64::MAX, outbox::Retry::DEFAULT).await, 6);
+        assert_eq!(sam.outbox.lock().unwrap().len(), 6, "held by a door that signs for nothing, all of it waits");
+        assert_eq!(sam.outbox_reads.load(SeqCst), 1, "every entry was read more than once in one pass");
     }
 
     /// **A range of a group's share opens only for a holder of its epoch, and

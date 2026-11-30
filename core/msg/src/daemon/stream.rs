@@ -152,11 +152,10 @@ pub(crate) async fn keep_range(
 ) -> Result<bool, NotTaken> {
     range.holds_bytes(bytes).map_err(NotTaken::Verdict)?;
     let stream = Stream::of(sender_did, &range.digest, range.size, &range.share);
-    let keys = shelf(host, user_id).await?;
-    if keys.iter().any(|k| *k == stream.refused()) {
+    if holds(host, user_id, &stream.refused()).await? {
         return Err(NotTaken::Verdict("its stream did not hash to its digest, and was refused".to_string()));
     }
-    if !keys.iter().any(|k| *k == stream.waiting()) {
+    if !holds(host, user_id, &stream.waiting()).await? {
         // A range that arrives after its share was filed — another copy of it,
         // dialled on another path — is held already, in the file.
         if is_filed(host, user_id, sender_did, &range.share, channel_did).await? {
@@ -165,7 +164,7 @@ pub(crate) async fn keep_range(
         return Err(NotTaken::Again("the share these bytes are part of has not arrived".to_string()));
     }
     let key = stream.range(range.offset);
-    if keys.contains(&key) {
+    if holds(host, user_id, &key).await? {
         return Ok(false);
     }
     host.stream_keep(user_id, &key, bytes).await.map_err(NotTaken::Again)?;
@@ -215,8 +214,7 @@ pub(crate) async fn whole_and_waiting(
     range: &Range,
 ) -> Option<(DmInner, SealedDm)> {
     let stream = Stream::of(sender_did, &range.digest, range.size, &range.share);
-    let keys = shelf(host, user_id).await.ok()?;
-    if !is_whole(&stream, range.size, &keys) || !keys.contains(&stream.waiting()) {
+    if !holds(host, user_id, &stream.waiting()).await.ok()? || !is_whole(host, user_id, &stream, range.size).await.ok()? {
         return None;
     }
     let bytes = host.stream_read(user_id, &stream.waiting()).await.ok()?;
@@ -237,11 +235,10 @@ pub(crate) async fn bytes_of(
     share: &str,
 ) -> Result<Option<Vec<u8>>, NotTaken> {
     let stream = Stream::of(sender_did, &manifest.digest, manifest.size, share);
-    let keys = shelf(host, user_id).await?;
-    if keys.contains(&stream.refused()) {
+    if holds(host, user_id, &stream.refused()).await? {
         return Err(NotTaken::Verdict("its bytes do not match the digest it carries".to_string()));
     }
-    if !is_whole(&stream, manifest.size, &keys) {
+    if !is_whole(host, user_id, &stream, manifest.size).await? {
         return Ok(None);
     }
     let mut bytes = Vec::with_capacity(manifest.size as usize);
@@ -255,6 +252,7 @@ pub(crate) async fn bytes_of(
     if bytes.len() as u64 != manifest.size || crate::share::digest_of(&bytes) != manifest.digest {
         // Kept first, so a node that stops between the two still refuses it.
         host.stream_keep(user_id, &stream.refused(), b"").await.map_err(NotTaken::Again)?;
+        let keys = shelf(host, user_id).await?;
         for key in keys.iter().filter(|k| stream.owns(k) && **k != stream.refused()) {
             let _ = host.stream_drop(user_id, key).await;
         }
@@ -319,8 +317,19 @@ pub(crate) async fn done(host: &dyn MessageHost, user_id: &str, sender_did: &str
     }
 }
 
-fn is_whole(stream: &Stream, size: u64, keys: &[String]) -> bool {
-    (0..range_count(size)).all(|i| keys.contains(&stream.range(i * RANGE_LEN as u64)))
+/// Whether every range of `stream` is kept, asked one range at a time.
+async fn is_whole(host: &dyn MessageHost, user_id: &str, stream: &Stream, size: u64) -> Result<bool, NotTaken> {
+    for i in 0..range_count(size) {
+        if !holds(host, user_id, &stream.range(i * RANGE_LEN as u64)).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the shelf holds `key`, read from nothing but its own entry.
+async fn holds(host: &dyn MessageHost, user_id: &str, key: &str) -> Result<bool, NotTaken> {
+    host.stream_holds(user_id, key).await.map_err(NotTaken::Again)
 }
 
 async fn shelf(host: &dyn MessageHost, user_id: &str) -> Result<Vec<String>, NotTaken> {
