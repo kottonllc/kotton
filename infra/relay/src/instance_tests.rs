@@ -48,10 +48,27 @@ fn an_instance_is_created_for_its_operators_key_and_creation_prints_its_line() {
     let key = RelayKey::open_existing(&dir).unwrap().expect("its own key is made at creation");
     assert_eq!(
         line,
-        InstanceLine { kind: OperatedService::Relay, hint: "http://relay.example:7700".into(), key: key.public() }
+        InstanceLine::new(OperatedService::Relay, "http://relay.example:7700", key.public()).unwrap()
     );
     assert_eq!(InstanceLine::parse(&line.to_text()).unwrap(), line, "the line reads back");
     assert!(!dir.join("rule.json").exists(), "creation sets no rule: the operator's first set does");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A `create` whose announced address is not an address of kind 1 refuses before it takes
+/// the lock or writes anything**, so nothing is created; a `create` after it, with an address a
+/// line can name, makes the relay and returns its line.
+#[test]
+fn a_create_whose_address_is_no_relays_is_refused_and_leaves_nothing_created() {
+    let dir = state_dir();
+    for bad in ["relay.example:7700", "http://relay.example:7700/path", "http://relay_example:7700"] {
+        let e = instance::create(&dir, OPERATOR, bad).unwrap_err().to_string();
+        assert!(e.contains("nothing was created"), "{bad}: {e}");
+        assert!(!dir.exists() || everything(&dir).is_empty(), "{bad}: something was written: {:?}", everything(&dir));
+    }
+    let line = instance::create(&dir, OPERATOR, "http://relay.example:7700").unwrap();
+    assert_eq!(line.hint(), "http://relay.example:7700");
+    assert_eq!(operators(&dir), [OPERATOR]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -67,7 +84,7 @@ fn creating_over_an_existing_instance_refuses_and_changes_nothing() {
     assert!(e.contains("has an operator") && e.contains("operator enrol"), "{e}");
     assert_eq!(everything(&dir), before, "a refused create changed the state");
     let key = RelayKey::open_existing(&dir).unwrap().unwrap();
-    assert_eq!(instance::line(&key, ""), line, "the line is the one creation printed");
+    assert_eq!(instance::line(&key, "").unwrap(), line, "the line is the one creation printed");
     let _ = std::fs::remove_dir_all(dir);
 }
 

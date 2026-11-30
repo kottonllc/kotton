@@ -1031,6 +1031,10 @@ fn adds_instead(posture: Posture) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Invited {
     pub(crate) invite: Invite,
+    /// The meeting relay's list of addresses, as the invite wrote it: what the relay
+    /// offered in the ceremony's last frame names it by (kotton-protocol, "An address says its
+    /// kind, and a key may have more than one").
+    pub(crate) relay_addresses: kotton_wire::address::AddressList,
     pub(crate) relay_key: [u8; 32],
     pub(crate) vault_key: [u8; 32],
     pub(crate) admission: Option<kotton_net::rendezvous::AdmissionKey>,
@@ -1059,12 +1063,23 @@ fn read_admit_code(code: &str) -> io::Result<AdmitCode> {
     let code = code.trim();
     if code.starts_with(INVITE_PREFIX) || code.starts_with(LINE_PREFIX) {
         return match Code::parse(code).map_err(io::Error::other)? {
-            Code::Invite(InviteCode::Vault { key, words, relay_key, relay_hint, invited }) => Ok(AdmitCode::Invite(Invited {
-                invite: Invite::meeting(&relay_hint, &words),
+            Code::Invite(code @ InviteCode::Vault { .. }) => {
+                let hint = code.relay_hint();
+                let InviteCode::Vault { key, words, relay_key, relay_addresses, invited } = code else { unreachable!() };
+                if hint.is_empty() {
+                    return Err(io::Error::other(
+                        "this vault's invite names no address its meeting relay is reached at (kind 1), so nothing \
+                         was admitted",
+                    ));
+                }
+                Ok(AdmitCode::Invite(Invited {
+                invite: Invite::meeting(&hint, &words),
+                relay_addresses,
                 relay_key,
                 vault_key: key,
                 admission: invited.map(kotton_net::rendezvous::AdmissionKey::from_bytes),
-            })),
+            }))
+            }
             Code::Invite(InviteCode::Relay { .. }) => Err(io::Error::other(
                 "this is a relay's invite: it is stood at, not admitted — paste it at Settings' door, or \
                  `relay set <invite>` on this device",
@@ -1084,9 +1099,15 @@ fn read_admit_code(code: &str) -> io::Result<AdmitCode> {
 }
 
 /// The relay an invite met at, as the line the ceremony's last frame offers it
-/// in: its key, and the address it was met at as the hint.
-pub(crate) fn relay_offered(url: &str, key: [u8; 32]) -> String {
-    kotton_wire::line::InstanceLine { kind: kotton_wire::ipc::OperatedService::Relay, hint: url.to_string(), key }.to_text()
+/// in: its key, and its list of addresses as the invite wrote it.
+pub(crate) fn relay_offered(addresses: &kotton_wire::address::AddressList, key: [u8; 32]) -> String {
+    kotton_wire::line::InstanceLine {
+        kind: kotton_wire::ipc::OperatedService::Relay,
+        addresses: Some(addresses.clone()),
+        key,
+        relay: None,
+    }
+    .to_text()
 }
 
 /// What the person is told when the vault that answered is not the one the
@@ -1189,7 +1210,7 @@ pub async fn handle_device_admit(
     let Handout { handed: handed_drives, not_handed } = drives_to_hand(&db, &user_id).await;
     let relay_offer = invite
         .filter(|_| own_relay_url.is_empty())
-        .map(|inv| relay_offered(&inv.invite.relay_url, inv.relay_key));
+        .map(|inv| relay_offered(&inv.relay_addresses, inv.relay_key));
 
     let (tx, rx) = mpsc::channel::<UserResponse>(16);
     tokio::spawn(async move {
@@ -1675,11 +1696,16 @@ pub async fn handle_device_invite(
     // key its operator told it with its reach set (`StandAt`) — and does so
     // before the code is handed to anyone, so a relay that refuses this node
     // refuses the mint rather than the person handed the code.
+    // The code is made first: an invite whose relay is at no address a code can name is
+    // refused before anything is reserved.
+    let code = invite
+        .code_for(node_key.verifying_key().to_bytes(), relay_key, invited.as_ref())
+        .map_err(|e| io::Error::other(format!("the invite names its relay by an address that is none: {e}")))?
+        .to_text();
     let admission = runtime.reachability().present_at_own_relay();
     let reserved = kotton_peer::pairing::reserve_invite(&invite, admission.as_ref())
         .await
         .map_err(|e| io::Error::other(not_minted(&invite.relay_url, &e)))?;
-    let code = invite.code_for(node_key.verifying_key().to_bytes(), relay_key, invited.as_ref()).to_text();
     let expires_at = (now_secs() as u64).checked_add(ttl_seconds).ok_or_else(|| {
         io::Error::other(format!("an invite of {ttl_seconds}s expires past any timestamp"))
     })?;

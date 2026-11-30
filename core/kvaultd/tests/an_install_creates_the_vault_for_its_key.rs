@@ -145,7 +145,7 @@ fn an_install_given_a_key_ends_by_printing_the_services_line() {
     let last = stdout.lines().last().unwrap_or_default();
     let line = InstanceLine::parse(last).unwrap_or_else(|e| panic!("{e}: {}", said(&out)));
     assert_eq!(line.kind, OperatedService::Vault);
-    assert!(line.hint.ends_with(":7710"), "the line names the port the settings announce: {last}");
+    assert!(line.hint().ends_with(":7710"), "the line names the port the settings announce: {last}");
     assert!(stdout.contains("systemctl enable --now kotton-vault"), "{}", said(&out));
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -215,7 +215,7 @@ fn a_kept_vault_address_in_quotes_installs_and_the_line_names_it() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let last = stdout.lines().last().unwrap_or_default();
         let line = InstanceLine::parse(last).unwrap_or_else(|e| panic!("{e}: {}", said(&out)));
-        assert_eq!(line.hint, "192.0.2.7:7710", "quoted with {q}: {last}");
+        assert_eq!(line.hint(), "192.0.2.7:7710", "quoted with {q}: {last}");
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), kept, "a kept vault.env was changed");
     }
 }

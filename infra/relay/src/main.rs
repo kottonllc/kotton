@@ -258,7 +258,11 @@ async fn main() -> anyhow::Result<()> {
     info!(key = %identity.public_hex(), advertise = %cli.advertise, "relay key");
     // Every start prints the relay's line (RFC-0084 V20): its key and where it
     // says it is reached. It confers nothing, so the journal may keep it.
-    println!("{}", instance::line(&identity, &cli.advertise).to_text());
+    // An address announced that no line can name is said, and the relay still starts.
+    match instance::line(&identity, &cli.advertise) {
+        Ok(line) => println!("{}", line.to_text()),
+        Err(why) => eprintln!("{why:#}; this start prints no line"),
+    }
 
     let store = RendezvousStore::new();
     spawn_eviction_task(store.clone());

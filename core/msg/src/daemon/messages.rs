@@ -4495,7 +4495,7 @@ mod tests_roster {
         let signer = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
         let public = |seed: u8| signer(seed).verifying_key().to_bytes();
         let now = now_secs();
-        let relays = [kotton_crypto::reach_note::RelayRef { key: None, addr: "https://relay.sam".into(), admit: None }];
+        let relays = [kotton_crypto::reach_note::RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.sam").unwrap(), admit: None }];
         let note_of = |did: &str, seed: u8| kotton_crypto::reach_note::next(None, did, &relays, &[], &signer(seed), now).unwrap();
         let members = [
             // Sam: a key, a note and Sam's own log.
@@ -5891,7 +5891,11 @@ mod tests_co_member {
             PEOPLE
                 .iter()
                 .map(|(_, did, _)| {
-                    let relay = RelayRef { key: None, addr: format!("https://relay.{}", name(did)), admit: None };
+                    let relay = RelayRef {
+                        key: None,
+                        addresses: kotton_crypto::reach_note::AddressList::of_relay_url(&format!("https://relay.{}", name(did))).unwrap(),
+                        admit: None,
+                    };
                     let device = hex::encode(public(did));
                     kotton_crypto::reach_note::next(None, did, &[relay], &[device], &key(did), now).unwrap()
                 })

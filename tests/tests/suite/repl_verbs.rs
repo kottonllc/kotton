@@ -362,8 +362,9 @@ async fn id_recover_refuses_before_anything_when_no_passphrase_is_chosen() {
         (
             vec![
                 phrase.clone(),
-                "kotton-instance:vault:0707070707070707070707070707070707070707070707070707070707070707@127.0.0.1:9"
-                    .to_string(),
+                kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, "127.0.0.1:9", [7; 32])
+                    .unwrap()
+                    .to_text(),
                 "abandon-ability-able-about-above".to_string(),
                 "something else".to_string(),
             ],

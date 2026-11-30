@@ -265,4 +265,13 @@ mod tests {
             "HTTP error from rendezvous server: 500 \u{2014} `not an operator\\u{60}\\nFORGED-0b7d: admitted`"
         );
     }
+
+    /// The URL reader's reading of two hosts, pinned.
+    #[test]
+    fn the_url_reader_reads_these_hosts_as_pinned() {
+        for (host, read) in [("0x7f000001", [127, 0, 0, 1]), ("1.2.3.0x4", [1, 2, 3, 4])] {
+            let url = url::Url::parse(&format!("http://{host}:7700/")).expect("read");
+            assert_eq!(url.host(), Some(url::Host::Ipv4(std::net::Ipv4Addr::from(read))), "{host}");
+        }
+    }
 }

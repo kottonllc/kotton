@@ -44,7 +44,7 @@ fn kept_and_line(kind: OperatedService) -> (Vec<OperatorCredential>, InstanceLin
         OperatedService::Vault => "203.0.113.9:7710",
         OperatedService::Relay => "http://203.0.113.9:7700",
     };
-    (vec![kept("home", 5), kept("cabin", 6)], InstanceLine { kind, hint: hint.to_string(), key: [9u8; 32] })
+    (vec![kept("home", 5), kept("cabin", 6)], InstanceLine::new(kind, hint, [9u8; 32]).unwrap())
 }
 
 /// Programs typed at an instance's host, not in the shell. The copy names them

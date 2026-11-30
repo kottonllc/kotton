@@ -431,18 +431,21 @@ pub fn recovery_card(
 }
 
 /// The vault's line for a node that keeps a copy, and the address in it:
-/// `kotton-instance:vault:<its key>@<its address>`, printed by the one printer
+/// `kotton-instance:vault:<its key>@<its address>`, the address of kind 2 in the one
+/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), printed
+/// by the one printer
 /// ([`kotton_wire::line::InstanceLine::to_text`]) and read back by the one parser
 /// `enrol` reads lines with. The key is the one the node presents and was paired
-/// under, the address the first one recorded for it. `None` when none was.
+/// under, the address the first one recorded for it that an address can be: an IPv6
+/// address with a zone is none, since a zone is the recording machine's own and an
+/// address carries none, and is passed over. `None` when no such address was recorded.
 pub fn recovery_line(node: &kotton_wire::peer::PairedNode) -> Option<(String, std::net::SocketAddr)> {
-    let addr = *node.addresses.first()?;
-    let line = kotton_wire::line::InstanceLine {
-        kind: kotton_wire::ipc::OperatedService::Vault,
-        hint: addr.to_string(),
-        key: node.public_key,
-    };
-    Some((line.to_text(), addr))
+    node.addresses.iter().find_map(|addr| {
+        let line =
+            kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &addr.to_string(), node.public_key)
+                .ok()?;
+        Some((line.to_text(), *addr))
+    })
 }
 
 /// Whether an address is one a device somewhere else could dial.
@@ -556,10 +559,10 @@ mod tests {
     fn a_vaults_line_reads_back_as_its_key_and_address() {
         let n = node("blind-vps", "203.0.113.9:7710");
         let (line, addr) = recovery_line(&n).expect("a node with an address has a line");
-        assert_eq!(line, format!("kotton-instance:vault:{}@203.0.113.9:7710", "07".repeat(32)));
+        assert_eq!(line, format!("kotton-instance:vault:{}@01020007011e1ecb007109", "07".repeat(32)));
         let read = kotton_wire::line::InstanceLine::parse(&line).expect("the line parses");
         assert_eq!(read.key, n.public_key);
-        assert_eq!(read.hint.parse::<std::net::SocketAddr>().expect("an address"), addr);
+        assert_eq!(read.hint().parse::<std::net::SocketAddr>().expect("an address"), addr);
 
         let nowhere = kotton_wire::peer::PairedNode { addresses: vec![], ..n };
         assert_eq!(recovery_line(&nowhere), None, "a node with no address has no line");

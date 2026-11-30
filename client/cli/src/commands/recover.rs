@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn line() -> String {
-        InstanceLine { kind: OperatedService::Vault, hint: "203.0.113.9:7710".into(), key: key() }.to_text()
+        InstanceLine::new(OperatedService::Vault, "203.0.113.9:7710", key()).unwrap().to_text()
     }
 
     fn asked(name: Option<&str>, answers: &[&str]) -> (Result<Answers, String>, usize) {

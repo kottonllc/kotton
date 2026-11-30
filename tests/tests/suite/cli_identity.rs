@@ -578,7 +578,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             let key = hex::encode(parsed.key);
             // Under a label of the person's own, `home`, so the drive below is seen to
             // be reached through this row and not through one the recovery added.
-            let out = new_cli.run(&["peer", "--user", &name, "add", "home", &did, &key, &parsed.hint]);
+            let out = new_cli.run(&["peer", "--user", &name, "add", "home", &did, &key, &parsed.hint()]);
             assert!(out.status.success(), "`kotton peer add` of the line's vault failed.\n{}", said(&out));
             assert!(
                 every_drive_row_of(&fresh.daemon, &name).await.is_empty(),

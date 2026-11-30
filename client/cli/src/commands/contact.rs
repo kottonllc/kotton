@@ -2,7 +2,7 @@
 //! `kotton contact` — the people you can message (RFC-0022, `DEC-0055`).
 //!
 //! ```text
-//! kotton contact pair  --user <id> [--as <name>] [--wait <secs>]
+//! kotton contact pair  --user <id> [--as <name>] [--wait <secs>] [--relay <address>]
 //! kotton contact join  <code> --user <id> [--as <name>]
 //! kotton contact list  --user <id>
 //! ```
@@ -23,6 +23,14 @@
 //! The digits are printed on their own line, in the same grouped form the shell
 //! uses, because they are read aloud and compared — by a person, or by a script
 //! standing in for two of them.
+//!
+//! **`pair` shows one address beside the code** (kotton-protocol, "An address says its
+//! kind, and a key may have more than one"): of the relay this device stands at,
+//! the first address of kind 1 in its list (the first a device reaches a relay
+//! at), unless the person names another of them with `--relay`, which must be
+//! one `host relay status` shows: the same flag and the same value as `contact
+//! join --relay`, as kotton-protocol's command line names it. A list with none of
+//! kind 1 is said by name. A device that stands at no relay shows none.
 
 use clap::Subcommand;
 use kotton::KottonClient;
@@ -42,6 +50,10 @@ pub enum ContactCommand {
         /// How long to wait for them, in seconds.
         #[arg(long, default_value_t = 180)]
         wait: u64,
+        /// Which of your relay's addresses to show beside the code, as `host relay status`
+        /// shows it. Defaults to the first of its list that a device reaches a relay at.
+        #[arg(long)]
+        relay: Option<String>,
     },
     /// Join a pairing with the code they read to you.
     Join {
@@ -78,11 +90,14 @@ impl ContactCommand {
                 user,
                 as_name,
                 wait,
+                relay,
             } => {
+                let addresses = client.node_rendezvous_status().await?.addresses;
+                let at = shown_address(&addresses, relay.as_deref()).map_err(io::Error::other)?;
                 let rx = client
                     .contact_pair_start_stream(user, as_name.as_deref(), *wait)
                     .await?;
-                drive(&client, user, rx).await
+                drive(&client, user, rx, at.as_deref()).await
             }
             ContactCommand::Join {
                 code,
@@ -92,7 +107,7 @@ impl ContactCommand {
                 let rx = client
                     .contact_pair_join_stream(user, code, as_name.as_deref())
                     .await?;
-                drive(&client, user, rx).await
+                drive(&client, user, rx, None).await
             }
             ContactCommand::List { user } => {
                 let contacts = client.contact_list(user).await?;
@@ -187,12 +202,16 @@ async fn drive(
     client: &KottonClient,
     user: &str,
     mut rx: tokio::sync::mpsc::Receiver<UserResponse>,
+    at: Option<&str>,
 ) -> io::Result<()> {
     while let Some(frame) = rx.recv().await {
         match frame {
             UserResponse::PairAdvertising { code, .. } => {
                 println!("Read this to them, out loud:\n");
                 println!("    {}\n", code.expose());
+                if let Some(at) = at {
+                    println!("{}\n", address_line(at));
+                }
                 println!("Waiting for them…");
             }
             UserResponse::PairConnecting => println!("Looking for them…"),
@@ -262,6 +281,46 @@ fn list_line(did: &str, label: Option<&str>) -> String {
     }
 }
 
+/// The address `pair` shows beside the code, of `addresses` — the relay's list as
+/// `host relay status` shows it, in its order: the one `named`, which must be one of its
+/// addresses of kind 1, or else the first of kind 1, the first a device reaches a relay at.
+/// `None` where this device stands at no relay; refused, by name, where its list holds no
+/// address of kind 1.
+fn shown_address(addresses: &[String], named: Option<&str>) -> Result<Option<String>, String> {
+    // The addresses a device reaches a relay at: those of kind 1, in the list's order.
+    let reached: Vec<&String> =
+        addresses.iter().filter(|a| kotton_schemas::address::Address::relay_from_url(a).is_ok()).collect();
+    if addresses.is_empty() {
+        return match named {
+            None => Ok(None),
+            Some(_) => Err("this device stands at no relay, so it has no address to show beside the code".to_string()),
+        };
+    }
+    if reached.is_empty() {
+        return Err(format!(
+            "the relay this device stands at names no address a device reaches a relay at (kind 1), so there is \
+             none to show beside the code and nothing was started: its addresses are {}",
+            addresses.join(", ")
+        ));
+    }
+    let Some(named) = named else {
+        return Ok(Some(reached[0].clone()));
+    };
+    match reached.iter().find(|a| kotton_schemas::membership::same_relay_address(a, named)) {
+        Some(a) => Ok(Some((*a).clone())),
+        None => Err(format!(
+            "`{named}` is not one of the addresses the relay this device stands at is reached at, so nothing was \
+             started: it is reached at {}",
+            reached.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// The line under the code: the relay's address, to be said beside it.
+fn address_line(at: &str) -> String {
+    format!("and the address of your relay, to say with it:\n\n    {at}")
+}
+
 /// `"472 913"` — grouped, because it is read aloud.
 fn format_sas(sas: u32) -> String {
     let s = format!("{sas:06}");
@@ -279,7 +338,36 @@ fn ask(prompt: &str) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_line, contact_did, list_line, paired_line, Named};
+    use super::{address_line, compare_line, contact_did, list_line, paired_line, shown_address, Named};
+
+    /// **`pair` shows the first address of kind 1 in the relay's list, the first a device
+    /// reaches a relay at, unless the person names another of them** (kotton-protocol, "An
+    /// address says its kind, and a key may have more than one"); one that is none of them is
+    /// refused, naming them, and a list with no address of kind 1 is said by name.
+    #[test]
+    fn pair_shows_the_first_address_of_kind_1_unless_the_person_names_another() {
+        let list = vec![
+            "http://203.0.113.9:7700".to_string(),
+            "https://relay.example:443".to_string(),
+            "203.0.113.9:7710".to_string(),
+            "kind 9, 3 bytes".to_string(),
+        ];
+        assert_eq!(shown_address(&list, None), Ok(Some(list[0].clone())));
+        assert_eq!(shown_address(&list, Some("https://relay.example:443")), Ok(Some(list[1].clone())));
+        assert_eq!(shown_address(&list, Some("https://relay.example")), Ok(Some(list[1].clone())), "the one address");
+        let refused = shown_address(&list, Some("http://elsewhere.example:7700")).unwrap_err();
+        assert!(refused.contains("http://203.0.113.9:7700, https://relay.example:443"), "{refused}");
+        assert!(shown_address(&list, Some("203.0.113.9:7710")).is_err(), "a vault's address is not one to show");
+        // A list whose first address as written is not of kind 1 shows the first that is.
+        let not_first = vec!["kind 0, 1 bytes".to_string(), "https://relay.example:443".to_string()];
+        assert_eq!(shown_address(&not_first, None), Ok(Some(not_first[1].clone())));
+        let none_of_kind_1 = vec!["203.0.113.9:7710".to_string(), "kind 9, 3 bytes".to_string()];
+        let said = shown_address(&none_of_kind_1, None).unwrap_err();
+        assert!(said.contains("names no address a device reaches a relay at (kind 1)"), "{said}");
+        assert_eq!(shown_address(&[], None), Ok(None), "no relay, no address");
+        assert!(shown_address(&[], Some("http://203.0.113.9:7700")).is_err());
+        assert!(address_line(&list[0]).ends_with("    http://203.0.113.9:7700"));
+    }
 
     /// The shell's labels a join's lines and prompts are held over
     /// (`client/shell/src/commands/device.rs`, `LABELS`), copied here because the

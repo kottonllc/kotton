@@ -79,9 +79,9 @@ pub(crate) async fn relay_stand(
     code: &str,
 ) -> io::Result<UserResponse> {
     use kotton_wire::line::{Code, InviteCode};
-    let (url, key, invited) = match Code::parse(code).map_err(io::Error::other)? {
-        Code::Line(line) if line.kind == kotton_wire::ipc::OperatedService::Relay => (line.hint, line.key, None),
-        Code::Invite(InviteCode::Relay { key, hint, invited }) => (hint, key, Some(invited)),
+    let (addresses, key, invited) = match Code::parse(code).map_err(io::Error::other)? {
+        Code::Line(line) if line.kind == kotton_wire::ipc::OperatedService::Relay => (line.addresses, line.key, None),
+        Code::Invite(InviteCode::Relay { key, addresses, invited }) => (Some(addresses), key, Some(invited)),
         Code::Line(_) => {
             return Err(io::Error::other(
                 "this is a vault's line: a vault is not a relay to stand at — `enrol <line>` completes the key \
@@ -94,10 +94,10 @@ pub(crate) async fn relay_stand(
             ))
         }
     };
-    if url.is_empty() {
+    let Some(addresses) = addresses else {
         return Err(io::Error::other("this relay's code names no address to reach it at, so nothing changed"));
-    }
-    stand_here(runtime, device_db, &url, key, |relay| match invited {
+    };
+    stand_here(runtime, device_db, &addresses, key, |relay| match invited {
         None => Ok(()),
         Some(invited) => {
             let store = users
@@ -112,20 +112,23 @@ pub(crate) async fn relay_stand(
     Ok(UserResponse::RendezvousSet)
 }
 
-/// Stand this device at the relay at `url`, which must prove `key`: the row
-/// written, `then` run with the relay's key (an invite's key kept and held),
-/// and the running network reconfigured to it. The one way a code — a relay's
-/// line or invite, or the relay an invite's admit offered — stands this device
-/// anywhere; refused with nothing changed when the relay proves another key.
+/// Stand this device at the relay whose list of addresses is `addresses`, which
+/// must prove `key` at one of them: tried one at a time, in the list's order,
+/// the next where one does not answer (`kotton_device::config::ops::stand_at`);
+/// the row written, with the list as the code wrote it, `then` run with the
+/// relay's key (an invite's key kept and held), and the running network
+/// reconfigured to it. The one way a code — a relay's line or invite, or the
+/// relay an invite's admit offered — stands this device anywhere; refused with
+/// nothing changed when the relay proves another key at every address.
 pub(crate) async fn stand_here(
     runtime: &Arc<kotton_device::DeviceRuntime>,
     device_db: &Arc<SqlitePool>,
-    url: &str,
+    addresses: &kotton_wire::address::AddressList,
     key: [u8; 32],
     then: impl FnOnce(&[u8; 32]) -> Result<(), String>,
 ) -> Result<(), String> {
     let leaving = runtime.reachability().nat().relay_url;
-    kotton_device::config::ops::stand_at(device_db.as_ref(), Some(&leaving), url, key)
+    kotton_device::config::ops::stand_at(device_db.as_ref(), Some(&leaving), addresses, key)
         .await
         .map_err(|e| e.to_string())?;
     then(&key)?;

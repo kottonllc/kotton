@@ -150,9 +150,13 @@ pub fn relays_to_list(
         return list;
     };
     let renewing = reach_note::renewal_due(held, now);
+    // Where one relay is: one of its addresses of kind 1 dialled at either entry's.
+    let one_place = |a: &RelayRef, b: &RelayRef| {
+        a.addresses == b.addresses || a.relay_urls().iter().any(|u| b.relay_urls().iter().any(|v| same_relay_address(u, v)))
+    };
     for r in &held.relays {
-        let answered = list.iter().any(|m| same_relay_address(&m.addr, &r.addr));
-        let told = others.told.iter().any(|t| same_relay_address(t, &r.addr));
+        let answered = list.iter().any(|m| one_place(m, r));
+        let told = others.told.iter().any(|t| r.relay_urls().iter().any(|u| same_relay_address(t, u)));
         if !answered && (!renewing || told) && list.len() < reach_note::MAX_RELAYS {
             list.push(r.clone());
         }
@@ -177,12 +181,15 @@ pub fn relays_held(runtime: &DeviceRuntime, user_id: &str, now: u64) -> Vec<Rela
     // Each relay with the key it proved when this device learned it, so a
     // contact's card
     // names the relay by its key and holds the address as a hint.
-    std::iter::once((nat.relay_url.as_str(), nat.relay_key.clone()))
-        .chain(nat.forwarding_relay(now as i64).map(|u| (u, nat.relay_key_previous.clone())))
-        .map(|(u, key)| (u.trim(), key))
-        .filter(|(u, _)| !u.is_empty())
-        .map(|(addr, key)| RelayRef {
-            addr: addr.to_string(),
+    //
+    // Each relay's entry is its list of addresses as this device holds it: the list
+    // its code wrote, kept as written, or the one address a typed URL is (kotton-protocol, "An
+    // address says its kind, and a key may have more than one").
+    std::iter::once((nat.relay_list(), nat.relay_key.clone()))
+        .chain(nat.forwarding_relay(now as i64).map(|_| (nat.previous_relay_list(now as i64), nat.relay_key_previous.clone())))
+        .filter_map(|(list, key)| Some((list?, key)))
+        .map(|(addresses, key)| RelayRef {
+            addresses,
             // Offered on only under the relay's key: a relay recorded with
             // none has no slot in the keyring, and its note carries no key.
             admit: kotton_peer::relay_keys::relay_id(key.as_deref())
@@ -274,6 +281,102 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    /// **A device that stands at a relay connects at one of its addresses at a time and
+    /// tries another where one does not answer** (kotton-protocol, "An address says its kind, and a
+    /// key may have more than one"): of a list whose first address
+    /// of kind 1 answers nothing, the device stands at the next, which proves the key the
+    /// code names, and keeps the list as the code wrote it, an address of a kind not known
+    /// included. A list with no address of kind 1 is said by name, and nothing is written.
+    #[tokio::test]
+    async fn a_device_stands_at_the_next_address_of_a_relay_where_one_does_not_answer() {
+        use kotton_schemas::address::{Address, AddressList};
+        let db = device_config().await;
+        let relay = SigningKey::from_bytes(&[1u8; 32]);
+        // Port 1 answers nothing on loopback, and sorts before any port a listener is given,
+        // so it is the list's first address of kind 1.
+        let (silent, alive) = ("http://127.0.0.1:1".to_string(), relay_proving(relay.clone()).await);
+        let written = AddressList::write(&[
+            Address::relay_from_url(&alive).unwrap(),
+            Address::relay_from_url(&silent).unwrap(),
+            Address::Unknown { kind: 9, body: vec![1, 2, 3] },
+        ])
+        .unwrap();
+        assert_eq!(written.relay_urls().unwrap(), [silent.clone(), alive.clone()]);
+        let key = relay.verifying_key().to_bytes();
+        let stood = ops::stand_at(&db, None, &written, key).await.expect("the second address proves the key");
+        assert_eq!(stood, alive, "the address that proved the key is the one dialled");
+        let nat = device_config_db::load_nat_config(&db).await.unwrap();
+        assert_eq!(nat.relay_url, alive);
+        assert_eq!(nat.relay_list(), Some(written.clone()), "the list is kept as the code wrote it");
+        assert_eq!(nat.relay_key.as_deref(), Some(hex::encode(key)).as_deref());
+
+        let none_of_kind_1 = AddressList::write(&[Address::vault_from_text("127.0.0.1:7710").unwrap()]).unwrap();
+        let said = ops::stand_at(&db, None, &none_of_kind_1, key).await.unwrap_err().to_string();
+        assert!(said.contains("names no address of a kind this device reaches a relay at"), "{said}");
+        assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_url, alive, "nothing was written");
+    }
+
+    /// **A relay named by a URL that is not an address of kind 1 is refused by name, and
+    /// nothing is written**: a device reaches a relay at an address of kind 1 and no other,
+    /// and its own note names the relay by that address's list.
+    #[tokio::test]
+    async fn a_relay_named_by_a_url_that_is_no_address_of_kind_1_is_refused_and_nothing_is_written() {
+        let db = device_config().await;
+        for typed in ["relay.example:7700", "http://relay.example:7700/path", "http://relay_example:7700", "ftp://r"] {
+            let said = ops::set_coord_url(&db, None, Some(typed), None).await.unwrap_err().to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
+            let said = ops::name_relay(&db, None, Some(typed)).await.unwrap_err().to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
+        }
+        assert_eq!(ops::relay_url(&db).await.unwrap(), None, "nothing was written");
+        ops::set_coord_url(&db, None, Some("http://relay.example:7700"), None).await.unwrap();
+        let nat = device_config_db::load_nat_config(&db).await.unwrap();
+        assert_eq!(nat.relay_list().unwrap().relay_urls().unwrap(), ["http://relay.example:7700"]);
+        ops::set_coord_url(&db, Some("http://relay.example:7700"), None, None).await.unwrap();
+        assert_eq!(ops::relay_url(&db).await.unwrap(), None, "clearing is not refused");
+    }
+
+    /// **The relay's status names each address of its list as its code wrote it**, one of a
+    /// kind not known as its kind and its length: what `relay status` prints.
+    #[tokio::test]
+    async fn the_relays_status_names_each_address_of_its_list_as_its_code_wrote_it() {
+        use kotton_schemas::address::{Address, AddressList};
+        let db = device_config().await;
+        let relay = SigningKey::from_bytes(&[1u8; 32]);
+        let alive = relay_proving(relay.clone()).await;
+        let list = AddressList::write(&[
+            Address::relay_from_url(&alive).unwrap(),
+            Address::relay_from_url("https://relay.example").unwrap(),
+            Address::Unknown { kind: 9, body: vec![1, 2, 3] },
+        ])
+        .unwrap();
+        ops::stand_at(&db, None, &list, relay.verifying_key().to_bytes()).await.unwrap();
+        let info = ops::coord_status(&db).await.unwrap();
+        assert_eq!(info.url.as_deref(), Some(alive.as_str()));
+        assert_eq!(info.addresses, [alive.clone(), "https://relay.example:443".to_string(), "kind 9, 3 bytes".to_string()]);
+        ops::set_coord_url(&db, Some(&alive), Some("http://relay.typed:7700"), None).await.unwrap();
+        assert_eq!(ops::coord_status(&db).await.unwrap().addresses, ["http://relay.typed:7700"], "a typed URL's one address");
+    }
+
+    /// **A relay stated for a daemon is held to an address of kind 1** as every relay named by
+    /// a URL is: refused by name otherwise, and the device's configuration is left as it was.
+    #[tokio::test]
+    async fn a_relay_stated_for_a_daemon_that_is_no_address_of_kind_1_is_refused() {
+        let db = device_config().await;
+        ops::set_coord_url(&db, None, Some("http://relay.kept:7700"), None).await.unwrap();
+        for stated in ["relay.example:7700", "http://relay.example:7700/path", "http://Relay_x:1"] {
+            let said = device_config_db::load_nat_config_with(&db, device_config_db::RelayChoice::At(stated.into()))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("not an address a device reaches a relay at"), "{stated}: {said}");
+        }
+        assert_eq!(ops::relay_url(&db).await.unwrap().as_deref(), Some("http://relay.kept:7700"), "nothing was written");
+        let silent = "http://127.0.0.1:1".to_string();
+        let nat = device_config_db::load_nat_config_with(&db, device_config_db::RelayChoice::At(silent.clone())).await.unwrap();
+        assert_eq!(nat.relay_url, silent, "an address of kind 1 is taken");
     }
 
     /// Clause 3: what every learning point does — ask the relay, record the key
@@ -399,8 +502,8 @@ mod tests {
         let note = reach_note::next(Some(&held), did, &after, &devices, &identity, now + 1)
             .expect("a note that no longer says it is signed again");
         assert_eq!(
-            note.relays.iter().map(|r| (r.addr.as_str(), r.key.clone())).collect::<Vec<_>>(),
-            [("https://relay.one", Some(key)), ("https://relay.zero", Some(previous))]
+            note.relays.iter().map(|r| (r.relay_urls()[0].clone(), r.key.clone())).collect::<Vec<_>>(),
+            [("https://relay.one:443".to_string(), Some(key)), ("https://relay.zero:443".to_string(), Some(previous))]
         );
         reach_note::verify(&note, &identity.verifying_key().to_bytes(), did, now + 1)
             .expect("and the key is inside the signature");
@@ -494,11 +597,11 @@ mod tests {
 
     /// What `note` lists, by address and the key beside it, in no order.
     fn listed(note: &ReachNote) -> std::collections::BTreeSet<(String, Option<String>)> {
-        note.relays.iter().map(|r| (r.addr.clone(), r.key.clone())).collect()
+        note.relays.iter().map(|r| (r.relay_urls()[0].clone(), r.key.clone())).collect()
     }
 
     fn at(relay: &str, key: u8) -> (String, Option<String>) {
-        (relay.to_string(), Some(hex::encode([key; 32])))
+        (kotton_schemas::address::Address::relay_from_url(relay).unwrap().text(), Some(hex::encode([key; 32])))
     }
 
     /// **Two devices of one identity on two relays hold one note that
@@ -637,8 +740,8 @@ mod tests {
 
         let left = reach_note::sign(
             DID,
-            vec![RelayRef { key: Some(hex::encode([1u8; 32])), addr: "https://relay.one".into(), admit: None },
-                 RelayRef { key: None, addr: "https://relay.left".into(), admit: None }],
+            vec![RelayRef { key: Some(hex::encode([1u8; 32])), addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.one").unwrap(), admit: None },
+                 RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.left").unwrap(), admit: None }],
             vec![],
             now - 60,
             now + reach_note::REACH_NOTE_TTL_SECS,
@@ -681,7 +784,7 @@ mod tests {
         let now = 1_900_000_000u64;
         let planted = reach_note::sign(
             DID,
-            vec![RelayRef { key: Some(hex::encode([0xeeu8; 32])), addr: "https://relay.evil".into(), admit: None }],
+            vec![RelayRef { key: Some(hex::encode([0xeeu8; 32])), addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.evil").unwrap(), admit: None }],
             vec![],
             now - 60,
             now + reach_note::REACH_NOTE_TTL_SECS,
@@ -717,8 +820,8 @@ mod tests {
         let planted = reach_note::sign(
             DID,
             vec![
-                RelayRef { key: Some(hex::encode([1u8; 32])), addr: "https://relay.one".into(), admit: None },
-                RelayRef { key: None, addr: "https://relay.bent".into(), admit: Some(AdmitKey("not a key".into())) },
+                RelayRef { key: Some(hex::encode([1u8; 32])), addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.one").unwrap(), admit: None },
+                RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("https://relay.bent").unwrap(), admit: Some(AdmitKey("not a key".into())) },
             ],
             vec![],
             now - 60,

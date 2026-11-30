@@ -156,7 +156,7 @@ fn an_install_given_the_address_writes_the_url_the_relays_line_names() {
     let staged = Staged::new("advertise-given");
     let line = the_line(&staged.install(Some("relay.example"), None));
     assert_eq!(advertise_lines(&staged.written()), ["KOTTON_RELAY_ADVERTISE=http://relay.example:7700"]);
-    assert_eq!(line.hint, "http://relay.example:7700", "the line names the address the settings announce");
+    assert_eq!(line.hint(), "http://relay.example:7700", "the line names the address the settings announce");
 }
 
 /// **A value a person set is never replaced, and is what the line names**: a kept
@@ -175,7 +175,7 @@ fn a_kept_address_is_never_replaced_and_an_empty_one_is_filled() {
     let out = staged.install(Some("other.example"), None);
     let line = the_line(&out);
     assert_eq!(staged.written(), kept, "a kept relay.env was changed");
-    assert_eq!(line.hint, "http://kept.example:7700", "the line names what the settings say, not what the install was given");
+    assert_eq!(line.hint(), "http://kept.example:7700", "the line names what the settings say, not what the install was given");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("KOTTON_RELAY_ADVERTISE=http://other.example:7700 was not written"), "{}", said(&out));
 
@@ -184,7 +184,7 @@ fn a_kept_address_is_never_replaced_and_an_empty_one_is_filled() {
     std::fs::write(staged.settings(), &shipped).unwrap();
     let line = the_line(&staged.install(Some("other.example"), None));
     assert_eq!(advertise_lines(&staged.written()), ["KOTTON_RELAY_ADVERTISE=http://other.example:7700"]);
-    assert_eq!(line.hint, "http://other.example:7700");
+    assert_eq!(line.hint(), "http://other.example:7700");
 }
 
 /// **Not given the address, it asks, and writes nothing without a yes**: from an ssh
@@ -200,7 +200,7 @@ fn not_given_the_address_it_asks_and_writes_nothing_unanswered() {
     assert!(stdout.lines().any(|l| l.trim() == run), "it did not print `{run}`: {}", said(&out));
     assert!(stdout.contains("KOTTON_RELAY_ADVERTISE is not set in"), "{}", said(&out));
     assert_eq!(advertise_lines(&staged.written()), ["KOTTON_RELAY_ADVERTISE="], "an address nobody said yes to was written");
-    assert_eq!(line.hint, "", "the line names no address nobody gave");
+    assert_eq!(line.hint(), "", "the line names no address nobody gave");
 }
 
 /// **An upgrade over a `relay.env` from before the address had a line says so, and
@@ -222,7 +222,7 @@ fn an_upgrade_over_settings_with_no_address_line_proposes_it_and_says_so() {
     assert!(stdout.lines().any(|l| l.trim() == run), "it did not propose the session's address: {}", said(&out));
     assert!(stdout.contains("KOTTON_RELAY_ADVERTISE is not set in"), "it said nothing about the address: {}", said(&out));
     assert_eq!(staged.written(), old, "an address nobody said yes to was written");
-    assert_eq!(line.hint, "");
+    assert_eq!(line.hint(), "");
 
     std::fs::remove_dir_all(staged.state()).unwrap();
     let out = staged.install(Some("relay.example"), None);
@@ -230,7 +230,7 @@ fn an_upgrade_over_settings_with_no_address_line_proposes_it_and_says_so() {
     let written = staged.written();
     assert_eq!(advertise_lines(&written), ["KOTTON_RELAY_ADVERTISE=http://relay.example:7700"], "{}", said(&out));
     assert!(written.starts_with(&old), "the kept file was changed rather than added to:\n{written}");
-    assert_eq!(line.hint, "http://relay.example:7700");
+    assert_eq!(line.hint(), "http://relay.example:7700");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("is not set in"), "{}", said(&out));
 }
 
@@ -248,7 +248,7 @@ fn a_kept_value_in_quotes_is_read_as_systemd_reads_it() {
         std::fs::write(staged.settings(), &kept).unwrap();
         let out = staged.install(None, None);
         let line = the_line(&out);
-        assert_eq!(line.hint, "http://kept.example:7700", "quoted with {q:?}: {}", said(&out));
+        assert_eq!(line.hint(), "http://kept.example:7700", "quoted with {q:?}: {}", said(&out));
         assert!(staged.state().is_dir(), "quoted with {q:?}, the state was not made where the unit reads it: {}", said(&out));
         assert_eq!(staged.written(), kept, "a kept relay.env was changed");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("is not set in"), "quoted with {q:?}: {}", said(&out));
@@ -266,7 +266,7 @@ fn the_announced_port_is_the_one_the_relay_binds() {
     let out = staged.install(Some("relay.example"), None);
     let line = the_line(&out);
     assert_eq!(advertise_lines(&staged.written()), ["KOTTON_RELAY_ADVERTISE=http://relay.example:7800"], "{}", said(&out));
-    assert_eq!(line.hint, "http://relay.example:7800");
+    assert_eq!(line.hint(), "http://relay.example:7800");
 }
 
 /// **Of two lines that set it, the last is the one read**, as systemd reads the file:
@@ -279,7 +279,7 @@ fn of_two_lines_that_set_the_address_the_last_is_read() {
         + "KOTTON_RELAY_ADVERTISE=http://last.example:7700\n";
     std::fs::write(staged.settings(), &kept).unwrap();
     let line = the_line(&staged.install(None, None));
-    assert_eq!(line.hint, "http://last.example:7700");
+    assert_eq!(line.hint(), "http://last.example:7700");
     assert_eq!(staged.written(), kept);
 }
 
@@ -335,7 +335,7 @@ fn a_kept_address_quoted_empty_is_filled() {
         let written = staged.written();
         assert_eq!(advertise_lines(&written), ["KOTTON_RELAY_ADVERTISE=http://relay.example:7700"], "{q}");
         assert_eq!(written, shipped().replace("KOTTON_RELAY_ADVERTISE=\n", "KOTTON_RELAY_ADVERTISE=http://relay.example:7700\n"), "{q}: more than the line changed");
-        assert_eq!(line.hint, "http://relay.example:7700");
+        assert_eq!(line.hint(), "http://relay.example:7700");
     }
 }
 
@@ -354,7 +354,7 @@ fn a_commented_out_address_is_a_comment_and_the_line_is_added_after_it() {
     let added: Vec<&str> = written[kept.len()..].lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(added.last(), Some(&"KOTTON_RELAY_ADVERTISE=http://relay.example:7700"), "{written}");
     assert!(added.len() >= 2 && added[..added.len() - 1].iter().all(|l| l.starts_with('#')), "no comment says who added it:\n{written}");
-    assert_eq!(line.hint, "http://relay.example:7700");
+    assert_eq!(line.hint(), "http://relay.example:7700");
 }
 
 /// **A kept file that does not end in a newline has the address added on a line of its
@@ -371,7 +371,7 @@ fn the_address_is_added_on_its_own_line_after_a_file_with_no_last_newline() {
     assert!(written.starts_with(&format!("{kept}\n")), "the kept last line was joined onto:\n{written}");
     assert_eq!(kept.lines().last(), written.lines().nth(kept.lines().count() - 1));
     assert_eq!(advertise_lines(&written), ["KOTTON_RELAY_ADVERTISE=http://relay.example:7700"], "{written}");
-    assert_eq!(line.hint, "http://relay.example:7700");
+    assert_eq!(line.hint(), "http://relay.example:7700");
 }
 
 /// What the installer reads for each key: its own `setting`, taken from the script, over

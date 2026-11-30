@@ -115,7 +115,10 @@ impl Ceremonies {
         let Some(line) = self.offered.lock().await.remove(user_id) else {
             return Err(NO_OFFER.to_string());
         };
-        super::handlers::device_config::stand_here(&self.runtime, &self.device_db, &line.hint, line.key, |_| Ok(())).await
+        let Some(addresses) = line.addresses.as_ref() else {
+            return Err("the relay offered names no address to reach it at, so nothing changed".to_string());
+        };
+        super::handlers::device_config::stand_here(&self.runtime, &self.device_db, addresses, line.key, |_| Ok(())).await
     }
 
     /// Answer the join this occupant is running with the six digits the
@@ -172,8 +175,8 @@ impl Ceremonies {
     /// `RelayStand`'s handler, which `relay set <invite>`
     /// reaches at the terminal — and ends joined to that relay, with no vault.
     async fn drive_admit(self, user_id: String, invite: String) {
-        if let Ok(kotton_wire::line::InviteCode::Relay { hint, .. }) = kotton_wire::line::InviteCode::parse(&invite) {
-            let named = relay_display_name(&hint);
+        if let Ok(code @ kotton_wire::line::InviteCode::Relay { .. }) = kotton_wire::line::InviteCode::parse(&invite) {
+            let named = relay_display_name(&code.relay_hint());
             self.push_join(&user_id, RunnerJoiningState::Reaching { relay: named.clone() }).await;
             let stood = super::handlers::device_config::relay_stand(
                 &self.runtime,

@@ -78,7 +78,7 @@ pub(crate) fn resolve(kept: &[OperatorCredential], minted: &[String], pasted: &s
         Pasted::Line(line) => {
             // Said here, before the sheet offers *Enrol*: a line that names no
             // address completes nothing (`complete_from_line` refuses it too).
-            if line.hint.is_empty() {
+            if line.hint().is_empty() {
                 return Err(format!(
                     "This {word}'s line names no address to reach it at: it announces none. Give it its address, \
                      and paste the line it prints then.",
@@ -97,26 +97,26 @@ pub(crate) fn resolve(kept: &[OperatorCredential], minted: &[String], pasted: &s
                     OperatedService::Vault => RunnerCodeKind::VaultLine,
                 },
                 key: Some(hex::encode(line.key)),
-                hint: line.hint,
+                hint: line.hint(),
                 reached: false,
                 completes: Some(name),
             })
         }
         // The vault's key is the one the admit pins; the hint is the relay it
         // meets at, which the admit holds to the relay's key before it dials.
-        Pasted::Invite(InviteCode::Vault { key, relay_hint, .. }) => Ok(RunnerResolved {
+        Pasted::Invite(code @ InviteCode::Vault { key, .. }) => Ok(RunnerResolved {
             kind: RunnerCodeKind::VaultInvite,
             key: Some(hex::encode(key)),
-            hint: relay_hint,
+            hint: code.relay_hint(),
             reached: false,
             completes: None,
         }),
         // The relay's key is the one standing there holds it to; the admit
         // proves it before anything is written.
-        Pasted::Invite(InviteCode::Relay { key, hint, .. }) => Ok(RunnerResolved {
+        Pasted::Invite(code @ InviteCode::Relay { key, .. }) => Ok(RunnerResolved {
             kind: RunnerCodeKind::RelayInvite,
             key: Some(hex::encode(key)),
-            hint,
+            hint: code.relay_hint(),
             reached: false,
             completes: None,
         }),
@@ -199,11 +199,11 @@ mod tests {
             OperatedService::Relay => RELAY.to_string(),
             OperatedService::Vault => "203.0.113.9:7710".to_string(),
         };
-        InstanceLine { kind, hint, key: [key; 32] }.to_text()
+        InstanceLine::new(kind, &hint, [key; 32]).unwrap().to_text()
     }
 
     fn vault_invite() -> String {
-        InviteCode::Vault { key: [0xcd; 32], words: "fame-cheap-unfold".into(), relay_key: [0xab; 32], relay_hint: RELAY.into(), invited: None }
+        InviteCode::Vault { key: [0xcd; 32], words: "fame-cheap-unfold".into(), relay_key: [0xab; 32], relay_addresses: kotton_wire::address::AddressList::of_relay_url(RELAY).unwrap(), invited: None }
             .to_text()
     }
 
@@ -249,7 +249,7 @@ mod tests {
             assert_eq!(got.completes.as_deref(), Some("kotton"));
             assert!(!got.reached, "resolving dials nothing");
 
-            let nowhere = InstanceLine { kind, hint: String::new(), key: [0xab; 32] }.to_text();
+            let nowhere = InstanceLine::new(kind, "", [0xab; 32]).unwrap().to_text();
             let said = resolve(&[], &[minted(kind, "kotton", 1)], &nowhere).unwrap_err();
             assert!(said.contains("names no address"), "a line with no address is refused at resolve: {said}");
 

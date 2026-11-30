@@ -339,8 +339,8 @@ async fn a_headless_desktop_operates_a_vault_and_a_relay_from_the_terminal_alone
     }
     let (relay_line, vault_line) = (lines[0].clone(), lines[1].clone());
     let relay_url = format!("http://127.0.0.1:{relay_port}");
-    assert_eq!((relay_line.kind, relay_line.hint.as_str()), (OperatedService::Relay, relay_url.as_str()), "the relay's line names the address the installer told it");
-    assert_eq!((vault_line.kind, vault_line.hint.clone()), (OperatedService::Vault, format!("127.0.0.1:{vault_port}")));
+    assert_eq!((relay_line.kind, relay_line.hint().as_str()), (OperatedService::Relay, relay_url.as_str()), "the relay's line names the address the installer told it");
+    assert_eq!((vault_line.kind, vault_line.hint()), (OperatedService::Vault, format!("127.0.0.1:{vault_port}")));
 
     // …then the systemctl lines the installer names: each started as its unit
     // starts it, from the state creation made.

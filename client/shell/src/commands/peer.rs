@@ -593,7 +593,7 @@ mod peer_list_tests {
         let read = kotton_wire::line::InstanceLine::parse(line).unwrap_or_else(|e| panic!("`{line}`: {e}"));
         assert_eq!(read.kind, kotton_wire::ipc::OperatedService::Vault);
         assert_eq!(read.key, n.public_key);
-        assert_eq!(read.hint, "203.0.113.84:7710");
+        assert_eq!(read.hint(), "203.0.113.84:7710");
         let (card, _) = super::super::id::recovery_line(&n).expect("the card has a line for it");
         assert_eq!(line, &card, "peer show and the recovery card print one line");
 
@@ -614,11 +614,14 @@ mod peer_list_tests {
     /// [`super::super::id::recovery_line`] prints, read by
     /// [`kotton_wire::line::InstanceLine::vault`] as the row's key and first address,
     /// and handed by this shell's parser to `enrol` as its one word, which the one
-    /// parser for lines reads as that line. At an IPv6 address and at one with a zone.
+    /// parser for lines reads as that line. At an IPv6 address, and at one with a zone,
+    /// which no address carries (kotton-protocol, "An address says its kind, and a key may have
+    /// more than one"), so the line names the node's next address.
     #[test]
     fn peer_shows_the_line_of_a_node_at_an_ipv6_address_as_it_reads_back() {
-        for address in ["[2001:db8::7]:7710", "[fe80::1%3]:7710"] {
+        for (address, written) in [("[2001:db8::7]:7710", "[2001:db8::7]:7710"), ("[fe80::1%3]:7710", "203.0.113.84:7710")] {
             let at: std::net::SocketAddr = address.parse().unwrap();
+            let written: std::net::SocketAddr = written.parse().unwrap();
             let n = PairedNode { addresses: vec![at, "203.0.113.84:7710".parse().unwrap()], ..node("vault", DID) };
             let Out::Record(pairs) = show_record(&n) else {
                 panic!("peer show is a record");
@@ -627,8 +630,8 @@ mod peer_list_tests {
             assert_eq!(first, "line", "the line is the first row: {pairs:?}");
             let (card, card_at) = super::super::id::recovery_line(&n).expect("the card has a line for it");
             assert_eq!(line, &card, "peer show and the recovery card print one line");
-            assert_eq!(card_at, at);
-            assert_eq!(kotton_wire::line::InstanceLine::vault(line), Ok((n.public_key, at)), "`{line}`");
+            assert_eq!(card_at, written);
+            assert_eq!(kotton_wire::line::InstanceLine::vault(line), Ok((n.public_key, written)), "`{line}`");
 
             let typed = format!("enrol {line}");
             let chain = crate::parser::parse_command_chain(&typed);

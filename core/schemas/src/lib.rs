@@ -22,6 +22,7 @@
 //!
 /// This crate must never depend on `05_runtime` or higher. It sits at layer 01
 /// below `kotton-wire` and is imported by everything above it.
+pub mod address;
 pub mod app_id;
 pub mod app_manifest;
 pub mod canonical;

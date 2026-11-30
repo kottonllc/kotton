@@ -146,13 +146,17 @@ pub fn holds_state(dir: &Path) -> bool {
         .any(|f| dir.join(f).symlink_metadata().is_ok())
 }
 
-/// The relay's line: its kind, the address it announces, its key.
-pub fn line(key: &RelayKey, advertise: &str) -> InstanceLine {
-    InstanceLine {
-        kind: OperatedService::Relay,
-        hint: advertise.to_owned(),
-        key: key.public(),
-    }
+/// The relay's line: its kind, the address it announces as a list of addresses in the one
+/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), its
+/// key. Refused where the address announced is no relay's address.
+pub fn line(key: &RelayKey, advertise: &str) -> anyhow::Result<InstanceLine> {
+    line_at(advertise, key.public())
+}
+
+fn line_at(advertise: &str, key: [u8; 32]) -> anyhow::Result<InstanceLine> {
+    InstanceLine::new(OperatedService::Relay, advertise, key).map_err(|why| {
+        anyhow::anyhow!("the address this relay announces cannot be written on its line: {why}")
+    })
 }
 
 /// `create`, as the state directory's owner: make the relay at `dir` for
@@ -163,6 +167,9 @@ pub fn create(dir: &Path, operator_hex: &str, advertise: &str) -> anyhow::Result
         is_key_hex(operator_hex),
         "an operator key is 64 hex characters, the public key the desktop's `mint relay` printed"
     );
+    // 0. The address it announces is one a line can name, before anything is taken or written:
+    //    a refusal leaves nothing created.
+    line_at(advertise, [0; 32]).map_err(|why| anyhow::anyhow!("nothing was created: {why}"))?;
     // 1. The state's exclusive lock, held to the end of this function.
     let _held = StateLock::take(dir)?;
     // 2. Whether a relay is here, read from the state.
@@ -194,5 +201,5 @@ pub fn create(dir: &Path, operator_hex: &str, advertise: &str) -> anyhow::Result
     crate::admission::write_operators(dir, &[operator_hex.to_owned()])?;
     tracing::info!(operator = %operator_hex, "a relay is created for its operator's key");
     // 8. The line.
-    Ok(line(&key, advertise))
+    line(&key, advertise)
 }

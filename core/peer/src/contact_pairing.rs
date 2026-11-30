@@ -607,7 +607,7 @@ mod tests {
         let reach = reach_note::next(
             None,
             &aid,
-            &[reach_note::RelayRef { key: None, addr: format!("http://relay.{name}.test"), admit: None }],
+            &[reach_note::RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url(&format!("http://relay.{name}.test")).unwrap(), admit: None }],
             &[],
             &key,
             unix_now(),
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(got_bob.public_key, bob.public_key);
         assert_eq!(got_bob.label, "bob");
         assert_eq!(got_bob.reach, bob.reach, "the first reach note travels in the ceremony");
-        assert_eq!(got_bob.reach.relays_at(unix_now()), vec!["http://relay.bob.test"]);
+        assert_eq!(got_bob.reach.relays_at(unix_now()), vec!["http://relay.bob.test:80"]);
         assert_eq!(got_alice.did, alice.aid);
         assert_eq!(got_alice.public_key, alice.public_key);
         assert_eq!(*ya.0.lock().unwrap(), *yb.0.lock().unwrap(), "both screens show the same digits");
@@ -672,7 +672,7 @@ mod tests {
         let stranger = SigningKey::generate(&mut OsRng);
         bob.reach = reach_note::sign(
             &bob.aid,
-            vec![reach_note::RelayRef { key: None, addr: "http://relay.chosen-for-bob.test".into(), admit: None }],
+            vec![reach_note::RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("http://relay.chosen-for-bob.test").unwrap(), admit: None }],
             vec![],
             bob.reach.version,
             bob.reach.expires_at,

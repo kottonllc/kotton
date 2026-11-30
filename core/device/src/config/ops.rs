@@ -50,6 +50,13 @@ const RELAY_URL_PREVIOUS_UNTIL_KEY: &str = "relay_url_previous_until";
 const RELAY_KEY_KEY: &str = "relay_key";
 const RELAY_KEY_PREVIOUS_KEY: &str = "relay_key_previous";
 
+/// The `device_config` keys holding the relay's list of addresses as its code wrote it,
+/// hexadecimal, beside its URL, and the previous relay's beside its. Empty for a relay named
+/// by a URL a person typed, whose list is that one address
+/// (`kotton_peer::nat::NatNetworkConfig::relay_list`).
+const RELAY_ADDRESSES_KEY: &str = "relay_addresses";
+const RELAY_ADDRESSES_PREVIOUS_KEY: &str = "relay_addresses_previous";
+
 /// How long a device keeps holding reservations at the relay it left, so a
 /// peer that still names it lands there and learns the new one. Thirty days:
 /// the cost is two idle sockets per paired peer, and the cost of a shorter
@@ -80,7 +87,23 @@ pub async fn set_coord_url(
 ) -> io::Result<()> {
     let leaving = leaving.filter(|u| !u.is_empty());
     let same = restates(leaving, url);
-    write_relay(db, leaving, same, url, key).await
+    write_relay(db, leaving, same, url, key, None).await
+}
+
+/// Refuse, by name, a relay named by a URL that is not an address of kind 1: a device
+/// reaches a relay at nothing else, and its own note names the relay by that address's list
+/// (kotton-protocol, "An address says its kind, and a key may have more than one"). `None`
+/// or empty is no relay, and is not refused.
+pub(crate) fn named_by_a_relays_address(url: Option<&str>) -> io::Result<()> {
+    match url.map(str::trim).filter(|u| !u.is_empty()) {
+        None => Ok(()),
+        Some(u) => kotton_schemas::address::Address::relay_from_url(u).map(|_| ()).map_err(|why| {
+            io::Error::other(format!(
+                "{why}, so it is not an address a device reaches a relay at and nothing changed — a relay is named \
+                 `http://<host>:<port>` or `https://<host>:<port>`"
+            ))
+        }),
+    }
 }
 
 /// Whether `url` names the relay being left — the one comparison a relay's
@@ -96,8 +119,17 @@ async fn write_relay(
     same: bool,
     url: Option<&str>,
     key: Option<&str>,
+    addresses: Option<&kotton_schemas::address::AddressList>,
 ) -> io::Result<()> {
+    // A relay named by a URL is stored only where the URL is an address of kind 1, whose
+    // list is that one address: a device reaches a relay at nothing else, and its own note
+    // names the relay by that list (kotton-protocol, "An address says its kind, and a key
+    // may have more than one").
+    if addresses.is_none() {
+        named_by_a_relays_address(url)?;
+    }
     let recorded = device_config_db::get_key(db, RELAY_KEY_KEY).await?;
+    let recorded_list = device_config_db::get_key(db, RELAY_ADDRESSES_KEY).await?;
     if let (Some(prev), false) = (leaving, same) {
         let until = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -107,7 +139,16 @@ async fn write_relay(
         device_config_db::set_key(db, RELAY_URL_PREVIOUS_KEY, Some(prev)).await?;
         device_config_db::set_key(db, RELAY_URL_PREVIOUS_UNTIL_KEY, Some(&until.to_string())).await?;
         device_config_db::set_key(db, RELAY_KEY_PREVIOUS_KEY, recorded.as_deref()).await?;
+        device_config_db::set_key(db, RELAY_ADDRESSES_PREVIOUS_KEY, Some(recorded_list.as_deref().unwrap_or(""))).await?;
     }
+    // A code's list is kept as it wrote it; a relay named by a URL keeps the list recorded
+    // for it where it is the relay re-stated, and has none of its own otherwise.
+    let list = match (addresses, same) {
+        (Some(list), _) => list.to_hex(),
+        (None, true) => recorded_list.unwrap_or_default(),
+        (None, false) => String::new(),
+    };
+    device_config_db::set_key(db, RELAY_ADDRESSES_KEY, Some(&list)).await?;
     // A relay re-stated keeps the key recorded for it unless another was
     // proved; forgetting it is `config relay clear` and then `set`, never a
     // silent write of nothing.
@@ -136,6 +177,7 @@ pub async fn name_relay(
     leaving: Option<&str>,
     url: Option<&str>,
 ) -> io::Result<Option<String>> {
+    named_by_a_relays_address(url)?;
     let leaving = leaving.filter(|u| !u.is_empty());
     let same = restates(leaving, url);
     let key = match url.map(str::trim).filter(|u| !u.is_empty()) {
@@ -155,27 +197,54 @@ pub async fn name_relay(
                 .map(hex::encode)
         }
     };
-    write_relay(db, leaving, same, url, key.as_deref()).await?;
+    write_relay(db, leaving, same, url, key.as_deref(), None).await?;
     device_config_db::get_key(db, RELAY_KEY_KEY).await
 }
 
 /// Stand this device at the relay a code names — a relay's line, or a relay's
-/// invite — held to the key the code names: the
-/// relay at `url` must prove `key`, or nothing is written and the refusal says
-/// so. Nothing about the relay is first sight, because the code named its key.
-/// `leaving` is the relay the device holds reservations at now, which becomes
-/// the forwarding address as at [`name_relay`].
-pub async fn stand_at(db: &SqlitePool, leaving: Option<&str>, url: &str, key: [u8; 32]) -> io::Result<()> {
-    let url = url.trim();
-    kotton_peer::relay_key::prove_relay(url, Some(&key)).await.map_err(|e| {
-        io::Error::other(format!(
-            "the relay at {url} did not prove the key its code names, so nothing changed — this device is \
-             still where it was ({e})"
-        ))
+/// invite — held to the key the code names. The device connects at one of the
+/// list's addresses of kind 1 at a time, in the list's order, and tries the next
+/// where one does not answer or does not prove `key` (kotton-protocol, "An address says its kind,
+/// and a key may have more than one"); the first that
+/// proves it is the address this device dials, and the list is kept as the code
+/// wrote it. Where none proves it, nothing is written and the refusal says what
+/// each address answered. Nothing about the relay is first sight, because the
+/// code named its key. `leaving` is the relay the device holds reservations at
+/// now, which becomes the forwarding address as at [`name_relay`].
+///
+/// A list that holds no address of kind 1 is said by name, and nothing changes.
+pub async fn stand_at(
+    db: &SqlitePool,
+    leaving: Option<&str>,
+    addresses: &kotton_schemas::address::AddressList,
+    key: [u8; 32],
+) -> io::Result<String> {
+    let urls = addresses.relay_urls().map_err(|e| {
+        io::Error::other(format!("this relay's code is refused, so nothing changed: {e}"))
     })?;
-    let leaving = leaving.filter(|u| !u.is_empty());
-    let same = restates(leaving, Some(url));
-    write_relay(db, leaving, same, Some(url), Some(&hex::encode(key))).await
+    if urls.is_empty() {
+        return Err(io::Error::other(
+            "this relay's code names no address of a kind this device reaches a relay at (kind 1), so nothing \
+             changed — this device is still where it was",
+        ));
+    }
+    let mut answered = Vec::new();
+    for url in &urls {
+        match kotton_peer::relay_key::prove_relay(url, Some(&key)).await {
+            Ok(_) => {
+                let leaving = leaving.filter(|u| !u.is_empty());
+                let same = restates(leaving, Some(url));
+                write_relay(db, leaving, same, Some(url), Some(&hex::encode(key)), Some(addresses)).await?;
+                return Ok(url.clone());
+            }
+            Err(e) => answered.push(format!("at {url}: {e}")),
+        }
+    }
+    Err(io::Error::other(format!(
+        "the relay did not prove the key its code names at any of its addresses, so nothing changed — this \
+         device is still where it was ({})",
+        answered.join("; ")
+    )))
 }
 
 /// Ask the relay at `url` who it is, at the moment a device learns it — `config
@@ -208,8 +277,15 @@ pub async fn relay_url(db: &SqlitePool) -> io::Result<Option<String>> {
 /// rather than left to be discovered: a status field that is structurally unset reads
 /// like a bug when it is a gap.
 pub async fn coord_status(db: &SqlitePool) -> io::Result<RendezvousStatusInfo> {
+    let url = relay_url(db).await?;
+    let nat = kotton_peer::nat::NatNetworkConfig {
+        relay_url: url.clone().unwrap_or_default(),
+        relay_addresses: device_config_db::get_key(db, RELAY_ADDRESSES_KEY).await?.unwrap_or_default(),
+        ..Default::default()
+    };
     Ok(RendezvousStatusInfo {
-        url: relay_url(db).await?,
+        addresses: nat.relay_list().and_then(|l| l.texts().ok()).unwrap_or_default(),
+        url,
         last_push: None,
         last_lookup: None,
         server_reachable: None,

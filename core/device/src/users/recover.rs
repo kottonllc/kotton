@@ -683,7 +683,7 @@ mod tests {
             (kel_store::load_chain(rt.base_dir(), "alice").unwrap().len(), std::fs::read(&sealed).unwrap());
         let pool = agent_db().await;
 
-        let relay = InstanceLine { kind: OperatedService::Relay, hint: "http://127.0.0.1:7700".into(), key: key(9) }.to_text();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://127.0.0.1:7700", key(9)).unwrap().to_text();
         for (passphrase, line) in [("hunter2", line_of(key(9), ADDR)), (NEW_PASSPHRASE, relay)] {
             let refused = recover(&rt, &NobodyResident, &pool, "alice", &phrase, passphrase, &line).await;
             let e = refused.expect_err("a weak passphrase or a relay's line recovered");
@@ -955,7 +955,7 @@ mod tests {
     }
 
     fn line_of(key: [u8; 32], addr: &str) -> String {
-        InstanceLine { kind: OperatedService::Vault, hint: addr.into(), key }.to_text()
+        InstanceLine::new(OperatedService::Vault, addr, key).unwrap().to_text()
     }
 
     async fn rows(pool: &Arc<SqlitePool>) -> Vec<PairedNode> {

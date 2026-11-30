@@ -156,13 +156,18 @@ pub fn hint(public_ip: Option<std::net::IpAddr>, peer_port: Option<u16>) -> Stri
     }
 }
 
-/// The vault's line: its kind, where it is reached, its key.
+/// The vault's line: its kind, its own address, of kind 2, its key; and no relay, which a
+/// vault names only once its operator's desktop has told it where it stands
+/// ([`line_standing_at`]). A `hint` that is no address names none.
 pub fn line(hint: String, key: [u8; 32]) -> InstanceLine {
-    InstanceLine {
-        kind: OperatedService::Vault,
-        hint,
-        key,
-    }
+    InstanceLine::new(OperatedService::Vault, &hint, key)
+        .unwrap_or(InstanceLine { kind: OperatedService::Vault, addresses: None, key, relay: None })
+}
+
+/// The vault's [`line`], naming the relay it stands at by its key and its list of addresses
+/// (kotton-protocol: "a vault's line where it names the relay the vault stands at").
+pub fn line_standing_at(hint: String, key: [u8; 32], relay: Option<([u8; 32], kotton_wire::address::AddressList)>) -> InstanceLine {
+    InstanceLine { relay, ..line(hint, key) }
 }
 
 /// The file under the state's `system/` that records which secrets provider
@@ -552,7 +557,7 @@ pub(crate) mod tests {
         let key = kotton_device::runtime::stored_device_signing_key(&secrets).unwrap().expect("its own key is made");
         assert_eq!(
             line,
-            InstanceLine { kind: OperatedService::Vault, hint: "vault.example:7710".into(), key: key.verifying_key().to_bytes() }
+            InstanceLine::new(OperatedService::Vault, "vault.example:7710", key.verifying_key().to_bytes()).unwrap()
         );
         assert_eq!(operators(base.path()).await, [unhex(&operator)], "the key it was created for is its first operator");
         assert!(machine_db(base.path()).exists());
