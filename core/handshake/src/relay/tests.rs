@@ -11,6 +11,7 @@ use kotton_wire::relay::{
     stand_signing_input, stand_tag_input, Answer, Stand, STAND_LEN,
 };
 use rand::rngs::OsRng;
+use zeroize::ZeroizeOnDrop;
 
 const VECTORS: &str = include_str!("../../vectors/relay-channel-v1.txt");
 
@@ -343,7 +344,7 @@ fn the_relays_fresh_value_is_kept_for_one_read_and_zeroed() {
     let relay_ed = ed(0x22);
     let mut m = random(&relay_ed, Some(&mont_pub(&relay_ed)));
     let fresh = m.relay.take_fresh().expect("kept for its one read");
-    zeroed_when_dropped(&fresh);
+    zeroed_when_dropped(&fresh.private);
     assert_eq!(
         fresh.public().as_bytes(),
         &m.second[2..34],

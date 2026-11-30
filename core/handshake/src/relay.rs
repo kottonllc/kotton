@@ -51,7 +51,7 @@
 
 use snow::{Builder, HandshakeState};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroizing, ZeroizeOnDrop};
+use zeroize::Zeroizing;
 
 use crate::handshake::{MAX_FRAME_LEN, TAG_LEN};
 use crate::{dh, kept_ephemeral, write, Channel, Closed};
@@ -229,16 +229,22 @@ impl CallerChannel {
 
 // ── The relay ─────────────────────────────────────────────────────────────────
 
-/// The private half of the relay's fresh value in one channel. Taken by value, never cloned,
-/// shown nowhere, and zeroed when dropped.
-pub struct FreshPrivate(Zeroizing<[u8; 32]>);
-
-impl ZeroizeOnDrop for FreshPrivate {}
+/// The private half of the relay's fresh value in one channel, with its public half. Taken by
+/// value, never cloned, shown nowhere; the private half is held in `Zeroizing`, so it is zeroed
+/// when dropped, and is read by this crate alone.
+pub struct FreshPrivate {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the seal of an open reads it, and the seal is not built yet")
+    )]
+    private: Zeroizing<[u8; 32]>,
+    public: PublicKey,
+}
 
 impl FreshPrivate {
-    /// Its public half: the value the second message carried.
+    /// Its public half: the value the second message carried, kept from when it was made.
     pub fn public(&self) -> PublicKey {
-        PublicKey::from(&StaticSecret::from(*self.0))
+        self.public
     }
 }
 
@@ -254,7 +260,8 @@ impl RelayChannel {
     /// key, Montgomery form. Returns the channel and the second message's frame to send. A
     /// version this relay does not speak, or a first message not of the one length, is
     /// [`Closed::Refused`] with nothing to send; a fresh value of low order is
-    /// [`Closed::LowOrder`].
+    /// [`Closed::LowOrder`]. A route reads the version byte before it waits for the first frame,
+    /// since a version it does not speak is answered on that byte alone.
     pub fn answer(key: &StaticSecret, version: u8, first: &[u8]) -> Result<(Self, Vec<u8>), Closed> {
         Self::answer_with(
             Run {
@@ -281,14 +288,22 @@ impl RelayChannel {
             return Err(Closed::Malformed);
         }
         let second = write(&mut hs, &[run.highest])?;
-        let fresh = kept_ephemeral(&slot, &second)?;
+        let private = kept_ephemeral(&slot, &second)?;
+        // `kept_ephemeral` has held the private half to the value the frame carries.
+        let public: [u8; 32] = second
+            .get(2..34)
+            .and_then(|e| e.try_into().ok())
+            .ok_or(Closed::Malformed)?;
         let hash = channel_hash(&hs)?;
         let transport = hs.into_transport_mode()?;
         Ok((
             Self {
                 channel: Channel { transport },
                 hash,
-                fresh: Some(FreshPrivate(fresh)),
+                fresh: Some(FreshPrivate {
+                    private,
+                    public: PublicKey::from(public),
+                }),
             },
             second,
         ))

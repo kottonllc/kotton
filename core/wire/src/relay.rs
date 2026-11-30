@@ -27,9 +27,9 @@
 //! **Choices this module makes, with the default taken.** kotton-protocol hands these to the golden
 //! encodings (`vectors/relay-ask-v1.txt`), which hold each:
 //!
-//! - *The places of a reservation.* The ask to stand carries the number of places, as a
-//!   reservation does today: two bytes, most significant first, never 0. What bound a relay
-//!   puts on them is the relay's.
+//! - *The places of a reservation.* The ask to stand carries the number of places, in two
+//!   bytes, most significant first, never 0. The width is this encoding's own choice; what
+//!   bound a relay puts on them is the relay's.
 //! - *The tag's place.* Always present, with a byte before it that is 1 where it holds a tag
 //!   and 0 where it holds none, and then 32 zero bytes; any other byte, or a place marked empty
 //!   that is not zeros, is no ask. So the ask to stand is one length whether it carries a tag or
