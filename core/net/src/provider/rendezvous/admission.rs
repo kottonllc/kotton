@@ -75,6 +75,14 @@ impl AdmissionKey {
         self.0
     }
 
+    /// The tag a stand carries in the relay's channel of `hash`, for the door `label`:
+    /// HMAC-SHA256 over [`kotton_wire::relay::stand_tag_input`].
+    pub fn stand_tag(&self, hash: &[u8; 32], label: &[u8; 32]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        mac.update(&kotton_wire::relay::stand_tag_input(hash, label));
+        mac.finalize().into_bytes().into()
+    }
+
     /// The tag for a request whose handle `fingerprint` signed `ts`.
     pub fn tag(&self, fingerprint: &str, ts: i64) -> String {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");

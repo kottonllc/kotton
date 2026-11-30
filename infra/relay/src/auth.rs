@@ -91,13 +91,36 @@ pub fn ed25519_key_from_did(fingerprint: &str) -> Result<VerifyingKey, AuthError
     VerifyingKey::from_bytes(&arr).map_err(|e| AuthError::InvalidKey(e.to_string()))
 }
 
-/// Verify the timestamp from a push payload is within the allowed clock skew.
-pub fn verify_timestamp(timestamp: i64) -> Result<(), AuthError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+/// The relay's one clock, which a header's timestamp is read against: the seconds since the
+/// epoch as the relay's machine keeps them. Nothing else in the relay reads the time to admit
+/// anyone, and a stand made in the channel reads none. A test sets it apart from the machine's.
+#[derive(Default)]
+pub struct Clock {
+    #[cfg(test)]
+    skew: std::sync::atomic::AtomicI64,
+}
 
+impl Clock {
+    /// Now, in seconds since the epoch.
+    pub fn now(&self) -> i64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        #[cfg(test)]
+        let now = now + self.skew.load(std::sync::atomic::Ordering::Relaxed);
+        now
+    }
+
+    /// Set this clock `secs` apart from the machine's.
+    #[cfg(test)]
+    pub fn set_skew(&self, secs: i64) {
+        self.skew.store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Verify a timestamp is within the allowed clock skew of `now`, the relay's clock.
+pub fn verify_timestamp(timestamp: i64, now: i64) -> Result<(), AuthError> {
     let skew = (now - timestamp).abs();
     if skew > MAX_CLOCK_SKEW {
         warn!(timestamp, now, skew, "relay push rejected: clock skew");
@@ -171,7 +194,7 @@ pub struct Handle {
 ///
 /// Returns the verified handle on success. The tag is not checked here — whether
 /// it is needed is the rule's question (`Admission::admit`).
-pub fn verify_lookup_auth(header: &str) -> Result<Handle, AuthError> {
+pub fn verify_lookup_auth(header: &str, now: i64) -> Result<Handle, AuthError> {
     // Strip "Ed25519 " prefix
     let rest = header
         .strip_prefix("Ed25519 ")
@@ -200,7 +223,7 @@ pub fn verify_lookup_auth(header: &str) -> Result<Handle, AuthError> {
     let sig = sig.ok_or(AuthError::MalformedAuth)?;
 
     // Verify timestamp
-    verify_timestamp(ts)?;
+    verify_timestamp(ts, now)?;
 
     // Verify signature over "{fingerprint}\n{ts}"
     let verifying_key = ed25519_key_from_did(&fp)?;
@@ -230,7 +253,7 @@ pub fn verify_lookup_auth(header: &str) -> Result<Handle, AuthError> {
 ///
 /// Returns the key (hex) and the timestamp. Whether the key *is* an operator is
 /// the caller's next question.
-pub fn verify_operator_auth(header: &str, body: &[u8]) -> Result<(String, i64), AuthError> {
+pub fn verify_operator_auth(header: &str, body: &[u8], now: i64) -> Result<(String, i64), AuthError> {
     let rest = header
         .strip_prefix("KottonOperator ")
         .ok_or(AuthError::MalformedAuth)?;
@@ -247,7 +270,7 @@ pub fn verify_operator_auth(header: &str, body: &[u8]) -> Result<(String, i64), 
     let key = key.ok_or(AuthError::MalformedAuth)?;
     let ts = ts.ok_or(AuthError::MalformedAuth)?;
     let sig = sig.ok_or(AuthError::MalformedAuth)?;
-    verify_timestamp(ts)?;
+    verify_timestamp(ts, now)?;
 
     let raw = hex_32(key).ok_or(AuthError::WrongKeyLength(key.len() / 2))?;
     let verifying_key =
@@ -407,7 +430,7 @@ mod tests {
     #[test]
     fn a_lookup_under_a_small_order_key_is_refused() {
         let header = format!("Ed25519 fingerprint={} ts={} sig={}", did_of(&SMALL_ORDER_KEY), now(), under_small_order_key());
-        let result = verify_lookup_auth(&header);
+        let result = verify_lookup_auth(&header, Clock::default().now());
         assert!(matches!(result, Err(AuthError::BadSignature)), "{result:?}");
     }
 
@@ -418,9 +441,9 @@ mod tests {
         let ts = now();
         let msg = format!("{}\n{}", did, ts);
         let good = URL_SAFE_NO_PAD.encode(sk.sign(msg.as_bytes()).to_bytes());
-        verify_lookup_auth(&format!("Ed25519 fingerprint={did} ts={ts} sig={good}")).unwrap();
+        verify_lookup_auth(&format!("Ed25519 fingerprint={did} ts={ts} sig={good}"), Clock::default().now()).unwrap();
         for sig in non_canonical(&sk, msg.as_bytes()) {
-            let result = verify_lookup_auth(&format!("Ed25519 fingerprint={did} ts={ts} sig={sig}"));
+            let result = verify_lookup_auth(&format!("Ed25519 fingerprint={did} ts={ts} sig={sig}"), Clock::default().now());
             assert!(matches!(result, Err(AuthError::BadSignature)), "{result:?}");
         }
     }
@@ -428,7 +451,7 @@ mod tests {
     #[test]
     fn an_operator_under_a_small_order_key_is_refused() {
         let header = format!("KottonOperator key={} ts={} sig={}", hex(&SMALL_ORDER_KEY), now(), under_small_order_key());
-        let result = verify_operator_auth(&header, b"{}");
+        let result = verify_operator_auth(&header, b"{}", Clock::default().now());
         assert!(matches!(result, Err(AuthError::BadSignature)), "{result:?}");
     }
 
@@ -440,9 +463,9 @@ mod tests {
         let ts = now();
         let msg = kotton_wire::rendezvous::operator_signing_input(&key, ts, b"{}");
         let good = URL_SAFE_NO_PAD.encode(sk.sign(&msg).to_bytes());
-        verify_operator_auth(&format!("KottonOperator key={key} ts={ts} sig={good}"), b"{}").unwrap();
+        verify_operator_auth(&format!("KottonOperator key={key} ts={ts} sig={good}"), b"{}", Clock::default().now()).unwrap();
         for sig in non_canonical(&sk, &msg) {
-            let result = verify_operator_auth(&format!("KottonOperator key={key} ts={ts} sig={sig}"), b"{}");
+            let result = verify_operator_auth(&format!("KottonOperator key={key} ts={ts} sig={sig}"), b"{}", Clock::default().now());
             assert!(matches!(result, Err(AuthError::BadSignature)), "{result:?}");
         }
     }

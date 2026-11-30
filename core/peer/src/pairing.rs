@@ -1158,7 +1158,7 @@ pub async fn relay_answers(relay_url: &str) -> Result<()> {
         // A relay being named holds no key of this device's yet, so the
         // probe presents none: a relay whose rule is narrowed refuses it, and
         // that is its answer.
-        rendezvous_reserve(url, &rv.handle, &rv.handle_key, None),
+        rendezvous_reserve(url, &rv.handle_key, None),
     )
     .await
     .map_err(|_| anyhow!("it did not answer within {}s", PROBE_TIMEOUT.as_secs()))?
@@ -1581,7 +1581,7 @@ pub async fn reserve_invite(
     let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).map_err(|e| InviteNotReserved::Unreachable(e.to_string()))?;
     match tokio::time::timeout(
         INVITE_RESERVE_WITHIN,
-        rendezvous_reserve(&invite.relay_url, &rv.handle, &rv.handle_key, admission),
+        rendezvous_reserve(&invite.relay_url, &rv.handle_key, admission),
     )
     .await
     {

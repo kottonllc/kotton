@@ -8,6 +8,8 @@
 //!   GET  /metrics            — Prometheus-format counters
 //!   POST /operator           — the relay's operator reads or sets its one rule
 //!   GET  /identity?nonce=<hex> — the relay's own key, and a signature proving it
+//!   GET  /relay              — the relay's channel (`crate::channel`): to stand, and to come
+//!   GET  /relay/open?to=<did> — an open, by its header, to a label a holder stands at
 //!
 //! There is no inbox. The relay carries — an address for a handle, a circuit
 //! between two awake devices — and keeps nothing (RFC-0083 R1). Offline delivery
@@ -58,6 +60,8 @@ pub struct AppState {
     /// signature so a dialler learns where the relay says it is. Empty when it
     /// announces none. A hint: nothing compares it to how the relay was dialled.
     pub advertise: String,
+    /// The relay's one clock, which a header's timestamp is read against.
+    pub clock: crate::auth::Clock,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -72,9 +76,9 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/presence", post(push_handler)) // RFC-0024 sprint 07 name for /push
         .route("/operator", post(operator_handler))
         .route("/identity", get(identity_handler))
-        .route("/relay/reserve", get(reserve_handler)) // RFC-0024 sprint 07 item 2
+        // The relay's channel: a holder stands, and comes, in it.
+        .route("/relay", get(crate::channel::channel_handler))
         .route("/relay/open", get(open_handler))
-        .route("/relay/accept", get(accept_handler))
         .route("/lookup/:fingerprint", get(lookup_handler))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler)) // backwards compat
@@ -92,7 +96,7 @@ async fn push_handler(
     Json(payload): Json<RendezvousPushPayload>,
 ) -> Response {
     // 1. Validate timestamp
-    if let Err(e) = verify_timestamp(payload.timestamp) {
+    if let Err(e) = verify_timestamp(payload.timestamp, state.clock.now()) {
         warn!(error = %e, device = %tag(&payload.fingerprint), "push rejected: clock skew");
         return error_response(StatusCode::BAD_REQUEST, e.to_string());
     }
@@ -177,7 +181,7 @@ async fn lookup_handler(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        match verify_lookup_auth(auth) {
+        match verify_lookup_auth(auth, state.clock.now()) {
             Err(e) => {
                 warn!(error = %e, target = %tag(&fingerprint), "lookup rejected: bad auth");
                 return error_response(StatusCode::UNAUTHORIZED, e.to_string());
@@ -243,7 +247,7 @@ async fn operator_handler(
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let (key, ts) = match verify_operator_auth(auth, &body) {
+    let (key, ts) = match verify_operator_auth(auth, &body, state.clock.now()) {
         Ok(k) => k,
         Err(e) => {
             warn!(error = %e, "operator request rejected: bad auth");
@@ -266,7 +270,7 @@ async fn operator_handler(
         // made under a wider rule is not carried past the set that narrowed it.
         let dropped = state
             .circuits
-            .drop_unadmitted(|did, p| rule.admits(did, p.ts, p.tag.as_deref()));
+            .drop_unadmitted(|label, p| rule.admits_stand(&p.hash, label, p.tag.as_ref()));
         if dropped > 0 {
             info!(dropped, "reservations the new rule no longer admits were dropped");
         }
@@ -288,73 +292,19 @@ fn kind(answer: &RelayOperatorResponse) -> &'static str {
 
 #[derive(serde::Deserialize)]
 struct OpenParams {
-    /// DID of the target node to reach through the relay.
+    /// DID of the label to reach through the relay.
     to: String,
 }
 
-#[derive(serde::Deserialize)]
-struct AcceptParams {
-    /// Circuit id the relay sent the target over its reservation.
-    circuit: String,
-}
-
-/// `GET /relay/reserve` (WebSocket) — a `relayable` node holds this open so the relay
-/// can route relayed circuits to it. Signed, and admitted by the rule at the upgrade.
-async fn reserve_handler(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let auth = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let handle = match verify_lookup_auth(auth) {
-        Ok(h) => h,
-        Err(e) => return error_response(StatusCode::UNAUTHORIZED, e.to_string()),
-    };
-    let did = handle.fingerprint.clone();
-    let presented = crate::circuit::Presented {
-        ts: handle.ts,
-        tag: handle.admit.clone(),
-    };
-    // The door and the holding are one step: a set waits for it, so a
-    // reservation is never taken under a rule the set's sweep has already passed.
-    let reserved = state.admission.admit_then(
-        &handle.fingerprint,
-        handle.ts,
-        handle.admit.as_deref(),
-        || state.circuits.reserve(did.clone(), presented),
-    );
-    let Ok(reserved) = reserved else {
-        warn!(device = %tag(&did), "reservation refused: not admitted by the relay's rule");
-        return not_admitted();
-    };
-    let Some((generation, rx)) = reserved else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "relay reservation capacity reached".to_string(),
-        );
-    };
-    info!(device = %tag(&did), active = state.circuits.reservation_count(), "relay reservation opened");
-    ws.on_upgrade(move |socket| async move {
-        crate::circuit::run_reservation(socket, rx).await;
-        // With this generation, so a node replaced while it was live takes only
-        // its own reservation away — one address legitimately has two nodes
-        // wanting it, a device and the vault holding its doors (`DEC-0056`).
-        state.circuits.release(&did, generation);
-        info!(device = %tag(&did), active = state.circuits.reservation_count(), "relay reservation closed");
-    })
-}
-
-/// `GET /relay/open?to=<DID>` (WebSocket) — initiate a relayed circuit to a present,
-/// relayable, admitted target. The relay notifies the target and bridges the two
-/// streams; the end-to-end mTLS runs inside and the relay reads nothing.
+/// `GET /relay/open?to=<DID>` (WebSocket) — open a circuit to a label a holder stands at, by
+/// the header this open still is. The relay draws a value for each holder of that label and
+/// sends it on that holder's channel (`crate::circuit::Circuits::open`); the first holder to
+/// come in a channel of its own with its value is joined to this leg, and the two are carried
+/// byte for byte. The end-to-end handshake runs inside and the relay reads nothing.
 ///
-/// The rule is read here, at the upgrade. A reservation already held is asked
-/// again when the rule changes and dropped if it is no longer admitted
-/// (`Circuits::drop_unadmitted`); a circuit already bridged is not cut, and
-/// ends when its sockets do.
+/// The rule is read here, at the upgrade. A reservation already held is asked again when the
+/// rule changes and dropped if it is no longer admitted (`Circuits::drop_unadmitted`); a
+/// circuit already bridged is not cut, and ends when its legs do.
 async fn open_handler(
     State(state): State<SharedState>,
     Query(params): Query<OpenParams>,
@@ -365,57 +315,47 @@ async fn open_handler(
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let initiator = match verify_lookup_auth(auth) {
+    let initiator = match verify_lookup_auth(auth, state.clock.now()) {
         Ok(h) => h,
         Err(e) => return error_response(StatusCode::UNAUTHORIZED, e.to_string()),
     };
-    // The initiator is the caller at this door. The target was admitted at its
-    // own door — a reservation is held only by a handle the rule now held lets
-    // in, since a set drops every one it would refuse — so it
-    // is not asked again here, and the relay is told nothing about it but the
-    // handle it already holds.
+    // The initiator is the caller at this door. The holder was admitted at its own stand —
+    // a reservation is held only by a label the rule now held lets stand, since a set drops
+    // every one it would refuse — so it is not asked again here.
     if admit(&state, &initiator).is_err() {
         warn!(device = %tag(&initiator.fingerprint), "circuit refused: not admitted by the relay's rule");
         return not_admitted();
     }
-    if !state.circuits.has_reservation(&params.to) {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "target has no relay reservation".to_string(),
-        );
+    let target = match ed25519_key_from_did(&params.to) {
+        Ok(key) => key.to_bytes(),
+        Err(_) => return nobody_holds(),
+    };
+    if !state.circuits.has_reservation(&target) {
+        return nobody_holds();
     }
-    let target = params.to;
     ws.on_upgrade(move |initiator_ws| async move {
-        let Some((circuit_id, data_rx)) = state.circuits.open(&target).await else {
-            warn!(target = %tag(&target), "relay open: target reservation vanished");
+        let Some((circuit, coming)) = state.circuits.open(&target) else {
+            warn!("relay open: nobody could be told");
             return;
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(20), data_rx).await {
-            Ok(Ok(target_ws)) => {
-                info!(target = %tag(&target), circuit = %circuit_id, "relay circuit bridged");
-                crate::circuit::bridge(initiator_ws, target_ws).await;
+        match tokio::time::timeout(crate::circuit::COME_WAIT, coming).await {
+            Ok(Ok(holder)) => {
+                info!("relay circuit bridged");
+                crate::circuit::bridge(Box::new(crate::channel::WsBytes::new(initiator_ws)), holder).await;
             }
             _ => {
-                state.circuits.cancel(&circuit_id);
-                warn!(target = %tag(&target), circuit = %circuit_id, "relay open: target did not accept in time");
+                state.circuits.cancel(circuit);
+                warn!("relay open: nobody came in time");
             }
         }
     })
 }
 
-/// `GET /relay/accept?circuit=<id>` (WebSocket) — a reserved node dials back the data
-/// leg of a circuit it was notified about. The `circuit` id is the unguessable
-/// capability the relay sent over the node's reservation.
-async fn accept_handler(
-    State(state): State<SharedState>,
-    Query(params): Query<AcceptParams>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    ws.on_upgrade(move |socket| async move {
-        if !state.circuits.accept(&params.circuit, socket) {
-            warn!(circuit = %params.circuit, "relay accept: unknown or expired circuit");
-        }
-    })
+fn nobody_holds() -> Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        "target has no relay reservation".to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------

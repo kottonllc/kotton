@@ -271,10 +271,29 @@ fn frames(mut stream: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// A data leg of one circuit, as the relay saw it: the dialer's (`/relay/open`) or the
-/// door's dial-back (`/relay/accept`).
+/// door's coming (`/relay`, past its channel).
 struct DataLeg {
     up: Read,
     down: Read,
+}
+
+/// What a coming's channel takes before the circuit's bytes: up, the version byte, the first
+/// frame and the ask to come, sealed; down, the second message and the answer that joins.
+const COMING_UP: usize = 1 + (2 + 32) + (2 + kotton_wire::relay::COME_LEN + TAG_LEN);
+const COMING_DOWN: usize = (2 + kotton_handshake::relay::SECOND_LEN) + (2 + 1 + TAG_LEN);
+
+/// The door's comings: each leg on the relay's channel whose one ask was to come, its
+/// channel taken off, so what is left is the circuit's bytes as the relay carried them.
+fn comings(legs: &Legs) -> Vec<DataLeg> {
+    data_legs(legs, "/relay ")
+        .into_iter()
+        .filter(|l| l.up.binary.get(35..37) == Some(&[0, (kotton_wire::relay::COME_LEN + TAG_LEN) as u8][..]))
+        .map(|mut l| {
+            l.up.binary.drain(..COMING_UP.min(l.up.binary.len()));
+            l.down.binary.drain(..COMING_DOWN.min(l.down.binary.len()));
+            l
+        })
+        .collect()
 }
 
 fn data_legs(legs: &Legs, path: &str) -> Vec<DataLeg> {
@@ -380,7 +399,7 @@ async fn the_relay_sees_a_version_two_fresh_values_lengths_and_ciphertext() {
 
     // The control: the tap sees what the relay sees, the label a dial names included.
     let opens = data_legs(&legs, "/relay/open");
-    let accepts = data_legs(&legs, "/relay/accept");
+    let accepts = comings(&legs);
     assert_eq!((opens.len(), accepts.len()), (4, 4), "four circuits, both legs each");
     for open in &opens {
         assert!(contains(&open.up.head, label.as_bytes()), "the tap reads the dial's label");

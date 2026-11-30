@@ -22,6 +22,7 @@ fn fixed(version: u8, highest: u8, e: u8) -> Run {
         version,
         highest,
         ephemeral: Some(Zeroizing::new([e; 32])),
+        says: None,
     }
 }
 
@@ -153,6 +154,7 @@ fn the_committed_channel_vectors_are_what_the_channel_makes() {
         ("channel_first", hex(&m.opening)),
         ("channel_second", hex(&m.second)),
         ("channel_second_payload", hex(&[m.caller.highest_version()])),
+        ("version_answer", hex(&version_answer())),
         ("channel_hash", hex(m.caller.hash())),
         ("stand_label_ed25519_seed", hex(label.as_bytes())),
         ("stand_admission_key", hex(&admission)),
@@ -290,7 +292,7 @@ fn the_version_is_bound_into_the_channels_hash() {
     let relay_key = mont(&relay_ed);
     let at = |version: u8| {
         made(
-            fixed(version, 2, 0x33),
+            fixed(version, version, 0x33),
             fixed(version, 2, 0x44),
             &relay_key,
             Some(&mont_pub(&relay_ed)),
@@ -395,4 +397,82 @@ fn a_stand_verifies_over_the_channel_and_the_label_it_was_made_for_and_over_no_o
     let mut sig_domain = read.clone();
     sig_domain.tag = Some(tag_over(&admission, &stand_signing_input(&hash, &label_bytes)));
     assert!(!tag_holds(&sig_domain, &admission, &hash, &label_bytes), "a tag made over the signature's bytes");
+}
+
+#[test]
+fn a_relay_answers_a_version_it_does_not_speak_with_one_byte_its_highest() {
+    assert!(speaks(1));
+    assert!(!speaks(0), "no version is 0");
+    assert!(!speaks(2));
+    assert_eq!(version_answer(), [VERSION], "the one byte is the highest version it speaks");
+    // A second message of version 1 is 97 bytes, so its length begins with a zero byte: a caller
+    // tells a version's answer from a second message cut short by its first byte.
+    assert_eq!(u16::try_from(SECOND_LEN).unwrap().to_be_bytes()[0], 0);
+    assert_ne!(version_answer()[0], 0);
+}
+
+#[test]
+fn a_caller_reads_a_version_answered_within_what_its_build_accepts() {
+    // This build: it speaks 1 and accepts 1.
+    assert_eq!(version_answered(1, 2), VersionAnswered::Newer, "above the version sent");
+    assert_eq!(version_answered(1, 9), VersionAnswered::Newer);
+    assert_eq!(version_answered(1, 1), VersionAnswered::NoAnswer, "the version sent");
+    assert_eq!(version_answered(1, 0), VersionAnswered::NoAnswer, "a byte of 0");
+    // A build that speaks 2 to 4, opening with 4.
+    assert_eq!(answered_within(4, 3, 2, 4), VersionAnswered::Again(3), "the highest it speaks not above the one named");
+    assert_eq!(answered_within(4, 2, 2, 4), VersionAnswered::Again(2));
+    assert_eq!(answered_within(4, 1, 2, 4), VersionAnswered::Older, "below what the build accepts");
+    assert_eq!(answered_within(4, 5, 2, 4), VersionAnswered::Newer);
+    assert_eq!(answered_within(4, 4, 2, 4), VersionAnswered::NoAnswer);
+    assert_eq!(answered_within(3, 0, 2, 4), VersionAnswered::NoAnswer);
+}
+
+#[test]
+fn a_caller_closes_where_the_highest_version_a_relay_names_is_below_the_one_in_use() {
+    let relay_ed = ed(0x22);
+    let relay_key = mont(&relay_ed);
+    let (caller, opening) = Caller::open_with(fixed(2, 2, 0x33), None).expect("open");
+    let relay_run = Run {
+        says: Some(1),
+        ..fixed(2, 2, 0x44)
+    };
+    let (_, second) = RelayChannel::answer_with(relay_run, &relay_key, &opening[3..]).expect("answer");
+    assert!(matches!(caller.read_second(&second[2..]), Err(Closed::EarlierVersion)));
+
+    // The same relay naming the version in use is taken.
+    let (caller, opening) = Caller::open_with(fixed(2, 2, 0x33), None).expect("open");
+    let (_, second) = RelayChannel::answer_with(fixed(2, 2, 0x44), &relay_key, &opening[3..]).expect("answer");
+    assert!(caller.read_second(&second[2..]).is_ok());
+}
+
+#[test]
+fn a_caller_closes_a_channel_held_below_a_later_version_both_speak() {
+    let relay_ed = ed(0x22);
+    let relay_key = mont(&relay_ed);
+    // The caller speaks up to 2 and was made to open under 1; the relay says it speaks 2.
+    let (caller, opening) = Caller::open_with(fixed(1, 2, 0x33), None).expect("open");
+    let (_, second) = RelayChannel::answer_with(fixed(1, 2, 0x44), &relay_key, &opening[3..]).expect("answer");
+    assert!(matches!(caller.read_second(&second[2..]), Err(Closed::LaterVersion)));
+    // A caller that speaks only 1 keeps the channel a relay that speaks 2 completes under 1.
+    let (caller, opening) = Caller::open_with(fixed(1, 1, 0x33), None).expect("open");
+    let (_, second) = RelayChannel::answer_with(fixed(1, 2, 0x44), &relay_key, &opening[3..]).expect("answer");
+    assert_eq!(caller.read_second(&second[2..]).expect("kept").highest_version(), 2);
+}
+
+#[test]
+fn a_caller_that_holds_a_key_closes_on_another_whatever_the_payload_names() {
+    let (relay_key, other) = (mont(&ed(0x22)), mont_pub(&ed(0x23)));
+    // The caller speaks up to 2 and opens under 2; the relay names 1 (earlier), 3 (later) or 2.
+    for says in [1u8, 3, 2] {
+        let (caller, opening) = Caller::open_with(fixed(2, 3, 0x33), Some(&other)).expect("open");
+        let relay_run = Run {
+            says: Some(says),
+            ..fixed(2, 3, 0x44)
+        };
+        let (_, second) = RelayChannel::answer_with(relay_run, &relay_key, &opening[3..]).expect("answer");
+        assert!(
+            matches!(caller.read_second(&second[2..]), Err(Closed::AnotherKey)),
+            "names {says}: another key is read before the version"
+        );
+    }
 }

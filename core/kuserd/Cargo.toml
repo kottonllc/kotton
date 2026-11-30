@@ -101,9 +101,9 @@ env_logger = "0.11"
 kotton-secret = { path = "../secret", features = ["test-utils"] }
 # A relay at a loopback port, for the contact ceremony tests that end a
 # ceremony with its stream (`ceremony_ends_tests`): the version kotton-net
-# speaks to a relay with.
+# speaks to a relay with, and the relay's half of its channel.
 tokio-tungstenite = "0.21"
-futures = "0.3"
+kotton-handshake = { path = "../handshake" }
 
 [lints]
 workspace = true

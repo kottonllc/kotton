@@ -21,8 +21,11 @@
 //! - [`Answer`], the relay's one answer to an ask: one byte, its kind, and no reason beyond it.
 //!
 //! The kinds of ask are one numbering ([`KIND_STAND`], [`KIND_COME`], [`KIND_OPEN`],
-//! [`KIND_CARRY`]); no kind is 0, and 0xFF is never given. An open's bytes are its seal's, and
-//! the ask to be carried's are the carry's; neither is encoded here.
+//! [`KIND_CARRY`]); no kind is 0, and 0xFF is never given ([`KIND_NOT_KNOWN`]), so the golden
+//! encodings have a kind no build knows. An ask begins with its kind, written by whoever makes
+//! it. An ask of a kind a relay does not know, whatever follows that byte, is answered not
+//! admitted, in the one form, and the relay closes as after any such answer. An open's bytes are
+//! its seal's, and the ask to be carried's are the carry's; neither is encoded here.
 //!
 //! **Choices this module makes, with the default taken.** kotton-protocol hands these to the golden
 //! encodings (`vectors/relay-ask-v1.txt`), which hold each:
@@ -52,6 +55,8 @@ pub const KIND_COME: u8 = 2;
 pub const KIND_OPEN: u8 = 3;
 /// The ask to be carried.
 pub const KIND_CARRY: u8 = 4;
+/// Never given: the kind of ask no build knows, which the golden encodings use.
+pub const KIND_NOT_KNOWN: u8 = 0xFF;
 
 /// What a stand's signature is made over begins with these ASCII bytes; the channel's hash and
 /// the door's label follow.

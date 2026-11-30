@@ -38,6 +38,7 @@
 
 mod admission;
 mod auth;
+mod channel;
 mod circuit;
 mod identity;
 #[cfg(test)]
@@ -284,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
         circuits: circuit::Circuits::new(),
         identity,
         advertise: cli.advertise,
+        clock: Default::default(),
     });
 
     let router = build_router(state);

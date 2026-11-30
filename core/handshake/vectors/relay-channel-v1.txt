@@ -9,6 +9,8 @@
 # most significant first, then its bytes. `channel_second` is the second message's frame: the
 # relay's fresh value, its key sealed with a tag, and the payload sealed with a tag, 97 bytes;
 # `channel_second_payload` is that payload, the highest version the relay speaks.
+# `version_answer` is the one byte a relay of this version writes, in the clear and with nothing
+# after it, having read a version byte it does not speak: the highest version it speaks.
 # `channel_hash` is Noise's `h` once the second message is read, which every ask is made over.
 # `ask_stand` is the caller's one ask, sealed: a stand (kotton-wire's `relay-ask-v1.txt` gives its
 # layout) by the door whose label is the Ed25519 key of `stand_label_ed25519_seed`, signed over
@@ -31,6 +33,7 @@ relay_fresh_public = ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1ff
 channel_first = 0100207b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14
 channel_second = 0061ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6bfd08a1c7174c46e62a7c460319f1c3afb38f000551b8adf7e8709dbfb6444d87e148ca11336038fefb1da2ef6066fe18f1298f7103ffab972b2efe1c7c01d78075
 channel_second_payload = 01
+version_answer = 01
 channel_hash = 887c1d69f83ec4cb6647e2ed73943a04552d8eee89193da24b3c30183f7ba577
 stand_label_ed25519_seed = 6666666666666666666666666666666666666666666666666666666666666666
 stand_admission_key = 7777777777777777777777777777777777777777777777777777777777777777
