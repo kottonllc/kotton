@@ -18,7 +18,7 @@ use kotton_sealed::Sealed;
 /// `network/members/`, read marks at `messages/read/` — in the same store,
 /// sealed and synced the same way, but at keys outside this prefix, and the
 /// only verbs that reach them are [`UserStore::write_daemon_object`] and its
-/// three siblings, which no person-facing door calls.
+/// siblings, which no person-facing door calls.
 ///
 /// **Why a prefix, and why this direction.** If the person's tree *were* the
 /// store's key space, a `files.write` grant on `/` — the one the shell holds —
@@ -603,6 +603,12 @@ impl UserStore {
         Fs::new(self.local_mount()?.as_ref())
             .read_range(path, offset, length)
             .await
+    }
+
+    /// Whether one of the daemon's own records is held, from the store's
+    /// metadata alone: nothing of it is read. See [`Self::write_daemon_object`].
+    pub async fn daemon_object_exists(&self, path: &str) -> Result<bool> {
+        Fs::new(self.local_mount()?.as_ref()).exists(path).await
     }
 
     /// Delete one of the daemon's own records. See [`Self::write_daemon_object`].

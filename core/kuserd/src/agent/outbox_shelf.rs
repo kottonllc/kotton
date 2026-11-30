@@ -21,6 +21,7 @@
 use anyhow::{Context, Result};
 use kotton_msg::daemon::outbox::{OutboxEntry, SignedFor};
 use kotton_peer::membership::MemberStore;
+use kotton_store::runtime::user::UserStore;
 
 /// Where messages waiting to be signed for are kept, one object each.
 const OUTBOX_PREFIX: &str = "/network/outbox/";
@@ -73,6 +74,30 @@ pub trait Outbox: MemberStore {
 
 #[async_trait::async_trait]
 impl<T: MemberStore + ?Sized> Outbox for T {}
+
+/// Whether `store`'s outbox holds the entry `id`, from the store's metadata:
+/// neither it nor any other entry is read. A listing would not do — a blinded
+/// store learns each name by reading the object that carries it, so listing
+/// the outbox reads every entry, a range of a share four MiB of sealed bytes.
+pub async fn outbox_holds(store: &UserStore, id: &str) -> Result<bool> {
+    store
+        .daemon_object_exists(&format!("{OUTBOX_PREFIX}{}", segment(id)))
+        .await
+        .context("ask after an outbox entry — this node may be locked")
+}
+
+/// The entry under `id` in `store`'s outbox, read alone; `None` when the
+/// outbox holds none, as when it is taken out while this asks.
+pub async fn outbox_entry(store: &UserStore, id: &str) -> Result<Option<OutboxEntry>> {
+    if !outbox_holds(store, id).await? {
+        return Ok(None);
+    }
+    match store.read_daemon_object(&format!("{OUTBOX_PREFIX}{}", segment(id))).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).context("an outbox entry could not be read"),
+        Err(_) if !outbox_holds(store, id).await? => Ok(None),
+        Err(e) => Err(e.context("read an outbox entry")),
+    }
+}
 
 async fn read_all<S: MemberStore + ?Sized, T: serde::de::DeserializeOwned>(
     store: &S,
@@ -139,11 +164,17 @@ mod tests {
         again.carried = true;
         store.keep_outbox_entry(&again).await.unwrap();
         assert_eq!(store.outbox_entries().await.unwrap(), vec![again.clone()]);
+        assert!(outbox_holds(&store, id).await.unwrap());
+        assert_eq!(outbox_entry(&store, id).await.unwrap(), Some(again.clone()));
+        assert!(!outbox_holds(&store, "not/held").await.unwrap());
+        assert_eq!(outbox_entry(&store, "not/held").await.unwrap(), None);
 
         let signed = SignedFor { id: id.into(), to_did: "did:kel:bob".into(), record_id: "7".into() };
         store.keep_signed_for(&signed).await.unwrap();
         store.drop_outbox_entry(id).await.unwrap();
         assert!(store.outbox_entries().await.unwrap().is_empty());
+        assert!(!outbox_holds(&store, id).await.unwrap());
+        assert_eq!(outbox_entry(&store, id).await.unwrap(), None);
         assert_eq!(store.all_signed_for().await.unwrap(), vec![signed]);
         assert!(store.list_members().await.unwrap().is_empty());
     }
