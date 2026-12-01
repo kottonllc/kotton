@@ -31,8 +31,9 @@
 //!
 //! **An open.** A seal that does not open, a signature that does not verify and a tag the rule
 //! does not read are one answer, not admitted, given at one point ([`admitted_open`]). An open
-//! the rule admits to a door nobody stands at is answered nobody holds that door. One whose
-//! holders have no place free is answered full, which says to try again. Otherwise each holder
+//! the rule admits to a door nobody stands at, or whose last holder has just gone, is answered
+//! nobody holds that door; the door is read once, as its holders are told. One whose holders
+//! have no place free is answered full, which says to try again. Otherwise each holder
 //! is told, and the relay waits [`COME_WAIT`](crate::circuit::COME_WAIT) for one to come: the
 //! first that does is joined to this connection, both are answered joined, and the two are
 //! carried byte for byte. Where none comes in that time, or the caller sends a byte or ends its
@@ -91,7 +92,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::info;
 
-use crate::circuit::{Leg, Presented, COME_WAIT, MAX_PLACES};
+use crate::circuit::{Leg, NotTold, Presented, MAX_PLACES};
 use crate::server::SharedState;
 
 /// How long the relay waits, from taking a connection, for the version byte and the first frame.
@@ -217,7 +218,7 @@ async fn carry_open<S: Leg + 'static>(
 ) -> Asked {
     let mut byte = [0u8; 1];
     let holder = tokio::select! {
-        came = tokio::time::timeout(COME_WAIT, coming) => came.ok().and_then(|c| c.ok()),
+        came = tokio::time::timeout(state.circuits.come_wait(), coming) => came.ok().and_then(|c| c.ok()),
         // The caller sends nothing until it is answered: a byte, or its end, ends the circuit.
         _ = stream.read(&mut byte) => None,
     };
@@ -297,11 +298,12 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unaske
         },
         Some(&KIND_OPEN) => match admitted_open(state, &rc, &ask, fresh) {
             None => Run::Closes(Answer::NotAdmitted, rc),
-            Some(open) if !state.circuits.has_reservation(&open.door) => Run::Closes(Answer::NobodyHolds, rc),
-            Some(open) => match state.circuits.open(&open.door) {
-                Some((circuit, coming)) => Run::Open(circuit, coming, rc),
-                // Its holders have no place free, or none could be told: try again.
-                None => Run::Closes(Answer::Full, rc),
+            // The door is read once, as it is told: a door whose last holder has just gone is
+            // one nobody holds, and one whose holders have no place free is full.
+            Some(open) => match state.circuits.try_open(&open.door) {
+                Ok((circuit, coming)) => Run::Open(circuit, coming, rc),
+                Err(NotTold::NobodyHolds) => Run::Closes(Answer::NobodyHolds, rc),
+                Err(NotTold::Full) => Run::Closes(Answer::Full, rc),
             },
         },
         // An ask of a kind this relay does not serve, whatever follows its kind.

@@ -671,16 +671,20 @@ impl RendezvousReservation {
 }
 
 /// Open a raw circuit to the handle `target` (a `did:key`) at `relay_url`, in the relay's
-/// channel, as the one-time key `signing_key` (the dialer is a stranger too). The device holds
-/// no key for the relay here, so the channel takes the key it delivers and the open is sealed to
-/// it.
+/// channel, as the one-time key `signing_key` (the dialer is a stranger too). `held` is the
+/// relay's key (Ed25519) where the dialer holds one: the channel closes on any other before
+/// anything is sent, and the open is sealed to the key held. Where it holds none, which is a
+/// joiner at first contact, the channel takes the key it delivers and the open is sealed to
+/// that.
 pub async fn rendezvous_dial(
     relay_url: &str,
+    held: Option<&[u8; 32]>,
     signing_key: &SigningKey,
     target: &str,
     admission: Option<&AdmissionKey>,
 ) -> Result<RelayedByteStream, TransportError> {
-    relay_channel::open_door(&ws_base_of(relay_url), None, &label_of(target)?, signing_key, admission).await
+    let held = held.map(relay_channel::held_key).transpose()?;
+    relay_channel::open_door(&ws_base_of(relay_url), held.as_ref(), &label_of(target)?, signing_key, admission).await
 }
 
 /// The label a `did:key` names: its Ed25519 key.
@@ -847,21 +851,18 @@ async fn answer_circuit(
     }
 }
 
-/// Open a WebSocket to `url`, the relay's channel's route. No header is sent: what a relay
-/// admits is read inside its channel, where its one refusal, not admitted, is
-/// [`TransportError::AuthenticationFailed`]. An upgrade answered `403` is taken as that same
-/// refusal; every other failure to reach the relay at all is
-/// [`TransportError::ConnectionFailed`].
+/// Open a WebSocket to `url`, the relay's channel's route. No header is sent, and nothing at
+/// the upgrade is a relay's word: what a device believes of a relay is what its channel proves,
+/// and its one refusal, not admitted, is given inside that channel
+/// ([`TransportError::AuthenticationFailed`]). Every failure to reach the channel, an upgrade
+/// answered with any status included, is [`TransportError::ConnectionFailed`].
 pub(super) async fn connect_ws(url: &str) -> Result<RelayWs, TransportError> {
     let req = url
         .into_client_request()
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
-    let (ws, _) = connect_async(req).await.map_err(|e| match e {
-        WsError::Http(ref answer) if answer.status() == 403 => {
-            TransportError::AuthenticationFailed(format!("the relay refused: {e}"))
-        }
-        e => TransportError::ConnectionFailed(e.to_string()),
-    })?;
+    let (ws, _) = connect_async(req)
+        .await
+        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
     Ok(ws)
 }
 
@@ -880,6 +881,28 @@ mod tests {
 
     fn key(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// An upgrade a machine at the relay's address answers with a status, 403 among them, is a
+    /// failure to reach the relay's channel and not the relay's refusal, which is given only
+    /// inside its channel.
+    #[tokio::test]
+    async fn an_upgrade_answered_with_a_status_is_no_refusal() {
+        for status in ["403 Forbidden", "404 Not Found", "401 Unauthorized"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n").as_bytes()).await;
+            });
+            let got = connect_ws(&format!("ws://{addr}/relay")).await.map(drop);
+            assert!(
+                matches!(got, Err(TransportError::ConnectionFailed(_))),
+                "{status} read as {got:?}"
+            );
+        }
     }
 
     fn pub_of(k: &SigningKey) -> [u8; 32] {

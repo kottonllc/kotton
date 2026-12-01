@@ -50,10 +50,10 @@ pub struct AppState {
     /// Relayed-circuit registry — the relayed connectivity fallback (RFC-0024
     /// sprint 07 item 2).
     pub circuits: crate::circuit::Circuits,
-    /// The relay's own key, proved at `GET /identity`
-    /// (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`), and whose Montgomery form keys its
-    /// channel and opens a seal. Every relay that serves has one — made at creation, or in
-    /// memory for a relay with no state directory (RFC-0084 V18, V19).
+    /// The relay's own key, proved at `GET /identity`, whose Montgomery form keys its channel
+    /// and opens a seal (kotton-protocol's "A relay's key has one use, and a channel is not
+    /// continued"). Every relay that serves has one: made at creation, or held in memory for a
+    /// relay with no state directory.
     pub identity: crate::identity::RelayKey,
     /// The address the relay announces about itself (`--advertise`), inside the
     /// signature so a dialler learns where the relay says it is. Empty when it

@@ -141,6 +141,9 @@ pub struct Circuits {
     /// How many circuits have been bridged since start — a count and nothing about whose, so
     /// two readings compose into nobody's history.
     bridged: Arc<AtomicU64>,
+    /// The wait for a holder, in milliseconds, where a test has set one; 0 is [`COME_WAIT`].
+    #[cfg(test)]
+    come_wait_ms: Arc<AtomicU64>,
 }
 
 fn digest(value: &Value) -> [u8; 32] {
@@ -163,6 +166,7 @@ impl Circuits {
     }
 
     /// How many nodes hold `label` — 0 when nothing answers there.
+    #[cfg(test)]
     pub fn holders_of(&self, label: &Label) -> usize {
         self.reservations.get(label).map(|r| r.value().len()).unwrap_or(0)
     }
@@ -179,6 +183,7 @@ impl Circuits {
         self.drawn.len()
     }
 
+    #[cfg(test)]
     pub fn has_reservation(&self, label: &Label) -> bool {
         self.holders_of(label) > 0
     }
@@ -260,13 +265,21 @@ impl Circuits {
         dropped
     }
 
+    /// [`Self::try_open`], with why it was not opened set aside, for a test.
+    #[cfg(test)]
+    pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
+        self.try_open(target).ok()
+    }
+
     /// Open a circuit to `target`: draw a value for **every** holder of that label with a place
     /// free, tell each its own, and return the circuit and a receiver that resolves with the
-    /// first holder to come. `None` if nobody holds it, or no holder could be told.
+    /// first holder to come. [`NotTold::NobodyHolds`] where nobody holds it, or every holder it
+    /// had is gone (a channel that has just ended, its reservation not yet released);
+    /// [`NotTold::Full`] where its holders are there and have no place free.
     ///
     /// Every holder is told rather than one chosen, and the race settles itself: the first to
     /// come takes the circuit, and every other value drawn for it ends.
-    pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
+    pub fn try_open(&self, target: &Label) -> Result<(u64, oneshot::Receiver<Coming>), NotTold> {
         let holders: Vec<(u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>)> = self
             .reservations
             .get(target)
@@ -275,7 +288,11 @@ impl Circuits {
                     .iter()
                     .map(|h| (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told)))
                     .collect()
-            })?;
+            })
+            .unwrap_or_default();
+        if holders.is_empty() {
+            return Err(NotTold::NobodyHolds);
+        }
         let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
         // Each holder with a place free takes one, checked and raised in one step, and is drawn
         // a value of its own.
@@ -301,7 +318,7 @@ impl Circuits {
             drawn.push((key, value, generation, sender));
         }
         if drawn.is_empty() {
-            return None;
+            return Err(NotTold::Full);
         }
         // The open waits before any holder is told, so a holder that comes at once finds it.
         let (tx, rx) = oneshot::channel();
@@ -312,17 +329,18 @@ impl Circuits {
                 drawn: drawn.iter().map(|(k, ..)| *k).collect(),
             },
         );
-        let mut told_any = false;
+        let (mut told_any, mut full) = (false, false);
         let mut gone = Vec::new();
         for (key, value, generation, sender) in drawn {
             match sender.try_send(value) {
                 Ok(()) => told_any = true,
                 Err(e) => {
                     self.end(&key);
-                    if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                    match e {
                         // That holder's channel is gone; reap it rather than leave a label
                         // that looks held and is not.
-                        gone.push(generation);
+                        mpsc::error::TrySendError::Closed(_) => gone.push(generation),
+                        mpsc::error::TrySendError::Full(_) => full = true,
                     }
                 }
             }
@@ -332,9 +350,9 @@ impl Circuits {
         }
         if !told_any {
             self.cancel(circuit);
-            return None;
+            return Err(if full { NotTold::Full } else { NotTold::NobodyHolds });
         }
-        Some((circuit, rx))
+        Ok((circuit, rx))
     }
 
     /// End one drawn value, giving its holder's place back.
@@ -359,6 +377,25 @@ impl Circuits {
         Some(waiting.tx)
     }
 
+    /// How long an open waits for a holder to come: [`COME_WAIT`], or what a test has set.
+    pub fn come_wait(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let ms = self.come_wait_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+        COME_WAIT
+    }
+
+    /// Set the wait for a holder, for a test.
+    #[cfg(test)]
+    pub fn set_come_wait(&self, wait: Duration) {
+        self.come_wait_ms
+            .store(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1), Ordering::Relaxed);
+    }
+
     /// Count one circuit bridged.
     pub fn joined(&self) {
         self.bridged.fetch_add(1, Ordering::Relaxed);
@@ -371,6 +408,15 @@ impl Circuits {
             w.drawn.iter().for_each(|k| self.end(k));
         }
     }
+}
+
+/// Why an open told no holder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotTold {
+    /// Nobody holds the door: no reservation, or every holder it had is gone.
+    NobodyHolds,
+    /// Its holders are there, and none has a place free.
+    Full,
 }
 
 /// Carry bytes between two legs until either side ends, then end the other. The relay
@@ -467,6 +513,24 @@ mod tests {
         assert!(circuits.come(&near).is_none(), "one bit off");
         circuits.cancel(circuit);
         assert!(circuits.come(&value).is_none(), "a value ends with its circuit's wait");
+    }
+
+    /// An open that finds a door whose last holder has just gone, its channel ended and its
+    /// reservation not yet released, is told nobody holds that door, and that reservation is
+    /// reaped; one whose holder is there with no place free is told full.
+    #[test]
+    fn an_open_to_a_door_whose_last_holder_has_just_gone_finds_nobody_holding_it() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        let (_, gone) = circuits.reserve(door, Presented::default(), 1).unwrap();
+        drop(gone);
+        assert!(circuits.has_reservation(&door), "not yet released");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds));
+        assert!(!circuits.has_reservation(&door), "the gone holder is reaped");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds), "and no reservation at all");
+        let (_, _rx) = circuits.reserve(door, Presented::default(), 1).unwrap();
+        let _first = circuits.try_open(&door).expect("told");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::Full), "there, with no place free");
     }
 
     /// `reserve` itself refuses no places and places above the relay's bound.

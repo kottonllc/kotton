@@ -52,8 +52,12 @@
 //! - *Each message* this side writes is at most one channel frame (`relayed::MAX_MESSAGE`).
 //! - *An open's answer* is waited for [`OPEN_ANSWER_WAIT`]: the relay waits twenty seconds for a
 //!   holder to come before it answers, and the answer to a carried open is given within thirty.
-//! - *An open is sealed to the key the channel delivered*: where the device holds the relay's
-//!   key, the channel closed already on any other, so that is the key it holds.
+//! - *An open is sealed to the key held.* Where the device holds the relay's key (its line, a
+//!   note, or the key an invite's code names, which the issuer has just proved), the channel
+//!   closes on any other key before an ask, so the open is sealed to the key held. Only where
+//!   it holds none, a joiner at first contact, is it sealed to the key the channel delivered.
+//! - *An upgrade's status is no relay's word.* A relay refuses inside its channel; an upgrade
+//!   answered with any status is a failure to reach the channel (`relayed::connect_ws`).
 //!
 //! **What is said.** Not admitted is [`TransportError::AuthenticationFailed`], the one refusal
 //! a relay gives whatever the caller lacked; a relay that did not answer, nobody holds that

@@ -448,6 +448,25 @@ async fn an_open_no_holder_comes_to_ends_its_circuit() {
     assert_eq!(come(&addr, value).await.err(), Some(Some(Answer::NotAdmitted)));
 }
 
+/// An open whose holder does not come within the wait, its caller still there, is answered
+/// nobody holds that door, and its circuit ends. The wait is the relay's twenty seconds, set
+/// shorter here.
+#[tokio::test]
+async fn an_open_whose_holder_does_not_come_in_time_is_answered_nobody_holds() {
+    let (addr, state) = serve(AdmissionRule::Anyone).await;
+    state.circuits.set_come_wait(Duration::from_millis(300));
+    let (target, opener) = (key(0x66), key(0x67));
+    let mut holder = stand(&addr, &target, None).await.expect("the holder stands");
+    let open = tokio::spawn({
+        let (a, t) = (addr.clone(), target.clone());
+        async move { open_to(&a, &opener, &t, None).await }
+    });
+    let value = holder.value().await.expect("told");
+    assert_eq!(open.await.unwrap().err(), Some(Some(Answer::NobodyHolds)), "the caller is answered");
+    assert_eq!(state.circuits.drawn_count(), 0, "the circuit ended");
+    assert_eq!(come(&addr, value).await.err(), Some(Some(Answer::NotAdmitted)), "its value with it");
+}
+
 /// An open is admitted by its seal, the caller's signature over this channel and the door's
 /// label, and the rule's reading of its tag over this channel and both labels; each other open
 /// is answered not admitted, in the one form, and the door's holder is told of nothing.

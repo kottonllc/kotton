@@ -286,13 +286,31 @@ fn answer(body: &str) -> RelayOperatorResponse {
 struct Doors {
     reserve: Result<(), Option<Answer>>,
     open: Option<Answer>,
+    /// Whether the target's holder was told of the open, where the case holds it.
+    told: Option<bool>,
     lookup: u16,
     push: u16,
 }
 
-async fn doors(addr: &str, handle: &Handle, key: Option<&[u8; 32]>, target: &Handle) -> Doors {
+async fn doors(
+    addr: &str,
+    handle: &Handle,
+    key: Option<&[u8; 32]>,
+    target: &Handle,
+    holder: Option<&mut Holder>,
+) -> Doors {
     let reserve = handle.stand(addr, key).await.map(|_| ());
     let open = handle.open(addr, target, key).await;
+    let told = match holder {
+        Some(h) => Some(
+            tokio::time::timeout(std::time::Duration::from_secs(2), h.value())
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+        ),
+        None => None,
+    };
     let (lookup, _) = http(
         addr,
         "GET",
@@ -312,6 +330,7 @@ async fn doors(addr: &str, handle: &Handle, key: Option<&[u8; 32]>, target: &Han
     Doors {
         reserve,
         open,
+        told,
         lookup,
         push,
     }
@@ -328,6 +347,7 @@ fn refused_everywhere(d: &Doors, who: &str) {
         Some(Answer::NotAdmitted),
         "{who} was not refused a circuit in the channel"
     );
+    assert_ne!(d.told, Some(true), "{who}'s open was told to the door's holder");
     assert_eq!(d.lookup, 403, "{who} was answered a lookup");
     assert_eq!(d.push, 403, "{who} had an address kept");
 }
@@ -339,6 +359,7 @@ fn admitted_everywhere(d: &Doors, who: &str) {
         d.reserve.as_ref().err()
     );
     assert_ne!(d.open, Some(Answer::NotAdmitted), "{who} was refused a circuit");
+    assert_eq!(d.told, Some(true), "{who}'s open was not told to the door's holder");
     assert_ne!(d.lookup, 403, "{who} was refused a lookup");
     assert_eq!(d.push, 200, "{who} was refused a push");
 }
@@ -367,15 +388,15 @@ async fn a_stranger_is_refused_at_the_upgrade_under_only_my_devices() {
         Some(invited),
     )))
     .await;
-    let (t, _hold) = target(&addr, &mine).await;
+    let (t, mut hold) = target(&addr, &mine).await;
 
     let stranger = Handle::new();
     refused_everywhere(
-        &doors(&addr, &stranger, None, &t).await,
+        &doors(&addr, &stranger, None, &t, Some(&mut hold)).await,
         "a handle with no tag",
     );
     refused_everywhere(
-        &doors(&addr, &Handle::new(), Some(&key()), &t).await,
+        &doors(&addr, &Handle::new(), Some(&key()), &t, Some(&mut hold)).await,
         "a tag under a key nobody set",
     );
     assert_eq!(
@@ -386,7 +407,7 @@ async fn a_stranger_is_refused_at_the_upgrade_under_only_my_devices() {
 
     // And the operator's own device, under the key it was given, passes every one.
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), Some(&mine), &t).await,
+        &doors(&addr, &Handle::new(), Some(&mine), &t, Some(&mut hold)).await,
         "the operator's own device",
     );
 }
@@ -407,20 +428,20 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
     };
     let (status, _) = operator_says(&addr, &op, &set(AdmissionRule::PeopleIInvite), now()).await;
     assert_eq!(status, 200);
-    let (t, _hold) = target(&addr, &mine).await;
+    let (t, mut hold) = target(&addr, &mine).await;
 
     // A contact holds the key the people the operator invites are handed.
     let contact = Handle::new();
     admitted_everywhere(
-        &doors(&addr, &contact, Some(&invited), &t).await,
+        &doors(&addr, &contact, Some(&invited), &t, Some(&mut hold)).await,
         "a contact's device",
     );
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), Some(&mine), &t).await,
+        &doors(&addr, &Handle::new(), Some(&mine), &t, Some(&mut hold)).await,
         "the operator's own device",
     );
     refused_everywhere(
-        &doors(&addr, &Handle::new(), None, &t).await,
+        &doors(&addr, &Handle::new(), None, &t, Some(&mut hold)).await,
         "a stranger",
     );
 
@@ -438,11 +459,11 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
     .await;
     assert_eq!(status, 200);
     refused_everywhere(
-        &doors(&addr, &contact, Some(&invited), &t).await,
+        &doors(&addr, &contact, Some(&invited), &t, Some(&mut hold)).await,
         "a contact under only my devices",
     );
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), Some(&mine), &t).await,
+        &doors(&addr, &Handle::new(), Some(&mine), &t, Some(&mut hold)).await,
         "the operator's own device",
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -457,14 +478,14 @@ async fn anyone_admits_every_signed_handle() {
         None,
     )))
     .await;
-    let (t, _hold) = target(&addr, &mine).await;
+    let (t, mut hold) = target(&addr, &mine).await;
 
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), None, &t).await,
+        &doors(&addr, &Handle::new(), None, &t, Some(&mut hold)).await,
         "a signed handle with no tag",
     );
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), Some(&key()), &t).await,
+        &doors(&addr, &Handle::new(), Some(&key()), &t, Some(&mut hold)).await,
         "a signed handle with any tag",
     );
 
@@ -693,7 +714,7 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
     )
     .unwrap();
     let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
-    let (t, _hold) = target(&addr, &mine).await;
+    let (t, mut hold) = target(&addr, &mine).await;
 
     // The operator's header on a device's door is no header at all. (A stand is made in
     // the relay's channel, whose route reads no header.)
@@ -723,7 +744,7 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
         }
     };
     refused_everywhere(
-        &doors(&addr, &as_handle, None, &t).await,
+        &doors(&addr, &as_handle, None, &t, Some(&mut hold)).await,
         "the operator's key as a handle",
     );
 
@@ -967,13 +988,13 @@ async fn the_rule_and_its_keys_survive_a_restart() {
     let again = Admission::open(&dir).unwrap();
     assert_eq!(again.rule(), AdmissionRule::PeopleIInvite);
     let (addr, _state) = serve(again).await;
-    let (t, _hold) = target(&addr, &mine).await;
+    let (t, mut hold) = target(&addr, &mine).await;
     admitted_everywhere(
-        &doors(&addr, &Handle::new(), Some(&invited), &t).await,
+        &doors(&addr, &Handle::new(), Some(&invited), &t, Some(&mut hold)).await,
         "a contact after the restart",
     );
     refused_everywhere(
-        &doors(&addr, &Handle::new(), None, &t).await,
+        &doors(&addr, &Handle::new(), None, &t, Some(&mut hold)).await,
         "a stranger after the restart",
     );
 
@@ -1128,19 +1149,19 @@ async fn a_created_relay_admits_nobody_before_its_operators_first_rule() {
     let target = Handle::new();
     for (who, key) in [("a handle with no tag", None), ("a handle with a tag", Some(key()))] {
         let handle = Handle::new();
-        refused_everywhere(&doors(&addr, &handle, key.as_ref(), &target).await, who);
+        refused_everywhere(&doors(&addr, &handle, key.as_ref(), &target, None).await, who);
         assert_eq!(state.circuits.holders_of(&handle.label()), 0, "{who} holds a reservation");
     }
     assert_eq!(state.circuits.reservation_count(), 0, "nothing reserved before the first rule");
 
     // The operator's first set, and the doors are its rule's.
     set(&addr, &op, AdmissionRule::Anyone, None, None, now()).await;
-    let (t, _hold) = target
+    let (t, mut hold) = target
         .stand(&addr, None)
         .await
         .map(|holder| (target, holder))
         
         .expect("a reservation under the rule the operator set");
-    admitted_everywhere(&doors(&addr, &Handle::new(), None, &t).await, "a handle under anyone");
+    admitted_everywhere(&doors(&addr, &Handle::new(), None, &t, Some(&mut hold)).await, "a handle under anyone");
     let _ = std::fs::remove_dir_all(dir);
 }

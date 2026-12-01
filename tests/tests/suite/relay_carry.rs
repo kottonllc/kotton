@@ -95,8 +95,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// A sealed open is good for one channel. The ask the device makes, as the relay it stands at
-/// opens it in its channel, holds no window of the door's label, the caller's label in either
-/// form, or the open's signature: they are inside the seal. That ask, given in its own channel,
+/// opens it in its channel, holds no window of the door's label or of the caller's label in
+/// either form: they are inside the seal. That ask, given in its own channel,
 /// is admitted and joins; the same bytes given again in a second channel are refused, not
 /// admitted, and the door's holder is told of nothing more.
 #[tokio::test]
