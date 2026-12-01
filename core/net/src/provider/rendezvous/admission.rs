@@ -18,7 +18,7 @@
 //! completes no channel under the relay's key is said nothing, and the relay
 //! signs no answer (the default taken for where an operator's requests go).
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -103,27 +103,51 @@ impl AdmissionKey {
     }
 }
 
-/// The last timestamp an operator request from this process was signed at.
-/// The relay refuses a set no newer than the last one it took (its replay
-/// guard), and its clock counts seconds, so two sets inside one second would
-/// have the second refused: each request is signed at least one second after
-/// the one before it. The relay allows thirty seconds of skew, far more than
-/// any run of requests here spends.
-static LAST_SIGNED: AtomicI64 = AtomicI64::new(0);
+/// The times operator requests from this process were signed at, kept for each relay by the
+/// relay's key: the key its channel completed under, which is the one the relay keeps beside the
+/// rule its guard reads. A relay refuses a set no newer than the last one it took (its guard
+/// against a repeated request, which is its own), and its clock counts whole seconds, so each
+/// request to a relay is signed at least one second after the one before it to that relay, and
+/// never earlier. A request to one relay moves no other relay's time: a relay takes a request
+/// within thirty seconds of its clock, and requests to many relays each stay at the clock.
+static SIGNED: std::sync::Mutex<Signed> = std::sync::Mutex::new(Signed::new());
 
-fn next_ts() -> Result<i64, RendezvousError> {
-    let now = SystemTime::now()
+/// The clock as the sequence reads it, and the last time signed for each relay that is still at
+/// or ahead of it.
+struct Signed {
+    /// The latest of the clock's readings: the sequence never reads a time earlier than one it
+    /// read before, so a clock set back does not undo what it kept.
+    seen: i64,
+    /// The last time signed for each relay, by its key. A relay's time is let go once the clock
+    /// has passed it, since the next request to that relay is then signed at the clock either
+    /// way: so the map holds only relays signed for at or ahead of the clock, and those hold one
+    /// entry each, however long the process runs.
+    last: BTreeMap<[u8; 32], i64>,
+}
+
+impl Signed {
+    const fn new() -> Self {
+        Self { seen: 0, last: BTreeMap::new() }
+    }
+
+    /// The time to sign the next request to `relay` at, when the clock reads `clock`.
+    fn next(&mut self, relay: &[u8; 32], clock: i64) -> i64 {
+        self.seen = self.seen.max(clock);
+        let now = self.seen;
+        self.last.retain(|_, t| *t >= now);
+        let ts = self.last.get(relay).map_or(now, |t| now.max(t + 1));
+        self.last.insert(*relay, ts);
+        ts
+    }
+}
+
+/// The time to sign the next operator request to the relay whose key is `relay` at.
+fn next_ts(relay: &[u8; 32]) -> Result<i64, RendezvousError> {
+    let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .map_err(|e| RendezvousError::Clock(e.to_string()))?;
-    let mut prev = LAST_SIGNED.load(Ordering::SeqCst);
-    loop {
-        let ts = now.max(prev + 1);
-        match LAST_SIGNED.compare_exchange(prev, ts, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return Ok(ts),
-            Err(p) => prev = p,
-        }
-    }
+    Ok(SIGNED.lock().unwrap_or_else(|p| p.into_inner()).next(relay, clock))
 }
 
 /// Say `request` to the relay at `relay_url` as its operator `key`, and read
@@ -142,12 +166,12 @@ pub async fn say_as_operator(
 ) -> Result<RelayOperatorResponse, RendezvousError> {
     // The relay first, by its channel: under `relay` where the credential holds its key, and
     // otherwise whatever completes one, taken for this request and kept nowhere.
-    crate::transport::relay_channel::prove(relay_url, relay)
+    let proved = crate::transport::relay_channel::prove(relay_url, relay)
         .await
         .map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
     let body = serde_json::to_vec(request).expect("an operator request serialises");
     let key_hex = hex::encode(key.verifying_key().to_bytes());
-    let ts = next_ts()?;
+    let ts = next_ts(proved.as_bytes())?;
     let sig = URL_SAFE_NO_PAD.encode(key.sign(&operator_signing_input(&key_hex, ts, &body)).to_bytes());
     let resp = reqwest::Client::new()
         .post(format!("{}/operator", relay_url.trim_end_matches('/')))
@@ -267,12 +291,51 @@ mod tests {
         assert_eq!(AdmissionKey::parse("short"), None);
     }
 
-    /// Requests signed in one second are signed a second apart, so the relay's
-    /// replay guard never refuses a set for coming too soon after another.
+    /// **Requests to one relay are signed a second apart, and never earlier than the last**: the
+    /// relay's guard refuses a set no newer than the last one it took, and its clock counts whole
+    /// seconds. Under a clock that stands still or is set back, each request to one relay is
+    /// signed one second after the one before it to that relay.
     #[test]
-    fn each_operator_request_is_signed_after_the_last() {
-        let a = next_ts().unwrap();
-        let b = next_ts().unwrap();
+    fn each_operator_request_to_a_relay_is_signed_after_the_last_to_it() {
+        let mut s = Signed::new();
+        let relay = [1u8; 32];
+        assert_eq!([s.next(&relay, 100), s.next(&relay, 100), s.next(&relay, 100)], [100, 101, 102]);
+        assert_eq!(s.next(&relay, 90), 103, "a clock set back moves no relay's time back");
+        assert_eq!(s.next(&relay, 200), 200, "a relay's time is the clock once the clock has passed it");
+        assert_eq!(s.next(&relay, 200), 201);
+        // The process's own sequence: two requests to one relay, through the clock.
+        let a = next_ts(&[0xa5; 32]).unwrap();
+        let b = next_ts(&[0xa5; 32]).unwrap();
         assert!(b > a);
+    }
+
+    /// **A request to one relay moves no other relay's time**: requests to many relays in one
+    /// second are each signed at the clock, where one sequence for the process would have run the
+    /// last of them as many seconds ahead of it as there were requests.
+    #[test]
+    fn requests_to_many_relays_each_stay_at_the_clock() {
+        let mut s = Signed::new();
+        for n in 0..64u8 {
+            assert_eq!(s.next(&[n; 32], 100), 100, "relay {n}");
+        }
+        assert_eq!(s.next(&[0; 32], 100), 101, "within one relay the sequence still holds");
+    }
+
+    /// **The sequence holds only relays at or ahead of the clock**: once the clock passes a
+    /// relay's time it is let go, so a process that speaks to a relay and then to others for
+    /// years keeps no row for each one it spoke to.
+    #[test]
+    fn the_sequence_lets_a_relay_go_once_the_clock_has_passed_it() {
+        let mut s = Signed::new();
+        for n in 0..64u8 {
+            s.next(&[n; 32], 100);
+        }
+        s.next(&[0; 32], 100);
+        s.next(&[0; 32], 100);
+        assert_eq!(s.last.len(), 64);
+        s.next(&[0xff; 32], 101);
+        assert_eq!(s.last.len(), 2, "only the relay still ahead of the clock, and the one just signed for");
+        s.next(&[0xff; 32], 103);
+        assert_eq!(s.last.len(), 1);
     }
 }
