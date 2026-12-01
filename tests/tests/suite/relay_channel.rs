@@ -109,7 +109,7 @@ fn stand_by(hash: &[u8; 32], sk: &SigningKey, key: Option<&AdmissionKey>) -> Sta
     let label = sk.verifying_key().to_bytes();
     Stand {
         label,
-        for_strangers: false,
+        for_strangers: kotton_wire::relay::Strangers::No,
         places: 16,
         signature: sk.sign(&stand_signing_input(hash, &label)).to_bytes(),
         tag: key.map(|k| k.stand_tag(hash, &label)),

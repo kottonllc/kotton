@@ -324,17 +324,9 @@ fn opening<'a>(
                     message: super::NO_RELAY_FOR_AN_INVITE.to_string(),
                 }));
             }
-            // The relay's key that opens, carried only when this person holds it
-            // to offer on, beside a key that stands there: another person's keys
-            // on this machine are never handed on, and no key that stands is.
-            let offered = kotton_peer::relay_keys::relay_id(
-                ctx.runtime.reachability().nat().relay_key.as_deref(),
-            )
-            .and_then(|r| ctx.runtime.reachability().relay_keys().offer_for(user_id, &r));
             pairing::handle_device_invite(
                 Arc::clone(&ctx.runtime),
                 relay_url,
-                offered,
                 residency(),
                 Arc::clone(&ctx.db),
                 Arc::clone(&ctx.device_db),

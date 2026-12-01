@@ -27,6 +27,14 @@
 //! *The people I invite* lets *mine* or *invited* stand, and an open is let by
 //! either or by the key that opens. *Anyone* reads no tag, so it cannot tell one
 //! who stands from a stranger.
+//!
+//! **A door for strangers.** An open that carries no tag is not refused by the
+//! rule: it is admitted as a stranger's ([`Opener::Stranger`]), and the door
+//! decides (`crate::circuit`): a door for strangers admits it whatever the
+//! rule, and any other door, or none, is answered not admitted, in the one form
+//! a tag the rule does not read is. An open whose tag the rule does not read is
+//! refused here, door for strangers or not. The rule is not set aside by a
+//! stranger: a door for strangers is made only by a holder the rule let stand.
 //! The address exchange's header door (`/push`, `/lookup`) reads the keys that
 //! stand. Narrowing the rule is immediate — the invited key stops being read, at
 //! the door and for every reservation already held, which a set asks again and
@@ -175,22 +183,30 @@ impl RuleState {
         self.stands(&stand_tag_input(hash, label), tag)
     }
 
-    /// Whether this rule lets `caller` open the door `door`, in the channel of `hash`, with
-    /// `tag`: HMAC-SHA256 over [`open_tag_input`] of the hash and both labels, under a key the
-    /// rule lets stand or, under *the people I invite*, the key that opens. No time enters it.
-    pub fn admits_open(&self, hash: &[u8; 32], caller: &[u8; 32], door: &[u8; 32], tag: Option<&[u8; 32]>) -> bool {
+    /// Whom this rule admits `caller` as, to open the door `door` in the channel of `hash`, with
+    /// `tag`: a member ([`Opener::Member`]) where the rule is *anyone*, or the tag is HMAC-SHA256
+    /// over [`open_tag_input`] of the hash and both labels under a key the rule lets stand or,
+    /// under *the people I invite*, the key that opens; a stranger ([`Opener::Stranger`]) where it
+    /// carries no tag; `None` where it carries one the rule does not read. No time enters it.
+    pub fn admits_open(
+        &self,
+        hash: &[u8; 32],
+        caller: &[u8; 32],
+        door: &[u8; 32],
+        tag: Option<&[u8; 32]>,
+    ) -> Option<Opener> {
         if self.rule == AdmissionRule::Anyone {
-            return true;
+            return Some(Opener::Member);
         }
         let Some(tag) = tag else {
-            return false;
+            return Some(Opener::Stranger);
         };
         let input = open_tag_input(hash, caller, door);
         // The keys that stand and the key that opens are each asked, whichever made the tag; within
         // one key's current and previous, the first that verifies ends the asking.
         let stands = self.stands(&input, tag);
         let opens = self.opens.admits(&input, tag);
-        stands | (opens & (self.rule == AdmissionRule::PeopleIInvite))
+        (stands | (opens & (self.rule == AdmissionRule::PeopleIInvite))).then_some(Opener::Member)
     }
 
     /// Whether a key the rule lets stand made `tag` over `input`, compared in constant time:
@@ -206,6 +222,15 @@ impl RuleState {
             AdmissionRule::Anyone => true,
         }
     }
+}
+
+/// Whom an open was admitted as, by the rule: what the door it names is then asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    /// A tag the rule reads, or a rule that reads none: any door admits it.
+    Member,
+    /// No tag, at a relay whose rule reads one: a door for strangers admits it, and no other.
+    Stranger,
 }
 
 /// Why a request was not admitted — for the log and the status code, and never a
@@ -320,21 +345,21 @@ impl Admission {
         }
     }
 
-    /// **The door to open.** Whether an open by `caller` to `door` in the channel of `hash`,
-    /// carrying `tag`, is admitted under the rule held now. Called after the open's seal has
-    /// opened and its signature is verified.
+    /// **The door to open.** Whom an open by `caller` to `door` in the channel of `hash`,
+    /// carrying `tag`, is admitted as under the rule held now ([`RuleState::admits_open`]).
+    /// Called after the open's seal has opened and its signature is verified.
     pub fn admit_open(
         &self,
         hash: &[u8; 32],
         caller: &[u8; 32],
         door: &[u8; 32],
         tag: Option<&[u8; 32]>,
-    ) -> Result<(), Refusal> {
-        if self.state.read().unwrap().admits_open(hash, caller, door, tag) {
-            Ok(())
-        } else {
-            Err(Refusal::NotAdmitted)
-        }
+    ) -> Result<Opener, Refusal> {
+        self.state
+            .read()
+            .unwrap()
+            .admits_open(hash, caller, door, tag)
+            .ok_or(Refusal::NotAdmitted)
     }
 
     /// Whether `key_hex` is an operator of this relay — read from the file on

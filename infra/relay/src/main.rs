@@ -51,6 +51,8 @@ mod logid;
 mod operator_file_tests;
 #[cfg(test)]
 mod rule_tests;
+#[cfg(test)]
+mod strangers_tests;
 mod server;
 mod store;
 mod stun;

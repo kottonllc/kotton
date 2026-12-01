@@ -26,6 +26,20 @@
 //! or ended, is not told of another. A place is checked and taken in one step, so opens that race
 //! never tell a holder of more.
 //!
+//! **A door for strangers.** A stand says whether its door admits an open that carries no tag
+//! ([`Strangers`]), and the reservation keeps that and nothing more: no count of who opened, no
+//! label of a caller. An open the rule admitted as a stranger's ([`Opener::Stranger`]) is told
+//! only to the holders of that label whose door is for strangers; where there is none, whether
+//! the label is held by others or by nobody, it is [`NotTold::NotForStrangers`], which the
+//! channel answers as it answers a tag the rule does not read, not admitted, so an open with no
+//! tag learns nothing of which doors stand. An open the rule admitted as a member's is told to
+//! every holder, of whatever door. Of the two kinds:
+//!
+//! - *A ceremony's door* admits one open and ends: the first open told of it, of a member or a
+//!   stranger, takes it, its reservation is released as it is told, and an open that raced it is
+//!   told of nothing there. The holder is sent that one value and its channel then closes.
+//! - *A door for the hour* admits any number, within its reservation's places, as any door does.
+//!
 //! **A holder is not shut out by its own ended channels.** A label holds at most
 //! [`MAX_HOLDERS_PER_ADDRESS`] reservations. A holder sends nothing on its standing channel, so a
 //! channel that ended without a close (a network that changed, a machine that slept) is not seen
@@ -35,7 +49,7 @@
 //! kotton-protocol leaves open how a holder shows it still stands; a live holder whose channel
 //! was ended so stands again, and the channels that are gone are the oldest.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +60,9 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
+
+use crate::admission::Opener;
+pub use kotton_wire::relay::Strangers;
 
 /// Cap on concurrent reservations — simple metering. Counts *holders*, not
 /// labels, because a label may have more than one (see [`Circuits`]).
@@ -97,6 +114,10 @@ struct Holder {
     places: usize,
     /// How many values this holder was told of that have not been come with or ended.
     told: Arc<AtomicUsize>,
+    /// Whether its door admits an open with no tag, and of which kind.
+    strangers: Strangers,
+    /// For a ceremony's door: whether its one open has been taken.
+    taken: Arc<AtomicBool>,
 }
 
 /// One holder's value for one circuit, kept under the value's SHA-256.
@@ -188,9 +209,10 @@ impl Circuits {
         self.holders_of(label) > 0
     }
 
-    /// Add a holder for `label`, taking `places` circuits at once. Returns **which**
-    /// reservation this is and the receiver of the values the holder is told of, or `None` if
-    /// the relay is at capacity or `places` is 0 or above [`MAX_PLACES`]. Where the label
+    /// Add a holder for `label`, taking `places` circuits at once, at a door `strangers` says the
+    /// kind of. Returns **which** reservation this is and the receiver of the values the holder
+    /// is told of, or `None` if the relay is at capacity or `places` is 0 or above
+    /// [`MAX_PLACES`], or other than 1 for a ceremony's door. Where the label
     /// already has as many holders as it may, its oldest reservation ends and this one takes its
     /// place (the module's *A holder is not shut out by its own ended channels*).
     pub fn reserve(
@@ -198,8 +220,9 @@ impl Circuits {
         label: Label,
         presented: Presented,
         places: u16,
+        strangers: Strangers,
     ) -> Option<(u64, mpsc::Receiver<Value>)> {
-        if places == 0 || places > MAX_PLACES {
+        if places == 0 || places > MAX_PLACES || (strangers == Strangers::Ceremony && places != 1) {
             return None;
         }
         let places = usize::from(places);
@@ -223,6 +246,8 @@ impl Circuits {
             presented,
             places,
             told: Arc::default(),
+            strangers,
+            taken: Arc::default(),
         });
         drop(entry);
         Some((generation, rx))
@@ -265,39 +290,64 @@ impl Circuits {
         dropped
     }
 
-    /// [`Self::try_open`], with why it was not opened set aside, for a test.
+    /// [`Self::try_open`] by a member, with why it was not opened set aside, for a test.
     #[cfg(test)]
     pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
-        self.try_open(target).ok()
+        self.try_open(target, Opener::Member).ok()
     }
 
-    /// Open a circuit to `target`: draw a value for **every** holder of that label with a place
-    /// free, tell each its own, and return the circuit and a receiver that resolves with the
-    /// first holder to come. [`NotTold::NobodyHolds`] where nobody holds it, or every holder it
-    /// had is gone (a channel that has just ended, its reservation not yet released);
-    /// [`NotTold::Full`] where its holders are there and have no place free.
+    /// Open a circuit to `target`, for an open the rule admitted as `opener`: draw a value for
+    /// **every** holder of that label it may reach with a place free, tell each its own, and
+    /// return the circuit and a receiver that resolves with the first holder to come. A
+    /// stranger reaches only holders whose door is for strangers, and a ceremony's door that
+    /// has taken its one open is reached by nobody. Where none may be reached:
+    /// [`NotTold::NotForStrangers`] to a stranger, whether the label is held by others or by
+    /// nobody; [`NotTold::NobodyHolds`] to a member, as where every holder it had is gone (a
+    /// channel that has just ended, its reservation not yet released). [`NotTold::Full`] where
+    /// those holders are there and have no place free.
     ///
     /// Every holder is told rather than one chosen, and the race settles itself: the first to
-    /// come takes the circuit, and every other value drawn for it ends.
-    pub fn try_open(&self, target: &Label) -> Result<(u64, oneshot::Receiver<Coming>), NotTold> {
-        let holders: Vec<(u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>)> = self
+    /// come takes the circuit, and every other value drawn for it ends. A ceremony's door told
+    /// of this circuit is released here: it admitted its one open.
+    pub fn try_open(&self, target: &Label, opener: Opener) -> Result<(u64, oneshot::Receiver<Coming>), NotTold> {
+        type Reached = (u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>, Strangers, Arc<AtomicBool>);
+        let holders: Vec<Reached> = self
             .reservations
             .get(target)
             .map(|r| {
                 r.value()
                     .iter()
-                    .map(|h| (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told)))
+                    .filter(|h| opener == Opener::Member || h.strangers.admits_strangers())
+                    .filter(|h| !(h.strangers == Strangers::Ceremony && h.taken.load(Ordering::Acquire)))
+                    .map(|h| {
+                        (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told), h.strangers, Arc::clone(&h.taken))
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        let none_reached = match opener {
+            Opener::Member => NotTold::NobodyHolds,
+            Opener::Stranger => NotTold::NotForStrangers,
+        };
         if holders.is_empty() {
-            return Err(NotTold::NobodyHolds);
+            return Err(none_reached);
         }
         let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
         // Each holder with a place free takes one, checked and raised in one step, and is drawn
-        // a value of its own.
+        // a value of its own. A ceremony's door is taken first, in one step, so opens that race
+        // to it never both reach it.
         let mut drawn = Vec::new();
-        for (generation, sender, places, told) in holders {
+        let mut ceremonies = Vec::new();
+        let mut taken_by_another = 0usize;
+        let reached = holders.len();
+        for (generation, sender, places, told, strangers, taken) in holders {
+            if strangers == Strangers::Ceremony {
+                if taken.swap(true, Ordering::AcqRel) {
+                    taken_by_another += 1;
+                    continue;
+                }
+                ceremonies.push(generation);
+            }
             if told
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |t| (t < places).then_some(t + 1))
                 .is_err()
@@ -317,8 +367,12 @@ impl Circuits {
             );
             drawn.push((key, value, generation, sender));
         }
+        // The ceremonies' doors this open took have admitted their one open: they end, whether
+        // or not their holder could be told.
+        let end_ceremonies = |this: &Self| ceremonies.iter().for_each(|g| this.release(target, *g));
         if drawn.is_empty() {
-            return Err(NotTold::Full);
+            end_ceremonies(self);
+            return Err(if taken_by_another == reached { none_reached } else { NotTold::Full });
         }
         // The open waits before any holder is told, so a holder that comes at once finds it.
         let (tx, rx) = oneshot::channel();
@@ -348,9 +402,10 @@ impl Circuits {
         for generation in gone {
             self.release(target, generation);
         }
+        end_ceremonies(self);
         if !told_any {
             self.cancel(circuit);
-            return Err(if full { NotTold::Full } else { NotTold::NobodyHolds });
+            return Err(if full { NotTold::Full } else { none_reached });
         }
         Ok((circuit, rx))
     }
@@ -417,6 +472,9 @@ pub enum NotTold {
     NobodyHolds,
     /// Its holders are there, and none has a place free.
     Full,
+    /// The open carried no tag at a relay whose rule reads one, and no holder of the label
+    /// stands at a door for strangers: answered as the rule's refusal is, not admitted.
+    NotForStrangers,
 }
 
 /// Carry bytes between two legs until either side ends, then end the other. The relay
@@ -461,8 +519,8 @@ mod tests {
         let circuits = Circuits::new();
         let door = [7u8; 32];
 
-        let (device, _device_rx) = circuits.reserve(door, Presented::default(), 16).expect("the device stands");
-        let (vault, _vault_rx) = circuits.reserve(door, Presented::default(), 16).expect("the vault stands too");
+        let (device, _device_rx) = circuits.reserve(door, Presented::default(), 16, Strangers::No).expect("the device stands");
+        let (vault, _vault_rx) = circuits.reserve(door, Presented::default(), 16, Strangers::No).expect("the vault stands too");
         assert_ne!(device, vault, "each holder is told which one it is");
         assert_eq!(circuits.holders_of(&door), 2, "the second holder joined the label rather than taking it");
 
@@ -485,8 +543,8 @@ mod tests {
     async fn each_holder_is_told_its_own_value_and_one_coming_takes_the_circuit() {
         let circuits = Circuits::new();
         let door = [7u8; 32];
-        let (_, mut a) = circuits.reserve(door, Presented::default(), 4).unwrap();
-        let (_, mut b) = circuits.reserve(door, Presented::default(), 4).unwrap();
+        let (_, mut a) = circuits.reserve(door, Presented::default(), 4, Strangers::No).unwrap();
+        let (_, mut b) = circuits.reserve(door, Presented::default(), 4, Strangers::No).unwrap();
         let (_, _rx) = circuits.open(&door).expect("an open is told to its holders");
         let (va, vb) = (a.recv().await.unwrap(), b.recv().await.unwrap());
         assert_ne!(va, vb, "a value is drawn for each holder told");
@@ -504,7 +562,7 @@ mod tests {
     async fn a_value_not_drawn_or_ended_admits_nothing() {
         let circuits = Circuits::new();
         let door = [7u8; 32];
-        let (_, mut rx) = circuits.reserve(door, Presented::default(), 4).unwrap();
+        let (_, mut rx) = circuits.reserve(door, Presented::default(), 4, Strangers::No).unwrap();
         let (circuit, _w) = circuits.open(&door).unwrap();
         let value = rx.recv().await.unwrap();
         assert!(circuits.come(&rand::random()).is_none());
@@ -522,15 +580,15 @@ mod tests {
     fn an_open_to_a_door_whose_last_holder_has_just_gone_finds_nobody_holding_it() {
         let circuits = Circuits::new();
         let door = [7u8; 32];
-        let (_, gone) = circuits.reserve(door, Presented::default(), 1).unwrap();
+        let (_, gone) = circuits.reserve(door, Presented::default(), 1, Strangers::No).unwrap();
         drop(gone);
         assert!(circuits.has_reservation(&door), "not yet released");
-        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds));
+        assert_eq!(circuits.try_open(&door, Opener::Member).err(), Some(NotTold::NobodyHolds));
         assert!(!circuits.has_reservation(&door), "the gone holder is reaped");
-        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds), "and no reservation at all");
-        let (_, _rx) = circuits.reserve(door, Presented::default(), 1).unwrap();
-        let _first = circuits.try_open(&door).expect("told");
-        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::Full), "there, with no place free");
+        assert_eq!(circuits.try_open(&door, Opener::Member).err(), Some(NotTold::NobodyHolds), "and no reservation at all");
+        let (_, _rx) = circuits.reserve(door, Presented::default(), 1, Strangers::No).unwrap();
+        let _first = circuits.try_open(&door, Opener::Member).expect("told");
+        assert_eq!(circuits.try_open(&door, Opener::Member).err(), Some(NotTold::Full), "there, with no place free");
     }
 
     /// `reserve` itself refuses no places and places above the relay's bound.
@@ -538,11 +596,11 @@ mod tests {
     fn reserve_refuses_places_above_the_relays_bound() {
         let circuits = Circuits::new();
         let door = [7u8; 32];
-        assert!(circuits.reserve(door, Presented::default(), 0).is_none(), "no places");
-        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES + 1).is_none(), "one above");
-        assert!(circuits.reserve(door, Presented::default(), u16::MAX).is_none());
+        assert!(circuits.reserve(door, Presented::default(), 0, Strangers::No).is_none(), "no places");
+        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES + 1, Strangers::No).is_none(), "one above");
+        assert!(circuits.reserve(door, Presented::default(), u16::MAX, Strangers::No).is_none());
         assert_eq!(circuits.reservation_count(), 0);
-        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES).is_some(), "the bound itself");
+        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES, Strangers::No).is_some(), "the bound itself");
     }
 
     /// A label at its bound of holders, whose channels ended without a close and so still hold
@@ -552,15 +610,15 @@ mod tests {
     async fn a_holder_is_not_shut_out_of_its_own_door_by_its_own_ended_channels() {
         let circuits = Circuits::new();
         let (door, other) = ([7u8; 32], [8u8; 32]);
-        let (_, _other_rx) = circuits.reserve(other, Presented::default(), 1).unwrap();
+        let (_, _other_rx) = circuits.reserve(other, Presented::default(), 1, Strangers::No).unwrap();
         // Channels that ended without a close: their receivers are held, as a channel whose end
         // the relay has not seen holds its own.
         let mut stale = Vec::new();
         for _ in 0..MAX_HOLDERS_PER_ADDRESS {
-            stale.push(circuits.reserve(door, Presented::default(), 1).expect("within the bound"));
+            stale.push(circuits.reserve(door, Presented::default(), 1, Strangers::No).expect("within the bound"));
         }
         assert_eq!(circuits.holders_of(&door), MAX_HOLDERS_PER_ADDRESS);
-        let (fresh, mut fresh_rx) = circuits.reserve(door, Presented::default(), 1).expect("not shut out");
+        let (fresh, mut fresh_rx) = circuits.reserve(door, Presented::default(), 1, Strangers::No).expect("not shut out");
         assert_eq!(circuits.holders_of(&door), MAX_HOLDERS_PER_ADDRESS, "it took a place, not one more");
         assert_eq!(circuits.reservation_count(), MAX_HOLDERS_PER_ADDRESS + 1, "the count is true");
         assert_eq!(circuits.holders_of(&other), 1, "another label's reservation is untouched");
@@ -581,7 +639,7 @@ mod tests {
         for _ in 0..200 {
             let circuits = Circuits::new();
             let door = [7u8; 32];
-            let (_, _rx) = circuits.reserve(door, Presented::default(), 3).unwrap();
+            let (_, _rx) = circuits.reserve(door, Presented::default(), 3, Strangers::No).unwrap();
             let opened = std::sync::atomic::AtomicUsize::new(0);
             let together = std::sync::Barrier::new(16);
             std::thread::scope(|s| {
@@ -605,7 +663,7 @@ mod tests {
     async fn a_holder_is_told_of_no_more_circuits_at_once_than_its_places() {
         let circuits = Circuits::new();
         let door = [7u8; 32];
-        let (_, mut rx) = circuits.reserve(door, Presented::default(), 2).unwrap();
+        let (_, mut rx) = circuits.reserve(door, Presented::default(), 2, Strangers::No).unwrap();
         let (c1, _w1) = circuits.open(&door).expect("one place");
         let (_c2, _w2) = circuits.open(&door).expect("two places");
         assert!(circuits.open(&door).is_none(), "no third place");

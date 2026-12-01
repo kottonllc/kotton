@@ -423,9 +423,6 @@ pub async fn mint_invite(
     kotton_device::users::pairing::handle_device_invite(
         Arc::clone(&peer.runtime),
         relay_url,
-        // The key that opens its operator told it with the reach set, which it
-        // hands every tenant in its answer to `NodeRelay`, and no key that stands.
-        crate::reach::opens(&peer.runtime),
         users,
         Arc::clone(&peer.db),
         Arc::clone(&ctx.device_db),

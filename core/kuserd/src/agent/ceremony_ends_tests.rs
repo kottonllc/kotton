@@ -328,7 +328,6 @@ fn bob_joins(relay_url: &str, code: &str) -> tokio::task::JoinHandle<anyhow::Res
             &ours,
             &key,
             &Yes,
-            &kotton_peer::relay_keys::Presenting::handed(None),
         )
         .await
     })

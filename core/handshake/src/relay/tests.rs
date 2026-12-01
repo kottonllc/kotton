@@ -66,7 +66,7 @@ fn stand_over(hash: &[u8; 32], label: &SigningKey, admission: &[u8; 32]) -> Stan
     let signature = label.sign(&stand_signing_input(hash, &label_bytes)).to_bytes();
     Stand {
         label: label_bytes,
-        for_strangers: false,
+        for_strangers: kotton_wire::relay::Strangers::No,
         places: 16,
         signature,
         tag: Some(tag_over(admission, &stand_tag_input(hash, &label_bytes))),

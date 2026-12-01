@@ -1546,27 +1546,23 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
 }
 
 /// **A person handed a vault's invite under *the people I invite* admits it
-/// and joins, and a stranger with neither the invite's key nor one of their
-/// own is refused**
-/// (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
+/// and joins, holding no key of the relay's.**
 ///
 /// The admitting device is by definition a stranger at the vault's relay: the
-/// ceremony is the first thing it does there. So the invite carries the relay's
-/// *invited* key — the one the operator's desktop keeps, and told the vault with
-/// its reach set — and the admit presents it on its one dial. Here the operator
-/// narrows the relay, asks the vault for an invite from the desktop, and the
-/// code carries exactly that key. The same code with the key cut out, admitted
-/// by a device holding no key of its own, is refused at the relay and pairs
-/// nobody — and spends nothing, so the friend's admit of the code as minted
-/// completes after it. A vault told no key for the relay mints no invite at
-/// all: the relay refuses its reservation, made before the code is handed out.
-/// The friend's device then joins: its push reaches the
-/// vault, which keeps for them, and from then it holds the key that opens the
-/// way every tenant does — handed by the vault, not kept from the invite — and
-/// never a key that stands.
+/// ceremony is the first thing it does there. The vault holds the invite's
+/// handle at a ceremony's door for strangers, which the relay opens to an open
+/// with no tag whatever its rule, so the code carries no admission key and the
+/// admit presents none. Here the operator narrows the relay and asks the vault
+/// for an invite from the desktop; a friend whose device holds no key of the
+/// relay admits it. A vault told no key for the relay mints no invite at all:
+/// the relay refuses its reservation, made before the code is handed out, since
+/// a door for strangers is made only by one the rule lets stand.
+/// The friend's device then joins: its push reaches the vault, which keeps for
+/// them, and from then it holds the key that opens the way every tenant does —
+/// handed by the vault — and never a key that stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stranger_is_refused() {
+async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_key_of_the_relay() {
     use kotton_wire::ipc::OperatorVerb;
     use kotton_wire::line::InviteCode;
     use kotton_wire::rendezvous::AdmissionRule;
@@ -1585,7 +1581,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
     assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "the relay reads a key now");
     let opens = desk.runtime.reachability().relay_keys().offer_for("lee", &bx.relay_id).expect("the operator keeps the key that opens");
 
-    // The invite, minted at the vault from the desktop, carries that key.
+    // The invite, minted at the vault from the desktop, names the relay by its key.
     let invite = match within_for(
         WHOLE,
         "an invite under the people I invite",
@@ -1597,14 +1593,12 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
         UserResponse::PairAdvertising { code, .. } => code.expose().to_string(),
         other => panic!("no invite: {other:?}"),
     };
-    let without_its_key = match InviteCode::parse(&invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key, relay_addresses, opens: carried } => {
+    match InviteCode::parse(&invite).expect("a vault's invite in the grammar") {
+        InviteCode::Vault { relay_key, .. } => {
             assert_eq!(relay_key, bx.relay_id, "the invite names the vault's relay by its key: {invite}");
-            assert_eq!(carried, Some(opens.to_bytes()), "the invite carries the relay's key that opens: {invite}");
-            InviteCode::Vault { key, words, relay_key, relay_addresses, opens: None }.to_text()
         }
         other => panic!("not a vault's invite: {other:?}"),
-    };
+    }
 
     // A vault told no key for the relay mints nothing: the relay refuses its
     // reservation of the invite's handle, which is made before any code is
@@ -1620,21 +1614,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
         other => panic!("a vault the relay refuses minted an invite: {other:?}"),
     }
 
-    // A stranger with neither: the code with its key cut out, at a device that
-    // holds no key of its own there. Refused at the relay; nobody is paired.
-    let mut stranger = within("a stranger's device", crate::common::relay::env_without()).await;
-    within("the stranger's things", a_person_with_things(&mut stranger.client, "sam", NOTE)).await;
-    let shown = Shown::AtTheDesktop { client: &mut desk.client, user: "lee", vault: "kotton", pool: "sam" };
-    match the_admit_as(&mut stranger.client, "sam", &without_its_key, shown).await {
-        UserResponse::PairFailed { .. } => {}
-        other => panic!("a stranger holding no key was admitted under the people I invite: {other:?}"),
-    }
-    assert!(
-        within("the stranger's paired nodes", stranger.client.list_nodes("sam")).await.expect("node list").is_empty(),
-        "the stranger recorded a vault"
-    );
-
-    // The person handed the invite as minted admits it.
+    // The person handed the invite admits it, holding no key of the relay's.
     let mut friend = within("the friend's device", crate::common::relay::env_without()).await;
     within("the friend's things", a_person_with_things(&mut friend.client, "sam", NOTE)).await;
     let shown = Shown::AtTheDesktop { client: &mut desk.client, user: "lee", vault: "kotton", pool: "sam" };
@@ -1642,6 +1622,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
         UserResponse::PairingComplete { node, .. } => node,
         other => panic!("the person handed the invite was refused under the people I invite: {other:?}"),
     };
+    assert_eq!(friend.runtime.reachability().present_at_own_relay(), None, "the friend was handed a key that stands");
 
     // And joins: their push reaches the vault, which keeps for them.
     within(
@@ -1676,81 +1657,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_and_a_stran
         "the friend is not handed the key that opens as a tenant"
     );
     assert_eq!(friends.present_at(&bx.relay_id), None, "a tenant holds a key it would stand with");
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "a stranger is still refused");
-}
-
-/// **A first-contact dial the relay refuses at its door is said as what this
-/// device presented there, and is not retried as a vault not there yet.**
-///
-/// The relay answers every refusal with one `403` and says nothing more; the
-/// device knows what it presented. Here a vault's invite has its key cut out of
-/// the text and is admitted, under *the people I invite*, by a device that holds
-/// no key of its own at the relay: it presents nothing. The admit ends at the
-/// relay's first answer — not after the twenty seconds a dial waits for a vault
-/// between reservations — and the person is told that the relay refused this
-/// device, that it presented no key there, and which invite admits its holder:
-/// the vault's invite as it was minted. Never *lost the connection*, which sends
-/// them to try the same code again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_relays_refusal_of_a_first_contact_dial_is_said_as_what_the_device_presented_and_not_retried() {
-    use kotton_wire::ipc::OperatorVerb;
-    use kotton_wire::line::InviteCode;
-    use kotton_wire::rendezvous::AdmissionRule;
-
-    init_crypto();
-    let bx = a_box().await;
-    let mut desk = within("the operator's desktop", crate::common::relay::env_on(&bx.relay_addr)).await;
-    within("the operator's identity", desk.client.create_user("lee", crate::common::TEST_PASSPHRASE))
-        .await
-        .expect("create_user");
-    bx.enrol_on(&mut desk.client, "lee").await;
-    assert_eq!(
-        rule_said(&mut desk.client, "lee", OperatorVerb::SetRule { rule: AdmissionRule::PeopleIInvite }).await,
-        AdmissionRule::PeopleIInvite
-    );
-    let invite = match within_for(
-        WHOLE,
-        "an invite under the people I invite",
-        desk.client.as_operator("lee", "kotton", OperatorVerb::Invite { pool: "sam".into(), quota: None, ttl_seconds: 120 }),
-    )
-    .await
-    .expect("the desktop's daemon answers")
-    {
-        UserResponse::PairAdvertising { code, .. } => code.expose().to_string(),
-        other => panic!("no invite: {other:?}"),
-    };
-    let without_its_key = match InviteCode::parse(&invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key, relay_addresses, opens: Some(_) } => {
-            InviteCode::Vault { key, words, relay_key, relay_addresses, opens: None }.to_text()
-        }
-        other => panic!("not a vault's invite carrying the relay's key: {other:?}"),
-    };
-
-    let mut stranger = within("a stranger's device", crate::common::relay::env_without()).await;
-    within("the stranger's things", a_person_with_things(&mut stranger.client, "sam", NOTE)).await;
-    let shown = Shown::AtTheDesktop { client: &mut desk.client, user: "lee", vault: "kotton", pool: "sam" };
-    let started = std::time::Instant::now();
-    let reason = match the_admit_as(&mut stranger.client, "sam", &without_its_key, shown).await {
-        UserResponse::PairFailed { reason } => reason,
-        other => panic!("a stranger holding no key was admitted under the people I invite: {other:?}"),
-    };
-    let took = started.elapsed();
-    assert!(!reason.contains("Lost the connection"), "a refusal was said as a lost connection: {reason}");
-    assert!(
-        reason.contains(&format!("The relay at {} refused", bx.relay_url)),
-        "the copy does not say which relay refused: {reason}"
-    );
-    assert!(reason.contains("presented no key there"), "the copy does not say what was presented: {reason}");
-    assert!(
-        reason.contains("the vault's invite as it was minted"),
-        "the copy does not name the invite that admits its holder there: {reason}"
-    );
-    assert!(took < Duration::from_secs(10), "a refusal was retried as a vault not there yet: {}s", took.as_secs());
-    assert!(
-        within("the stranger's paired nodes", stranger.client.list_nodes("sam")).await.expect("node list").is_empty(),
-        "the stranger recorded a vault"
-    );
+    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "one holding no key is still refused where a key is read");
 }
 
 /// Push `client`'s mount to its vault — a connect that asks the vault where it
@@ -4897,12 +4804,11 @@ async fn an_invite_for(
 fn the_invite_naming(invite: &str, vault_key: Option<[u8; 32]>, relay_key: Option<[u8; 32]>) -> String {
     use kotton_wire::line::InviteCode;
     match InviteCode::parse(invite).expect("a vault's invite in the grammar") {
-        InviteCode::Vault { key, words, relay_key: relay, relay_addresses, opens } => InviteCode::Vault {
+        InviteCode::Vault { key, words, relay_key: relay, relay_addresses } => InviteCode::Vault {
             key: vault_key.unwrap_or(key),
             words,
             relay_key: relay_key.unwrap_or(relay),
             relay_addresses,
-            opens,
         }
         .to_text(),
         other => panic!("a vault's invite, not {other:?}"),

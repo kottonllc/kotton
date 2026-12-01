@@ -22,7 +22,9 @@
 //! second version.
 //!
 //! **To stand** ([`stand`]): the ask names the door's label (the key the holder signs with),
-//! says the door is not for strangers, gives the places ([`kotton_wire::relay::Stand`]), and
+//! says whether the door is for strangers and of which kind ([`Strangers`]: a device's door is
+//! not; a ceremony's is, and admits one open and ends), gives the places
+//! ([`kotton_wire::relay::Stand`]), and
 //! carries the label's signature over the channel's hash and the label, and, where the device
 //! holds the relay's admission key, a tag over the same. No time is in it. On the answer that
 //! lets it stand the channel stays, and the relay sends one sealed frame for each open it admits
@@ -70,7 +72,7 @@ use kotton_handshake::relay::{version_answered, Caller, CallerChannel, VersionAn
 use kotton_handshake::Closed;
 use kotton_sys::net::TransportError;
 use kotton_wire::relay::{
-    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, OPEN_ASK_LEN,
+    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, Strangers, OPEN_ASK_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::PublicKey;
@@ -277,25 +279,27 @@ where
     }
 
     /// Stand at the door `label` signs for, with a tag under `admission` where the device holds
-    /// the relay's key for it, taking `places` circuits at once.
+    /// the relay's key for it, taking `places` circuits at once; `for_strangers` says whether the
+    /// door admits an open that carries no tag, and of which kind.
     pub async fn stand(
         mut self,
         label: &SigningKey,
         admission: Option<&AdmissionKey>,
         places: u16,
+        for_strangers: Strangers,
     ) -> Result<Standing<S>, TransportError> {
         let label_bytes = label.verifying_key().to_bytes();
         let hash = *self.channel.hash();
         let stand = Stand {
             label: label_bytes,
-            for_strangers: false,
+            for_strangers,
             places,
             signature: label.sign(&stand_signing_input(&hash, &label_bytes)).to_bytes(),
             tag: admission.map(|k| k.stand_tag(&hash, &label_bytes)),
         };
         let ask = stand
             .encode()
-            .map_err(|_| TransportError::ConfigError("a stand of no places".into()))?;
+            .map_err(|_| TransportError::ConfigError("a stand of no places, or a ceremony's of more than one".into()))?;
         match self.ask(&ask).await? {
             Answer::Stands => Ok(Standing {
                 relay: *self.channel.relay_key(),
@@ -383,15 +387,16 @@ pub async fn open_door(
     open(ws_base, held).await?.open_door(door, caller, admission).await
 }
 
-/// Stand at the relay whose WebSocket base is `ws_base`.
+/// Stand at the relay whose WebSocket base is `ws_base`, at a door `for_strangers` or not.
 pub async fn stand(
     ws_base: &str,
     held: Option<&PublicKey>,
     label: &SigningKey,
     admission: Option<&AdmissionKey>,
     places: u16,
+    for_strangers: Strangers,
 ) -> Result<Standing<RelayedByteStream>, TransportError> {
-    open(ws_base, held).await?.stand(label, admission, places).await
+    open(ws_base, held).await?.stand(label, admission, places, for_strangers).await
 }
 
 async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {

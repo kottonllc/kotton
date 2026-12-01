@@ -1756,14 +1756,10 @@ pub fn not_handed_copy(not_handed: &NotHanded) -> String {
 pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
     let url = &refused.url;
     let presented = match (refused.presented, refused.meeting) {
-        (Presented::Nothing, FirstContact::VaultInvite) => format!(
-            "The relay at {url} refused this device: it presented no key there — the invite carried none, and this \
-             device presents none of its own at an address the invite supplied."
-        ),
         (Presented::Nothing, FirstContact::SpokenCode) => format!(
             "The relay at {url}, where this device stands, refused it: this device presented no key there."
         ),
-        (Presented::Handed, _) => format!("The relay at {url} refused the key the invite carries for it."),
+        (Presented::Handed, _) => format!("The relay at {url} refused the key another party handed this device for it."),
         (Presented::Held(Tier::Invited), _) => format!(
             "The relay at {url} refused the key this device presented there as one of the people its operator \
              invites."
@@ -1781,16 +1777,12 @@ pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
         ),
     };
     let admits = match (refused.presented, refused.meeting) {
-        (Presented::Nothing, FirstContact::VaultInvite) => {
-            "The invite that admits its holder there is the vault's invite as it was minted, which carries the \
-             relay's key: ask for it again, whole."
-        }
         (Presented::Nothing, FirstContact::SpokenCode) => {
             "The invite that admits this device there is the relay's own, from whoever operates it: stand there \
              with it (`relay set <invite>`), then pair."
         }
         (Presented::Handed, _) => {
-            "That key may no longer be the relay's: ask the vault's landlord for a new invite."
+            "That key may no longer be the relay's: ask whoever handed it for the relay's current one."
         }
         (Presented::Held(Tier::Invited), _) => {
             "That key may no longer be the relay's: ask whoever operates it for a new relay invite, and stand there \
@@ -1987,16 +1979,9 @@ mod refusal_copy {
     /// admitted does not say.
     #[test]
     fn a_refusal_at_the_relay_is_said_as_what_was_presented_and_which_invite_admits_it() {
-        let said = ceremony_failure(&refused(Presented::Nothing, FirstContact::VaultInvite));
-        assert!(said.starts_with("The relay at http://relay.test:7700 refused this device"), "{said}");
-        assert!(said.contains("presented no key there"), "{said}");
-        assert!(said.contains("the vault's invite as it was minted"), "{said}");
-
         let said = ceremony_failure(&refused(Presented::Nothing, FirstContact::SpokenCode));
+        assert!(said.starts_with("The relay at http://relay.test:7700, where this device stands, refused it"), "{said}");
         assert!(said.contains("presented no key there") && said.contains("`relay set <invite>`"), "{said}");
-
-        let said = ceremony_failure(&refused(Presented::Handed, FirstContact::VaultInvite));
-        assert!(said.contains("refused the key the invite carries") && said.contains("new invite"), "{said}");
 
         let said = ceremony_failure(&refused(Presented::Held(Tier::Invited), FirstContact::SpokenCode));
         assert!(said.contains("people its operator invites") && said.contains("new relay invite"), "{said}");
@@ -2009,14 +1994,12 @@ mod refusal_copy {
             Presented::Held(Tier::Opens),
             Presented::Held(Tier::KeptMine),
         ] {
-            for meeting in [FirstContact::VaultInvite, FirstContact::SpokenCode] {
-                let said = ceremony_failure(&refused(presented, meeting));
-                assert!(said.contains("refused") && said.contains("Nothing was shared."), "{said}");
-                assert!(!said.contains("Lost the connection") && !said.contains("Try again"), "{said}");
-                assert!(!said.contains("rule"), "not admitted was said as the relay's rule: {said}");
-                assert!(!said.contains("holds"), "a refusal said what this device holds, not what it presented: {said}");
-                assert!(!said.contains("forget"), "a refusal sent the person to drop a credential: {said}");
-            }
+            let said = ceremony_failure(&refused(presented, FirstContact::SpokenCode));
+            assert!(said.contains("refused") && said.contains("Nothing was shared."), "{said}");
+            assert!(!said.contains("Lost the connection") && !said.contains("Try again"), "{said}");
+            assert!(!said.contains("rule"), "not admitted was said as the relay's rule: {said}");
+            assert!(!said.contains("holds"), "a refusal said what this device holds, not what it presented: {said}");
+            assert!(!said.contains("forget"), "a refusal sent the person to drop a credential: {said}");
         }
     }
 

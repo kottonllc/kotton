@@ -72,7 +72,7 @@ async fn stand(addr: &str, label: &SigningKey) -> (Bytes, CallerChannel) {
     let l = label.verifying_key().to_bytes();
     let ask = Stand {
         label: l,
-        for_strangers: false,
+        for_strangers: kotton_wire::relay::Strangers::No,
         places: 16,
         signature: label.sign(&kotton_wire::relay::stand_signing_input(ch.hash(), &l)).to_bytes(),
         tag: None,

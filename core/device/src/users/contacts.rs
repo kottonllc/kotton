@@ -198,7 +198,7 @@ async fn run(
                 Side::Join => {
                     tokio::time::timeout(
                         ceiling,
-                        contact_pairing::run_joiner(&relay_url, &code, &ours, &key, &confirmer, &admission),
+                        contact_pairing::run_joiner(&relay_url, &code, &ours, &key, &confirmer),
                     )
                     .await
                 }

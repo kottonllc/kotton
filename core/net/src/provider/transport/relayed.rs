@@ -636,23 +636,27 @@ fn ws_base_of(relay_url: &str) -> String {
 /// keyed by the spoken code — and the handle itself is derived from that code,
 /// so the relay learns a label that names nobody and is never used twice.
 ///
-/// Made in the relay's channel ([`relay_channel::stand`]), with one place: a ceremony's
-/// handle admits one party.
+/// Made in the relay's channel ([`relay_channel::stand`]) as a ceremony's door for strangers,
+/// with one place: the relay admits one open to it, with a tag or without, and the door ends.
+/// So a joiner who holds no key of a relay whose rule is narrowed opens it, and the holder is
+/// still one the rule let stand.
 pub struct RendezvousReservation {
     ws_base: String,
     standing: Standing<RelayedByteStream>,
 }
 
-/// Stand at `relay_url` under the handle `signing_key` proves. Exists from the moment this
-/// returns. The device holds no key for the relay here, so the channel takes the key it
-/// delivers, and the coming is held to that key.
+/// Stand at `relay_url` under the handle `signing_key` proves, at a ceremony's door for
+/// strangers, presenting `admission`, the key this device stands with there, where it holds one.
+/// Exists from the moment this returns. The device holds no key for the relay here, so the
+/// channel takes the key it delivers, and the coming is held to that key.
 pub async fn rendezvous_reserve(
     relay_url: &str,
     signing_key: &SigningKey,
     admission: Option<&AdmissionKey>,
 ) -> Result<RendezvousReservation, TransportError> {
     let ws_base = ws_base_of(relay_url);
-    let standing = relay_channel::stand(&ws_base, None, signing_key, admission, 1).await?;
+    let standing =
+        relay_channel::stand(&ws_base, None, signing_key, admission, 1, kotton_wire::relay::Strangers::Ceremony).await?;
     Ok(RendezvousReservation { ws_base, standing })
 }
 
@@ -676,15 +680,21 @@ impl RendezvousReservation {
 /// anything is sent, and the open is sealed to the key held. Where it holds none, which is a
 /// joiner at first contact, the channel takes the key it delivers and the open is sealed to
 /// that.
+///
+/// The open carries no tag: a ceremony's door is a door for strangers, which the relay opens to
+/// an open with no tag whatever its rule ([`rendezvous_reserve`]), so the dialer presents no key
+/// of the relay's. At a relay whose rule is narrowed, an open with no tag to a label where no
+/// door for strangers stands is answered not admitted, the answer it gives where no door stands
+/// at all; so here not admitted says that no ceremony's door stands under that label yet, and is
+/// no refusal of anything the dialer presented.
 pub async fn rendezvous_dial(
     relay_url: &str,
     held: Option<&[u8; 32]>,
     signing_key: &SigningKey,
     target: &str,
-    admission: Option<&AdmissionKey>,
 ) -> Result<RelayedByteStream, TransportError> {
     let held = held.map(relay_channel::held_key).transpose()?;
-    relay_channel::open_door(&ws_base_of(relay_url), held.as_ref(), &label_of(target)?, signing_key, admission).await
+    relay_channel::open_door(&ws_base_of(relay_url), held.as_ref(), &label_of(target)?, signing_key, None).await
 }
 
 /// The label a `did:key` names: its Ed25519 key.
@@ -774,6 +784,7 @@ impl RelayClient {
             &self.signing_key,
             self.admission.as_ref(),
             relay_channel::PLACES,
+            kotton_wire::relay::Strangers::No,
         )
         .await?;
         Ok(Reservation { client: self, standing })

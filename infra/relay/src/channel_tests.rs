@@ -13,7 +13,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use kotton_handshake::relay::{Caller, CallerChannel};
-use kotton_wire::relay::{open_tag_input, stand_tag_input, KIND_CARRY, KIND_NOT_KNOWN, OPEN_ASK_LEN};
+use kotton_wire::relay::{open_tag_input, stand_tag_input, Strangers, KIND_CARRY, KIND_NOT_KNOWN, OPEN_ASK_LEN};
 use kotton_wire::rendezvous::AdmissionRule;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Message as TMessage;
@@ -100,7 +100,7 @@ pub(crate) fn stand_by(hash: &[u8; 32], sk: &SigningKey, key: Option<&[u8; 32]>)
     let label = sk.verifying_key().to_bytes();
     Stand {
         label,
-        for_strangers: false,
+        for_strangers: kotton_wire::relay::Strangers::No,
         places: 16,
         signature: sk.sign(&stand_signing_input(hash, &label)).to_bytes(),
         tag: key.map(|k| tag(k, &stand_tag_input(hash, &label))),
@@ -114,6 +114,11 @@ pub(crate) struct Holder {
 }
 
 impl Holder {
+    /// A holder whose stand was answered that it stands, on `conn` in the channel `ch`.
+    pub(crate) fn of(conn: Conn, ch: CallerChannel) -> Self {
+        Self { conn, ch }
+    }
+
     /// The next circuit's value sent on the standing channel; `None` where it ended.
     pub(crate) async fn value(&mut self) -> Option<[u8; 32]> {
         // Bounded, so a case whose open was not admitted fails rather than waits forever.
@@ -151,7 +156,7 @@ async fn serve(rule: AdmissionRule) -> (String, Arc<AppState>) {
     serve_under(RuleState { rule, ..RuleState::default() }).await
 }
 
-async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
+pub(crate) async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
     serve_bounded(rule, MAX_UNASKED).await
 }
 
@@ -180,7 +185,7 @@ fn hex_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn key(n: u8) -> SigningKey {
+pub(crate) fn key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
 
@@ -590,17 +595,19 @@ async fn a_message_past_the_channels_frame_ends_the_connection_and_the_largest_c
     assert_eq!(got, largest, "the largest message a coming's circuit is written in passes whole");
 }
 
-/// A stand asks for at most the places the relay gives one reservation, and a stand for a door
-/// for strangers is not admitted until that door is built.
+/// A stand asks for at most the places the relay gives one reservation, a door for strangers
+/// among them; a stand for a door for strangers, of either kind, stands as any other does.
 #[tokio::test]
-async fn a_stand_past_the_relays_places_or_for_strangers_is_not_admitted() {
+async fn a_stand_past_the_relays_places_is_not_admitted_and_one_for_strangers_stands() {
     let (addr, state) = serve(AdmissionRule::Anyone).await;
     let holder = key(0x66);
     let mut held = Vec::new();
     for (what, places, for_strangers, answer) in [
-        ("the relay's places", crate::circuit::MAX_PLACES, false, Answer::Stands),
-        ("one place more", crate::circuit::MAX_PLACES + 1, false, Answer::NotAdmitted),
-        ("a door for strangers", 1, true, Answer::NotAdmitted),
+        ("the relay's places", crate::circuit::MAX_PLACES, Strangers::No, Answer::Stands),
+        ("one place more", crate::circuit::MAX_PLACES + 1, Strangers::No, Answer::NotAdmitted),
+        ("a ceremony's door", 1, Strangers::Ceremony, Answer::Stands),
+        ("a door for the hour, at the relay's places", crate::circuit::MAX_PLACES, Strangers::Hour, Answer::Stands),
+        ("a door for the hour, one place more", crate::circuit::MAX_PLACES + 1, Strangers::Hour, Answer::NotAdmitted),
     ] {
         let (mut conn, mut ch) = channel(&addr).await;
         let stand = Stand {
@@ -612,7 +619,7 @@ async fn a_stand_past_the_relays_places_or_for_strangers_is_not_admitted() {
         held.push(conn);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(state.circuits.reservation_count(), 1, "only the stand within the places stands");
+    assert_eq!(state.circuits.reservation_count(), 3, "only the stands within the places stand");
 }
 
 /// The relay's clock a day ahead and a day behind: a header request is refused, which shows the

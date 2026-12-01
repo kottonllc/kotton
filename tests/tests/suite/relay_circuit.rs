@@ -507,7 +507,7 @@ async fn a_relay_that_opens_a_circuit_itself_is_sent_nothing() {
         ("nothing", Vec::new()),
     ] {
         let opener = random_key();
-        let mut raw = rendezvous_dial(&relay_url, None, &opener, &label, None)
+        let mut raw = rendezvous_dial(&relay_url, None, &opener, &label)
             .await
             .expect("anyone may open a circuit to a reservation");
         let started = std::time::Instant::now();
