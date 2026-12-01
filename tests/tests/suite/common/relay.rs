@@ -178,6 +178,56 @@ pub async fn spawn_ruled_at(
     keys: &RuleKeys,
     bind: &str,
 ) -> (Relay, String) {
+    let log = std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into());
+    let (relay, addr, _) = ruled(args, rule, keys, bind, &log, false).await;
+    (relay, addr)
+}
+
+/// Everything a relay wrote while it ran, its standard output and its standard error, each as
+/// bytes and whole: read only through [`Recording::stop`], which reaps the relay and then joins
+/// both reader threads, so nothing still in either pipe is left unread.
+pub struct Recording {
+    stdout: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Recording {
+    /// Stop `relay` and wait for it to end, then wait for both readers to reach the end of their
+    /// pipes, and return what it wrote: its standard output and its standard error, whole.
+    pub fn stop(self, relay: &mut Relay) -> (Vec<u8>, Vec<u8>) {
+        relay.stop();
+        for reader in self.readers {
+            reader.join().expect("a reader of the relay's output");
+        }
+        let take = |b: &std::sync::Mutex<Vec<u8>>| std::mem::take(&mut *b.lock().unwrap());
+        (take(&self.stdout), take(&self.stderr))
+    }
+}
+
+/// [`spawn_ruled_at`] under the log filter `rust_log`, in plain text (`NO_COLOR=1`, as
+/// `relay.env` sets it), recording its standard output and its standard error ([`Recording`]).
+/// Only a relay started here has its standard error recorded; every other relay's is the test's.
+pub async fn spawn_ruled_recorded(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+    bind: &str,
+    rust_log: &str,
+) -> (Relay, String, Recording) {
+    let (relay, addr, recording) = ruled(args, rule, keys, bind, rust_log, true).await;
+    (relay, addr, recording.expect("a recorded relay"))
+}
+
+/// The relay [`spawn_ruled_at`] and [`spawn_ruled_recorded`] start, recorded where `record` says.
+async fn ruled(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+    bind: &str,
+    rust_log: &str,
+    record: bool,
+) -> (Relay, String, Option<Recording>) {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
@@ -185,8 +235,15 @@ pub async fn spawn_ruled_at(
     create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
     let mut command = Command::new(relay_bin());
     command.arg("--state-dir").arg(state.path()).args(args);
-    command.env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into()));
-    let (child, addr, _) = started(command, bind);
+    command.env("RUST_LOG", rust_log);
+    let (child, addr, recording) = if record {
+        command.env("NO_COLOR", "1");
+        let (child, addr, recording) = started_recording(command, bind);
+        (child, addr, Some(recording))
+    } else {
+        let (child, addr, _) = started(command, bind);
+        (child, addr, None)
+    };
     serving(state.path(), &addr);
     give_it_a_rule(&addr, &operator).await;
     let b64 = |k: &[u8; 32]| Some(URL_SAFE_NO_PAD.encode(k));
@@ -200,7 +257,27 @@ pub async fn spawn_ruled_at(
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
         other => panic!("the suite's relay was not given its rule: {other:?}"),
     }
-    (Relay { child: Some(child), state: Some(state) }, addr)
+    (Relay { child: Some(child), state: Some(state) }, addr, recording)
+}
+
+impl Relay {
+    /// The relay's process id, where the suite started it.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Its state directory, where it has one.
+    pub fn state_dir(&self) -> Option<&std::path::Path> {
+        self.state.as_ref().map(|s| s.path())
+    }
+
+    /// Stop it and wait for it to end, keeping its state directory to be read.
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 /// `kotton-relay --state-dir <state> create --operator <operator_hex>`, as the
@@ -314,7 +391,7 @@ async fn spawn_in(state: Option<tempfile::TempDir>) -> (Relay, String) {
 /// composed from what it was asked to bind: on port 0 the OS gives the port, at the
 /// bind. Its STUN socket takes a port of its own the same way; nothing here dials
 /// it. A relay that exits before it says so fails here with its status and what it
-/// printed; its stderr is the test's.
+/// printed; its stderr is the test's (only [`started_recording`] records it).
 fn started(mut command: Command, bind: &str) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::BufRead as _;
     let mut child = command
@@ -342,6 +419,71 @@ fn started(mut command: Command, bind: &str) -> (Child, String, std::sync::Arc<s
             let status = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
             let printed = log.lock().unwrap().join("\n");
             panic!("kotton-relay never said where it listens ({e}; {status}); it printed:\n{printed}")
+        }
+    }
+}
+
+/// [`started`], recording what the relay writes ([`Recording`]): its standard output as bytes,
+/// whole, with its lines read only for where it listens, and its standard error, whole. Each
+/// pipe has a reader thread of its own, kept so [`Recording::stop`] can join it.
+fn started_recording(mut command: Command, bind: &str) -> (Child, String, Recording) {
+    use std::io::Read as _;
+    let mut child = command
+        .args(["--bind", bind, "--stun-bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kotton-relay");
+    let (stdout, stderr) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let mut err = child.stderr.take().expect("its stderr");
+    let into = std::sync::Arc::clone(&stderr);
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let mut out = child.stdout.take().expect("its stdout");
+    let into = std::sync::Arc::clone(&stdout);
+    let (bound, listening) = std::sync::mpsc::channel();
+    let out_reader = std::thread::spawn(move || {
+        let (mut buf, mut line, mut told) = ([0u8; 4096], Vec::new(), false);
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock().unwrap().extend_from_slice(&buf[..n]);
+            for &b in &buf[..n] {
+                if b != b'\n' {
+                    line.push(b);
+                    continue;
+                }
+                if !told {
+                    if let Some(addr) = listening_at(&String::from_utf8_lossy(&line)) {
+                        let _ = bound.send(addr.to_owned());
+                        told = true;
+                    }
+                }
+                line.clear();
+            }
+        }
+    });
+    let recording = Recording { stdout, stderr, readers: vec![out_reader, err_reader] };
+    match listening.recv_timeout(READY_TIMEOUT) {
+        Ok(addr) => (child, addr, recording),
+        Err(e) => {
+            let _ = child.kill();
+            let status = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+            let mut relay = Relay { child: Some(child), state: None };
+            let (out, err) = recording.stop(&mut relay);
+            panic!(
+                "kotton-relay never said where it listens ({e}; {status}); it printed:\n{}\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            )
         }
     }
 }

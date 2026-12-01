@@ -912,3 +912,41 @@ pub(crate) async fn carry_to(
 async fn ask_on(conn: &mut Conn, ch: &mut CallerChannel, bytes: &[u8]) -> Option<Answer> {
     ask(conn, ch, bytes).await
 }
+
+/// One open of the door `door`, as `caller`, carried by the relay at `addr` (whose rule lets
+/// `mine` stand) to the far relay at `far`, made as a device makes it: the ask to be carried, then
+/// an open over the far channel's hash, sealed to what reached reported. The answer the device is
+/// given, and its connection, which carries the circuit after an answer that joins.
+pub(crate) async fn carry_one_open(
+    addr: &str,
+    far: std::net::SocketAddr,
+    mine: &[u8; 32],
+    door: [u8; 32],
+    caller: &SigningKey,
+) -> (Option<Answer>, Conn) {
+    use kotton_wire::address::{Address, AddressList, Host};
+    use kotton_wire::relay::{carry_tag_input, Carry};
+    let std::net::IpAddr::V4(ip) = far.ip() else { panic!("an IPv4 far relay") };
+    let list = AddressList::write(&[Address::Relay { tls: false, host: Host::V4(ip), port: far.port() }]).unwrap();
+    let (mut conn, mut ch) = channel(addr).await;
+    let carry = Carry { far: None, tag: tag(mine, &carry_tag_input(ch.hash(), None, list.as_bytes())), list };
+    let Some(Answer::Reached(reached)) = ask(&mut conn, &mut ch, &carry.encode().unwrap()).await else {
+        return (None, conn);
+    };
+    let open = Open {
+        door,
+        caller: caller.verifying_key().to_bytes(),
+        signature: caller.sign(&open_signing_input(&reached.hash, &door)).to_bytes(),
+        tag: None,
+    };
+    let sealed = kotton_handshake::seal::seal(
+        &x25519_dalek::PublicKey::from(reached.key),
+        &x25519_dalek::PublicKey::from(reached.fresh),
+        &reached.hash,
+        &open.encode(),
+    )
+    .expect("sealed");
+    let ask_bytes = OpenAsk { sealed: sealed.try_into().expect("one length") }.encode();
+    let answer = ask(&mut conn, &mut ch, &ask_bytes).await;
+    (answer, conn)
+}
