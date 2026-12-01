@@ -11,6 +11,8 @@
 #   KOTTON_RELAY_BIND           --bind
 #   KOTTON_RELAY_TLS_CERT       --tls-cert
 #   KOTTON_RELAY_TLS_KEY        --tls-key
+#   KOTTON_RELAY_CARRY_TO       --carry-to
+#   KOTTON_RELAY_CARRY_AT_ONCE  --carry-at-once
 
 # ── Network ───────────────────────────────────────────────────────────────────
 
@@ -29,3 +31,13 @@ KOTTON_RELAY_BIND = "0.0.0.0:7700"
 # KOTTON_RELAY_TLS_CERT = "/etc/kotton/relay.crt"
 # KOTTON_RELAY_TLS_KEY  = "/etc/kotton/relay.key"
 
+
+# ── Carrying one open outward ─────────────────────────────────────────────────
+
+# Addresses outside the class the relay carries to (loopback, private and shared
+# ranges and the rest), by address and port, comma-separated: how two relays on
+# one machine or one network meet. Empty until named; no ask sets it.
+# KOTTON_RELAY_CARRY_TO = "10.0.0.7:7700"
+
+# How many opens the relay carries outward at once; an ask past it is answered full.
+KOTTON_RELAY_CARRY_AT_ONCE = "64"

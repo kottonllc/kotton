@@ -37,6 +37,7 @@
 
 mod admission;
 mod auth;
+mod carry;
 mod channel;
 mod circuit;
 mod identity;
@@ -100,6 +101,17 @@ struct Cli {
     /// hint, never a name: the relay is its key. Empty announces none.
     #[arg(long, env = "KOTTON_RELAY_ADVERTISE", default_value = "", global = true)]
     advertise: String,
+
+    /// An address outside the class a relay carries to (loopback, a private or shared range, and
+    /// the rest kotton-protocol names) that this relay carries to all the same, by address and
+    /// port: how two relays on one machine or one network meet. Given again for each; empty until
+    /// named. No ask and no operator's request sets it.
+    #[arg(long = "carry-to", env = "KOTTON_RELAY_CARRY_TO", value_delimiter = ',')]
+    carry_to: Vec<SocketAddr>,
+
+    /// How many opens this relay carries outward at once; an ask past it is answered full.
+    #[arg(long, env = "KOTTON_RELAY_CARRY_AT_ONCE", default_value_t = carry::AT_ONCE)]
+    carry_at_once: usize,
 
     /// The operator a relay with no state directory is created for, as it
     /// starts: 64 hex, the public key the desktop's `mint relay` printed. A
@@ -247,8 +259,17 @@ async fn main() -> anyhow::Result<()> {
     // Every start prints the relay's line (RFC-0084 V20): its key and where it
     // says it is reached. It confers nothing, so the journal may keep it.
     // An address announced that no line can name is said, and the relay still starts.
+    // The addresses of its own line, which it never carries to.
+    let mut own_line = Vec::new();
     match instance::line(&identity, &cli.advertise) {
-        Ok(line) => println!("{}", line.to_text()),
+        Ok(line) => {
+            println!("{}", line.to_text());
+            for address in line.addresses.as_ref().and_then(|l| l.read().ok()).unwrap_or_default() {
+                if let kotton_wire::address::Address::Relay { host, port, .. } = address {
+                    own_line.push((host, port));
+                }
+            }
+        }
         Err(why) => eprintln!("{why:#}; this start prints no line"),
     }
 
@@ -261,12 +282,20 @@ async fn main() -> anyhow::Result<()> {
     info!(stun_bind = %stun_bound, "kotton-relay STUN responder listening (UDP)");
     tokio::spawn(stun::run_stun_responder(stun_sock));
 
+    let listener = tokio::net::TcpListener::bind(cli.bind).await?;
+    let bound = listener.local_addr()?;
+
     let state = Arc::new(AppState {
         admission,
         circuits: circuit::Circuits::new(),
         identity,
         clock: Default::default(),
         unasked: Default::default(),
+        outward: carry::Outward::new(
+            cli.carry_to,
+            cli.carry_at_once,
+            carry::Own { bound: Some(bound), line: own_line },
+        ),
     });
 
     let router = build_router(state);
@@ -278,8 +307,6 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => None,
         _ => anyhow::bail!("--tls-cert and --tls-key must be provided together"),
     };
-    let listener = tokio::net::TcpListener::bind(cli.bind).await?;
-    let bound = listener.local_addr()?;
     // Where it listens, read off the sockets rather than from `--bind`: a bind on
     // port 0 is given its port by the OS, and this line is the one meant to be
     // read for that port; the `info!` lines below are logs. Printed once both are bound, so whoever reads it can dial.

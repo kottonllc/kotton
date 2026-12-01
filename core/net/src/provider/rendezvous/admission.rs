@@ -85,6 +85,15 @@ impl AdmissionKey {
         mac.finalize().into_bytes().into()
     }
 
+    /// The tag an ask to be carried carries in the relay's channel of `hash`, naming the far relay
+    /// `far` (its Ed25519 key, or none) and its addresses `list` as written: HMAC-SHA256 over
+    /// [`kotton_wire::relay::carry_tag_input`], under a key that lets this device stand there.
+    pub fn carry_tag(&self, hash: &[u8; 32], far: Option<&[u8; 32]>, list: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        mac.update(&kotton_wire::relay::carry_tag_input(hash, far, list));
+        mac.finalize().into_bytes().into()
+    }
+
     /// The tag an open carries in the relay's channel of `hash`, by `caller` to the door `door`:
     /// HMAC-SHA256 over [`kotton_wire::relay::open_tag_input`].
     pub fn open_tag(&self, hash: &[u8; 32], caller: &[u8; 32], door: &[u8; 32]) -> [u8; 32] {

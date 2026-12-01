@@ -50,6 +50,11 @@ libc = "0.2"
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }
 
+# The relay's outward connection to a far relay's channel, when it carries one open
+# (`src/carry.rs`): a WebSocket client over a plain stream. The version axum ships, so no
+# package is added to what the relay ships.
+tokio-tungstenite = "0.24"
+
 # Concurrent data structures
 dashmap = "6"
 
@@ -69,8 +74,6 @@ thiserror = "2.0"
 bs58 = "0.5"
 # The keys and signatures the rule refuses, for the tests that hold the relay's check to it.
 kotton-ed25519 = { path = "../../core/ed25519", features = ["test-utils"] }
-# WebSocket client for the relay circuit integration test.
-tokio-tungstenite = "0.21"
 
 [workspace]
 

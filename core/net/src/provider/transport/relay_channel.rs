@@ -45,6 +45,14 @@
 //! read within [`OPEN_ANSWER_WAIT`]; on the answer that joins, the connection carries the
 //! circuit's bytes as they are.
 //!
+//! **To be carried** ([`Opened::carry`]): at a relay the device stands at, the ask names the far
+//! relay by its key, or none, and its addresses as written, under a tag over the channel's hash,
+//! the key and the list. On reached, the device makes its one open over the far channel's hash, at
+//! the one site an open is made ([`seal_open`]), sealed to the far relay's fresh value as reported
+//! and to the key it holds for the far relay, or to the key reported only where it holds none; and
+//! reads the far relay's answer as the far relay's. What its relay reported makes that one open
+//! and is dropped with it.
+//!
 //! **Choices this module makes, with the default taken.**
 //!
 //! - *A door at a relay whose key is not on record* takes the key delivered and keeps nothing.
@@ -77,7 +85,8 @@ use kotton_handshake::relay::{version_answered, Caller, CallerChannel, VersionAn
 use kotton_handshake::Closed;
 use kotton_sys::net::TransportError;
 use kotton_wire::relay::{
-    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, Strangers, OPEN_ASK_LEN,
+    open_signing_input, stand_signing_input, Answer, Carry, Come, Coming, FarAnswer, Open, OpenAsk, Reached, Stand,
+    Strangers, OPEN_ASK_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::PublicKey;
@@ -98,6 +107,14 @@ pub const PLACES: u16 = kotton_wire::relay::MAX_PLACES;
 /// or its twenty seconds' wait for one has run out.
 pub const OPEN_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a device waits for the answer to an ask to be carried: a relay that carries answers
+/// reached once the far relay's channel is made, and not reached ten seconds after the ask.
+pub const CARRY_REACHED_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a device waits for the far relay's answer to a carried open, as the relay that carries
+/// passes it back: that relay waits thirty seconds for it.
+pub const CARRY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+
 /// The ask an open is made in, in the channel `channel`: `caller`'s open of the door `door`,
 /// signed over the channel's hash and the door's label, with a tag under `admission` over the hash
 /// and both labels where the device holds the relay's key for it, sealed to the relay's key and
@@ -108,7 +125,24 @@ pub fn open_ask(
     caller: &SigningKey,
     admission: Option<&AdmissionKey>,
 ) -> Result<[u8; OPEN_ASK_LEN], TransportError> {
-    let hash = *channel.hash();
+    seal_open(channel.relay_key(), channel.relay_fresh(), channel.hash(), door, caller, admission)
+}
+
+/// The one site a device or a vault makes an open at: `caller`'s open of the door `door` in the
+/// channel of `hash`, signed over the hash and the door's label, with a tag under `admission` over
+/// the hash and both labels, sealed to the relay's key `relay` and its fresh value `fresh` in that
+/// channel (`kotton_handshake::seal`), its kind before the seal. The open's fresh private half is
+/// drawn, used and zeroed inside the seal. [`open_ask`] makes an open at the relay a channel is
+/// made with; [`Opened::carry`] makes one over the far channel a relay that carries reports.
+pub fn seal_open(
+    relay: &PublicKey,
+    fresh: &PublicKey,
+    hash: &[u8; 32],
+    door: &[u8; 32],
+    caller: &SigningKey,
+    admission: Option<&AdmissionKey>,
+) -> Result<[u8; OPEN_ASK_LEN], TransportError> {
+    let hash = *hash;
     let label = caller.verifying_key().to_bytes();
     let open = Open {
         door: *door,
@@ -116,7 +150,7 @@ pub fn open_ask(
         signature: caller.sign(&open_signing_input(&hash, door)).to_bytes(),
         tag: admission.map(|k| k.open_tag(&hash, &label, door)),
     };
-    let sealed = kotton_handshake::seal::seal(channel.relay_key(), channel.relay_fresh(), &hash, &open.encode())
+    let sealed = kotton_handshake::seal::seal(relay, fresh, &hash, &open.encode())
         .map_err(|_| no_answer())?;
     let sealed = sealed.try_into().map_err(|_| no_answer())?;
     Ok(OpenAsk { sealed }.encode())
@@ -354,6 +388,60 @@ where
                 "nobody holds that door at the relay".into(),
             )),
             Answer::Full => Err(TransportError::ConnectionFailed("the relay is full; try again".into())),
+            _ => Err(no_answer()),
+        }
+    }
+
+    /// Ask the relay this channel is made with, one this device stands at, to carry one open:
+    /// to the far relay named by `far` (its Ed25519 key, as a note or a line gives it, or none
+    /// at first contact) and `list` (its addresses as written), under a tag `admission` makes,
+    /// a key that lets this device stand here. On reached, the open of the door `door` is made as
+    /// `caller` over the far channel's hash, with a tag under `far_admission` where this device
+    /// holds the far relay's key for it, and sealed to the far relay's fresh value as reported and
+    /// to the key held, or the key reported only where none is held ([`seal_open`]). What was
+    /// reported makes that one open and is dropped with it: nothing of it is returned or kept. On
+    /// the far relay's answer that joins, the stream carries the circuit's bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn carry(
+        mut self,
+        far: Option<&[u8; 32]>,
+        list: &kotton_wire::address::AddressList,
+        admission: &AdmissionKey,
+        door: &[u8; 32],
+        caller: &SigningKey,
+        far_admission: Option<&AdmissionKey>,
+    ) -> Result<S, TransportError> {
+        let held = far.map(held_key).transpose()?;
+        let hash = *self.channel.hash();
+        let ask = Carry { far: far.copied(), tag: admission.carry_tag(&hash, far, list.as_bytes()), list: list.clone() }
+            .encode()
+            .map_err(|_| TransportError::ConfigError("the far relay's list of addresses is no list".into()))?;
+        let reached = match self.ask_within(&ask, CARRY_REACHED_WAIT).await? {
+            Answer::Reached(reached) => reached,
+            Answer::NotReached => {
+                return Err(TransportError::ConnectionFailed("the relay did not reach the far relay".into()))
+            }
+            Answer::NotAdmitted => return Err(not_admitted()),
+            Answer::Full => return Err(TransportError::ConnectionFailed("the relay is full; try again".into())),
+            _ => return Err(no_answer()),
+        };
+        let open = {
+            let Reached { key, hash, fresh } = reached;
+            let key = held.unwrap_or_else(|| PublicKey::from(key));
+            seal_open(&key, &PublicKey::from(fresh), &hash, door, caller, far_admission)?
+        };
+        match self.ask_within(&open, CARRY_ANSWER_WAIT).await? {
+            Answer::FarRelays(FarAnswer::Joined) => Ok(self.stream),
+            Answer::FarRelays(FarAnswer::NotAdmitted) => Err(TransportError::AuthenticationFailed(
+                "the far relay refused the open, by its own word: not admitted by its rule".into(),
+            )),
+            Answer::FarRelays(FarAnswer::NobodyHolds) => Err(TransportError::ConnectionFailed(
+                "nobody holds that door at the far relay, by its own word".into(),
+            )),
+            Answer::FarRelays(FarAnswer::Full) => Err(TransportError::ConnectionFailed(
+                "the far relay is full, by its own word; try again".into(),
+            )),
+            Answer::NotAdmitted => Err(not_admitted()),
             _ => Err(no_answer()),
         }
     }

@@ -26,12 +26,19 @@
 //!   for by standing.
 //! - [`Answer`], the relay's one answer to an ask: one byte, its kind, and no reason beyond it.
 //!
+//! - [`Carry`], the ask to be carried (kotton-protocol's "A device asks a relay it stands at to
+//!   carry one open"): its kind byte, the far relay's key or 32 zero bytes where the device
+//!   holds none, the tag under a key that lets the device stand over [`carry_tag_input`], the
+//!   far relay's list of addresses as written, then zero bytes to its one length,
+//!   [`CARRY_LEN`], whatever the list holds.
+//! - [`Reached`], the answer a relay that carries gives once the far relay's channel is made:
+//!   the key the far relay proved, that channel's hash and the far relay's fresh value in it.
+//!
 //! The kinds of ask are one numbering ([`KIND_STAND`], [`KIND_COME`], [`KIND_OPEN`],
 //! [`KIND_CARRY`]); no kind is 0, and 0xFF is never given ([`KIND_NOT_KNOWN`]), so the golden
 //! encodings have a kind no build knows. An ask begins with its kind, written by whoever makes
 //! it. An ask of a kind a relay does not know, whatever follows that byte, is answered not
-//! admitted, in the one form, and the relay closes as after any such answer. The ask to be
-//! carried's bytes are the carry's, and are not encoded here.
+//! admitted, in the one form, and the relay closes as after any such answer.
 //!
 //! **Choices this module makes, with the default taken.** kotton-protocol hands these to the golden
 //! encodings (`vectors/relay-ask-v1.txt`), which hold each:
@@ -54,9 +61,21 @@
 //! - *The answers' numbering.* [`ANSWER_STANDS`] lets a holder stand, then joined, nobody
 //!   holds that door, not admitted, full, reached and not reached, 1 to 7, and
 //!   [`ANSWER_FAR_RELAYS`] (8) before a far relay's answer, which is one of joined, nobody holds
-//!   that door, not admitted or full. No answer is 0. Reached's number is given here and its
-//!   bytes are the carry's: the key the far relay proved, that channel's hash and the far
-//!   relay's fresh value, which this module does not yet read or write.
+//!   that door, not admitted or full. No answer is 0. A relay that carries holds to that
+//!   marking: what the far relay answers is passed back behind 8, and never as the carrying
+//!   relay's own word.
+//! - *Reached's bytes.* Its kind (6), then the key the far relay proved in its Montgomery form,
+//!   as the channel delivered it, then that channel's hash, then the far relay's fresh value:
+//!   [`REACHED_LEN`] bytes.
+//! - *The ask to be carried's fields, and so its one length.* Its kind, the far relay's key (32
+//!   zero bytes where the device names none, as the tag has it, and no byte of presence), the
+//!   tag, the list as written, then zero bytes: 1 + 32 + 32 + 4,121 = [`CARRY_LEN`], the list at
+//!   its longest being 1 + 8 x (1 + 2 + 512). The key named is the Ed25519 key a note or a line
+//!   gives.
+//! - *Its padding.* Zero bytes, from the end of the list to the ask's one length. A reader
+//!   checks every one of them: an ask with a padding byte that is not zero is no ask, so a relay
+//!   answers it not admitted and opens no outward connection for it. The tag does not cover the
+//!   padding; kotton-protocol fixes what the tag covers. A list that is no list is no ask.
 //! - *The frame a relay sends a holder* is the circuit's value alone, 32 bytes.
 //! - *An open's bytes.* Fixed binary, in the order the open's page names them: the door's
 //!   label, the caller's label, the signature, then the tag's place as a stand has it (a byte,
@@ -90,6 +109,10 @@ pub const OPEN_SIG_DOMAIN: &[u8] = b"kotton-relay-open";
 /// caller's label and the door's label follow.
 pub const OPEN_TAG_DOMAIN: &[u8] = b"kotton-relay-open-tag";
 
+/// What an ask to be carried's tag is made over begins with these ASCII bytes; the channel's
+/// hash, the far relay's key (or 32 zero bytes) and the list as written follow.
+pub const CARRY_TAG_DOMAIN: &[u8] = b"kotton-relay-carry-tag";
+
 /// A channel's hash: Noise's `h` once the second message is read.
 pub const CHANNEL_HASH_LEN: usize = 32;
 /// A door's label: an Ed25519 public key.
@@ -115,6 +138,11 @@ pub const SEAL_OVERHEAD: usize = 32 + 16;
 pub const SEALED_OPEN_LEN: usize = OPEN_LEN + SEAL_OVERHEAD;
 /// The ask an open is made in: its kind byte, then the sealed open.
 pub const OPEN_ASK_LEN: usize = 1 + SEALED_OPEN_LEN;
+
+/// The ask to be carried, whatever its list holds: kind, key, tag, the longest list, padding.
+pub const CARRY_LEN: usize = 1 + LABEL_LEN + ADMISSION_TAG_LEN + crate::address::MAX_LIST_BYTES;
+/// The answer reached: kind, the key the far relay proved, that channel's hash, its fresh value.
+pub const REACHED_LEN: usize = 1 + 32 + CHANNEL_HASH_LEN + 32;
 
 /// The most places a stand asks for: the relay admits no stand that asks for more, and a
 /// device's door stands with this many.
@@ -179,6 +207,14 @@ pub fn open_tag_input(
     door: &[u8; LABEL_LEN],
 ) -> Vec<u8> {
     made_over(OPEN_TAG_DOMAIN, hash, &[caller, door])
+}
+
+/// What an ask to be carried's tag is HMAC-SHA256 over, under a key that lets its holder stand
+/// at the relay asked: [`CARRY_TAG_DOMAIN`], the hash of the channel between the device and that
+/// relay, the far relay's key or 32 zero bytes where the device names none, and the list as
+/// written: its count and each address with its kind and its length.
+pub fn carry_tag_input(hash: &[u8; CHANNEL_HASH_LEN], far: Option<&[u8; LABEL_LEN]>, list: &[u8]) -> Vec<u8> {
+    made_over(CARRY_TAG_DOMAIN, hash, &[far.unwrap_or(&[0; LABEL_LEN]), list])
 }
 
 /// The tag's place, as a stand and an open write it: a byte that says whether it holds a tag,
@@ -415,6 +451,85 @@ impl Coming {
     }
 }
 
+/// The ask to be carried: the far relay named by its key and its addresses, under a tag. No
+/// `Debug`: it holds a tag, and a far relay's key and addresses, none of which belongs in a line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// The far relay's key, Ed25519, as a note or a line gives it; `None` where the device
+    /// holds none, which is first contact.
+    pub far: Option<[u8; LABEL_LEN]>,
+    /// HMAC-SHA256 over [`carry_tag_input`], under a key that lets the device stand.
+    pub tag: [u8; ADMISSION_TAG_LEN],
+    /// The far relay's addresses, as the note or the line gave them under that key.
+    pub list: crate::address::AddressList,
+}
+
+impl Carry {
+    /// The ask's one form, [`CARRY_LEN`] bytes whatever its list holds. A list that is no list,
+    /// or a key named that is all zeros (which is how none is written), is refused.
+    pub fn encode(&self) -> Result<Vec<u8>, Malformed> {
+        self.list.read().map_err(|_| Malformed)?;
+        if self.far == Some([0; LABEL_LEN]) {
+            return Err(Malformed);
+        }
+        let list = self.list.as_bytes();
+        let mut out = Vec::with_capacity(CARRY_LEN);
+        out.push(KIND_CARRY);
+        out.extend_from_slice(self.far.as_ref().unwrap_or(&[0; LABEL_LEN]));
+        out.extend_from_slice(&self.tag);
+        out.extend_from_slice(list);
+        out.resize(CARRY_LEN, 0);
+        Ok(out)
+    }
+
+    /// Read the ask's one form: its kind, its one length, a list that is a list, and every byte
+    /// after the list zero. Whether a key named is an Ed25519 key is the relay's to read.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        if bytes.len() != CARRY_LEN || bytes[0] != KIND_CARRY {
+            return Err(Malformed);
+        }
+        let far: [u8; LABEL_LEN] = bytes[1..33].try_into().map_err(|_| Malformed)?;
+        let tag: [u8; ADMISSION_TAG_LEN] = bytes[33..65].try_into().map_err(|_| Malformed)?;
+        let rest = &bytes[65..];
+        let end = list_extent(rest).ok_or(Malformed)?;
+        let list = crate::address::AddressList::written(rest[..end].to_vec());
+        list.read().map_err(|_| Malformed)?;
+        if rest[end..].iter().any(|&b| b != 0) {
+            return Err(Malformed);
+        }
+        let far = (far != [0; LABEL_LEN]).then_some(far);
+        Ok(Self { far, tag, list })
+    }
+}
+
+/// How many bytes of `bytes` the list at its start runs to, by its count and each address's
+/// length; `None` where a length runs past the end. Whether those bytes are a list is
+/// [`crate::address::AddressList::read`]'s to say.
+fn list_extent(bytes: &[u8]) -> Option<usize> {
+    let (&count, _) = bytes.split_first()?;
+    let mut at = 1usize;
+    for _ in 0..count {
+        let len = bytes.get(at + 1..at + 3)?;
+        at += 3 + usize::from(u16::from_be_bytes([len[0], len[1]]));
+        if at > bytes.len() {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// What a relay that carries tells the device once the far relay's channel is made: what the
+/// device makes its one open from, and keeps none of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    /// The key the far relay proved, in its Montgomery form, as the channel delivered it.
+    pub key: [u8; 32],
+    /// That channel's hash.
+    pub hash: [u8; CHANNEL_HASH_LEN],
+    /// The fresh value the far relay sent in that channel's second message.
+    pub fresh: [u8; 32],
+}
+
 /// A far relay's answer to an open, as a relay that carries passes it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FarAnswer {
@@ -455,6 +570,8 @@ pub enum Answer {
     NobodyHolds,
     NotAdmitted,
     Full,
+    /// The far relay's channel is made: what the device makes its open from.
+    Reached(Reached),
     NotReached,
     /// The far relay's answer, marked as the far relay's.
     FarRelays(FarAnswer),
@@ -468,14 +585,20 @@ impl Answer {
             Self::NobodyHolds => vec![ANSWER_NOBODY_HOLDS],
             Self::NotAdmitted => vec![ANSWER_NOT_ADMITTED],
             Self::Full => vec![ANSWER_FULL],
+            Self::Reached(r) => [&[ANSWER_REACHED][..], &r.key, &r.hash, &r.fresh].concat(),
             Self::NotReached => vec![ANSWER_NOT_REACHED],
             Self::FarRelays(far) => vec![ANSWER_FAR_RELAYS, far.byte()],
         }
     }
 
-    /// Read an answer. Reached is not read here: its bytes are the carry's.
+    /// Read an answer.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
         Ok(match bytes {
+            [ANSWER_REACHED, rest @ ..] if rest.len() == REACHED_LEN - 1 => Self::Reached(Reached {
+                key: rest[0..32].try_into().map_err(|_| Malformed)?,
+                hash: rest[32..64].try_into().map_err(|_| Malformed)?,
+                fresh: rest[64..96].try_into().map_err(|_| Malformed)?,
+            }),
             [ANSWER_STANDS] => Self::Stands,
             [ANSWER_JOINED] => Self::Joined,
             [ANSWER_NOBODY_HOLDS] => Self::NobodyHolds,

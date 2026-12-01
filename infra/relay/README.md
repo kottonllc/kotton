@@ -46,6 +46,8 @@ container, `environment:` in `docker-compose.yml`.
 | `KOTTON_RELAY_STATE_DIR` | _(unset)_ | The rule, the operators' keys and the relay's own key; `/var/lib/kotton-relay` on the host |
 | `KOTTON_RELAY_ADVERTISE` | _(empty)_ | The address the relay announces about itself: the hint its line carries, so whoever adds the relay by its line knows where to dial (the relay signs nothing; its key keys its channel); on the host `install.sh` writes `http://<the host's address>:<the port KOTTON_RELAY_BIND names>` here, from `KOTTON_PUBLIC_ADDR` or a yes to the address the ssh session arrived at, only while it is empty or absent; the installer reads `relay.env` only in the plain form — every line blank, a comment, or `KEY=value` (or `KEY="value"`, `KEY='value'`) at the start of a line in printable ASCII with no quote or backslash in the value — and refuses a file with any other line, a line ending in a backslash, a carriage return or a NUL |
 | `KOTTON_RELAY_STUN_BIND` | `0.0.0.0:7700` | The STUN responder (UDP); `relay.env` binds it to loopback, since no host has published it |
+| `KOTTON_RELAY_CARRY_TO` | _(empty)_ | Addresses outside the class the relay carries an open to (loopback, a private or shared range and the rest kotton-protocol names), by address and port, comma-separated: how two relays on one machine or one network meet. Empty until named; no ask and no operator's request sets it |
+| `KOTTON_RELAY_CARRY_AT_ONCE` | `64` | How many opens the relay carries outward at once, for those its rule lets stand; an ask past it is answered full |
 | `RUST_LOG`, `NO_COLOR` | `info`, `1` in `relay.env` | The journal's level; plain text in it |
 
 **Keep `relay.env` in its plain form.** Two things read this file — the installer, and systemd
