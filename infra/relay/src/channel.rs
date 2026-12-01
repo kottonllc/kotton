@@ -362,11 +362,11 @@ fn open_at(
 /// [`stand_in_open`], whose signature (in its form, by the stand-in key over another message) is
 /// verified to the equation and whose tag the rule reads as any open's are, and a caller's label
 /// that the tree's rule does not take as a key is checked under the stand-in's key. So a refused
-/// open costs the relay one unseal, one signature verified and the rule's reading, whichever of
-/// the seal, the signature and the tag refused it, and the rule reads a tag under every key it holds whether or not one came
-/// (`admission::RuleState::admits_open`). This is the default taken where it was left open whether
-/// the three refusals are one time too: they are one work, which is what the relay can make one;
-/// how long that work takes on a given machine is not held by a case.
+/// open costs the relay one unseal, one signature verified and the rule's reading, whichever of the
+/// seal, the signature and the tag refused it, and the rule reads a tag under every key it holds
+/// whether or not one came (`admission::RuleState::admits_open`). This is the default taken where
+/// it was left open whether the three refusals are one time too: they are one work, which is what
+/// the relay can make one; how long that work takes on a given machine is not held by a case.
 fn admitted_open(
     state: &SharedState,
     rc: &RelayChannel,
@@ -393,7 +393,7 @@ fn admitted_open(
 /// key's own over [`STAND_IN_MESSAGE`], so its check reaches the equation and fails there), and a
 /// tag.
 fn stand_in_open() -> Open {
-    Open { door: [0; 32], caller: stand_in_key().to_bytes(), signature: STAND_IN_SIGNATURE, tag: Some([0; 32]) }
+    Open { door: [0; 32], caller: STAND_IN_KEY, signature: STAND_IN_SIGNATURE, tag: Some([0; 32]) }
 }
 
 /// What the stand-in key signed: no open's signing input, which begins with the open's domain.

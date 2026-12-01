@@ -69,7 +69,7 @@ pub struct DeviceRuntime {
     /// The device's operational Ed25519 signing key.
     ///
     /// Used to derive the TLS certificate for the QUIC peer-listener (and for
-    /// presence, NAT coordination, and outbound dialing). Loaded from — or
+    /// outbound dialing). Loaded from — or
     /// created and persisted to — the secrets store on startup
     /// ([`load_or_create_device_signing_key`]), so the operational identity is
     /// **stable across restarts**. Binding it to the user's root via a
@@ -83,10 +83,9 @@ pub struct DeviceRuntime {
     pub(crate) accept_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>, // Accept loop tasks
 
     /// How this device is reached by the other devices its user owns: the live
-    /// reachability config, the STUN-learned reflexive address, the presence
-    /// registration and the relay reservation.
+    /// reachability config and the relay reservation.
     ///
-    /// One handle rather than four fields — reachability
+    /// One handle rather than several fields — reachability
     /// is peer authority, and the state has one lifetime and three readers.
     pub(crate) reachability: Arc<Reachability>,
 
@@ -218,7 +217,7 @@ pub fn make_device_signing_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Re
 /// Stored as a lowercase-hex 32-byte Ed25519 seed under
 /// `kdf_labels::device_operational_key`. This makes the device's operational
 /// identity stable across restarts (a per-process random key would break the
-/// mTLS allowlist and presence on every restart).
+/// mTLS allowlist and every paired node's record of it on every restart).
 ///
 /// A key is made only when the store answered that it holds none. One it could
 /// not read, or one that does not decode, stops the start

@@ -689,7 +689,7 @@ pub fn still_paired_as(rows: &[PairedNode], key: &[u8; 32]) -> Vec<String> {
 /// Best-effort refresh of a paired node's stored address after a successful
 /// operational connect.
 ///
-/// When the connection came up over a direct/hole-punched path, `observed` is
+/// When the connection came up over the direct path, `observed` is
 /// the peer's directly-dialable address; if it differs from the previously
 /// stored first address (typically the stale enrollment-bootstrap address), it
 /// is persisted so the *next* dial tries the live address first rather than

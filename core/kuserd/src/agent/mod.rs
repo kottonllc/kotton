@@ -719,7 +719,7 @@ impl DeviceDaemon {
         // Any error loading keys is non-fatal: worst case is an empty allowlist
         // (no peers can connect until the daemon restarts with a fresh DB).
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set presence announces to, and a
+        // TLS handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the
@@ -1042,7 +1042,7 @@ impl DeviceDaemon {
             ));
 
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set presence announces to, and a
+        // TLS handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the

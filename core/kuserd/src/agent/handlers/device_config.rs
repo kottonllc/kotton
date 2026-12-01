@@ -27,7 +27,7 @@ use uuid::Uuid;
 /// `device_config` key holding this machine's human name.
 const DEVICE_NAME_KEY: &str = "device-name";
 
-/// Set or clear the coord server URL, apply it to the running network layer, and
+/// Set or clear the relay this device stands at, apply it to the running network layer, and
 /// say so on the wire.
 ///
 /// The operation is `kotton_device`'s; naming the response frame is this side's. That

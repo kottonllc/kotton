@@ -56,10 +56,9 @@ pub struct KottonPeerObjectStorage {
     node: PairedNode,
     user_id: String,
     /// The peer's directly-dialable address as observed on *this* connection,
-    /// set only when the connection was established over a direct or
-    /// hole-punched path (where `remote_address()` is the peer itself, not a
-    /// TURN/relay intermediary). `None` for TURN/relayed connections and by
-    /// default. The daemon persists this back into `paired_nodes` so the next
+    /// set only when the connection was established over the direct path
+    /// (where `remote_address()` is the peer itself, not a relay).
+    /// `None` for relayed connections and by default. The daemon persists this back into `paired_nodes` so the next
     /// dial tries the live address first (see `PairedNode::addresses`).
     observed_direct_addr: Option<SocketAddr>,
     /// The relay the peer said it reserves at, asked on this connect;
@@ -128,9 +127,9 @@ impl KottonPeerObjectStorage {
 
     /// Record the peer's directly-dialable address observed on this connection.
     ///
-    /// The dialer passes `Some(addr)` only for direct / hole-punched paths, where
-    /// the connection's remote address is the peer itself; `None` for TURN or
-    /// relayed paths (whose remote address is infrastructure, not the peer).
+    /// The dialer passes `Some(addr)` only for the direct path, where the
+    /// connection's remote address is the peer itself; `None` for a relayed
+    /// path (whose remote address is infrastructure, not the peer).
     #[must_use]
     pub fn with_observed_direct_addr(mut self, addr: Option<SocketAddr>) -> Self {
         self.observed_direct_addr = addr;
@@ -138,7 +137,7 @@ impl KottonPeerObjectStorage {
     }
 
     /// The peer's directly-dialable address observed when this connection was
-    /// established, if it came up over a direct or hole-punched path. `None`
+    /// established, if it came up over the direct path. `None`
     /// otherwise. The daemon uses this to refresh `paired_nodes.addresses`.
     pub fn observed_direct_addr(&self) -> Option<SocketAddr> {
         self.observed_direct_addr

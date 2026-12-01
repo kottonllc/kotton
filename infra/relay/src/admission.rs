@@ -141,8 +141,8 @@ impl Default for RuleState {
     /// devices*, with no key any device holds (RFC-0084, fork 2, the owner's
     /// ruling of 2026-10-01). A relay is created with an operator and no rule,
     /// because the rule's keys are minted at the desktop and handed over the
-    /// operator wire; until that first set, nothing reserves, opens a circuit or
-    /// stores an address here. The operator's first set replaces it; nothing
+    /// operator wire; until that first set, nothing reserves or opens a circuit
+    /// here. The operator's first set replaces it; nothing
     /// else does.
     fn default() -> Self {
         Self {

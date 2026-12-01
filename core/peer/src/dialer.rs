@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Dialing a paired peer — NAT traversal, TURN, and the relayed fallback.
+//! Dialing a paired peer — the direct path to the address held, and the relayed fallback.
 //!
-//! Wires the NAT traversal stack ([`nat_connect`]) to
+//! Wires the direct rung ([`nat_connect`]) and the relay's circuit to
 //! [`KottonPeerObjectStorage`] so that any caller can obtain a live
 //! `ObjectStorage` backed by a paired peer.
 //!

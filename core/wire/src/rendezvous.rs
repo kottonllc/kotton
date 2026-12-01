@@ -54,7 +54,7 @@ pub struct RendezvousStatusInfo {
 //
 // `TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`. A relay
 // holds one rule, and the rule is who may use it. It is checked at the upgrade —
-// before a reservation is held, a circuit opened or an address answered — and it
+// before a reservation is held or a circuit opened — and it
 // is checked by *proof*, never by who you are: a device presents a MAC under an
 // admission key beside its handle's signature, and the relay learns only that the
 // caller is one of the set that holds the key. The handle still rotates and still

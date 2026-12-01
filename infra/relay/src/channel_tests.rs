@@ -618,8 +618,8 @@ async fn a_stand_past_the_relays_places_is_not_admitted_and_one_for_strangers_st
 }
 
 /// The relay's clock a day ahead and a day behind: an operator's request stamped by the machine's
-/// clock is refused, which shows the clock moved, and a stand is admitted, and so is one carrying a tag under a narrowed rule. A
-/// stand reads no clock.
+/// clock is refused, which shows the clock moved, and a stand is admitted, and so is one carrying a
+/// tag under a narrowed rule. A stand reads no clock.
 #[tokio::test]
 async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
     let mine = [0x77; 32];
@@ -657,8 +657,8 @@ async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
 }
 
 /// The relay's clock, which comes from its state, a day ahead and a day behind: an operator's
-/// request stamped by the machine's clock is refused, which shows the clock moved, and an open is admitted and
-/// joins, with a tag under a narrowed rule. An open reads no clock.
+/// request stamped by the machine's clock is refused, which shows the clock moved, and an open is
+/// admitted and joins, with a tag under a narrowed rule. An open reads no clock.
 #[tokio::test]
 async fn a_relay_whose_clock_is_a_day_off_admits_an_open() {
     let mine = [0x77; 32];

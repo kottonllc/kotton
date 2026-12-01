@@ -59,9 +59,8 @@ pub mod reachability;
 pub mod relay_keys;
 /// What makes a relay *this relay*: the key it proves when dialled.
 pub mod relay_key;
-/// Which identifiers this device announces under, and looks a peer up by — the
-/// policy the per-pair handle derivation in `core/crypto` leaves open, and the
-/// one place the rotating-handle migration happens.
+/// Which labels this device stands under, and which a dial names — the policy
+/// the per-pair handle derivation in `core/crypto` leaves open.
 pub mod rendezvous;
 /// How wide this run opens its sockets — the one switch every inbound listener
 /// consults, so a same-machine run stays off the LAN and raises no firewall dialog.

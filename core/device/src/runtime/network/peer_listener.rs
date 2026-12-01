@@ -46,7 +46,7 @@ impl DeviceRuntime {
     }
 
     /// Hold this node's relay reservations and serve what arrives on them — the
-    /// inbound path for when direct, punch and TURN all fail, and the only one
+    /// inbound path for when no direct path answers, and the only one
     /// for a node that binds no port at all.
     ///
     /// **Separate from [`Self::start_peer_listener`], and that is the point.**
