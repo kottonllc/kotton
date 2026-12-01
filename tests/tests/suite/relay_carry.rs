@@ -467,7 +467,10 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
             drop(probe);
             silent_listener("[::1]:0").await
         }
-        Err(_) => (addr_of("[::1]:7700"), Arc::new(AtomicUsize::new(0))),
+        Err(_) => {
+            eprintln!("this machine has no ::1: the IPv6 loopback row runs with nothing listening there");
+            (addr_of("[::1]:7700"), Arc::new(AtomicUsize::new(0)))
+        }
     };
     // `localhost` at one port, on every address it resolves to.
     let (named, named_took) = silent_listener("127.0.0.1:0").await;
@@ -476,7 +479,10 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
             drop(probe);
             Some(silent_listener(&format!("[::1]:{}", named.port())).await.1)
         }
-        Err(_) => None,
+        Err(_) => {
+            eprintln!("this machine has no ::1: the name is listened on at 127.0.0.1 alone");
+            None
+        }
     };
     let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", named.port())).await.unwrap().collect();
     for a in &resolved {
@@ -525,6 +531,8 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
     let mut own = vec![("IPv4", "127.0.0.1")];
     if tokio::net::TcpListener::bind("[::1]:0").await.is_ok() {
         own.push(("IPv6", "::1"));
+    } else {
+        eprintln!("this machine has no ::1: the IPv6 row of the relay itself is skipped");
     }
     for (family, ip) in own {
         let port = tokio::net::TcpListener::bind(SocketAddr::new(ip.parse().unwrap(), 0)).await.unwrap().local_addr().unwrap().port();

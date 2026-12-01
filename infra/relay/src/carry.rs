@@ -150,10 +150,12 @@ impl Outward {
     }
 
     /// Whether the relay opens an outward connection to `addr`: not one of its own, and either
-    /// reached from anywhere or named by its operator.
+    /// reached from anywhere, read on the address as it arrived (so an IPv4-mapped address is in
+    /// the mapped range the registry lists), or named by its operator. Its own addresses and the
+    /// operator's are compared in one spelling.
     pub fn opens_to(&self, addr: SocketAddr) -> bool {
-        let addr = canonical(addr);
-        !self.is_own(addr) && (reached_from_anywhere(addr.ip()) || self.named.iter().any(|n| canonical(*n) == addr))
+        let one = canonical(addr);
+        !self.is_own(one) && (reached_from_anywhere(addr.ip()) || self.named.iter().any(|n| canonical(*n) == one))
     }
 
     /// Whether `addr` is an address of the relay itself: the address its listener is bound to,
@@ -194,7 +196,8 @@ fn of_this_machine(ip: IpAddr) -> bool {
 
 /// Whether `ip` is reached from anywhere: one the IANA special-purpose address registries for IPv4
 /// and IPv6 do not list as other than globally reachable, and, as rules of kotton-protocol's own,
-/// not a multicast address. An IPv4-mapped IPv6 address is read as the IPv4 address it maps.
+/// not a multicast address. An IPv4-mapped IPv6 address is in the mapped range, which the
+/// registry lists as not globally reachable, whatever IPv4 address it maps.
 pub fn reached_from_anywhere(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => v4_reached(a),

@@ -112,6 +112,10 @@ fn an_address_outside_the_class_is_opened_to_only_where_named_and_the_relays_own
     assert!(!spelled.opens_to(own), "the relay's own address, named in its mapped spelling");
     assert!(!spelled.opens_to(mapped_own), "the relay's own address, asked in its mapped spelling");
     assert!(spelled.opens_to("127.0.0.1:7951".parse().unwrap()), "an address named in its mapped spelling");
+    assert!(spelled.opens_to(mapped_far), "an address named, asked in its mapped spelling");
+    // The class is read on the address as it arrived: a mapped address is in the mapped range.
+    assert!(!Outward::default().opens_to("[::ffff:8.8.8.8]:443".parse().unwrap()), "a mapped public address");
+    assert!(Outward::default().opens_to("8.8.8.8:443".parse().unwrap()), "the control: the address it maps");
     let bound_mapped = Outward::new(Vec::new(), 1, Own { bound: Some(mapped_own), line: Vec::new() });
     assert!(bound_mapped.is_own(own), "a listener bound in the mapped spelling");
 
