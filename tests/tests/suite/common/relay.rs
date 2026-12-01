@@ -178,6 +178,28 @@ pub async fn spawn_ruled_at(
     keys: &RuleKeys,
     bind: &str,
 ) -> (Relay, String) {
+    let log = std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into());
+    let (relay, addr, _) = spawn_ruled_recorded(args, rule, keys, bind, &log).await;
+    (relay, addr)
+}
+
+/// Everything a relay wrote while it ran: its standard output, line by line as the journal takes
+/// it, and its standard error, whole.
+#[derive(Clone, Default)]
+pub struct Recording {
+    pub stdout: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+/// [`spawn_ruled_at`] under the log filter `rust_log`, recording its standard output and its
+/// standard error ([`Recording`]).
+pub async fn spawn_ruled_recorded(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+    bind: &str,
+    rust_log: &str,
+) -> (Relay, String, Recording) {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
@@ -185,8 +207,9 @@ pub async fn spawn_ruled_at(
     create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
     let mut command = Command::new(relay_bin());
     command.arg("--state-dir").arg(state.path()).args(args);
-    command.env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into()));
-    let (child, addr, _) = started(command, bind);
+    command.env("RUST_LOG", rust_log);
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (child, addr, stdout) = started_with(command, bind, Some(std::sync::Arc::clone(&stderr)));
     serving(state.path(), &addr);
     give_it_a_rule(&addr, &operator).await;
     let b64 = |k: &[u8; 32]| Some(URL_SAFE_NO_PAD.encode(k));
@@ -200,7 +223,27 @@ pub async fn spawn_ruled_at(
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
         other => panic!("the suite's relay was not given its rule: {other:?}"),
     }
-    (Relay { child: Some(child), state: Some(state) }, addr)
+    (Relay { child: Some(child), state: Some(state) }, addr, Recording { stdout, stderr })
+}
+
+impl Relay {
+    /// The relay's process id, where the suite started it.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Its state directory, where it has one.
+    pub fn state_dir(&self) -> Option<&std::path::Path> {
+        self.state.as_ref().map(|s| s.path())
+    }
+
+    /// Stop it and wait for it to end, keeping its state directory to be read.
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 /// `kotton-relay --state-dir <state> create --operator <operator_hex>`, as the
@@ -315,14 +358,35 @@ async fn spawn_in(state: Option<tempfile::TempDir>) -> (Relay, String) {
 /// bind. Its STUN socket takes a port of its own the same way; nothing here dials
 /// it. A relay that exits before it says so fails here with its status and what it
 /// printed; its stderr is the test's.
-fn started(mut command: Command, bind: &str) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+fn started(command: Command, bind: &str) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    started_with(command, bind, None)
+}
+
+/// [`started`], recording the relay's standard error into `stderr` where it is given.
+fn started_with(
+    mut command: Command,
+    bind: &str,
+    stderr: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::BufRead as _;
     let mut child = command
         .args(["--bind", bind, "--stun-bind", "127.0.0.1:0"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(if stderr.is_some() { Stdio::piped() } else { Stdio::inherit() })
         .spawn()
         .expect("spawn kotton-relay");
+    if let (Some(into), Some(mut err)) = (stderr, child.stderr.take()) {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+    }
     let out = child.stdout.take().expect("its stdout");
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let kept = std::sync::Arc::clone(&log);
