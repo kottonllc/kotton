@@ -1181,7 +1181,7 @@ async fn a_device_seals_to_the_key_it_holds_and_not_the_one_it_is_told() {
 // ---------------------------------------------------------------------------
 
 /// Every spelling a key or a label is written in: hex in either case, base64 in either alphabet
-/// with or without padding, and as a `did:key`.
+/// with or without padding, as a `did:key`, and as the decimal byte list a `?field` writes.
 fn spellings(bytes: &[u8; 32]) -> Vec<String> {
     use base64::Engine as _;
     let mut out = vec![
@@ -1189,6 +1189,7 @@ fn spellings(bytes: &[u8; 32]) -> Vec<String> {
         hex::encode_upper(bytes),
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes),
+        format!("{bytes:?}"),
     ];
     if let Ok(did) = kotton_crypto::DidKeyMethod::from_public_key_bytes(bytes) {
         out.push(did.to_string());
@@ -1263,9 +1264,16 @@ async fn ws_from(from: &str, to: SocketAddr) -> Result<Bytes2, kotton_sys::net::
 
 type Bytes2 = WsByteStream<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>>;
 
-/// **The conformance run: a relay that carried wrote nothing of where it carried.** The reference's
-/// relay, its log filter at its most verbose (`RUST_LOG=trace,tungstenite=trace`, every target and
-/// the WebSocket library named), carries one open that joins and
+/// The `RUST_LOG` each row of the conformance run starts the relay under: its most verbose filter,
+/// every target at `trace`, with the WebSocket library named as itself and by the modules under
+/// it, each of which the relay's filter holds to `debug` all the same.
+const MOST_VERBOSE: &[&str] = &[
+    "trace,tungstenite=trace",
+    "trace,tungstenite::handshake=trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace",
+];
+
+/// **The conformance run: a relay that carried wrote nothing of where it carried.** For each row
+/// of [`MOST_VERBOSE`], the reference's relay, its log filter at that row, carries one open that joins and
 /// whose circuit carries bytes both ways, is asked to carry to a machine that never answers, and
 /// is asked by a tag that does not stand. Then its state directory and everything it wrote, its
 /// standard output and its standard error, are read whole: they hold no far relay's address or
@@ -1278,10 +1286,19 @@ async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
     let (_far, far_at) = narrowed_far(far_mine).await;
     let far_key = crate::common::relay::key_in_its_line(&far_at).await;
     let (silent, _) = silent_listener("127.0.0.1:0").await;
+    for rust_log in MOST_VERBOSE {
+        carried_and_read(rust_log, far_mine, &far_at, far_key, silent).await;
+    }
+}
+
+/// One row of [`a_relay_that_carried_wrote_nothing_of_where_it_carried`]: a relay under
+/// `rust_log` that carries to the far relay at `far_at` and to `silent`, which never answers.
+async fn carried_and_read(rust_log: &str, far_mine: [u8; 32], far_at: &str, far_key: [u8; 32], silent: SocketAddr) {
+    let far_at = far_at.to_string();
     let keys = crate::common::relay::RuleKeys::new();
     let args = vec!["--carry-to".to_string(), far_at.clone(), "--carry-to".to_string(), silent.to_string()];
     let (mut relay, at, wrote) =
-        crate::common::relay::spawn_ruled_recorded(&args, AdmissionRule::PeopleIInvite, &keys, "127.0.0.1:0", "trace,tungstenite=trace").await;
+        crate::common::relay::spawn_ruled_recorded(&args, AdmissionRule::PeopleIInvite, &keys, "127.0.0.1:0", rust_log).await;
 
     // One open carried and joined, its circuit carrying bytes both ways.
     let (door, caller) = (random_key(), random_key());
@@ -1318,13 +1335,12 @@ async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
     assert_eq!(carried, ["kotton_relay_circuits_carried_outward_total 1"], "{metrics}");
 
     let state = relay.state_dir().expect("a state directory").to_path_buf();
-    relay.stop();
+    let (stdout, stderr) = wrote.stop(&mut relay);
+    assert!(stdout.len() > 1_000, "under RUST_LOG={rust_log}, the run wrote at trace: {} bytes", stdout.len());
     let mut written: Vec<(String, Vec<u8>)> = every_file(&state);
-    written.push(("its standard output".into(), wrote.stdout.lock().unwrap().join("\n").into_bytes()));
-    written.push(("its standard error".into(), wrote.stderr.lock().unwrap().clone()));
+    written.push(("its standard output".into(), stdout));
+    written.push(("its standard error".into(), stderr));
     written.push(("its metrics".into(), metrics.clone().into_bytes()));
-    let stdout_len = written.iter().find(|(w, _)| w == "its standard output").map(|(_, b)| b.len()).unwrap_or(0);
-    assert!(stdout_len > 1_000, "the run wrote at trace: {stdout_len} bytes");
 
     let mut needles: Vec<(String, Vec<u8>)> = Vec::new();
     for (what, key) in [
@@ -1341,8 +1357,14 @@ async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
         }
     }
     for (what, addr) in [("the far relay's address", addr_of(&far_at)), ("the machine that never answered", silent)] {
-        needles.push((what.to_string(), addr.to_string().into_bytes()));
-        needles.push((format!("{what}'s port"), format!(":{}", addr.port()).into_bytes()));
+        let (ip, p) = (addr.ip(), addr.port());
+        let ip_debug = match ip {
+            std::net::IpAddr::V4(ip) => format!("V4({ip})"),
+            std::net::IpAddr::V6(ip) => format!("V6({ip})"),
+        };
+        for spelled in [addr.to_string(), format!(":{p}"), format!("port: {p}"), format!("={p}"), ip_debug] {
+            needles.push((format!("{what}, as {spelled}"), spelled.into_bytes()));
+        }
     }
     for (place, bytes) in &written {
         for (what, needle) in &needles {
@@ -1350,13 +1372,14 @@ async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
                 .lines()
                 .find(|l| contains(l.as_bytes(), needle))
                 .map(str::to_owned);
-            assert!(!contains(bytes, needle), "{place} holds {what}: {line:?}");
+            assert!(!contains(bytes, needle), "under RUST_LOG={rust_log}, {place} holds {what}: {line:?}");
         }
     }
 }
 
 /// The remote addresses of the connections the process `pid` holds established on its port
-/// `port`, read from the system's own tables.
+/// `port`, read from the system's own tables (Linux's `/proc`).
+#[cfg(target_os = "linux")]
 fn accepted_peers(pid: u32, port: u16) -> Vec<std::net::IpAddr> {
     let mut inodes = std::collections::HashSet::new();
     if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
@@ -1395,7 +1418,9 @@ fn accepted_peers(pid: u32, port: u16) -> Vec<std::net::IpAddr> {
 /// an address of its own (`127.0.0.2`), and the door's holder stands at the far relay from another
 /// (`127.0.0.3`). Throughout the carry, every remote address the far relay held a connection from,
 /// read from the system's own tables, is the carrying relay's (`127.0.0.1`) or the holder's, and
-/// never the device's.
+/// never the device's. Linux only: it reads `/proc`, and binds `127.0.0.2` and `127.0.0.3`, which
+/// other systems do not give a test by default.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_far_relay_records_the_carrying_relays_address_and_no_devices() {
     let port = || async {
