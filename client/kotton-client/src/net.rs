@@ -93,11 +93,6 @@ impl Net<'_> {
     pub async fn rendezvous_status(&mut self) -> io::Result<RendezvousStatusInfo> {
         self.client.node_rendezvous_status().await
     }
-
-    /// Point this node at a TURN relay. See [`KottonClient::node_turn_set`].
-    pub async fn set_turn(&mut self, url: Option<&str>) -> io::Result<()> {
-        self.client.node_turn_set(url).await
-    }
 }
 
 
@@ -165,18 +160,6 @@ impl KottonClient {
             UserResponse::LocalDoorResult { answer, remaining_secs, listening, network_known } => {
                 Ok(LocalDoor { answer, remaining_secs, listening, network_known })
             }
-            UserResponse::Error { message } => Err(io::Error::other(message)),
-            got => Err(crate::protocol::unexpected(got)),
-        }
-    }
-
-    /// Set or clear the TURN relay URL for this device.
-    pub async fn node_turn_set(&mut self, url: Option<&str>) -> io::Result<()> {
-        let request = UserRequest::TurnSet {
-            url: url.map(str::to_owned),
-        };
-        match self.client.send(&request).await? {
-            UserResponse::TurnSet => Ok(()),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
         }

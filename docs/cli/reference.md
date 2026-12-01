@@ -154,7 +154,7 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `contact` — The people you can message — pair, join, list
 * `message` — Messaging (send, inbox, channels)
 * `org` — Org identity management (new, show, list, grant, member)
-* `config` — Device configuration — relay, TURN, STUN
+* `config` — Device configuration — relay, inference
 * `model` — The models you have installed — add, ls, rm, use
 * `net` — Network status snapshot (peers, gateways, sync, rendezvous)
 
@@ -1910,14 +1910,14 @@ Paste the three values printed by the co-signer's `sign-contribute` here.
 
 ## `Kotton config`
 
-Device configuration — relay, TURN, STUN
+Device configuration — relay, inference
 
 **Usage:** `Kotton config <COMMAND>`
 
 ###### **Subcommands:**
 
 * `paths` — Show local data directories, socket path, and environment in use. Does not require the daemon to be running
-* `status` — Show all device-level configuration: relay, TURN, STUN, and what each enables
+* `status` — Show all device-level configuration: the relay, inference, and what each enables
 * `relay` — Relay server configuration
 * `inference` — Whether this machine runs a language model over your own records
 
@@ -1933,7 +1933,7 @@ Show local data directories, socket path, and environment in use. Does not requi
 
 ## `Kotton config status`
 
-Show all device-level configuration: relay, TURN, STUN, and what each enables
+Show all device-level configuration: the relay, inference, and what each enables
 
 **Usage:** `Kotton config status`
 

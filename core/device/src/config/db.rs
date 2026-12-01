@@ -3,7 +3,7 @@
 //!
 //! The table lives in `system/device.db` (device configuration is device
 //! authority) and stores device-wide settings such as
-//! coord/TURN URLs. Every function here takes the **device** pool from
+//! the relay's URL. Every function here takes the **device** pool from
 //! [`super::device_db::open_device_db`], not the per-machine `agent.db` pool;
 //! the same-named table still present in `agent.db` is a drained legacy shell,
 //! to be deleted with that file.

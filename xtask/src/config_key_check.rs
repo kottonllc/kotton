@@ -6,7 +6,7 @@
 //! `kuserd` decided at boot whether to run an inference runtime by reading
 //! `device_config`'s `inference.enabled`, and **nothing in the tree ever wrote
 //! that key**. Every writer of `device_config` is a named wrapper —
-//! `set_coord_url`, `set_turn_url`, `set_quic_gateway`, `set_web_shell` — and
+//! `set_coord_url`, `set_quic_gateway`, `set_web_shell` — and
 //! there is no generic `kotton config set`, so the flag was a switch with no
 //! handle: read on every boot, settable by no person and no test
 //! (`TASK-a-config-key-that-nothing-can-set`).
@@ -96,19 +96,14 @@ struct NoWriterYet {
 /// Each was found by this check's first red run and is a real instance of the
 /// same defect the check exists for. They are exempted rather than fixed here
 /// because giving each one a setter is a CLI verb in someone else's domain —
-/// the display server, NAT configuration, the peer listener — and widening a
-/// gate into three feature changes is two pieces of work with the second one
-/// unasked for.
+/// the display server, the peer listener — and widening a gate into feature
+/// changes is two pieces of work with the second one unasked for. A key leaves
+/// this list when it gains a writer or when nothing reads it any more.
 const NO_WRITER_YET: &[NoWriterYet] = &[
     NoWriterYet {
         key: "display-server.enabled",
         why: "read at boot by `kuserd` to decide whether to spawn `kuid`; defaults on, so \
               the unsettable direction is *off* — a person cannot run headless",
-    },
-    NoWriterYet {
-        key: "stun_urls",
-        why: "reported by `kotton config status`, and read by nothing else; the row \
-              says `configured: false` on every machine that has ever existed",
     },
     NoWriterYet {
         key: "peer-listen-port",

@@ -19,7 +19,7 @@ pub enum ConfigCommand {
     /// Show local data directories, socket path, and environment in use.
     /// Does not require the daemon to be running.
     Paths,
-    /// Show all device-level configuration: relay, TURN, STUN, and what each enables.
+    /// Show all device-level configuration: the relay, inference, and what each enables.
     Status,
     /// Relay server configuration.
     #[command(subcommand)]

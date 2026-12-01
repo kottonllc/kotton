@@ -3,8 +3,6 @@
 //!
 //! All tests are pure in-process (no external services), so `cargo test` works
 //! with zero external infrastructure.
-//!
-//! Task 9 (TURN fallback) lives in `turn_relay.rs` — no new code needed here.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -174,7 +172,8 @@ async fn quic_mtls_revocation_live() {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Task 9 — TURN fallback: see turn_relay.rs
+// Task 9 — TURN fallback — left the tree with the dial's TURN rung: the dial makes no
+// allocation, so there is no fallback to hold.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

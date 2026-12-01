@@ -84,7 +84,6 @@ mod schema_management;
 mod session_activation;
 mod share;
 mod trust_and_grants;
-mod turn_relay;
 mod two_node_transfer;
 mod user_lifecycle;
 mod vfs_operations;
