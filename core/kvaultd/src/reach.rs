@@ -86,7 +86,12 @@ fn read_keys_at(path: &std::path::Path) -> Vec<KeptKeys> {
             return Vec::new();
         }
     };
-    let kept = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let earlier_form = parsed
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .is_some_and(|all| all.iter().any(|e| e.get("invited").is_some()));
+    let kept = parsed.and_then(|v| {
         v.as_array()?
             .iter()
             .map(|e| {
@@ -96,7 +101,16 @@ fn read_keys_at(path: &std::path::Path) -> Vec<KeptKeys> {
             .collect::<Option<Vec<_>>>()
     });
     match kept {
-        Some(all) => all,
+        Some(all) => {
+            // Keys kept in the earlier form carried an *invited* key, which a vault is no
+            // longer handed: the file is written again without it.
+            if earlier_form {
+                if let Err(e) = write_kept_at(path, &all) {
+                    tracing::warn!(error = %e, "the relay's admission keys could not be written again without the invited key");
+                }
+            }
+            all
+        }
         None => {
             let _ = std::fs::remove_file(path);
             tracing::info!(
@@ -127,6 +141,11 @@ fn write_keys_at(path: &std::path::Path, set: &[Stand]) -> io::Result<()> {
             })
         })
         .collect();
+    write_kept_at(path, &kept)
+}
+
+/// Keep `kept` at `path`, replacing what was there, or remove the file when it is empty.
+fn write_kept_at(path: &std::path::Path, kept: &[KeptKeys]) -> io::Result<()> {
     if kept.is_empty() {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -476,10 +495,13 @@ mod tests {
         assert_eq!(kept.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(), [k.as_str()]);
         assert_eq!(kept[0].opens.as_deref(), Some(o.as_str()));
         // Keys kept in the earlier form, *mine* beside an *invited* key, are read as *mine*
-        // alone: nothing to hand a tenant.
+        // alone: nothing to hand a tenant. The file is written again without the invited key.
         std::fs::write(&path, format!(r#"[{{"key":"{k}","mine":"{a}","invited":"{o}"}}]"#)).unwrap();
         let earlier = read_keys_at(&path);
         assert_eq!((earlier.len(), earlier[0].mine.as_str(), earlier[0].opens.as_deref()), (1, a.as_str(), None));
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("invited") && !on_disk.contains(&o), "the invited key was left on disk: {on_disk}");
+        assert_eq!(read_keys_at(&path).len(), 1, "the file written again does not read");
         write_keys_at(&path, &[stand(&k, None, None)]).unwrap();
         assert!(!path.exists(), "a set with no keys keeps no file");
 

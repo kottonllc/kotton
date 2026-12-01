@@ -1874,7 +1874,7 @@ async fn none_held_throughout(env: &mut crate::common::TestEnv, user: &str, rela
     true
 }
 
-/// **A tenant of the host's vault is admitted under *the people I invite***
+/// **A tenant of the host's vault opens with the key it is handed, and stands by the relay's invite**
 /// (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`,
 /// Done-when 3).
 ///
@@ -1893,7 +1893,7 @@ async fn none_held_throughout(env: &mut crate::common::TestEnv, user: &str, rela
 /// refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_tenant_of_the_boxs_vault_is_admitted_under_the_people_i_invite() {
+async fn a_tenant_of_the_boxs_vault_opens_with_the_key_it_is_handed_and_stands_by_the_relays_invite() {
     use kotton_wire::ipc::OperatorVerb;
     use kotton_wire::rendezvous::AdmissionRule;
 
@@ -5080,8 +5080,23 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
         Some(opens.to_text()),
         "the friend does not hold the key that opens to hand on"
     );
-    assert!(a_push_at(&bx.relay_url, Some(presented)).await.is_ok(), "the relay's rule reads the key the friend holds");
+    assert!(a_push_at(&bx.relay_url, Some(presented.clone())).await.is_ok(), "the relay's rule reads the key the friend holds");
     within("letting go of the join", OccupantHost::join_cancel(&host)).await.expect("cancel is idempotent");
+
+    // `relay rotate` rotates the invited key too: the friend's is read until the next
+    // rotation, and not after.
+    for (round, read) in [(1, true), (2, false)] {
+        assert_eq!(
+            rule_said(&mut desk.client, "lee", OperatorVerb::RotateInvited).await,
+            AdmissionRule::PeopleIInvite,
+            "rotation {round}"
+        );
+        let push = a_push_at(&bx.relay_url, Some(presented.clone())).await;
+        assert_eq!(push.is_ok(), read, "after rotation {round}, the friend's invited key read {}: {push:?}", push.is_ok());
+        if !read {
+            assert!(refused_by_the_rule(&push), "after rotation {round}: {push:?}");
+        }
+    }
 }
 
 /// Where the six digits a device's admit asks for are shown: to the person who

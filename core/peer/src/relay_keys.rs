@@ -38,8 +38,10 @@
 //!
 //! **Held in memory only.** Nothing here is written to disk: the desktop's
 //! sealed record is the durable copy, and every other holder learns its key
-//! again at its next connect. Ranked tiers, and *mine* is never replaced by
-//! *invited*, nor a key that stands by the key that opens: an operator's device
+//! again at its next connect. Ranked tiers: *mine* kept here is never replaced,
+//! an invite the person stood this device with replaces what another device's
+//! answer taught, and a key that stands is never replaced by the key that opens.
+//! An operator's device
 //! that is also a tenant of its own vault keeps
 //! presenting the key its own rule reads under *only my devices* — at its own
 //! relay, *mine* is chosen before anything its vault handed it
@@ -62,19 +64,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Which key a device presents at a relay, and where it came from. Ordered:
-/// a key of a higher rank is never replaced by one of a lower.
+/// a key of a higher rank is never replaced by one of a lower. What the person
+/// did on this device — an invite they stood it at the relay with, a credential
+/// it keeps — ranks above what another party's answer taught it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     /// The key that opens and nothing else, handed by a vault to its tenant:
     /// presented to open a door there, and never to stand.
     Opens,
-    /// The key the people an operator invites hold, from a relay's invite the
-    /// person stood this device at the relay with.
-    Invited,
     /// A key that stands, learned from another of the person's own devices:
     /// *mine* where the person operates the relay, *invited* where they were
     /// invited to it.
     Learned,
+    /// The key the people an operator invites hold, from a relay's invite the
+    /// person stood this device at the relay with. It replaces what another
+    /// device's answer taught, so an invite stood at is presented at once.
+    Invited,
     /// The operator's own devices' key, from the sealed record this device
     /// keeps itself. Nothing a peer answers replaces it.
     KeptMine,
@@ -369,6 +374,8 @@ impl RelayKeyring {
     /// [`Self::dialing_supplied_address`]), whether or not this device stands
     /// at it. `None` holds the keys without making any address own.
     pub fn hold_as_operator(&self, user: &str, relay: &RelayId, at: Option<&str>, mine: AdmissionKey, opens: Option<AdmissionKey>) {
+        // The key that opens is never the key that stands: one equal to *mine* is not offered.
+        let opens = opens.filter(|o| *o != mine);
         self.held.write().unwrap().insert(
             slot(user, relay),
             RelayKeys {
@@ -421,8 +428,13 @@ impl RelayKeyring {
     /// Hold `key` for `user` to present at `relay` as `tier`, and `offer`
     /// with it where `key` stands. Refused — nothing changes — when a key of a
     /// higher tier is held; the same tier replaces it (a rotation). The key
-    /// that opens is offered on only beside a key that stands.
+    /// that opens is offered on only beside a key that stands, and is never
+    /// that key: an `offer` equal to `key` is refused, and nothing changes.
     fn hold(&self, user: &str, relay: &RelayId, key: AdmissionKey, tier: Tier, offer: Option<AdmissionKey>) {
+        if offer.as_ref() == Some(&key) {
+            tracing::warn!("a key that opens handed as the key that stands beside it; nothing held");
+            return;
+        }
         let mut held = self.held.write().unwrap();
         let entry = held.entry(slot(user, relay)).or_default();
         if matches!(&entry.present, Some((_, have)) if *have > tier) {
@@ -469,11 +481,13 @@ impl RelayKeyring {
         }
     }
 
-    /// [`Self::learn_proven`]'s second half, once the proof holds. An answer
-    /// with an `offer` came from one of the person's own devices, and its
-    /// `present` is the key that stands there that device holds; one without is
-    /// a vault's word to its tenant, and its `present` is the key that opens.
-    /// Neither replaces a key this device keeps itself, so a peer that answers
+    /// [`Self::learn_proven`]'s second half, once the proof holds. What the key
+    /// is comes from who answered: from a node that `offers` — one of the
+    /// person's own full devices, which hands only a key it stands with
+    /// ([`Self::for_own_device`]) — `present` is a key that stands, with the key
+    /// that opens beside it where that device holds one; from any other node, a
+    /// vault's word to its tenant, `present` is the key that opens. Neither
+    /// replaces a key the person put on this device, so a peer that answers
     /// falsely cannot take its place. A key that does not parse teaches nothing.
     ///
     /// **An `offer` is learned only from a node that `offers`: one the
@@ -513,9 +527,11 @@ impl RelayKeyring {
             PeerRelay { relay: *relay, url: url.to_string(), handed: present.clone() },
         );
         let (Some(admission), Some(present)) = (admission, present) else { return };
-        match admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose())) {
-            Some(offer) => self.hold(user, relay, present, Tier::Learned, Some(offer)),
-            None => self.hold(user, relay, present, Tier::Opens, None),
+        if offers {
+            let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
+            self.hold(user, relay, present, Tier::Learned, offer);
+        } else {
+            self.hold(user, relay, present, Tier::Opens, None);
         }
     }
 
@@ -699,8 +715,8 @@ pub(crate) mod tests {
         own.learn("lee", &NODE, FULL, URL, &R, ring.for_own_device("lee", &R).as_ref());
         assert_eq!(own.present_for("lee", &R), Some(k(1)));
         assert_eq!(own.offer_for("lee", &R), Some(k(2)));
-        // The key that opens never replaces a learned mine.
-        own.learn("lee", &NODE, FULL, URL, &R, Some(&answer(5, None)));
+        // The key that opens, a vault's word, never replaces a learned mine.
+        own.learn("lee", &NODE, VAULT, URL, &R, Some(&answer(5, None)));
         assert_eq!(own.present_for("lee", &R), Some(k(1)));
         assert!(!format!("{own:?}").contains(&k(2).to_text()));
     }
@@ -1186,5 +1202,61 @@ pub(crate) mod tests {
         invitee.learn("sam", &NODE, VAULT, own_url, &R, Some(&answer(3, None)));
         assert_eq!(invitee.present_at(&R), Some(k(5)), "the vault's key that opens replaced invited");
         assert_eq!(invitee.offer_for("sam", &R), Some(k(6)));
+    }
+
+    /// **An invite stood at replaces what another device's answer taught, at once.** A
+    /// device holding *invited* and the key that opens learned from another of the
+    /// person's devices stands a new invite: it presents the new *invited* and offers the
+    /// new key that opens with no restart, and a later answer from that device teaches
+    /// nothing over it. *Mine* kept here is still not replaced by an invite.
+    #[test]
+    fn an_invite_stood_at_replaces_what_another_device_taught() {
+        let ring = RelayKeyring::default();
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(5)), Some(k(6))));
+        ring.hold_invited("sam", &R, k(7), Some(k(8)));
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))), "the invite stood at is not what is presented and offered");
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))), "a peer's answer replaced the invite stood at");
+
+        let operator = RelayKeyring::default();
+        operator.hold_as_operator("lee", &R, None, k(1), Some(k(2)));
+        operator.hold_invited("lee", &R, k(7), Some(k(8)));
+        assert_eq!(operator.present_at(&R), Some(k(1)), "an invite replaced mine kept here");
+    }
+
+    /// **A key that stands, learned before the key that opens existed, still stands.** One
+    /// of the person's own full devices whose kept record has no key that opens answers with
+    /// *mine* or *invited* and no offer: the device holds it as a key that stands, presents
+    /// it for its own reach, and offers nothing. The same answer from a vault is the key that
+    /// opens, and stands nowhere.
+    #[test]
+    fn a_key_that_stands_from_the_persons_own_device_stands_with_or_without_an_offer() {
+        let ring = RelayKeyring::default();
+        ring.learn("lee", &NODE, FULL, URL, &R, Some(&answer(4, None)));
+        assert_eq!(ring.at("lee", &R).present, Some((k(4), Tier::Learned)));
+        assert_eq!(ring.present_at(&R), Some(k(4)), "a key that stands from the person's own device does not stand");
+        assert_eq!(ring.offer_for("lee", &R), None);
+
+        let tenant = RelayKeyring::default();
+        tenant.learn("lee", &NODE, VAULT, URL, &R, Some(&answer(4, None)));
+        assert_eq!(tenant.at("lee", &R).present, Some((k(4), Tier::Opens)));
+        assert_eq!(tenant.present_at(&R), None);
+    }
+
+    /// **The key that opens is never the key that stands beside it.** An answer, or an
+    /// invite, whose key that opens is the key it stands with teaches nothing and changes
+    /// nothing held; a record whose key that opens is *mine* offers nothing on.
+    #[test]
+    fn a_key_that_opens_equal_to_the_key_that_stands_is_refused() {
+        let ring = RelayKeyring::default();
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(5))));
+        assert_eq!(ring.at("sam", &R).present, None, "an offer equal to the key that stands was held");
+        ring.hold_invited("sam", &R, k(7), Some(k(8)));
+        ring.hold_invited("sam", &R, k(9), Some(k(9)));
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))), "an invite whose key that opens is invited changed what is held");
+        let operator = RelayKeyring::default();
+        operator.hold_as_operator("lee", &R, None, k(1), Some(k(1)));
+        assert_eq!((operator.present_at(&R), operator.offer_for("lee", &R)), (Some(k(1)), None), "mine was offered on as the key that opens");
     }
 }

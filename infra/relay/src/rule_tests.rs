@@ -1357,17 +1357,54 @@ async fn a_key_that_opens_is_never_set_to_a_key_that_stands() {
         .await;
         assert!(matches!(answer(&body), RelayOperatorResponse::Refused { .. }), "a key that stands was set to open: {body}");
     }
-    // Rotated out, the invited key is still read for one rotation: it cannot open as the key
-    // that opens either.
-    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [None, Some(&key()), None], now() + 3).await;
+    // Rotated out, *invited* and *mine* are each still read for one rotation: neither can be
+    // set as the key that opens either.
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [Some(&key()), Some(&key()), None], now() + 3).await;
+    for (i, k) in [keys.invited, keys.mine].iter().enumerate() {
+        assert!(
+            refused_to_set(&addr, &op, [None, None, Some(k)], now() + 4 + i as i64).await,
+            "a key still read to stand ({i}) was set to open"
+        );
+    }
+    assert_eq!(state.admission.snapshot().opens, before.opens, "a refused set changed the key that opens");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether a set naming `keys` as *mine*, *invited* and the key that opens is refused.
+async fn refused_to_set(addr: &str, op: &Operator, keys: [Option<&[u8; 32]>; 3], ts: i64) -> bool {
+    let [mine, invited, opens] = keys;
     let (_, body) = operator_says(
-        &addr,
-        &op,
-        &RelayOperatorRequest::SetRule { rule: AdmissionRule::PeopleIInvite, mine: None, invited: None, opens: Some(b64(&keys.invited)) },
-        now() + 4,
+        addr,
+        op,
+        &RelayOperatorRequest::SetRule {
+            rule: AdmissionRule::PeopleIInvite,
+            mine: mine.map(b64),
+            invited: invited.map(b64),
+            opens: opens.map(b64),
+        },
+        ts,
     )
     .await;
-    assert!(matches!(answer(&body), RelayOperatorResponse::Refused { .. }), "a key still read to stand was set to open: {body}");
-    assert_eq!(state.admission.snapshot().opens, before.opens, "a refused set changed the key that opens");
+    matches!(answer(&body), RelayOperatorResponse::Refused { .. })
+}
+
+/// **A key that stands is never a key that opens here**, the other direction of the same
+/// check: a set naming, as *mine* or as *invited*, the current key that opens or the one
+/// before it is refused, and the keys are as they were.
+#[tokio::test]
+async fn a_key_that_stands_is_never_set_to_a_key_that_opens() {
+    let keys = Keys::new();
+    let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+    let before = state.admission.snapshot();
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 1).await, "the key that opens was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 2).await, "the key that opens was set as invited");
+    // Rotated out, the key that opens is still read for one rotation.
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [None, None, Some(&key())], now() + 3).await;
+    let after_rotation = state.admission.snapshot();
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 4).await, "the key that opened before was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 5).await, "the key that opened before was set as invited");
+    let now_held = state.admission.snapshot();
+    assert_eq!((&now_held.mine, &now_held.invited), (&before.mine, &before.invited), "a refused set changed a key that stands");
+    assert_eq!(now_held.opens, after_rotation.opens);
     let _ = std::fs::remove_dir_all(dir);
 }

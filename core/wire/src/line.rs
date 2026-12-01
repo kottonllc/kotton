@@ -186,12 +186,20 @@ impl Code {
                 Ok(Code::Line(InstanceLine { kind, addresses, key, relay }))
             }
             (Some(LINE_PREFIX), ..) => Err(not()),
-            (Some(INVITE_PREFIX), OperatedService::Relay, [key, invited, opens]) => Ok(Code::Invite(InviteCode::Relay {
-                key: key32(key).ok_or_else(|| cut("a relay's key"))?,
-                addresses: list(at, "the relay's addresses")?,
-                invited: key32(invited).ok_or_else(|| cut("an invite's admission key"))?,
-                opens: key32(opens).ok_or_else(|| cut("an invite's key that opens"))?,
-            })),
+            (Some(INVITE_PREFIX), OperatedService::Relay, [key, invited, opens]) => {
+                let key = key32(key).ok_or_else(|| cut("a relay's key"))?;
+                let addresses = list(at, "the relay's addresses")?;
+                let invited = key32(invited).ok_or_else(|| cut("an invite's admission key"))?;
+                let opens = key32(opens).ok_or_else(|| cut("an invite's key that opens"))?;
+                // The key that opens lets its holder open and never stand, so it is never the
+                // invited key, which stands.
+                if opens == invited {
+                    return Err("this invite's key that opens is its invited key, which stands — it is not an invite \
+                                Kotton reads; ask for it again"
+                        .to_string());
+                }
+                Ok(Code::Invite(InviteCode::Relay { key, addresses, invited, opens }))
+            }
             (Some(INVITE_PREFIX), OperatedService::Vault, [key, words, relay_key, opens @ ..]) if opens.len() <= 1 => {
                 let key = key32(key).ok_or_else(|| cut("a vault's key"))?;
                 if !spoken(words) {
@@ -485,6 +493,9 @@ mod tests {
              @0101001100031e1472656c61792e6578616d706c65"
         );
         assert_eq!(text, format!("kotton-invite:relay:{}:{}:{}@{at}", "ab".repeat(32), "01".repeat(32), "02".repeat(32)));
+        // An invite whose key that opens is its invited key is not read: that key would stand.
+        let same = format!("kotton-invite:relay:{}:{}:{}@{at}", "ab".repeat(32), "01".repeat(32), "01".repeat(32));
+        assert!(InviteCode::parse(&same).unwrap_err().contains("key that opens is its invited key"), "{same}");
         // An invite of the earlier form, which carried no key that opens, is not read.
         let earlier = format!("kotton-invite:relay:{}:{}@{at}", "ab".repeat(32), "01".repeat(32));
         assert!(InviteCode::parse(&earlier).is_err(), "an invite with no key that opens was read");

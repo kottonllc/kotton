@@ -4978,7 +4978,7 @@ mod tests {
         assert_eq!(
             ring.offer_for("lee", &gate),
             Some(AdmissionKey::from_bytes([31u8; 32])),
-            "the key that opens offered is not the invite's, but the forgotten relay's operator's"
+            "after the relay was forgotten, the key that opens offered is not the one the invite carried"
         );
         assert!(ring.at("lee", &gate).operated_at.is_none(), "the forgotten relay's address is still read as own");
         assert_eq!(ring.present_for("lee", &yard), Some(AdmissionKey::from_bytes([20u8; 32])));
@@ -5646,9 +5646,11 @@ mod tests {
         refuse_stands: std::sync::atomic::AtomicUsize,
         /// How many sets never reach the relay, which takes nothing.
         unreached_sets: std::sync::atomic::AtomicUsize,
-        /// The invited key each set at the relay named.
+        /// The key that opens each set at the relay named.
         set_with: std::sync::Mutex<Vec<String>>,
-        /// The invited key each set the relay took held, in order.
+        /// The invited key each set at the relay named, beside it.
+        set_invited: std::sync::Mutex<Vec<String>>,
+        /// The key that opens each set the relay took held, in order.
         took: std::sync::Mutex<Vec<String>>,
         /// The drops that waited when `DropTenant` was sent.
         waiting_at_drop: std::sync::Mutex<Option<Vec<WaitingDrop>>>,
@@ -5676,6 +5678,7 @@ mod tests {
                 refuse_stands: Default::default(),
                 unreached_sets: Default::default(),
                 set_with: Default::default(),
+                set_invited: Default::default(),
                 took: Default::default(),
                 waiting_at_drop: Default::default(),
                 lists_at: Default::default(),
@@ -5776,10 +5779,11 @@ mod tests {
                     self.said.lock().unwrap().push("ReadRule");
                     Ok(rule)
                 }
-                RelayOperatorRequest::SetRule { opens, .. } => {
+                RelayOperatorRequest::SetRule { opens, invited, .. } => {
                     self.said.lock().unwrap().push("SetRule");
                     self.set_at.lock().unwrap().push(url.to_string());
                     self.set_with.lock().unwrap().push(opens.clone().unwrap_or_default());
+                    self.set_invited.lock().unwrap().push(invited.clone().unwrap_or_default());
                     if take_one(&self.unreached_sets) {
                         return Err(kotton_net::rendezvous::RendezvousError::Clock("the relay was not reached".into()));
                     }
@@ -5835,7 +5839,7 @@ mod tests {
         let keys = RelayKeys {
             key: hex::encode(GATE),
             mine: AdmissionKey::from_bytes([10u8; 32]).to_text(),
-            invited: AdmissionKey::from_bytes([15u8; 32]).to_text(),
+            invited: first_invited(),
             opens: first_opens(),
             rotation_begun: false,
             begun_at: 0,
@@ -5846,6 +5850,15 @@ mod tests {
         let users = UserRegistry::new();
         users.insert("lee".to_string(), Arc::clone(&store));
         (store, runtime, users)
+    }
+
+    /// The *invited* key the desk keeps for the relay before any rotation.
+    fn first_invited() -> String {
+        AdmissionKey::from_bytes([15u8; 32]).to_text()
+    }
+
+    fn invited_kept(store: &UserStore) -> String {
+        kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(GATE)).expect("the relay's keys").invited
     }
 
     fn opens_kept(store: &UserStore) -> String {
@@ -5907,8 +5920,11 @@ mod tests {
         assert_eq!(at_drop.iter().map(|d| d.pool.as_str()).collect::<Vec<_>>(), ["sam"], "the record was not kept before the drop was sent");
         assert_eq!(fake.said(), [&["Tenants", "DropTenant"][..], &ROTATION[..]].concat());
         let now = opens_kept(&store);
-        assert_ne!(now, first_opens(), "the invited key did not rotate");
+        assert_ne!(now, first_opens(), "the key that opens did not rotate");
         assert_eq!(*fake.set_with.lock().unwrap(), [now]);
+        let invited = invited_kept(&store);
+        assert_ne!(invited, first_invited(), "the invited key did not rotate");
+        assert_eq!(*fake.set_invited.lock().unwrap(), [invited], "the relay was not set the new invited key");
         assert!(pools_waiting(&store).is_empty(), "the relay answered and the record stays");
     }
 
@@ -6363,8 +6379,11 @@ mod tests {
         let path = [&["Tenants"][..], &ROTATION[..]].concat();
         assert_eq!(fake.said(), path, "the rotation took another path");
         let rotated = opens_kept(&store);
-        assert_ne!(rotated, first_opens(), "the invited key did not rotate");
+        assert_ne!(rotated, first_opens(), "the key that opens did not rotate");
         assert_eq!(fake.set_with.lock().unwrap().clone(), std::slice::from_ref(&rotated));
+        let invited = invited_kept(&store);
+        assert_ne!(invited, first_invited(), "the invited key did not rotate");
+        assert_eq!(fake.set_invited.lock().unwrap().clone(), std::slice::from_ref(&invited), "the relay was not set the new invited key");
         assert!(pools_waiting(&store).is_empty(), "a drop waiting at the relay is still owed its rotation");
         assert!(ended_unrotated(&store).unwrap().is_empty(), "the note of drops ended there outlived the rotation");
 
@@ -6795,7 +6814,7 @@ mod tests {
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the pass left the rotation unfinished");
         let new = opens_kept(&store);
-        assert_ne!(new, first_opens(), "the invited key did not rotate");
+        assert_ne!(new, first_opens(), "the key that opens did not rotate");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&new), "the relay took more than the one new key");
         assert_eq!(*fake.set_with.lock().unwrap(), std::slice::from_ref(&new), "the relay was set more than once");
         assert_eq!(fake.told_at("home", GATE), std::slice::from_ref(&new), "home was not told the one key");
@@ -6854,7 +6873,7 @@ mod tests {
         each.sort();
         assert_eq!(set_at, each, "a relay was set other than once");
         let (gate, yard) = (opens_kept(&store), opens_kept_at(&store, YARD));
-        assert!(gate != first_opens() && yard != yard_before, "a relay's invited key did not rotate");
+        assert!(gate != first_opens() && yard != yard_before, "a relay's key that opens did not rotate");
         let mut took = fake.took.lock().unwrap().clone();
         took.sort();
         let mut want = vec![gate.clone(), yard.clone()];

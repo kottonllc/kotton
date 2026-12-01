@@ -186,7 +186,8 @@ impl RuleState {
             return false;
         };
         let input = open_tag_input(hash, caller, door);
-        // Both read, whichever made the tag, so the time does not say which key it was.
+        // The keys that stand and the key that opens are each asked, whichever made the tag; within
+        // one key's current and previous, the first that verifies ends the asking.
         let stands = self.stands(&input, tag);
         let opens = self.opens.admits(&input, tag);
         stands | (opens & (self.rule == AdmissionRule::PeopleIInvite))

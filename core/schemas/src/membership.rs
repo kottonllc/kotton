@@ -377,13 +377,15 @@ pub struct RelayRef {
     /// ([`ReachNote::relays_at`]), and the note that holds it still verifies.
     #[serde(default)]
     pub addresses: crate::address::AddressList,
-    /// The relay's *invited* admission key, when the person is its operator
-    /// and hands it to their contacts
-    /// (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`):
-    /// a contact presents a tag under it at this relay and is admitted under
-    /// *the people I invite*. Every contact of the operator is handed the same
-    /// key, so the tag says *one of them* and never *which*. A secret: the note
-    /// is sealed to each contact and this prints as `<redacted>`.
+    /// The relay's key that opens, carried where the person holds it to hand on:
+    /// as the relay's operator, or as one the operator invited
+    /// (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`;
+    /// kotton-protocol, "A relay's rule tells one who stands from one who opens"). A
+    /// contact presents a tag under it to open a door at this relay, under *the
+    /// people I invite*; it lets its holder open and never stand there, so no key
+    /// that stands is ever on a note. Every holder presents the same key, so the tag
+    /// says *one of them* and never *which*. A secret: the note is sealed to each
+    /// contact and this prints as `<redacted>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admit: Option<AdmitKey>,
 }
