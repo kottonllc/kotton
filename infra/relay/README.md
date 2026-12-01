@@ -48,7 +48,7 @@ container, `environment:` in `docker-compose.yml`.
 | `KOTTON_RELAY_STUN_BIND` | `0.0.0.0:7700` | The STUN responder (UDP); `relay.env` binds it to loopback, since no host has published it |
 | `KOTTON_RELAY_CARRY_TO` | _(empty)_ | Addresses outside the class the relay carries an open to (loopback, a private or shared range and the rest kotton-protocol names), by address and port, comma-separated: how two relays on one machine or one network meet. Empty until named; no ask and no operator's request sets it |
 | `KOTTON_RELAY_CARRY_AT_ONCE` | `64` | How many opens the relay carries outward at once, for those its rule lets stand; an ask past it is answered full |
-| `RUST_LOG`, `NO_COLOR` | `info`, `1` in `relay.env` | The journal's level; plain text in it. Whatever it says, the WebSocket library is held to `debug`: its `trace` writes the request the relay makes when it carries an open outward, which names the far relay's address, and a relay writes down nothing of where it carried |
+| `RUST_LOG`, `NO_COLOR` | `info`, `1` in `relay.env` | The journal's level; plain text in it. The relay's filter passes nothing below `debug` from its WebSocket library, whatever this says, so that nothing the relay writes names where it carried (RFC 0007, "A relay keeps nothing of what it carries outward") |
 
 A relay never carries an open to an address of its own: the address its listener is bound to,
 any address of the machine at its port where it is bound to every address, and each address of

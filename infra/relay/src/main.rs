@@ -62,7 +62,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use clap::Parser;
 use tracing::info;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
 use server::{build_router, AppState};
 
@@ -208,18 +208,13 @@ fn type_at(dir: &std::path::Path, verb: admission::Verb<'_>) -> anyhow::Result<(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Logging — respect RUST_LOG; default to info for this crate. Whatever RUST_LOG says, the
-    // WebSocket library is held to debug: at trace it writes the upgrade request it makes when the
-    // relay carries an open outward, which names the far relay's address, and a relay writes down
-    // nothing of where it carried (kotton-protocol, "A relay keeps nothing of what it carries
-    // outward"; held by the suite's `a_relay_that_carried_wrote_nothing_of_where_it_carried`).
+    // Logging — respect RUST_LOG; default to info for this crate. The relay's filter passes
+    // nothing below debug from its WebSocket library, whatever the operator's filter says, so
+    // that nothing the relay writes names where it carried ([`log_filter`]).
     tracing_subscriber::registry()
-        .with(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kotton_relay=info,tower_http=warn"))
-                .add_directive(WRITES_NOTHING_OF_WHERE.parse().expect("a directive")),
-        )
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("kotton_relay=info,tower_http=warn")),
+        )))
         .init();
 
     let cli = Cli::parse();
@@ -333,12 +328,101 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The log filter's directive that holds the WebSocket library to debug, whatever `RUST_LOG`
-/// asks: its trace level writes the outward upgrade request, which names a far relay's address.
-const WRITES_NOTHING_OF_WHERE: &str = "tungstenite=debug";
+/// The relay's log filter: the operator's (`operator`, from `RUST_LOG` or the relay's default),
+/// and after it a filter of its own that no directive of the operator's reaches. The relay's
+/// filter passes nothing below debug from its WebSocket library, whatever the operator's filter
+/// says, so that nothing the relay writes names where it carried (kotton-protocol, "A relay keeps
+/// nothing of what it carries outward"; held by `log_filter_tests` and the suite's
+/// `a_relay_that_carried_wrote_nothing_of_where_it_carried`). `main` and the in-process run
+/// (`rule_tests::the_relays_state_holds_no_durable_key_after_a_run`) both read under it.
+fn log_filter<S>(operator: EnvFilter) -> impl tracing_subscriber::layer::Filter<S> + Send + Sync + 'static
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::filter::FilterExt as _;
+    operator.and(tracing_subscriber::filter::filter_fn(passes_the_cap))
+}
+
+/// The WebSocket library whose lines the relay's filter holds to debug: its own target and every
+/// module under it.
+const WEBSOCKET_LIBRARY: &str = "tungstenite";
+
+/// Whether a line passes the cap [`log_filter`] sets after the operator's filter: every line but
+/// one below debug whose target is the WebSocket library or a module under it.
+fn passes_the_cap(meta: &tracing::Metadata<'_>) -> bool {
+    let target = meta.target();
+    let library = target
+        .strip_prefix(WEBSOCKET_LIBRARY)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+    !(library && *meta.level() > tracing::Level::DEBUG)
+}
 
 /// What a start prints once its HTTP listener and its STUN socket are bound:
 /// `listening http=<addr> stun=<addr>`, each the address the OS bound.
 fn listening_line(http: SocketAddr, stun: SocketAddr) -> String {
     format!("listening http={http} stun={stun}")
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::Layer as _;
+
+    /// The targets and levels of every event that reached the layer.
+    #[derive(Clone, Default)]
+    struct Reached(Arc<Mutex<Vec<(String, tracing::Level)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reached {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            self.0.lock().unwrap().push((e.metadata().target().to_string(), *e.metadata().level()));
+        }
+    }
+
+    /// **The cap holds whatever `RUST_LOG` says.** Under each spelling an operator could write,
+    /// bare `trace` and directives naming the library and modules under it among them, a trace
+    /// line from `tungstenite::handshake::client` or from the library itself is not passed, and
+    /// its debug line is, as is a trace line of the relay's own where the spelling asks for one.
+    #[test]
+    fn no_rust_log_directive_reaches_below_the_cap() {
+        for spelled in [
+            "trace",
+            "TRACE",
+            "tungstenite=trace",
+            "trace,tungstenite=trace",
+            "tungstenite::handshake=trace",
+            "tungstenite::handshake::client=trace",
+            "tungstenite::handshake::client=TRACE,tungstenite=trace",
+            "kotton_relay=info,tungstenite::handshake::client=trace,tungstenite::protocol=trace",
+            "off,tungstenite::handshake::client=trace",
+            "debug,tungstenite::handshake::client=trace,tungstenite::handshake=trace,tungstenite=trace",
+        ] {
+            let reached = Reached::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(reached.clone().with_filter(super::log_filter(tracing_subscriber::EnvFilter::new(spelled))));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "tungstenite::handshake::client", "a trace line of the library's");
+                tracing::trace!(target: "tungstenite", "a trace line of the library's");
+                tracing::debug!(target: "tungstenite::handshake::client", "a debug line of the library's");
+                tracing::trace!(target: "kotton_relay::carry", "a trace line of the relay's");
+            });
+            let reached = reached.0.lock().unwrap().clone();
+            for (target, level) in &reached {
+                assert!(
+                    !(target.starts_with("tungstenite") && *level == tracing::Level::TRACE),
+                    "under RUST_LOG={spelled}, a trace line of `{target}` was passed"
+                );
+            }
+            assert!(
+                reached.contains(&("tungstenite::handshake::client".to_string(), tracing::Level::DEBUG)),
+                "under RUST_LOG={spelled}, the library's debug line was not passed: {reached:?}"
+            );
+            let relays_trace = reached.contains(&("kotton_relay::carry".to_string(), tracing::Level::TRACE));
+            assert_eq!(
+                relays_trace,
+                spelled.split(',').any(|d| d.eq_ignore_ascii_case("trace")),
+                "under RUST_LOG={spelled}, the relay's own trace line"
+            );
+        }
+    }
 }

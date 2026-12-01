@@ -788,24 +788,30 @@ impl std::io::Write for Written {
     }
 }
 
-/// The relay's log, every line any test of this binary makes it write, at `TRACE`: a subscriber
-/// set once as the process's default, so no line is missed for being written on another thread.
-/// The run below reads it for what it must not hold, so the lines of other tests only widen what
-/// is read.
+/// The relay's log, every line any test of this binary makes it write, under the relay's own
+/// filter ([`crate::log_filter`]) at its most verbose (`trace`): the relay's lines and its
+/// libraries', those written through the `log` facade included, since the subscriber is set as
+/// the process's default with the `log` bridge (`try_init`), so no line is missed for being
+/// written on another thread or through `log`. The run below reads it for what it must not hold,
+/// so the lines of other tests only widen what is read. Being the process's default, it turns
+/// the callsites of every test that runs after it on at `TRACE` and holds their lines in memory.
 fn everything_the_relay_logs() -> Written {
     static LOG: std::sync::OnceLock<Written> = std::sync::OnceLock::new();
     LOG.get_or_init(|| {
         use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
         use tracing_subscriber::Layer as _;
         let written = Written::default();
         let log = written.clone();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(move || log.clone())
-                .with_filter(tracing_subscriber::filter::LevelFilter::TRACE),
-        );
-        tracing::subscriber::set_global_default(subscriber).expect("no other test sets the default");
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || log.clone())
+                    .with_filter(crate::log_filter(tracing_subscriber::EnvFilter::new("trace"))),
+            )
+            .try_init()
+            .expect("no other test sets the default, and the log bridge is installed");
         written
     })
     .clone()
@@ -814,9 +820,11 @@ fn everything_the_relay_logs() -> Written {
 /// **What the relay keeps after a run, over a relay that carried.** Holders stand, contacts open,
 /// the rule is set and rotated, and the relay carries one open to a far relay, which joins. Then:
 /// what it holds in memory is keyed by the labels that stood here and by no other; its state
-/// directory holds its four files and nothing of anyone; and everything it wrote to its log, at the
-/// most verbose level (every test's lines, from the process's own subscriber), holds no label of any handle, of the carried open's door or of its caller,
-/// nor the far relay's key or address. It counts the circuit carried outward as one number.
+/// directory holds its four files and nothing of anyone; and everything it wrote to its log under
+/// its own filter at `trace` (every test's lines, from the process's own subscriber, its
+/// WebSocket library's through the `log` bridge among them, which the run checks it read) holds
+/// no label of any handle, of the carried open's door or of its caller, nor the far relay's key
+/// or address, in any spelling. It counts the circuit carried outward as one number.
 #[tokio::test]
 async fn the_relays_state_holds_no_durable_key_after_a_run() {
     let written = everything_the_relay_logs();
@@ -937,11 +945,26 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     // Everything it wrote: no label, and nothing of the far relay.
     let wrote = String::from_utf8_lossy(&written.0.lock().unwrap()).into_owned();
     assert!(wrote.contains("a holder stands"), "the run's log was read: {} bytes:\n{wrote}", wrote.len());
+    assert!(
+        wrote.lines().any(|l| l.contains("DEBUG") && l.contains("tungstenite")),
+        "the run read no line of the WebSocket library's: {} bytes",
+        wrote.len()
+    );
     let spellings = |k: &[u8; 32]| {
         use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
         let mut prefixed = vec![0xed_u8, 0x01];
         prefixed.extend_from_slice(k);
-        vec![hex_of(k), hex_of(k).to_uppercase(), URL_SAFE_NO_PAD.encode(k), STANDARD_NO_PAD.encode(k), bs58::encode(&prefixed).into_string()]
+        vec![
+            hex_of(k),
+            hex_of(k).to_uppercase(),
+            URL_SAFE_NO_PAD.encode(k),
+            STANDARD_NO_PAD.encode(k),
+            bs58::encode(&prefixed).into_string(),
+            format!("{k:?}"),
+        ]
+    };
+    let montgomery = |k: &[u8; 32]| {
+        ed25519_dalek::VerifyingKey::from_bytes(k).expect("a key on the curve").to_montgomery().to_bytes()
     };
     for (what, k) in [
         ("a handle that stood", h1.label()),
@@ -952,12 +975,16 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         ("the carried open's caller", carried_caller.label()),
         ("the far relay's key", far_state.identity.public()),
     ] {
-        for spelled in spellings(&k) {
-            assert!(!wrote.contains(&spelled), "the relay's log holds {what}, as {spelled}");
+        for (form, k) in [("", k), (", Montgomery form", montgomery(&k))] {
+            for spelled in spellings(&k) {
+                assert!(!wrote.contains(&spelled), "the relay's log holds {what}{form}, as {spelled}");
+            }
         }
     }
-    assert!(!wrote.contains(&far_addr), "the relay's log holds the far relay's address");
-    assert!(!wrote.contains(&format!(":{}", far.port())), "the relay's log holds the far relay's port");
+    let p = far.port();
+    for spelled in [far_addr.clone(), format!(":{p}"), format!("port: {p}"), format!("={p}")] {
+        assert!(!wrote.contains(&spelled), "the relay's log holds the far relay's address, as {spelled}");
+    }
 
     let rule = state.admission.snapshot();
     assert_eq!(rule.rule, AdmissionRule::PeopleIInvite);
