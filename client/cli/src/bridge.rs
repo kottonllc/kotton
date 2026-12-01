@@ -493,4 +493,36 @@ mod tests {
             );
         }
     }
+
+    /// **No verb or help of `kotton` makes or configures a TURN or STUN path.** The dial makes
+    /// no hole punch and no TURN allocation (a relay keeps no address for a label and answers
+    /// none), so no verb stores a TURN or STUN setting and no help offers one. Read from the
+    /// whole command tree: every command's name and aliases, its about and long about, and
+    /// every argument's help, at every depth.
+    #[test]
+    fn no_verb_or_help_names_a_turn_or_stun_path() {
+        fn walk(c: &clap::Command, path: &str, seen: &mut usize) {
+            *seen += 1;
+            let path = format!("{path} {}", c.get_name());
+            for name in names(c) {
+                assert!(!["turn", "stun"].contains(&name.to_lowercase().as_str()), "`{path}` is a TURN or STUN verb");
+            }
+            let mut texts: Vec<String> =
+                [c.get_about(), c.get_long_about()].into_iter().flatten().map(|t| t.to_string()).collect();
+            texts.extend(c.get_arguments().flat_map(|a| [a.get_help(), a.get_long_help()]).flatten().map(|t| t.to_string()));
+            for text in &texts {
+                let words: Vec<&str> = text.split(|ch: char| !ch.is_ascii_alphanumeric()).collect();
+                assert!(
+                    !words.iter().any(|w| *w == "TURN" || w.eq_ignore_ascii_case("stun")) && !text.to_lowercase().contains("turn set"),
+                    "`{path}`'s help names a TURN or STUN path: {text}"
+                );
+            }
+            for sub in c.get_subcommands() {
+                walk(sub, &path, seen);
+            }
+        }
+        let mut seen = 0;
+        walk(&crate::Cli::command(), "", &mut seen);
+        assert!(seen > 50, "the command tree was not read: {seen} commands");
+    }
 }

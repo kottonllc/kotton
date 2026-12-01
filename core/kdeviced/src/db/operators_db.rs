@@ -471,7 +471,7 @@ pub async fn none_names_a_key(pool: &SqlitePool) -> io::Result<Option<String>> {
         "no operator row of this device names an Ed25519 key ({} row{} that nobody can sign as), so nobody can sign \
          in as its operator. With kdeviced stopped, removing system/device.db makes the next start a first run, at \
          which the first key proved to this device becomes its operator. That keeps accounts and their data, which \
-         are not in that file. It also removes what is: this device's own settings (its name, relay, TURN/STUN, \
+         are not in that file. It also removes what is: this device's own settings (its name, relay, \
          gateway flags and peer port), its operators and the keys kept for them, and the record of operator acts \
          and device events",
         dids.len(),
@@ -660,5 +660,34 @@ mod tests {
             assert!(!left.is_empty(), "round {round}: no row that names a key is left ({a:?}, {b:?}, added: {added})");
             assert!(a.is_err() || b.is_err() || left.contains(&cai), "round {round}: both removals succeeded with nobody else to stand");
         }
+    }
+
+    /// **`device_config` keeps no setting for a path the dial does not make**
+    /// (`0006_device_config_keeps_no_path_settings.sql`): a device.db that held the TURN and
+    /// STUN rows from before holds none of them once migrated, and keeps every other row.
+    #[tokio::test]
+    async fn the_migration_drops_the_turn_and_stun_rows_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("system").join("device.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let before = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+            sqlx::query("CREATE TABLE device_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)").execute(&before).await.unwrap();
+            for (k, v) in [
+                ("turn_url", "turn:turn.example:3478"),
+                ("turn_username", "someone"),
+                ("turn_password", "a secret"),
+                ("stun_urls", "stun:stun.example:3478"),
+                ("relay_url", "http://relay.kept:7700"),
+                ("inference.enabled", "true"),
+            ] {
+                sqlx::query("INSERT INTO device_config (key, value) VALUES (?, ?)").bind(k).bind(v).execute(&before).await.unwrap();
+            }
+            before.close().await;
+        }
+        let pool = open(&path).await.unwrap();
+        let mut keys: Vec<String> = sqlx::query_scalar("SELECT key FROM device_config").fetch_all(&pool).await.unwrap();
+        keys.sort();
+        assert_eq!(keys, ["inference.enabled", "relay_url"]);
     }
 }

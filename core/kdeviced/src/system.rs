@@ -1577,7 +1577,7 @@ mod tests {
             for part in [
                 "with kdeviced stopped, removing system/device.db",
                 "keeps accounts and their data, which are not in that file",
-                "this device's own settings (its name, relay, TURN/STUN, gateway flags and peer port)",
+                "this device's own settings (its name, relay, gateway flags and peer port)",
                 "its operators and the keys kept for them",
                 "the record of operator acts and device events",
                 "the next start a first run, at which the first key proved to this device becomes its operator",

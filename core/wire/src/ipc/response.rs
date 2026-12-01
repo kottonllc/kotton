@@ -887,8 +887,6 @@ pub enum UserResponse {
     RendezvousSet,
     /// Current rendezvous configuration and activity.
     RendezvousStatus(crate::rendezvous::RendezvousStatusInfo),
-    /// The TURN URL was saved.
-    TurnSet,
     /// Where the local-network door stands. Answer to `LocalDoor`.
     LocalDoorResult {
         /// `closed`, `10m` or `always` — the one lit answer on this network.
@@ -1600,7 +1598,7 @@ variant_names!(UserResponse {
     PairShowCode, PairAwaitingPeer, PairTransferring, PairFailed, PairConfirmAck, DeviceNameInfo,
     SyncStarted, SyncOutcomeMsg, SyncJobFailed, SyncJobTimeout, SyncConfigured, SyncRuleList,
     SyncRuleRemoved, Mounted, MountList, MountEvicted, SessionList, SessionEnded, RendezvousSet,
-    RendezvousStatus, TurnSet, LocalDoorResult, QuicGatewayStatusResult, AuthorizedClients,
+    RendezvousStatus, LocalDoorResult, QuicGatewayStatusResult, AuthorizedClients,
     DeviceCert, NodeIdentity, WebShellStatusResult, ConfigStatus, RecordInserted, RecordQueryResult,
     RecordDeleted, RecordOpenResult, RecordOpenNotFound, Imported, SchemaList, SchemaRegistered,
     SchemaGetResult, SchemaNotFound, SchemaGrantListResult, SchemaGrantUpdated, SchemaGrantRevoked,

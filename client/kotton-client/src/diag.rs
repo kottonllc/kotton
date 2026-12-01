@@ -207,7 +207,7 @@ impl KottonClient {
 
 // Moved from network.rs: config status is diagnostics, not networking.
 impl KottonClient {
-    /// Return a summary of all device-level config items (relay, TURN, STUN, etc.).
+    /// Return a summary of all device-level config items (the relay, inference).
     pub async fn config_status(&mut self) -> io::Result<Vec<ConfigItem>> {
         match self.client.send(&UserRequest::ConfigStatus).await? {
             UserResponse::ConfigStatus { items } => Ok(items),

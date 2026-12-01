@@ -182,8 +182,6 @@ mod tests {
             url: Some("http://203.0.113.9:7700".into()),
             addresses: list.texts().unwrap(),
             key_held: false,
-            last_push: None,
-            last_lookup: None,
             server_reachable: None,
         };
         let Out::Record(pairs) = status_record(info) else { panic!("relay status is a record") };
@@ -203,8 +201,6 @@ mod tests {
             url: url.map(str::to_string),
             addresses: Vec::new(),
             key_held,
-            last_push: None,
-            last_lookup: None,
             server_reachable: None,
         };
         let key_of = |i| match status_record(i) {

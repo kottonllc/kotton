@@ -1198,8 +1198,8 @@ pub enum UserRequest {
     // -- NAT / rendezvous -----------------------------------------------------
     /// Set (or clear) the rendezvous server URL for this device.
     ///
-    /// `url = None` removes the configured rendezvous server; the device will fall
-    /// back to direct QUIC only and TURN relay if configured.
+    /// `url = None` removes the configured rendezvous server; the device then
+    /// dials only the addresses it already holds.
     RendezvousSet {
         url: Option<String>,
     },
@@ -1221,14 +1221,6 @@ pub enum UserRequest {
     ///
     /// Answered with `ConfigStatus`.
     ConfigStatus,
-
-    /// Set (or clear) the TURN relay URL for this device.
-    ///
-    /// Credentials are passed separately via the OS keychain; this call only
-    /// stores the server endpoint.
-    TurnSet {
-        url: Option<String>,
-    },
 
     // -- Models (RFC-0085 *The model as content*, `DEC-0073`) -----------------
     /// Write the manifest record for weights already sealed into this user's
@@ -3034,7 +3026,6 @@ impl UserRequest {
             | Self::RendezvousSet { .. }
             | Self::RendezvousStatus
             | Self::ConfigStatus
-            | Self::TurnSet { .. }
             | Self::InferenceSet { .. }
             | Self::LocalDoor { .. }
             | Self::QuicGatewaySet { .. }
@@ -3218,7 +3209,6 @@ impl UserRequest {
             Self::SessionEnd { .. } => "SessionEnd",
             Self::RendezvousSet { .. } => "RendezvousSet",
             Self::RendezvousStatus => "RendezvousStatus",
-            Self::TurnSet { .. } => "TurnSet",
             Self::InferenceSet { .. } => "InferenceSet",
             Self::LocalDoor { .. } => "LocalDoor",
             Self::ModelAdd { .. } => "ModelAdd",
@@ -3470,7 +3460,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "TrustAdd",
     "TrustList",
     "TrustRemove",
-    "TurnSet",
     "VaultCapacity",
     "VerifyEventLog",
     "VfsWatch",
@@ -4044,7 +4033,6 @@ impl UserRequest {
             // the phone home. `NetworkStatus` beside it stays Local — it carries
             // ports and binds — and this is the one fact split out of it.
             | Self::ReachStatus { .. }
-            | Self::TurnSet { .. }
             | Self::ConfigStatus { .. }
             | Self::GetAuthorizedClients { .. }
             | Self::RecordInsert { .. }
@@ -4537,6 +4525,57 @@ mod trust_origin_tests {
         let now = UserRequest::SyncDrives { user_id: "alice".into() };
         let bytes = serde_json::to_value(&now).unwrap();
         assert_eq!(bytes, serde_json::json!({ "SyncDrives": { "user_id": "alice" } }));
+    }
+
+    /// The variant names a derived externally tagged enum decodes, read from the enum
+    /// itself: serde's refusal of a name it does not know lists every one it does.
+    fn variants_of<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        let err = match serde_json::from_value::<T>(serde_json::json!({ "~not a verb~": null })) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a name no verb has decoded"),
+        };
+        let (_, listed) = err.split_once("expected one of").unwrap_or_else(|| panic!("no variant list in: {err}"));
+        listed.split('`').skip(1).step_by(2).map(str::to_string).collect()
+    }
+
+    /// The words of a CamelCase name, lowercased: `QuicGatewaySet` is `quic`, `gateway`, `set`.
+    fn words(name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in name.chars() {
+            if c.is_uppercase() || out.is_empty() {
+                out.push(String::new());
+            }
+            out.last_mut().unwrap().extend(c.to_lowercase());
+        }
+        out
+    }
+
+    /// **No request or answer makes or configures a TURN or STUN path.** The dial makes no
+    /// hole punch and no TURN allocation (a relay keeps no address for a label and answers
+    /// none), so no verb stores a TURN or STUN setting for a dial that would not read it.
+    /// Read from the enums' own variant lists, the daemon's request, the remote request and
+    /// the answer, so a verb added under either word fails here by name.
+    #[test]
+    fn no_request_or_answer_names_a_turn_or_stun_path() {
+        for (enum_name, names) in [
+            ("UserRequest", variants_of::<UserRequest>()),
+            ("RemoteRequest", variants_of::<crate::ipc::remote_request::RemoteRequest>()),
+            ("UserResponse", variants_of::<crate::ipc::UserResponse>()),
+        ] {
+            assert!(names.len() > 50, "{enum_name}: the variant list was not read: {names:?}");
+            assert!(names.iter().any(|n| n == "ConfigStatus"), "{enum_name}: the variant list was not read: {names:?}");
+            for name in &names {
+                let w = words(name);
+                assert!(
+                    !w.iter().any(|w| w == "turn" || w == "stun"),
+                    "{enum_name}::{name} names a TURN or STUN path"
+                );
+            }
+        }
+        for old in [serde_json::json!({ "TurnSet": { "url": "turn:turn.example:3478" } }), serde_json::json!({ "TurnSet": { "url": null } })] {
+            assert!(serde_json::from_value::<UserRequest>(old.clone()).is_err(), "{old} still decodes");
+            assert!(serde_json::from_value::<crate::ipc::remote_request::RemoteRequest>(old.clone()).is_err(), "{old} still decodes remotely");
+        }
     }
 
     /// **No request carries plaintext record rows for a peer to merge** (#173).
