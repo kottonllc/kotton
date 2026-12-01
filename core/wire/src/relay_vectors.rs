@@ -83,6 +83,14 @@ fn the_committed_ask_vectors_are_what_is_made() {
         ("answer_far_full", Answer::FarRelays(FarAnswer::Full).encode()),
         ("ask_of_a_kind_not_known", ask_not_known()),
         ("answer_to_an_ask_not_known", Answer::NotAdmitted.encode()),
+        ("carry_tag_input", carry_tag_input(&HASH, Some(&FAR), one_address().as_bytes())),
+        ("carry_tag_input_naming_no_key", carry_tag_input(&HASH, None, one_address().as_bytes())),
+        ("ask_to_be_carried_one_address", carry(Some(FAR), one_address()).encode().expect("carry")),
+        ("ask_to_be_carried_eight_addresses", carry(Some(FAR), eight_addresses()).encode().expect("carry")),
+        ("ask_to_be_carried_naming_no_key", carry(None, one_address()).encode().expect("carry")),
+        ("ask_to_be_carried_with_a_padding_byte_set", padding_set()),
+        ("answer_to_a_padding_byte_set", Answer::NotAdmitted.encode()),
+        ("answer_reached", Answer::Reached(reached()).encode()),
     ];
     let made: Vec<(String, String)> = made
         .into_iter()
@@ -113,6 +121,132 @@ fn the_committed_ask_vectors_are_what_is_made() {
     ] {
         assert_eq!(Answer::decode(&vector(name)), Ok(answer), "{name}");
     }
+    assert!(Carry::decode(&vector("ask_to_be_carried_one_address")) == Ok(carry(Some(FAR), one_address())));
+    assert!(Carry::decode(&vector("ask_to_be_carried_eight_addresses")) == Ok(carry(Some(FAR), eight_addresses())));
+    assert!(Carry::decode(&vector("ask_to_be_carried_naming_no_key")) == Ok(carry(None, one_address())));
+    assert!(Carry::decode(&vector("ask_to_be_carried_with_a_padding_byte_set")).is_err());
+    assert_eq!(Answer::decode(&vector("answer_to_a_padding_byte_set")), Ok(Answer::NotAdmitted));
+    assert_eq!(Answer::decode(&vector("answer_reached")), Ok(Answer::Reached(reached())));
+}
+
+/// The far relay's key named in an ask to be carried: a placeholder for the layout.
+const FAR: [u8; LABEL_LEN] = [0xbb; LABEL_LEN];
+
+/// A far relay's list of one address, `http://203.0.113.7:7700`.
+fn one_address() -> crate::address::AddressList {
+    use crate::address::{Address, AddressList, Host};
+    AddressList::write(&[Address::Relay { tls: false, host: Host::V4([203, 0, 113, 7].into()), port: 7700 }]).expect("a list")
+}
+
+/// A far relay's list of eight addresses, the most a list holds: names `r1.example` to
+/// `r8.example`, each at 443 under TLS, as the one writing orders them.
+fn eight_addresses() -> crate::address::AddressList {
+    use crate::address::{Address, AddressList, Host};
+    let each: Vec<Address> = (1..=8)
+        .map(|n| Address::Relay { tls: true, host: Host::Name(format!("r{n}.example")), port: 443 })
+        .collect();
+    AddressList::write(&each).expect("a list")
+}
+
+/// An ask to be carried: placeholders for the layout, the tag 99…99 under no key.
+fn carry(far: Option<[u8; LABEL_LEN]>, list: crate::address::AddressList) -> Carry {
+    Carry { far, tag: [0x99; ADMISSION_TAG_LEN], list }
+}
+
+/// The ask naming one address, with its last padding byte set to 1.
+fn padding_set() -> Vec<u8> {
+    let mut ask = carry(Some(FAR), one_address()).encode().expect("carry");
+    *ask.last_mut().expect("padding") = 1;
+    ask
+}
+
+/// Reached: the key d1…d1, the hash aa…aa, the fresh value e1…e1.
+fn reached() -> Reached {
+    Reached { key: [0xd1; 32], hash: HASH, fresh: [0xe1; 32] }
+}
+
+#[test]
+fn an_ask_to_be_carried_is_one_length_naming_one_address_and_naming_eight() {
+    let (one, eight, none) = (
+        vector("ask_to_be_carried_one_address"),
+        vector("ask_to_be_carried_eight_addresses"),
+        vector("ask_to_be_carried_naming_no_key"),
+    );
+    assert_eq!(CARRY_LEN, 1 + 32 + 32 + 1 + 8 * (1 + 2 + 512), "the longest list sets the one length");
+    assert_eq!(CARRY_LEN, 4186);
+    for ask in [&one, &eight, &none] {
+        assert_eq!(ask.len(), CARRY_LEN);
+        assert_eq!(ask[0], KIND_CARRY, "an ask begins with its kind");
+    }
+    // The key's place is always there: zeros where the device names none, and no byte of presence.
+    assert_eq!(none[1..33], [0; 32]);
+    assert_eq!(one[1..33], FAR);
+    // The list stands as written after the tag, and every byte after it is zero.
+    let list = one_address();
+    assert_eq!(&one[65..65 + list.as_bytes().len()], list.as_bytes());
+    assert!(one[65 + list.as_bytes().len()..].iter().all(|&b| b == 0));
+    // The tag is over the hash, the key or zeros, and the list as written, and not the padding.
+    let input = vector("carry_tag_input");
+    assert_eq!(input, [CARRY_TAG_DOMAIN, &HASH, &FAR, list.as_bytes()].concat());
+    assert_eq!(vector("carry_tag_input_naming_no_key"), [CARRY_TAG_DOMAIN, &HASH, &[0; 32], list.as_bytes()].concat());
+}
+
+#[test]
+fn an_ask_to_be_carried_out_of_its_one_form_is_refused() {
+    let good = vector("ask_to_be_carried_one_address");
+    let at_list = 65;
+    let mut cases: Vec<(&str, Vec<u8>)> = vec![
+        ("a padding byte set", vector("ask_to_be_carried_with_a_padding_byte_set")),
+        ("one byte short", good[..CARRY_LEN - 1].to_vec()),
+        ("one byte long", [&good[..], &[0]].concat()),
+    ];
+    let mut with = |name, at: usize, b: u8| {
+        let mut s = good.clone();
+        s[at] = b;
+        cases.push((name, s));
+    };
+    with("another kind", 0, KIND_OPEN);
+    with("a list of no address", at_list, 0);
+    with("a list of nine", at_list, 9);
+    with("an address of kind 0", at_list + 1, 0);
+    // The one address made two by its count: the second is zeros, of kind 0.
+    with("a count past what is written", at_list, 2);
+    // A length that runs past the end of the ask.
+    with("a length past the end", at_list + 2, 0xff);
+    for (name, bytes) in cases {
+        assert!(Carry::decode(&bytes).is_err(), "{name} was read");
+    }
+    // Two addresses out of order are no list, written or read.
+    let mut out_of_order = vec![2u8];
+    let eight = eight_addresses();
+    let addrs: Vec<&[u8]> = {
+        let b = eight.as_bytes();
+        let first_len = 3 + usize::from(u16::from_be_bytes([b[2], b[3]]));
+        let second_len = 3 + usize::from(u16::from_be_bytes([b[1 + first_len + 1], b[1 + first_len + 2]]));
+        vec![&b[1..1 + first_len], &b[1 + first_len..1 + first_len + second_len]]
+    };
+    out_of_order.extend_from_slice(addrs[1]);
+    out_of_order.extend_from_slice(addrs[0]);
+    let list = crate::address::AddressList::written(out_of_order);
+    assert!(carry(Some(FAR), list.clone()).encode().is_err(), "a list out of order is written");
+    let mut ask = good.clone();
+    ask[at_list..].fill(0);
+    ask[at_list..at_list + list.as_bytes().len()].copy_from_slice(list.as_bytes());
+    assert!(Carry::decode(&ask).is_err(), "a list out of order is read");
+    // A key named as zeros is how none is written, so it is never named.
+    assert!(carry(Some([0; 32]), one_address()).encode().is_err());
+}
+
+#[test]
+fn reached_is_its_kind_the_key_the_hash_and_the_fresh_value() {
+    let bytes = vector("answer_reached");
+    assert_eq!(bytes.len(), REACHED_LEN);
+    assert_eq!(bytes[0], ANSWER_REACHED);
+    assert_eq!(bytes[1..33], [0xd1; 32]);
+    assert_eq!(bytes[33..65], HASH);
+    assert_eq!(bytes[65..97], [0xe1; 32]);
+    assert!(Answer::decode(&bytes[..REACHED_LEN - 1]).is_err());
+    assert!(Answer::decode(&[&bytes[..], &[0]].concat()).is_err());
 }
 
 /// An ask of the kind no build knows: its kind byte, then the bytes an ask to come would carry.

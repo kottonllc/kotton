@@ -72,7 +72,7 @@ use std::sync::RwLock;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use kotton_wire::relay::{open_tag_input, stand_tag_input};
+use kotton_wire::relay::{carry_tag_input, open_tag_input, stand_tag_input};
 use kotton_wire::rendezvous::{
     AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
 };
@@ -169,6 +169,18 @@ impl RuleState {
             return false;
         };
         self.stands(&stand_tag_input(hash, label), tag)
+    }
+
+    /// Whether this rule lets one who stands here ask, in the channel of `hash`, to be carried to
+    /// the far relay `far` (or none) at the addresses `list` as written, with `tag`: HMAC-SHA256
+    /// over [`carry_tag_input`] under a key the rule lets stand, never the key that opens. A rule
+    /// that is *anyone* reads no tag, so it carries for nobody: it could not tell whom it carried
+    /// for. Every key is read whichever made the tag, as a stand's is.
+    pub fn admits_carry(&self, hash: &[u8; 32], far: Option<&[u8; 32]>, list: &[u8], tag: &[u8; 32]) -> bool {
+        if self.rule == AdmissionRule::Anyone {
+            return false;
+        }
+        self.stands(&carry_tag_input(hash, far, list), tag)
     }
 
     /// Whom this rule admits `caller` as, to open the door `door` in the channel of `hash`, with
@@ -306,6 +318,13 @@ impl Admission {
         } else {
             Err(Refusal::NotAdmitted)
         }
+    }
+
+    /// **The door to be carried.** Whether an ask to be carried, in the channel of `hash`, naming
+    /// `far` and `list` and carrying `tag`, is admitted under the rule held now
+    /// ([`RuleState::admits_carry`]).
+    pub fn admit_carry(&self, hash: &[u8; 32], far: Option<&[u8; 32]>, list: &[u8], tag: &[u8; 32]) -> bool {
+        self.state.read().unwrap().admits_carry(hash, far, list, tag)
     }
 
     /// **The door to open.** Whom an open by `caller` to `door` in the channel of `hash`,

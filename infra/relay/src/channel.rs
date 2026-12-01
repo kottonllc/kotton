@@ -26,8 +26,10 @@
 //!    ([`OpenAsk`]): its seal, opened with the relay's key and the fresh value kept for this
 //!    channel ([`kotton_handshake::seal::unseal`]), then the caller's signature over the channel's
 //!    hash and the door's label, then the rule, which reads a tag over the hash and both labels;
-//!    then the door. Any other kind, or an ask out of its one form, is answered not admitted, in
-//!    the one form. After any answer but one that joins or lets a holder stand, the relay closes.
+//!    then the door. To be carried ([`Carry`]): `crate::carry`, which answers reached or not
+//!    reached and, after reached, passes on one open and the far relay's answer. Any other kind,
+//!    or an ask out of its one form, is answered not admitted, in the one form. After any answer
+//!    but one that joins, lets a holder stand or says reached, the relay closes.
 //!
 //! **An open.** A seal that does not open, a signature that does not verify, a tag the rule
 //! does not read, and an open with no tag at a relay whose rule reads one to a label where no
@@ -94,8 +96,8 @@ use axum::response::Response;
 use futures_util::{Sink, Stream};
 use kotton_handshake::relay::{speaks, version_answer, FreshPrivate, RelayChannel};
 use kotton_wire::relay::{
-    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, KIND_COME, KIND_OPEN,
-    KIND_STAND,
+    open_signing_input, stand_signing_input, Answer, Carry, Come, Coming, Open, OpenAsk, Stand, KIND_CARRY, KIND_COME,
+    KIND_OPEN, KIND_STAND,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -151,7 +153,7 @@ pub async fn channel_handler(State(state): State<SharedState>, ws: WebSocketUpgr
 }
 
 /// One frame's body behind its two-byte length; `None` where the stream ended or failed first.
-async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+pub(crate) async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     let mut len = [0u8; 2];
     r.read_exact(&mut len).await.ok()?;
     let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
@@ -159,7 +161,7 @@ async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     Some(body)
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> bool {
+pub(crate) async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> bool {
     w.write_all(bytes).await.is_ok() && w.flush().await.is_ok()
 }
 
@@ -176,6 +178,8 @@ pub enum Asked {
     Came,
     /// The open was joined to a holder that came, and the circuit was carried.
     Opened,
+    /// An open was carried to a far relay, joined there, and its circuit carried outward.
+    Carried,
 }
 
 /// Answer one connection's channel. Generic over the bytes, so a test can run it over a pipe.
@@ -216,6 +220,7 @@ pub async fn answer<S: Leg + 'static>(mut stream: S, state: SharedState) -> Aske
             Asked::Came
         }
         Run::Open(circuit, coming, rc) => carry_open(stream, rc, circuit, coming, &state).await,
+        Run::Carry(ask, place, rc, version) => crate::carry::carry(stream, rc, version, *ask, place, &state).await,
     }
 }
 
@@ -263,6 +268,9 @@ enum Run {
     Come(tokio::sync::oneshot::Sender<crate::circuit::Coming>, RelayChannel),
     /// An admitted open: its circuit, and where the holder that comes is handed.
     Open(u64, tokio::sync::oneshot::Receiver<crate::circuit::Coming>, RelayChannel),
+    /// An admitted ask to be carried, its place among the carries at once, and the version of the
+    /// channel it was made in.
+    Carry(Box<Carry>, OwnedSemaphorePermit, RelayChannel, u8),
 }
 
 async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unasked: OwnedSemaphorePermit) -> Run {
@@ -310,6 +318,10 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unaske
             Ok((circuit, coming)) => Run::Open(circuit, coming, rc),
             Err(answer) => Run::Closes(answer, rc),
         },
+        Some(&KIND_CARRY) => match carry_at(state, &rc, &ask) {
+            Ok((carry, place)) => Run::Carry(Box::new(carry), place, rc, version[0]),
+            Err(answer) => Run::Closes(answer, rc),
+        },
         // An ask of a kind this relay does not serve, whatever follows its kind.
         _ => Run::Closes(Answer::NotAdmitted, rc),
     }
@@ -329,6 +341,19 @@ pub(crate) async fn take_ask<S: AsyncRead + Unpin>(
     let fresh = rc.take_fresh();
     let ask = rc.channel().open(&body.ok()??).ok()?;
     Some((ask, fresh))
+}
+
+/// An ask to be carried, admitted: in its one form (a list that is a list, padding that is zeros),
+/// its tag one the rule reads under a key that lets its holder stand, and a place free among the
+/// carries at once. Not admitted is given for the first two, in the one form, and nothing is
+/// connected to; full for the third.
+fn carry_at(state: &SharedState, rc: &RelayChannel, ask: &[u8]) -> Result<(Carry, OwnedSemaphorePermit), Answer> {
+    let carry = Carry::decode(ask).map_err(|_| Answer::NotAdmitted)?;
+    if !state.admission.admit_carry(rc.hash(), carry.far.as_ref(), carry.list.as_bytes(), &carry.tag) {
+        return Err(Answer::NotAdmitted);
+    }
+    let place = state.outward.place().ok_or(Answer::Full)?;
+    Ok((carry, place))
 }
 
 /// An open, answered: admitted by the rule ([`admitted_open`]), then the door it names, read

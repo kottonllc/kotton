@@ -166,6 +166,7 @@ async fn serve_bounded(rule: RuleState, unasked: usize) -> (String, Arc<AppState
         identity: crate::identity::RelayKey::in_memory(),
         clock: Default::default(),
         unasked: Unasked::new(unasked),
+        outward: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -392,7 +393,7 @@ async fn an_ask_of_a_kind_not_known_is_answered_not_admitted_and_the_relay_close
         ("kind 0", vec![0]),
         ("an open out of its one form", vec![KIND_OPEN; 40]),
         ("an open of its one length whose seal does not open", vec![KIND_OPEN; OPEN_ASK_LEN]),
-        ("an ask to be carried, not yet built", vec![KIND_CARRY; 40]),
+        ("an ask to be carried out of its one form", vec![KIND_CARRY; 40]),
         ("a stand out of its one form", bad_stand),
         ("a stand signed over another channel", stand_by(&[0; 32], &holder, None).encode().unwrap().to_vec()),
         ("a coming no value was drawn for", Come { value: [0xc1; 32] }.encode().to_vec()),
@@ -843,4 +844,71 @@ fn the_fixed_stand_in_signature_verifies_under_the_fixed_key() {
     assert!(key.verify(super::STAND_IN_MESSAGE, &signature).is_ok(), "the fixed signature does not verify");
     assert_eq!(SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes(), super::STAND_IN_KEY);
     assert!(key.verify(b"another message", &signature).is_err());
+}
+
+/// The key a relay that carries, served by [`serve_carrying`], lets its holder stand under.
+pub(crate) const CARRY_MINE: [u8; 32] = [0x7c; 32];
+
+/// A relay whose rule is *only my devices* under [`CARRY_MINE`], whose operator named `named` as
+/// addresses outside the class it carries to, and which carries `at_once` at once; its address,
+/// its state and its operator.
+pub(crate) async fn serve_carrying(
+    named: Vec<std::net::SocketAddr>,
+    at_once: usize,
+) -> (String, Arc<AppState>, crate::rule_tests::Operator) {
+    let op = crate::rule_tests::Operator::new();
+    let rule = RuleState {
+        rule: AdmissionRule::OnlyMyDevices,
+        mine: Tier { epoch: 1, current: Some(CARRY_MINE), previous: None },
+        ..RuleState::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let state = Arc::new(AppState {
+        admission: Admission::in_memory(&op.hex(), rule),
+        circuits: Circuits::new(),
+        identity: crate::identity::RelayKey::in_memory(),
+        clock: Default::default(),
+        unasked: Default::default(),
+        outward: crate::carry::Outward::new(named, at_once, crate::carry::Own { bound: Some(bound), line: Vec::new() }),
+    });
+    let router = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (bound.to_string(), state, op)
+}
+
+/// Ask the relay at `addr` to carry, naming the far relay `far` (or none) at `addresses`, with a
+/// tag under `key` (or a tag of zeros where none): its answer, within fifteen seconds.
+pub(crate) async fn carry_to(
+    addr: &str,
+    addresses: &[std::net::SocketAddr],
+    far: Option<[u8; 32]>,
+    key: Option<&[u8; 32]>,
+) -> Option<Answer> {
+    use kotton_wire::address::{Address, AddressList, Host};
+    let list = AddressList::write(
+        &addresses
+            .iter()
+            .map(|a| Address::Relay {
+                tls: false,
+                host: match a.ip() {
+                    std::net::IpAddr::V4(v4) => Host::V4(v4),
+                    std::net::IpAddr::V6(v6) => Host::V6(v6),
+                },
+                port: a.port(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("a list");
+    let (mut conn, mut ch) = channel(addr).await;
+    let input = kotton_wire::relay::carry_tag_input(ch.hash(), far.as_ref(), list.as_bytes());
+    let tag = key.map(|k| tag(k, &input)).unwrap_or([0; 32]);
+    let ask = kotton_wire::relay::Carry { far, tag, list }.encode().expect("an ask");
+    tokio::time::timeout(Duration::from_secs(15), ask_on(&mut conn, &mut ch, &ask)).await.ok().flatten()
+}
+
+async fn ask_on(conn: &mut Conn, ch: &mut CallerChannel, bytes: &[u8]) -> Option<Answer> {
+    ask(conn, ch, bytes).await
 }

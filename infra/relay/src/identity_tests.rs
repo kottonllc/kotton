@@ -113,6 +113,7 @@ async fn the_relays_key_signs_nothing() {
         identity: RelayKey::from_bytes([7u8; 32]),
         clock: Default::default(),
         unasked: Default::default(),
+        outward: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -214,6 +215,7 @@ async fn no_route_of_the_relay_reads_a_label_a_signature_or_a_tag_from_a_header(
         identity: RelayKey::from_bytes([7u8; 32]),
         clock: Default::default(),
         unasked: Default::default(),
+        outward: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();

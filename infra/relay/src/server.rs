@@ -54,6 +54,9 @@ pub struct AppState {
     pub clock: crate::auth::Clock,
     /// The places of channels that have not yet made their ask (`crate::channel::MAX_UNASKED`).
     pub unasked: crate::channel::Unasked,
+    /// What the relay's operator set for carrying outward, and the count of circuits carried
+    /// (`crate::carry`).
+    pub outward: crate::carry::Outward,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -151,13 +154,18 @@ async fn metrics_handler(State(state): State<SharedState>) -> impl IntoResponse 
     // other instrument, and the honest form of that question is a gauge.
     let reservations = state.circuits.reservation_count();
     let bridged = state.circuits.bridged_count();
+    // How many circuits have been carried outward: one number, and nothing of where.
+    let carried = state.outward.carried();
     let body = format!(
         "# HELP kotton_relay_reservations Control sockets held right now\n\
          # TYPE kotton_relay_reservations gauge\n\
          kotton_relay_reservations {reservations}\n\
          # HELP kotton_relay_circuits_bridged_total Circuits bridged since start\n\
          # TYPE kotton_relay_circuits_bridged_total counter\n\
-         kotton_relay_circuits_bridged_total {bridged}\n"
+         kotton_relay_circuits_bridged_total {bridged}\n\
+         # HELP kotton_relay_circuits_carried_outward_total Circuits carried outward since start\n\
+         # TYPE kotton_relay_circuits_carried_outward_total counter\n\
+         kotton_relay_circuits_carried_outward_total {carried}\n"
     );
     (
         StatusCode::OK,

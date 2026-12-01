@@ -144,6 +144,65 @@ pub async fn spawn_with_state() -> (Relay, String) {
     (relay, addr)
 }
 
+/// The three keys a narrowed relay's rule reads: *mine* and *invited*, which stand and open, and
+/// the key that opens and nothing else.
+#[derive(Clone, Copy)]
+pub struct RuleKeys {
+    pub mine: [u8; 32],
+    pub invited: [u8; 32],
+    pub opens: [u8; 32],
+}
+
+impl RuleKeys {
+    pub fn new() -> Self {
+        Self { mine: rand::random(), invited: rand::random(), opens: rand::random() }
+    }
+}
+
+/// A relay created as [`spawn_with_state`] creates one, started with `args` beside the suite's
+/// own (its carrying configuration, for one), and given `rule` under `keys` by its operator,
+/// after the suite's first set of *anyone*.
+pub async fn spawn_ruled(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+) -> (Relay, String) {
+    spawn_ruled_at(args, rule, keys, "127.0.0.1:0").await
+}
+
+/// [`spawn_ruled`], listening at `bind`: for a case about the relay's own address, a port chosen
+/// ahead so the relay's configuration can name it.
+pub async fn spawn_ruled_at(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+    bind: &str,
+) -> (Relay, String) {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let state = tempfile::tempdir().expect("a relay state directory");
+    create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
+    let mut command = Command::new(relay_bin());
+    command.arg("--state-dir").arg(state.path()).args(args);
+    command.env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into()));
+    let (child, addr, _) = started(command, bind);
+    serving(state.path(), &addr);
+    give_it_a_rule(&addr, &operator).await;
+    let b64 = |k: &[u8; 32]| Some(URL_SAFE_NO_PAD.encode(k));
+    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+        rule,
+        mine: b64(&keys.mine),
+        invited: b64(&keys.invited),
+        opens: b64(&keys.opens),
+    };
+    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), held_at(&addr).as_ref(), &operator, &set).await {
+        Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
+        other => panic!("the suite's relay was not given its rule: {other:?}"),
+    }
+    (Relay { child: Some(child), state: Some(state) }, addr)
+}
+
 /// `kotton-relay --state-dir <state> create --operator <operator_hex>`, as the
 /// self-host adapter runs it; its last output is the relay's line, returned.
 pub fn create_at(state: &std::path::Path, operator_hex: &str) -> String {

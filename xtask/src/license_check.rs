@@ -1313,8 +1313,7 @@ mod tests {
     }
 
     /// The relay's notices, generated from its lockfile: every row is a package the
-    /// lockfile holds at that version, and a package it holds only as a dev-dependency
-    /// is not there.
+    /// lockfile holds at that version, and the one WebSocket library the relay ships is there.
     #[test]
     fn the_relays_notices_are_its_lockfiles_shipped_closure() {
         let t = notices(&repo(), &RELAY, "test", None).unwrap();
@@ -1331,10 +1330,10 @@ mod tests {
                 f[1]
             );
         }
-        // The relay's integration test dev-depends on tokio-tungstenite 0.21, which the
-        // lockfile holds and nothing the relay ships reaches (it ships 0.24).
-        assert!(lock.contains("name = \"tokio-tungstenite\"\nversion = \"0.21.0\""));
-        assert!(!t.contains("\ntokio-tungstenite\t0.21.0\t"), "a dev-dependency reached the notices");
+        // The relay ships one WebSocket library, the version axum ships, for its route and for
+        // its outward connection alike; the lockfile holds no other.
+        assert!(t.contains("\ntokio-tungstenite\t0.24.0\t"), "the relay's WebSocket library is in its notices");
+        assert!(!lock.contains("name = \"tokio-tungstenite\"\nversion = \"0.21.0\""));
         assert!(t.contains("infra/relay/Cargo.lock  sha256 "));
         assert!(t.contains("kotton-relay"), "Kotton's own crates are named");
     }
