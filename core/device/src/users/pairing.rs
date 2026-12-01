@@ -1026,8 +1026,8 @@ fn adds_instead(posture: Posture) -> String {
 /// A vault's invite as its code names it: where the ceremony
 /// meets and under which words, the key the meeting relay must prove before it
 /// is dialled, the key the vault must prove inside the channel, and the relay's
-/// *invited* admission key when the code carries one — what the dial presents
-/// at a relay whose rule is *the people I invite*, which refuses a stranger.
+/// key that opens when the code carries one — what the dial presents at a
+/// relay whose rule is narrowed, which refuses a stranger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Invited {
     pub(crate) invite: Invite,
@@ -1065,7 +1065,7 @@ fn read_admit_code(code: &str) -> io::Result<AdmitCode> {
         return match Code::parse(code).map_err(io::Error::other)? {
             Code::Invite(code @ InviteCode::Vault { .. }) => {
                 let hint = code.relay_hint();
-                let InviteCode::Vault { key, words, relay_key, relay_addresses, invited } = code else { unreachable!() };
+                let InviteCode::Vault { key, words, relay_key, relay_addresses, opens } = code else { unreachable!() };
                 if hint.is_empty() {
                     return Err(io::Error::other(
                         "this vault's invite names no address its meeting relay is reached at (kind 1), so nothing \
@@ -1077,7 +1077,7 @@ fn read_admit_code(code: &str) -> io::Result<AdmitCode> {
                 relay_addresses,
                 relay_key,
                 vault_key: key,
-                admission: invited.map(kotton_net::rendezvous::AdmissionKey::from_bytes),
+                admission: opens.map(kotton_net::rendezvous::AdmissionKey::from_bytes),
             }))
             }
             Code::Invite(InviteCode::Relay { .. }) => Err(io::Error::other(
@@ -1233,7 +1233,7 @@ pub async fn handle_device_admit(
                 // relay by its own records — the relay it stands at, or a
                 // relay its person operates at the address their credential
                 // names — the key this machine holds there; anywhere else,
-                // the invited key the code carried and nothing of this
+                // the key that opens the code carried and nothing of this
                 // device's — the one choice every dial to an address another
                 // party supplied makes (`RelayKeyring`). An operator taking
                 // their own vault's offer meets it at the relay they operate,
@@ -1601,8 +1601,8 @@ const RELAY_SHOWS_NO_KEY: &str = "the relay this invite would meet at shows no k
 /// one machine: the relay reads a key, and the invite could carry none.
 const CANNOT_CARRY_A_KEY: &str = "this node presents a key at its relay, and holds no key there it may \
      hand on — so an invite minted here would carry no key the relay reads, and its holder would be refused \
-     there. Nothing was minted. An invite to a relay that reads a key is minted where that relay's invited \
-     key is kept: by its operator, or by a vault its operator told it to";
+     there. Nothing was minted. An invite to a relay that reads a key is minted where that relay's key \
+     that opens is kept: by its operator, or by a vault its operator told it to";
 
 /// Why no invite is minted when its handle could not be reserved, in the
 /// words of the cause: a relay that answered and refused this node by its rule
@@ -1640,12 +1640,12 @@ fn not_minted(relay_url: &str, why: &kotton_peer::pairing::InviteNotReserved) ->
 /// itself, so there is no path into it that skipped that check, and it keeps
 /// no refusal of its own to backstop one.
 ///
-/// `offered` is the relay's *invited* key the caller may hand on with this
+/// `offered` is the relay's key that opens the caller may hand on with this
 /// invite — a vault's, told it by its operator with its reach set; a person's
-/// own, held as that relay's operator — read by the caller, which knows whose
-/// keys are whose: another person's on the same machine are never carried. It
-/// rides in the code so the invite also admits its holder's first contact at a
-/// relay whose rule is *the people I invite*.
+/// own, held beside the key they stand there with — read by the caller, which
+/// knows whose keys are whose: another person's on the same machine are never
+/// carried. It rides in the code so the invite also admits its holder's first
+/// contact at a relay whose rule is narrowed, to open and never to stand.
 /// The invite's handle is reserved before the code is handed out, so a relay
 /// that refuses this node refuses the mint, never the person handed it.
 #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1684,7 @@ pub async fn handle_device_invite(
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other(RELAY_SHOWS_NO_KEY))?,
     };
-    // The relay's *invited* key rides in the code when the caller may hand it
+    // The relay's key that opens rides in the code when the caller may hand it
     // on (`offered`). A node that presents a key at its relay and may hand on
     // none (`CANNOT_CARRY_A_KEY`) would mint a code carrying no key the relay
     // reads, so nothing is minted.

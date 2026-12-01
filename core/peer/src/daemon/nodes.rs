@@ -1768,9 +1768,12 @@ pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
             "The relay at {url} refused the key this device presented there as one of the people its operator \
              invites."
         ),
-        (Presented::Held(Tier::LearnedMine), _) => format!(
-            "The relay at {url} refused the key of its operator's own devices, which this device learned from \
-             another of yours."
+        (Presented::Held(Tier::Opens), _) => format!(
+            "The relay at {url} refused the key that opens there, which a vault handed this device."
+        ),
+        (Presented::Held(Tier::Learned), _) => format!(
+            "The relay at {url} refused the key this device stands there with, which it learned from another of \
+             yours."
         ),
         (Presented::Held(Tier::KeptMine), _) => format!(
             "The relay at {url} refused the key this device presented there as its operator, the one your \
@@ -1793,9 +1796,13 @@ pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
             "That key may no longer be the relay's: ask whoever operates it for a new relay invite, and stand there \
              with it (`relay set <invite>`)."
         }
-        (Presented::Held(Tier::LearnedMine), _) => {
+        (Presented::Held(Tier::Opens), _) => {
+            "That key may no longer be the relay's: this device learns the current one from the vault that handed \
+             it, at its next connect to it."
+        }
+        (Presented::Held(Tier::Learned), _) => {
             "That key may no longer be the relay's: this device learns the current one from your device that \
-             operates the relay, at its next connect to it."
+             stands there, at its next connect to it."
         }
         (Presented::Held(Tier::KeptMine), _) => {
             "That happens when the relay was started over without this credential, or when something in front of \
@@ -1998,7 +2005,8 @@ mod refusal_copy {
             Presented::Nothing,
             Presented::Handed,
             Presented::Held(Tier::Invited),
-            Presented::Held(Tier::LearnedMine),
+            Presented::Held(Tier::Learned),
+            Presented::Held(Tier::Opens),
             Presented::Held(Tier::KeptMine),
         ] {
             for meeting in [FirstContact::VaultInvite, FirstContact::SpokenCode] {

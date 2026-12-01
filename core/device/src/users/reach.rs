@@ -169,12 +169,14 @@ pub fn relays_to_list(
 /// Each carries the key its relay proved when this device learned it, where one
 /// was shown.
 ///
-/// A relay this person operates carries its *invited* key: the note is sealed to each contact, and a contact holding it is admitted
-/// there under *the people I invite*. A relay this person is merely invited to
-/// carries none — the keyring offers a key on only as its operator — so a
-/// contact of a contact is never invited. Read for `user_id` alone: another
-/// person on this machine who runs a relay offers nothing on this one's note. A rotation changes the key, so the
-/// note differs and is signed again and handed to every contact.
+/// A relay this person operates, or was invited to, carries its key that opens
+/// and no key that stands (kotton-protocol, "A relay's rule tells one who stands
+/// from one who opens"): the note is sealed to each contact, and a contact
+/// holding it opens a door there under a narrowed rule and never stands there,
+/// so a contact, and a contact of a contact, is never invited. Read for
+/// `user_id` alone: another person on this machine who runs a relay offers
+/// nothing on this one's note. A rotation changes the key, so the note differs
+/// and is signed again and handed to every contact.
 pub fn relays_held(runtime: &DeviceRuntime, user_id: &str, now: u64) -> Vec<RelayRef> {
     let nat = runtime.reachability().nat();
     let keys = runtime.reachability().relay_keys();
@@ -753,6 +755,46 @@ mod tests {
         assert_eq!(listed(&note), [at("https://relay.one", 1)].into());
         let (again, signed) = current_note(&desktop, &store, USER, now + 600).await.unwrap();
         assert!(!signed && again.version == note.version);
+    }
+
+    /// **A reach note hands the key that opens and no key that stands**, read over the
+    /// note's bytes as the person's store keeps them and as each contact is handed them.
+    /// The device holds its relay's keys as that relay's operator (*mine*, and the key
+    /// that opens), and then as a person invited there (*invited*, and the key that
+    /// opens): either way the note's bytes hold the key that opens, as the note writes
+    /// it, and no spelling of *mine* or *invited* — its 32 bytes, their hex in either
+    /// case, or their base64url — anywhere in them.
+    #[tokio::test]
+    async fn a_reach_note_hands_the_key_that_opens_and_no_key_that_stands() {
+        use kotton_net::rendezvous::AdmissionKey;
+        let identity = SigningKey::from_bytes(&[9u8; 32]);
+        let relay = [1u8; 32];
+        let (mine, invited, opens) =
+            (AdmissionKey::from_bytes([0x5a; 32]), AdmissionKey::from_bytes([0xc3; 32]), AdmissionKey::from_bytes([0x7e; 32]));
+        let spellings = |k: &AdmissionKey| {
+            let raw = k.to_bytes();
+            vec![raw.to_vec(), hex::encode(raw).into_bytes(), hex::encode_upper(raw).into_bytes(), k.to_text().into_bytes()]
+        };
+        let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        for held_as in ["the operator", "one invited"] {
+            let dir = tempfile::tempdir().unwrap();
+            let device = device_of(dir.path(), &identity, on("https://relay.one", 1)).await;
+            let keys = device.reachability().relay_keys();
+            match held_as {
+                "the operator" => keys.hold_as_operator(USER, &relay, None, mine.clone(), Some(opens.clone())),
+                _ => keys.hold_invited(USER, &relay, invited.clone(), Some(opens.clone())),
+            }
+            let store = Synced::default();
+            store.write_member(&member(&device, "desktop", Some(Posture::Full))).await.unwrap();
+            let (note, _) = current_note(&device, &store, USER, 1_900_000_000).await.unwrap();
+            let bytes = serde_json::to_vec(&note).unwrap();
+            assert!(holds(&bytes, opens.to_text().as_bytes()), "{held_as}: the note does not hand the key that opens");
+            for (which, k) in [("mine", &mine), ("invited", &invited)] {
+                for spelling in spellings(k) {
+                    assert!(!holds(&bytes, &spelling), "{held_as}: the note's bytes hold {which}, a key that stands");
+                }
+            }
+        }
     }
 
     /// Two full devices of the person, on two relays, sharing one store with

@@ -650,6 +650,7 @@ async fn narrowed(mine: &AdmissionKey) -> (crate::common::relay::Relay, String) 
         rule: kotton_wire::rendezvous::AdmissionRule::OnlyMyDevices,
         mine: Some(mine.to_text()),
         invited: None,
+        opens: None,
     };
     match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &operator, &set).await {
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
@@ -665,6 +666,17 @@ async fn stand_with(addr: &str, label: &SigningKey, key: &AdmissionKey) -> Holde
     send_ask(&mut s, &mut ch, &ask).await;
     assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Stands), "the holder stands");
     Holder { s, ch }
+}
+
+/// Whether the relay at `addr` admits an open by a caller of its own, with a tag under `key`
+/// where given, to a door nobody holds: answered anything but not admitted. Made at the device's
+/// one site.
+pub(crate) async fn an_open_is_admitted(addr: &str, key: Option<&AdmissionKey>) -> bool {
+    let (mut s, mut ch) = channel(addr).await;
+    let (door, caller) = (random_key(), random_key());
+    let ask = open_ask(&ch, &door.verifying_key().to_bytes(), &caller, key).unwrap();
+    send_ask(&mut s, &mut ch, &ask).await;
+    answer(&mut s, &mut ch).await != Some(Answer::NotAdmitted)
 }
 
 /// `open`, sealed to the relay of `ch`, as the ask it is made in.

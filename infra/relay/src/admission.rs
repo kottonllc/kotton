@@ -11,15 +11,35 @@
 //! the timestamp its handle signed, and the relay learns that the caller holds the
 //! key and nothing else.
 //!
-//! **Two keys, and the rule is which of them it reads.** *Mine* is held by the
-//! operators' own devices; *invited* by the people an operator invites (their
-//! contacts, and the tenants of their vault). *Only my devices* reads *mine*;
-//! *the people I invite* reads either; *anyone* reads no tag. Narrowing the rule is
-//! therefore immediate — the invited key stops being read, at the door and for
-//! every reservation already held, which a set asks again and drops if the new
-//! rule refuses it — and removing one
-//! person is rotating the key they held, with the one before it accepted until the
-//! next rotation.
+//! **The rule tells one who stands from one who opens.** To stand is to hold a
+//! reservation here; to open is to open a door someone who stands here holds.
+//! Three keys, and the rule is which of them it reads for each:
+//!
+//! - *mine*, held by the operators' own devices: it lets its holder stand and open;
+//! - *invited*, held by the people an operator invites: it lets its holder stand and
+//!   open, under *the people I invite* alone;
+//! - `opens`, the key that opens, which the invited are handed beside *invited* to
+//!   pass on, a reach note hands a contact and a vault hands a tenant: it lets its
+//!   holder open, under *the people I invite*, and nothing else.
+//!
+//! *Only my devices* reads *mine* alone, to stand and to open, as it did before
+//! there was a key that opens: only the operator's own devices use the relay.
+//! *The people I invite* lets *mine* or *invited* stand, and an open is let by
+//! either or by the key that opens. *Anyone* reads no tag, so it cannot tell one
+//! who stands from a stranger.
+//! The address exchange's header door (`/push`, `/lookup`) reads the keys that
+//! stand. Narrowing the rule is immediate — the invited key stops being read, at
+//! the door and for every reservation already held, which a set asks again and
+//! drops if the new rule refuses it — and removing one person is rotating the key
+//! they held, with the one before it accepted until the next rotation. Each key
+//! says one of those who hold it and never which.
+//!
+//! **Choices taken here.** The key that opens is read under *the people I invite*
+//! alone: *only my devices* stays what it was, so narrowing to it still refuses
+//! every contact and tenant. A rule may be set with no key that opens: then only a
+//! key that stands opens. A rule kept before this key was read has none, and reads
+//! as such until its next set. A set whose key that opens is a key that stands
+//! here, current or the one before, is refused.
 //!
 //! **Who sets it.** An operator: the key the relay was created for
 //! (`kotton-relay create`, RFC-0084 V18), and any added at the relay's own
@@ -30,9 +50,11 @@
 //! requests of `POST /operator` and nothing else: its header scheme is read on
 //! that route only, so it admits no one as a device on any other.
 //!
-//! **What it keeps.** The rule, the keys, how many times each rotated, and the
-//! timestamp of the last set — `rule.json` — and the operators' public keys —
-//! `operators`. No handle, no device key, no person's identity, no tenant's name.
+//! **What it keeps.** The rule, the three keys, how many times each rotated, and
+//! the timestamp of the last set — `rule.json`, whose fields are `rule`, `mine`,
+//! `invited`, `opens` and `last_set`, each key's `epoch`, `current` and
+//! `previous` — and the operators' public keys — `operators`. No handle, no
+//! device key, no person's identity, no tenant's name.
 //! A relay that cannot reach its operator keeps the last rule it was given, across
 //! a restart.
 
@@ -91,8 +113,15 @@ impl Tier {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleState {
     pub rule: AdmissionRule,
+    /// The key the operator's own devices hold: it stands and opens.
     pub mine: Tier,
+    /// The key the people the operator invites hold: it stands and opens under
+    /// *the people I invite*.
     pub invited: Tier,
+    /// The key that opens and nothing else. Absent from a rule kept before it
+    /// was read, which reads as none set.
+    #[serde(default)]
+    pub opens: Tier,
     /// The timestamp of the last set an operator made. A set must be newer, so a
     /// set captured on the wire cannot be replayed to roll a rotation back.
     pub last_set: i64,
@@ -111,6 +140,7 @@ impl Default for RuleState {
             rule: AdmissionRule::OnlyMyDevices,
             mine: Tier::default(),
             invited: Tier::default(),
+            opens: Tier::default(),
             last_set: 0,
         }
     }
@@ -118,9 +148,8 @@ impl Default for RuleState {
 
 impl RuleState {
     /// Whether this rule admits a handle whose `fingerprint` signed `ts` and
-    /// which carried `tag` (base64url). The door, as a function of the rule: the
-    /// same answer at an upgrade and, for what is already held, when the rule
-    /// changes.
+    /// which carried `tag` (base64url), at the address exchange's header door:
+    /// a key that stands, and never the key that opens alone.
     pub fn admits(&self, fingerprint: &str, ts: i64, tag: Option<&str>) -> bool {
         if self.rule == AdmissionRule::Anyone {
             return true;
@@ -128,13 +157,14 @@ impl RuleState {
         let Some(tag) = tag.and_then(|t| URL_SAFE_NO_PAD.decode(t).ok()) else {
             return false;
         };
-        self.reads(&admission_tag_input(fingerprint, ts), &tag)
+        self.stands(&admission_tag_input(fingerprint, ts), &tag)
     }
 
     /// Whether this rule lets the holder of `label` stand, in the channel of `hash`, with
     /// `tag`: HMAC-SHA256 over [`stand_tag_input`] of the hash and the label, under a key the
-    /// rule reads. Asked when a stand is read and, for what is held, when the rule changes.
-    /// No time enters it: what it is made over is the channel's hash.
+    /// rule lets stand — never the key that opens. Asked when a stand is read and, for what
+    /// is held, when the rule changes. No time enters it: what it is made over is the
+    /// channel's hash.
     pub fn admits_stand(&self, hash: &[u8; 32], label: &[u8; 32], tag: Option<&[u8; 32]>) -> bool {
         if self.rule == AdmissionRule::Anyone {
             return true;
@@ -142,12 +172,12 @@ impl RuleState {
         let Some(tag) = tag else {
             return false;
         };
-        self.reads(&stand_tag_input(hash, label), tag)
+        self.stands(&stand_tag_input(hash, label), tag)
     }
 
     /// Whether this rule lets `caller` open the door `door`, in the channel of `hash`, with
     /// `tag`: HMAC-SHA256 over [`open_tag_input`] of the hash and both labels, under a key the
-    /// rule reads. No time enters it.
+    /// rule lets stand or, under *the people I invite*, the key that opens. No time enters it.
     pub fn admits_open(&self, hash: &[u8; 32], caller: &[u8; 32], door: &[u8; 32], tag: Option<&[u8; 32]>) -> bool {
         if self.rule == AdmissionRule::Anyone {
             return true;
@@ -155,15 +185,22 @@ impl RuleState {
         let Some(tag) = tag else {
             return false;
         };
-        self.reads(&open_tag_input(hash, caller, door), tag)
+        let input = open_tag_input(hash, caller, door);
+        // Both read, whichever made the tag, so the time does not say which key it was.
+        let stands = self.stands(&input, tag);
+        let opens = self.opens.admits(&input, tag);
+        stands | (opens & (self.rule == AdmissionRule::PeopleIInvite))
     }
 
-    /// Whether a key the rule reads made `tag` over `input`, compared in constant time.
-    fn reads(&self, input: &[u8], tag: &[u8]) -> bool {
+    /// Whether a key the rule lets stand made `tag` over `input`, compared in constant time:
+    /// *mine*, and under *the people I invite* *invited*. Never the key that opens.
+    fn stands(&self, input: &[u8], tag: &[u8]) -> bool {
         match self.rule {
             AdmissionRule::OnlyMyDevices => self.mine.admits(input, tag),
             AdmissionRule::PeopleIInvite => {
-                self.mine.admits(input, tag) || self.invited.admits(input, tag)
+                let mine = self.mine.admits(input, tag);
+                let invited = self.invited.admits(input, tag);
+                mine | invited
             }
             AdmissionRule::Anyone => true,
         }
@@ -339,7 +376,8 @@ impl Admission {
                 rule,
                 mine,
                 invited,
-            } => match self.set_rule(*rule, mine.as_deref(), invited.as_deref(), ts, on_set) {
+                opens,
+            } => match self.set_rule(*rule, [mine.as_deref(), invited.as_deref(), opens.as_deref()], ts, on_set) {
                 Ok(r) => r,
                 Err(reason) => RelayOperatorResponse::Refused { reason },
             },
@@ -348,23 +386,30 @@ impl Admission {
 
     fn read_rule(&self) -> RelayOperatorResponse {
         let s = self.state.read().unwrap();
+        Self::rule_of(&s)
+    }
+
+    /// The answer that says `s`: the rule, and each key's count, never a key.
+    fn rule_of(s: &RuleState) -> RelayOperatorResponse {
         RelayOperatorResponse::Rule {
             rule: s.rule,
             mine_epoch: s.mine.epoch,
             invited_epoch: s.invited.epoch,
+            opens_epoch: s.opens.epoch,
         }
     }
 
+    /// Set `rule`, rotating each of `[mine, invited, opens]` that is named.
     fn set_rule(
         &self,
         rule: AdmissionRule,
-        mine: Option<&str>,
-        invited: Option<&str>,
+        [mine, invited, opens]: [Option<&str>; 3],
         ts: i64,
         on_set: impl FnOnce(&RuleState),
     ) -> Result<RelayOperatorResponse, String> {
         let mine = mine.map(parse_key).transpose()?;
         let invited = invited.map(parse_key).transpose()?;
+        let opens = opens.map(parse_key).transpose()?;
 
         let mut guard = self.state.write().unwrap();
         if ts <= guard.last_set {
@@ -377,6 +422,9 @@ impl Admission {
         if let Some(k) = invited {
             next.invited.rotate(k);
         }
+        if let Some(k) = opens {
+            next.opens.rotate(k);
+        }
         next.rule = rule;
         next.last_set = ts;
 
@@ -388,6 +436,16 @@ impl Admission {
         );
         if needs_mine && next.mine.current.is_none() {
             return Err("this rule reads the key your devices hold, and none has been set".into());
+        }
+        // The key that opens lets its holder open and nothing else, so it is never a key
+        // that stands here, current or the one before.
+        let standing: Vec<[u8; 32]> = [&next.mine, &next.invited]
+            .into_iter()
+            .flat_map(|t| [t.current, t.previous])
+            .flatten()
+            .collect();
+        if [next.opens.current, next.opens.previous].into_iter().flatten().any(|k| standing.contains(&k)) {
+            return Err("the key that opens is a key that lets its holder stand here, so it is refused".into());
         }
         if rule == AdmissionRule::PeopleIInvite && next.invited.current.is_none() {
             return Err(
@@ -406,11 +464,7 @@ impl Admission {
         }
         *guard = next;
         on_set(&guard);
-        Ok(RelayOperatorResponse::Rule {
-            rule: guard.rule,
-            mine_epoch: guard.mine.epoch,
-            invited_epoch: guard.invited.epoch,
-        })
+        Ok(Self::rule_of(&guard))
     }
 }
 

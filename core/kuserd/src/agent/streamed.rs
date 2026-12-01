@@ -324,9 +324,9 @@ fn opening<'a>(
                     message: super::NO_RELAY_FOR_AN_INVITE.to_string(),
                 }));
             }
-            // The relay's invited key, carried only when this person holds it
-            // as that relay's operator: another person's keys on this machine
-            // are never handed on.
+            // The relay's key that opens, carried only when this person holds it
+            // to offer on, beside a key that stands there: another person's keys
+            // on this machine are never handed on, and no key that stands is.
             let offered = kotton_peer::relay_keys::relay_id(
                 ctx.runtime.reachability().nat().relay_key.as_deref(),
             )

@@ -719,8 +719,9 @@ async fn a_persons_new_relay_reaches_their_contact_without_pairing_again() {
 ///
 /// Alice runs a host, and she and Bob are both on its relay. They pair while it
 /// admits anyone. Alice's desktop then narrows it to *the people I invite*:
-/// the invited key rides in her reach note, re-signed because it changed and
-/// sealed to Bob over the relationship they already have. Bob holds no key of
+/// the relay's key that opens, and no key that stands, rides in her reach note,
+/// re-signed because it changed and sealed to Bob over the relationship they
+/// already have. Bob holds no key of
 /// his own for the relay; the one his delivery presents is the one her note
 /// handed him, and his message reaches her. A stranger is refused. And the key
 /// is what admitted him: narrowed again to *only my devices*, Bob's next
@@ -802,9 +803,9 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite() {
 /// she minted, the *invited* key it carried. Carol stands at the same relay by
 /// its address alone and holds no key: her dial to Alice's code is refused at
 /// the relay, and spends nothing — Bob joins the same code after her, and the
-/// two are paired. Nobody pairs Carol. And Bob, who holds the invited key as an
-/// invitee, mints no vault-style invite from his device: it could carry no key
-/// the relay reads.
+/// two are paired. Nobody pairs Carol. And Bob, invited, holds the relay's key
+/// that opens beside *invited* to pass on: an invite minted on his device
+/// carries that key, and no key that stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_pair_on_a_spoken_code_at_a_narrowed_relay_and_a_stranger_is_refused() {
     use kotton_wire::ipc::OperatorVerb;
@@ -828,13 +829,26 @@ async fn two_people_pair_on_a_spoken_code_at_a_narrowed_relay_and_a_stranger_is_
     let (bob_did, _) = b.client.create_user("bob", TEST_PASSPHRASE).await.expect("bob");
     b.client.relay_stand("bob", &invite).await.expect("bob stands at alice's relay by her invite");
     assert!(b.runtime.reachability().present_at_own_relay().is_some(), "bob presents the invited key there");
-    // Bob holds that key as an invitee, and may hand it to nobody: an invite
-    // minted on his device would carry no key the relay reads, so none is.
+    // Bob holds the key that opens to pass on: an invite minted on his device
+    // carries it, and neither key that stands.
+    let (invited, opens) = match kotton_wire::line::InviteCode::parse(&invite).expect("a relay's invite") {
+        kotton_wire::line::InviteCode::Relay { invited, opens, .. } => (invited, opens),
+        other => panic!("not a relay's invite: {other:?}"),
+    };
     let mut frames = b.client.device_invite_stream("bob", 60, None).await.expect("bob's daemon answers");
     match frames.recv().await {
-        Some(UserResponse::Error { message }) => assert!(message.contains("holds no key there it may hand on"), "{message}"),
-        other => panic!("an invitee minted an invite to a relay that reads a key: {other:?}"),
+        Some(UserResponse::PairAdvertising { code, .. }) => {
+            match kotton_wire::line::InviteCode::parse(code.expose()).expect("a vault-style invite") {
+                kotton_wire::line::InviteCode::Vault { opens: carried, .. } => {
+                    assert_eq!(carried, Some(opens), "bob's invite does not carry the key that opens");
+                    assert_ne!(carried, Some(invited), "bob's invite carries the invited key, which stands");
+                }
+                other => panic!("not a vault-style invite: {other:?}"),
+            }
+        }
+        other => panic!("an invited person minted no invite carrying the key that opens: {other:?}"),
     }
+    drop(frames);
 
     // Carol stands there by its address alone, and holds no key.
     let mut c = common::relay::env_on(&bx.relay_addr).await;

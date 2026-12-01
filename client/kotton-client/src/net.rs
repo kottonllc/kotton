@@ -119,7 +119,8 @@ impl KottonClient {
 
     /// Stand this device at the relay `code` names, held to the key it names —
     /// a relay's line (what an invite's admit offers) or a relay's invite, whose
-    /// invited key `user_id` then keeps sealed and presents there
+    /// invited key `user_id` then keeps sealed and presents there, with the key
+    /// that opens it carries beside it to hand on
     /// (`UserRequest::RelayStand`). Nothing changes unless the relay proves the
     /// code's key.
     pub async fn relay_stand(&mut self, user_id: &str, code: &str) -> io::Result<()> {

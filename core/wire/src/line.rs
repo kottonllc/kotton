@@ -5,8 +5,8 @@
 //! ```text
 //! kotton-instance:relay:<its public key, 64 hex>@<its addresses>
 //! kotton-instance:vault:<its public key, 64 hex>[:<the relay it stands at's key>:<that relay's addresses>]@<its own addresses>
-//! kotton-invite:relay:<the relay's key>:<its invited admission key>@<the relay's addresses>
-//! kotton-invite:vault:<the vault's key>:<three-spoken-words>:<its meeting relay's key>[:<that relay's invited admission key>]@<that relay's addresses>
+//! kotton-invite:relay:<the relay's key>:<its invited admission key>:<its key that opens>@<the relay's addresses>
+//! kotton-invite:vault:<the vault's key>:<three-spoken-words>:<its meeting relay's key>[:<that relay's key that opens>]@<that relay's addresses>
 //! ```
 //!
 //! Every code says, in its first word, what its holder becomes: nothing (an
@@ -31,13 +31,16 @@
 //!
 //! **An invite is a bearer at member level** (RFC-0084, *The invite is not
 //! changed here*). A relay's carries the *invited* admission key its operator's
-//! rule reads; a vault's carries the three words its ceremony meets under
+//! rule reads, which lets the invited stand and open there, and with it the
+//! relay's key that opens, which lets its holder open and nothing else, for the
+//! invited to pass on (kotton-protocol, "A relay's rule tells one who stands from
+//! one who opens"). A vault's carries the three words its ceremony meets under
 //! (DEC-0068), the vault's key the admitting device pins, and its meeting
 //! relay's key, which the admitting device holds the relay to before it dials;
-//! and, when the vault holds one, that relay's *invited* admission key, which the
-//! admitting device presents on the ceremony's one dial — so the invite that
-//! admits a person to the vault also admits their first contact at a relay whose
-//! rule is *the people I invite*
+//! and, when the vault holds one, that relay's key that opens, and no key that
+//! stands, which the admitting device presents on the ceremony's one dial — so
+//! the invite that admits a person to the vault also admits their first contact
+//! at a relay whose rule is narrowed
 //! (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
 //! The six digits stay the standing check on a vault's ceremony.
 //!
@@ -78,14 +81,17 @@ pub struct InstanceLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InviteCode {
     /// A relay's: stand there holding the key its rule reads for the people
-    /// its operator invites.
+    /// its operator invites, and hand on the key that opens.
     Relay {
         /// The relay's key.
         key: [u8; 32],
         /// Where the relay is reached: its list of addresses, as written.
         addresses: AddressList,
-        /// The *invited* admission key, 32 bytes.
+        /// The *invited* admission key, 32 bytes: it lets the invited stand and open.
         invited: [u8; 32],
+        /// The relay's key that opens, 32 bytes: it lets its holder open and nothing
+        /// else, and is what the invited hand on in their reach note.
+        opens: [u8; 32],
     },
     /// A vault's: meet it at its relay under three words, and keep your things
     /// there.
@@ -98,11 +104,11 @@ pub enum InviteCode {
         relay_key: [u8; 32],
         /// Where that relay is reached: its list of addresses, as written.
         relay_addresses: AddressList,
-        /// That relay's *invited* admission key, 32 bytes, when the vault
-        /// minting the invite holds one to hand on: what the admitting device
-        /// presents on the ceremony's dial. Absent when the vault holds none —
-        /// a relay that reads no key, or a vault told none.
-        invited: Option<[u8; 32]>,
+        /// That relay's key that opens, 32 bytes, when the vault minting the
+        /// invite holds one to hand on: what the admitting device presents on the
+        /// ceremony's dial. Never a key that stands. Absent when the vault holds
+        /// none — a relay that reads no key, or a vault told none.
+        opens: Option<[u8; 32]>,
     },
 }
 
@@ -125,15 +131,18 @@ impl Code {
                     .collect(),
                 l.addresses.as_ref().map(AddressList::to_hex).unwrap_or_default(),
             ),
-            Code::Invite(InviteCode::Relay { key, addresses, invited }) => {
-                (INVITE_PREFIX, OperatedService::Relay, vec![hex::encode(key), hex::encode(invited)], addresses.to_hex())
-            }
-            Code::Invite(InviteCode::Vault { key, words, relay_key, relay_addresses, invited }) => (
+            Code::Invite(InviteCode::Relay { key, addresses, invited, opens }) => (
+                INVITE_PREFIX,
+                OperatedService::Relay,
+                vec![hex::encode(key), hex::encode(invited), hex::encode(opens)],
+                addresses.to_hex(),
+            ),
+            Code::Invite(InviteCode::Vault { key, words, relay_key, relay_addresses, opens }) => (
                 INVITE_PREFIX,
                 OperatedService::Vault,
                 [hex::encode(key), words.clone(), hex::encode(relay_key)]
                     .into_iter()
-                    .chain(invited.map(hex::encode))
+                    .chain(opens.map(hex::encode))
                     .collect::<Vec<_>>(),
                 relay_addresses.to_hex(),
             ),
@@ -177,12 +186,13 @@ impl Code {
                 Ok(Code::Line(InstanceLine { kind, addresses, key, relay }))
             }
             (Some(LINE_PREFIX), ..) => Err(not()),
-            (Some(INVITE_PREFIX), OperatedService::Relay, [key, invited]) => Ok(Code::Invite(InviteCode::Relay {
+            (Some(INVITE_PREFIX), OperatedService::Relay, [key, invited, opens]) => Ok(Code::Invite(InviteCode::Relay {
                 key: key32(key).ok_or_else(|| cut("a relay's key"))?,
                 addresses: list(at, "the relay's addresses")?,
                 invited: key32(invited).ok_or_else(|| cut("an invite's admission key"))?,
+                opens: key32(opens).ok_or_else(|| cut("an invite's key that opens"))?,
             })),
-            (Some(INVITE_PREFIX), OperatedService::Vault, [key, words, relay_key, invited @ ..]) if invited.len() <= 1 => {
+            (Some(INVITE_PREFIX), OperatedService::Vault, [key, words, relay_key, opens @ ..]) if opens.len() <= 1 => {
                 let key = key32(key).ok_or_else(|| cut("a vault's key"))?;
                 if !spoken(words) {
                     return Err(format!(
@@ -194,8 +204,8 @@ impl Code {
                     words: (*words).to_string(),
                     relay_key: key32(relay_key).ok_or_else(|| cut("the meeting relay's key"))?,
                     relay_addresses: list(at, "the meeting relay's addresses")?,
-                    invited: match invited {
-                        [invited] => Some(key32(invited).ok_or_else(|| cut("an invite's admission key"))?),
+                    opens: match opens {
+                        [opens] => Some(key32(opens).ok_or_else(|| cut("an invite's key that opens"))?),
                         _ => None,
                     },
                 }))
@@ -417,7 +427,7 @@ mod tests {
         for bad in ["00", "0201000800011e14cb00710901000800011e14cb007109", "0101000800010000cb007109", "zz", "010"] {
             let text = format!("kotton-instance:relay:{key}@{bad}");
             assert!(InstanceLine::parse(&text).is_err(), "{text}");
-            let invite = format!("kotton-invite:relay:{key}:{}@{bad}", "01".repeat(32));
+            let invite = format!("kotton-invite:relay:{key}:{}:{}@{bad}", "01".repeat(32), "02".repeat(32));
             assert!(InviteCode::parse(&invite).is_err(), "{invite}");
         }
         let kept = "0201000800011e14cb007109090003010203";
@@ -454,15 +464,30 @@ mod tests {
     /// **The golden invites, one of each kind, beside the line** — the same
     /// printer writes them and the same parser reads them back field for field
     /// (`TASK-an-invite-is-the-codes-other-clause-and-its-relay-is-offered`,
-    /// Done-when (1)). A relay's carries its key, its addresses and its *invited*
-    /// admission key; a vault's its key, its words, and its meeting relay's key and
-    /// addresses.
+    /// Done-when (1)). A relay's carries its key, its addresses, its *invited*
+    /// admission key and its key that opens; a vault's its key, its words, and its
+    /// meeting relay's key and addresses.
+    ///
+    /// The relay's invite is held to a literal written out by hand from the grammar
+    /// in the module doc, not by this printer: its key (`ab`…), the invited key (`01`…),
+    /// the key that opens (`02`…), each 64 hex and `:`-joined, then `@` and the list.
     #[test]
     fn an_invite_is_the_codes_other_clause_and_reads_back() {
         let at = list(RELAY).to_hex();
-        let relay = InviteCode::Relay { key: [0xab; 32], addresses: list(RELAY), invited: [0x01; 32] };
+        let relay = InviteCode::Relay { key: [0xab; 32], addresses: list(RELAY), invited: [0x01; 32], opens: [0x02; 32] };
         let text = relay.to_text();
-        assert_eq!(text, format!("kotton-invite:relay:{}:{}@{at}", "ab".repeat(32), "01".repeat(32)));
+        assert_eq!(
+            text,
+            "kotton-invite:relay:\
+             abababababababababababababababababababababababababababababababab:\
+             0101010101010101010101010101010101010101010101010101010101010101:\
+             0202020202020202020202020202020202020202020202020202020202020202\
+             @0101001100031e1472656c61792e6578616d706c65"
+        );
+        assert_eq!(text, format!("kotton-invite:relay:{}:{}:{}@{at}", "ab".repeat(32), "01".repeat(32), "02".repeat(32)));
+        // An invite of the earlier form, which carried no key that opens, is not read.
+        let earlier = format!("kotton-invite:relay:{}:{}@{at}", "ab".repeat(32), "01".repeat(32));
+        assert!(InviteCode::parse(&earlier).is_err(), "an invite with no key that opens was read");
         assert_eq!(InviteCode::parse(&format!("  {text}\n")).unwrap(), relay);
         assert_eq!(Code::parse(&text).unwrap(), Code::Invite(relay.clone()));
         assert_eq!(relay.relay_hint(), RELAY);
@@ -472,7 +497,7 @@ mod tests {
             words: "fame-cheap-unfold".into(),
             relay_key: [0xab; 32],
             relay_addresses: list(RELAY),
-            invited: None,
+            opens: None,
         };
         let text = vault.to_text();
         assert_eq!(
@@ -482,11 +507,11 @@ mod tests {
         assert_eq!(InviteCode::parse(&text).unwrap(), vault);
         assert_eq!(Code::parse(&text).unwrap(), Code::Invite(vault.clone()));
 
-        // A vault's invite carrying its meeting relay's invited key, after that
+        // A vault's invite carrying its meeting relay's key that opens, after that
         // relay's key and before its addresses
         // (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
         let InviteCode::Vault { key, words, relay_key, relay_addresses, .. } = vault else { unreachable!() };
-        let carrying = InviteCode::Vault { key, words, relay_key, relay_addresses, invited: Some([0x01; 32]) };
+        let carrying = InviteCode::Vault { key, words, relay_key, relay_addresses, opens: Some([0x01; 32]) };
         let text = carrying.to_text();
         assert_eq!(
             text,
@@ -524,7 +549,7 @@ mod tests {
     }
 
     /// An invite cut short, with a word too few, a key too short (the invited
-    /// key's too), a field too many, an address with a space in it, an invite that
+    /// key's and the key that opens' too), a field too many, an address with a space in it, an invite that
     /// names no address, or the old `relay#words` is no invite.
     #[test]
     fn a_text_that_is_not_an_invite_is_refused() {
@@ -533,10 +558,10 @@ mod tests {
             words: "fame-cheap-unfold".into(),
             relay_key: [8; 32],
             relay_addresses: list(RELAY),
-            invited: Some([6; 32]),
+            opens: Some([6; 32]),
         }
         .to_text();
-        let relay = InviteCode::Relay { key: [7; 32], addresses: list(RELAY), invited: [9; 32] }.to_text();
+        let relay = InviteCode::Relay { key: [7; 32], addresses: list(RELAY), invited: [9; 32], opens: [4; 32] }.to_text();
         let (head, _) = relay.split_once('@').unwrap();
         for bad in [
             "http://relay.example:7700#fame-cheap-unfold",
@@ -547,6 +572,9 @@ mod tests {
             &vault.replacen('@', &format!(":{}@", "05".repeat(32)), 1),
             &vault.replace(":vault:", ":relay:"),
             &relay.replacen(&"09".repeat(32), &"09".repeat(31), 1),
+            &relay.replacen(&"04".repeat(32), &"04".repeat(31), 1),
+            &relay.replacen(&format!(":{}", "04".repeat(32)), "", 1),
+            &relay.replacen('@', &format!(":{}@", "05".repeat(32)), 1),
             &relay.replace(":relay:", ":vault:"),
             &format!("{relay} and more"),
             &format!("{head}@"),

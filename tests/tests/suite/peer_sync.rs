@@ -969,7 +969,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     nat.relay_key = Some(hex::encode(relay_id));
     reach.reconfigure(nat).await.expect("A stands at the relay");
     let key = |n: u8| AdmissionKey::from_bytes([n; 32]);
-    reach.relay_keys().hold_as_operator("alice", &relay_id, Some(&relay_url), key(1), key(2));
+    reach.relay_keys().hold_as_operator("alice", &relay_id, Some(&relay_url), key(1), Some(key(2)));
 
     // B's row for A, as B keeps it, dialled at A's address.
     let b_db = b.daemon.machine_db();
@@ -999,7 +999,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     network_db::seed_paired_node_as_stored(&b_db, "a-as-storage", "alice", &spelled, &a_pub, "[]", 1, Some("blind-storage"))
         .await
         .expect("a second row for A's key");
-    reach.relay_keys().hold_as_operator("alice", &relay_id, Some(&relay_url), key(3), key(4));
+    reach.relay_keys().hold_as_operator("alice", &relay_id, Some(&relay_url), key(3), Some(key(4)));
     let conn = b_rt.dialer().connect(dial.clone(), "alice").await.expect("B dials A again");
     assert_eq!(keys.present_for("alice", &relay_id), Some(key(1)), "mine was learned from a key whose narrowest row is not full");
     assert_eq!(keys.offer_for("alice", &relay_id), Some(key(2)), "an offer was learned from a key whose narrowest row is not full");
@@ -1012,7 +1012,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     network_db::insert_paired_node(&a_db, "b-for-carol", "carol", &kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap(), "[]", 0, Some("full"))
         .await
         .expect("A pairs B for carol");
-    reach.relay_keys().hold_as_operator("carol", &relay_id, Some(&relay_url), key(5), key(6));
+    reach.relay_keys().hold_as_operator("carol", &relay_id, Some(&relay_url), key(5), Some(key(6)));
     let conn = b_rt.dialer().connect(dial.clone(), "carol").await.expect("B dials A for carol");
     // The control: A's answer for carol carries the offer.
     match conn.send_sealed(SealedVerb::NodeRelay { user_id: "carol".into() }).await.expect("A answers") {

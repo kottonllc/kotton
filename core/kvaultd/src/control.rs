@@ -258,10 +258,10 @@ async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<Han
             relay_url: Some(peer.runtime.reachability().nat().relay_url).filter(|u| !u.is_empty()),
             relay_key: peer.runtime.reachability().nat().relay_key,
             // The terminal is told where the vault stands, and no admission key:
-            // only whether one is held for the people its operator invites, so
+            // only whether a key that opens is held to hand its tenants, so
             // `kvaultd drop` can say what is left to rotate.
             admission: None,
-            invited_held: crate::reach::invited(&peer.runtime).is_some(),
+            opens_held: crate::reach::opens(&peer.runtime).is_some(),
         })),
     }
 }
@@ -423,9 +423,9 @@ pub async fn mint_invite(
     kotton_device::users::pairing::handle_device_invite(
         Arc::clone(&peer.runtime),
         relay_url,
-        // The invited key its operator told it with the reach set, which it
-        // hands every tenant in its answer to `NodeRelay`.
-        crate::reach::invited(&peer.runtime),
+        // The key that opens its operator told it with the reach set, which it
+        // hands every tenant in its answer to `NodeRelay`, and no key that stands.
+        crate::reach::opens(&peer.runtime),
         users,
         Arc::clone(&peer.db),
         Arc::clone(&ctx.device_db),
@@ -829,7 +829,7 @@ pub(crate) mod tests {
             key: hex::encode([5u8; 32]),
             hint: "http://203.0.113.9:7700".into(),
             mine: keys.then(|| key(10)),
-            invited: keys.then(|| key(11)),
+            opens: keys.then(|| key(11)),
         };
         let runtime = vault.runtime();
         crate::reach::apply(runtime, &[stand], Some(runtime.reachability().nat())).await;
@@ -844,21 +844,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// **The door says `invited_held` from what the vault holds**: `true`
-    /// where its operator's desktop kept and told it an invited key for the
+    /// **The door says `opens_held` from what the vault holds**: `true`
+    /// where its operator's desktop kept and told it a key that opens for the
     /// relay it stands at, `false` where it was told none — so `kvaultd drop`
     /// names the rotation only where one is left. Asked at the door, as the
     /// terminal asks it; no key is in the answer either way.
     #[tokio::test]
-    async fn the_door_says_an_invited_key_is_held_only_where_one_is() {
+    async fn the_door_says_a_key_that_opens_is_held_only_where_one_is() {
         for keys in [true, false] {
             let base = crate::instance::tests::a_state_dir();
             let (_door_dir, door) = a_door();
             let vault = a_vault_standing_at_a_relay(base.path(), door, keys).await;
             match the_doors_node_relay(&vault.control).await {
-                UserResponse::NodeRelayResult { relay_url, admission, invited_held, .. } => {
+                UserResponse::NodeRelayResult { relay_url, admission, opens_held, .. } => {
                     assert_eq!(relay_url.as_deref(), Some("http://203.0.113.9:7700"));
-                    assert_eq!(invited_held, keys, "the door said invited_held {invited_held} where keys were told: {keys}");
+                    assert_eq!(opens_held, keys, "the door said opens_held {opens_held} where keys were told: {keys}");
                     assert!(admission.is_none(), "the door handed its terminal a key");
                 }
                 other => panic!("the door answered `NodeRelay` with {other:?}"),
@@ -867,20 +867,24 @@ pub(crate) mod tests {
     }
 
     /// **Only the door says `true`**: a tenant asking the same vault where it
-    /// reserves is handed the invited key, and told `invited_held` `false`.
+    /// reserves is handed the key that opens, and no other, and told
+    /// `opens_held` `false`.
     #[tokio::test]
-    async fn a_tenant_is_told_no_invited_key_is_held_where_the_door_says_one_is() {
+    async fn a_tenant_is_told_no_key_that_opens_is_held_where_the_door_says_one_is() {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, door) = a_door();
         let vault = a_vault_standing_at_a_relay(base.path(), door, true).await;
         assert!(
-            matches!(the_doors_node_relay(&vault.control).await, UserResponse::NodeRelayResult { invited_held: true, .. }),
+            matches!(the_doors_node_relay(&vault.control).await, UserResponse::NodeRelayResult { opens_held: true, .. }),
             "the door does not say the key it holds"
         );
         match crate::peer::where_a_tenant_reserves(vault.runtime()) {
-            UserResponse::NodeRelayResult { admission, invited_held, .. } => {
-                assert!(!invited_held, "a tenant was told invited_held");
-                assert!(admission.is_some(), "the tenant was not handed the invited key");
+            UserResponse::NodeRelayResult { admission, opens_held, .. } => {
+                assert!(!opens_held, "a tenant was told opens_held");
+                let admission = admission.expect("the tenant was not handed the key that opens");
+                let opens = kotton_net::rendezvous::AdmissionKey::from_bytes([11; 32]).to_text();
+                assert_eq!(admission.present.expose(), opens, "the tenant was handed a key that is not the key that opens");
+                assert!(admission.offer.is_none(), "the tenant was handed a key to offer on");
             }
             other => panic!("a tenant's `NodeRelay` answered {other:?}"),
         }

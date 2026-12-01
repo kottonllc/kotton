@@ -502,19 +502,19 @@ pub enum UserResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay_key: Option<String>,
         /// The key to present at `relay_url`, when the answering node holds one
-        /// it may hand this asker: a vault to its tenant (the *invited* key), a
-        /// relay operator's device to another of theirs (*mine*, and the invited
-        /// key to offer on). `None` from anyone else, and from a relay whose rule
-        /// nobody narrowed.
+        /// it may hand this asker: a vault to its tenant (the key that opens, and
+        /// no key that stands), one of a person's devices to another of theirs
+        /// (the key it stands there with, and the key that opens to offer on).
+        /// `None` from anyone else, and from a relay whose rule nobody narrowed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission: Option<crate::rendezvous::RelayAdmission>,
-        /// Whether the answering vault holds an *invited* key for the relay at
+        /// Whether the answering vault holds a key that opens for the relay at
         /// `relay_url`: said to the vault's own terminal, which is handed no
         /// key (`kvaultd drop` names the rotation its operator's desktop makes
         /// only where one is held). `false` from every other answerer, and
         /// absent from the wire then; an older reader ignores it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        invited_held: bool,
+        opens_held: bool,
     },
     /// Answer to [`crate::UserRequest::OperatorMint`]: the public half of the
     /// key just minted, 64 hex characters, for the vault's or the relay's
@@ -572,7 +572,8 @@ pub enum UserResponse {
     },
     /// Answer to `OperatorVerb::RelayInvite`: an invite to the relay, in the
     /// one code grammar (`crate::line::InviteCode::Relay`) — its key, its
-    /// address and the *invited* admission key its rule reads — for the
+    /// address, the *invited* admission key its rule reads and its key that
+    /// opens, which the invited hand on — for the
     /// operator to hand a person. A bearer at member level, so it is carried
     /// as [`crate::ipc::SecretText`] and prints `<redacted>`.
     RelayInvite {

@@ -152,15 +152,27 @@ pub struct RendezvousStatusInfo {
 // `core/wire/relay-operator-surface.txt`).
 
 /// Who a relay admits. One of three, and a relay holds exactly one.
+///
+/// **The rule tells one who stands from one who opens.** To stand is to hold a
+/// reservation at the relay; to open is to open a door someone who stands there
+/// holds. A narrowed rule reads a tag under one of three keys: *mine*, which the
+/// operator's own devices hold and which lets them stand and open; *invited*,
+/// which the people the operator invites hold and which lets them stand and open
+/// under [`AdmissionRule::PeopleIInvite`]; and the key that opens, which a reach
+/// note hands a contact and a vault hands a tenant, and which lets its holder
+/// open and nothing else, under [`AdmissionRule::PeopleIInvite`]. Each key says
+/// one of those who hold it and never which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionRule {
-    /// A tag under the key the operator's own devices hold, and nothing else.
+    /// Only the operator's own devices use the relay: a stand and an open each
+    /// read *mine*, and nothing else.
     OnlyMyDevices,
-    /// That, or a tag under the key the operator hands the people they invite —
-    /// their contacts and the tenants of their vault.
+    /// The operator's own devices and the people they invite stand: a stand
+    /// reads *mine* or *invited*, and an open reads those or the key that opens.
     PeopleIInvite,
-    /// Every request with a valid handle signature. No tag is read.
+    /// Every request with a valid handle signature. No tag is read, so the relay
+    /// cannot tell one who stands from a stranger.
     Anyone,
 }
 
@@ -176,16 +188,19 @@ pub enum AdmissionRule {
 pub enum RelayOperatorRequest {
     /// The rule and each key's epoch. Never the keys themselves.
     ReadRule,
-    /// Set the rule, and rotate either key by naming a new one (32 bytes,
-    /// base64url without padding). A rotated key's predecessor is still accepted
-    /// for one epoch — until the next rotation — so a device that has not yet
-    /// learned the new key is not refused in between.
+    /// Set the rule, and rotate any of its three keys by naming a new one (32
+    /// bytes, base64url without padding): *mine*, *invited*, and `opens`, the
+    /// key that opens and nothing else. A rotated key's predecessor is still
+    /// accepted for one epoch — until the next rotation — so a device that has
+    /// not yet learned the new key is not refused in between.
     SetRule {
         rule: AdmissionRule,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mine: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invited: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opens: Option<String>,
     },
 }
 
@@ -198,6 +213,10 @@ pub enum RelayOperatorResponse {
         rule: AdmissionRule,
         mine_epoch: u64,
         invited_epoch: u64,
+        /// How many times the key that opens has been set; 0 from a relay that
+        /// reads no such key.
+        #[serde(default)]
+        opens_epoch: u64,
     },
     /// The request was the operator's and could not be done; nothing changed.
     Refused { reason: String },
@@ -275,11 +294,13 @@ pub struct RelayIdentity {
 /// (`UserRequest::NodeRelay`), so the asker is admitted there under the relay's
 /// rule (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`).
 ///
-/// **`present`** is the key the asker MACs its handle under at that relay
-/// ([`admission_tag_input`]). **`offer`** is the *invited* key, and it is set
-/// only by one of the relay operator's own devices answering another of them:
-/// it is what the operator's reach note carries to their contacts. An invitee
-/// is never handed an `offer`, so a contact of a contact is never invited.
+/// **`present`** is the key the asker presents at that relay. **`offer`** is
+/// the key that opens, and it is set only by one of the person's own devices
+/// answering another of them, beside a `present` that stands there (*mine*, or
+/// *invited*): it is what the person's reach note carries to their contacts.
+/// A vault answers its tenant with the key that opens as `present` and no
+/// `offer`. The key that opens lets its holder open a door and never stand, so
+/// a contact handed it on, or a contact of a contact, is never invited.
 ///
 /// Both are secrets and print as `<redacted>`. Neither names anyone: every
 /// holder of one key presents the same key, so a tag says *one of the set* and
@@ -295,8 +316,9 @@ pub struct RelayAdmission {
 /// (`UserRequest::StandAt`, RFC-0084 V10): the relay **by its key**, the address
 /// the key was last found at as a hint, and the admission keys that relay's rule
 /// reads — *mine*, which the vault presents there as one of its operator's
-/// machines, and *invited*, which it hands each tenant. A relay whose rule nobody
-/// narrowed reads no key, and carries none.
+/// machines, and `opens`, the key that opens and nothing else, which it hands
+/// each tenant. A vault is handed no key that stands but its own. A relay whose
+/// rule nobody narrowed reads no key, and carries none.
 ///
 /// Nothing here names a person or a vault; the relay is told none of it (V11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,7 +333,7 @@ pub struct Stand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mine: Option<crate::ipc::SecretText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invited: Option<crate::ipc::SecretText>,
+    pub opens: Option<crate::ipc::SecretText>,
 }
 
 #[cfg(test)]
@@ -340,9 +362,38 @@ mod relay_rule_tests {
                 rule: AdmissionRule::Anyone,
                 mine: None,
                 invited: None,
+                opens: None,
             })
             .unwrap(),
             r#"{"SetRule":{"rule":"anyone"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RelayOperatorRequest::SetRule {
+                rule: AdmissionRule::PeopleIInvite,
+                mine: Some("m".into()),
+                invited: Some("i".into()),
+                opens: Some("o".into()),
+            })
+            .unwrap(),
+            r#"{"SetRule":{"rule":"people_i_invite","mine":"m","invited":"i","opens":"o"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RelayOperatorResponse::Rule {
+                rule: AdmissionRule::OnlyMyDevices,
+                mine_epoch: 1,
+                invited_epoch: 2,
+                opens_epoch: 3,
+            })
+            .unwrap(),
+            r#"{"Rule":{"rule":"only_my_devices","mine_epoch":1,"invited_epoch":2,"opens_epoch":3}}"#
+        );
+        // A relay that reads no key that opens answers with no count of it.
+        assert_eq!(
+            serde_json::from_str::<RelayOperatorResponse>(
+                r#"{"Rule":{"rule":"anyone","mine_epoch":0,"invited_epoch":0}}"#
+            )
+            .unwrap(),
+            RelayOperatorResponse::Rule { rule: AdmissionRule::Anyone, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 }
         );
         assert_eq!(
             operator_signing_input("ab", 7, b"{}"),

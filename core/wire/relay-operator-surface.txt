@@ -13,9 +13,13 @@ Rule
     rule: AdmissionRule
     mine_epoch: u64
     invited_epoch: u64
+    #[serde(default)]
+    opens_epoch: u64
 SetRule
     rule: AdmissionRule
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mine: Option<String>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invited: Option<String>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opens: Option<String>

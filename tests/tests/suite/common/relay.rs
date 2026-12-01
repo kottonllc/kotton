@@ -121,6 +121,7 @@ async fn give_it_a_rule(addr: &str, operator: &ed25519_dalek::SigningKey) {
         rule: kotton_wire::rendezvous::AdmissionRule::Anyone,
         mine: None,
         invited: None,
+        opens: None,
     };
     match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), operator, &set).await {
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
@@ -290,7 +291,7 @@ pub async fn stand_at(vault: &kvaultd::Vault, relay_addr: &str) {
         key: hex::encode(key_of(relay_addr).await),
         hint: format!("http://{relay_addr}"),
         mine: None,
-        invited: None,
+        opens: None,
     };
     vault.stand_at(vec![stand]).await.expect("the vault stands where it is told");
 }

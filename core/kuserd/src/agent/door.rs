@@ -203,7 +203,7 @@ mod tests {
     }
 
     fn vault_invite() -> String {
-        InviteCode::Vault { key: [0xcd; 32], words: "fame-cheap-unfold".into(), relay_key: [0xab; 32], relay_addresses: kotton_wire::address::AddressList::of_relay_url(RELAY).unwrap(), invited: None }
+        InviteCode::Vault { key: [0xcd; 32], words: "fame-cheap-unfold".into(), relay_key: [0xab; 32], relay_addresses: kotton_wire::address::AddressList::of_relay_url(RELAY).unwrap(), opens: None }
             .to_text()
     }
 

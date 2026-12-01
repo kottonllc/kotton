@@ -1227,14 +1227,14 @@ impl Invite {
         &self,
         key: [u8; 32],
         relay_key: [u8; 32],
-        invited: Option<&kotton_net::rendezvous::AdmissionKey>,
+        opens: Option<&kotton_net::rendezvous::AdmissionKey>,
     ) -> Result<kotton_wire::line::InviteCode, String> {
         Ok(kotton_wire::line::InviteCode::Vault {
             key,
             words: self.code.clone(),
             relay_key,
             relay_addresses: kotton_wire::address::AddressList::of_relay_url(&self.relay_url)?,
-            invited: invited.map(kotton_net::rendezvous::AdmissionKey::to_bytes),
+            opens: opens.map(kotton_net::rendezvous::AdmissionKey::to_bytes),
         })
     }
 }
@@ -1492,10 +1492,11 @@ async fn dial_invite(
 /// at the invite's URL must prove it before anything is dialled, or the
 /// admit is refused with [`NotTheInvitedRelay`].
 ///
-/// `admission` is the relay's *invited* key, from the invite's code when it
+/// `admission` is the relay's key that opens, from the invite's code when it
 /// carries one, and it is presented on this ceremony's one dial and nowhere
 /// else: the admitting device is by definition a stranger at the relay, so
-/// under *the people I invite* the invite is what admits it.
+/// under a narrowed rule the invite is what admits its open. It lets the
+/// device open and never stand.
 /// It is not kept: once admitted, the device is handed the relay's current key
 /// by the vault's answer to `NodeRelay`, as every tenant is. It comes with what
 /// it is ([`crate::relay_keys::Presenting`]): a relay that refuses it at its
@@ -3709,16 +3710,17 @@ mod relayed_tests {
         assert!(text.starts_with("kotton-invite:vault:"), "{text}");
         let read = kotton_wire::line::InviteCode::parse(&text).unwrap();
         assert_eq!(Invite::of(&read), Some(inv.clone()));
-        // The relay's invited key, when the minting node may hand it on, rides
+        // The relay's key that opens, when the minting node may hand it on, rides
         // in the code and reads back as it was handed.
-        let invited = kotton_net::rendezvous::AdmissionKey::from_bytes([4; 32]);
-        let carrying = kotton_wire::line::InviteCode::parse(&inv.code_for([1; 32], [2; 32], Some(&invited)).unwrap().to_text()).unwrap();
-        assert!(matches!(carrying, kotton_wire::line::InviteCode::Vault { invited: Some(k), .. } if k == [4; 32]), "{carrying:?}");
+        let opens = kotton_net::rendezvous::AdmissionKey::from_bytes([4; 32]);
+        let carrying = kotton_wire::line::InviteCode::parse(&inv.code_for([1; 32], [2; 32], Some(&opens)).unwrap().to_text()).unwrap();
+        assert!(matches!(carrying, kotton_wire::line::InviteCode::Vault { opens: Some(k), .. } if k == [4; 32]), "{carrying:?}");
         assert_eq!(Invite::of(&carrying), Some(inv));
         let relay = kotton_wire::line::InviteCode::Relay {
             key: [2; 32],
             addresses: kotton_wire::address::AddressList::of_relay_url("https://relay.example:7700").unwrap(),
             invited: [3; 32],
+            opens: [5; 32],
         };
         assert_eq!(Invite::of(&relay), None, "a relay's invite meets nobody");
     }

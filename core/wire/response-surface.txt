@@ -250,7 +250,7 @@ NodeRelayResult
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission: Option<crate::rendezvous::RelayAdmission>
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    invited_held: bool
+    opens_held: bool
 NodeRevoked
 NotAllowed
 NotInScope

@@ -13,9 +13,16 @@
 //!
 //! Each relay of the set is **its key**, with an address as a hint and the
 //! admission keys its rule reads: *mine*, which the vault presents there as one
-//! of its operator's machines, and *invited*, which it hands each tenant in its
-//! answer to `NodeRelay` and presents when it dials on a tenant's behalf. It
-//! never hands *mine* to anyone. The keys are held in the reachability's keyring
+//! of its operator's machines, and the key that opens, which it hands each tenant
+//! in its answer to `NodeRelay` and in its invite, and presents when it dials on
+//! a tenant's behalf. The key that opens lets its holder open a door and never
+//! stand (kotton-protocol, "A relay's rule tells one who stands from one who
+//! opens"), so a vault's word to a tenant hands that key and no other: it never
+//! hands *mine* to anyone, and it is handed no *invited*.
+//!
+//! **Keys kept in the earlier form**, *mine* beside an *invited* key and no key
+//! that opens, are read as *mine* alone: the vault stands as before and hands a
+//! tenant nothing until its operator's desktop next tells it where to stand. The keys are held in the reachability's keyring
 //! under the relay's key (`kotton_peer::relay_keys`) — never under an address.
 //!
 //! **0.1 reserves at the first relay of the set.** The set is a set because
@@ -59,7 +66,8 @@ fn keys_path(runtime: &DeviceRuntime) -> std::path::PathBuf {
 struct KeptKeys {
     key: String,
     mine: String,
-    invited: String,
+    /// The key that opens; `None` for keys kept in the earlier form.
+    opens: Option<String>,
 }
 
 /// The admission keys kept for the set, by relay key. A file in the form kept
@@ -83,7 +91,7 @@ fn read_keys_at(path: &std::path::Path) -> Vec<KeptKeys> {
             .iter()
             .map(|e| {
                 let f = |k: &str| e.get(k)?.as_str().map(str::to_string);
-                Some(KeptKeys { key: f("key")?, mine: f("mine")?, invited: f("invited")? })
+                Some(KeptKeys { key: f("key")?, mine: f("mine")?, opens: f("opens") })
             })
             .collect::<Option<Vec<_>>>()
     });
@@ -111,13 +119,12 @@ fn write_keys(runtime: &DeviceRuntime, set: &[Stand]) -> io::Result<()> {
 fn write_keys_at(path: &std::path::Path, set: &[Stand]) -> io::Result<()> {
     let kept: Vec<KeptKeys> = set
         .iter()
-        .filter_map(|s| match (&s.mine, &s.invited) {
-            (Some(m), Some(i)) => Some(KeptKeys {
+        .filter_map(|s| {
+            s.mine.as_ref().map(|m| KeptKeys {
                 key: s.key.trim().to_ascii_lowercase(),
                 mine: m.expose().to_string(),
-                invited: i.expose().to_string(),
-            }),
-            _ => None,
+                opens: s.opens.as_ref().map(|o| o.expose().to_string()),
+            })
         })
         .collect();
     if kept.is_empty() {
@@ -128,7 +135,10 @@ fn write_keys_at(path: &std::path::Path, set: &[Stand]) -> io::Result<()> {
     }
     let json: Vec<serde_json::Value> = kept
         .iter()
-        .map(|k| serde_json::json!({ "key": k.key, "mine": k.mine, "invited": k.invited }))
+        .map(|k| match &k.opens {
+            Some(opens) => serde_json::json!({ "key": k.key, "mine": k.mine, "opens": opens }),
+            None => serde_json::json!({ "key": k.key, "mine": k.mine }),
+        })
         .collect();
     write_private(path, &serde_json::to_vec(&json).map_err(io::Error::other)?)
 }
@@ -184,7 +194,7 @@ pub async fn read(db: &SqlitePool) -> io::Result<Vec<Stand>> {
         .map_err(db_err)?;
     Ok(rows
         .into_iter()
-        .map(|(key, hint)| Stand { key, hint, mine: None, invited: None })
+        .map(|(key, hint)| Stand { key, hint, mine: None, opens: None })
         .collect())
 }
 
@@ -197,30 +207,40 @@ async fn read_whole(runtime: &DeviceRuntime, db: &SqlitePool) -> io::Result<Vec<
         .map(|mut s| {
             if let Some(k) = keys.iter().find(|k| k.key == s.key) {
                 s.mine = Some(kotton_wire::ipc::SecretText::new(k.mine.clone()));
-                s.invited = Some(kotton_wire::ipc::SecretText::new(k.invited.clone()));
+                s.opens = k.opens.clone().map(kotton_wire::ipc::SecretText::new);
             }
             s
         })
         .collect())
 }
 
-/// One relay of a set, read: its key, and its two admission keys when its rule
-/// reads them. Refused — with the sentence the operator reads — for a key that
-/// is not one, an empty hint, or an admission key that does not parse; a relay
-/// with one admission key and not the other is refused too, since a rule reads
-/// both or neither.
-fn checked(stand: &Stand) -> Result<(RelayId, Option<(AdmissionKey, AdmissionKey)>), String> {
+/// One relay of a set, read: its key, and its admission keys when its rule reads
+/// them — *mine*, and the key that opens where one is told. Refused — with the
+/// sentence the operator reads — for a key that is not one, an empty hint, or an
+/// admission key that does not parse; a key that opens told with no *mine* is
+/// refused too, since the vault stands under *mine*, and a key that opens that is
+/// *mine* is refused, since it would hand a tenant a key that stands.
+type Admission = Option<(AdmissionKey, Option<AdmissionKey>)>;
+
+fn checked(stand: &Stand) -> Result<(RelayId, Admission), String> {
     let key = relay_id(Some(&stand.key)).ok_or_else(|| format!("'{}' is not a relay's key — 64 hex", stand.key))?;
     if stand.hint.trim().is_empty() {
         return Err(format!("the relay {} is told with no address to find it at", stand.key));
     }
-    let admission = match (&stand.mine, &stand.invited) {
+    let parse = |k: &kotton_wire::ipc::SecretText| {
+        AdmissionKey::parse(k.expose()).ok_or_else(|| "an admission key is 32 bytes, base64url".to_string())
+    };
+    let admission = match (&stand.mine, &stand.opens) {
         (None, None) => None,
-        (Some(m), Some(i)) => match (AdmissionKey::parse(m.expose()), AdmissionKey::parse(i.expose())) {
-            (Some(m), Some(i)) => Some((m, i)),
-            _ => return Err("an admission key is 32 bytes, base64url".to_string()),
-        },
-        _ => return Err(format!("the relay {} is told one admission key of its two", stand.key)),
+        (Some(m), opens) => {
+            let mine = parse(m)?;
+            let opens = opens.as_ref().map(parse).transpose()?;
+            if opens.as_ref() == Some(&mine) {
+                return Err(format!("the relay {} is told a key that opens which is the key that stands", stand.key));
+            }
+            Some((mine, opens))
+        }
+        (None, Some(_)) => return Err(format!("the relay {} is told a key that opens and no key to stand with", stand.key)),
     };
     Ok((key, admission))
 }
@@ -305,7 +325,7 @@ pub async fn apply(runtime: &DeviceRuntime, set: &[Stand], nat: Option<kotton_pe
             // Held with no address of its own: the relay a vault reserves at
             // is its own by the first stand of its set, which is its
             // reachability record (below), and that is unchanged.
-            Ok((relay, Some((mine, invited)))) => keys.hold_as_operator(VAULT, &relay, None, mine, invited),
+            Ok((relay, Some((mine, opens)))) => keys.hold_as_operator(VAULT, &relay, None, mine, opens),
             Ok((_, None)) => {}
             Err(e) => tracing::warn!(error = %e, "a relay this vault keeps does not read; its keys are not presented"),
         }
@@ -345,29 +365,29 @@ pub async fn restore(runtime: &DeviceRuntime, db: &SqlitePool, nat: kotton_peer:
 }
 
 /// What a tenant who asked where this vault reserves is told: the first relay's
-/// address and key, and the *invited* key for it — never *mine*.
+/// address and key, and the key that opens there — never a key that stands.
 pub fn for_tenant(runtime: &DeviceRuntime) -> (Option<String>, Option<String>, Option<RelayAdmission>) {
     let nat = runtime.reachability().nat();
     let url = Some(nat.relay_url).filter(|u| !u.is_empty());
-    let admission = invited(runtime).map(|k| RelayAdmission {
+    let admission = opens(runtime).map(|k| RelayAdmission {
         present: kotton_wire::ipc::SecretText::new(k.to_text()),
         offer: None,
     });
     (url, nat.relay_key, admission)
 }
 
-/// The *invited* key for the relay this vault reserves at, as a key to present —
-/// what a tenant's device would present there, and what the vault presents when
-/// it dials on a tenant's behalf (`carry`). Never *mine*: a carried dial is the
-/// tenant's, not the operator's.
-pub fn invited(runtime: &DeviceRuntime) -> Option<AdmissionKey> {
+/// The key that opens at the relay this vault reserves at, as a key to present —
+/// what a tenant's device presents there, what the vault's invite carries, and
+/// what the vault presents when it dials on a tenant's behalf (`carry`). Never
+/// *mine*: a carried dial is the tenant's, not the operator's.
+pub fn opens(runtime: &DeviceRuntime) -> Option<AdmissionKey> {
     let relay = relay_id(runtime.reachability().nat().relay_key.as_deref())?;
     runtime.reachability().relay_keys().offer_for(VAULT, &relay)
 }
 
 /// The one line `kvaultd drop` prints after `dropped=`, read from the door's
 /// answer to `NodeRelay` (`None` where the door could not be asked): where
-/// this vault holds an *invited* key for the relay it reserves at — its
+/// this vault holds a key that opens for the relay it reserves at — its
 /// operator's desktop kept one and told it here — that this drop does not
 /// rotate it, the relay's address, and what to type at the desktop that
 /// operates that relay. `None` where it holds none, or stands at no relay:
@@ -376,7 +396,7 @@ pub fn invited(runtime: &DeviceRuntime) -> Option<AdmissionKey> {
 /// the line says so ([`DOOR_NOT_ASKED`]), since printing nothing says the
 /// vault holds none.
 ///
-/// **When a dropped pool's invited key rotates**, for a drop made here: only
+/// **When the key a dropped pool held rotates**, for a drop made here: only
 /// when the person says `relay rotate` at their desktop. The vault cannot
 /// rotate — the relay is set only under its operator's credential, which is
 /// the desktop's and is never given here — so the line says what to type, and
@@ -384,9 +404,9 @@ pub fn invited(runtime: &DeviceRuntime) -> Option<AdmissionKey> {
 /// as another node's text ([`kotton_wire::note::quoted_cut`]).
 pub fn left_to_rotate(answer: Option<&kotton_wire::ipc::UserResponse>) -> Option<String> {
     match answer {
-        Some(kotton_wire::ipc::UserResponse::NodeRelayResult { relay_url: Some(url), invited_held: true, .. }) if !url.is_empty() => {
+        Some(kotton_wire::ipc::UserResponse::NodeRelayResult { relay_url: Some(url), opens_held: true, .. }) if !url.is_empty() => {
             Some(format!(
-                "the invited key at the relay {} is not rotated by this drop — to rotate it, type `relay rotate` \
+                "the key that opens at the relay {} is not rotated by this drop — to rotate it, type `relay rotate` \
                  at the desktop that operates that relay (`relay rotate <r>` where it operates more than one)",
                 kotton_wire::note::quoted_cut(url)
             ))
@@ -397,8 +417,8 @@ pub fn left_to_rotate(answer: Option<&kotton_wire::ipc::UserResponse>) -> Option
 }
 
 /// What `kvaultd drop` prints after `dropped=` where the door could not be
-/// asked whether this vault holds an invited key ([`left_to_rotate`]).
-pub const DOOR_NOT_ASKED: &str = "the vault could not be asked whether an invited key is left to rotate at the relay \
+/// asked whether this vault holds a key that opens ([`left_to_rotate`]).
+pub const DOOR_NOT_ASKED: &str = "the vault could not be asked whether a key that opens is left to rotate at the relay \
                                   it stands at — if one is, `relay rotate` at the desktop that operates that relay \
                                   rotates it (`relay rotate <r>` where it operates more than one)";
 
@@ -406,25 +426,29 @@ pub const DOOR_NOT_ASKED: &str = "the vault could not be asked whether an invite
 mod tests {
     use super::*;
 
-    fn stand(key: &str, mine: Option<&str>, invited: Option<&str>) -> Stand {
+    fn stand(key: &str, mine: Option<&str>, opens: Option<&str>) -> Stand {
         Stand {
             key: key.into(),
             hint: "http://r:7700".into(),
             mine: mine.map(kotton_wire::ipc::SecretText::new),
-            invited: invited.map(kotton_wire::ipc::SecretText::new),
+            opens: opens.map(kotton_wire::ipc::SecretText::new),
         }
     }
 
-    /// A relay of a set is its key, whole; its admission keys are both or
-    /// neither; and a key that is not one is refused by name.
+    /// A relay of a set is its key, whole; its admission keys are *mine* and the
+    /// key that opens, *mine* alone, or neither, and the key that opens is never
+    /// *mine*; and a key that is not one is refused by name.
     #[test]
-    fn a_relay_of_the_set_is_a_key_with_both_admission_keys_or_neither() {
+    fn a_relay_of_the_set_is_a_key_with_mine_and_the_key_that_opens_or_neither() {
         let k = hex::encode([1u8; 32]);
         let a = AdmissionKey::from_bytes([2u8; 32]).to_text();
+        let o = AdmissionKey::from_bytes([4u8; 32]).to_text();
         assert!(matches!(checked(&stand(&k, None, None)), Ok((r, None)) if r == [1u8; 32]));
-        assert!(matches!(checked(&stand(&k, Some(&a), Some(&a))), Ok((_, Some(_)))));
-        assert!(checked(&stand(&k, Some(&a), None)).is_err());
-        assert!(checked(&stand(&k, Some("nope"), Some(&a))).is_err());
+        assert!(matches!(checked(&stand(&k, Some(&a), Some(&o))), Ok((_, Some((_, Some(_)))))));
+        assert!(matches!(checked(&stand(&k, Some(&a), None)), Ok((_, Some((_, None))))));
+        assert!(checked(&stand(&k, None, Some(&o))).is_err(), "a key that opens with no key to stand with");
+        assert!(checked(&stand(&k, Some(&a), Some(&a))).is_err(), "a key that opens which stands");
+        assert!(checked(&stand(&k, Some("nope"), Some(&o))).is_err());
         assert!(checked(&stand("http://r:7700", None, None)).is_err(), "an address is not a relay");
         let mut blank = stand(&k, None, None);
         blank.hint = " ".into();
@@ -441,7 +465,8 @@ mod tests {
         let path = dir.path().join("system").join(KEYS_FILE);
         let k = hex::encode([1u8; 32]);
         let a = AdmissionKey::from_bytes([2u8; 32]).to_text();
-        write_keys_at(&path, &[stand(&k, Some(&a), Some(&a)), stand(&hex::encode([3u8; 32]), None, None)]).unwrap();
+        let o = AdmissionKey::from_bytes([4u8; 32]).to_text();
+        write_keys_at(&path, &[stand(&k, Some(&a), Some(&o)), stand(&hex::encode([3u8; 32]), None, None)]).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -449,6 +474,12 @@ mod tests {
         }
         let kept = read_keys_at(&path);
         assert_eq!(kept.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(), [k.as_str()]);
+        assert_eq!(kept[0].opens.as_deref(), Some(o.as_str()));
+        // Keys kept in the earlier form, *mine* beside an *invited* key, are read as *mine*
+        // alone: nothing to hand a tenant.
+        std::fs::write(&path, format!(r#"[{{"key":"{k}","mine":"{a}","invited":"{o}"}}]"#)).unwrap();
+        let earlier = read_keys_at(&path);
+        assert_eq!((earlier.len(), earlier[0].mine.as_str(), earlier[0].opens.as_deref()), (1, a.as_str(), None));
         write_keys_at(&path, &[stand(&k, None, None)]).unwrap();
         assert!(!path.exists(), "a set with no keys keeps no file");
 
@@ -457,20 +488,20 @@ mod tests {
         assert!(!path.exists(), "the file kept by URL is deleted");
     }
 
-    fn told(url: Option<&str>, invited_held: bool) -> kotton_wire::ipc::UserResponse {
+    fn told(url: Option<&str>, opens_held: bool) -> kotton_wire::ipc::UserResponse {
         kotton_wire::ipc::UserResponse::NodeRelayResult {
             relay_url: url.map(str::to_string),
             relay_key: url.map(|_| hex::encode([1u8; 32])),
             admission: None,
-            invited_held,
+            opens_held,
         }
     }
 
-    /// **A drop at the door names the rotation where the vault holds an
-    /// invited key**: the relay's address, as another node's text, and the
+    /// **A drop at the door names the rotation where the vault holds a key
+    /// that opens**: the relay's address, as another node's text, and the
     /// command its operator types at the desktop.
     #[test]
-    fn a_drop_at_the_door_names_the_rotation_where_an_invited_key_is_held() {
+    fn a_drop_at_the_door_names_the_rotation_where_a_key_that_opens_is_held() {
         let line = left_to_rotate(Some(&told(Some("http://203.0.113.9:7700"), true))).expect("a line where one is held");
         assert!(line.contains("`http://203.0.113.9:7700`"), "{line}");
         assert!(line.contains("`relay rotate`") && line.contains("`relay rotate <r>`"), "{line}");
@@ -478,10 +509,10 @@ mod tests {
     }
 
     /// **And prints nothing more where it holds none**: the door says no
-    /// invited key is kept and told for the relay it stands at, or it stands
+    /// key that opens is kept and told for the relay it stands at, or it stands
     /// nowhere.
     #[test]
-    fn a_drop_at_the_door_prints_nothing_more_where_no_invited_key_is_held() {
+    fn a_drop_at_the_door_prints_nothing_more_where_no_key_that_opens_is_held() {
         assert_eq!(left_to_rotate(Some(&told(Some("http://203.0.113.9:7700"), false))), None);
         assert_eq!(left_to_rotate(Some(&told(None, false))), None);
         assert_eq!(left_to_rotate(Some(&told(Some(""), true))), None);
@@ -489,14 +520,14 @@ mod tests {
 
     /// **A door that could not be asked says so**, in one sentence of
     /// kvaultd's own with `relay rotate`, rather than printing nothing — which
-    /// says the vault holds no invited key: where the ask failed, and where it
+    /// says the vault holds no key that opens: where the ask failed, and where it
     /// was answered with anything but `NodeRelayResult`.
     #[test]
     fn a_drop_at_a_door_that_could_not_be_asked_says_so() {
         for answer in [None, Some(&kotton_wire::ipc::UserResponse::Ok)] {
             let line = left_to_rotate(answer).expect("a line where the door could not be asked");
             assert_eq!(line, DOOR_NOT_ASKED);
-            assert!(line.contains("could not be asked whether an invited key is left to rotate"), "{line}");
+            assert!(line.contains("could not be asked whether a key that opens is left to rotate"), "{line}");
             assert!(line.contains("`relay rotate`") && line.contains("`relay rotate <r>`"), "{line}");
         }
     }
