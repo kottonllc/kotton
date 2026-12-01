@@ -2,8 +2,6 @@
 //! Axum HTTP server — route definitions and request handlers.
 //!
 //! Routes:
-//!   POST /push               — register external address (Ed25519-signed payload)
-//!   GET  /lookup/:fp         — retrieve a peer's external address
 //!   GET  /health             — liveness probe (also /healthz for backwards compat)
 //!   GET  /metrics            — Prometheus-format counters
 //!   POST /operator           — the relay's operator reads or sets its one rule
@@ -15,38 +13,30 @@
 //! answers with a signature. Whoever asks a relay who it is completes a channel and reads the key
 //! its second message delivered.
 //!
-//! There is no inbox. The relay carries — an address for a handle, a circuit
-//! between two awake devices — and keeps nothing (RFC-0083 R1). Offline delivery
-//! is the user's own always-on node, never this process.
+//! **A relay keeps no address for a label and answers none** (the decision kotton-protocol records
+//! as *a relay keeps no address for a label and answers none; the addresses of a direct path cross
+//! inside the circuit the two ends already have*). There is no route to publish an address and
+//! none to look one up, and no table of them: what a relay is handed is what its channel is
+//! asked, and where a device connects from.
+//!
+//! There is no inbox. The relay carries a circuit between two awake devices and keeps nothing
+//! (RFC-0083 R1). Offline delivery is the user's own always-on node, never this process.
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kotton_wire::rendezvous::{
-    AdmissionRule, RelayOperatorRequest, RelayOperatorResponse, RendezvousErrorResponse,
-    RendezvousLookupResponse, RendezvousPushPayload, RendezvousPushResponse,
-};
+use kotton_wire::rendezvous::{RelayOperatorRequest, RelayOperatorResponse, RendezvousErrorResponse};
 use tracing::{info, warn};
 
-use crate::auth::{
-    ed25519_key_from_did, verify_lookup_auth, verify_operator_auth, verify_push_sig,
-    verify_timestamp, Handle,
-};
+use crate::auth::verify_operator_auth;
 use crate::logid::tag;
-use crate::store::RendezvousStore;
 
 /// Shared state injected into every handler.
 pub struct AppState {
-    pub store: RendezvousStore,
-    /// TTL (seconds) applied to every pushed entry.
-    pub ttl_secs: u32,
-    /// Whether to enforce signed Authorization headers on lookup requests.
-    /// Disable with `--no-auth-lookup` for development / testing.
-    pub require_lookup_auth: bool,
     /// The relay's one rule — who may use it — checked at every upgrade before
     /// anything is answered, and set only by its operator
     /// (`TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`).
@@ -59,8 +49,8 @@ pub struct AppState {
     /// continued"). Every relay that serves has one: made at creation, or held in memory for a
     /// relay with no state directory.
     pub identity: crate::identity::RelayKey,
-    /// The relay's one clock, which a header's timestamp is read against. Nothing in the
-    /// channel reads it.
+    /// The relay's one clock, which the operator's header's timestamp is read against. Nothing
+    /// in the channel reads it.
     pub clock: crate::auth::Clock,
     /// The places of channels that have not yet made their ask (`crate::channel::MAX_UNASKED`).
     pub unasked: crate::channel::Unasked,
@@ -74,12 +64,9 @@ pub type SharedState = Arc<AppState>;
 
 pub fn build_router(state: SharedState) -> Router {
     Router::new()
-        .route("/push", post(push_handler))
-        .route("/presence", post(push_handler)) // RFC-0024 sprint 07 name for /push
         .route("/operator", post(operator_handler))
         // The relay's channel: a holder stands and comes in it, and an open is made in it.
         .route("/relay", get(crate::channel::channel_handler))
-        .route("/lookup/:fingerprint", get(lookup_handler))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler)) // backwards compat
         .route("/metrics", get(metrics_handler))
@@ -87,149 +74,8 @@ pub fn build_router(state: SharedState) -> Router {
 }
 
 // ---------------------------------------------------------------------------
-// Address-exchange handlers
-// ---------------------------------------------------------------------------
-
-/// `POST /push` — verify and store a device's external address.
-async fn push_handler(
-    State(state): State<SharedState>,
-    Json(payload): Json<RendezvousPushPayload>,
-) -> Response {
-    // 1. Validate timestamp
-    if let Err(e) = verify_timestamp(payload.timestamp, state.clock.now()) {
-        warn!(error = %e, device = %tag(&payload.fingerprint), "push rejected: clock skew");
-        return error_response(StatusCode::BAD_REQUEST, e.to_string());
-    }
-
-    // 2. Extract Ed25519 key from DID fingerprint
-    let verifying_key = match ed25519_key_from_did(&payload.fingerprint) {
-        Ok(k) => k,
-        Err(e) => {
-            warn!(error = %e, device = %tag(&payload.fingerprint), "push rejected: bad fingerprint");
-            return error_response(StatusCode::BAD_REQUEST, e.to_string());
-        }
-    };
-
-    // 3. Verify signature
-    if let Err(e) = verify_push_sig(
-        &verifying_key,
-        &payload.fingerprint,
-        &payload.addr,
-        payload.timestamp,
-        payload.turn_relay_addr.as_deref(),
-        payload.relayable,
-        &payload.sig,
-    ) {
-        warn!(error = %e, device = %tag(&payload.fingerprint), "push rejected: bad signature");
-        return error_response(StatusCode::UNAUTHORIZED, e.to_string());
-    }
-
-    // The rule — after the signature, so it gates a handle that proved itself,
-    // and before anything is kept.
-    if state
-        .admission
-        .admit(&payload.fingerprint, payload.timestamp, payload.admission.as_deref())
-        .is_err()
-    {
-        warn!(device = %tag(&payload.fingerprint), "push rejected: not admitted by the relay's rule");
-        return not_admitted();
-    }
-
-    // 4. Validate addr is a valid SocketAddr
-    if payload.addr.parse::<std::net::SocketAddr>().is_err() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            format!("invalid addr: '{}'", payload.addr),
-        );
-    }
-
-    // 5. Optionally validate turn_relay_addr
-    if let Some(ref relay) = payload.turn_relay_addr {
-        if relay.parse::<std::net::SocketAddr>().is_err() {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                format!("invalid turn_relay_addr: '{relay}'"),
-            );
-        }
-    }
-
-    // 6. Store
-    let ttl = state.store.push(
-        &payload.fingerprint,
-        payload.addr.clone(),
-        payload.turn_relay_addr.clone(),
-        payload.relayable,
-        state.ttl_secs,
-    );
-    info!(device = %tag(&payload.fingerprint), ttl_secs = ttl, "relay push accepted");
-
-    Json(RendezvousPushResponse { expires_in: ttl }).into_response()
-}
-
-/// `GET /lookup/:fingerprint` — return the stored address for a device.
-async fn lookup_handler(
-    State(state): State<SharedState>,
-    Path(fingerprint): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    // Verify the requester when signed lookups are required OR the relay's rule
-    // reads a tag, which only a signed request can carry.
-    let ruled = state.admission.rule() != AdmissionRule::Anyone;
-    if state.require_lookup_auth || ruled {
-        let auth = headers
-            .get("Authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-
-        match verify_lookup_auth(auth, state.clock.now()) {
-            Err(e) => {
-                warn!(error = %e, target = %tag(&fingerprint), "lookup rejected: bad auth");
-                return error_response(StatusCode::UNAUTHORIZED, e.to_string());
-            }
-            Ok(requester) => {
-                if admit(&state, &requester).is_err() {
-                    warn!(requester = %tag(&requester.fingerprint), "lookup rejected: not admitted by the relay's rule");
-                    return not_admitted();
-                }
-            }
-        }
-    }
-
-    match state.store.lookup(&fingerprint) {
-        Some((addr, turn_relay_addr, relayable, remaining)) => Json(RendezvousLookupResponse {
-            addr,
-            expires_in: remaining,
-            turn_relay_addr,
-            online: true,
-            relayable,
-        })
-        .into_response(),
-        None => error_response(
-            StatusCode::NOT_FOUND,
-            format!("no entry for fingerprint '{}'", fingerprint),
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // The rule, and its operator
 // ---------------------------------------------------------------------------
-
-fn admit(state: &AppState, handle: &Handle) -> Result<(), crate::admission::Refusal> {
-    state
-        .admission
-        .admit(&handle.fingerprint, handle.ts, handle.admit.as_deref())
-}
-
-/// The one refusal the rule gives, whichever rule it is and whatever the caller
-/// lacked — so a refusal tells a stranger nothing about which key would have
-/// let them in.
-fn not_admitted() -> Response {
-    error_response(
-        StatusCode::FORBIDDEN,
-        "not admitted by this relay's rule".to_string(),
-    )
-}
 
 /// `POST /operator` — the relay's operator reads its rule or sets it.
 ///
@@ -291,16 +137,12 @@ fn kind(answer: &RelayOperatorResponse) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// `GET /health` (and `/healthz`) — liveness probe, no auth required.
-async fn health_handler(State(state): State<SharedState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "ok",
-        "address_entries": state.store.len(),
-    }))
+async fn health_handler() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
 }
 
 /// `GET /metrics` — Prometheus-format text metrics.
 async fn metrics_handler(State(state): State<SharedState>) -> impl IntoResponse {
-    let address_entries = state.store.len();
     // How many control sockets are held right now, and nothing about whose.
     // A count is not a join key: it says the relay is carrying work, and two
     // readings of it cannot be composed into anyone's history. It is here
@@ -310,10 +152,7 @@ async fn metrics_handler(State(state): State<SharedState>) -> impl IntoResponse 
     let reservations = state.circuits.reservation_count();
     let bridged = state.circuits.bridged_count();
     let body = format!(
-        "# HELP kotton_relay_address_entries Current live address entries\n\
-         # TYPE kotton_relay_address_entries gauge\n\
-         kotton_relay_address_entries {address_entries}\n\
-         # HELP kotton_relay_reservations Control sockets held right now\n\
+        "# HELP kotton_relay_reservations Control sockets held right now\n\
          # TYPE kotton_relay_reservations gauge\n\
          kotton_relay_reservations {reservations}\n\
          # HELP kotton_relay_circuits_bridged_total Circuits bridged since start\n\

@@ -745,7 +745,7 @@ pub(crate) fn keep_invited(
 }
 
 /// Hold every relay key this person keeps in this device's keyring, so its
-/// reservations and lookups at those relays present *mine*, and its reach note
+/// reservations and opens at those relays present *mine*, and its reach note
 /// offers the key that opens — and, at a relay they were invited to, the
 /// *invited* key that invite carried, with the key that opens beside it. Each relay's keys are held with the address its
 /// operator credential names ([`operated_url`]), so this device presents

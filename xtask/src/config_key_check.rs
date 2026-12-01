@@ -107,7 +107,7 @@ const NO_WRITER_YET: &[NoWriterYet] = &[
     },
     NoWriterYet {
         key: "stun_urls",
-        why: "reported by `kotton config status` and read by `load_nat_config`; the row \
+        why: "reported by `kotton config status`, and read by nothing else; the row \
               says `configured: false` on every machine that has ever existed",
     },
     NoWriterYet {

@@ -444,7 +444,7 @@ async fn drop_unreachable_drive(
 /// Refresh a paired node's `addresses` to a single freshly-observed,
 /// directly-dialable address.
 ///
-/// Called after a successful direct/hole-punched operational connect so the
+/// Called after a successful direct operational connect so the
 /// *next* dial tries the live address first, instead of re-timing-out on the
 /// stale enrollment-bootstrap address (implements the `PairedNode::addresses`
 /// "updated on each successful connect" contract).

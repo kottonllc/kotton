@@ -19,7 +19,7 @@
 #   runuser -u kotton-relay -- kotton-relay --state-dir /var/lib/kotton-relay operator enrol <key>
 
 [Unit]
-Description=Kotton relay: address exchange and blind circuits; it carries and keeps nothing
+Description=Kotton relay: doors and blind circuits under its key; it carries and keeps nothing
 Documentation=https://github.com/kottonllc/kotton/blob/main/docs/use/run-a-relay.md
 Wants=network-online.target
 After=network-online.target

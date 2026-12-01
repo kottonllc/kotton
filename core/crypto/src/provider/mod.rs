@@ -63,7 +63,7 @@ pub use mnemonic::Bip39MnemonicProvider;
 pub use os_random::OsRandom;
 pub use pair_handle::{
     contact_knock_to_dial, contact_knock_to_open, dm_inbox_handle, dm_inbox_target, door_announce_name, door_day, door_expect_name, epoch_at,
-    lookup_epochs, lookup_handle, publish_handle, PairHandle, CONTACT_KNOCK_INFO, CONTACT_KNOCK_LEN, DM_INBOX_INFO, DOOR_DAY_SECS,
+    lookup_handle, publish_handle, PairHandle, CONTACT_KNOCK_INFO, CONTACT_KNOCK_LEN, DM_INBOX_INFO, DOOR_DAY_SECS,
     DOOR_NAME_INFO, EPOCH_SECS, PAIR_HANDLE_INFO,
 };
 pub use pair_handshake::{

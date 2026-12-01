@@ -276,8 +276,9 @@ pub async fn relay_url(db: &SqlitePool) -> io::Result<Option<String>> {
 
 /// This machine's coordinator configuration.
 ///
-/// `last_push`, `last_lookup` and `server_reachable` are always `None` — `nat.rs`
-/// tracks them, and nothing carries them here. Stated
+/// `last_push`, `last_lookup` and `server_reachable` are always `None`: a relay keeps no
+/// address for a label and answers none, so nothing pushes or looks up, and nothing reads
+/// whether the relay answers here. Stated
 /// rather than left to be discovered: a status field that is structurally unset reads
 /// like a bug when it is a gap.
 pub async fn coord_status(db: &SqlitePool) -> io::Result<RendezvousStatusInfo> {
@@ -343,7 +344,7 @@ pub async fn config_items(db: &SqlitePool) -> io::Result<Vec<ConfigItem>> {
             configured: relay_url.is_some(),
             value: relay_url,
             key: RELAY_URL_KEY.to_string(),
-            capability: "peer address exchange and DM store-and-forward".to_string(),
+            capability: "the relay this device stands at: its doors and circuits".to_string(),
             command: "kotton config relay set <url>".to_string(),
         },
         ConfigItem {

@@ -8,7 +8,6 @@ use crate::circuit::Circuits;
 use crate::identity::{RelayKey, KEY_FILE};
 use crate::rule_tests::state_dir;
 use crate::server::{build_router, AppState};
-use crate::store::RendezvousStore;
 
 /// Clause 1: the first start makes the key beside `rule.json`, readable by the
 /// relay's user alone, and a second start finds that key rather than making
@@ -109,9 +108,6 @@ fn a_key_file_that_is_a_link_or_not_a_file_refuses_the_start() {
 async fn the_relays_key_signs_nothing() {
     let operator = crate::rule_tests::Operator::new();
     let state = Arc::new(AppState {
-        store: RendezvousStore::new(),
-        ttl_secs: 60,
-        require_lookup_auth: true,
         admission: Admission::in_memory(&operator.hex(), Default::default()),
         circuits: Circuits::new(),
         identity: RelayKey::from_bytes([7u8; 32]),
@@ -128,7 +124,7 @@ async fn the_relays_key_signs_nothing() {
         .filter_map(|rest| rest.split_once('"').map(|(path, _)| path.to_owned()))
         .map(|path| path.split('/').map(|seg| if seg.starts_with(':') { "x" } else { seg }).collect::<Vec<_>>().join("/"))
         .collect();
-    assert!(routes.len() >= 6 && routes.iter().any(|r| r == "/relay"), "the routes are read from the router: {routes:?}");
+    assert!(routes.len() >= 5 && routes.iter().any(|r| r == "/relay"), "the routes are read from the router: {routes:?}");
     let named_for_a_signature = |body: &str| {
         let lower = body.to_ascii_lowercase();
         lower.contains("\"sig\"") || lower.contains("signature")
@@ -175,4 +171,83 @@ async fn the_relays_key_signs_nothing() {
         }
     }
     assert!(read > 10, "core/wire's files were read at {}", wire.display());
+}
+
+/// The routes the router names, read from `server.rs` itself so a route added later is read too,
+/// each with its handler's name, a path parameter written as `x`.
+fn routes_of_the_router() -> Vec<(String, String)> {
+    include_str!("server.rs")
+        .split(".route(\"")
+        .skip(1)
+        .filter_map(|rest| {
+            let (path, after) = rest.split_once('"')?;
+            let handler = after.split_once('(')?.1.split([')', ',']).next()?.trim();
+            let handler = handler.rsplit("::").next()?.to_owned();
+            let path = path.split('/').map(|seg| if seg.starts_with(':') { "x" } else { seg }).collect::<Vec<_>>().join("/");
+            Some((path, handler))
+        })
+        .collect()
+}
+
+/// The source of the function `name` in `src`, from its `fn` to the next item.
+fn source_of<'a>(src: &'a str, name: &str) -> &'a str {
+    let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name}"));
+    let rest = &src[at..];
+    let end = rest[1..].find("\nfn ").or_else(|| rest[1..].find("\npub fn ")).or_else(|| rest[1..].find("\nasync fn ")).or_else(|| rest[1..].find("\npub async fn ")).map_or(rest.len(), |e| e + 1);
+    &rest[..end]
+}
+
+/// **No route of the relay reads a label, a signature or a tag from a header** (kotton-protocol,
+/// "A relay answers every ask under its key"; the relay keeps no address for a label and answers
+/// none, so the routes that read one are gone). Every route the router names is read from
+/// `server.rs`, and each handler's source is read: none takes the request's headers, but the
+/// operator's door, which reads its operator's own scheme (a key, a time and a signature over its
+/// body) and is no ask. Each route is asked by `GET` and by `POST` with a header and a body that
+/// carry a label, a signature and a tag, and answers as it does with neither; the paths the
+/// address exchange was asked at are paths with no route.
+#[tokio::test]
+async fn no_route_of_the_relay_reads_a_label_a_signature_or_a_tag_from_a_header() {
+    let operator = crate::rule_tests::Operator::new();
+    let state = Arc::new(AppState {
+        admission: Admission::in_memory(&operator.hex(), Default::default()),
+        circuits: Circuits::new(),
+        identity: RelayKey::from_bytes([7u8; 32]),
+        clock: Default::default(),
+        unasked: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+    let routes = routes_of_the_router();
+    assert!(routes.len() >= 5 && routes.iter().any(|(r, _)| r == "/relay"), "the routes are read from the router: {routes:?}");
+    let server = include_str!("server.rs");
+    let channel = include_str!("channel.rs");
+    for (route, handler) in &routes {
+        let src = if handler == "channel_handler" { source_of(channel, handler) } else { source_of(server, handler) };
+        let reads_headers = src.contains("HeaderMap") || src.contains("headers") || src.contains("Authorization");
+        if route == "/operator" {
+            assert!(reads_headers, "the operator's door reads its operator's header: {src}");
+        } else {
+            assert!(!reads_headers, "{route} ({handler}) reads a header: {src}");
+        }
+    }
+
+    // A label, a signature and a tag, in a header and in a body.
+    let handle = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let label: String = handle.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let header = format!("Ed25519 fingerprint={label} ts={} sig={} admit={}", crate::rule_tests::now(), "A".repeat(86), "B".repeat(43));
+    let body = format!(r#"{{"fingerprint":"{label}","sig":"{}","admission":"{}"}}"#, "A".repeat(86), "B".repeat(43));
+    for (route, _) in routes.iter().filter(|(r, _)| r != "/operator") {
+        for method in ["GET", "POST"] {
+            let bare = crate::rule_tests::http(&addr, method, route, None, b"").await;
+            let carried = crate::rule_tests::http(&addr, method, route, Some(&header), body.as_bytes()).await;
+            assert_eq!(bare.0, carried.0, "{method} {route} answered a label, a signature and a tag otherwise");
+        }
+    }
+    let (nowhere, _) = crate::rule_tests::http(&addr, "GET", "/no-such-route", None, b"").await;
+    for (method, path) in [("POST", "/push"), ("POST", "/presence"), ("GET", "/lookup/x")] {
+        let (status, _) = crate::rule_tests::http(&addr, method, path, Some(&header), body.as_bytes()).await;
+        assert_eq!((status, nowhere), (404, 404), "{method} {path} is a path the relay has no route for");
+    }
 }

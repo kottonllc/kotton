@@ -858,4 +858,35 @@ mod tests {
         assert_eq!(refused.presented, crate::relay_keys::Presented::Held(crate::relay_keys::Tier::Invited));
         assert_eq!(refused.meeting, FirstContact::SpokenCode);
     }
+
+    /// **A contact ceremony's door stands in a channel held to the key the device holds for its
+    /// relay.** With the relay's key held and another key completing the channel at the address,
+    /// the issuer's reservation is refused, as not the relay's refusal, and that machine read no
+    /// stand; the joiner's open is not sent there either. With the relay itself, the stand is
+    /// read and the issuer waits for its joiner.
+    #[tokio::test]
+    async fn a_ceremonys_door_stands_only_in_a_channel_under_the_key_held_for_the_relay() {
+        let relay = SigningKey::from_bytes(&[0x5d; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let (alice, ka) = identity("alice");
+        let presenting = Presenting::handed(None);
+
+        let (elsewhere, _, asked) =
+            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::Stands).await;
+        let err = run_issuer(&elsewhere, Some(&held), "ripple canyon ember", &alice, &ka, &No, Duration::from_secs(2), &presenting)
+            .await
+            .expect_err("a reservation was held at a machine under another key");
+        assert!(err.downcast_ref::<RefusedAtTheRelay>().is_none(), "another key was said as the relay's refusal: {err}");
+        let rv = rendezvous_for("ripple canyon ember").unwrap();
+        assert!(open_the_ceremonys_door(&elsewhere, Some(&held), &rv.handle, Duration::from_millis(500)).await.is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "that machine read a stand or an open");
+
+        let (itself, _, asked) =
+            crate::relay_answering_tests::answering_under(&relay, |_, _| kotton_wire::relay::Answer::Stands).await;
+        let err = run_issuer(&itself, Some(&held), "ripple canyon ember", &alice, &ka, &No, Duration::from_secs(1), &presenting)
+            .await
+            .expect_err("nobody joined");
+        assert!(!err.to_string().contains("relay reservation for the code"), "the relay itself did not take the stand: {err}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the relay read the one stand");
+    }
 }

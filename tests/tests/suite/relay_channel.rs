@@ -171,16 +171,21 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-/// A lookup stamped `ts` by the machine's clock, as a stranger: the status. The relay's one route
-/// that reads a time; the control that a clock a day off is a clock the relay refuses.
-async fn lookup_at(addr: &str, ts: i64) -> u16 {
+/// An operator's request, `ReadRule`, stamped `ts` by the machine's clock under a key that is no
+/// operator of the relay: the status. The operator's door is the relay's one route that reads a
+/// time, so this is the control that a clock a day off is a clock the relay refuses (401); in
+/// step, the request is read on and refused as no operator's (403). It is no ask, and nothing in
+/// the channel reads it.
+async fn an_operators_request_at(addr: &str, ts: i64) -> u16 {
     let k = random_key();
-    let did = did_of(&k);
-    let sig = URL_SAFE_NO_PAD.encode(k.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
-    let client = reqwest::Client::new();
-    client
-        .get(format!("http://{addr}/lookup/{did}"))
-        .header("Authorization", format!("Ed25519 fingerprint={did} ts={ts} sig={sig}"))
+    let key: String = k.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let body = serde_json::to_vec(&kotton_wire::rendezvous::RelayOperatorRequest::ReadRule).unwrap();
+    let sig = URL_SAFE_NO_PAD.encode(k.sign(&kotton_wire::rendezvous::operator_signing_input(&key, ts, &body)).to_bytes());
+    reqwest::Client::new()
+        .post(format!("http://{addr}/operator"))
+        .header("Authorization", format!("KottonOperator key={key} ts={ts} sig={sig}"))
+        .header("Content-Type", "application/json")
+        .body(body)
         .send()
         .await
         .expect("the relay answers")
@@ -351,8 +356,8 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
 
 /// The ask to stand has no field for a time: its length is its kind, the label, the strangers'
 /// byte, the places, the signature and the tag's place, and nothing else. A device whose clock
-/// is a day apart from the relay's stands, beside a control that a header stamped a day off is
-/// refused. The relay's own clock, moved a day ahead and a day behind, is held by the relay's
+/// is a day apart from the relay's stands, beside a control that an operator's request stamped a
+/// day off is refused. The relay's own clock, moved a day ahead and a day behind, is held by the relay's
 /// own test, `channel::tests::a_relay_whose_clock_is_a_day_off_admits_a_stand`: this suite
 /// runs the built relay and cannot move its clock.
 #[tokio::test]
@@ -360,11 +365,12 @@ async fn a_relay_whose_clock_is_a_day_off_admits_a_reservation() {
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
     let label = random_key();
     let _holder = stand(&relay_addr, &label).await;
+    assert_eq!(an_operators_request_at(&relay_addr, now()).await, 403, "in step, the request is read on");
     for skew in [-86_400, 86_400] {
         assert_eq!(
-            lookup_at(&relay_addr, now() + skew).await,
+            an_operators_request_at(&relay_addr, now() + skew).await,
             401,
-            "the control: a header a day off the relay's clock is refused"
+            "the control: a request a day off the relay's clock is refused"
         );
         let other = random_key();
         let (mut s, mut ch) = channel(&relay_addr).await;

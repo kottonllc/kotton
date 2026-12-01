@@ -479,10 +479,8 @@ async fn joined_device_gets_a_working_session() {
 /// Setting the rendezvous relay at runtime (`relay set` → `RendezvousSet`) applies
 /// live on the running daemon — it persists the value AND drives
 /// `DeviceRuntime::reconfigure_network` without error (the dial side reads the new
-/// value immediately; presence re-registers when the node has a reflexive). Smoke
-/// test for the live-apply path: it runs and is non-destructive. Full
-/// reachability-after-set is covered once the boot-relay-less STUN re-probe lands
-/// (see NETWORK-CONFIG-LIVE-RELOAD.md).
+/// value immediately, and the reservation moves to the new relay). Smoke test for
+/// the live-apply path: it runs and is non-destructive.
 #[tokio::test]
 async fn rendezvous_set_applies_live_without_error() {
     init_crypto();

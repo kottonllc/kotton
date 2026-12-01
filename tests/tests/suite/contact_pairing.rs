@@ -748,7 +748,7 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite() {
         other => panic!("the rule was not set: {other:?}"),
     }
     assert!(
-        crate::vault::refused_by_the_rule(&crate::vault::a_push_at(&bx.relay_url, None).await),
+        crate::vault::refused_by_the_rule(&crate::vault::a_stand_at(&bx.relay_url, None).await),
         "a stranger is refused under the people I invite"
     );
     assert_eq!(
@@ -821,7 +821,7 @@ async fn a_joiner_who_holds_no_key_of_a_narrowed_relay_opens_the_ceremonys_door(
     let (carol_did, _) = c.client.create_user("carol", TEST_PASSPHRASE).await.expect("carol");
     assert_eq!(c.runtime.reachability().present_at_own_relay(), None, "carol holds no key at the relay");
     assert!(
-        crate::vault::refused_by_the_rule(&crate::vault::a_push_at(&bx.relay_url, None).await),
+        crate::vault::refused_by_the_rule(&crate::vault::a_stand_at(&bx.relay_url, None).await),
         "the relay reads a key where one is read"
     );
 

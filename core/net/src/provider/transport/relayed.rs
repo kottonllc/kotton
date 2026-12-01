@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A relay's circuit, and the handshake it carries.
 //!
-//! When direct connection and NAT hole-punching both fail, two nodes reach each other
+//! When a direct connection fails, two nodes reach each other
 //! through the Kotton relay, which bridges a WebSocket between them (see `infra/relay`).
 //! Over that bridged byte stream runs the one handshake every connection begins with
 //! (kotton-protocol's *One handshake admits a device, by the identity's log*;

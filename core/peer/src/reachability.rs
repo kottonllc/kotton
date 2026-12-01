@@ -2,14 +2,12 @@
 //! Being reachable: the inbound half of the mesh.
 //!
 //! [`nat`](crate::nat) is how this device reaches another one. This is how it
-//! arranges to *be* reached — the QUIC socket peers dial, the presence
-//! registration that says where to dial it, and the relay reservation that
-//! carries a circuit when nothing direct works.
+//! arranges to *be* reached — the QUIC socket peers dial, and the relay
+//! reservation that carries a circuit when nothing direct works.
 //!
-//! Four pieces of state — the live NAT config, the STUN-learned reflexive
-//! address, the presence task, and the relay-changed signal — are here and not
-//! on `DeviceRuntime`, where every method could reach them though only these
-//! three tasks use them. They are one
+//! Two pieces of state — the live NAT config and the relay-changed signal — are
+//! here and not on `DeviceRuntime`, where every method could reach them though
+//! only these tasks use them. They are one
 //! piece of state with one lifetime, and it is peer authority: reachability is
 //! about which of a user's devices can find this one, not about the machine.
 //!
@@ -23,11 +21,11 @@
 //! reconnects when the relay changes, and there is no reservation to serve
 //! without one.
 //!
-//! # What the coordination server learns
+//! # What a relay learns
 //!
-//! The presence registrar announces one entry **per paired peer**, under the
-//! handle only that peer derives — see [`crate::rendezvous`], which owns that
-//! decision and the coexistence window that has not closed yet.
+//! A reservation stands **per paired peer**, under the handle only that peer
+//! derives — see [`crate::rendezvous`]. A relay keeps no address for a label and
+//! answers none, so nothing here publishes where this device is.
 
 use kotton_wire::ipc::{RelayReadout, RelayState};
 use crate::door::PeerHandler;
@@ -36,7 +34,6 @@ use crate::rendezvous;
 use crate::relay_keys::{relay_id, RelayId};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
-use kotton_net::rendezvous::client::RendezvousClient;
 use kotton_net::transport::quic::tls::Admission;
 use kotton_net::transport::{Door, HeldKeys, RelayClient, RelayedInbound};
 use kotton_net::QuicTransport;
@@ -46,10 +43,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
 use std::time::Duration;
-
-/// Re-push interval for the presence registrar. The relay TTL defaults to 60s, so
-/// re-pushing at ~ttl/2 keeps the entry continuously live.
-const PRESENCE_REPUSH_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Reconnect interval after a relay reservation drops (e.g. the relay restarts).
 const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,8 +62,7 @@ const RESERVATION_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// peers able to open a connection to it.
 ///
 /// Configuration is live rather than boot-time. A runtime `relay set` calls
-/// [`reconfigure`](Self::reconfigure) and both the presence registration and the
-/// inbound reservation move to the new relay without a restart — which is what
+/// [`reconfigure`](Self::reconfigure) and the inbound reservation moves to the new relay without a restart — which is what
 /// lets a device boot with no relay at all and become reachable afterwards.
 /// One contact pair's mailbox: where a message from them lands, and who may
 /// land it.
@@ -107,19 +99,12 @@ pub struct DmDoor {
 
 pub struct Reachability {
     /// The device's operational Ed25519 key. Its Montgomery form is the static a circuit's
-    /// handshake answers under, it authenticates the QUIC path's TLS,
-    /// signs presence pushes, and *is* the identifier peers look this device up
-    /// by — the relay extracts the verifying key from the DID it is given.
+    /// handshake answers under, and it authenticates the QUIC path's TLS.
     signing_key: SigningKey,
 
     /// The live reachability config — the source of truth both the dial side and
     /// the tasks here read, so a change takes effect without a restart.
     nat: RwLock<NatNetworkConfig>,
-
-    /// This device's STUN-probed reflexive address, captured when the peer
-    /// listener binds. Reused to re-register presence on a relay change (the
-    /// socket is unchanged across the swap). `None` until a STUN-probed bind.
-    reflexive: RwLock<Option<SocketAddr>>,
 
     /// Where this device's peer listener actually bound — read back off the
     /// socket, never copied from the config that asked for it. `None` until
@@ -132,13 +117,8 @@ pub struct Reachability {
     /// socket is the only thing that knows.
     peer_listen_addr: RwLock<Option<SocketAddr>>,
 
-    /// The running presence registrar, so a relay change can abort and respawn it
-    /// against the new relay.
-    presence_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-
     /// Signals the always-running reservation listener to reconnect. This is the
-    /// load-bearing inbound path: it needs only the relay URL, no STUN and no
-    /// reflexive address.
+    /// load-bearing inbound path: it needs only the relay URL.
     relay_changed: tokio::sync::Notify,
 
     /// The reservations whose control socket is open on the relay right now,
@@ -187,8 +167,8 @@ pub struct Reachability {
     admission: Admission,
 
     /// The relay admission keys this device holds, by relay
-    /// ([`crate::relay_keys`]). Read at every reservation, circuit, lookup and
-    /// push this reachability makes.
+    /// ([`crate::relay_keys`]). Read at every reservation and circuit this
+    /// reachability makes.
     relay_keys: crate::relay_keys::RelayKeyring,
 }
 
@@ -203,9 +183,7 @@ impl Reachability {
         Self {
             signing_key,
             nat: RwLock::new(nat),
-            reflexive: RwLock::new(None),
             peer_listen_addr: RwLock::new(None),
-            presence_task: tokio::sync::Mutex::new(None),
             relay_changed: tokio::sync::Notify::new(),
             relay_live: Arc::new(RwLock::new(HashSet::new())),
             relay_wanted: std::sync::atomic::AtomicUsize::new(0),
@@ -303,8 +281,8 @@ impl Reachability {
     /// The live paired-key allowlist, for the daemon to seed and keep current as
     /// devices are paired and revoked.
     ///
-    /// One set, shared: the TLS verifier admits exactly the devices the presence
-    /// registrar announces to. Handing out the `Arc` rather than copies is what
+    /// One set, shared: the TLS verifier admits exactly the devices the
+    /// reservations stand for. Handing out the `Arc` rather than copies is what
     /// keeps that true — a second copy would drift the day one of them was updated
     /// and the other was not.
     /// The live mailbox registry — see the field. The daemon replaces its
@@ -323,20 +301,15 @@ impl Reachability {
         Arc::clone(&self.paired_keys)
     }
 
-    /// Bind the QUIC peer-listener on `port` and start maintaining presence.
+    /// Bind the QUIC peer-listener on `port`.
     ///
     /// Returns the bound listener; the caller owns the accept loop. Only devices
     /// in [`paired_keys`](Self::paired_keys) can complete the handshake, and the
     /// set is consulted at each one — removing a key revokes access without a
     /// restart.
     ///
-    /// When the relay's STUN responder is configured, the socket is STUN-probed
-    /// first so the device learns its reflexive address, and a presence registrar
-    /// keeps it findable through the relay even while it initiates nothing.
-    ///
-    /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1` and the STUN
-    /// probe and presence registration are skipped: the run has declared that
-    /// nothing off this machine will dial it.
+    /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1`: the run has
+    /// declared that nothing off this machine will dial it.
     /// Read the bound address back off the socket and keep it, so this node can
     /// tell a peer where to dial it. `local_addr()` is the only source that is
     /// right for a port-0 bind.
@@ -348,8 +321,7 @@ impl Reachability {
 
     /// Bind the local-network door's listener
     /// ([`crate::local_door`]): an ephemeral port, admitting exactly the devices
-    /// [`paired_keys`](Self::paired_keys) admits, with no STUN probe and no presence
-    /// registration — it is a door on one network, not a way to be found on the
+    /// [`paired_keys`](Self::paired_keys) admits — it is a door on one network, not a way to be found on the
     /// internet, and it is not [`peer_listen_addr`](Self::peer_listen_addr).
     ///
     /// A fresh port each time the door opens — and the device's keeper reopens an
@@ -400,54 +372,16 @@ impl Reachability {
         let local_only = crate::scope::local_only();
         let bind = SocketAddr::from((crate::scope::bind_ip_for(local_only), port));
 
-        // Snapshot the LIVE config; a later `relay set` re-registers presence
-        // against the new value through `reconfigure`.
-        let nat = self.nat();
-        // A loopback socket has no reflexive address worth learning and nothing
-        // off-machine could act on the presence entry, so local-only skips both
-        // rather than failing the bind when the STUN probe cannot leave the host.
-        let relay_stun = if local_only {
-            None
-        } else {
-            nat.relay_stun_addr
-                .as_deref()
-                .and_then(|s| s.parse::<SocketAddr>().ok())
-        };
-
-        let Some(relay_stun) = relay_stun else {
-            let listener = transport.listen(&Address::Quic(bind)).await.map_err(|e| {
-                anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}")
-            })?;
-            self.remember_peer_listen_addr(listener.as_ref());
-            tracing::info!(%bind, "QUIC peer listener bound");
-            return Ok(listener);
-        };
-
-        let (listener, reflexive) =
-            transport.listen_with_stun(bind, relay_stun).await.map_err(|e| {
-                anyhow::anyhow!("failed to bind STUN-probed QUIC listener on port {port}: {e}")
-            })?;
+        let listener = transport.listen(&Address::Quic(bind)).await.map_err(|e| {
+            anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}")
+        })?;
         self.remember_peer_listen_addr(listener.as_ref());
-        tracing::info!(port, %reflexive, "QUIC peer listener bound (STUN-probed)");
-
-        // Remember the reflexive address so a relay change can re-register
-        // presence without rebinding the socket.
-        *self.reflexive.write().unwrap() = Some(reflexive);
-
-        if nat.relay_url.is_empty() {
-            tracing::warn!(
-                "relay_stun_addr set but relay_url empty — presence will not be maintained"
-            );
-        } else {
-            self.spawn_presence_registrar(&nat.relay_url, relay_id(nat.relay_key.as_deref()), reflexive).await?;
-            tracing::info!(%reflexive, "presence registrar started");
-        }
+        tracing::info!(%bind, "QUIC peer listener bound");
         Ok(listener)
     }
 
     /// Hold a reservation on the relay and serve the circuits that arrive on it
-    /// — the inbound path for when direct, punch and
-    /// TURN all fail. Each circuit carries the handshake, answered under this
+    /// — the inbound path for when no direct path answers. Each circuit carries the handshake, answered under this
     /// device's key.
     ///
     /// Always started, whether or not a relay is configured: it idles until one is
@@ -463,53 +397,13 @@ impl Reachability {
 
     /// Apply a reachability config change (e.g. a runtime `relay set`) to the
     /// running device: update the live cell the dial side reads, move the inbound
-    /// reservation to the new relay, and re-register presence. No restart.
+    /// reservation to the new relay. No restart.
     pub async fn reconfigure(&self, nat: NatNetworkConfig) -> Result<()> {
-        let relay_url = nat.relay_url.clone();
-        let relay = relay_id(nat.relay_key.as_deref());
         *self.nat.write().unwrap() = nat;
 
         // Inbound reachability: the reservation listener needs only the URL, so it
         // works even from a relay-less boot. This is the load-bearing path.
         self.relay_changed.notify_one();
-
-        // Direct-dial presence (secondary): only meaningful once a STUN-probed
-        // bind has given us a reflexive address. Best-effort.
-        let reflexive = *self.reflexive.read().unwrap();
-        if let Some(reflexive) = reflexive {
-            self.spawn_presence_registrar(&relay_url, relay, reflexive).await?;
-        }
-        Ok(())
-    }
-
-    /// Spawn the presence registrar against `relay_url`, replacing any prior one.
-    /// No-op when `relay_url` is empty.
-    ///
-    /// Presence is what makes this device findable. It announces the address once
-    /// per paired peer, under the per-pair handle that peer derives
-    /// ([`crate::rendezvous`]) — plus, during the coexistence window, under the
-    /// durable DID an un-upgraded peer still looks for.
-    async fn spawn_presence_registrar(
-        &self,
-        relay_url: &str,
-        relay: Option<RelayId>,
-        reflexive: SocketAddr,
-    ) -> Result<()> {
-        let mut slot = self.presence_task.lock().await;
-        if let Some(old) = slot.take() {
-            old.abort();
-        }
-        if relay_url.is_empty() {
-            return Ok(());
-        }
-        *slot = Some(tokio::spawn(run_presence_registrar(
-            relay_url.to_string(),
-            relay,
-            self.signing_key.clone(),
-            Arc::clone(&self.paired_keys),
-            reflexive,
-            self.relay_keys(),
-        )));
         Ok(())
     }
 
@@ -520,8 +414,7 @@ impl Reachability {
     /// The identities are per-pair, per-epoch handles ([`crate::rendezvous`],
     /// step 6): each paired peer gets a reservation under the handle only it
     /// derives, held for the **current and previous** epoch — a reservation is a
-    /// live connection, so unlike a push it cannot absorb clock skew after the
-    /// fact. While [`rendezvous::ANNOUNCE_DURABLE_DID`] holds, the durable
+    /// live connection, so it cannot absorb clock skew after the fact. While [`rendezvous::ANNOUNCE_DURABLE_DID`] holds, the durable
     /// reservation stays beside them so an un-upgraded peer's dial still lands.
     ///
     /// `2N + 1` held connections during coexistence. The set is re-reconciled
@@ -830,95 +723,6 @@ async fn serve_relayed_conn(conn: RelayedInbound, handler: PeerHandler) {
     }
 }
 
-/// Persistent presence registrar: re-push this device's
-/// reflexive address (with `relayable = true`) every
-/// [`PRESENCE_REPUSH_INTERVAL`], so a peer can find it via `/lookup` even when it
-/// is initiating nothing. Runs until aborted or the process exits.
-///
-/// **One announcement per paired peer**, each under the handle only that peer can
-/// derive ([`crate::rendezvous`]). A device announcing one address under one
-/// durable name hands the coordination server a join key; announcing the same
-/// address under names no two peers can connect hands it nothing that composes.
-/// The cost is one small request per peer per cycle instead of one in total, and
-/// the gain is that a curious peer learns nothing about the rest of the mesh
-/// either.
-///
-/// While [`ANNOUNCE_DURABLE_DID`] holds, the durable announcement goes out beside
-/// them so an un-upgraded peer still finds this device. That is the coexistence
-/// window, and it is why the property is not yet true.
-async fn run_presence_registrar(
-    relay_url: String,
-    relay: Option<RelayId>,
-    signing_key: SigningKey,
-    paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
-    reflexive: SocketAddr,
-    keys: crate::relay_keys::RelayKeyring,
-) {
-    // Coexistence only (ROTATING-RENDEZVOUS-HANDLES step 4); `None` once the
-    // window closes, or if this device's own DID will not derive — in which case
-    // the rotating handles are still fine, since they derive from the same key by
-    // a different path.
-    // What the current announcement covers. Rebuilt only when the epoch rolls
-    // over or the paired set changes: a `RendezvousClient` owns an HTTP
-    // connection pool, and rebuilding one per cycle would drop the relay's
-    // keep-alive on every push.
-    let mut covers: Option<(u64, HashSet<VerifyingKey>, Option<String>)> = None;
-    let mut clients: Vec<RendezvousClient> = Vec::new();
-
-    loop {
-        let now = rendezvous::unix_now();
-        let epoch = kotton_crypto::epoch_at(now);
-        let peers: HashSet<VerifyingKey> = paired_keys.read().unwrap().clone();
-        // The key this device presents here, compared by its text so a
-        // rotation rebuilds the clients that carry it.
-        let admit = relay.and_then(|r| keys.present_at(&r));
-        let admit_text = admit.as_ref().map(|k| k.to_text());
-
-        let stale = match &covers {
-            Some((covered_epoch, covered_peers, covered_admit)) => {
-                *covered_epoch != epoch || *covered_peers != peers || *covered_admit != admit_text
-            }
-            None => true,
-        };
-        if stale {
-            clients = peers
-                .iter()
-                .filter_map(|peer| match rendezvous::publish_to(&signing_key, peer.as_bytes(), now) {
-                    Ok(handle) => Some(
-                        RendezvousClient::new(
-                            relay_url.clone(),
-                            handle.did.to_string(),
-                            handle.signing_key,
-                        )
-                        .with_admission(admit.clone()),
-                    ),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "presence: no handle for a paired peer");
-                        None
-                    }
-                })
-                .collect();
-            covers = Some((epoch, peers, admit_text));
-        }
-
-        let mut announced = 0usize;
-        for client in &clients {
-            match client.push(reflexive, None, true).await {
-                Ok(_) => announced += 1,
-                Err(e) if rendezvous::is_identity_refusal(&e) => tracing::warn!(
-                    "presence: the relay's admission rule refused this handle — its operator \
-                     narrowed who may use it and this device presents no admission tag it \
-                     accepts, so this device is not findable through it"
-                ),
-                Err(e) => tracing::warn!(error = %e, "presence push failed for a pair handle"),
-            }
-        }
-        tracing::debug!(addr = %reflexive, epoch, announced, "presence re-pushed");
-
-        tokio::time::sleep(PRESENCE_REPUSH_INTERVAL).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,7 +744,7 @@ mod tests {
                 ..NatNetworkConfig::default()
             })
             .await
-            .expect("no reflexive address yet, so presence is skipped rather than failing");
+            .expect("a relay set takes effect at once");
 
         assert_eq!(device.nat().relay_url, "https://relay.example");
     }
@@ -959,7 +763,7 @@ mod tests {
                 ..NatNetworkConfig::default()
             })
             .await
-            .expect("presence is skipped without a reflexive address");
+            .expect("a relay set takes effect at once");
 
         let named = device.relay_readout();
         assert_eq!(named.state, RelayState::Down, "{named:?}");
@@ -980,7 +784,7 @@ mod tests {
         let listener = device
             .bind_peer_listener(0)
             .await
-            .expect("binding needs no relay, no STUN, and no paired peers");
+            .expect("binding needs no relay and no paired peers");
 
         let Address::Quic(addr) = listener.local_addr() else {
             panic!("the peer listener is QUIC");

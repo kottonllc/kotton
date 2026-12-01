@@ -1,34 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Which identifiers this device announces under, and looks a peer up by.
+//! Which labels this device stands under, and which a dial names.
 //!
-//! One file, so the policy of rotating rendezvous handles has one place to
-//! live. The derivation is [`kotton_crypto::pair_handle`]; what is here is the policy
-//! question it leaves open — *which* handles a device publishes, in what order a
-//! lookup tries them.
+//! One file, so the policy of rotating pair handles has one place to live. The derivation is
+//! [`kotton_crypto::pair_handle`]; what is here is the policy question it leaves open — *which*
+//! handles a device stands under at a relay, and in what order a dial names them.
 //!
 //! # The property this is for
 //!
-//! A coordination server told "device `did:key:z6Mk…` is at `203.0.113.9`" holds
-//! an identifier joined to a location. Repeated, that composes into a
-//! presence-and-association history — an asset built out of somebody else's life.
-//! Per-pair, per-epoch handles remove the join key: each observation still exists,
-//! and no two of them link.
+//! A relay that sees one label at every reservation and every circuit of a device holds an
+//! identifier it can join observations by. Per-pair, per-epoch handles remove the join key: each
+//! observation still exists, and no two of them link. A relay keeps no address for any label and
+//! answers none, so a label is shown a relay only where a door stands and a circuit is opened.
 //!
 //! # Nothing durable
 //!
-//! A device does not announce under its durable DID beside its rotating handles:
-//! there is no durable identity, durable reservation, durable dial fallback or
-//! durable presence push here, and nothing here can name a device durably to a
-//! relay. A relay can learn only that *a handle* was at *an address* at *a
-//! time*, which composes into nothing.
+//! A device does not stand under its durable DID beside its rotating handles, and no dial names
+//! one: there is no durable identity, durable reservation or durable dial here, and nothing here
+//! can name a device durably to a relay.
 
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_crypto::PairHandle;
-use kotton_crypto::{
-    dm_inbox_handle, dm_inbox_target, epoch_at, lookup_epochs, lookup_handle, publish_handle,
-};
-use kotton_net::rendezvous::client::RendezvousError;
+use kotton_crypto::{dm_inbox_handle, dm_inbox_target, epoch_at, lookup_handle, publish_handle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 
@@ -44,38 +37,6 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The handle to publish this device's address under so `peer_pub` can find it.
-///
-/// One per paired peer, by construction: a handle a second peer could recognise
-/// would be a join key of its own, so being reachable by three devices means three
-/// announcements rather than one shared one.
-pub fn publish_to(signing_key: &SigningKey, peer_pub: &[u8; 32], now: u64) -> Result<PairHandle> {
-    publish_handle(signing_key, peer_pub, epoch_at(now))
-}
-
-/// The fingerprints to look `peer_pub` up under, in the order to try them.
-///
-/// The peer's handles for the current epoch and one either side — a lookup at
-/// 10:59 must still find a device that published at 10:01 — followed, while
-/// [`ANNOUNCE_DURABLE_DID`] holds, by the peer's durable DID so an un-upgraded
-/// peer is still reachable.
-pub fn lookup_candidates(
-    signing_key: &SigningKey,
-    peer_pub: &[u8; 32],
-    now: u64,
-) -> Result<Vec<String>> {
-    let candidates: Vec<String> = lookup_epochs(now)
-        .into_iter()
-        .filter_map(|epoch| lookup_handle(signing_key, peer_pub, epoch).ok())
-        .map(|did| did.to_string())
-        .collect();
-
-    if candidates.is_empty() {
-        anyhow::bail!("no rendezvous identifier could be derived for this peer");
-    }
-    Ok(candidates)
-}
-
 /// The handles this device holds relay **reservations** under so `peer_pub` can
 /// open a circuit to it (ROTATING-RENDEZVOUS-HANDLES step 6).
 ///
@@ -87,8 +48,7 @@ pub fn lookup_candidates(
 /// one still held, and one whose clock is ahead names what it thinks is
 /// "previous", which is the target's "current".
 ///
-/// One per paired peer, like the presence announcements and for the same
-/// reason: a label a second peer could recognise would be a join key. The cost
+/// One per paired peer, for this reason: a label a second peer could recognise would be a join key. The cost
 /// is `2N` held connections per device (`+1` while [`ANNOUNCE_DURABLE_DID`]
 /// keeps the durable reservation beside them), and the relay's
 /// `MAX_RESERVATIONS` divides by that.
@@ -264,21 +224,6 @@ pub fn circuit_attempts(
     Ok(attempts)
 }
 
-/// Whether a relay rejected an announcement because of *who* made it: the
-/// signature verified and the relay's rule refused the request.
-///
-/// Its cause is the relay's admission rule, which its operator sets over the
-/// wire: an operator narrowed who may use it to *only my devices* or *the people I
-/// invite*, and this request carried no admission tag under a key the relay
-/// accepts. The rule admits by proof — a MAC under a key the admitted set holds —
-/// and never by identity, so a handle is refused or admitted exactly as a durable
-/// DID would be. A device presents a tag under the admission key it holds for its
-/// relay ([`crate::relay_keys`]); one that holds none is refused by a relay whose
-/// rule has been narrowed.
-pub fn is_identity_refusal(error: &RendezvousError) -> bool {
-    matches!(error, RendezvousError::HttpError { status: 403, .. })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,68 +238,36 @@ mod tests {
         )
     }
 
-    /// The whole point: what A publishes under is the first thing B tries, with
-    /// neither having exchanged anything.
-    #[test]
-    fn what_one_publishes_is_what_the_other_tries_first() {
-        let (a, b) = pair();
-        let now = 1_760_000_000;
-
-        let published = publish_to(&a, &b.verifying_key().to_bytes(), now).unwrap();
-        let tried = lookup_candidates(&b, &a.verifying_key().to_bytes(), now).unwrap();
-
-        assert_eq!(tried[0], published.did.to_string());
-    }
-
-    /// A lookup late in an epoch still finds an address published early in it, and
-    /// one early in an epoch still finds the previous one's — the tolerance exists
-    /// so that a few minutes of clock skew reads as skew, not as an outage.
-    #[test]
-    fn a_lookup_spans_the_epoch_boundary() {
-        let (a, b) = pair();
-        let published_at = 4 * EPOCH_SECS + 10;
-        let looked_up_at = 5 * EPOCH_SECS + 10; // the next epoch
-
-        let published = publish_to(&a, &b.verifying_key().to_bytes(), published_at).unwrap();
-        let tried = lookup_candidates(&b, &a.verifying_key().to_bytes(), looked_up_at).unwrap();
-
-        assert!(
-            tried.contains(&published.did.to_string()),
-            "an epoch-old announcement is still findable"
-        );
-    }
-
     /// A device's handle for one peer is meaningless to another: a third device
-    /// that knows both cannot tell that two announcements are the same machine.
+    /// that knows both cannot tell that two reservations are the same machine.
     #[test]
     fn a_handle_names_a_pair_not_a_device() {
         let (a, b) = pair();
         let (_, c) = pair();
         let now = 1_760_000_000;
 
-        let to_b = publish_to(&a, &b.verifying_key().to_bytes(), now).unwrap();
-        let to_c = publish_to(&a, &c.verifying_key().to_bytes(), now).unwrap();
+        let to_b = reservation_handles(&a, &b.verifying_key().to_bytes(), now);
+        let to_c = reservation_handles(&a, &c.verifying_key().to_bytes(), now);
 
-        assert_ne!(to_b.did.to_string(), to_c.did.to_string());
+        assert_ne!(to_b[0].did.to_string(), to_c[0].did.to_string());
     }
 
-    /// And it is meaningless across time: next epoch's announcement does not link
+    /// And it is meaningless across time: next epoch's reservation does not link
     /// to this one's, which is what stops observations composing into a history.
     #[test]
     fn a_handle_does_not_survive_its_epoch() {
         let (a, b) = pair();
         let b_pub = b.verifying_key().to_bytes();
 
-        let now = publish_to(&a, &b_pub, 6 * EPOCH_SECS).unwrap();
-        let later = publish_to(&a, &b_pub, 7 * EPOCH_SECS).unwrap();
+        let now = reservation_handles(&a, &b_pub, 6 * EPOCH_SECS);
+        let later = reservation_handles(&a, &b_pub, 8 * EPOCH_SECS);
 
-        assert_ne!(now.did.to_string(), later.did.to_string());
+        assert!(later.iter().all(|l| now.iter().all(|n| n.did.to_string() != l.did.to_string())));
     }
 
     // ── circuits (step 6) ─────────────────────────────────────────────────
 
-    /// The reservation a device holds is the first thing a peer's dial names —
-    /// the publish/lookup symmetry, on the circuit path.
+    /// The reservation a device holds is the first thing a peer's dial names.
     #[test]
     fn what_one_reserves_under_is_what_the_other_dials_first() {
         let (a, b) = pair();
@@ -429,18 +342,5 @@ mod tests {
             }
             assert_ne!(at.target_pub, bob.verifying_key().to_bytes());
         }
-    }
-
-    /// Step 5's assertion, kept after the window closed so it cannot quietly reopen:
-    /// nothing looks a peer up by a durable identifier.
-    #[test]
-    fn nothing_looks_a_peer_up_by_a_durable_identifier() {
-        let (a, b) = pair();
-        let tried = lookup_candidates(&b, &a.verifying_key().to_bytes(), 1_760_000_000).unwrap();
-        let a_durable = DidKeyMethod::from_public_key_bytes(&a.verifying_key().to_bytes())
-            .unwrap()
-            .to_string();
-        assert!(!tried.is_empty());
-        assert!(!tried.contains(&a_durable));
     }
 }

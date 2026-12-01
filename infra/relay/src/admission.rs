@@ -35,8 +35,7 @@
 //! a tag the rule does not read is. An open whose tag the rule does not read is
 //! refused here, door for strangers or not. The rule is not set aside by a
 //! stranger: a door for strangers is made only by a holder the rule let stand.
-//! The address exchange's header door (`/push`, `/lookup`) reads the keys that
-//! stand. Narrowing the rule is immediate — the invited key stops being read, at
+//! Narrowing the rule is immediate — the invited key stops being read, at
 //! the door and for every reservation already held, which a set asks again and
 //! drops if the new rule refuses it — and removing one person is rotating the key
 //! they held, with the one before it accepted until the next rotation. Each key
@@ -75,7 +74,7 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use kotton_wire::relay::{open_tag_input, stand_tag_input};
 use kotton_wire::rendezvous::{
-    admission_tag_input, AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
+    AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -142,8 +141,8 @@ impl Default for RuleState {
     /// devices*, with no key any device holds (RFC-0084, fork 2, the owner's
     /// ruling of 2026-10-01). A relay is created with an operator and no rule,
     /// because the rule's keys are minted at the desktop and handed over the
-    /// operator wire; until that first set, nothing reserves, opens a circuit or
-    /// stores an address here. The operator's first set replaces it; nothing
+    /// operator wire; until that first set, nothing reserves or opens a circuit
+    /// here. The operator's first set replaces it; nothing
     /// else does.
     fn default() -> Self {
         Self {
@@ -157,19 +156,6 @@ impl Default for RuleState {
 }
 
 impl RuleState {
-    /// Whether this rule admits a handle whose `fingerprint` signed `ts` and
-    /// which carried `tag` (base64url), at the address exchange's header door:
-    /// a key that stands, and never the key that opens alone.
-    pub fn admits(&self, fingerprint: &str, ts: i64, tag: Option<&str>) -> bool {
-        if self.rule == AdmissionRule::Anyone {
-            return true;
-        }
-        let Some(tag) = tag.and_then(|t| URL_SAFE_NO_PAD.decode(t).ok()) else {
-            return false;
-        };
-        self.stands(&admission_tag_input(fingerprint, ts), &tag)
-    }
-
     /// Whether this rule lets the holder of `label` stand, in the channel of `hash`, with
     /// `tag`: HMAC-SHA256 over [`stand_tag_input`] of the hash and the label, under a key the
     /// rule lets stand — never the key that opens. Asked when a stand is read and, for what
@@ -302,39 +288,11 @@ impl Admission {
         self.state.read().unwrap().clone()
     }
 
-    /// **The door.** Whether a request whose handle `fingerprint` signed `ts`, and
-    /// which carried `tag` (base64url), is admitted under the rule held now.
-    ///
-    /// Called after the handle's signature is verified and before the relay
-    /// answers anything; never after.
-    pub fn admit(&self, fingerprint: &str, ts: i64, tag: Option<&str>) -> Result<(), Refusal> {
-        self.admit_then(fingerprint, ts, tag, || ())
-    }
-
-    /// The door, and `then` run behind it while the rule it read is still the
-    /// rule: a set waits for `then` to finish, and `then` never runs under a
-    /// rule that has already been replaced. A stand holds a reservation the
-    /// same way ([`Self::admit_stand_then`]), so no reservation can be taken
-    /// under the old rule after the set's sweep has passed it by.
-    pub fn admit_then<R>(
-        &self,
-        fingerprint: &str,
-        ts: i64,
-        tag: Option<&str>,
-        then: impl FnOnce() -> R,
-    ) -> Result<R, Refusal> {
-        let state = self.state.read().unwrap();
-        if state.admits(fingerprint, ts, tag) {
-            Ok(then())
-        } else {
-            Err(Refusal::NotAdmitted)
-        }
-    }
-
     /// **The door to stand.** Whether a stand by `label` in the channel of `hash`, carrying
     /// `tag`, is admitted under the rule held now, and `then` run behind it while that rule is
-    /// still the rule, as [`Self::admit_then`] runs it. Called after the stand's signature is
-    /// verified.
+    /// still the rule: a set waits for `then` to finish, and `then` never runs under a rule that has
+    /// already been replaced, so no reservation can be taken under the old rule after the set's
+    /// sweep has passed it by. Called after the stand's signature is verified.
     pub fn admit_stand_then<R>(
         &self,
         hash: &[u8; 32],
@@ -993,14 +951,6 @@ fn parse_key(b64: &str) -> Result<[u8; 32], String> {
 thread_local! {
     /// How many tags this thread has read under a key, for a case that counts the rule's work.
     pub(crate) static TAGS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// HMAC-SHA256 of `input` under `key`, as a device computes it.
-#[cfg(test)]
-pub fn tag(key: &[u8; 32], input: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
-    mac.update(input);
-    mac.finalize().into_bytes().to_vec()
 }
 
 fn verify_tag(key: &[u8; 32], input: &[u8], tag: &[u8]) -> bool {

@@ -7,23 +7,16 @@
 //!
 //! ## Why this exists
 //!
-//! A coordination server told "device `did:key:z6Mk…` is at `203.0.113.9`" holds a
-//! durable identifier joined to a location. Repeat that hourly and it becomes a
-//! presence-and-association history keyed to a person. The durable identifier is
-//! the **join key**; strip it and the remaining observations stop composing,
-//! because an address seen once is shared, NAT'd and attached to nobody.
+//! A relay that sees one durable identifier at every door a device stands at and every circuit
+//! it opens holds an identifier joined to a location. Repeat that hourly and it becomes a
+//! presence-and-association history keyed to a person. The durable identifier is the **join
+//! key**; strip it and the remaining observations stop composing, because an address seen once is
+//! shared, NAT'd and attached to nobody.
 //!
-//! ## The constraint that shapes the construction
+//! ## The construction
 //!
-//! The relay needs no account database because **the identifier *is* the
-//! verification key** — it calls `ed25519_key_from_did(fingerprint)` and checks the
-//! push signature against the key it extracts. That is why a device can announce
-//! itself to a server that has never heard of it.
-//!
-//! Replacing the DID with an opaque hash destroys that. The relay could no longer
-//! verify a push, so anyone could publish a bogus address under anyone's handle —
-//! a new vulnerability rather than a weaker property. So the shape is kept and only
-//! *which key* changes:
+//! A door's label is an Ed25519 public key whose holder signs to stand there, and an open names
+//! it, so a handle is a key both ends can make and one of them can sign with:
 //!
 //! ```text
 //! shared     = X25519(own_priv, peer_pub)     // static-static, equal on both sides
@@ -31,21 +24,16 @@
 //! handle     = did:key(Ed25519::from_seed(seed))
 //! ```
 //!
-//! The relay verifies exactly as it does today and **needs no change at all**, so a
-//! deployed relay keeps working and old and new clients coexist during rollout.
-//!
-//! `publisher_pub` is in the derivation because without it the handle is symmetric:
-//! both devices would derive the same one, publish to the same slot, and the second
-//! would overwrite the first. Each side publishes under its own key and looks the
-//! peer up under theirs.
+//! `publisher_pub` is in the derivation because without it the handle is symmetric: both devices
+//! would derive the same one, and stand at the same door. Each side stands under its own handle
+//! and names the peer's when it opens.
 //!
 //! ## What this does not do
 //!
-//! It does not hide IP addresses. A coordination server must return a routable
-//! address and sees a source address on every request; one that retains stable
-//! source addresses can still re-link across epochs. The honest claim is *the
-//! coordination server no longer learns durable identities or the association
-//! graph — it still sees network location.*
+//! It does not hide IP addresses. A relay sees a source address on every connection; one that
+//! retains stable source addresses can still re-link across epochs. The honest claim is *the relay
+//! does not learn durable identities or the association graph — it still sees network location.*
+//! A relay keeps no address for a label and answers none.
 //!
 //! Either device in a pair can derive the other's handle **and its signing key**,
 //! since the shared secret is symmetric. That is not a gap: they are each other's
@@ -95,16 +83,6 @@ pub struct PairHandle {
 /// The epoch containing `unix_secs`.
 pub fn epoch_at(unix_secs: u64) -> u64 {
     unix_secs / EPOCH_SECS
-}
-
-/// The epochs a lookup should try, in order of likelihood: current, previous, next.
-///
-/// One epoch of slack in each direction. Without it, two devices either side of a
-/// boundary — or with a few minutes of clock skew — miss each other entirely, and
-/// the symptom looks like an unreachable peer rather than a clock problem.
-pub fn lookup_epochs(unix_secs: u64) -> [u64; 3] {
-    let now = epoch_at(unix_secs);
-    [now, now.saturating_sub(1), now + 1]
 }
 
 /// The handle **this device** publishes under to be found by `peer_ed_pub`.
@@ -652,22 +630,5 @@ mod tests {
         let signature = h.signing_key.sign(b"poll");
         let recovered = DidKeyMethod::to_public_key(&h.did).expect("address is a did:key");
         assert!(recovered.verify(b"poll", &signature).is_ok());
-    }
-
-    /// A lookup spans the boundary, so a device a few minutes out still connects.
-    #[test]
-    fn a_lookup_spans_the_epoch_boundary() {
-        let one_second_before_a_boundary = EPOCH_SECS * 100 - 1;
-        let epochs = lookup_epochs(one_second_before_a_boundary);
-
-        assert_eq!(epochs[0], 99, "current");
-        assert_eq!(epochs[1], 98, "previous");
-        assert_eq!(epochs[2], 100, "next — the one a fast clock already publishes in");
-    }
-
-    /// Epoch zero must not underflow into u64::MAX.
-    #[test]
-    fn the_first_epoch_has_no_previous() {
-        assert_eq!(lookup_epochs(0), [0, 0, 1]);
     }
 }

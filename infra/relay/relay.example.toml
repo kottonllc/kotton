@@ -9,10 +9,8 @@
 # Environment variable → CLI flag mapping:
 #
 #   KOTTON_RELAY_BIND           --bind
-#   KOTTON_RELAY_TTL            --ttl
 #   KOTTON_RELAY_TLS_CERT       --tls-cert
 #   KOTTON_RELAY_TLS_KEY        --tls-key
-#   KOTTON_RELAY_NO_AUTH_LOOKUP --no-auth-lookup
 
 # ── Network ───────────────────────────────────────────────────────────────────
 
@@ -20,13 +18,6 @@
 # Default: 0.0.0.0:7700  (all interfaces, plain HTTP)
 # For TLS, set KOTTON_RELAY_TLS_CERT and KOTTON_RELAY_TLS_KEY and use port 7701.
 KOTTON_RELAY_BIND = "0.0.0.0:7700"
-
-# ── Peer-address store ────────────────────────────────────────────────────────
-
-# Seconds before a registered peer address expires.
-# Nodes re-announce on each daemon start and periodically; 60s is conservative.
-# Increase for nodes that restart infrequently; decrease for faster eviction.
-KOTTON_RELAY_TTL = "60"
 
 # ── TLS ───────────────────────────────────────────────────────────────────────
 
@@ -38,9 +29,3 @@ KOTTON_RELAY_TTL = "60"
 # KOTTON_RELAY_TLS_CERT = "/etc/kotton/relay.crt"
 # KOTTON_RELAY_TLS_KEY  = "/etc/kotton/relay.key"
 
-# ── Auth ──────────────────────────────────────────────────────────────────────
-
-# When true, peer-address lookups do not require a signed Authorization header.
-# Safe for private / firewalled relays; NOT recommended on public relays.
-# Default: false  (auth required)
-KOTTON_RELAY_NO_AUTH_LOOKUP = "false"

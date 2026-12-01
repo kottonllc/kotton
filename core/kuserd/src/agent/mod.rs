@@ -597,7 +597,7 @@ impl DeviceDaemon {
     ///
     /// # Startup order
     /// 1. Open & migrate `agent.db` first so `device_config` rows are available.
-    /// 2. Load NAT settings (relay_url, turn_url, â€¦) from `device_config`.
+    /// 2. Load NAT settings (relay_url, relay_key, â€¦) from `device_config`.
     /// 3. Build `RuntimeConfig` with the persisted NAT settings.
     /// 4. Create `DeviceRuntime` with that config.
     pub async fn new_with_base(base: PathBuf, endpoint: IpcEndpoint) -> io::Result<Self> {
@@ -719,7 +719,7 @@ impl DeviceDaemon {
         // Any error loading keys is non-fatal: worst case is an empty allowlist
         // (no peers can connect until the daemon restarts with a fresh DB).
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set presence announces to, and a
+        // TLS handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the
@@ -1042,7 +1042,7 @@ impl DeviceDaemon {
             ));
 
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set presence announces to, and a
+        // TLS handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the

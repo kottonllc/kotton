@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `kotton-rendezvous` HTTP client.
+//! A relay's operator's requests, and the key a device presents at a relay.
 
 pub mod admission;
-pub mod client;
+pub mod error;
 
 pub use admission::{say_as_operator, AdmissionKey};
-pub use client::{RendezvousClient, RendezvousError};
+pub use error::RendezvousError;

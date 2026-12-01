@@ -3,8 +3,8 @@
 //! (`TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`).
 //!
 //! Every test here runs the relay's own router on a real socket and speaks to it
-//! as a device does: a stand and an open in the relay's channel, plain HTTP for a
-//! push, a lookup or an operator's request. A stand's and an open's refusal is the
+//! as a device does: a stand and an open in the relay's channel, plain HTTP for an
+//! operator's request. A stand's and an open's refusal is the
 //! channel's one answer, not admitted.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use kotton_wire::rendezvous::{
-    admission_tag_input, operator_signing_input, AdmissionRule, RelayOperatorRequest,
+    operator_signing_input, AdmissionRule, RelayOperatorRequest,
     RelayOperatorResponse,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +26,6 @@ use crate::channel::tests::{stand, Holder};
 use crate::circuit::Circuits;
 use kotton_wire::relay::Answer;
 use crate::server::{build_router, AppState};
-use crate::store::RendezvousStore;
 
 // ---------------------------------------------------------------------------
 // A device, an operator, and a relay to meet them
@@ -82,36 +81,12 @@ impl Handle {
         .flatten()
     }
 
-    /// The handle's `Authorization` header, with a tag under `key` if given.
-    fn header(&self, key: Option<&[u8; 32]>) -> String {
+    /// A header in the `Ed25519` scheme: the handle's `did:key`, a time and a signature over the
+    /// two. No route reads it; a case shows it admits nothing.
+    fn header(&self) -> String {
         let ts = now();
-        let sig = URL_SAFE_NO_PAD.encode(
-            self.sk
-                .sign(format!("{}\n{ts}", self.did).as_bytes())
-                .to_bytes(),
-        );
-        let mut h = format!("Ed25519 fingerprint={} ts={ts} sig={sig}", self.did);
-        if let Some(k) = key {
-            let tag = admission::tag(k, &admission_tag_input(&self.did, ts));
-            h.push_str(&format!(" admit={}", URL_SAFE_NO_PAD.encode(tag)));
-        }
-        h
-    }
-
-    /// A signed `/push` body, with a tag under `key` if given.
-    fn push_body(&self, key: Option<&[u8; 32]>) -> String {
-        let ts = now();
-        let addr = "203.0.113.7:4444";
-        let msg = format!("{}\n{addr}\n{ts}\n\n{}", self.did, false);
-        let sig = URL_SAFE_NO_PAD.encode(self.sk.sign(msg.as_bytes()).to_bytes());
-        let admission = key.map(|k| {
-            URL_SAFE_NO_PAD.encode(admission::tag(k, &admission_tag_input(&self.did, ts)))
-        });
-        serde_json::json!({
-            "fingerprint": self.did, "addr": addr, "timestamp": ts, "sig": sig,
-            "relayable": false, "admission": admission,
-        })
-        .to_string()
+        let sig = URL_SAFE_NO_PAD.encode(self.sk.sign(format!("{}\n{ts}", self.did).as_bytes()).to_bytes());
+        format!("Ed25519 fingerprint={} ts={ts} sig={sig}", self.did)
     }
 }
 
@@ -195,9 +170,6 @@ fn rule_state(rule: AdmissionRule, mine: Option<[u8; 32]>, invited: Option<[u8; 
 
 async fn serve(admission: Admission) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
-        store: RendezvousStore::new(),
-        ttl_secs: 60,
-        require_lookup_auth: true,
         admission,
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
@@ -288,8 +260,6 @@ struct Doors {
     open: Option<Answer>,
     /// Whether the target's holder was told of the open, where the case holds it.
     told: Option<bool>,
-    lookup: u16,
-    push: u16,
 }
 
 async fn doors(
@@ -311,28 +281,10 @@ async fn doors(
         ),
         None => None,
     };
-    let (lookup, _) = http(
-        addr,
-        "GET",
-        &format!("/lookup/{}", target.did),
-        Some(&handle.header(key)),
-        b"",
-    )
-    .await;
-    let (push, _) = http(
-        addr,
-        "POST",
-        "/push",
-        None,
-        handle.push_body(key).as_bytes(),
-    )
-    .await;
     Doors {
         reserve,
         open,
         told,
-        lookup,
-        push,
     }
 }
 
@@ -348,8 +300,6 @@ fn refused_everywhere(d: &Doors, who: &str) {
         "{who} was not refused a circuit in the channel"
     );
     assert_ne!(d.told, Some(true), "{who}'s open was told to the door's holder");
-    assert_eq!(d.lookup, 403, "{who} was answered a lookup");
-    assert_eq!(d.push, 403, "{who} had an address kept");
 }
 
 fn admitted_everywhere(d: &Doors, who: &str) {
@@ -360,8 +310,6 @@ fn admitted_everywhere(d: &Doors, who: &str) {
     );
     assert_ne!(d.open, Some(Answer::NotAdmitted), "{who} was refused a circuit");
     assert_eq!(d.told, Some(true), "{who}'s open was not told to the door's holder");
-    assert_ne!(d.lookup, 403, "{who} was refused a lookup");
-    assert_eq!(d.push, 200, "{who} was refused a push");
 }
 
 type Ws =
@@ -494,7 +442,6 @@ async fn anyone_admits_every_signed_handle() {
     // What *anyone* still refuses is a handle that did not sign: the one key it
     // does not admit is one the caller cannot prove it holds.
     let forger = Handle::new();
-    let forged = forger.header(None).replace(&forger.did, &Handle::new().did);
     let (mut conn, mut ch) = crate::channel::tests::channel(&addr).await;
     let mut stand = crate::channel::tests::stand_by(ch.hash(), &forger.sk, None);
     stand.label = Handle::new().label();
@@ -511,18 +458,6 @@ async fn anyone_admits_every_signed_handle() {
         crate::channel::tests::ask(&mut conn, &mut ch, &made).await,
         Some(Answer::NotAdmitted),
         "an open its caller's label did not sign"
-    );
-    assert_eq!(
-        http(
-            &addr,
-            "GET",
-            &format!("/lookup/{}", t.did),
-            Some(&forged),
-            b""
-        )
-        .await
-        .0,
-        401
     );
 }
 
@@ -608,7 +543,7 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
             &addr,
             "POST",
             "/operator",
-            Some(&Handle::new().header(Some(&mine))),
+            Some(&Handle::new().header()),
             &body
         )
         .await
@@ -733,12 +668,6 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
             .err(),
         Some(404),
         "no route reads an open from a header"
-    );
-    assert_eq!(
-        http(&addr, "GET", &format!("/lookup/{}", t.did), Some(&hdr), b"")
-            .await
-            .0,
-        401
     );
 
     // The operator's key presented as a handle is a stranger's: being an operator
@@ -871,28 +800,10 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     let (h1, h2) = (Handle::new(), Handle::new());
     let _r1 = h1.stand(&addr, Some(&mine)).await.expect("stands");
     let _r2 = h2.stand(&addr, Some(&mine)).await.expect("stands");
-    assert_eq!(
-        http(&addr, "POST", "/push", None, h1.push_body(Some(&mine)).as_bytes())
-            .await
-            .0,
-        200
-    );
     let contact = Handle::new();
     assert_ne!(contact.open(&addr, &h1, Some(&invited)).await, Some(Answer::NotAdmitted), "opens");
     let opener = Handle::new();
     assert_ne!(opener.open(&addr, &h2, Some(&opens)).await, Some(Answer::NotAdmitted), "opens");
-    assert_eq!(
-        http(
-            &addr,
-            "GET",
-            &format!("/lookup/{}", h1.did),
-            Some(&contact.header(Some(&invited))),
-            b""
-        )
-        .await
-        .0,
-        200
-    );
 
     // The operator rotates the invited key and the key that opens after all of that,
     // so whatever the run left in the rule's state is written to disk with it.
@@ -914,14 +825,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         200
     );
 
-    // Everything the relay holds in memory is keyed by handles, and only by
-    // the handles that stood or pushed.
-    for id in state.store.fingerprints() {
-        assert!(
-            [&h1.did, &h2.did].contains(&&id),
-            "the relay holds {id}, which is no handle a device pushed under"
-        );
-    }
+    // Everything the relay holds in memory is keyed by labels, and only by the labels that
+    // stood: it keeps no address for a label.
     for label in state.circuits.labels() {
         assert!(
             [h1.label(), h2.label()].contains(&label),
@@ -1227,9 +1132,8 @@ async fn narrowed(rule: AdmissionRule, keys: &Keys) -> (String, Arc<AppState>, O
 
 /// **A key that opens does not let its holder stand.** Under *the people I invite*, a holder
 /// of the key that opens, and of it alone, opens a door one of the operator's devices stands
-/// at, and the door's holder is told; its stand is answered not admitted, it holds no
-/// reservation, and the address exchange's header door, which reads the keys that stand,
-/// refuses it too. Under *only my devices*, which reads *mine* alone as it did before there
+/// at, and the door's holder is told; its stand is answered not admitted, and it holds no
+/// reservation. Under *only my devices*, which reads *mine* alone as it did before there
 /// was a key that opens, the same key is refused at every door, the open's among them.
 #[tokio::test]
 async fn a_key_that_opens_does_not_let_its_holder_stand() {
@@ -1242,7 +1146,6 @@ async fn a_key_that_opens_does_not_let_its_holder_stand() {
     assert_eq!(state.circuits.holders_of(&contact.label()), 0, "the key that opens holds a reservation");
     assert_ne!(d.open, Some(Answer::NotAdmitted), "the key that opens was refused an open");
     assert_eq!(d.told, Some(true), "the door's holder was not told of the open");
-    assert_eq!((d.lookup, d.push), (403, 403), "the header door read the key that opens");
 
     set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None], now() + 1).await;
     refused_everywhere(

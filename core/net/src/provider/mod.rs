@@ -14,7 +14,7 @@ pub use discovery::{
     DoorAnnouncement, HeardDoor, MdnsDiscovery, PairingOffer, StaticDiscovery,
 };
 pub use monitor::{OsNetworkMonitor, StaticNetworkMonitor};
-pub use rendezvous::{RendezvousClient, RendezvousError};
+pub use rendezvous::RendezvousError;
 pub use stun::StunError;
 pub use transport::{
     build_bootstrap_client_config, build_bootstrap_server_config,

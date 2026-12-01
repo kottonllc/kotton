@@ -598,7 +598,7 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
         claim: None,
     };
     let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -678,7 +678,7 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
         claim: None,
     };
     let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -752,7 +752,7 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
         claim: None,
     };
     let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);

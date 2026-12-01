@@ -1,95 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration tests — RFC-0004: DID-Addressed Transport
 //!
-//! All tests are pure in-process (no external services). An in-process axum
-//! mock relay handles rendezvous and inbox tests so `cargo test` works with
-//! zero external infrastructure.
+//! All tests are pure in-process (no external services), so `cargo test` works
+//! with zero external infrastructure.
 //!
 //! Task 9 (TURN fallback) lives in `turn_relay.rs` — no new code needed here.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
-use axum::{
-    extract::{Path, State},
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
 use ed25519_dalek::SigningKey;
 use kotton_sys::net::{Address, Discovery, Transport};
-use kotton_wire::rendezvous::{RendezvousErrorResponse, RendezvousPushResponse};
-use kotton_wire::RendezvousLookupResponse;
-use kotton_net::{
-    rendezvous::client::RendezvousClient, Ed25519DeviceCert, QuicTransport,
-};
+use kotton_net::{Ed25519DeviceCert, QuicTransport};
 use kotton_schemas::AppManifest;
 use rand::rngs::OsRng;
-
-// ---------------------------------------------------------------------------
-// Mock relay helpers (shared by tasks 7 and 8)
-// ---------------------------------------------------------------------------
-
-#[derive(Default, Clone)]
-struct MockRelayState {
-    /// fingerprint → addr string
-    addresses: Arc<Mutex<HashMap<String, String>>>,
-}
-
-async fn mock_push_handler(
-    State(state): State<MockRelayState>,
-    Json(payload): Json<kotton_wire::rendezvous::RendezvousPushPayload>,
-) -> Json<RendezvousPushResponse> {
-    state
-        .addresses
-        .lock()
-        .unwrap()
-        .insert(payload.fingerprint, payload.addr);
-    Json(RendezvousPushResponse { expires_in: 300 })
-}
-
-async fn mock_lookup_handler(
-    State(state): State<MockRelayState>,
-    Path(fp): Path<String>,
-) -> axum::response::Response {
-    let addr = state.addresses.lock().unwrap().get(&fp).cloned();
-    match addr {
-        Some(addr) => (
-            axum::http::StatusCode::OK,
-            Json(RendezvousLookupResponse {
-                addr,
-                expires_in: 300,
-                turn_relay_addr: None,
-                online: true,
-                relayable: false,
-            }),
-        )
-            .into_response(),
-        None => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(RendezvousErrorResponse {
-                error: "not found".to_string(),
-            }),
-        )
-            .into_response(),
-    }
-}
-
-async fn spawn_mock_relay() -> (String, MockRelayState, tokio::task::JoinHandle<()>) {
-    let state = MockRelayState::default();
-    let app = Router::new()
-        .route("/push", post(mock_push_handler))
-        .route("/lookup/:fp", get(mock_lookup_handler))
-        .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let base_url = format!("http://127.0.0.1:{port}");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (base_url, state, handle)
-}
 
 // ---------------------------------------------------------------------------
 // Task 1 — Ed25519DeviceCert pubkey invariant
@@ -240,31 +164,9 @@ async fn quic_mtls_revocation_live() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 7 — Rendezvous push + lookup (in-process mock relay)
+// Task 7 — a relay keeps no address for a label and answers none, so there is no
+// push and no lookup to stand in for.
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn rendezvous_push_lookup_mock() {
-    let (base_url, _state, _handle) = spawn_mock_relay().await;
-
-    let key = SigningKey::generate(&mut OsRng);
-    let fingerprint = format!(
-        "did:key:z6Mk{}",
-        hex::encode(&key.verifying_key().to_bytes()[..8])
-    );
-    let client = RendezvousClient::new(&base_url, fingerprint.clone(), key);
-
-    let external_addr: SocketAddr = "203.0.113.45:51820".parse().unwrap();
-    let ttl = client.push(external_addr, None, false).await.expect("push");
-    assert!(ttl > 0, "server must return a positive TTL");
-
-    let (returned_addr, relay_addr) = client.lookup(&fingerprint).await.expect("lookup");
-    assert_eq!(
-        returned_addr, external_addr,
-        "lookup must return the pushed address"
-    );
-    assert!(relay_addr.is_none(), "no TURN relay was pushed");
-}
 
 // ---------------------------------------------------------------------------
 // Task 8 — the relay inbox — was deleted 2026-09-04 (RFC-0083 R1): the relay

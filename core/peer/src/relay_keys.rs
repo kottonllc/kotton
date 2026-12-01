@@ -255,7 +255,7 @@ pub fn relay_id(hex_key: Option<&str>) -> Option<RelayId> {
 /// person's: what one person's note offers, what one person's own devices are
 /// handed and what one person's deliveries present are read for that person
 /// alone ([`Self::present_for`], [`Self::offer_for`], [`Self::for_own_device`]).
-/// The device's own reservations, presence and relayed dials are the
+/// The device's own reservations and relayed dials are the
 /// machine's reach and present any key it holds for the relay
 /// ([`Self::present_at`]) — a relay learns only which tier, never whose.
 ///

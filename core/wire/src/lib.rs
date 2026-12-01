@@ -92,10 +92,7 @@ pub use peer::{
     DriveHandout, PairingPayload, SessionPermissions, SyncRule, WarmKeyDelegation,
 };
 pub use remote::{RemoteBackend, RemoteConfig, SyncResult};
-pub use rendezvous::{
-    RendezvousLookupResponse,
-    RendezvousPushPayload, RendezvousStatusInfo,
-};
+pub use rendezvous::RendezvousStatusInfo;
 pub use runner::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
 pub use kuid_ipc::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse, PlatformPrompt};
 pub use surface::{

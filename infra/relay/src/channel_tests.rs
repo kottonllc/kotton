@@ -8,7 +8,6 @@ use crate::channel::MAX_MESSAGE;
 use crate::admission::{Admission, RuleState, Tier};
 use crate::circuit::Circuits;
 use crate::server::{build_router, AppState};
-use crate::store::RendezvousStore;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
@@ -162,9 +161,6 @@ pub(crate) async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
 
 async fn serve_bounded(rule: RuleState, unasked: usize) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
-        store: RendezvousStore::new(),
-        ttl_secs: 60,
-        require_lookup_auth: true,
         admission: Admission::in_memory(&"ab".repeat(32), rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
@@ -194,14 +190,14 @@ fn did_of(sk: &SigningKey) -> String {
     format!("did:key:z{}", bs58::encode(&prefixed).into_string())
 }
 
-/// A header stamped by the machine's clock, as a lookup carries one.
-fn lookup_header(sk: &SigningKey) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
-    let did = did_of(sk);
+/// The status an operator's request stamped by the machine's clock is answered with: 401 where
+/// the relay's clock is apart from the machine's by more than it allows, which shows the clock
+/// moved, and 403 otherwise (the key is no operator of the relay). The operator's door is the one
+/// route that reads a time.
+async fn a_request_stamped_by_the_machines_clock(addr: &str) -> u16 {
     let ts = crate::auth::Clock::default().now();
-    let sig = URL_SAFE_NO_PAD.encode(sk.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
-    format!("Ed25519 fingerprint={did} ts={ts} sig={sig}")
+    let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
+    crate::rule_tests::operator_says(addr, &crate::rule_tests::Operator::new(), &read, ts).await.0
 }
 
 /// The open `caller` makes to the door `door` in the channel `ch`, with a tag under `key`,
@@ -621,9 +617,9 @@ async fn a_stand_past_the_relays_places_is_not_admitted_and_one_for_strangers_st
     assert_eq!(state.circuits.reservation_count(), 3, "only the stands within the places stand");
 }
 
-/// The relay's clock a day ahead and a day behind: a header request is refused, which shows the
-/// clock moved, and a stand is admitted, and so is one carrying a tag under a narrowed rule. A
-/// stand reads no clock.
+/// The relay's clock a day ahead and a day behind: an operator's request stamped by the machine's
+/// clock is refused, which shows the clock moved, and a stand is admitted, and so is one carrying a
+/// tag under a narrowed rule. A stand reads no clock.
 #[tokio::test]
 async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
     let mine = [0x77; 32];
@@ -637,11 +633,14 @@ async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
         ..RuleState::default()
     })
     .await;
+    assert_eq!(a_request_stamped_by_the_machines_clock(&addr).await, 403, "the clock in step reads the key");
     for skew in [86_400, -86_400] {
         state.clock.set_skew(skew);
-        let (status, _) =
-            crate::rule_tests::http(&addr, "GET", "/lookup/x", Some(&lookup_header(&key(0x67))), b"").await;
-        assert_eq!(status, 401, "{skew}: a header stamped by the machine's clock is refused");
+        assert_eq!(
+            a_request_stamped_by_the_machines_clock(&addr).await,
+            401,
+            "{skew}: a request stamped by the machine's clock is refused"
+        );
         let tagged = key(if skew > 0 { 0x68 } else { 0x69 });
         assert!(stand(&addr, &tagged, Some(&mine)).await.is_ok(), "{skew}: a stand with a tag is admitted");
         assert_eq!(
@@ -657,9 +656,9 @@ async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
     }
 }
 
-/// The relay's clock, which comes from its state, a day ahead and a day behind: a header stamped
-/// by the machine's clock is refused, which shows the clock moved, and an open is admitted and
-/// joins, with a tag under a narrowed rule. An open reads no clock.
+/// The relay's clock, which comes from its state, a day ahead and a day behind: an operator's
+/// request stamped by the machine's clock is refused, which shows the clock moved, and an open is
+/// admitted and joins, with a tag under a narrowed rule. An open reads no clock.
 #[tokio::test]
 async fn a_relay_whose_clock_is_a_day_off_admits_an_open() {
     let mine = [0x77; 32];
@@ -671,9 +670,11 @@ async fn a_relay_whose_clock_is_a_day_off_admits_an_open() {
     .await;
     for (n, skew) in [86_400i64, -86_400].into_iter().enumerate() {
         state.clock.set_skew(skew);
-        let (status, _) =
-            crate::rule_tests::http(&addr, "GET", "/lookup/x", Some(&lookup_header(&key(0x67))), b"").await;
-        assert_eq!(status, 401, "{skew}: a header stamped by the machine's clock is refused");
+        assert_eq!(
+            a_request_stamped_by_the_machines_clock(&addr).await,
+            401,
+            "{skew}: a request stamped by the machine's clock is refused"
+        );
         let target = key(0x60 + n as u8);
         let mut holder = stand(&addr, &target, Some(&mine)).await.expect("the holder stands");
         let (a, t) = (addr.clone(), target.clone());
@@ -728,8 +729,9 @@ async fn no_route_a_circuit_is_made_on_reads_a_label_a_signature_or_a_tag_from_a
         use base64::Engine as _;
         let did = did_of(&caller);
         let ts = crate::auth::Clock::default().now();
-        let input = kotton_wire::rendezvous::admission_tag_input(&did, ts);
-        format!("{} admit={}", lookup_header(&caller), URL_SAFE_NO_PAD.encode(tag(&mine, &input)))
+        let sig = URL_SAFE_NO_PAD.encode(caller.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
+        let admit = URL_SAFE_NO_PAD.encode(tag(&mine, format!("{did}\n{ts}").as_bytes()));
+        format!("Ed25519 fingerprint={did} ts={ts} sig={sig} admit={admit}")
     };
     // The open's header route is no route.
     let mut req = format!("ws://{addr}/relay/open?to={}", did_of(&key(0x66))).into_client_request().unwrap();
@@ -829,4 +831,16 @@ async fn an_opens_three_refusals_are_one_form_and_one_work() {
     // An open with no tag is read under every key too.
     let no_tag = work(&|ch| sealed_ask(ch, &open_over(ch, &caller, &door, None)));
     assert_eq!((no_tag.1, no_tag.2), (refusals[0].1, refusals[0].2), "no tag costs the same reading");
+}
+
+/// The stand-in key and its signature are fixed bytes, and they are what they say: the signature
+/// verifies under the key over `STAND_IN_MESSAGE`, by the tree's one rule, and the key is the
+/// public key of the seed it is said to be.
+#[test]
+fn the_fixed_stand_in_signature_verifies_under_the_fixed_key() {
+    let key = kotton_ed25519::VerifyingKey::from_bytes(&super::STAND_IN_KEY).expect("a key by the rule");
+    let signature = ed25519_dalek::Signature::from_bytes(&super::STAND_IN_SIGNATURE);
+    assert!(key.verify(super::STAND_IN_MESSAGE, &signature).is_ok(), "the fixed signature does not verify");
+    assert_eq!(SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes(), super::STAND_IN_KEY);
+    assert!(key.verify(b"another message", &signature).is_err());
 }
