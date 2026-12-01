@@ -34,7 +34,7 @@ fn tier(k: [u8; 32]) -> Tier {
 
 /// A relay under `rule`, with all three keys set.
 async fn relay(rule: AdmissionRule) -> (String, Arc<AppState>) {
-    serve_under(RuleState { rule, mine: tier(MINE), invited: tier(INVITED), opens: tier(OPENS), last_set: 0 }).await
+    serve_under(RuleState { rule, mine: tier(MINE), invited: tier(INVITED), opens: tier(OPENS) }).await
 }
 
 /// The three rules, each with the key its holder stands with.

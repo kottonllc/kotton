@@ -32,6 +32,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Relay {
     child: Option<Child>,
     state: Option<tempfile::TempDir>,
+    /// The operator's key the suite created it for, where the suite gave it its rule.
+    operator: Option<ed25519_dalek::SigningKey>,
 }
 
 impl Drop for Relay {
@@ -61,7 +63,7 @@ pub(crate) fn relay_bin() -> PathBuf {
 /// told to stand at a relay by that key, and nothing names a keyless one.
 pub async fn spawn() -> (Relay, String) {
     if let Ok(addr) = std::env::var("KOTTON_RELAY_ADDR") {
-        return (Relay { child: None, state: None }, addr);
+        return (Relay { child: None, state: None, operator: None }, addr);
     }
     spawn_with_state().await
 }
@@ -228,8 +230,6 @@ async fn ruled(
     rust_log: &str,
     record: bool,
 ) -> (Relay, String, Option<Recording>) {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
     let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let state = tempfile::tempdir().expect("a relay state directory");
     create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
@@ -246,18 +246,17 @@ async fn ruled(
     };
     serving(state.path(), &addr);
     give_it_a_rule(&addr, &operator).await;
-    let b64 = |k: &[u8; 32]| Some(URL_SAFE_NO_PAD.encode(k));
-    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+    let set = kotton_wire::relay::OperatorSays::Set {
         rule,
-        mine: b64(&keys.mine),
-        invited: b64(&keys.invited),
-        opens: b64(&keys.opens),
+        mine: Some(keys.mine),
+        invited: Some(keys.invited),
+        opens: Some(keys.opens),
     };
-    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), held_at(&addr).as_ref(), &operator, &set).await {
-        Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
+    match say_as_operator_at(&addr, &operator, &set).await {
+        Ok(kotton_wire::relay::OperatorAnswer::Rule(_)) => {}
         other => panic!("the suite's relay was not given its rule: {other:?}"),
     }
-    (Relay { child: Some(child), state: Some(state) }, addr, recording)
+    (Relay { child: Some(child), state: Some(state), operator: Some(operator) }, addr, recording)
 }
 
 impl Relay {
@@ -269,6 +268,11 @@ impl Relay {
     /// Its state directory, where it has one.
     pub fn state_dir(&self) -> Option<&std::path::Path> {
         self.state.as_ref().map(|s| s.path())
+    }
+
+    /// The operator's key the suite created it for and set its rule under, where it did.
+    pub fn operator(&self) -> Option<&ed25519_dalek::SigningKey> {
+        self.operator.as_ref()
     }
 
     /// Stop it and wait for it to end, keeping its state directory to be read.
@@ -297,18 +301,38 @@ pub fn create_at(state: &std::path::Path, operator_hex: &str) -> String {
     line
 }
 
-/// The operator's first set, *anyone*, said over the wire as its desktop would.
+/// The operator's first set, *anyone*, said in the relay's channel as its desktop would.
 async fn give_it_a_rule(addr: &str, operator: &ed25519_dalek::SigningKey) {
-    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+    let set = kotton_wire::relay::OperatorSays::Set {
         rule: kotton_wire::rendezvous::AdmissionRule::Anyone,
         mine: None,
         invited: None,
         opens: None,
     };
-    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), held_at(addr).as_ref(), operator, &set).await {
-        Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
+    match say_as_operator_at(addr, operator, &set).await {
+        Ok(kotton_wire::relay::OperatorAnswer::Rule(_)) => {}
         other => panic!("the suite's relay was not given its rule: {other:?}"),
     }
+}
+
+/// Say `says` to the suite's relay at `addr` as `operator`, in a channel completed under the
+/// relay's key the suite holds for it, as a desktop says it.
+pub(crate) async fn say_as_operator_at(
+    addr: &str,
+    operator: &ed25519_dalek::SigningKey,
+    says: &kotton_wire::relay::OperatorSays,
+) -> Result<kotton_wire::relay::OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
+    let held = held_at(addr).unwrap_or_else(|| panic!("the suite holds no key for the relay at {addr}"));
+    kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &held, operator, says).await
+}
+
+/// [`say_as_operator_at`], for a relay named by its URL (`http://<addr>`).
+pub(crate) async fn say_as_operator_by_url(
+    url: &str,
+    operator: &ed25519_dalek::SigningKey,
+    says: &kotton_wire::relay::OperatorSays,
+) -> Result<kotton_wire::relay::OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
+    say_as_operator_at(url.trim_start_matches("http://").trim_end_matches('/'), operator, says).await
 }
 
 /// A `kotton-relay` from `state` — created already — at `bind`, announcing
@@ -379,7 +403,7 @@ async fn spawn_in(state: Option<tempfile::TempDir>) -> (Relay, String) {
     if let Some(dir) = &state {
         serving(dir.path(), &addr);
     }
-    (Relay { child: Some(child), state }, addr)
+    (Relay { child: Some(child), state, operator: None }, addr)
 }
 
 /// The relay `command` starts, at `bind`, once it has said where it listens: the
@@ -477,7 +501,7 @@ fn started_recording(mut command: Command, bind: &str) -> (Child, String, Record
         Err(e) => {
             let _ = child.kill();
             let status = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
-            let mut relay = Relay { child: Some(child), state: None };
+            let mut relay = Relay { child: Some(child), state: None, operator: None };
             let (out, err) = recording.stop(&mut relay);
             panic!(
                 "kotton-relay never said where it listens ({e}; {status}); it printed:\n{}\n{}",

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A relay's operator's requests, and the key a device presents at a relay.
+//! What a relay's operator says to it, and the key a device presents at a relay.
 
 pub mod admission;
 pub mod error;
 
-pub use admission::{say_as_operator, AdmissionKey};
+pub use admission::{say_as_operator, AdmissionKey, OPERATOR_ANSWER_WAIT};
 pub use error::RendezvousError;

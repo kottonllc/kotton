@@ -21,8 +21,12 @@
 //! (`kvaultd::peer::reaches`); this side holds nothing that would widen it.
 //!
 //! **The relay, spoken to under its own key.**
-//! The relay's rule is read and set with two more verbs, over HTTP to the
-//! relay's `POST /operator`, signed by the relay's credential. Setting it is
+//! The relay's rule is read and set with two more verbs, each an ask in a
+//! channel completed under the key the relay's credential holds for it, signed
+//! by the relay's credential (`kotton_net::rendezvous::say_as_operator`), and
+//! answered in that channel: the relay's own word, not admitted included. A
+//! credential that holds no key for its relay says nothing to it as its
+//! operator. Setting it is
 //! three steps, in this order, so no rule is narrowed before the operator's own
 //! machines hold a key it reads: the relay's three admission keys — *mine* and
 //! *invited*, which let their holder stand and open, and the key that opens,
@@ -154,7 +158,8 @@ use kotton_net::rendezvous::AdmissionKey;
 use kotton_wire::ipc::{
     OperatedService, OperatorVerb, UnstoodRelayState, SecretText, Unstood, UnstoodRelay, UnstoodWhy, UserResponse, VaultPeerRequest,
 };
-use kotton_wire::rendezvous::{AdmissionRule, RelayOperatorRequest, RelayOperatorResponse};
+use kotton_wire::relay::{OperatorAnswer, OperatorSays};
+use kotton_wire::rendezvous::AdmissionRule;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -793,8 +798,8 @@ fn operated_url<'a>(kept: &'a [OperatorCredential], relay: &RelayId) -> Option<&
 pub(crate) const WITHIN: Duration = Duration::from_secs(60);
 
 /// What this module says to the services it operates: a vault's requests on a
-/// connection pinned to its key, and a relay's on its operator door, each
-/// signed by the credential it is said under. [`Live`] says them over the
+/// connection pinned to its key, and a relay's asks in a channel completed under
+/// its key, each signed by the credential it is said under. [`Live`] says them over the
 /// wire; a test says them to a vault and a relay of its own, so the order a
 /// drop and its rotation keep is held with no service running.
 trait Wire: Sync {
@@ -809,16 +814,16 @@ trait Wire: Sync {
         stands_at: Option<&str>,
         requests: Vec<VaultPeerRequest>,
     ) -> impl std::future::Future<Output = anyhow::Result<UserResponse>> + Send;
-    /// Say `request` to the relay at `url`, signed by `key`, once the relay is
-    /// proved by its channel under `relay`, the key the credential holds for it
+    /// Say `says` to the relay at `url`, signed by `key`, in a channel completed
+    /// under `relay`, the key the credential holds for it
     /// (`kotton_net::rendezvous::say_as_operator`).
     fn relay(
         &self,
         url: &str,
-        relay: Option<&[u8; 32]>,
+        relay: &[u8; 32],
         key: &ed25519_dalek::SigningKey,
-        request: &RelayOperatorRequest,
-    ) -> impl std::future::Future<Output = Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>> + Send;
+        says: &OperatorSays,
+    ) -> impl std::future::Future<Output = Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>> + Send;
 }
 
 /// The wire itself, from this device.
@@ -848,11 +853,11 @@ impl Wire for Live<'_> {
     async fn relay(
         &self,
         url: &str,
-        relay: Option<&[u8; 32]>,
+        relay: &[u8; 32],
         key: &ed25519_dalek::SigningKey,
-        request: &RelayOperatorRequest,
-    ) -> Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError> {
-        kotton_net::rendezvous::say_as_operator(url, relay, key, request).await
+        says: &OperatorSays,
+    ) -> Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
+        kotton_net::rendezvous::say_as_operator(url, relay, key, says).await
     }
 }
 
@@ -1235,37 +1240,35 @@ enum Asked {
     /// It answered under its own key, and said in so many words that this key
     /// is not one of its operators — revoked there, or never enrolled there.
     Answered,
+    /// A relay answered not admitted under its own key, which says one of two
+    /// things and not which: this key is not one of its operators, or the
+    /// relay is of a build before an operator's ask.
+    NotAdmitted,
     /// Nothing answered as that instance within the bound: nothing at its
     /// address, or another key there. A host started over.
     Silent,
 }
 
 /// Ask the instance `credential` operates, as its operator, whether it still
-/// stands the credential's key — what [`forget`] refuses on. A relay is held to
-/// the key it recorded, when it recorded one, and then asked its rule under the
-/// credential's key: the operator door answers only a key enrolled there. A
-/// vault is dialled pinned to its own key, at its address or the relay this
-/// desktop told it to stand at, and asked the operator's read. Each step is
-/// bounded ([`WITHIN`]); a step that is not answered is not taken as an answer,
-/// and what each answer is, is [`relay_said`]'s and [`vault_said`]'s to say.
+/// stands the credential's key — what [`forget`] refuses on. A relay is asked
+/// its rule under the credential's key, in a channel completed under the key
+/// the credential holds for it; a credential that holds none says nothing to
+/// it, and that is nothing answered. A vault is dialled pinned to its own key,
+/// at its address or the relay this desktop told it to stand at, and asked the
+/// operator's read. Each step is bounded ([`WITHIN`]); a step that is not
+/// answered is not taken as an answer, and what each answer is, is
+/// [`relay_said`]'s and [`vault_said`]'s to say.
 async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential: &OperatorCredential) -> Asked {
     match &credential.operates {
         Operates::Relay { url, key, .. } => {
-            // A relay whose channel completes under the key it recorded is that
-            // relay; another key at its address, or no channel, is not it.
-            let proved = match key {
-                Some(k) => match kotton_peer::relay_key::prove_relay(url, Some(k)).await {
-                    Ok(_) => true,
-                    Err(_) => return Asked::Silent,
-                },
-                None => false,
-            };
+            // A device that holds no key for a relay says nothing to it as its operator.
+            let Some(key) = key else { return Asked::Silent };
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, key.as_ref(), &credential.key, &RelayOperatorRequest::ReadRule),
+                kotton_net::rendezvous::say_as_operator(url, key, &credential.key, &OperatorSays::Read),
             )
             .await;
-            relay_said(proved, said.ok())
+            relay_said(said.ok())
         }
         Operates::Vault { vault, .. } => {
             let told = stands_of(store, vault);
@@ -1285,30 +1288,22 @@ async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential:
     }
 }
 
-/// What a relay's answer to its rule, asked under the credential's key, says
-/// of that key — `said` is `None` when it gave none within the bound, and
-/// `proved` is whether the relay at the address proved the key the credential
-/// recorded. A rule, or a request it read and refused, is an answer only an
-/// operator is given: the key stands.
-///
-/// **A refusal is never the relay's answer.** The relay's door refuses a key
-/// it does not hold with a 403, but that answer is plain HTTP on a request of
-/// its own: nothing binds it to the key the relay proved on another, and a
-/// proxy in front of the relay — the guide puts one there — or anything on the
-/// path of an `http://` address can answer 403 for its own reasons. So a 403
-/// after the proof is read as the relay not having answered: the forget goes
-/// ahead and says the revoke, for a key that may still be enrolled. Anything
-/// else from a relay that proved its key — an unauthorised clock, a wire that
-/// dropped, no answer — says nothing either way, and is unsure. From a relay
-/// that proved no key, nothing answered as the instance.
-fn relay_said(proved: bool, said: Option<Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>>) -> Asked {
+/// What a relay's answer to its rule, asked under the credential's key in a
+/// channel completed under the relay's key, says of that key — `said` is
+/// `None` when it gave none within the bound. An answer to an operator is
+/// given only to an operator: the key stands. Not admitted is the relay's own
+/// word, and says one of two things it does not tell apart ([`Asked::NotAdmitted`]).
+/// A channel that completed and ended with no answer says nothing either way,
+/// and is unsure. A machine that completed no channel under the key held is
+/// not the relay, and nothing answered as the instance.
+fn relay_said(said: Option<Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>>) -> Asked {
     use kotton_net::rendezvous::RendezvousError;
     match said {
-        Some(Ok(RelayOperatorResponse::Rule { .. } | RelayOperatorResponse::Refused { .. })) => Asked::Stands,
-        Some(Err(RendezvousError::HttpError { status: 403, .. })) => Asked::Silent,
-        Some(Err(e)) if proved => Asked::Unsure(format!("{e}")),
-        None if proved => Asked::Unsure(format!("no answer as its operator within {}s", WITHIN.as_secs())),
-        _ => Asked::Silent,
+        Some(Ok(_)) => Asked::Stands,
+        Some(Err(RendezvousError::NotAdmitted)) => Asked::NotAdmitted,
+        Some(Err(RendezvousError::NotTheRelay(_))) => Asked::Silent,
+        Some(Err(e @ RendezvousError::NoAnswer { .. })) => Asked::Unsure(format!("{e}")),
+        None => Asked::Unsure(format!("no answer as its operator within {}s", WITHIN.as_secs())),
     }
 }
 
@@ -1363,15 +1358,19 @@ pub(crate) async fn forget(runtime: &DeviceRuntime, users: &UserRegistry, user_i
     };
     let key = hex::encode(credential.key.verifying_key().to_bytes());
     let revoke = revoke_at(service, &key);
-    let answered = match ask_as_operator(runtime, &store, &credential).await {
+    let (answered, not_admitted) = match ask_as_operator(runtime, &store, &credential).await {
         Asked::Stands => {
             return refused(forget_refused_running(word, name, &revoke))
         }
         Asked::Unsure(why) => {
             return refused(forget_refused_unsure(word, name, &why, &revoke))
         }
-        Asked::Answered => true,
-        Asked::Silent => false,
+        Asked::Answered => (true, false),
+        // The relay's own word, which says one of two things and not which: the
+        // forget goes ahead, and the answer says both, with the revoke for the one
+        // in which the key is still enrolled there.
+        Asked::NotAdmitted => (false, true),
+        Asked::Silent => (false, false),
     };
     let dropped = {
         let _one = one_at_a_time(&store).await;
@@ -1386,10 +1385,11 @@ pub(crate) async fn forget(runtime: &DeviceRuntime, users: &UserRegistry, user_i
         service = word,
         name,
         answered,
+        not_admitted,
         drops_no_longer_owed,
         "forgot an operator credential whose instance no longer stands its key, and no drop waits for a rotation under it"
     );
-    UserResponse::OperatorForgotten { name: name.to_string(), service, key, answered }
+    UserResponse::OperatorForgotten { name: name.to_string(), service, key, answered, not_admitted }
 }
 
 /// Drop everything this desktop keeps for `credential`, as if it had never
@@ -1557,7 +1557,8 @@ pub(crate) enum Completes {
 /// - **The one key of the line's kind waiting** is the one it completes, and the
 ///   name is the mint's. Whether the instance was created for that key is the
 ///   instance's to say, and it says it at the dial ([`held_to_the_line`]): a
-///   vault admits the key or refuses it, and so does a relay's operator door.
+///   vault admits the key or refuses it, and a relay answers an operator's read
+///   under it or does not admit it.
 /// - **Several waiting, and none chosen**: [`Completes::Which`], naming each.
 ///   A line does not say which key its instance was created for, and trying
 ///   each at the instance would show it every key waiting here — a join of
@@ -1863,8 +1864,8 @@ struct NotHeld {
 
 /// Hold the instance at the line's address to the line's key and to the key [`completes`] found, before anything is kept. Each kind
 /// proves its own key and then answers as its operator under the minted one:
-/// a relay completes its channel under its key and answers its operator door
-/// (`POST /operator`, a read of its rule); a vault answers the operator dial,
+/// a relay completes its channel under its key and answers an operator's read
+/// of its rule, asked in a channel completed under that key; a vault answers the operator dial,
 /// whose handshake is pinned to its key, and then the operator's read. Either
 /// answer is the instance saying it was created for that key, or has it
 /// enrolled at its terminal. It is shown no other key. So a line completed
@@ -1892,11 +1893,12 @@ async fn held_to_the_line(
                 Err(e) => return Err(NotHeld { reached: Some(true), matched_not: true, why: format!("{e} — {kept_nothing}") }),
             }
             // The relay's channel completed under its key. Whether it stands the
-            // minted one is its operator door's answer, asked under that key: the
-            // same read `relay rule` makes, and nothing set.
+            // minted one is its answer to an operator's ask, made under that key in
+            // a channel completed under the relay's: the same read `relay rule`
+            // makes, and nothing set.
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, Some(&line.key), &credential.key, &RelayOperatorRequest::ReadRule),
+                kotton_net::rendezvous::say_as_operator(url, &line.key, &credential.key, &OperatorSays::Read),
             )
             .await;
             held_at_the_relays_door(credential, line, chosen, said.ok())
@@ -1940,38 +1942,35 @@ async fn held_to_the_line(
     }
 }
 
-/// What a relay that proved its line's key said at its operator door, asked
+/// What a relay that proved its line's key said to an operator's read, asked
 /// under the key minted for `credential` ([`held_to_the_line`]) — `chosen` is
 /// whether the person named that key among several waiting, and `said` is
-/// `None` when it gave no answer within the bound. A rule, or a request it
-/// read and could not do, is an answer only an operator is given: the relay
-/// stands the key, and it is held.
+/// `None` when it gave no answer within the bound. An answer to an operator is
+/// given only to an operator: the relay stands the key, and it is held.
 ///
-/// A `403` there is unsigned, and something in front of the relay could give
-/// it too (decision 0006), so it is not the relay saying the key does not
-/// stand: `matched` is not told, and nothing is kept, which is the side that
-/// costs a second `enrol` and never a wrong credential. It is said as what was
-/// presented and where, never as the relay's rule, with what most often
-/// admits it — this key enrolled at its host first, and, when the key was
-/// chosen, the line enrolled again under the one that relay was created for.
-/// Anything else — a clock it would not take, a wire that dropped, no answer —
-/// does not say whether it stands the key either, and keeps nothing.
+/// Not admitted is the relay's own word, under its key, and it says one of two
+/// things and not which: this key is not one of its operators, or the relay is
+/// of a build before an operator's ask. So `matched` is not told, and nothing
+/// is kept, which is the side that costs a second `enrol` and never a wrong
+/// credential; both are said, with what mends each ([`relay_did_not_admit_the_line`]).
+/// A channel that ended with no answer, or none within the bound, does not
+/// say whether it stands the key either, and keeps nothing.
 fn held_at_the_relays_door(
     credential: &OperatorCredential,
     line: &kotton_wire::line::InstanceLine,
     chosen: bool,
-    said: Option<Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>>,
+    said: Option<Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>>,
 ) -> Result<(), NotHeld> {
     use kotton_net::rendezvous::RendezvousError;
     let (hint, name) = (&line.hint(), &credential.name);
     let kept_nothing = KEPT_NOTHING;
     match said {
-        Some(Ok(RelayOperatorResponse::Rule { .. } | RelayOperatorResponse::Refused { .. })) => Ok(()),
-        Some(Err(RendezvousError::HttpError { status: 403, .. })) => {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(RendezvousError::NotAdmitted)) => {
             Err(NotHeld {
                 reached: Some(true),
                 matched_not: false,
-                why: relay_refused_unsigned(hint, name, &hex::encode(credential.key.verifying_key().to_bytes()), chosen),
+                why: relay_did_not_admit_the_line(hint, name, &hex::encode(credential.key.verifying_key().to_bytes()), chosen),
             })
         }
         Some(Err(e)) => Err(NotHeld {
@@ -2049,7 +2048,8 @@ fn held_by_the_vaults_answer(
             ),
         }),
         Asked::Unsure(why) => Err(not_told(why)),
-        Asked::Silent => Err(not_told("nothing answered".into())),
+        // A vault's answer is never a relay's not admitted.
+        Asked::Silent | Asked::NotAdmitted => Err(not_told("nothing answered".into())),
     }
 }
 
@@ -2580,9 +2580,10 @@ const NOT_A_WHOLE_CREDENTIAL: &str = "this is not a whole operator credential �
 /// How [`held_at_the_relays_door`] says nothing is kept.
 const KEPT_NOTHING: &str = "nothing is kept, and the key still waits";
 
-/// What is said of a relay that answered an unsigned refusal as the operator:
-/// what was presented and where, and what most often admits it.
-fn relay_refused_unsigned(hint: &str, name: &str, key: &str, chosen: bool) -> String {
+/// What is said of a relay that proved its line's key and answered not admitted
+/// to an operator's read under the key minted for it: the relay's own word, and
+/// both things it may mean, with what mends each.
+fn relay_did_not_admit_the_line(hint: &str, name: &str, key: &str, chosen: bool) -> String {
     let another = if chosen {
         "If that relay was created for another key you minted, `enrol` its line again and choose that one; if \
          this key is to operate it too"
@@ -2591,8 +2592,24 @@ fn relay_refused_unsigned(hint: &str, name: &str, key: &str, chosen: bool) -> St
     };
     format!(
         "the relay at {hint} proved the key its line names and, asked as its operator under the key minted \
-         for the relay '{name}', answered a refusal nothing signed — {KEPT_NOTHING}. {another}, enrol the key \
-         at its host first (`{}`), then `enrol` its line again.",
+         for the relay '{name}', did not admit the request, by its own word, without saying why — \
+         {KEPT_NOTHING}. It means one of two things. This key may not be one of its operators: {another}, \
+         enrol the key at its host first (`{}`), then `enrol` its line again. Or the relay may be of a build \
+         before an operator's ask, which it does not know: upgrade it, then `enrol` its line again.",
+        enrol_at(OperatedService::Relay, key)
+    )
+}
+
+/// What is said of a relay `name` that answered not admitted to what its
+/// operator said, under the key `key` this desktop holds for it: the relay's
+/// own word, both things it may mean and what mends each. Nothing is said by
+/// any other route.
+fn relay_did_not_admit(name: &str, key: &str) -> String {
+    format!(
+        "the relay '{name}' did not admit the request, by its own word, without saying why, and nothing was said \
+         to it by any other route. It means one of two things. This desktop's key for it may not be one of its \
+         operators: enrol it at the relay's host (`{}`). Or the relay may be of a build before an operator's \
+         ask, which it does not know: upgrade the relay.",
         enrol_at(OperatedService::Relay, key)
     )
 }
@@ -2719,14 +2736,15 @@ pub fn commands_the_copy_tells_a_person_to_type(
     match service {
         OperatedService::Vault => out.push(("an admit as the operator of a vault with no credential", no_vault_key_for_the_admit(name))),
         OperatedService::Relay => {
-            let refused_unsigned = |chosen| {
-                let said = Some(Err(RendezvousError::HttpError { status: 403, body: String::new() }));
+            let not_admitted = |chosen| {
+                let said = Some(Err(RendezvousError::NotAdmitted));
                 held_at_the_relays_door(first, line, chosen, said).err().map(|e| e.why).unwrap_or_default()
             };
             out.extend([
                 ("a relay named for a rule", relay_named_for_a_rule(name)),
-                ("a relay's unsigned refusal, its key chosen", refused_unsigned(true)),
-                ("a relay's unsigned refusal, its key not chosen", refused_unsigned(false)),
+                ("a relay's line not admitted, its key chosen", not_admitted(true)),
+                ("a relay's line not admitted, its key not chosen", not_admitted(false)),
+                ("an operator's ask not admitted", relay_did_not_admit(name, &public)),
                 ("an invite from a relay that showed no key", relay_showed_no_key_for_an_invite(name)),
                 ("an invite from a relay with no invite key", relay_has_no_invite_key(name)),
                 ("an invite from a relay for its operator's devices only", relay_admits_only_the_operators(name)),
@@ -3398,42 +3416,44 @@ fn set_pending_cleared(store: &UserStore, name: &str) -> anyhow::Result<()> {
     keep_credentials(store, &cleared)
 }
 
-/// The relay's answer, in the desktop's words. The relay's own text — its
-/// refusal's reason, and the body of an HTTP error it answered — is printed
-/// as data and to a bounded length ([`kotton_wire::note::quoted_cut`];
-/// another node's text is quoted where it enters this device). An empty
-/// error text is said in this desktop's own words and nothing is quoted
-/// ([`relay_answered_http`]); the relay client's placeholder for a body it
-/// could not read still arrives as text and is quoted like a body, until the
-/// body's absence is a type of its own.
-fn rule_answer(said: Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>, name: &str) -> UserResponse {
+/// The relay's answer to what its operator said, in the desktop's words, under
+/// `key`, the operator's key this desktop holds for it. *The rule* is shown; a
+/// set not kept is said by name, which of the three, and that nothing changed;
+/// not admitted is the relay's own word, with both things it may mean and what
+/// mends each ([`relay_did_not_admit`]); a channel that ended with no answer is
+/// said so, and of a set that it may have been kept. No relay's text enters
+/// any of it: an answer to an operator carries a kind, a rule and three counts.
+fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>, name: &str, key: &ed25519_dalek::SigningKey) -> UserResponse {
     use kotton_net::rendezvous::RendezvousError;
+    let not_kept = |why: &str, held: &kotton_wire::relay::RuleHeld| {
+        refused(format!(
+            "the relay '{name}' did not keep the set, and nothing changed there: {why}; it holds {}",
+            rule_word(held.rule)
+        ))
+    };
     match said {
-        Ok(RelayOperatorResponse::Rule { rule, .. }) => UserResponse::RelayRule { rule },
-        Ok(RelayOperatorResponse::Refused { reason }) => {
-            refused(format!("the relay '{name}' refused: {}", kotton_wire::note::quoted_cut(&reason)))
+        Ok(OperatorAnswer::Rule(held)) => UserResponse::RelayRule { rule: held.rule },
+        Ok(OperatorAnswer::NoKeyTheRuleReads(held)) => {
+            not_kept("the rule named reads a key for which the relay would then hold none", &held)
         }
-        Err(RendezvousError::HttpError { status, body }) => {
-            refused(relay_answered_http(name, status, Some(body.as_str()).filter(|b| !b.is_empty())))
-        }
-        Err(e) => refused(format!("the relay '{name}' could not be reached: {e}")),
+        Ok(OperatorAnswer::OpensStands(held)) => not_kept("the key to open is a key that stands there", &held),
+        Ok(OperatorAnswer::CouldNotKeep(held)) => not_kept("the relay could not keep it", &held),
+        Err(RendezvousError::NotAdmitted) => refused(relay_did_not_admit(name, &hex::encode(key.verifying_key().to_bytes()))),
+        Err(RendezvousError::NoAnswer { set: true }) => refused(format!(
+            "the relay '{name}' did not answer, so the set may have been kept there: said again, the rule is read \
+             there first"
+        )),
+        Err(RendezvousError::NoAnswer { set: false }) => refused(format!("the relay '{name}' did not answer")),
+        Err(e @ RendezvousError::NotTheRelay(_)) => refused(format!("the relay '{name}' could not be reached: {e}")),
     }
 }
 
-/// An HTTP error the relay `name` answered, in the desktop's words: the
-/// relay's text, when it gave some, quoted as data and to a bounded length
-/// ([`kotton_wire::note::quoted_cut`]); an empty text is said in this
-/// desktop's own words, with nothing between backticks, and nothing is
-/// quoted. The relay client's placeholder for a body it could not read still
-/// arrives as text and is quoted like a body, until the body's absence is a
-/// type of its own.
-fn relay_answered_http(name: &str, status: u16, body: Option<&str>) -> String {
-    match body {
-        Some(body) => format!(
-            "the relay '{name}' could not be reached: it answered HTTP {status}: {}",
-            kotton_wire::note::quoted_cut(body)
-        ),
-        None => format!("the relay '{name}' could not be reached: it answered HTTP {status} and gave no reason"),
+/// A rule as the person types it (`relay rule <r> <rule>`).
+fn rule_word(rule: AdmissionRule) -> &'static str {
+    match rule {
+        AdmissionRule::OnlyMyDevices => "only_my_devices",
+        AdmissionRule::PeopleIInvite => "people_i_invite",
+        AdmissionRule::Anyone => "anyone",
     }
 }
 
@@ -3689,20 +3709,20 @@ async fn found_gone(
     gone
 }
 
-/// Ask the relay a relay's credential names which rule it holds.
+/// Ask the relay a relay's credential names which rule it holds, in a channel
+/// completed under the key the credential holds for it. A credential that holds
+/// none says nothing to the relay, and names the act that mends it.
 async fn read_rule(net: &impl Wire, credential: &OperatorCredential) -> UserResponse {
     let Operates::Relay { url, key, .. } = &credential.operates else {
         return refused(format!("'{}' is a vault's credential, and a rule is the relay's", credential.name));
     };
-    let said = tokio::time::timeout(WITHIN, net.relay(url, key.as_ref(), &credential.key, &RelayOperatorRequest::ReadRule))
-    .await
-    .unwrap_or_else(|_| {
-        Err(kotton_net::rendezvous::RendezvousError::Clock(format!(
-            "no answer within {}s",
-            WITHIN.as_secs()
-        )))
-    });
-    rule_answer(said, &credential.name)
+    let Some(key) = key else {
+        return refused(relay_showed_no_key_for_a_rule(&credential.name, url));
+    };
+    let said = tokio::time::timeout(WITHIN, net.relay(url, key, &credential.key, &OperatorSays::Read))
+        .await
+        .unwrap_or(Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: false }));
+    rule_answer(said, &credential.name, &credential.key)
 }
 
 /// Set the relay's rule to `rule`, under the relay's `credential`: keys first
@@ -3855,21 +3875,15 @@ async fn set_rule_minting(
     // 3. The rule, with the keys, at the relay. A key the relay already holds
     // is not a rotation there, so sending both every time changes nothing but
     // what did change.
-    let set = RelayOperatorRequest::SetRule {
-        rule,
-        mine: Some(keys.mine),
-        invited: Some(keys.invited),
-        opens: Some(keys.opens),
+    let key_of = |text: &str| AdmissionKey::parse(text).map(|k| k.to_bytes());
+    let (Some(mine), Some(invited), Some(opens)) = (key_of(&keys.mine), key_of(&keys.invited), key_of(&keys.opens)) else {
+        return refused(format!("the relay '{name}'s keys kept here do not read, so nothing was said to it"));
     };
-    let said = tokio::time::timeout(WITHIN, net.relay(&relay, Some(&id), &credential.key, &set))
-    .await
-    .unwrap_or_else(|_| {
-        Err(kotton_net::rendezvous::RendezvousError::Clock(format!(
-            "no answer within {}s",
-            WITHIN.as_secs()
-        )))
-    });
-    let answer = rule_answer(said, name);
+    let set = OperatorSays::Set { rule, mine: Some(mine), invited: Some(invited), opens: Some(opens) };
+    let said = tokio::time::timeout(WITHIN, net.relay(&relay, &id, &credential.key, &set))
+        .await
+        .unwrap_or(Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: true }));
+    let answer = rule_answer(said, name, &credential.key);
     // The relay answered a set: a rotation begun here — by `relay rotate` or
     // by a look — is finished, and the verb said again mints anew.
     if matches!(answer, UserResponse::RelayRule { .. }) {
@@ -4098,47 +4112,46 @@ mod tests {
     }
 
     /// **A relay that proved its line's key is held to the minted key by its
-    /// operator door, and a refusal there keeps nothing** (#53: a wrong answer
-    /// to *which* was kept). A rule, or a request the relay
-    /// read and could not do, is the relay standing the key. A `403` is unsigned
-    /// and so not told as the key not matching; it is said as the key presented
-    /// and where — never the relay's rule, never its body —
-    /// with the enrol at the host for it, and, only when the key was chosen
-    /// among several, the line enrolled again under another. Any other answer,
-    /// or none, cannot say, and keeps nothing either.
+    /// answer to an operator's read, and not admitted keeps nothing.** Any
+    /// answer to an operator, the rule or a set not kept, is the relay
+    /// standing the key. Not admitted is the relay's own word and says one of
+    /// two things and not which, so it is not told as the key not matching: it
+    /// is said with both, the enrol at the host for the first, the upgrade for
+    /// the second, and, only when the key was chosen among several, the line
+    /// enrolled again under another. A channel that ended with no answer, or
+    /// none, cannot say, and keeps nothing either.
     #[test]
-    fn a_relay_is_held_to_the_minted_key_by_its_operator_door() {
+    fn a_relay_is_held_to_the_minted_key_by_its_answer_to_an_operators_read() {
         use kotton_net::rendezvous::RendezvousError;
         use kotton_wire::line::InstanceLine;
+        use kotton_wire::relay::RuleHeld;
         let credential = a_relay("gate", "http://203.0.113.9:7700", [8u8; 32]);
         let line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap();
-        let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 };
-        assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(rule))).is_ok());
-        let could_not = RelayOperatorResponse::Refused { reason: "a reason".into() };
-        assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(could_not))).is_ok());
+        let held = RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 0, invited: 0, opens: 0 };
+        assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(OperatorAnswer::Rule(held)))).is_ok());
+        assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(OperatorAnswer::CouldNotKeep(held)))).is_ok());
 
-        let door = || Some(Err(RendezvousError::HttpError { status: 403, body: "not an operator of this relay".into() }));
+        let not_admitted = || Some(Err(RendezvousError::NotAdmitted));
         let key = hex::encode(credential.key.verifying_key().to_bytes());
-        let chosen = held_at_the_relays_door(&credential, &line, true, door()).unwrap_err();
+        let chosen = held_at_the_relays_door(&credential, &line, true, not_admitted()).unwrap_err();
         assert_eq!((chosen.reached, chosen.matched_not), (Some(true), false), "{chosen:?}");
         assert!(
-            chosen.why.contains("the relay at http://203.0.113.9:7700 proved the key its line names and, asked as its operator under the key minted for the relay 'gate', answered a refusal nothing signed"),
+            chosen.why.contains("the relay at http://203.0.113.9:7700 proved the key its line names and, asked as its operator under the key minted for the relay 'gate', did not admit the request, by its own word"),
             "{}",
             chosen.why
         );
         assert!(chosen.why.contains("nothing is kept, and the key still waits"), "{}", chosen.why);
         assert!(chosen.why.contains("choose that one") && chosen.why.contains(&format!("`{}`", enrol_at(OperatedService::Relay, &key))), "{}", chosen.why);
-        let only = held_at_the_relays_door(&credential, &line, false, door()).unwrap_err();
+        let only = held_at_the_relays_door(&credential, &line, false, not_admitted()).unwrap_err();
         assert!(!only.why.contains("choose that one") && only.why.contains(&enrol_at(OperatedService::Relay, &key)), "{}", only.why);
         for said in [&chosen.why, &only.why] {
-            for word in ["not an operator", "holds", "forget", "only my devices", "only_my_devices", "rule"] {
-                assert!(!said.contains(word), "the refusal says {word:?}: {said}");
-            }
+            assert!(said.contains("may not be one of its operators") && said.contains("a build before an operator's ask"), "both meanings: {said}");
+            assert!(said.contains("upgrade it"), "what mends the second: {said}");
         }
 
-        let clock = held_at_the_relays_door(&credential, &line, true, Some(Err(RendezvousError::HttpError { status: 401, body: "stale".into() }))).unwrap_err();
-        assert_eq!((clock.reached, clock.matched_not), (Some(true), false), "{clock:?}");
-        assert!(clock.why.contains("did not answer as its operator") && clock.why.contains("nothing is kept"), "{}", clock.why);
+        let unanswered = held_at_the_relays_door(&credential, &line, true, Some(Err(RendezvousError::NoAnswer { set: false }))).unwrap_err();
+        assert_eq!((unanswered.reached, unanswered.matched_not), (Some(true), false), "{unanswered:?}");
+        assert!(unanswered.why.contains("did not answer as its operator") && unanswered.why.contains("nothing is kept"), "{}", unanswered.why);
         let silent = held_at_the_relays_door(&credential, &line, true, None).unwrap_err();
         assert_eq!((silent.reached, silent.matched_not), (Some(true), false), "{silent:?}");
         assert!(silent.why.contains(&format!("within {}s", WITHIN.as_secs())), "{}", silent.why);
@@ -5054,7 +5067,7 @@ mod tests {
         }
         for (service, name, credential) in [(OperatedService::Vault, "home", &home), (OperatedService::Relay, "gate", &gate)] {
             match tokio::time::timeout(WITHIN * 2, forget(&runtime, &users, "lee", service, name)).await.expect("bounded") {
-                UserResponse::OperatorForgotten { name: n, service: s, key, answered } => {
+                UserResponse::OperatorForgotten { name: n, service: s, key, answered, .. } => {
                     assert_eq!((n.as_str(), s, answered), (name, service, false));
                     assert_eq!(key, hex::encode(credential.key.verifying_key().to_bytes()));
                 }
@@ -5234,33 +5247,25 @@ mod tests {
         assert_eq!(cards[0].key, None);
     }
 
-    /// **What a relay's answer says of the key** (decision 0006). A rule, or
-    /// a request it read and refused, is given only to an operator: the key
-    /// stands. *Not an operator of this relay*, the 403 its door refuses a key
-    /// it does not hold with, is an unsigned answer any proxy on the path can
-    /// give, so it is never read as the relay having answered: it is the relay
-    /// not answering, and the forget says the revoke. Any other error, an
-    /// unauthorised clock among them, and no answer, say nothing about the key
-    /// from a relay that proved its key, and are refused as unsure; from one
-    /// that proved none, nothing answered as the instance.
+    /// **What a relay's answer says of the key** (decision 0006). Any answer
+    /// to an operator, the rule or a set not kept, is given only to an
+    /// operator: the key stands. Not admitted is the relay's own word, said in
+    /// a channel completed under its key, and says one of two things and not
+    /// which: it is neither the key standing nor the key revoked. A channel
+    /// that completed and ended with no answer, and no answer within the bound,
+    /// say nothing about the key and are unsure; a machine that completed no
+    /// channel under the key held is not the instance.
     #[test]
-    fn a_relays_answer_is_the_key_standing_revoked_or_unsaid() {
+    fn a_relays_answer_is_the_key_standing_not_admitted_or_unsaid() {
         use kotton_net::rendezvous::RendezvousError;
-        let rule = || Ok(RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 });
-        let http = |status| Err(RendezvousError::HttpError { status, body: "not an operator of this relay".into() });
-        assert_eq!(relay_said(true, Some(rule())), Asked::Stands);
-        assert_eq!(relay_said(true, Some(Ok(RelayOperatorResponse::Refused { reason: "no".into() }))), Asked::Stands);
-        assert_eq!(relay_said(true, Some(http(403))), Asked::Silent, "an unsigned 403 was read as the relay answering");
-        for said in [Some(rule()), Some(http(403)), Some(http(401)), None] {
-            assert_ne!(relay_said(true, said), Asked::Answered, "a relay is never said to have answered");
-        }
-        assert!(matches!(relay_said(true, Some(http(401))), Asked::Unsure(_)), "an unauthorised clock is not a revoked key");
-        assert!(matches!(relay_said(true, Some(http(502))), Asked::Unsure(_)));
-        assert!(matches!(relay_said(true, Some(Err(RendezvousError::Clock("x".into())))), Asked::Unsure(_)));
-        assert!(matches!(relay_said(true, None), Asked::Unsure(_)), "no answer from a relay that proved its key");
-        assert_eq!(relay_said(false, Some(http(403))), Asked::Silent, "a 403 from a relay that proved no key is not the instance's");
-        assert_eq!(relay_said(false, None), Asked::Silent);
-        assert_eq!(relay_said(false, Some(rule())), Asked::Stands);
+        use kotton_wire::relay::RuleHeld;
+        let held = RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 0, invited: 0, opens: 0 };
+        assert_eq!(relay_said(Some(Ok(OperatorAnswer::Rule(held)))), Asked::Stands);
+        assert_eq!(relay_said(Some(Ok(OperatorAnswer::OpensStands(held)))), Asked::Stands);
+        assert_eq!(relay_said(Some(Err(RendezvousError::NotAdmitted))), Asked::NotAdmitted);
+        assert!(matches!(relay_said(Some(Err(RendezvousError::NoAnswer { set: false }))), Asked::Unsure(_)));
+        assert!(matches!(relay_said(None), Asked::Unsure(_)), "no answer within the bound");
+        assert_eq!(relay_said(Some(Err(RendezvousError::NotTheRelay("another key".into())))), Asked::Silent);
     }
 
     /// **What a vault's answer says of the key** (decision 0006). The read
@@ -5282,16 +5287,13 @@ mod tests {
         assert!(matches!(vault_said(None), Asked::Unsure(_)));
     }
 
-    /// **`speak` quotes the text an operated vault or relay sent, where it
-    /// enters, in a sentence of kuserd's own** (another node's text is quoted
-    /// where it enters this device): a vault's `Error` ([`from_the_vault`]), a
-    /// relay's refusal and the body of an HTTP error it answered
-    /// ([`rule_answer`]), each with a backtick and a line break escaped, and
-    /// one past `MAX_SAID_CHARS` cut. Every other answer of a vault is handed
-    /// on as it came.
+    /// **What an operated vault said is quoted where it enters** (how another
+    /// node's text is printed): a vault's `Error` is held in kuserd's sentence,
+    /// with a backtick and a line break escaped, and one past
+    /// `MAX_SAID_CHARS` cut. Every other answer of a vault is handed on as it
+    /// came. A relay's answer to its operator carries no text of the relay's.
     #[test]
-    fn speak_quotes_what_an_operated_service_said_where_it_enters() {
-        use kotton_net::rendezvous::RendezvousError;
+    fn speak_quotes_what_an_operated_vault_said_where_it_enters() {
         use kotton_wire::note::{quoted_cut, MAX_SAID_CHARS};
         let long = "f".repeat(MAX_SAID_CHARS + 4);
         for text in ["no `key`\nhere", long.as_str()] {
@@ -5299,15 +5301,7 @@ mod tests {
                 panic!("a vault's `Error` was handed on as another answer")
             };
             assert_eq!(message, format!("the vault answered: {}", quoted_cut(text)));
-            let refusal = Ok(RelayOperatorResponse::Refused { reason: text.to_string() });
-            let UserResponse::Error { message: relay } = rule_answer(refusal, "gate") else { panic!("a relay's refusal was taken") };
-            assert_eq!(relay, format!("the relay 'gate' refused: {}", quoted_cut(text)));
-            let http = Err(RendezvousError::HttpError { status: 403, body: text.to_string() });
-            let UserResponse::Error { message: door } = rule_answer(http, "gate") else { panic!("a relay's HTTP error was taken") };
-            assert_eq!(door, format!("the relay 'gate' could not be reached: it answered HTTP 403: {}", quoted_cut(text)));
-            for said in [&message, &relay, &door] {
-                assert!(!said.contains('\n') && !said.contains(text), "{said}");
-            }
+            assert!(!message.contains('\n') && !message.contains(text), "{message}");
         }
         let UserResponse::Error { message } = from_the_vault(UserResponse::Error { message: "no `key`\nhere".into() }) else {
             panic!()
@@ -5318,6 +5312,46 @@ mod tests {
             UserResponse::VaultKeepsAlready { ref user_id } if user_id == "s`am"
         ));
         assert!(matches!(from_the_vault(UserResponse::VaultFull { held: 17, quota: 9 }), UserResponse::VaultFull { held: 17, quota: 9 }));
+    }
+
+    /// **Each answer to what an operator says is said by name** (kotton-protocol,
+    /// "What an operator says to a relay is an ask, and the relay's answer is
+    /// the channel's"). The rule is shown; each of the three that say a set was
+    /// not kept is said by which, and that nothing changed; not admitted is said
+    /// as the relay's own word, with both things it may mean and what mends
+    /// each, and no other route; a channel that ended with no answer is said so,
+    /// and of a set that it may have been kept.
+    #[test]
+    fn each_answer_to_an_operator_is_said_by_name() {
+        use kotton_net::rendezvous::RendezvousError;
+        use kotton_wire::relay::RuleHeld;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x4b; 32]);
+        let held = RuleHeld { rule: AdmissionRule::PeopleIInvite, mine: 1, invited: 2, opens: 3 };
+        assert!(matches!(
+            rule_answer(Ok(OperatorAnswer::Rule(held)), "gate", &key),
+            UserResponse::RelayRule { rule: AdmissionRule::PeopleIInvite }
+        ));
+        let said = |said: Result<OperatorAnswer, RendezvousError>| match rule_answer(said, "gate", &key) {
+            UserResponse::Error { message } => message,
+            other => panic!("{other:?}"),
+        };
+        for (answer, which) in [
+            (OperatorAnswer::NoKeyTheRuleReads(held), "the rule named reads a key for which the relay would then hold none"),
+            (OperatorAnswer::OpensStands(held), "the key to open is a key that stands there"),
+            (OperatorAnswer::CouldNotKeep(held), "the relay could not keep it"),
+        ] {
+            let message = said(Ok(answer));
+            assert!(message.contains("did not keep the set, and nothing changed there") && message.contains(which), "{message}");
+            assert!(message.ends_with("it holds people_i_invite"), "{message}");
+        }
+        let message = said(Err(RendezvousError::NotAdmitted));
+        assert!(message.contains("did not admit the request, by its own word"), "{message}");
+        assert!(message.contains("may not be one of its operators") && message.contains("a build before an operator's ask"), "both meanings: {message}");
+        let public = hex::encode(key.verifying_key().to_bytes());
+        assert!(message.contains(&format!("`{}`", enrol_at(OperatedService::Relay, &public))) && message.contains("upgrade the relay"), "what mends each: {message}");
+        assert!(message.contains("nothing was said to it by any other route"), "{message}");
+        assert!(said(Err(RendezvousError::NoAnswer { set: true })).contains("the set may have been kept"));
+        assert!(!said(Err(RendezvousError::NoAnswer { set: false })).contains("set"));
     }
 
     /// **A vault's `Error` to the operator's read, and to its reach set, is
@@ -5362,43 +5396,22 @@ mod tests {
     /// **The relay's rule's log lines say this daemon's answer by its name, or
     /// its own `Error` as written, and never a field of it** (an answer not
     /// asked for is said by its name and no field; this daemon's own `Error`
-    /// is said as written, the relay's text in it quoted once where it
-    /// entered).
+    /// is said as written).
     #[test]
     fn a_relays_rule_not_set_is_logged_by_the_answers_name_or_its_own_words() {
-        use kotton_wire::note::quoted_cut;
         let lines: [fn(&str, &UserResponse); 3] = [rule_not_set_at_the_mint, rule_not_read_to_rotate, invited_not_rotated_yet];
         for line in lines {
             let unasked = UserResponse::VaultKeepsAlready { user_id: "FIELD-9e2d".into() };
             let said = crate::logged(|| line("gate", &unasked));
             assert!(!said.contains("FIELD-9e2d") && !said.contains("user_id"), "a field of the answer was logged: {said}");
             assert!(said.contains("answer=`VaultKeepsAlready`"), "the answer was not named: {said}");
-            let relays = "no `key`\nhere";
-            let own = rule_answer(Ok(RelayOperatorResponse::Refused { reason: relays.into() }), "gate");
+            let held = kotton_wire::relay::RuleHeld { rule: AdmissionRule::Anyone, mine: 0, invited: 0, opens: 0 };
+            let key = ed25519_dalek::SigningKey::from_bytes(&[0x4b; 32]);
+            let own = rule_answer(Ok(OperatorAnswer::CouldNotKeep(held)), "gate", &key);
             let said = crate::logged(|| line("gate", &own));
-            assert!(said.contains(&format!("answer=the relay 'gate' refused: {}", quoted_cut(relays))), "{said}");
-            assert_eq!(said.matches(&quoted_cut(relays)).count(), 1, "the relay's text was quoted more than once: {said}");
+            assert!(said.contains("answer=the relay 'gate' did not keep the set, and nothing changed there: the relay could not keep it"), "{said}");
             assert!(!said.contains("Error {") && !said.contains("message:"), "the answer was logged by its fields: {said}");
         }
-    }
-
-    /// **A relay's HTTP error with no text of its own is said in this
-    /// desktop's words, and nothing is quoted as the relay's**; text it did
-    /// send is quoted once.
-    #[test]
-    fn a_relays_http_error_with_no_text_is_said_in_the_desktops_words() {
-        use kotton_net::rendezvous::RendezvousError;
-        let UserResponse::Error { message } = rule_answer(Err(RendezvousError::HttpError { status: 502, body: String::new() }), "gate")
-        else {
-            panic!("a relay's HTTP error was taken")
-        };
-        assert_eq!(message, "the relay 'gate' could not be reached: it answered HTTP 502 and gave no reason");
-        assert!(!message.contains('`'), "nothing the relay sent is quoted: {message}");
-        assert_eq!(relay_answered_http("gate", 502, None), message);
-        assert_eq!(
-            relay_answered_http("gate", 403, Some("not `yours`")),
-            "the relay 'gate' could not be reached: it answered HTTP 403: `not \\u{60}yours\\u{60}`"
-        );
     }
 
     /// **`mint relay` twice is refused the second time, naming the spelling
@@ -5770,38 +5783,40 @@ mod tests {
         async fn relay(
             &self,
             url: &str,
-            _relay: Option<&[u8; 32]>,
+            _relay: &[u8; 32],
             _key: &ed25519_dalek::SigningKey,
-            request: &RelayOperatorRequest,
-        ) -> Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError> {
+            says: &OperatorSays,
+        ) -> Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
             tokio::task::yield_now().await;
-            let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::Anyone, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 };
-            match request {
-                RelayOperatorRequest::ReadRule => {
+            let rule = OperatorAnswer::Rule(kotton_wire::relay::RuleHeld { rule: AdmissionRule::Anyone, mine: 0, invited: 0, opens: 0 });
+            let text = |k: &Option<[u8; 32]>| k.map(|k| AdmissionKey::from_bytes(k).to_text()).unwrap_or_default();
+            match says {
+                OperatorSays::Read => {
                     self.said.lock().unwrap().push("ReadRule");
                     Ok(rule)
                 }
-                RelayOperatorRequest::SetRule { opens, invited, .. } => {
+                OperatorSays::Set { opens, invited, .. } => {
                     self.said.lock().unwrap().push("SetRule");
                     self.set_at.lock().unwrap().push(url.to_string());
-                    self.set_with.lock().unwrap().push(opens.clone().unwrap_or_default());
-                    self.set_invited.lock().unwrap().push(invited.clone().unwrap_or_default());
+                    self.set_with.lock().unwrap().push(text(opens));
+                    self.set_invited.lock().unwrap().push(text(invited));
                     if take_one(&self.unreached_sets) {
-                        return Err(kotton_net::rendezvous::RendezvousError::Clock("the relay was not reached".into()));
+                        return Err(kotton_net::rendezvous::RendezvousError::NotTheRelay("the relay was not reached".into()));
                     }
                     if take_one(&self.refuse_sets) {
-                        return Ok(RelayOperatorResponse::Refused { reason: "not now".into() });
+                        return Ok(OperatorAnswer::CouldNotKeep(*rule.held()));
                     }
-                    self.took.lock().unwrap().push(opens.clone().unwrap_or_default());
+                    self.took.lock().unwrap().push(text(opens));
                     if take_one(&self.lose_sets) {
                         // The relay took it; its answer never arrives.
-                        return Err(kotton_net::rendezvous::RendezvousError::Clock("the answer was lost".into()));
+                        return Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: true });
                     }
                     Ok(rule)
                 }
             }
         }
     }
+
 
     /// Whether `left` had one more to spend, spending it.
     fn take_one(left: &std::sync::atomic::AtomicUsize) -> bool {
@@ -6069,6 +6084,38 @@ mod tests {
         assert_eq!(fake.said(), [&["Tenants", "DropTenant"][..], &ROTATION[..], &["Tenants"][..]].concat());
         assert_eq!(opens_kept(&store), rotated);
         assert!(pools_waiting(&store).is_empty());
+    }
+
+    /// **A device that holds no key for a relay says nothing to it as its
+    /// operator** (kotton-protocol, "What an operator says to a relay is an ask,
+    /// and the relay's answer is the channel's"). A kept relay's credential that
+    /// recorded no key for its relay: `relay rule` read, `relay rule` set,
+    /// `relay invite` and `relay rotate` each say nothing to the relay, and the
+    /// refusal names `enrol` of the relay's line.
+    #[tokio::test]
+    async fn a_device_that_holds_no_key_for_a_relay_says_nothing_to_it_as_its_operator() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, runtime, users) = a_desk(&temp).await;
+        let stores = RecordStores::new();
+        let fake = Fake::new(&runtime, &store);
+        let mut keyless = a_relay("bare", "http://203.0.113.9:7700", [0x2b; 32]);
+        if let Operates::Relay { key, .. } = &mut keyless.operates {
+            *key = None;
+        }
+        let mut kept = held(&store).unwrap();
+        kept.push(keyless.clone());
+        keep_credentials(&store, &kept).unwrap();
+        for verb in [
+            OperatorVerb::ReadRule,
+            OperatorVerb::SetRule { rule: AdmissionRule::Anyone },
+            OperatorVerb::RelayInvite,
+            OperatorVerb::RotateInvited,
+        ] {
+            let message = refusal(speak_by(&fake, &users, &stores, "lee", "bare", verb.clone()).await);
+            assert!(message.contains("`enrol <its line>`"), "{verb:?}: {message}");
+        }
+        assert!(fake.said().is_empty(), "something was said to the relay: {:?}", fake.said());
+        assert!(fake.set_at.lock().unwrap().is_empty());
     }
 
     /// **A vault that cannot be asked whether it keeps the name is not sent

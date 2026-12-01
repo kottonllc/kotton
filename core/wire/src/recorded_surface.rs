@@ -165,6 +165,6 @@ mod tests {
                 seen += 1;
             }
         }
-        assert!(seen >= 6, "found {seen} recordings under {}", wire.display());
+        assert!(seen >= 5, "found {seen} recordings under {}", wire.display());
     }
 }

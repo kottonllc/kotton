@@ -1328,12 +1328,12 @@ impl ABox {
     /// The rule the relay itself reports, asked under the relay's operator key
     /// and through no desktop.
     pub async fn rule_at_the_relay(&self) -> kotton_wire::rendezvous::AdmissionRule {
-        use kotton_wire::rendezvous::{RelayOperatorRequest, RelayOperatorResponse};
-        match kotton_net::rendezvous::say_as_operator(&self.relay_url, crate::common::relay::held_by_url(&self.relay_url).as_ref(), &self.relay_key, &RelayOperatorRequest::ReadRule)
+        use kotton_wire::relay::{OperatorAnswer, OperatorSays};
+        match crate::common::relay::say_as_operator_by_url(&self.relay_url, &self.relay_key, &OperatorSays::Read)
             .await
             .expect("the relay answers its operator")
         {
-            RelayOperatorResponse::Rule { rule, .. } => rule,
+            OperatorAnswer::Rule(held) => held.rule,
             other => panic!("the relay did not say its rule: {other:?}"),
         }
     }
@@ -1424,7 +1424,7 @@ impl<T> RefusedByTheRule for Result<T, kotton_sys::net::TransportError> {
 
 impl<T> RefusedByTheRule for Result<T, kotton_net::rendezvous::RendezvousError> {
     fn refused_by_the_rule(&self) -> bool {
-        matches!(self, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. }))
+        matches!(self, Err(kotton_net::rendezvous::RendezvousError::NotAdmitted))
     }
 }
 
@@ -1469,7 +1469,8 @@ async fn rule_said(
 #[serial]
 async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_stranger_is_refused() {
     use kotton_wire::ipc::OperatorVerb;
-    use kotton_wire::rendezvous::{AdmissionRule, RelayOperatorRequest};
+    use kotton_wire::relay::OperatorSays;
+    use kotton_wire::rendezvous::AdmissionRule;
 
     init_crypto();
     let bx = a_box().await;
@@ -1556,7 +1557,7 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     }
     // And a key that is not an operator's is refused by the relay itself.
     let stranger = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let said = kotton_net::rendezvous::say_as_operator(&bx.relay_url, crate::common::relay::held_by_url(&bx.relay_url).as_ref(), &stranger, &RelayOperatorRequest::ReadRule).await;
+    let said = crate::common::relay::say_as_operator_by_url(&bx.relay_url, &stranger, &OperatorSays::Read).await;
     assert!(refused_by_the_rule(&said), "{said:?}");
     assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::ReadRule).await, AdmissionRule::OnlyMyDevices);
 }
@@ -6717,7 +6718,7 @@ async fn dialled(vault: &RunningVault) -> VaultIdentity {
 /// **A vault and a relay created for a key each admit that key and refuse
 /// every other** (RFC-0084 V18, V19): the vault at its handshake, where the key
 /// it was created for completes one and is answered as its operator; the relay
-/// at `/operator`, where it reads the rule and another key is refused.
+/// in its channel, where it reads the rule and another key is not admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other() {
     init_crypto();
@@ -6743,17 +6744,17 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
     crate::common::relay::create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
     let (mut relay, addr, _) = crate::common::relay::relay_at(state.path(), "127.0.0.1:0", "").await;
     let url = format!("http://{addr}");
-    let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
-    let ours = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &operator, &read).await;
-    let theirs = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &stranger, &read).await;
+    let read = kotton_wire::relay::OperatorSays::Read;
+    let ours = crate::common::relay::say_as_operator_by_url(&url, &operator, &read).await;
+    let theirs = crate::common::relay::say_as_operator_by_url(&url, &stranger, &read).await;
     let _ = relay.kill();
     let _ = relay.wait();
     assert!(
-        matches!(ours, Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. })),
+        matches!(ours, Ok(kotton_wire::relay::OperatorAnswer::Rule(_))),
         "the key the relay was created for was not its operator: {ours:?}"
     );
     assert!(
-        matches!(theirs, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. })),
+        matches!(theirs, Err(kotton_net::rendezvous::RendezvousError::NotAdmitted)),
         "a key the relay was not created for was answered: {theirs:?}"
     );
 }
