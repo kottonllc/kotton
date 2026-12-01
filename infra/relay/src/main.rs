@@ -208,11 +208,16 @@ fn type_at(dir: &std::path::Path, verb: admission::Verb<'_>) -> anyhow::Result<(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Logging — respect RUST_LOG; default to info for this crate.
+    // Logging — respect RUST_LOG; default to info for this crate. Whatever RUST_LOG says, the
+    // WebSocket library is held to debug: at trace it writes the upgrade request it makes when the
+    // relay carries an open outward, which names the far relay's address, and a relay writes down
+    // nothing of where it carried (kotton-protocol, "A relay keeps nothing of what it carries
+    // outward"; held by the suite's `a_relay_that_carried_wrote_nothing_of_where_it_carried`).
     tracing_subscriber::registry()
         .with(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kotton_relay=info,tower_http=warn")),
+                .unwrap_or_else(|_| EnvFilter::new("kotton_relay=info,tower_http=warn"))
+                .add_directive(WRITES_NOTHING_OF_WHERE.parse().expect("a directive")),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -327,6 +332,10 @@ async fn main() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// The log filter's directive that holds the WebSocket library to debug, whatever `RUST_LOG`
+/// asks: its trace level writes the outward upgrade request, which names a far relay's address.
+const WRITES_NOTHING_OF_WHERE: &str = "tungstenite=debug";
 
 /// What a start prints once its HTTP listener and its STUN socket are bound:
 /// `listening http=<addr> stun=<addr>`, each the address the OS bound.

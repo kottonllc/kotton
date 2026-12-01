@@ -169,13 +169,18 @@ fn rule_state(rule: AdmissionRule, mine: Option<[u8; 32]>, invited: Option<[u8; 
 }
 
 async fn serve(admission: Admission) -> (String, Arc<AppState>) {
+    serve_carrying_to(admission, Vec::new()).await
+}
+
+/// [`serve`], carrying to `named` outside the class as its operator named them.
+async fn serve_carrying_to(admission: Admission, named: Vec<std::net::SocketAddr>) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
         admission,
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
         clock: Default::default(),
         unasked: Default::default(),
-        outward: Default::default(),
+        outward: crate::carry::Outward::new(named, crate::carry::AT_ONCE, Default::default()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -769,13 +774,60 @@ async fn a_rule_whose_key_nobody_was_given_is_refused_rather_than_set() {
 // What the relay keeps
 // ---------------------------------------------------------------------------
 
+/// Everything the relay writes to its log while the run below runs, at the most verbose level.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The relay's log, every line any test of this binary makes it write, at `TRACE`: a subscriber
+/// set once as the process's default, so no line is missed for being written on another thread.
+/// The run below reads it for what it must not hold, so the lines of other tests only widen what
+/// is read.
+fn everything_the_relay_logs() -> Written {
+    static LOG: std::sync::OnceLock<Written> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::Layer as _;
+        let written = Written::default();
+        let log = written.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || log.clone())
+                .with_filter(tracing_subscriber::filter::LevelFilter::TRACE),
+        );
+        tracing::subscriber::set_global_default(subscriber).expect("no other test sets the default");
+        written
+    })
+    .clone()
+}
+
+/// **What the relay keeps after a run, over a relay that carried.** Holders stand, contacts open,
+/// the rule is set and rotated, and the relay carries one open to a far relay, which joins. Then:
+/// what it holds in memory is keyed by the labels that stood here and by no other; its state
+/// directory holds its four files and nothing of anyone; and everything it wrote to its log, at the
+/// most verbose level (every test's lines, from the process's own subscriber), holds no label of any handle, of the carried open's door or of its caller,
+/// nor the far relay's key or address. It counts the circuit carried outward as one number.
 #[tokio::test]
 async fn the_relays_state_holds_no_durable_key_after_a_run() {
+    let written = everything_the_relay_logs();
+
+    let (far_addr, far_state) = crate::channel::tests::serve_under(RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }).await;
+    let far: std::net::SocketAddr = far_addr.parse().unwrap();
     let dir = state_dir();
     let op = Operator::new();
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     set_to_anyone_first(&dir);
-    let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
+    let (addr, state) = serve_carrying_to(Admission::open(&dir).unwrap(), vec![far]).await;
     let (mine, invited, opens) = (key(), key(), key());
     assert_eq!(
         operator_says(
@@ -805,6 +857,19 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     assert_ne!(contact.open(&addr, &h1, Some(&invited)).await, Some(Answer::NotAdmitted), "opens");
     let opener = Handle::new();
     assert_ne!(opener.open(&addr, &h2, Some(&opens)).await, Some(Answer::NotAdmitted), "opens");
+
+    // One open carried outward, to a door stood at the far relay, and joined.
+    let (far_door, carried_caller) = (Handle::new(), Handle::new());
+    let mut far_holder = crate::channel::tests::stand(&far_addr, &far_door.sk, None).await.expect("stands at the far relay");
+    let device = tokio::spawn({
+        let (addr, door, caller) = (addr.clone(), far_door.label(), carried_caller.sk.clone());
+        async move { crate::channel::tests::carry_one_open(&addr, far, &mine, door, &caller).await }
+    });
+    let v = far_holder.value().await.expect("the far relay admitted the carried open");
+    let _came = crate::channel::tests::come(&far_addr, v).await.expect("the holder comes");
+    let (answer, _carried) = device.await.unwrap();
+    assert_eq!(answer, Some(Answer::FarRelays(kotton_wire::relay::FarAnswer::Joined)), "the carried open joined");
+    assert_eq!(state.outward.carried(), 1, "one circuit carried outward, counted");
 
     // The operator rotates the invited key and the key that opens after all of that,
     // so whatever the run left in the rule's state is written to disk with it.
@@ -868,6 +933,31 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     for h in [&h1, &h2, &contact, &opener] {
         assert!(!on_disk.contains(&hex_of(h.sk.verifying_key().as_bytes())));
     }
+
+    // Everything it wrote: no label, and nothing of the far relay.
+    let wrote = String::from_utf8_lossy(&written.0.lock().unwrap()).into_owned();
+    assert!(wrote.contains("a holder stands"), "the run's log was read: {} bytes:\n{wrote}", wrote.len());
+    let spellings = |k: &[u8; 32]| {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        let mut prefixed = vec![0xed_u8, 0x01];
+        prefixed.extend_from_slice(k);
+        vec![hex_of(k), hex_of(k).to_uppercase(), URL_SAFE_NO_PAD.encode(k), STANDARD_NO_PAD.encode(k), bs58::encode(&prefixed).into_string()]
+    };
+    for (what, k) in [
+        ("a handle that stood", h1.label()),
+        ("a handle that stood", h2.label()),
+        ("a contact", contact.label()),
+        ("an opener", opener.label()),
+        ("the carried open's door", far_door.label()),
+        ("the carried open's caller", carried_caller.label()),
+        ("the far relay's key", far_state.identity.public()),
+    ] {
+        for spelled in spellings(&k) {
+            assert!(!wrote.contains(&spelled), "the relay's log holds {what}, as {spelled}");
+        }
+    }
+    assert!(!wrote.contains(&far_addr), "the relay's log holds the far relay's address");
+    assert!(!wrote.contains(&format!(":{}", far.port())), "the relay's log holds the far relay's port");
 
     let rule = state.admission.snapshot();
     assert_eq!(rule.rule, AdmissionRule::PeopleIInvite);
