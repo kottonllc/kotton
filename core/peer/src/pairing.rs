@@ -49,7 +49,7 @@ use crate::contact_pairing::{generate_code, normalize_code, rendezvous_in, Rende
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use kotton_net::extract_ed25519_pubkey_from_cert;
-use kotton_net::transport::{rendezvous_dial, rendezvous_probe, rendezvous_reserve};
+use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
 use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
 };
@@ -1109,64 +1109,6 @@ const INVITE_DIAL_WINDOW: Duration = Duration::from_secs(20);
 /// Domain separation for the operational-key record signed inside the channel.
 const OP_KEY_CONTEXT: &[u8] = b"kotton:pair-opkey:v1";
 
-/// The domain a bare *does this relay answer* probe derives its handle in.
-///
-/// Its own, and not [`ENROL_DOMAIN`] or `CONTACT_DOMAIN`, for the reason those
-/// two are separate from each other: a handle that could collide with a live
-/// ceremony's would have a probe take the circuit a person was waiting on.
-const PROBE_DOMAIN: RendezvousDomain = RendezvousDomain {
-    rendezvous: b"kotton:relay-probe-rendezvous:v1",
-    sid: b"kotton:relay-probe-sid:v1",
-};
-
-/// How long a relay has to answer a probe before it counts as not answering.
-///
-/// A dial that hangs is a relay that did not answer, from the point of view of
-/// the person who just typed its name — so the probe has a deadline rather than
-/// inheriting whatever the transport's is.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Ask a relay, by its URL, whether it answers — and learn nothing else.
-///
-/// This is what *pairing a relay by naming it* is made of. A person names a
-/// relay; everything else about one is what it answers with when dialled, and a
-/// name that answers nothing should be refused rather than written into the
-/// device's configuration for the pane to draw as a dark row nobody can explain.
-///
-/// **It writes nothing to the relay that the relay could read**, which is the
-/// line Settings itself prints under the row. The handle is derived from 32
-/// random bytes in a domain of its own, so it names nobody, is never used twice,
-/// and composes with nothing (Article VII); the reservation is dropped the
-/// moment the relay accepts it, before any circuit exists. What the relay
-/// learns is that some key it has never seen reserved once — the same thing it
-/// learns from every stranger running a ceremony through it.
-///
-/// `Ok(())` means the relay accepted the reservation. Every other outcome is an
-/// error whose text says what went wrong, because the two cases a person cares
-/// about — *there is nothing there* and *that is not a relay* — are both
-/// "it did not answer" and neither is worth a variant nobody branches on.
-pub async fn relay_answers(relay_url: &str) -> Result<()> {
-    let url = relay_url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return Err(anyhow!("no relay was named"));
-    }
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    let rv = rendezvous_in(&hex::encode(seed), &PROBE_DOMAIN)?;
-    tokio::time::timeout(
-        PROBE_TIMEOUT,
-        // A relay being named holds no key of this device's yet, so the
-        // probe presents none: a relay whose rule is narrowed refuses it, and
-        // that is its answer. The probe meets nobody, so it stands at a door
-        // not for strangers, and lets it go at once: holding it would be this
-        // device advertising a handle it will never meet anyone at.
-        rendezvous_probe(url, &rv.handle_key),
-    )
-    .await
-    .map_err(|_| anyhow!("it did not answer within {}s", PROBE_TIMEOUT.as_secs()))?
-    .map_err(|e| anyhow!("{e}"))
-}
-
 /// Where an invite's ceremony meets, and the words that are its password: the
 /// relay the vault reserves at, and three spoken words.
 ///
@@ -1545,9 +1487,9 @@ pub struct ReservedInvite(kotton_net::transport::RendezvousReservation);
 
 /// How long the minting node waits for its relay to take the invite's
 /// reservation: a relay that does not answer is one the person minting is
-/// told of, and a mint is never held open by it. The same bound, and for the
-/// same reason, as naming a relay ([`PROBE_TIMEOUT`]).
-const INVITE_RESERVE_WITHIN: Duration = PROBE_TIMEOUT;
+/// told of, and a mint is never held open by it. Ten seconds: a person
+/// minting is waiting on it.
+const INVITE_RESERVE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Why an invite's handle was not reserved — two causes a person acts on
 /// differently, so two variants and never one sentence for both.
@@ -1563,19 +1505,22 @@ pub enum InviteNotReserved {
 
 /// Reserve under the invite's handle at its relay, presenting `admission`, at a
 /// ceremony's door for strangers: the relay admits one open to it, with no tag
-/// whatever its rule, and the door ends.
+/// whatever its rule, and the door ends. The stand is made in a channel held to
+/// `relay_key`, the key the code names: a machine at the relay's address that
+/// completes no channel under it reads no stand, and the mint is refused.
 /// Made **before** the invite is handed to anyone: a relay whose rule refuses this node refuses the mint, and no code is handed
 /// out that its holder would be refused on. Bounded by
 /// [`INVITE_RESERVE_WITHIN`], so a relay that does not answer cannot hold the
 /// request that asked for the invite.
 pub async fn reserve_invite(
     invite: &Invite,
+    relay_key: &[u8; 32],
     admission: Option<&kotton_net::rendezvous::AdmissionKey>,
 ) -> std::result::Result<ReservedInvite, InviteNotReserved> {
     let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).map_err(|e| InviteNotReserved::Unreachable(e.to_string()))?;
     match tokio::time::timeout(
         INVITE_RESERVE_WITHIN,
-        rendezvous_reserve(&invite.relay_url, &rv.handle_key, admission),
+        rendezvous_reserve(&invite.relay_url, Some(relay_key), &rv.handle_key, admission),
     )
     .await
     {
@@ -3640,9 +3585,12 @@ mod relayed_tests {
     /// within [`INVITE_RESERVE_WITHIN`] and not held open past it.
     #[tokio::test]
     async fn a_relay_that_refuses_an_invite_is_told_apart_from_one_that_does_not_answer() {
-        // Refuses every ask in its channel, as the relay's rule refuses one.
+        // Refuses every ask in its channel, as the relay's rule refuses one, under the key the
+        // code names.
+        let relay = SigningKey::from_bytes(&[0x5b; 32]);
+        let key = relay.verifying_key().to_bytes();
         let (refusing, _, _) =
-            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::NotAdmitted).await;
+            crate::relay_answering_tests::answering_under(&relay, |_, _| kotton_wire::relay::Answer::NotAdmitted).await;
         // Takes the connection and says nothing.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_at = silent.local_addr().unwrap();
@@ -3657,19 +3605,44 @@ mod relayed_tests {
 
         let at = |addr: std::net::SocketAddr| Invite::new(&format!("http://{addr}"));
         assert!(
-            matches!(reserve_invite(&Invite::new(&refusing), None).await, Err(InviteNotReserved::Refused(_))),
+            matches!(reserve_invite(&Invite::new(&refusing), &key, None).await, Err(InviteNotReserved::Refused(_))),
             "not admitted, in the relay's channel, is its refusal"
         );
         assert!(
-            matches!(reserve_invite(&at(gone_at), None).await, Err(InviteNotReserved::Unreachable(_))),
+            matches!(reserve_invite(&at(gone_at), &key, None).await, Err(InviteNotReserved::Unreachable(_))),
             "nothing listening is not a refusal"
         );
         let started = tokio::time::Instant::now();
         assert!(
-            matches!(reserve_invite(&at(silent_at), None).await, Err(InviteNotReserved::Unreachable(_))),
+            matches!(reserve_invite(&at(silent_at), &key, None).await, Err(InviteNotReserved::Unreachable(_))),
             "a relay that never answers is not a refusal"
         );
         assert!(started.elapsed() < INVITE_RESERVE_WITHIN + Duration::from_secs(5), "the reservation was not bounded");
+    }
+
+    /// **A code's door stands in a channel held to the key the code names.** The minting node
+    /// holds its relay's key from the relay's line and writes it into the code, so the invite's
+    /// stand is made at a relay whose key is on record: where another key completes the channel
+    /// at the relay's address, the mint is refused and that machine has read no stand; where the
+    /// relay itself completes it, the mint goes on.
+    #[tokio::test]
+    async fn an_invites_door_stands_only_in_a_channel_under_the_key_the_code_names() {
+        let relay = SigningKey::from_bytes(&[0x5c; 32]);
+        let named = relay.verifying_key().to_bytes();
+
+        // Another key completes the channel at the address: no stand is read, and the mint is
+        // refused, as not reached and never as the relay's refusal.
+        let (elsewhere, _, asked) =
+            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::Stands).await;
+        let refused = reserve_invite(&Invite::new(&elsewhere), &named, None).await;
+        assert!(matches!(refused, Err(InviteNotReserved::Unreachable(_))), "{:?}", refused.err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "that machine read a stand");
+
+        // The relay itself: the stand is read, and the mint goes on.
+        let (itself, _, asked) =
+            crate::relay_answering_tests::answering_under(&relay, |_, _| kotton_wire::relay::Answer::Stands).await;
+        assert!(reserve_invite(&Invite::new(&itself), &named, None).await.is_ok(), "the relay itself refused the mint");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the relay read the one stand");
     }
 
     /// **An invite is handed over as its code, and the ceremony reads back

@@ -809,10 +809,13 @@ trait Wire: Sync {
         stands_at: Option<&str>,
         requests: Vec<VaultPeerRequest>,
     ) -> impl std::future::Future<Output = anyhow::Result<UserResponse>> + Send;
-    /// Say `request` to the relay at `url`, signed by `key`.
+    /// Say `request` to the relay at `url`, signed by `key`, once the relay is
+    /// proved by its channel under `relay`, the key the credential holds for it
+    /// (`kotton_net::rendezvous::say_as_operator`).
     fn relay(
         &self,
         url: &str,
+        relay: Option<&[u8; 32]>,
         key: &ed25519_dalek::SigningKey,
         request: &RelayOperatorRequest,
     ) -> impl std::future::Future<Output = Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError>> + Send;
@@ -845,10 +848,11 @@ impl Wire for Live<'_> {
     async fn relay(
         &self,
         url: &str,
+        relay: Option<&[u8; 32]>,
         key: &ed25519_dalek::SigningKey,
         request: &RelayOperatorRequest,
     ) -> Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError> {
-        kotton_net::rendezvous::say_as_operator(url, key, request).await
+        kotton_net::rendezvous::say_as_operator(url, relay, key, request).await
     }
 }
 
@@ -1247,8 +1251,8 @@ enum Asked {
 async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential: &OperatorCredential) -> Asked {
     match &credential.operates {
         Operates::Relay { url, key, .. } => {
-            // A relay that proves the key it recorded is that relay; another key
-            // at its address, or none, is not it.
+            // A relay whose channel completes under the key it recorded is that
+            // relay; another key at its address, or no channel, is not it.
             let proved = match key {
                 Some(k) => match kotton_peer::relay_key::prove_relay(url, Some(k)).await {
                     Ok(_) => true,
@@ -1258,7 +1262,7 @@ async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential:
             };
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, &credential.key, &RelayOperatorRequest::ReadRule),
+                kotton_net::rendezvous::say_as_operator(url, key.as_ref(), &credential.key, &RelayOperatorRequest::ReadRule),
             )
             .await;
             relay_said(proved, said.ok())
@@ -1515,11 +1519,11 @@ pub(crate) async fn enrol(
         Ok(c) => c,
         Err(e) => return refused(format!("{e:#}")),
     };
-    // The relay's key, recorded beside its URL: a relay has a key of its own
-    // and proves it. A credential that
-    // already names one expects it: another key at the address is refused. One
-    // that names none records what the relay proves now, or nothing if it keeps
-    // no key or does not answer — the enrol is kept either way, as before.
+    // The relay's key, recorded beside its URL. A credential that names one
+    // holds the relay to it: a channel under another key at the address is
+    // refused. One that names none records none, since nothing an address
+    // answers is a relay's key: the enrol is kept, and a relay whose key is
+    // held is enrolled by its line.
     if let Operates::Relay { url, key, .. } = &mut parsed.operates {
         let proved = kotton_peer::relay_key::prove_relay(url, key.as_ref()).await;
         match kotton_peer::relay_key::key_to_keep(*key, proved) {
@@ -1859,7 +1863,7 @@ struct NotHeld {
 
 /// Hold the instance at the line's address to the line's key and to the key [`completes`] found, before anything is kept. Each kind
 /// proves its own key and then answers as its operator under the minted one:
-/// a relay proves its key at `GET /identity` and answers its operator door
+/// a relay completes its channel under its key and answers its operator door
 /// (`POST /operator`, a read of its rule); a vault answers the operator dial,
 /// whose handshake is pinned to its key, and then the operator's read. Either
 /// answer is the instance saying it was created for that key, or has it
@@ -1882,17 +1886,17 @@ async fn held_to_the_line(
             use kotton_peer::relay_key::RelayKeyError;
             match kotton_peer::relay_key::prove_relay(url, Some(&line.key)).await {
                 Ok(_) => {}
-                Err(e @ RelayKeyError::Stranger { shown: None, .. }) => {
+                Err(e @ RelayKeyError::NoChannel { .. }) => {
                     return Err(NotHeld { reached: Some(false), matched_not: false, why: format!("{e} — {kept_nothing}") })
                 }
                 Err(e) => return Err(NotHeld { reached: Some(true), matched_not: true, why: format!("{e} — {kept_nothing}") }),
             }
-            // The relay proved its key. Whether it stands the minted one is its
-            // operator door's answer, asked under that key: the same read
-            // `relay rule` makes, and nothing set.
+            // The relay's channel completed under its key. Whether it stands the
+            // minted one is its operator door's answer, asked under that key: the
+            // same read `relay rule` makes, and nothing set.
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, &credential.key, &RelayOperatorRequest::ReadRule),
+                kotton_net::rendezvous::say_as_operator(url, Some(&line.key), &credential.key, &RelayOperatorRequest::ReadRule),
             )
             .await;
             held_at_the_relays_door(credential, line, chosen, said.ok())
@@ -2605,8 +2609,8 @@ fn no_vault_key_for_the_admit(name: &str) -> String {
 /// The refusal of an invite from a relay that showed no key when enrolled.
 fn relay_showed_no_key_for_an_invite(name: &str) -> String {
     format!(
-        "the relay '{name}' showed no key of its own when it was enrolled, so an invite could not name it — \
-         hold it under a key of its own: `mint relay <a new name>`, then `enrol <its line>`"
+        "this desktop holds no key for the relay '{name}': it was enrolled by its address alone, so an invite \
+         could not name it — hold it by its line: `mint relay <a new name>`, then `enrol <its line>`"
     )
 }
 
@@ -3687,10 +3691,10 @@ async fn found_gone(
 
 /// Ask the relay a relay's credential names which rule it holds.
 async fn read_rule(net: &impl Wire, credential: &OperatorCredential) -> UserResponse {
-    let Operates::Relay { url, .. } = &credential.operates else {
+    let Operates::Relay { url, key, .. } = &credential.operates else {
         return refused(format!("'{}' is a vault's credential, and a rule is the relay's", credential.name));
     };
-    let said = tokio::time::timeout(WITHIN, net.relay(url, &credential.key, &RelayOperatorRequest::ReadRule))
+    let said = tokio::time::timeout(WITHIN, net.relay(url, key.as_ref(), &credential.key, &RelayOperatorRequest::ReadRule))
     .await
     .unwrap_or_else(|_| {
         Err(kotton_net::rendezvous::RendezvousError::Clock(format!(
@@ -3857,7 +3861,7 @@ async fn set_rule_minting(
         invited: Some(keys.invited),
         opens: Some(keys.opens),
     };
-    let said = tokio::time::timeout(WITHIN, net.relay(&relay, &credential.key, &set))
+    let said = tokio::time::timeout(WITHIN, net.relay(&relay, Some(&id), &credential.key, &set))
     .await
     .unwrap_or_else(|_| {
         Err(kotton_net::rendezvous::RendezvousError::Clock(format!(
@@ -5595,30 +5599,27 @@ mod tests {
     }
 
     /// **A credential that names the relay's key refuses another key at the
-    /// address.** A named key the relay does not show, with nothing else shown, is kept as
-    /// named; a key proved where none was named is recorded; one it could not
-    /// prove refuses either way.
+    /// address.** A named key the relay's channel does not complete under, with
+    /// no channel at all, is kept as named; a channel under it keeps it; and a
+    /// credential that names none records none, whatever answered at the
+    /// address.
     #[test]
     fn an_enrol_that_names_the_relays_key_refuses_another() {
-        use kotton_peer::relay_key::RelayKeyError;
-        let (named, other) = ([1u8; 32], [2u8; 32]);
-        let stranger = |shown: Option<[u8; 32]>| RelayKeyError::Stranger {
-            url: "http://relay".into(),
-            expected: hex::encode(named),
-            shown: shown.map(hex::encode),
-        };
+        use kotton_peer::relay_key::{key_to_keep, Proved, RelayKeyError};
+        let named = [1u8; 32];
+        let url = || "http://relay".to_string();
+        let stranger = || RelayKeyError::Stranger { url: url(), expected: hex::encode(named) };
+        let no_channel = |expected| RelayKeyError::NoChannel { url: url(), expected };
         assert!(
-            matches!(kotton_peer::relay_key::key_to_keep(Some(named), Err(stranger(Some(other)))), Err(RelayKeyError::Stranger { .. })),
+            matches!(key_to_keep(Some(named), Err(stranger())), Err(RelayKeyError::Stranger { .. })),
             "another key at the address refuses the enrol"
         );
-        assert_eq!(kotton_peer::relay_key::key_to_keep(Some(named), Err(stranger(None))), Ok(Some(named)), "a silent relay keeps the named key");
-        assert_eq!(kotton_peer::relay_key::key_to_keep(Some(named), Ok(Some(named))), Ok(Some(named)));
-        assert_eq!(kotton_peer::relay_key::key_to_keep(None, Ok(Some(other))), Ok(Some(other)), "first sight records what it proved");
-        assert_eq!(kotton_peer::relay_key::key_to_keep(None, Ok(None)), Ok(None));
-        let unproven = || RelayKeyError::NotProven { url: "http://relay".into(), why: "x".into() };
-        assert!(kotton_peer::relay_key::key_to_keep(None, Err(unproven())).is_err(), "an unproven key refuses at first sight");
-        assert!(kotton_peer::relay_key::key_to_keep(Some(named), Err(unproven())).is_err());
+        assert_eq!(key_to_keep(Some(named), Err(no_channel(Some(hex::encode(named))))), Ok(Some(named)), "a silent relay keeps the named key");
+        assert_eq!(key_to_keep(Some(named), Ok(Proved::Held)), Ok(Some(named)));
+        assert_eq!(key_to_keep(None, Ok(Proved::Delivered([2u8; 32]))), Ok(None), "an address records no key");
+        assert_eq!(key_to_keep(None, Err(no_channel(None))), Ok(None));
     }
+
     /// What one vault lists, by its credential's name ([`Fake::lists_at`]).
     type ListedAt = (String, Option<Vec<&'static str>>);
 
@@ -5769,6 +5770,7 @@ mod tests {
         async fn relay(
             &self,
             url: &str,
+            _relay: Option<&[u8; 32]>,
             _key: &ed25519_dalek::SigningKey,
             request: &RelayOperatorRequest,
         ) -> Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError> {

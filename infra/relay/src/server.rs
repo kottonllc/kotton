@@ -7,9 +7,13 @@
 //!   GET  /health             — liveness probe (also /healthz for backwards compat)
 //!   GET  /metrics            — Prometheus-format counters
 //!   POST /operator           — the relay's operator reads or sets its one rule
-//!   GET  /identity?nonce=<hex> — the relay's own key, and a signature proving it
 //!   GET  /relay              — the relay's channel (`crate::channel`): to stand, to come, and
 //!                              an open, each read from inside the channel and none from a header
+//!
+//! The relay's key signs nothing (kotton-protocol, "A relay's key has one use, and a channel is
+//! not continued"): its Montgomery form keys the channel and opens an open's seal, and no route
+//! answers with a signature. Whoever asks a relay who it is completes a channel and reads the key
+//! its second message delivered.
 //!
 //! There is no inbox. The relay carries — an address for a handle, a circuit
 //! between two awake devices — and keeps nothing (RFC-0083 R1). Offline delivery
@@ -17,7 +21,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -50,15 +54,11 @@ pub struct AppState {
     /// Relayed-circuit registry — the relayed connectivity fallback (RFC-0024
     /// sprint 07 item 2).
     pub circuits: crate::circuit::Circuits,
-    /// The relay's own key, proved at `GET /identity`, whose Montgomery form keys its channel
-    /// and opens a seal (kotton-protocol's "A relay's key has one use, and a channel is not
+    /// The relay's own key, whose Montgomery form keys its channel and opens a seal, and which
+    /// signs nothing (kotton-protocol's "A relay's key has one use, and a channel is not
     /// continued"). Every relay that serves has one: made at creation, or held in memory for a
     /// relay with no state directory.
     pub identity: crate::identity::RelayKey,
-    /// The address the relay announces about itself (`--advertise`), inside the
-    /// signature so a dialler learns where the relay says it is. Empty when it
-    /// announces none. A hint: nothing compares it to how the relay was dialled.
-    pub advertise: String,
     /// The relay's one clock, which a header's timestamp is read against. Nothing in the
     /// channel reads it.
     pub clock: crate::auth::Clock,
@@ -77,7 +77,6 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/push", post(push_handler))
         .route("/presence", post(push_handler)) // RFC-0024 sprint 07 name for /push
         .route("/operator", post(operator_handler))
-        .route("/identity", get(identity_handler))
         // The relay's channel: a holder stands and comes in it, and an open is made in it.
         .route("/relay", get(crate::channel::channel_handler))
         .route("/lookup/:fingerprint", get(lookup_handler))
@@ -290,35 +289,6 @@ fn kind(answer: &RelayOperatorResponse) -> &'static str {
 // ---------------------------------------------------------------------------
 // Health + metrics handlers
 // ---------------------------------------------------------------------------
-
-/// `GET /identity?nonce=<hex>` — the relay's key, and a signature over the
-/// caller's nonce and the address it announces
-/// (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`).
-///
-/// No auth, and no rule: it is what a stranger asks before trusting the relay,
-/// so nothing about the caller is read, kept or logged. The nonce is checked
-/// before anything else, so an absent or malformed one is refused the same way
-/// whether or not the relay keeps a key.
-async fn identity_handler(
-    State(state): State<SharedState>,
-    Query(q): Query<IdentityQuery>,
-) -> Response {
-    let Some(nonce) = q.nonce.as_deref().and_then(crate::identity::parse_nonce) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "`nonce=` is hex, one to {} bytes, chosen by the caller",
-                kotton_wire::rendezvous::IDENTITY_NONCE_MAX
-            ),
-        );
-    };
-    Json(state.identity.prove(&nonce, &state.advertise)).into_response()
-}
-
-#[derive(serde::Deserialize)]
-struct IdentityQuery {
-    nonce: Option<String>,
-}
 
 /// `GET /health` (and `/healthz`) — liveness probe, no auth required.
 async fn health_handler(State(state): State<SharedState>) -> impl IntoResponse {

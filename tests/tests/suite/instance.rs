@@ -130,12 +130,13 @@ async fn a_services_start_prints_its_line_and_no_secret() {
     assert_eq!((line.kind, line.hint().as_str()), (OperatedService::Relay, url));
 
     let (mut relay, addr, log) = crate::common::relay::relay_at(state.path(), "127.0.0.1:0", url).await;
-    let key = crate::common::relay::key_of(&addr).await;
+    // The relay's channel completes under the key its line names: the one proof of a relay.
+    let proved = kotton_peer::relay_key::prove_relay(&format!("http://{addr}"), Some(&line.key)).await;
     let _ = relay.kill();
     let _ = relay.wait();
     let printed = log.lock().unwrap().join("\n");
     assert!(printed.lines().any(|l| l == line.to_text()), "the start printed another line than creation's:\n{printed}");
-    assert_eq!(line.key, key, "the line names the key the relay proves");
+    assert_eq!(proved, Ok(kotton_peer::relay_key::Proved::Held), "the line names the key the relay's channel completes under");
 
     let in_memory = relay_run(&["--operator", OPERATOR]);
     let in_memory_out = String::from_utf8_lossy(&in_memory.stdout).to_string();

@@ -27,10 +27,9 @@
 //! kotton-relay --operator <key>                               # no state directory: created as it starts
 //! ```
 //!
-//! Its own key is kept there too, made at creation (`identity.key`), and
-//! proved to whoever asks at `GET /identity?nonce=<hex>`; `--advertise` (or
-//! `KOTTON_RELAY_ADVERTISE`) is the address it signs beside the nonce, and the
-//! hint its line carries. Every start prints the line; it carries no secret.
+//! Its own key is kept there too, made at creation (`identity.key`); it keys
+//! the relay's channel and signs nothing. `--advertise` (or
+//! `KOTTON_RELAY_ADVERTISE`) is the address its line carries. Every start prints the line; it carries no secret.
 //! Once its sockets are bound it prints where it listens, as the OS bound them,
 //! `listening http=<addr> stun=<addr>`: with `--bind 127.0.0.1:0` that line is
 //! the one meant to be read for the port it was given (the `info` log says it
@@ -110,9 +109,8 @@ struct Cli {
     #[arg(long, env = "KOTTON_RELAY_STATE_DIR", global = true)]
     state_dir: Option<std::path::PathBuf>,
 
-    /// The address this relay announces about itself, signed into every answer
-    /// to `GET /identity` so a dialler learns where the relay says it is. A hint,
-    /// never a name: the relay is its key. Empty announces none.
+    /// The address this relay announces about itself, carried in its line. A
+    /// hint, never a name: the relay is its key. Empty announces none.
     #[arg(long, env = "KOTTON_RELAY_ADVERTISE", default_value = "", global = true)]
     advertise: String,
 
@@ -286,7 +284,6 @@ async fn main() -> anyhow::Result<()> {
         admission,
         circuits: circuit::Circuits::new(),
         identity,
-        advertise: cli.advertise,
         clock: Default::default(),
         unasked: Default::default(),
     });

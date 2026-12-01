@@ -1,50 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The relay's own key, kept and proved
-//! (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`, clauses 1, 2 and 5).
-//!
-//! The key is read off the disk where the relay keeps it, and the proof off a
-//! real socket, verified by the same bytes a dialler checks.
+//! The relay's own key: kept where the relay keeps it, and signing nothing.
 
 use std::sync::Arc;
-
-use ed25519_dalek::{Signature, VerifyingKey};
-use kotton_wire::rendezvous::{identity_signing_input, RelayIdentity};
 
 use crate::admission::Admission;
 use crate::circuit::Circuits;
 use crate::identity::{RelayKey, KEY_FILE};
-use crate::rule_tests::{http, state_dir};
+use crate::rule_tests::state_dir;
 use crate::server::{build_router, AppState};
 use crate::store::RendezvousStore;
-
-async fn serve(identity: RelayKey, advertise: &str) -> String {
-    let state = Arc::new(AppState {
-        store: RendezvousStore::new(),
-        ttl_secs: 60,
-        require_lookup_auth: true,
-        admission: Admission::in_memory(&"ab".repeat(32), Default::default()),
-        circuits: Circuits::new(),
-        identity,
-        advertise: advertise.to_owned(),
-        clock: Default::default(),
-        unasked: Default::default(),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
-    });
-    addr
-}
-
-fn unhex<const N: usize>(s: &str) -> [u8; N] {
-    assert_eq!(s.len(), N * 2, "{s} is not {N} bytes of hex");
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
-    }
-    out
-}
 
 /// Clause 1: the first start makes the key beside `rule.json`, readable by the
 /// relay's user alone, and a second start finds that key rather than making
@@ -134,56 +98,81 @@ fn a_key_file_that_is_a_link_or_not_a_file_refuses_the_start() {
     assert!(err.to_string().contains("not a regular file"), "the refusal says why: {err}");
 }
 
-/// Clause 2: the relay answers its key and a signature over the caller's nonce
-/// and the address it announces, and the signature verifies under that key —
-/// the same bytes a dialler checks.
+/// **The relay's key signs nothing** (kotton-protocol, "A relay's key has one use, and a channel
+/// is not continued"): every route the router names, read from `server.rs` itself so a route
+/// added later is asked too, is asked by `GET` and by `POST`, the operator's door with a request
+/// its operator signed so it answers in full, and no answer carries a signature: no field named
+/// for one, and no value of a signature's length in hex or base64url. What a device once asked a
+/// relay to sign for is a path the relay has no route for, answered as any such path is. And the
+/// domain such a signature was made under is in no file of `core/wire`.
 #[tokio::test]
-async fn a_relay_answers_its_key_and_the_signature_verifies() {
-    let dir = state_dir();
-    let key = RelayKey::open(&dir).unwrap();
-    let expected = key.public_hex();
-    for advertise in ["relay.example:7700", ""] {
-        let key = RelayKey::open(&dir).unwrap();
-        let addr = serve(key, advertise).await;
-        let nonce: [u8; 32] = rand::random();
-        let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let (status, body) = http(&addr, "GET", &format!("/identity?nonce={nonce_hex}"), None, b"").await;
-        assert_eq!(status, 200, "{body}");
-        let id: RelayIdentity = serde_json::from_str(&body).unwrap();
-        assert_eq!(id.key, expected, "the key it answers is the key it keeps");
-        assert_eq!(id.addr, advertise, "the address it announces, empty when none");
-        let vk = VerifyingKey::from_bytes(&unhex::<32>(&id.key)).unwrap();
-        let sig = Signature::from_bytes(&unhex::<64>(&id.sig));
-        crate::auth::check(&vk, &identity_signing_input(&nonce, advertise), &sig)
-            .expect("the signature is over the nonce and the announced address");
-        // And over those, not others: another nonce, or another address, fails.
-        assert!(crate::auth::check(&vk, &identity_signing_input(&[0u8; 32], advertise), &sig).is_err());
-        assert!(crate::auth::check(&vk, &identity_signing_input(&nonce, "elsewhere:7700"), &sig).is_err());
-    }
-}
+async fn the_relays_key_signs_nothing() {
+    let operator = crate::rule_tests::Operator::new();
+    let state = Arc::new(AppState {
+        store: RendezvousStore::new(),
+        ttl_secs: 60,
+        require_lookup_auth: true,
+        admission: Admission::in_memory(&operator.hex(), Default::default()),
+        circuits: Circuits::new(),
+        identity: RelayKey::from_bytes([7u8; 32]),
+        clock: Default::default(),
+        unasked: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
 
-/// Clause 2's refusal: a nonce that is absent, empty, not hex, an odd number of
-/// digits, or longer than the relay signs is refused.
-#[tokio::test]
-async fn a_nonce_absent_or_not_hex_is_refused() {
-    let with_key = serve(RelayKey::from_bytes([7u8; 32]), "").await;
-    let too_long = "ab".repeat(kotton_wire::rendezvous::IDENTITY_NONCE_MAX + 1);
-    for query in [
-        "/identity".to_owned(),
-        "/identity?nonce=".to_owned(),
-        "/identity?nonce=zz".to_owned(),
-        "/identity?nonce=abc".to_owned(),
-        "/identity?nonce=0x00".to_owned(),
-        "/identity?nonce=%2B1".to_owned(),
-        format!("/identity?nonce={too_long}"),
-    ] {
-        {
-            let (status, body) = http(&with_key, "GET", &query, None, b"").await;
-            assert_eq!(status, 400, "{query} is refused: {body}");
-            assert!(!body.contains("\"sig\""), "nothing is signed for {query}");
+    let routes: Vec<String> = include_str!("server.rs")
+        .split(".route(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(path, _)| path.to_owned()))
+        .map(|path| path.split('/').map(|seg| if seg.starts_with(':') { "x" } else { seg }).collect::<Vec<_>>().join("/"))
+        .collect();
+    assert!(routes.len() >= 6 && routes.iter().any(|r| r == "/relay"), "the routes are read from the router: {routes:?}");
+    let named_for_a_signature = |body: &str| {
+        let lower = body.to_ascii_lowercase();
+        lower.contains("\"sig\"") || lower.contains("signature")
+    };
+    // A signature is 64 bytes: 128 hex digits, or 86 base64url characters.
+    let of_a_signatures_length = |body: &str| {
+        body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|run| (run.len() >= 128 && run.bytes().all(|b| b.is_ascii_hexdigit())) || run.len() == 86)
+    };
+    let mut asked = Vec::new();
+    for route in routes.iter().map(String::as_str).chain(["/identity", "/identity?nonce=00"]) {
+        for method in ["GET", "POST"] {
+            let (status, body) = if route == "/operator" && method == "POST" {
+                let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
+                crate::rule_tests::operator_says(&addr, &operator, &read, crate::rule_tests::now()).await
+            } else {
+                crate::rule_tests::http(&addr, method, route, None, b"").await
+            };
+            assert!(!named_for_a_signature(&body), "{method} {route} answered with a signature: {body}");
+            assert!(!of_a_signatures_length(&body), "{method} {route} answered a value a signature's length: {body}");
+            asked.push((method, route.to_owned(), status));
         }
     }
-    // Upper-case hex is hex.
-    let (status, _) = http(&with_key, "GET", "/identity?nonce=ABCD", None, b"").await;
-    assert_eq!(status, 200);
+    assert!(asked.contains(&("POST", "/operator".to_owned(), 200)), "the operator's door answered in full: {asked:?}");
+    for path in ["/identity", "/identity?nonce=00"] {
+        let (status, _) = crate::rule_tests::http(&addr, "GET", path, None, b"").await;
+        let (nowhere, _) = crate::rule_tests::http(&addr, "GET", "/no-such-route", None, b"").await;
+        assert_eq!((status, nowhere), (404, 404), "{path} is a path the relay has no route for");
+    }
+
+    let domain = concat!("kotton-relay-", "identity");
+    let wire = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/wire");
+    let mut dirs = vec![wire.clone()];
+    let mut read = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                read += 1;
+                assert!(!text.contains(domain), "{} holds the domain a relay's signature was made under", path.display());
+            }
+        }
+    }
+    assert!(read > 10, "core/wire's files were read at {}", wire.display());
 }

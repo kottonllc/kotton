@@ -103,7 +103,7 @@ impl Command for RelayCommand {
                     .await
                     .map_err(|e| anyhow::anyhow!("relay set: {e}"))?;
                 Ok(CommandOutput::shapes(vec![Out::Confirm {
-                    action: "relay set".into(),
+                    action: "relay set by its address alone, its key not held — `relay set <its line>` holds it".into(),
                     subject: url.to_string(),
                 }]))
             }
@@ -130,9 +130,10 @@ impl Command for RelayCommand {
 
 /// What `relay status` prints: the relay this device dials, each address of its list as its
 /// code wrote it, an address of a kind this build does not know as its kind and its length
-/// (kotton-protocol, "An address says its kind, and a key may have more than one"), and
-/// whether it was reached.
+/// (kotton-protocol, "An address says its kind, and a key may have more than one"), whether
+/// its key is held, and whether it was reached.
 fn status_record(info: kotton_wire::rendezvous::RendezvousStatusInfo) -> Out {
+    let named = info.url.is_some();
     let url = info.url.unwrap_or_else(|| "(none — direct connections only)".to_string());
     let reach = match info.server_reachable {
         Some(true) => "reachable",
@@ -140,9 +141,20 @@ fn status_record(info: kotton_wire::rendezvous::RendezvousStatusInfo) -> Out {
         None => "not yet contacted",
     };
     let addresses = info.addresses.into_iter().map(|a| ("address".to_string(), a));
+    // A relay named by its address alone is held to no key: each channel takes the key it
+    // delivers, and nothing names the relay in a code or a note until its line is held.
+    let key = named.then(|| {
+        let said = if info.key_held {
+            "held, from its line".to_string()
+        } else {
+            "not held: named by its address alone — `relay set <its line>` holds it".to_string()
+        };
+        ("key".to_string(), said)
+    });
     Out::Record(
         std::iter::once(("relay".to_string(), url))
             .chain(addresses)
+            .chain(key)
             .chain(std::iter::once(("status".to_string(), reach.to_string())))
             .collect(),
     )
@@ -169,6 +181,7 @@ mod tests {
         let info = kotton_wire::rendezvous::RendezvousStatusInfo {
             url: Some("http://203.0.113.9:7700".into()),
             addresses: list.texts().unwrap(),
+            key_held: false,
             last_push: None,
             last_lookup: None,
             server_reachable: None,
@@ -179,5 +192,28 @@ mod tests {
         assert_eq!(pairs[0], ("relay".to_string(), "http://203.0.113.9:7700".to_string()));
         let shown = render_shape(&Out::Record(pairs));
         assert!(shown.contains("kind 9, 3 bytes") && shown.contains("https://relay.example:443"), "{shown}");
+    }
+
+    /// **`relay status` says whether the relay's key is held**: not held for a relay named by
+    /// its address alone, with the verb that holds it; held for one stood at by its line; and
+    /// nothing of a key where there is no relay.
+    #[test]
+    fn relay_status_says_whether_the_relays_key_is_held() {
+        let info = |url: Option<&str>, key_held| kotton_wire::rendezvous::RendezvousStatusInfo {
+            url: url.map(str::to_string),
+            addresses: Vec::new(),
+            key_held,
+            last_push: None,
+            last_lookup: None,
+            server_reachable: None,
+        };
+        let key_of = |i| match status_record(i) {
+            Out::Record(pairs) => pairs.into_iter().find(|(k, _)| k == "key").map(|(_, v)| v),
+            _ => panic!("relay status is a record"),
+        };
+        let not_held = key_of(info(Some("http://203.0.113.9:7700"), false)).unwrap();
+        assert!(not_held.starts_with("not held") && not_held.contains("relay set <its line>"), "{not_held}");
+        assert!(key_of(info(Some("http://203.0.113.9:7700"), true)).unwrap().starts_with("held"));
+        assert_eq!(key_of(info(None, false)), None);
     }
 }

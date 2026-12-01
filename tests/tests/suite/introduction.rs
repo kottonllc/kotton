@@ -31,7 +31,11 @@ async fn a_relay_introduces_two_devices_and_they_go_direct() {
 
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
     rustls::crypto::ring::default_provider().install_default().ok();
-    let relay = kotton_device::config::db::RelayChoice::At(format!("http://{relay_addr}"));
+    // Named by its line, as a person adds a relay: each channel there is held to that key.
+    let relay = kotton_device::config::db::RelayChoice::Line(
+        format!("http://{relay_addr}"),
+        crate::common::relay::key_in_its_line(&relay_addr).await,
+    );
 
     let base_a = tempfile::tempdir().expect("base_a tempdir");
     let ipc_a = unique_ipc();

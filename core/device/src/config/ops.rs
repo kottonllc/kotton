@@ -75,9 +75,9 @@ pub const RELAY_FORWARDING_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 /// neither has a relay, and nothing fills one from the environment. Every
 /// reader of the row reads empty as not configured.
 ///
-/// `key` is what the relay proved when it was named
-/// ([`kotton_peer::relay_key::prove_relay`]), hex, kept beside the URL; `None`
-/// when it showed none, which clears any key the row held for another relay.
+/// `key` is the relay's key from its line, hex, kept beside the URL; `None`
+/// for a relay named by its address alone, which clears any key the row held
+/// for another relay.
 /// Leaving a relay moves its key beside its URL in the forwarding slot.
 pub async fn set_coord_url(
     db: &SqlitePool,
@@ -87,7 +87,7 @@ pub async fn set_coord_url(
 ) -> io::Result<()> {
     let leaving = leaving.filter(|u| !u.is_empty());
     let same = restates(leaving, url);
-    write_relay(db, leaving, same, url, key, None).await
+    write_relay(db, leaving, None, same, url, key, None).await
 }
 
 /// Refuse, by name, a relay named by a URL that is not an address of kind 1: a device
@@ -116,6 +116,7 @@ fn restates(leaving: Option<&str>, url: Option<&str>) -> bool {
 async fn write_relay(
     db: &SqlitePool,
     leaving: Option<&str>,
+    leaving_key: Option<&str>,
     same: bool,
     url: Option<&str>,
     key: Option<&str>,
@@ -128,7 +129,12 @@ async fn write_relay(
     if addresses.is_none() {
         named_by_a_relays_address(url)?;
     }
-    let recorded = device_config_db::get_key(db, RELAY_KEY_KEY).await?;
+    // The key of the relay being left: the one the caller read live beside its address, where it
+    // gave one (a relay stated for the daemon is held in memory and in no row), else the row's.
+    let recorded = match leaving_key {
+        Some(k) => Some(k.to_string()),
+        None => device_config_db::get_key(db, RELAY_KEY_KEY).await?,
+    };
     let recorded_list = device_config_db::get_key(db, RELAY_ADDRESSES_KEY).await?;
     if let (Some(prev), false) = (leaving, same) {
         let until = std::time::SystemTime::now()
@@ -161,20 +167,23 @@ async fn write_relay(
     device_config_db::set_key(db, RELAY_URL_KEY, Some(url.unwrap_or(""))).await
 }
 
-/// Name the device's relay: `config relay set`, a relay paired by name, an
-/// invite's relay at `drive enrol`. The relay at `url` is asked who it is and
-/// the answer recorded beside the URL.
+/// Name the device's relay by its address: `relay set <url>`. **A relay named by its address
+/// alone records no key** (the default taken: a relay is added by its line, `relay set <its
+/// line>`, which is [`stand_at`]). A channel delivers the Montgomery form of a relay's key, which
+/// two Ed25519 keys share, so nothing an address answers is recorded as the relay's key: naming
+/// asks nothing of the address, and the device proves the relay at every stand there by the
+/// channel the stand makes, taking the key it delivers and keeping nothing of it. As before
+/// relays were proved by a channel, a relay that is down when it is named is named all the same.
 ///
-/// A relay the device already holds — `url` is the one being `leaving` — is
-/// asked with its recorded key expected, under the one policy every naming verb
-/// shares ([`kotton_peer::relay_key::key_to_keep`]): proved, it is kept; silent,
-/// the recorded key stays; another key refuses the verb and nothing is written.
-/// Any other relay is
-/// first sight, as [`learn_relay_key`] says. `url` of `None` or empty clears the
-/// relay and its key. Answers the key now recorded, hex.
+/// A relay the device already holds by its line (`url` is the one being `leaving`, its key
+/// `leaving_key` where the caller read it live beside the address, else the row's) is held to that key under the one policy every naming verb shares
+/// ([`kotton_peer::relay_key::key_to_keep`]): proved, it is kept; not reached, the recorded key
+/// stays; another key refuses the verb and nothing is written. `url` of `None` or empty clears
+/// the relay and its key. Answers the key now recorded, hex.
 pub async fn name_relay(
     db: &SqlitePool,
     leaving: Option<&str>,
+    leaving_key: Option<&str>,
     url: Option<&str>,
 ) -> io::Result<Option<String>> {
     named_by_a_relays_address(url)?;
@@ -184,20 +193,26 @@ pub async fn name_relay(
         None => None,
         Some(u) => {
             let named = if same {
-                device_config_db::get_key(db, RELAY_KEY_KEY)
-                    .await?
-                    .and_then(|k| hex::decode(k).ok())
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                match leaving_key {
+                    Some(k) => Some(k.to_string()),
+                    None => device_config_db::get_key(db, RELAY_KEY_KEY).await?,
+                }
+                .and_then(|k| hex::decode(k).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
             } else {
                 None
             };
-            let proved = kotton_peer::relay_key::prove_relay(u, named.as_ref()).await;
-            kotton_peer::relay_key::key_to_keep(named, proved)
-                .map_err(io::Error::other)?
-                .map(hex::encode)
+            match named {
+                Some(k) => {
+                    let proved = kotton_peer::relay_key::prove_relay(u, Some(&k)).await;
+                    kotton_peer::relay_key::key_to_keep(Some(k), proved).map_err(io::Error::other)?.map(hex::encode)
+                }
+                // By its address alone: no key, and nothing asked of the address.
+                None => None,
+            }
         }
     };
-    write_relay(db, leaving, same, url, key.as_deref(), None).await?;
+    write_relay(db, leaving, leaving_key, same, url, key.as_deref(), None).await?;
     device_config_db::get_key(db, RELAY_KEY_KEY).await
 }
 
@@ -210,12 +225,15 @@ pub async fn name_relay(
 /// wrote it. Where none proves it, nothing is written and the refusal says what
 /// each address answered. Nothing about the relay is first sight, because the
 /// code named its key. `leaving` is the relay the device holds reservations at
-/// now, which becomes the forwarding address as at [`name_relay`].
+/// now, which becomes the forwarding address as at [`name_relay`], and
+/// `leaving_key` the key it holds for that relay where the caller read it live
+/// (else the row's).
 ///
 /// A list that holds no address of kind 1 is said by name, and nothing changes.
 pub async fn stand_at(
     db: &SqlitePool,
     leaving: Option<&str>,
+    leaving_key: Option<&str>,
     addresses: &kotton_schemas::address::AddressList,
     key: [u8; 32],
 ) -> io::Result<String> {
@@ -234,7 +252,7 @@ pub async fn stand_at(
             Ok(_) => {
                 let leaving = leaving.filter(|u| !u.is_empty());
                 let same = restates(leaving, Some(url));
-                write_relay(db, leaving, same, Some(url), Some(&hex::encode(key)), Some(addresses)).await?;
+                write_relay(db, leaving, leaving_key, same, Some(url), Some(&hex::encode(key)), Some(addresses)).await?;
                 return Ok(url.clone());
             }
             Err(e) => answered.push(format!("at {url}: {e}")),
@@ -245,20 +263,6 @@ pub async fn stand_at(
          device is still where it was ({})",
         answered.join("; ")
     )))
-}
-
-/// Ask the relay at `url` who it is, at the moment a device learns it — `config
-/// relay set`, a relay paired by name, an invite's relay at `drive enrol`, `relay
-/// enrol` — and answer the key to record beside the URL, hex.
-///
-/// First sight, so no key is expected: a relay that shows none, or does not
-/// answer, is `Ok(None)` and the URL is recorded alone, as it was before relays
-/// had keys. A relay that answers with a key it cannot prove is refused.
-pub async fn learn_relay_key(url: &str) -> io::Result<Option<String>> {
-    kotton_peer::relay_key::prove_relay(url, None)
-        .await
-        .map(|k| k.map(hex::encode))
-        .map_err(io::Error::other)
 }
 
 /// The relay the person has set, or `None` when they have set none — whether
@@ -283,8 +287,10 @@ pub async fn coord_status(db: &SqlitePool) -> io::Result<RendezvousStatusInfo> {
         relay_addresses: device_config_db::get_key(db, RELAY_ADDRESSES_KEY).await?.unwrap_or_default(),
         ..Default::default()
     };
+    let key_held = url.is_some() && device_config_db::get_key(db, RELAY_KEY_KEY).await?.is_some_and(|k| !k.is_empty());
     Ok(RendezvousStatusInfo {
         addresses: nat.relay_list().and_then(|l| l.texts().ok()).unwrap_or_default(),
+        key_held,
         url,
         last_push: None,
         last_lookup: None,

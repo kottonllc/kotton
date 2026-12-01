@@ -365,9 +365,9 @@ pub struct ReachNote {
 /// it was last found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayRef {
-    /// The relay's own key, hex — the key it proved at `GET /identity` when the
-    /// person's device learned it (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`).
-    /// `None` when it showed none: a relay that keeps no key, or did not answer.
+    /// The relay's own key, hex: the key its line names, which every channel to
+    /// it is held to. A device names a relay in its note only once it holds this
+    /// key; `None` is read from a note that names a relay by its address alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Where the relay is reached: its list of addresses, **as written** (kotton-protocol, "An

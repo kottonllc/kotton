@@ -945,7 +945,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     init_crypto();
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = crate::common::relay::key_of(&relay_addr).await;
+    let relay_id = crate::common::relay::key_in_its_line(&relay_addr).await;
     let a = spawn_device("device A").await;
     let b = spawn_device("device B").await;
     a.daemon.start_peer_listener_background(0).await.expect("start A's peer listener");

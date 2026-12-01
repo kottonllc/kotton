@@ -47,8 +47,13 @@
 //!
 //! **Choices this module makes, with the default taken.**
 //!
-//! - *A door at a relay whose key is not on record* takes the key delivered and keeps nothing;
-//!   a relay named in this build is recorded with its key. Each stand takes the key afresh.
+//! - *A door at a relay whose key is not on record* takes the key delivered and keeps nothing.
+//!   A relay is added by its line, and one named by its address alone records no key, so a
+//!   device stands at such a relay taking the key each channel delivers. Each stand takes the
+//!   key afresh.
+//! - *A relay is proved by its channel* ([`prove`]): it signs nothing, so every verb that names
+//!   a relay completes a channel and reads the key delivered, compared with the key held in the
+//!   Montgomery form. An operator's request is said only after that ([`crate::rendezvous::say_as_operator`]).
 //! - *A coming* is held to the key its standing channel delivered, for that reservation's life.
 //! - *Places.* A device's door stands with [`PLACES`]; a ceremony's one-time handle with one.
 //! - *Each message* this side writes is at most one channel frame (`relayed::MAX_MESSAGE`).
@@ -250,6 +255,27 @@ pub async fn open(ws_base: &str, held: Option<&PublicKey>) -> Result<Opened<Rela
         held,
     )
     .await
+}
+
+/// How long a proof of a relay waits for its channel to complete: a person naming a relay is
+/// waiting on it.
+pub const PROVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Prove the relay at the HTTP address `relay_url`: complete a channel with it, holding `held`
+/// for it where this device holds the relay's key (Ed25519, as a line, a note or a code gives
+/// it), and answer the key the channel delivered, Montgomery form, having asked nothing. Where a
+/// key is held the channel closes on any other ([`TransportError::AnotherKey`]), so what is
+/// answered is the key held. Where none is held the answer is the key whatever completed the
+/// channel delivered: the caller takes it for what it is doing and keeps nothing, since two
+/// Ed25519 keys share one Montgomery form and an address is not where a key comes from.
+/// Every verb that names a relay proves it here (kotton-protocol, "A relay's key has one use,
+/// and a channel is not continued"): a relay signs nothing, so a channel is the one proof.
+pub async fn prove(relay_url: &str, held: Option<&[u8; 32]>) -> Result<PublicKey, TransportError> {
+    let held = held.map(held_key).transpose()?;
+    let opened = tokio::time::timeout(PROVE_WAIT, open(&super::relayed::ws_base_of(relay_url.trim()), held.as_ref()))
+        .await
+        .map_err(|_| no_answer())??;
+    Ok(*opened.relay_key())
 }
 
 impl<S> Opened<S>

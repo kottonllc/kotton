@@ -391,13 +391,15 @@ impl TestEnv {
     ///
     /// The base dir, the endpoint, the secrets store and the runner are all
     /// handed to the daemon for the same reason. This is the last of them.
-    pub async fn spawn_at_relay(relay_url: &str) -> Self {
-        Self::spawn_placed(
-            PathBuf::from(mock_runner_bin()),
-            Placement::Isolated,
-            RelayChoice::At(relay_url.to_string()),
-        )
-        .await
+    ///
+    /// By the relay's line where `key` is the key it names, as a person adds a relay; by its
+    /// address alone where it is `None`, which holds no key.
+    pub async fn spawn_at_relay(relay_url: &str, key: Option<[u8; 32]>) -> Self {
+        let relay = match key {
+            Some(key) => RelayChoice::Line(relay_url.to_string(), key),
+            None => RelayChoice::At(relay_url.to_string()),
+        };
+        Self::spawn_placed(PathBuf::from(mock_runner_bin()), Placement::Isolated, relay).await
     }
 
     /// A daemon with **no** relay named, stated. Nothing reads a relay from

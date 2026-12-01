@@ -109,11 +109,13 @@ impl Tier {
         self.epoch += 1;
     }
 
+    /// Whether the current key or the previous made `tag` over `input`. Each held is asked
+    /// whichever made it, so reading a tag costs one work whether it verifies or not.
     fn admits(&self, input: &[u8], tag: &[u8]) -> bool {
         [self.current, self.previous]
             .into_iter()
             .flatten()
-            .any(|key| verify_tag(&key, input, tag))
+            .fold(false, |made, key| verify_tag(&key, input, tag) | made)
     }
 }
 
@@ -198,14 +200,17 @@ impl RuleState {
         if self.rule == AdmissionRule::Anyone {
             return Some(Opener::Member);
         }
-        let Some(tag) = tag else {
-            return Some(Opener::Stranger);
-        };
         let input = open_tag_input(hash, caller, door);
-        // The keys that stand and the key that opens are each asked, whichever made the tag; within
-        // one key's current and previous, the first that verifies ends the asking.
-        let stands = self.stands(&input, tag);
-        let opens = self.opens.admits(&input, tag);
+        // The keys that stand and the key that opens are each asked, current and previous,
+        // whichever made the tag. An open with no tag is asked the same, over a tag of zeros, so the rule's reading costs one work whether
+        // or not a tag came (`channel::admitted_open`).
+        let read = tag.copied().unwrap_or([0; 32]);
+        let stands = self.stands(&input, &read);
+        let opens = self.opens.admits(&input, &read);
+        let (stands, opens) = std::hint::black_box((stands, opens));
+        if tag.is_none() {
+            return Some(Opener::Stranger);
+        }
         (stands | (opens & (self.rule == AdmissionRule::PeopleIInvite))).then_some(Opener::Member)
     }
 
@@ -984,6 +989,12 @@ fn parse_key(b64: &str) -> Result<[u8; 32], String> {
         .ok_or_else(|| "an admission key is 32 bytes, base64url without padding".to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many tags this thread has read under a key, for a case that counts the rule's work.
+    pub(crate) static TAGS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// HMAC-SHA256 of `input` under `key`, as a device computes it.
 #[cfg(test)]
 pub fn tag(key: &[u8; 32], input: &[u8]) -> Vec<u8> {
@@ -993,6 +1004,8 @@ pub fn tag(key: &[u8; 32], input: &[u8]) -> Vec<u8> {
 }
 
 fn verify_tag(key: &[u8; 32], input: &[u8], tag: &[u8]) -> bool {
+    #[cfg(test)]
+    TAGS_READ.with(|n| n.set(n.get() + 1));
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(input);
     // Constant time: a tag that is close is told nothing about how close.

@@ -44,6 +44,11 @@ pub enum RendezvousError {
 
     #[error("Clock error: {0}")]
     Clock(String),
+
+    /// No relay completed its channel at the address, under the relay's key where one is
+    /// held, so nothing was said to what answered there.
+    #[error("no relay completed its channel there, so nothing was said to it: {0}")]
+    NotTheRelay(String),
 }
 
 /// A signed client that interacts with a `kotton-rendezvous` endpoint.

@@ -668,7 +668,7 @@ async fn a_persons_new_relay_reaches_their_contact_without_pairing_again() {
     let second = format!("http://{second_addr}");
     let third = format!("http://{third_addr}");
     for relay in [&second, &third, &second] {
-        a.client.node_rendezvous_set(Some(relay)).await.expect("alice moves relay");
+        a.client.relay_stand("alice", &crate::common::relay::line_at(relay)).await.expect("alice moves relay");
     }
     let nat = a.runtime.reachability().nat();
     assert_eq!(nat.relay_url, second, "alice is on the second relay");
@@ -1045,7 +1045,7 @@ async fn a_message_to_someone_whose_every_device_is_off_is_delivered_and_signed_
     );
 
     // A device of bob's comes back, with nobody resending anything.
-    b.client.node_rendezvous_set(Some(&relay_url)).await.expect("bob returns");
+    b.client.relay_stand("bob", &crate::common::relay::line_at(&relay_url)).await.expect("bob returns");
     mailbox_open(&mut b, "bob").await;
     delivered_reads_once(&mut a, &bob_did, "alice's outbox never reached bob once he was back").await;
 
@@ -1132,7 +1132,7 @@ async fn a_message_her_vault_carries_while_her_device_is_off_is_delivered_and_si
     );
 
     // A device of Bob's comes back, and nothing of Alice's is awake.
-    b.client.node_rendezvous_set(Some(&relay_url)).await.expect("bob returns");
+    b.client.relay_stand("bob", &crate::common::relay::line_at(&relay_url)).await.expect("bob returns");
     mailbox_open(&mut b, "bob").await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let inbox = loop {
@@ -1172,7 +1172,7 @@ async fn a_message_her_vault_carries_while_her_device_is_off_is_delivered_and_si
         a.client.unlock_with_pin("alice", PASSPHRASE).await.expect("unlock"),
         kotton::PinUnlock::Unlocked
     );
-    a.client.node_rendezvous_set(Some(&relay_url)).await.expect("alice returns");
+    a.client.relay_stand("alice", &crate::common::relay::line_at(&relay_url)).await.expect("alice returns");
     delivered_reads_once(&mut a, &bob_did, "alice's pickup never took the signature her vault held").await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while vault.vault.deliveries_held("alice").await != 0 {
@@ -1213,7 +1213,7 @@ async fn a_message_dialled_on_two_relays_at_once_is_kept_once() {
     mailbox_open(&mut a, "alice").await;
     mailbox_open(&mut b, "bob").await;
 
-    b.client.node_rendezvous_set(Some(&second)).await.expect("bob moves relay");
+    b.client.relay_stand("bob", &crate::common::relay::line_at(&second)).await.expect("bob moves relay");
     let now = || {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
     };

@@ -78,9 +78,13 @@ pub enum RelayChoice {
     /// The device's own configuration decides: the `device_config` row.
     #[default]
     Configured,
-    /// This relay, whatever the row says; its key is asked of it as it is
-    /// named, and a key it cannot prove refuses, as at every naming.
+    /// This relay by its address alone, whatever the row says: no key is held
+    /// for it, and each channel there takes the key it delivers and keeps
+    /// nothing, as at `relay set <url>`.
     At(String),
+    /// This relay by its line, whatever the row says: its address and the key
+    /// the line names (Ed25519), which every channel there is held to.
+    Line(String, [u8; 32]),
     /// No relay at all, whatever the row says.
     None,
 }
@@ -160,25 +164,25 @@ pub async fn load_nat_config_with(
     // daemons would read one test's relay into another's, and a vault would
     // reserve nowhere when the file a person ran did not carry it.
     //
-    // A relay stated by the caller is named as every naming verb names one: the
-    // relay is asked who it is and the key it proves is what the keys presented
-    // there are held under (`kotton_peer::relay_keys`); a relay that shows none
-    // is recorded by its address alone, as before relays had keys. It compares no
-    // URLs: a relay has a key of its own and proves it.
+    // A relay stated by the caller is taken as it is stated: by its line, with the key the
+    // line names, or by its address alone, with none. Nothing is asked of the network here, and
+    // nothing an address answers is recorded as a relay's key.
     match relay {
-        // Under the one policy every naming shares (`key_to_keep`, through
-        // `learn_relay_key`): a relay that shows no key, or does not answer, is
-        // recorded by its address alone; one that answers with a key it cannot
-        // prove refuses — here, the daemon's construction, with the reason.
         RelayChoice::At(url) => {
             // Held to an address of kind 1, as every relay named by a URL is, and refused by
             // name otherwise, with nothing written.
             crate::config::ops::named_by_a_relays_address(Some(&url)).map_err(|e| {
                 io::Error::other(format!("the relay stated for this daemon cannot be named: {e}"))
             })?;
-            nat.relay_key = crate::config::ops::learn_relay_key(&url).await.map_err(|e| {
+            nat.relay_key = None;
+            nat.relay_url = url;
+            nat.relay_addresses.clear();
+        }
+        RelayChoice::Line(url, key) => {
+            crate::config::ops::named_by_a_relays_address(Some(&url)).map_err(|e| {
                 io::Error::other(format!("the relay stated for this daemon cannot be named: {e}"))
             })?;
+            nat.relay_key = Some(hex::encode(key));
             nat.relay_url = url;
             nat.relay_addresses.clear();
         }

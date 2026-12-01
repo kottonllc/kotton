@@ -31,7 +31,12 @@
 //!
 //! **An open.** A seal that does not open, a signature that does not verify, a tag the rule
 //! does not read, and an open with no tag at a relay whose rule reads one to a label where no
-//! door for strangers stands are one answer, not admitted, given at one point ([`open_at`]): so
+//! door for strangers stands are one answer, not admitted, given at one point ([`open_at`]). The
+//! first three are one work too, the default taken where it was left open whether they are one
+//! time: each of seal, signature and tag is read whatever the one before found, so a refused open
+//! costs one unseal, one signature verified under a key the tree's rule takes, to its equation
+//! where the signature is in its form, and the rule's reading under every key it holds
+//! ([`admitted_open`]); how long that work takes on a machine is not held by a case. So
 //! a narrowed relay answers an open with no tag the same, byte for byte, at a door not for
 //! strangers and at no door. An open with no tag to a door for strangers is admitted whatever
 //! the rule (`crate::circuit`'s *A door for strangers*). An open the rule admits by its tag to a
@@ -351,6 +356,18 @@ fn open_at(
 /// label, by the tree's one strict check; and a tag the rule reads over the hash and both labels,
 /// or none, which admits it as a stranger's ([`Opener::Stranger`]). `None` is not admitted, in
 /// the one form whichever of these failed.
+///
+/// **One form and one work.** Each of the three is read whatever the one before it found: a seal
+/// that does not open, or whose plaintext does not hold an open's form, is read on as
+/// [`stand_in_open`], whose signature (in its form, by the stand-in key over another message) is
+/// verified to the equation and whose tag the rule reads as any open's are, and a caller's label
+/// that the tree's rule does not take as a key is checked under the stand-in's key. So a refused
+/// open costs the relay one unseal, one signature verified and the rule's reading, whichever of
+/// the seal, the signature and
+/// the tag refused it, and the rule reads a tag under every key it holds whether or not one came
+/// (`admission::RuleState::admits_open`). This is the default taken where it was left open whether
+/// the three refusals are one time too: they are one work, which is what the relay can make one;
+/// how long that work takes on a given machine is not held by a case.
 fn admitted_open(
     state: &SharedState,
     rc: &RelayChannel,
@@ -359,16 +376,57 @@ fn admitted_open(
 ) -> Option<(Open, Opener)> {
     let hash = *rc.hash();
     let sealed = OpenAsk::decode(ask).ok()?;
-    let opened = kotton_handshake::seal::unseal(&state.identity.montgomery(), fresh?, &hash, &sealed.sealed).ok()?;
-    let open = Open::decode(&opened).ok()?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&open.caller).ok()?;
+    let opened = fresh
+        .and_then(|fresh| kotton_handshake::seal::unseal(&state.identity.montgomery(), fresh, &hash, &sealed.sealed).ok())
+        .and_then(|plain| Open::decode(&plain).ok());
+    let read = opened.clone().unwrap_or_else(stand_in_open);
+    let signed = open_signature_holds(&hash, &read);
+    let opener = state.admission.admit_open(&hash, &read.caller, &read.door, read.tag.as_ref());
+    let (signed, opener) = std::hint::black_box((signed, opener));
+    match (opened, signed, opener) {
+        (Some(open), true, Ok(opener)) => Some((open, opener)),
+        _ => None,
+    }
+}
+
+/// The open a refused seal is read on as, so the signature and the tag are checked for it as for
+/// any: a caller's label that is a key by the tree's rule, a signature in its form (the stand-in
+/// key's own over [`STAND_IN_MESSAGE`], so its check reaches the equation and fails there), and a
+/// tag.
+fn stand_in_open() -> Open {
+    Open { door: [0; 32], caller: stand_in_key().to_bytes(), signature: stand_in_signature(), tag: Some([0; 32]) }
+}
+
+/// What the stand-in key signs: no open's signing input, which begins with the open's domain.
+const STAND_IN_MESSAGE: &[u8] = b"kotton-relay-stand-in";
+
+fn stand_in_signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
+}
+
+/// The key a caller's label that is no key by the tree's rule is checked under, so its check
+/// costs what any costs.
+fn stand_in_key() -> ed25519_dalek::VerifyingKey {
+    stand_in_signing_key().verifying_key()
+}
+
+/// The stand-in key's signature over [`STAND_IN_MESSAGE`]: a signature whose `R` and `S` are in
+/// their form, so checked over anything else it is refused at the equation and not before.
+fn stand_in_signature() -> [u8; 64] {
+    use ed25519_dalek::Signer as _;
+    stand_in_signing_key().sign(STAND_IN_MESSAGE).to_bytes()
+}
+
+/// Whether `open`'s signature is its caller's over the channel of `hash` and the door's label, by
+/// [`open_signing_input`] and the tree's one strict check. A label is a key where the tree's rule
+/// takes it (`kotton_ed25519::VerifyingKey::from_bytes`); one it refuses, whether or not the
+/// library decodes it, is checked under [`stand_in_key`] and refused.
+fn open_signature_holds(hash: &[u8; 32], open: &Open) -> bool {
+    let is_key = kotton_ed25519::VerifyingKey::from_bytes(&open.caller).is_ok();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&open.caller).ok().filter(|_| is_key);
     let signature = ed25519_dalek::Signature::from_bytes(&open.signature);
-    crate::auth::check(&key, &open_signing_input(&hash, &open.door), &signature).ok()?;
-    let opener = state
-        .admission
-        .admit_open(&hash, &open.caller, &open.door, open.tag.as_ref())
-        .ok()?;
-    Some((open, opener))
+    let checked = crate::auth::check(&key.unwrap_or_else(stand_in_key), &open_signing_input(hash, &open.door), &signature);
+    std::hint::black_box(key.is_some()) && checked.is_ok()
 }
 
 /// Whether `stand`'s signature is its label's over the channel of `hash` and that label: the

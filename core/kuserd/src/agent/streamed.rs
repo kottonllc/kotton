@@ -678,6 +678,47 @@ mod tests {
         door.abort();
     }
 
+    /// **A code is not minted at a relay whose key is not held** (the default
+    /// taken: a relay is named in a code only once its line is held). A device
+    /// that holds its relay by its address alone is refused an invite, with the
+    /// verb that holds the relay by its line, before anything is reserved or
+    /// asked of the relay; held by its line, the same mint is past that refusal
+    /// and meets the relay, which here is nowhere.
+    #[tokio::test]
+    async fn a_code_is_not_minted_at_a_relay_whose_key_is_not_held() {
+        use kotton_device::config::db::RelayChoice;
+        let nowhere = "http://127.0.0.1:1";
+        let mut said = Vec::new();
+        for relay in [RelayChoice::At(nowhere.into()), RelayChoice::Line(nowhere.into(), [7u8; 32])] {
+            let dir = a_dir();
+            let keychain: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
+                Arc::new(kotton_secret::MemorySecrets::new());
+            let daemon = super::super::DeviceDaemon::new_with_base_secrets_and_relay(
+                dir.path().to_path_buf(),
+                an_endpoint(dir.path(), "kuserd.sock"),
+                keychain,
+                relay,
+            )
+            .await
+            .expect("the daemon boots");
+            let endpoint = an_endpoint(dir.path(), "door.sock");
+            let door = tokio::spawn(a_door(daemon.agent_context(), endpoint.clone(), || None));
+            let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
+            let frames = read_to_the_end(&endpoint, &request).await;
+            door.abort();
+            let [UserResponse::Error { message }] = frames.as_slice() else {
+                panic!("expected one refusal, got {frames:?}");
+            };
+            said.push(message.clone());
+        }
+        assert!(
+            said[0].contains("by its address alone") && said[0].contains("relay set <its line>") && said[0].contains("nothing was minted"),
+            "{}",
+            said[0]
+        );
+        assert!(!said[1].contains("by its address alone"), "a relay held by its line is past that refusal: {}", said[1]);
+    }
+
     /// **A session's event stream carries only that session user's events
     /// (#393).** On a device holding two identities, alice subscribes; bob's
     /// event and a device event are published, then one of alice's as a

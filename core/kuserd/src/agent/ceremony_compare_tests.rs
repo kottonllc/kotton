@@ -36,6 +36,7 @@ fn bob_starts(relay_url: &str, code: &str) -> tokio::task::JoinHandle<anyhow::Re
         let (ours, key) = bob();
         contact_pairing::run_issuer(
             &relay_url,
+            None,
             &code,
             &ours,
             &key,

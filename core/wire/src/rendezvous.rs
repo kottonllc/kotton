@@ -128,6 +128,11 @@ pub struct RendezvousStatusInfo {
     /// more than one"). Empty where there is no relay.
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// Whether this device holds that relay's key, from its line or an invite's code. A relay
+    /// named by its address alone is held to no key: each channel takes the key it delivers and
+    /// nothing keeps it. Read as not held from an answer that does not say.
+    #[serde(default)]
+    pub key_held: bool,
     /// ISO 8601 timestamp of the last successful push, if any.
     pub last_push: Option<String>,
     /// ISO 8601 timestamp of the last successful lookup, if any.
@@ -245,51 +250,6 @@ pub fn admission_tag_input(fingerprint: &str, ts: i64) -> Vec<u8> {
     format!("{ADMISSION_TAG_DOMAIN}\n{fingerprint}\n{ts}").into_bytes()
 }
 
-// ---------------------------------------------------------------------------
-// The relay's own key, and its proof
-// ---------------------------------------------------------------------------
-//
-// `TASK-a-relay-has-a-key-of-its-own-and-proves-it` (RFC-0084 V9). A relay is
-// identified by its key and an address is where the key was last found. Whoever
-// dials `GET /identity?nonce=<hex>` is answered the key and a signature over the
-// nonce they chose and the address the relay announces, so a stand-in at the same
-// address cannot answer with the relay's key: it cannot sign.
-
-/// The domain the relay's identity signature is made under. The relay signs a
-/// nonce any stranger chooses, so the domain is what keeps that signature from
-/// ever being read as anything else — and the key signs nothing but this.
-pub const IDENTITY_SIG_DOMAIN: &str = "kotton-relay-identity-v1";
-
-/// The longest nonce the relay signs, in bytes. A dialler's freshness needs 32;
-/// the bound is only so a stranger cannot hand the relay a megabyte to hash.
-pub const IDENTITY_NONCE_MAX: usize = 64;
-
-/// The bytes a relay signs to prove its key: the domain, the nonce as lowercase
-/// hex, and the address it announces (empty when it announces none). The address
-/// is last, so no byte of it can be read as the nonce.
-pub fn identity_signing_input(nonce: &[u8], addr: &str) -> Vec<u8> {
-    let mut out = format!("{IDENTITY_SIG_DOMAIN}\n").into_bytes();
-    for b in nonce {
-        out.extend_from_slice(format!("{b:02x}").as_bytes());
-    }
-    out.push(b'\n');
-    out.extend_from_slice(addr.as_bytes());
-    out
-}
-
-/// The body of `GET /identity`: the relay's public key, the address it announces
-/// (a hint, never compared to how it was dialled), and the signature over
-/// [`identity_signing_input`] of the caller's nonce and that address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayIdentity {
-    /// Ed25519 public key, 64 hex.
-    pub key: String,
-    /// The address the relay announces about itself; empty when it has none.
-    pub addr: String,
-    /// Ed25519 signature, 128 hex.
-    pub sig: String,
-}
-
 /// What a node hands a paired asker, beside the relay it reserves at
 /// (`UserRequest::NodeRelay`), so the asker is admitted there under the relay's
 /// rule (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`).
@@ -402,29 +362,6 @@ mod relay_rule_tests {
         assert_eq!(
             admission_tag_input("did:key:zH", 7),
             b"kotton-relay-admission-v1\ndid:key:zH\n7".to_vec()
-        );
-    }
-
-    /// The relay's proof, byte for byte: a relay and a dialler of different
-    /// releases meet here, and a changed byte is every relay refused.
-    #[test]
-    fn the_relays_identity_has_a_fixed_shape_on_the_wire() {
-        assert_eq!(
-            identity_signing_input(&[0x0a, 0xff], "relay.example:7700"),
-            b"kotton-relay-identity-v1\n0aff\nrelay.example:7700".to_vec()
-        );
-        assert_eq!(
-            identity_signing_input(&[1], ""),
-            b"kotton-relay-identity-v1\n01\n".to_vec()
-        );
-        assert_eq!(
-            serde_json::to_string(&RelayIdentity {
-                key: "k".into(),
-                addr: String::new(),
-                sig: "s".into(),
-            })
-            .unwrap(),
-            r#"{"key":"k","addr":"","sig":"s"}"#
         );
     }
 }

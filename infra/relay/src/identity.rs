@@ -1,36 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The relay's own key, and the proof it gives whoever dials it
-//! (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`, RFC-0084 V9).
+//! The relay's own key.
 //!
-//! **Why a relay has one.** Until this, what made a relay *this relay* was the
-//! spelling of its address, so a stranger answering at the same address was
-//! indistinguishable from it. A key the relay proves is what lets a device, a
-//! vault and a desktop holding the relay's line refuse a stand-in: the stand-in can answer at the
-//! address, and cannot sign.
+//! **What it is for.** A relay is named, in its line and in a reach note, by this key; its
+//! Montgomery form is the relay's static key in its channel and opens the seal of an open
+//! (`crate::channel`). That is its one use: it signs nothing (kotton-protocol, "A relay's key has
+//! one use, and a channel is not continued"), so this type holds no way to sign. Whoever asks a
+//! relay who it is completes a channel and reads the key its second message delivered.
 //!
-//! **What it is.** An Ed25519 key made at first start, kept in the state
-//! directory beside `rule.json` as [`KEY_FILE`], mode `0600`, and found again at
-//! every start after. It signs one thing: [`identity_signing_input`] of a
-//! caller's nonce and the address the relay announces, under a domain of its
-//! own — so the relay signing whatever nonce a stranger chose can never be read
-//! as it signing anything else.
+//! **What it is.** An Ed25519 key made at creation, kept in the state directory beside
+//! `rule.json` as [`KEY_FILE`], mode `0600`, and found again at every start after.
 //!
-//! **What it is not.** Not a certificate and not the transport: plain HTTP stays
-//! plain, and a relay that moves behind a different certificate, or to a
-//! different address, is still the same relay. Not a name for anyone the relay
-//! carries: the key is the relay's, public, and joins nothing about a person.
+//! **What it is not.** Not a certificate and not the transport: a relay that moves behind a
+//! different certificate, or to a different address, is still the same relay. Not a name for
+//! anyone the relay carries: the key is the relay's, public, and joins nothing about a person.
 //!
-//! **Made at creation.** `kotton-relay create` makes it, before the relay
-//! serves (RFC-0084 V18), so the relay's line and its key exist together. A
-//! relay with no state directory is created as it starts, and its key lives in
-//! memory for the life of the process: a relay that changes key at every
-//! restart is one every device refuses after its first restart, which is the
-//! price of keeping nothing on disk.
+//! **Made at creation.** `kotton-relay create` makes it, before the relay serves, so the relay's
+//! line and its key exist together. A relay with no state directory is created as it starts,
+//! and its key lives in memory for the life of the process: a relay that changes key at every
+//! restart is one every device refuses after its first restart, which is the price of keeping
+//! nothing on disk.
 
 use std::path::Path;
 
-use ed25519_dalek::{Signer as _, SigningKey};
-use kotton_wire::rendezvous::{identity_signing_input, RelayIdentity, IDENTITY_NONCE_MAX};
+use ed25519_dalek::SigningKey;
 
 /// The key's file, beside `rule.json` and `operators` in the state directory.
 pub const KEY_FILE: &str = "identity.key";
@@ -113,24 +105,6 @@ impl RelayKey {
     pub fn public_hex(&self) -> String {
         hex(self.sk.verifying_key().as_bytes())
     }
-
-    /// The proof for one caller: the public key, the address announced, and the
-    /// signature over the caller's nonce and that address.
-    pub fn prove(&self, nonce: &[u8], addr: &str) -> RelayIdentity {
-        let sig = self.sk.sign(&identity_signing_input(nonce, addr));
-        RelayIdentity {
-            key: self.public_hex(),
-            addr: addr.to_owned(),
-            sig: hex(&sig.to_bytes()),
-        }
-    }
-}
-
-/// A caller's nonce, as `GET /identity?nonce=` carries it: hex, at least one
-/// byte and at most [`IDENTITY_NONCE_MAX`]. Anything else is `None` and refused.
-pub fn parse_nonce(text: &str) -> Option<Vec<u8>> {
-    let bytes = unhex(text)?;
-    (!bytes.is_empty() && bytes.len() <= IDENTITY_NONCE_MAX).then_some(bytes)
 }
 
 /// The key's seed from its file: 64 hex and an optional newline, in a regular

@@ -180,24 +180,22 @@ pub fn relays_to_list(
 pub fn relays_held(runtime: &DeviceRuntime, user_id: &str, now: u64) -> Vec<RelayRef> {
     let nat = runtime.reachability().nat();
     let keys = runtime.reachability().relay_keys();
-    // Each relay with the key it proved when this device learned it, so a
-    // contact's card
-    // names the relay by its key and holds the address as a hint.
+    // Each relay with the key its line named, so a contact's card names the
+    // relay by its key and holds the address as a hint. A relay held by its
+    // address alone is named in no note: a relay is named only once its line
+    // is held, since nothing an address answers is a relay's key.
     //
     // Each relay's entry is its list of addresses as this device holds it: the list
     // its code wrote, kept as written, or the one address a typed URL is (kotton-protocol, "An
     // address says its kind, and a key may have more than one").
     std::iter::once((nat.relay_list(), nat.relay_key.clone()))
         .chain(nat.forwarding_relay(now as i64).map(|_| (nat.previous_relay_list(now as i64), nat.relay_key_previous.clone())))
-        .filter_map(|(list, key)| Some((list?, key)))
-        .map(|(addresses, key)| RelayRef {
+        .filter_map(|(list, key)| Some((list?, kotton_peer::relay_keys::relay_id(key.as_deref())?)))
+        .map(|(addresses, relay)| RelayRef {
             addresses,
-            // Offered on only under the relay's key: a relay recorded with
-            // none has no slot in the keyring, and its note carries no key.
-            admit: kotton_peer::relay_keys::relay_id(key.as_deref())
-                .and_then(|r| keys.offer_for(user_id, &r))
-                .map(|k| AdmitKey(k.to_text())),
-            key,
+            // Offered on under the relay's key, which names its slot in the keyring.
+            admit: keys.offer_for(user_id, &relay).map(|k| AdmitKey(k.to_text())),
+            key: Some(hex::encode(relay)),
         })
         .collect()
 }
@@ -219,51 +217,51 @@ fn device_keys(runtime: &DeviceRuntime, members: &[Member]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    //! A relay has a key of its own and proves it, on the device: the key a relay proves where the device learns it is recorded
-    //! beside the URL, and the person's reach note carries it.
+    //! A relay's key on the device: the key a relay's line names is recorded beside its URL,
+    //! a relay named by its address alone records none, and the person's reach note names
+    //! a relay only once its key is held.
 
     use super::*;
     use crate::config::{db as device_config_db, ops, RuntimeConfig};
-    use ed25519_dalek::{Signer as _, SigningKey};
-    use kotton_wire::rendezvous::{identity_signing_input, RelayIdentity};
+    use ed25519_dalek::SigningKey;
     use sqlx::SqlitePool;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    /// A relay that proves `sk` to whoever asks, at a loopback address.
+    /// A relay whose channel completes under `sk`, at a loopback address.
     async fn relay_proving(sk: SigningKey) -> String {
         relay_at(std::sync::Arc::new(std::sync::Mutex::new(Some(sk)))).await
     }
 
-    /// A relay at one loopback address that proves whichever key `who` holds
-    /// when asked — so a stand-in can take the address — and, holding none,
-    /// hangs up without answering, as a relay that is down does.
+    /// A relay at one loopback address whose channel completes under whichever key `who` holds
+    /// (its Montgomery form), so a stand-in can take the address, and, holding none, completes no
+    /// channel: it takes the connection and closes it, as a relay that is down does. It reads no
+    /// ask, and refuses nothing at the upgrade.
     async fn relay_at(who: std::sync::Arc<std::sync::Mutex<Option<SigningKey>>>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = listener.accept().await else { return };
+                let Ok((tcp, _)) = listener.accept().await else { return };
                 let Some(sk) = who.lock().unwrap().clone() else { continue };
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let nonce = req
-                        .split_once("nonce=")
-                        .and_then(|(_, r)| r.split([' ', '&']).next())
-                        .and_then(|h| hex::decode(h).ok())
-                        .unwrap_or_default();
-                    let body = serde_json::to_string(&RelayIdentity {
-                        key: hex::encode(sk.verifying_key().as_bytes()),
-                        addr: String::new(),
-                        sig: hex::encode(sk.sign(&identity_signing_input(&nonce, "")).to_bytes()),
-                    })
-                    .unwrap();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
+                    let key = kotton_crypto::x25519::ed25519_priv_to_x25519(&sk);
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let mut s = kotton_net::transport::relayed::WsByteStream::new(ws);
+                    let mut head = [0u8; 3];
+                    if s.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let Ok((_rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, head[0], &first) else {
+                        return;
+                    };
+                    let _ = s.write_all(&second).await;
+                    let _ = s.flush().await;
+                    let mut rest = [0u8; 1];
+                    let _ = s.read(&mut rest).await;
                 });
             }
         });
@@ -307,7 +305,7 @@ mod tests {
         .unwrap();
         assert_eq!(written.relay_urls().unwrap(), [silent.clone(), alive.clone()]);
         let key = relay.verifying_key().to_bytes();
-        let stood = ops::stand_at(&db, None, &written, key).await.expect("the second address proves the key");
+        let stood = ops::stand_at(&db, None, None, &written, key).await.expect("the second address proves the key");
         assert_eq!(stood, alive, "the address that proved the key is the one dialled");
         let nat = device_config_db::load_nat_config(&db).await.unwrap();
         assert_eq!(nat.relay_url, alive);
@@ -315,7 +313,7 @@ mod tests {
         assert_eq!(nat.relay_key.as_deref(), Some(hex::encode(key)).as_deref());
 
         let none_of_kind_1 = AddressList::write(&[Address::vault_from_text("127.0.0.1:7710").unwrap()]).unwrap();
-        let said = ops::stand_at(&db, None, &none_of_kind_1, key).await.unwrap_err().to_string();
+        let said = ops::stand_at(&db, None, None, &none_of_kind_1, key).await.unwrap_err().to_string();
         assert!(said.contains("names no address of a kind this device reaches a relay at"), "{said}");
         assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_url, alive, "nothing was written");
     }
@@ -329,7 +327,7 @@ mod tests {
         for typed in ["relay.example:7700", "http://relay.example:7700/path", "http://relay_example:7700", "ftp://r"] {
             let said = ops::set_coord_url(&db, None, Some(typed), None).await.unwrap_err().to_string();
             assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
-            let said = ops::name_relay(&db, None, Some(typed)).await.unwrap_err().to_string();
+            let said = ops::name_relay(&db, None, None, Some(typed)).await.unwrap_err().to_string();
             assert!(said.contains("not an address a device reaches a relay at"), "{typed}: {said}");
         }
         assert_eq!(ops::relay_url(&db).await.unwrap(), None, "nothing was written");
@@ -354,7 +352,7 @@ mod tests {
             Address::Unknown { kind: 9, body: vec![1, 2, 3] },
         ])
         .unwrap();
-        ops::stand_at(&db, None, &list, relay.verifying_key().to_bytes()).await.unwrap();
+        ops::stand_at(&db, None, None, &list, relay.verifying_key().to_bytes()).await.unwrap();
         let info = ops::coord_status(&db).await.unwrap();
         assert_eq!(info.url.as_deref(), Some(alive.as_str()));
         assert_eq!(info.addresses, [alive.clone(), "https://relay.example:443".to_string(), "kind 9, 3 bytes".to_string()]);
@@ -381,45 +379,72 @@ mod tests {
         assert_eq!(nat.relay_url, silent, "an address of kind 1 is taken");
     }
 
-    /// Clause 3: what every learning point does — ask the relay, record the key
-    /// it proved beside the URL (`config relay set`, a relay paired by name, an
-    /// invite's relay at `drive enrol` each call exactly these two). Leaving it
-    /// moves its key beside it into the forwarding slot; a relay that showed no
-    /// key is recorded with none, never with the key of the relay before it.
+    /// **A relay named by its address alone records no key** (the default taken: a relay is
+    /// added by its line). `relay set <url>` at a relay whose channel completes keeps nothing of
+    /// the key it would deliver: the row holds the address and no key, `relay status` says the
+    /// key is not held, and a daemon stated a relay by its address holds none either. A relay
+    /// that is down is named the same. A relay held by its line keeps its key, and leaving it for
+    /// a relay named by its address moves that key beside it into the forwarding slot and gives
+    /// the new relay none.
     #[tokio::test]
-    async fn a_relay_learned_is_recorded_with_the_key_it_proved_and_leaving_it_moves_the_key() {
+    async fn a_relay_named_by_its_address_alone_records_no_key() {
         let db = device_config().await;
         let relay = SigningKey::from_bytes(&[1u8; 32]);
-        let first = relay_proving(relay.clone()).await;
+        let url = relay_proving(relay.clone()).await;
 
-        let key = ops::learn_relay_key(&first).await.unwrap();
-        assert_eq!(key.as_deref(), Some(hex::encode(relay.verifying_key().as_bytes())).as_deref());
-        ops::set_coord_url(&db, None, Some(&first), key.as_deref()).await.unwrap();
+        assert_eq!(ops::name_relay(&db, None, None, Some(&url)).await.unwrap(), None, "no key is recorded");
         let nat = device_config_db::load_nat_config(&db).await.unwrap();
-        assert_eq!(nat.relay_url, first);
-        assert_eq!(nat.relay_key, key, "the key is recorded beside the URL");
+        assert_eq!((nat.relay_url.as_str(), nat.relay_key.clone()), (url.as_str(), None));
+        let status = ops::coord_status(&db).await.unwrap();
+        assert_eq!((status.url.as_deref(), status.key_held), (Some(url.as_str()), false), "status says the key is not held");
+        let stated = device_config_db::load_nat_config_with(&db, device_config_db::RelayChoice::At(url.clone())).await.unwrap();
+        assert_eq!(stated.relay_key, None, "a relay stated by its address holds no key");
 
-        // The person moves to a relay that shows nothing.
-        let second = silent_url();
-        let none = ops::learn_relay_key(&second).await.unwrap();
-        assert_eq!(none, None, "a relay that does not answer shows no key");
-        ops::set_coord_url(&db, Some(&first), Some(&second), none.as_deref()).await.unwrap();
+        let silent = silent_url();
+        assert_eq!(ops::name_relay(&db, Some(&url), None, Some(&silent)).await.unwrap(), None, "a relay down is named, with no key");
+        assert_eq!(ops::name_relay(&db, Some(&silent), None, Some(&url)).await.unwrap(), None);
+
+        // By its line: the key is held, and status says so.
+        let key = relay.verifying_key().to_bytes();
+        let list = kotton_schemas::address::AddressList::of_relay_url(&url).unwrap();
+        ops::stand_at(&db, Some(&url), None, &list, key).await.unwrap();
+        assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_key, Some(hex::encode(key)));
+        assert!(ops::coord_status(&db).await.unwrap().key_held);
+
+        // Left for a relay named by its address: the key goes with the relay left.
+        let second = relay_proving(SigningKey::from_bytes(&[2u8; 32])).await;
+        assert_eq!(ops::name_relay(&db, Some(&url), None, Some(&second)).await.unwrap(), None);
         let nat = device_config_db::load_nat_config(&db).await.unwrap();
         assert_eq!(nat.relay_key, None, "the new relay is not given the old relay's key");
-        assert_eq!(nat.relay_url_previous, first);
-        assert_eq!(nat.relay_key_previous, key, "the left relay keeps its key beside it");
-
-        // Clearing the relay leaves no key standing for nothing.
-        ops::set_coord_url(&db, Some(&second), None, key.as_deref()).await.unwrap();
-        assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_key, None);
+        assert_eq!((nat.relay_url_previous.as_str(), nat.relay_key_previous), (url.as_str(), Some(hex::encode(key))));
     }
 
-    /// **Re-stating the relay the device holds is not first sight.** Treated as
-    /// first sight, `config relay set <the url it holds>` and a relay paired by
-    /// name again would overwrite the recorded key with whatever answered. At [`ops::name_relay`], the one function both verbs call: a
-    /// stand-in at the recorded address is refused and the row is unchanged; the
-    /// relay down, the recorded key is kept; the relay itself, it is kept; and
-    /// clearing then setting is the one way to forget it.
+    /// **The key of a relay left is the one held for it live.** A relay stated for the daemon
+    /// by its line is held in memory and in no row; leaving it for another, by its line or by
+    /// its address, moves the key the caller read live beside its address into the forwarding
+    /// slot, so the person's note still names the relay left by its key.
+    #[tokio::test]
+    async fn the_key_of_a_relay_left_is_the_one_held_live() {
+        let db = device_config().await;
+        let (first, second) = (SigningKey::from_bytes(&[1u8; 32]), SigningKey::from_bytes(&[2u8; 32]));
+        let (left, to) = (relay_proving(first.clone()).await, relay_proving(second.clone()).await);
+        let held = hex::encode(first.verifying_key().to_bytes());
+        let list = kotton_schemas::address::AddressList::of_relay_url(&to).unwrap();
+        ops::stand_at(&db, Some(&left), Some(&held), &list, second.verifying_key().to_bytes()).await.unwrap();
+        let nat = device_config_db::load_nat_config(&db).await.unwrap();
+        assert_eq!((nat.relay_url_previous.as_str(), nat.relay_key_previous.as_deref()), (left.as_str(), Some(held.as_str())));
+
+        let db = device_config().await;
+        assert_eq!(ops::name_relay(&db, Some(&left), Some(&held), Some(&to)).await.unwrap(), None);
+        let nat = device_config_db::load_nat_config(&db).await.unwrap();
+        assert_eq!(nat.relay_key_previous.as_deref(), Some(held.as_str()), "by its address too");
+    }
+
+    /// **Re-stating the relay held by its line is held to its key.** `relay set <the url it
+    /// holds>`, where the device holds that relay by its line, completes the relay's channel
+    /// under the key recorded: a stand-in at the address is refused and the row is unchanged;
+    /// the relay down, the key is kept; the relay itself, it is kept; and clearing then setting
+    /// by the address holds no key at all.
     #[tokio::test]
     async fn re_stating_the_relay_held_expects_its_recorded_key() {
         let db = device_config().await;
@@ -427,33 +452,30 @@ mod tests {
         let stand_in = SigningKey::from_bytes(&[9u8; 32]);
         let who = std::sync::Arc::new(std::sync::Mutex::new(Some(relay.clone())));
         let url = relay_at(who.clone()).await;
-        let recorded = Some(hex::encode(relay.verifying_key().as_bytes()));
-
-        assert_eq!(ops::name_relay(&db, None, Some(&url)).await.unwrap(), recorded, "first sight records the key");
+        let key = relay.verifying_key().to_bytes();
+        let recorded = Some(hex::encode(key));
+        let list = kotton_schemas::address::AddressList::of_relay_url(&url).unwrap();
+        ops::stand_at(&db, None, None, &list, key).await.expect("held by its line");
 
         *who.lock().unwrap() = Some(stand_in.clone());
-        let err = ops::name_relay(&db, Some(&url), Some(&url)).await.expect_err("a stand-in is refused");
-        assert!(err.to_string().contains(&hex::encode(relay.verifying_key().as_bytes())), "naming the key expected: {err}");
+        let err = ops::name_relay(&db, Some(&url), None, Some(&url)).await.expect_err("a stand-in is refused");
+        assert!(err.to_string().contains(&hex::encode(key)), "naming the key expected: {err}");
         let nat = device_config_db::load_nat_config(&db).await.unwrap();
         assert_eq!((nat.relay_url.as_str(), nat.relay_key.clone()), (url.as_str(), recorded.clone()), "and the row is unchanged");
 
         *who.lock().unwrap() = None;
-        assert_eq!(ops::name_relay(&db, Some(&url), Some(&url)).await.unwrap(), recorded, "a silent relay keeps its key");
+        assert_eq!(ops::name_relay(&db, Some(&url), None, Some(&url)).await.unwrap(), recorded, "a silent relay keeps its key");
         // The lower half keeps it too: an unchanged URL is never written with no key.
         ops::set_coord_url(&db, Some(&url), Some(&url), None).await.unwrap();
         assert_eq!(device_config_db::load_nat_config(&db).await.unwrap().relay_key, recorded);
 
         *who.lock().unwrap() = Some(relay.clone());
-        assert_eq!(ops::name_relay(&db, Some(&url), Some(&url)).await.unwrap(), recorded, "the relay itself is kept");
+        assert_eq!(ops::name_relay(&db, Some(&url), None, Some(&url)).await.unwrap(), recorded, "the relay itself is kept");
 
-        // Forgetting is two steps: clear, then set — first sight again.
+        // Cleared, then named by its address: no key, whatever answers there.
         *who.lock().unwrap() = Some(stand_in.clone());
-        assert_eq!(ops::name_relay(&db, Some(&url), None).await.unwrap(), None);
-        assert_eq!(
-            ops::name_relay(&db, None, Some(&url)).await.unwrap(),
-            Some(hex::encode(stand_in.verifying_key().as_bytes())),
-            "after a clear, the relay at the address is met anew"
-        );
+        assert_eq!(ops::name_relay(&db, Some(&url), None, None).await.unwrap(), None);
+        assert_eq!(ops::name_relay(&db, None, None, Some(&url)).await.unwrap(), None, "an address teaches no key");
     }
 
     /// A reach note re-signed after the key
@@ -474,7 +496,7 @@ mod tests {
         let did = "did:keri:Etest";
         let devices = vec![hex::encode([2u8; 32])];
 
-        // Before: the relay recorded with no key, and the note that says so.
+        // Before: the relay held by its address alone, which no note names.
         runtime
             .reconfigure_network(kotton_peer::nat::NatNetworkConfig {
                 relay_url: "https://relay.one".into(),
@@ -483,7 +505,7 @@ mod tests {
             .await
             .unwrap();
         let before = relays_held(&runtime, "u", now);
-        assert_eq!(before[0].key, None);
+        assert!(before.is_empty(), "a relay held by its address alone is named in no note");
         let held = reach_note::next(None, did, &before, &devices, &identity, now).unwrap();
 
         // After: the relay's key recorded, and a relay being forwarded from with its own.

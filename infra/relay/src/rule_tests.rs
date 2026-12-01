@@ -32,7 +32,7 @@ use crate::store::RendezvousStore;
 // A device, an operator, and a relay to meet them
 // ---------------------------------------------------------------------------
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -124,18 +124,18 @@ fn b64(k: &[u8; 32]) -> String {
 }
 
 /// An operator: an Ed25519 key, enrolled at the relay by its hex.
-struct Operator {
+pub(crate) struct Operator {
     sk: SigningKey,
 }
 
 impl Operator {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sk: SigningKey::from_bytes(&rand::random::<[u8; 32]>()),
         }
     }
 
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         self.sk
             .verifying_key()
             .as_bytes()
@@ -201,7 +201,6 @@ async fn serve(admission: Admission) -> (String, Arc<AppState>) {
         admission,
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
-        advertise: String::new(),
         clock: Default::default(),
         unasked: Default::default(),
     });
@@ -257,7 +256,7 @@ pub(crate) async fn http(
     (status, body)
 }
 
-async fn operator_says(
+pub(crate) async fn operator_says(
     addr: &str,
     op: &Operator,
     request: &RelayOperatorRequest,
