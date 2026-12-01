@@ -114,8 +114,13 @@ pub enum Presented {
     /// relay elsewhere: at an address another party supplied, its own keys are
     /// never presented.
     Nothing,
-    /// The key another party's code handed for this one dial — a vault's
-    /// invite carries the relay's key that opens.
+    /// The key another party handed for this one dial, at an address that
+    /// party supplied. Made now by one dial only: a relayed dial to a paired
+    /// node's relay with the key that node handed (`dialer`, through
+    /// [`RelayKeyring::dialing_supplied_address`]), which reads the key and
+    /// never this kind. No first contact presents a key, so no refusal a
+    /// ceremony reads ([`RefusedAtTheRelay`]) carries it today; its copy is kept
+    /// for the dial that would.
     Handed,
     /// A key this device holds for the relay, of this tier.
     Held(Tier),
@@ -163,18 +168,18 @@ impl Presenting {
 }
 
 /// Which first contact a relay refused: what was being met there, so the
-/// person can be told which invite admits them at that relay.
+/// person can be told which invite admits them at that relay. A first contact
+/// is refused only where its holder stands: a joiner opens a ceremony's door
+/// for strangers and presents no key, so the relay refuses no joiner's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstContact {
-    /// An admit by a vault's invite, at the relay the invite names.
-    VaultInvite,
     /// A contact's spoken code, at the relay this device stands at.
     SpokenCode,
 }
 
-/// A relay refused what this device presented on a first-contact dial or
+/// A relay refused what this device presented on a first contact's
 /// reservation: not admitted, the one answer it gives every refusal, inside its
-/// channel. Typed, so the dial that met it stops at once instead of waiting for
+/// channel. Typed, so the reservation that met it stops at once instead of waiting for
 /// the other side, and the person is told from this device's own knowledge what
 /// it presented there and which invite admits it.
 ///
@@ -218,7 +223,7 @@ impl std::fmt::Display for RefusedAtTheRelay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match self.presented {
             Presented::Nothing => "no key",
-            Presented::Handed => "the key the invite handed",
+            Presented::Handed => "the key handed for this dial",
             Presented::Held(Tier::Opens) => "the key that opens",
             Presented::Held(Tier::Invited) => "invited",
             Presented::Held(Tier::Learned) => "a key that stands, learned",
@@ -621,9 +626,8 @@ impl RelayKeyring {
         self.presenting_on_a_dial(dialing, handed, own_url, own_relay).into_key()
     }
 
-    /// [`Self::dialing_supplied_address`], with what the key it chose is — for
-    /// a first-contact dial, which says it when the relay refuses it
-    /// ([`RefusedAtTheRelay`]).
+    /// [`Self::dialing_supplied_address`], with what the key it chose is
+    /// ([`Presented`]).
     pub fn presenting_on_a_dial(
         &self,
         dialing: &str,
@@ -1121,7 +1125,7 @@ pub(crate) mod tests {
         assert_eq!(ring.at_supplied_address("lee", "/", None, "", Some(&R)), None, "an empty address is no relay's");
     }
 
-    /// **A first-contact dial knows what it presents, so a refusal can say it**:
+    /// **A relayed dial knows what it presents**:
     /// the key the one choice made ([`RelayKeyring::presenting_on_a_dial`]) and
     /// its kind travel together — *mine* kept or learned, or *invited*, at this
     /// device's own relay by its own record; what the invite handed, or nothing,
@@ -1168,7 +1172,7 @@ pub(crate) mod tests {
             TransportError::AnotherKey("the machine at this relay's address does not hold the relay's key".into()),
             TransportError::ListenerClosed,
         ] {
-            assert_eq!(RefusedAtTheRelay::of(&other, "http://r", &presenting, FirstContact::VaultInvite), None, "{other}");
+            assert_eq!(RefusedAtTheRelay::of(&other, "http://r", &presenting, FirstContact::SpokenCode), None, "{other}");
         }
     }
 

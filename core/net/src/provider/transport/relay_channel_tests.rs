@@ -119,10 +119,10 @@ async fn a_stand_is_answered_and_the_refusal_is_the_one_form() {
     let label = SigningKey::from_bytes(&[0x66; 32]);
     let (connect, _) = connections(speaking(x.clone(), Answer::Stands));
     let opened = open_with(connect, None).await.unwrap();
-    assert!(opened.stand(&label, None, PLACES).await.is_ok());
+    assert!(opened.stand(&label, None, PLACES, kotton_wire::relay::Strangers::No).await.is_ok());
     for (answer, refused) in [(Answer::NotAdmitted, true), (Answer::Full, false), (Answer::Joined, false)] {
         let (connect, _) = connections(speaking(x.clone(), answer));
-        let e = open_with(connect, None).await.unwrap().stand(&label, None, PLACES).await.err().unwrap();
+        let e = open_with(connect, None).await.unwrap().stand(&label, None, PLACES, kotton_wire::relay::Strangers::No).await.err().unwrap();
         assert_eq!(matches!(e, TransportError::AuthenticationFailed(_)), refused, "{answer:?}: {e}");
     }
 }
@@ -153,7 +153,7 @@ async fn an_ask_begins_with_its_kind_written_by_the_device() {
     let (mut connect, _) = connections(behaviour);
     let label = SigningKey::from_bytes(&[0x66; 32]);
     let opened = open_with(&mut connect, None).await.unwrap();
-    let _standing = opened.stand(&label, None, PLACES).await.unwrap();
+    let _standing = opened.stand(&label, None, PLACES, kotton_wire::relay::Strangers::No).await.unwrap();
     let opened = open_with(&mut connect, None).await.unwrap();
     let _ = opened.come([0xc1; 32]).await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![KIND_STAND, KIND_COME]);

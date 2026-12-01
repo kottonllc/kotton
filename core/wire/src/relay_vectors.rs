@@ -41,11 +41,16 @@ fn open(tag: bool) -> Open {
     }
 }
 
+/// A door for the hour, of 16 places, with a tag: placeholders as [`stand`]'s.
+fn stand_for_the_hour() -> Stand {
+    Stand { for_strangers: Strangers::Hour, ..stand(true) }
+}
+
 /// Placeholders for the layout: the signature and the tag are no key's over anything.
 fn stand(tag: bool) -> Stand {
     Stand {
         label: LABEL,
-        for_strangers: !tag,
+        for_strangers: if tag { Strangers::No } else { Strangers::Ceremony },
         places: if tag { 16 } else { 1 },
         signature: [0x88; SIGNATURE_LEN],
         tag: tag.then_some([0x99; ADMISSION_TAG_LEN]),
@@ -59,6 +64,7 @@ fn the_committed_ask_vectors_are_what_is_made() {
         ("stand_tag_input", stand_tag_input(&HASH, &LABEL)),
         ("stand_with_tag", stand(true).encode().expect("stand").to_vec()),
         ("stand_without_tag", stand(false).encode().expect("stand").to_vec()),
+        ("stand_for_the_hour", stand_for_the_hour().encode().expect("stand").to_vec()),
         ("open_signing_input", open_signing_input(&HASH, &LABEL)),
         ("open_tag_input", open_tag_input(&HASH, &CALLER, &LABEL)),
         ("open_with_tag", open(true).encode().to_vec()),
@@ -88,6 +94,7 @@ fn the_committed_ask_vectors_are_what_is_made() {
     // And each reads back as what made it.
     assert!(Stand::decode(&vector("stand_with_tag")) == Ok(stand(true)));
     assert!(Stand::decode(&vector("stand_without_tag")) == Ok(stand(false)));
+    assert!(Stand::decode(&vector("stand_for_the_hour")) == Ok(stand_for_the_hour()));
     assert!(Open::decode(&vector("open_with_tag")) == Ok(open(true)));
     assert!(Open::decode(&vector("open_without_tag")) == Ok(open(false)));
     assert!(Come::decode(&vector("come")) == Ok(Come { value: VALUE }));
@@ -150,7 +157,8 @@ fn a_stand_out_of_its_one_form_is_refused() {
         cases.push((name, s));
     };
     with("another kind", 0, KIND_COME);
-    with("strangers neither 0 nor 1", 33, 2);
+    with("strangers neither 0, 1 nor 2", 33, 3);
+    with("strangers 0xff", 33, 0xff);
     with("a tag's place marked neither 0 nor 1", 100, 2);
     let mut none_but_bytes = stand(false).encode().expect("stand").to_vec();
     none_but_bytes[132] = 1;
@@ -161,10 +169,28 @@ fn a_stand_out_of_its_one_form_is_refused() {
     no_places[34] = 0;
     no_places[35] = 0;
     cases.push(("places 0", no_places));
+    // A ceremony's door asks one place, and no other number.
+    let mut two_places = stand(false).encode().expect("stand").to_vec();
+    two_places[35] = 2;
+    cases.push(("a ceremony's door of two places", two_places));
     for (name, bytes) in cases {
         assert!(Stand::decode(&bytes).is_err(), "{name} was read");
     }
     assert!(Stand { places: 0, ..stand(true) }.encode().is_err());
+    assert!(Stand { places: 2, ..stand(false) }.encode().is_err(), "a ceremony's door of two places");
+    assert!(Stand { places: 0, ..stand_for_the_hour() }.encode().is_err());
+}
+
+/// Each kind of door reads back as itself, and the byte says which.
+#[test]
+fn a_stand_says_which_door_it_makes_in_one_byte() {
+    for (strangers, byte, places) in [(Strangers::No, 0, 16), (Strangers::Ceremony, 1, 1), (Strangers::Hour, 2, 16)] {
+        let s = Stand { for_strangers: strangers, places, ..stand(true) };
+        let bytes = s.encode().expect("stand");
+        assert_eq!(bytes[33], byte, "{strangers:?}");
+        assert!(Stand::decode(&bytes) == Ok(s), "{strangers:?}");
+        assert_eq!(strangers.admits_strangers(), byte != 0);
+    }
 }
 
 #[test]

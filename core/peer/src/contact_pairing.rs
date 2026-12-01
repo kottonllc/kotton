@@ -44,6 +44,25 @@
 //! other end can do — everything, or message-you — stay two ceremonies (E1);
 //! what they share is the mechanism, because a second handshake is a second
 //! chance to get the transcript order wrong.
+//!
+//! ## The ceremony's door is a door for strangers
+//!
+//! The issuer stands under the code's handle at a ceremony's door for strangers
+//! (`kotton_net::transport::rendezvous_reserve`): the relay admits one open to
+//! it, with a tag or without, whatever its rule, and the door ends. The issuer
+//! is still one the relay's rule let stand, and presents the key it stands
+//! there with ([`run_issuer`]). The joiner presents no key of the relay's, and
+//! its open carries no tag ([`run_joiner`]): a joiner who holds no key of a
+//! relay whose rule is narrowed opens the door all the same, so a spoken code is
+//! all a person needs to be met.
+//!
+//! **Not admitted, to a joiner, is a door not yet standing.** At a narrowed
+//! relay an open with no tag is answered not admitted at a label where no door
+//! for strangers stands, as at one where no door stands at all, so the answer
+//! does not say whether a door stands. To the joiner that is the issuer not yet
+//! standing, or already met, and it is waited out for [`JOIN_DIAL_WINDOW`] as
+//! nobody holding the door is: it refuses nothing the joiner presented, since
+//! it presented nothing.
 
 use crate::pair_channel::{issuer_establish_with, joiner_establish_with, PeerName, SasConfirmer};
 use crate::relay_keys::{FirstContact, Presenting, RefusedAtTheRelay};
@@ -363,48 +382,51 @@ where
     Ok(contact)
 }
 
-/// The joiner's half: open a circuit to the code's handle at `relay_url` as a
-/// one-time key, run the ceremony, and return who was waiting.
+/// The joiner's half: open the ceremony's door, the code's handle, at
+/// `relay_url` as a one-time key, presenting no key of the relay's, run the
+/// ceremony, and return who was waiting.
 ///
-/// A dial that finds nobody is tried again for [`JOIN_DIAL_WINDOW`], since the
-/// issuer may still be reserving. A dial the relay refuses at its door is not:
-/// the relay answers the same key the same way, so the joiner stops at once with
-/// [`RefusedAtTheRelay`], saying what `admission` presented there.
+/// A dial that finds no door is tried again for [`JOIN_DIAL_WINDOW`], since the
+/// issuer may still be reserving: nobody holds that door, and not admitted,
+/// which a narrowed relay answers an open with no tag where no door for
+/// strangers stands (the module's *Not admitted, to a joiner, is a door not yet
+/// standing*), alike.
 pub async fn run_joiner(
     relay_url: &str,
     code: &str,
     ours: &ContactIdentity,
     identity_key: &SigningKey,
     confirmer: &dyn SasConfirmer,
-    admission: &Presenting,
 ) -> Result<PairedContact> {
     let code = normalize_code(code);
     let rv = rendezvous_for(&code)?;
+    let stream = open_the_ceremonys_door(relay_url, &rv.handle, JOIN_DIAL_WINDOW).await?;
+    let (read, write) = tokio::io::split(stream);
+    joiner_half(write, read, rv.sid, &code, ours, identity_key, confirmer).await
+}
+
+/// Open the ceremony's door `handle` at `relay_url` as a key made for this dial
+/// alone, with no tag, trying again within `window` while no door stands there.
+async fn open_the_ceremonys_door(relay_url: &str, handle: &str, window: Duration) -> Result<RelayedByteStream> {
     // A key for this dial only: the relay learns a label that names nobody.
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let dial_key = SigningKey::from_bytes(&seed);
-    let deadline = tokio::time::Instant::now() + JOIN_DIAL_WINDOW;
-    let stream = loop {
-        let e = match rendezvous_dial(relay_url, None, &dial_key, &rv.handle, admission.key()).await {
-            Ok(s) => break s,
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let e = match rendezvous_dial(relay_url, None, &dial_key, handle).await {
+            Ok(s) => return Ok(s),
             Err(e) => e,
         };
-        match RefusedAtTheRelay::of(&e, relay_url, admission, FirstContact::SpokenCode) {
-            Some(refused) => return Err(refused.into()),
-            None if tokio::time::Instant::now() < deadline => {
-                tracing::debug!(error = %e, "contact join: code not reserved yet; retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            None => {
-                return Err(anyhow!(
-                    "nobody is waiting on that code at this relay ({e}) — check the words, and that they started first"
-                ))
-            }
+        if tokio::time::Instant::now() < deadline {
+            tracing::debug!(error = %e, "contact join: no door for the code yet; retrying");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
-    };
-    let (read, write) = tokio::io::split(stream);
-    joiner_half(write, read, rv.sid, &code, ours, identity_key, confirmer).await
+        return Err(anyhow!(
+            "nobody is waiting on that code at this relay ({e}) — check the words, and that they started first"
+        ));
+    }
 }
 
 /// The joiner's ceremony over an open circuit: the handshake, then each side's
@@ -787,28 +809,24 @@ mod tests {
         (url, asked)
     }
 
-    /// **A relay's refusal ends a join at once; anything else is waited out**
-    /// (`run_joiner`). A dial that finds nobody reserved is tried again, since
-    /// the person who read the code may still be starting; not admitted, in the
-    /// relay's channel, is its one refusal, which it gives the same key every time, so
-    /// the joiner stops there with a typed refusal saying what it presented —
-    /// here nothing, at the relay this device stands at — and not twenty seconds
-    /// later as nobody waiting.
+    /// **A joiner waits out not admitted as a door not yet standing** (`run_joiner`).
+    /// A joiner presents no key, so not admitted is the answer a narrowed relay gives an
+    /// open with no tag where no door for strangers stands, and says nothing of what it
+    /// presented: it is tried again within the window as nobody holding the door is, and
+    /// is said in the end as nobody waiting on the code, not as a refusal.
     #[tokio::test]
-    async fn a_join_the_relay_refuses_ends_at_its_refusal_and_says_what_was_presented() {
+    async fn a_joiner_waits_out_not_admitted_as_a_ceremonys_door_not_yet_standing() {
         let (relay, asked) = a_relay_that_refuses_after(2).await;
-        let (bob, kb) = identity("bob");
-        let started = std::time::Instant::now();
-        let err = run_joiner(&relay, "ripple canyon ember", &bob, &kb, &No, &Presenting::handed(None))
-            .await
-            .expect_err("a join the relay refused paired somebody");
-        let refused = err.downcast_ref::<RefusedAtTheRelay>().expect("the refusal is typed");
-        assert_eq!(
-            refused,
-            &RefusedAtTheRelay { url: relay.clone(), presented: crate::relay_keys::Presented::Nothing, meeting: FirstContact::SpokenCode }
+        let rv = rendezvous_for("ripple canyon ember").unwrap();
+        let Err(err) = open_the_ceremonys_door(&relay, &rv.handle, Duration::from_secs(3)).await else {
+            panic!("a door that never stood was opened")
+        };
+        assert!(err.downcast_ref::<RefusedAtTheRelay>().is_none(), "not admitted was said as a refusal of what was presented");
+        assert!(err.to_string().contains("nobody is waiting on that code"), "{err}");
+        assert!(
+            asked.load(std::sync::atomic::Ordering::SeqCst) > 3,
+            "not admitted, after nobody holds that door, was not waited out"
         );
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "nobody reserved was not waited for, or a refusal was retried");
-        assert!(started.elapsed() < Duration::from_secs(10), "a refusal was waited out: {:?}", started.elapsed());
     }
 
     /// **A relay's refusal of the issuer's reservation is said as one too**

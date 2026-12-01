@@ -43,8 +43,14 @@
 //!   and 0 where it holds none, and then 32 zero bytes; any other byte, or a place marked empty
 //!   that is not zeros, is no ask. So the ask to stand is one length whether it carries a tag or
 //!   none, as an open is.
-//! - *Whether a door is for strangers.* One byte, 1 for strangers and 0 not; any other is no
-//!   ask.
+//! - *Whether a door is for strangers, and of which kind* ([`Strangers`]). One byte: 0 a door
+//!   not for strangers; 1 a ceremony's door for strangers, which admits one open and ends; 2 a
+//!   door for strangers for the hour, which admits any number within its places. Any other is
+//!   no ask. A ceremony's door asks one place, and a stand of that kind that asks any other
+//!   number is no ask. The kind is said in the byte that says whether the door is for strangers,
+//!   rather than read from the places, so a door for the hour of one place and a ceremony's door
+//!   are two asks and not one; 1, which the first encoding gave a door for strangers, is the
+//!   ceremony's, the narrower of the two.
 //! - *The answers' numbering.* [`ANSWER_STANDS`] lets a holder stand, then joined, nobody
 //!   holds that door, not admitted, full, reached and not reached, 1 to 7, and
 //!   [`ANSWER_FAR_RELAYS`] (8) before a far relay's answer, which is one of joined, nobody holds
@@ -197,15 +203,55 @@ fn read_tag_place(bytes: &[u8]) -> Result<Option<[u8; ADMISSION_TAG_LEN]>, Malfo
     }
 }
 
+/// Whether a door admits an open that carries no tag, and for how many: the stand's one byte
+/// for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strangers {
+    /// Not a door for strangers: an open needs what the relay's rule reads. 0.
+    No,
+    /// A ceremony's door: under a label a spoken code derives, it admits one open, with a tag or
+    /// without, and ends. It asks one place. 1.
+    Ceremony,
+    /// A door for the hour: it admits any number of opens, within its places. 2.
+    Hour,
+}
+
+impl Strangers {
+    /// Its byte in the ask to stand.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::No => 0,
+            Self::Ceremony => 1,
+            Self::Hour => 2,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, Malformed> {
+        Ok(match b {
+            0 => Self::No,
+            1 => Self::Ceremony,
+            2 => Self::Hour,
+            _ => return Err(Malformed),
+        })
+    }
+
+    /// Whether this is a door for strangers, of either kind.
+    pub fn admits_strangers(self) -> bool {
+        self != Self::No
+    }
+}
+
 /// The ask to stand at one door. It names one label. It has no `Debug`: it holds a label, a
 /// signature and a tag, none of which belongs in a line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stand {
     /// The door's label: the Ed25519 public key the signature is under.
     pub label: [u8; LABEL_LEN],
-    /// Whether the door admits an open that carries no tag.
-    pub for_strangers: bool,
-    /// How many circuits the reservation holds at once. Never 0.
+    /// Whether the door admits an open that carries no tag, and of which kind. The byte is not in
+    /// what the label signs ([`stand_signing_input`] is the hash and the label); it is in the
+    /// channel whose hash the label signs, sealed in that channel's one ask.
+    pub for_strangers: Strangers,
+    /// How many circuits the reservation holds at once. Never 0, and 1 for a ceremony's door.
     pub places: u16,
     /// The label's signature over [`stand_signing_input`].
     pub signature: [u8; SIGNATURE_LEN],
@@ -214,15 +260,16 @@ pub struct Stand {
 }
 
 impl Stand {
-    /// The ask's one form. A stand of no places is refused, as a reader refuses it.
+    /// The ask's one form. A stand of no places, or a ceremony's of other than one, is refused,
+    /// as a reader refuses it.
     pub fn encode(&self) -> Result<[u8; STAND_LEN], Malformed> {
-        if self.places == 0 {
+        if !places_fit(self.for_strangers, self.places) {
             return Err(Malformed);
         }
         let mut out = [0u8; STAND_LEN];
         out[0] = KIND_STAND;
         out[1..33].copy_from_slice(&self.label);
-        out[33] = u8::from(self.for_strangers);
+        out[33] = self.for_strangers.byte();
         out[34..36].copy_from_slice(&self.places.to_be_bytes());
         out[36..100].copy_from_slice(&self.signature);
         out[100..133].copy_from_slice(&tag_place(self.tag.as_ref()));
@@ -235,13 +282,9 @@ impl Stand {
         if bytes[0] != KIND_STAND {
             return Err(Malformed);
         }
-        let for_strangers = match bytes[33] {
-            0 => false,
-            1 => true,
-            _ => return Err(Malformed),
-        };
+        let for_strangers = Strangers::from_byte(bytes[33])?;
         let places = u16::from_be_bytes([bytes[34], bytes[35]]);
-        if places == 0 {
+        if !places_fit(for_strangers, places) {
             return Err(Malformed);
         }
         let tag = read_tag_place(&bytes[100..133])?;
@@ -252,6 +295,15 @@ impl Stand {
             signature: bytes[36..100].try_into().map_err(|_| Malformed)?,
             tag,
         })
+    }
+}
+
+/// Whether `places` is a number a stand of this kind may ask: never 0, and one for a ceremony's
+/// door, which admits one open.
+fn places_fit(strangers: Strangers, places: u16) -> bool {
+    match strangers {
+        Strangers::Ceremony => places == 1,
+        Strangers::No | Strangers::Hour => places != 0,
     }
 }
 

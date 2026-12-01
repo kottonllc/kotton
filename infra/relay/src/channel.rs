@@ -29,10 +29,14 @@
 //!    then the door. Any other kind, or an ask out of its one form, is answered not admitted, in
 //!    the one form. After any answer but one that joins or lets a holder stand, the relay closes.
 //!
-//! **An open.** A seal that does not open, a signature that does not verify and a tag the rule
-//! does not read are one answer, not admitted, given at one point ([`admitted_open`]). An open
-//! the rule admits to a door nobody stands at, or whose last holder has just gone, is answered
-//! nobody holds that door; the door is read once, as its holders are told. One whose holders
+//! **An open.** A seal that does not open, a signature that does not verify, a tag the rule
+//! does not read, and an open with no tag at a relay whose rule reads one to a label where no
+//! door for strangers stands are one answer, not admitted, given at one point ([`open_at`]): so
+//! a narrowed relay answers an open with no tag the same, byte for byte, at a door not for
+//! strangers and at no door. An open with no tag to a door for strangers is admitted whatever
+//! the rule (`crate::circuit`'s *A door for strangers*). An open the rule admits by its tag to a
+//! door nobody stands at, or whose last holder has just gone, is answered nobody holds that
+//! door; the door is read once, as its holders are told. One whose holders
 //! have no place free is answered full, which says to try again. Otherwise each holder
 //! is told, and the relay waits [`COME_WAIT`](crate::circuit::COME_WAIT) for one to come: the
 //! first that does is joined to this connection, both are answered joined, and the two are
@@ -56,9 +60,10 @@
 //! **Places.** A stand asks for at most [`MAX_PLACES`] circuits at once; one that asks for more
 //! is answered not admitted. The relay bounds a reservation's places itself.
 //!
-//! **No door for strangers yet.** A stand that says its door is for strangers is answered not
-//! admitted until that door is built. The ask keeps the byte, and its golden encoding is
-//! unchanged.
+//! **A door for strangers is made by one the rule lets stand.** A stand that says its door is
+//! for strangers, of either kind, meets the rule as any stand does: the same tag, under a key
+//! that lets its holder stand. One the rule does not let stand is answered not admitted and makes
+//! no door. A ceremony's door asks one place; the stand's one form holds it.
 //!
 //! **The waits' starts.** The first wait is counted from the upgrade, when the relay takes the
 //! connection; the ask's ten seconds from the relay's second message.
@@ -92,6 +97,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::info;
 
+use crate::admission::Opener;
 use crate::circuit::{Leg, NotTold, Presented, MAX_PLACES};
 use crate::server::SharedState;
 
@@ -285,9 +291,8 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unaske
     let fresh = fresh.filter(|_| ask.first() == Some(&KIND_OPEN));
     match ask.first() {
         Some(&KIND_STAND) => match Stand::decode(&ask) {
-            // A door for strangers is not built yet, and a stand asks for at most the places
-            // the relay gives one reservation.
-            Ok(stand) if !stand.for_strangers && stand.places <= MAX_PLACES && verifies(rc.hash(), &stand) => {
+            // A stand asks for at most the places the relay gives one reservation.
+            Ok(stand) if stand.places <= MAX_PLACES && verifies(rc.hash(), &stand) => {
                 Run::Stand(stand, rc)
             }
             _ => Run::Closes(Answer::NotAdmitted, rc),
@@ -296,15 +301,9 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unaske
             Some(sender) => Run::Come(sender, rc),
             None => Run::Closes(Answer::NotAdmitted, rc),
         },
-        Some(&KIND_OPEN) => match admitted_open(state, &rc, &ask, fresh) {
-            None => Run::Closes(Answer::NotAdmitted, rc),
-            // The door is read once, as it is told: a door whose last holder has just gone is
-            // one nobody holds, and one whose holders have no place free is full.
-            Some(open) => match state.circuits.try_open(&open.door) {
-                Ok((circuit, coming)) => Run::Open(circuit, coming, rc),
-                Err(NotTold::NobodyHolds) => Run::Closes(Answer::NobodyHolds, rc),
-                Err(NotTold::Full) => Run::Closes(Answer::Full, rc),
-            },
+        Some(&KIND_OPEN) => match open_at(state, &rc, &ask, fresh) {
+            Ok((circuit, coming)) => Run::Open(circuit, coming, rc),
+            Err(answer) => Run::Closes(answer, rc),
         },
         // An ask of a kind this relay does not serve, whatever follows its kind.
         _ => Run::Closes(Answer::NotAdmitted, rc),
@@ -327,12 +326,37 @@ pub(crate) async fn take_ask<S: AsyncRead + Unpin>(
     Some((ask, fresh))
 }
 
+/// An open, answered: admitted by the rule ([`admitted_open`]), then the door it names, read
+/// once, as it is told. Not admitted is given here and nowhere else for an open, whether the rule
+/// refused it or it carried no tag and no door for strangers stands under its label; a door whose
+/// last holder has just gone is one nobody holds, and one whose holders have no place free is
+/// full.
+fn open_at(
+    state: &SharedState,
+    rc: &RelayChannel,
+    ask: &[u8],
+    fresh: Option<FreshPrivate>,
+) -> Result<(u64, tokio::sync::oneshot::Receiver<crate::circuit::Coming>), Answer> {
+    let told = admitted_open(state, rc, ask, fresh).map(|(open, opener)| state.circuits.try_open(&open.door, opener));
+    match told {
+        Some(Ok(circuit)) => Ok(circuit),
+        Some(Err(NotTold::NobodyHolds)) => Err(Answer::NobodyHolds),
+        Some(Err(NotTold::Full)) => Err(Answer::Full),
+        None | Some(Err(NotTold::NotForStrangers)) => Err(Answer::NotAdmitted),
+    }
+}
+
 /// An open, admitted: its seal opened under the relay's key and `fresh`, the value kept for this
 /// channel; its form read; its signature the caller's over the channel's hash and the door's
-/// label, by the tree's one strict check; and a tag the rule reads over the hash and both labels.
-/// `None` is not admitted, in the one form whichever of these failed: this is the one point an
-/// open is refused at.
-fn admitted_open(state: &SharedState, rc: &RelayChannel, ask: &[u8], fresh: Option<FreshPrivate>) -> Option<Open> {
+/// label, by the tree's one strict check; and a tag the rule reads over the hash and both labels,
+/// or none, which admits it as a stranger's ([`Opener::Stranger`]). `None` is not admitted, in
+/// the one form whichever of these failed.
+fn admitted_open(
+    state: &SharedState,
+    rc: &RelayChannel,
+    ask: &[u8],
+    fresh: Option<FreshPrivate>,
+) -> Option<(Open, Opener)> {
     let hash = *rc.hash();
     let sealed = OpenAsk::decode(ask).ok()?;
     let opened = kotton_handshake::seal::unseal(&state.identity.montgomery(), fresh?, &hash, &sealed.sealed).ok()?;
@@ -340,11 +364,11 @@ fn admitted_open(state: &SharedState, rc: &RelayChannel, ask: &[u8], fresh: Opti
     let key = ed25519_dalek::VerifyingKey::from_bytes(&open.caller).ok()?;
     let signature = ed25519_dalek::Signature::from_bytes(&open.signature);
     crate::auth::check(&key, &open_signing_input(&hash, &open.door), &signature).ok()?;
-    state
+    let opener = state
         .admission
         .admit_open(&hash, &open.caller, &open.door, open.tag.as_ref())
         .ok()?;
-    Some(open)
+    Some((open, opener))
 }
 
 /// Whether `stand`'s signature is its label's over the channel of `hash` and that label: the
@@ -364,7 +388,7 @@ async fn stand_at<S: Leg>(mut stream: S, mut rc: RelayChannel, stand: Stand, sta
     // The door and the holding are one step: a set waits for it, so a reservation is never
     // taken under a rule the set's sweep has already passed.
     let reserved = state.admission.admit_stand_then(&hash, &stand.label, stand.tag.as_ref(), || {
-        state.circuits.reserve(stand.label, presented, stand.places)
+        state.circuits.reserve(stand.label, presented, stand.places, stand.for_strangers)
     });
     let answer = match &reserved {
         Err(_) => Answer::NotAdmitted,

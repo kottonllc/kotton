@@ -793,93 +793,48 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite() {
     );
 }
 
-/// **Two people pair on a spoken code at a relay whose rule is *the people I
-/// invite*, and a stranger with no key is refused there**
-/// (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
+/// **A joiner who holds no key of a narrowed relay opens the ceremony's door.**
 ///
-/// A spoken code carries no key — a voice cannot — so the ceremony meets at
-/// each side's own relay, and each presents the key it holds there: Alice, the
-/// relay's operator, *mine*; Bob, who stands at her relay by the relay's invite
-/// she minted, the *invited* key it carried. Carol stands at the same relay by
-/// its address alone and holds no key: her dial to Alice's code is refused at
-/// the relay, and spends nothing — Bob joins the same code after her, and the
-/// two are paired. Nobody pairs Carol. And Bob, invited, holds the relay's key
-/// that opens beside *invited* to pass on: an invite minted on his device
-/// carries that key, and no key that stands.
+/// The relay's rule is *the people I invite*. Alice, its operator, stands there
+/// under the code's handle at a ceremony's door for strangers: she is one the
+/// rule lets stand, and presents *mine*. Carol stands nowhere and holds no key
+/// of the relay's — the relay refuses her where a key is read — and joins the
+/// code all the same: a door for strangers admits an open that carries no tag
+/// whatever the rule. The two compare the same six digits and each holds the
+/// other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_people_pair_on_a_spoken_code_at_a_narrowed_relay_and_a_stranger_is_refused() {
+async fn a_joiner_who_holds_no_key_of_a_narrowed_relay_opens_the_ceremonys_door() {
     use kotton_wire::ipc::OperatorVerb;
     use kotton_wire::rendezvous::AdmissionRule;
 
     let bx = crate::vault::a_box().await;
     let mut a = common::relay::env_on(&bx.relay_addr).await;
-    let (_alice_did, _) = a.client.create_user("alice", TEST_PASSPHRASE).await.expect("alice");
+    let (alice_did, _) = a.client.create_user("alice", TEST_PASSPHRASE).await.expect("alice");
     bx.enrol_on(&mut a.client, "alice").await;
     match a.client.as_operator("alice", "kotton", OperatorVerb::SetRule { rule: AdmissionRule::PeopleIInvite }).await.expect("answered") {
         UserResponse::RelayRule { rule } => assert_eq!(rule, AdmissionRule::PeopleIInvite),
         other => panic!("the rule was not set: {other:?}"),
     }
-    let invite = match a.client.as_operator("alice", "kotton", OperatorVerb::RelayInvite).await.expect("answered") {
-        UserResponse::RelayInvite { invite } => invite.expose().to_string(),
-        other => panic!("no relay invite was minted: {other:?}"),
-    };
 
-    // Bob stands at Alice's relay by her relay's invite, holding the invited key.
-    let mut b = common::relay::env_without().await;
-    let (bob_did, _) = b.client.create_user("bob", TEST_PASSPHRASE).await.expect("bob");
-    b.client.relay_stand("bob", &invite).await.expect("bob stands at alice's relay by her invite");
-    assert!(b.runtime.reachability().present_at_own_relay().is_some(), "bob presents the invited key there");
-    // Bob holds the key that opens to pass on: an invite minted on his device
-    // carries it, and neither key that stands.
-    let (invited, opens) = match kotton_wire::line::InviteCode::parse(&invite).expect("a relay's invite") {
-        kotton_wire::line::InviteCode::Relay { invited, opens, .. } => (invited, opens),
-        other => panic!("not a relay's invite: {other:?}"),
-    };
-    let mut frames = b.client.device_invite_stream("bob", 60, None).await.expect("bob's daemon answers");
-    match frames.recv().await {
-        Some(UserResponse::PairAdvertising { code, .. }) => {
-            match kotton_wire::line::InviteCode::parse(code.expose()).expect("a vault-style invite") {
-                kotton_wire::line::InviteCode::Vault { opens: carried, .. } => {
-                    assert_eq!(carried, Some(opens), "bob's invite does not carry the key that opens");
-                    assert_ne!(carried, Some(invited), "bob's invite carries the invited key, which stands");
-                }
-                other => panic!("not a vault-style invite: {other:?}"),
-            }
-        }
-        other => panic!("an invited person minted no invite carrying the key that opens: {other:?}"),
-    }
-    drop(frames);
-
-    // Carol stands there by its address alone, and holds no key.
+    // Carol is at the same relay by its address alone, and holds no key of it.
     let mut c = common::relay::env_on(&bx.relay_addr).await;
-    c.client.create_user("carol", TEST_PASSPHRASE).await.expect("carol");
+    let (carol_did, _) = c.client.create_user("carol", TEST_PASSPHRASE).await.expect("carol");
     assert_eq!(c.runtime.reachability().present_at_own_relay(), None, "carol holds no key at the relay");
     assert!(
         crate::vault::refused_by_the_rule(&crate::vault::a_push_at(&bx.relay_url, None).await),
-        "the relay refuses a stranger"
+        "the relay reads a key where one is read"
     );
 
     let (code_tx, code_rx) = oneshot::channel();
-    let (oa, (oc, ob)) = tokio::join!(issuer(&a.client, "alice", 90, true, code_tx), async {
+    let (oa, oc) = tokio::join!(issuer(&a.client, "alice", 90, true, code_tx), async {
         let code = code_rx.await.expect("alice produced a code");
-        let started = std::time::Instant::now();
-        let oc = joiner(&c.client, "carol", code.clone(), true).await;
-        // Refused at the relay's door, not waited out as nobody reserved yet.
-        assert!(started.elapsed() < std::time::Duration::from_secs(10), "carol's refusal was retried: {:?}", started.elapsed());
-        let ob = joiner(&b.client, "bob", code, true).await;
-        (oc, ob)
+        joiner_of(&c.client, "carol", "alice", code, true).await
     });
-    assert!(oc.failed.is_some() && oc.sas.is_none() && oc.paired.is_none(), "carol, holding no key, met alice");
-    let said = oc.failed.as_deref().unwrap_or_default();
-    assert!(
-        said.contains("refused") && said.contains("presented no key there") && said.contains("`relay set <invite>`"),
-        "carol is told what her device presented and which invite admits it there: {said}"
-    );
-    assert!(c.client.contact_list("carol").await.unwrap().is_empty(), "carol paired somebody");
-    assert_eq!((oa.failed, ob.failed), (None, None), "alice and bob, each holding a key the relay reads");
-    assert_eq!(oa.sas, ob.sas, "both screens showed the same six digits");
-    assert_eq!(oa.paired.as_ref().map(|p| p.0.as_str()), Some(bob_did.as_str()), "alice holds bob, and not carol");
-    assert_eq!(a.client.contact_list("alice").await.unwrap().len(), 1, "alice paired one person");
+    assert_eq!((oa.failed.as_deref(), oc.failed.as_deref()), (None, None), "the ceremony's door was not opened to a joiner with no key");
+    assert!(oa.sas.is_some() && oa.sas == oc.sas, "both screens showed the same six digits");
+    assert_eq!(oa.paired.as_ref().map(|p| p.0.as_str()), Some(carol_did.as_str()), "alice does not hold carol");
+    assert_eq!(oc.paired.as_ref().map(|p| p.0.as_str()), Some(alice_did.as_str()), "carol does not hold alice");
+    assert_eq!(c.runtime.reachability().present_at_own_relay(), None, "carol was handed a key of the relay's");
 }
 
 /// Someone who is not a contact cannot be messaged: there is no key, and no

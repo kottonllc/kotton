@@ -49,7 +49,7 @@ use crate::contact_pairing::{generate_code, normalize_code, rendezvous_in, Rende
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use kotton_net::extract_ed25519_pubkey_from_cert;
-use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
+use kotton_net::transport::{rendezvous_dial, rendezvous_probe, rendezvous_reserve};
 use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
 };
@@ -1153,21 +1153,18 @@ pub async fn relay_answers(relay_url: &str) -> Result<()> {
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     let rv = rendezvous_in(&hex::encode(seed), &PROBE_DOMAIN)?;
-    let reservation = tokio::time::timeout(
+    tokio::time::timeout(
         PROBE_TIMEOUT,
         // A relay being named holds no key of this device's yet, so the
         // probe presents none: a relay whose rule is narrowed refuses it, and
-        // that is its answer.
-        rendezvous_reserve(url, &rv.handle_key, None),
+        // that is its answer. The probe meets nobody, so it stands at a door
+        // not for strangers, and lets it go at once: holding it would be this
+        // device advertising a handle it will never meet anyone at.
+        rendezvous_probe(url, &rv.handle_key),
     )
     .await
     .map_err(|_| anyhow!("it did not answer within {}s", PROBE_TIMEOUT.as_secs()))?
-    .map_err(|e| anyhow!("{e}"))?;
-    // Dropped immediately: the probe is the reservation being *accepted*, and
-    // holding one open would be this device advertising a handle it will never
-    // meet anyone at.
-    drop(reservation);
-    Ok(())
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// Where an invite's ceremony meets, and the words that are its password: the
@@ -1217,24 +1214,17 @@ impl Invite {
     }
 
     /// The code a person is handed for this invite: the vault's `key`, the
-    /// words, this relay by `relay_key` with its list of addresses — the list
+    /// words, and this relay by `relay_key` with its list of addresses — the list
     /// of the one address its URL is, in the one writing (kotton-protocol, "An address says its
-    /// kind, and a key may have more than one") — and the
-    /// relay's `invited` admission key when the minting node holds one to hand
-    /// on — what the admitting device presents on the ceremony's dial, at a
-    /// relay whose rule refuses a stranger.
-    pub fn code_for(
-        &self,
-        key: [u8; 32],
-        relay_key: [u8; 32],
-        opens: Option<&kotton_net::rendezvous::AdmissionKey>,
-    ) -> Result<kotton_wire::line::InviteCode, String> {
+    /// kind, and a key may have more than one"). It carries no admission key: the
+    /// invite's door is a ceremony's door for strangers ([`reserve_invite`]),
+    /// which the relay opens to an open with no tag whatever its rule.
+    pub fn code_for(&self, key: [u8; 32], relay_key: [u8; 32]) -> Result<kotton_wire::line::InviteCode, String> {
         Ok(kotton_wire::line::InviteCode::Vault {
             key,
             words: self.code.clone(),
             relay_key,
             relay_addresses: kotton_wire::address::AddressList::of_relay_url(&self.relay_url)?,
-            opens: opens.map(kotton_net::rendezvous::AdmissionKey::to_bytes),
         })
     }
 }
@@ -1433,14 +1423,17 @@ impl<W, R> Transport<W, R> {
 
 /// Open the door an invite's words derive, `handle`, at the invite's relay, holding `relay_key`
 /// for it: the key the code names, which the caller has just proved there. The channel closes
-/// on any other key before anything is sent, so the open is sealed to the key held. A dial
-/// that finds nobody reserved is tried again within [`INVITE_DIAL_WINDOW`]; the relay's one
-/// refusal ends it at once.
+/// on any other key before anything is sent, so the open is sealed to the key held.
+///
+/// The invite's door is a ceremony's door for strangers ([`reserve_invite`]), so the open
+/// carries no tag and the admitting device presents no key of the relay's. A dial that finds
+/// no door is tried again within [`INVITE_DIAL_WINDOW`]: nobody holds that door, and not
+/// admitted, which a relay whose rule is narrowed answers an open with no tag where no door for
+/// strangers stands, as where none stands at all, alike.
 async fn dial_invite(
     invite: &Invite,
     relay_key: &[u8; 32],
     handle: &str,
-    admission: &crate::relay_keys::Presenting,
 ) -> Result<kotton_net::transport::RelayedByteStream> {
     // A key for this dial only: the relay learns a label that names nobody.
     let mut seed = [0u8; 32];
@@ -1448,7 +1441,7 @@ async fn dial_invite(
     let dial_key = SigningKey::from_bytes(&seed);
     let deadline = tokio::time::Instant::now() + INVITE_DIAL_WINDOW;
     loop {
-        let e = match rendezvous_dial(&invite.relay_url, Some(relay_key), &dial_key, handle, admission.key()).await {
+        let e = match rendezvous_dial(&invite.relay_url, Some(relay_key), &dial_key, handle).await {
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
@@ -1457,28 +1450,16 @@ async fn dial_invite(
         if let kotton_sys::net::TransportError::AnotherKey(_) = e {
             return Err(NotTheInvitedRelay { url: invite.relay_url.clone(), why: e.to_string() }.into());
         }
-        // The relay's one answer to every refusal: it will answer the same
-        // to the same key, so it is said now rather than waited out.
-        let refused = crate::relay_keys::RefusedAtTheRelay::of(
-            &e,
-            &invite.relay_url,
-            admission,
-            crate::relay_keys::FirstContact::VaultInvite,
-        );
-        match refused {
-            Some(refused) => return Err(refused.into()),
-            None if tokio::time::Instant::now() < deadline => {
-                tracing::debug!(error = %e, "admit by invite: the vault is not reserved yet; retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            None => {
-                return Err(anyhow!(
-                    "no vault is waiting on that invite at {} ({e}) — check the words, and that the \
-                     invite has not expired",
-                    invite.relay_url
-                ))
-            }
+        if tokio::time::Instant::now() < deadline {
+            tracing::debug!(error = %e, "admit by invite: the vault is not reserved yet; retrying");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
         }
+        return Err(anyhow!(
+            "no vault is waiting on that invite at {} ({e}) — check the words, and that the \
+             invite has not expired",
+            invite.relay_url
+        ));
     }
 }
 
@@ -1492,17 +1473,11 @@ async fn dial_invite(
 /// at the invite's URL must prove it before anything is dialled, or the
 /// admit is refused with [`NotTheInvitedRelay`].
 ///
-/// `admission` is the relay's key that opens, from the invite's code when it
-/// carries one, and it is presented on this ceremony's one dial and nowhere
-/// else: the admitting device is by definition a stranger at the relay, so
-/// under a narrowed rule the invite is what admits its open. It lets the
-/// device open and never stand.
-/// It is not kept: once admitted, the device is handed the relay's current key
-/// by the vault's answer to `NodeRelay`, as every tenant is. It comes with what
-/// it is ([`crate::relay_keys::Presenting`]): a relay that refuses it at its
-/// door ends the dial at once, as [`crate::relay_keys::RefusedAtTheRelay`]
-/// saying what was presented, and is not waited out as a vault between
-/// reservations — every other failure is, for [`INVITE_DIAL_WINDOW`].
+/// The admitting device presents no key of the relay's: the invite's door is a
+/// ceremony's door for strangers, which the relay opens to an open with no tag
+/// whatever its rule, and the device opens it as the stranger it is there
+/// ([`dial_invite`]). Once admitted, it is handed the relay's current key that
+/// opens by the vault's answer to `NodeRelay`, as every tenant is.
 ///
 /// `pinned` is the vault's key — from the invite's code, and when the person
 /// operates the vault, the key their operator credential pins too — and the
@@ -1518,7 +1493,6 @@ async fn dial_invite(
 pub async fn run_enroll_issuer_relayed(
     invite: &Invite,
     relay_key: [u8; 32],
-    admission: &crate::relay_keys::Presenting,
     issuer_identity_key: &SigningKey,
     issuer_op_key: &SigningKey,
     issuer_name: &str,
@@ -1539,7 +1513,7 @@ pub async fn run_enroll_issuer_relayed(
         .await
         .map_err(|e| NotTheInvitedRelay { url: invite.relay_url.clone(), why: e.to_string() })?;
     let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN)?;
-    let stream = dial_invite(invite, &relay_key, &rv.handle, admission).await?;
+    let stream = dial_invite(invite, &relay_key, &rv.handle).await?;
     let (read, write) = tokio::io::split(stream);
     issuer_over(
         Transport::relayed(write, read, &invite.code).pinned_to(pinned),
@@ -1587,7 +1561,9 @@ pub enum InviteNotReserved {
     Unreachable(String),
 }
 
-/// Reserve under the invite's handle at its relay, presenting `admission`.
+/// Reserve under the invite's handle at its relay, presenting `admission`, at a
+/// ceremony's door for strangers: the relay admits one open to it, with no tag
+/// whatever its rule, and the door ends.
 /// Made **before** the invite is handed to anyone: a relay whose rule refuses this node refuses the mint, and no code is handed
 /// out that its holder would be refused on. Bounded by
 /// [`INVITE_RESERVE_WITHIN`], so a relay that does not answer cannot hold the
@@ -3643,7 +3619,7 @@ mod relayed_tests {
         let invite = Invite::new(&url);
         let named = SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes();
         let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).unwrap();
-        let dialled = dial_invite(&invite, &named, &rv.handle, &crate::relay_keys::Presenting::handed(None)).await;
+        let dialled = dial_invite(&invite, &named, &rv.handle).await;
         let Err(e) = dialled else { panic!("a dial to a machine under another key joined") };
         assert!(
             e.downcast_ref::<crate::relay_keys::RefusedAtTheRelay>().is_none(),
@@ -3705,17 +3681,11 @@ mod relayed_tests {
         let inv = Invite::new("https://relay.example:7700/");
         assert_eq!(inv.relay_url, "https://relay.example:7700");
         assert_eq!(inv.code.split('-').count(), 3);
-        let code = inv.code_for([1; 32], [2; 32], None).unwrap();
+        let code = inv.code_for([1; 32], [2; 32]).unwrap();
         let text = code.to_text();
         assert!(text.starts_with("kotton-invite:vault:"), "{text}");
         let read = kotton_wire::line::InviteCode::parse(&text).unwrap();
-        assert_eq!(Invite::of(&read), Some(inv.clone()));
-        // The relay's key that opens, when the minting node may hand it on, rides
-        // in the code and reads back as it was handed.
-        let opens = kotton_net::rendezvous::AdmissionKey::from_bytes([4; 32]);
-        let carrying = kotton_wire::line::InviteCode::parse(&inv.code_for([1; 32], [2; 32], Some(&opens)).unwrap().to_text()).unwrap();
-        assert!(matches!(carrying, kotton_wire::line::InviteCode::Vault { opens: Some(k), .. } if k == [4; 32]), "{carrying:?}");
-        assert_eq!(Invite::of(&carrying), Some(inv));
+        assert_eq!(Invite::of(&read), Some(inv));
         let relay = kotton_wire::line::InviteCode::Relay {
             key: [2; 32],
             addresses: kotton_wire::address::AddressList::of_relay_url("https://relay.example:7700").unwrap(),
