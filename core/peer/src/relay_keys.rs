@@ -23,7 +23,7 @@
 //! - the operator's own desktop, which minted them and keeps them sealed
 //!   beside the operator credential (`kuserd`'s `agent::operator`);
 //! - another of the person's own devices, in its answer to `NodeRelay`
-//!   ([`RelayAdmission`] with an `offer`) — and only one the narrowest of the
+//!   ([`RelayAdmission`], with an `offer` or without one) — and only one the narrowest of the
 //!   person's rows for its key says is *full* ([`offers_from`]);
 //! - a vault, to its tenant, in its answer to `NodeRelay` (the key that opens,
 //!   no `offer`);
@@ -115,7 +115,7 @@ pub enum Presented {
     /// never presented.
     Nothing,
     /// The key another party's code handed for this one dial — a vault's
-    /// invite carries the relay's *invited* key.
+    /// invite carries the relay's key that opens.
     Handed,
     /// A key this device holds for the relay, of this tier.
     Held(Tier),
@@ -496,9 +496,11 @@ impl RelayKeyring {
     /// at all — not *mine*, not the offer, not even the key that opens in their
     /// place, and no key for a relayed dial to it — so it changes nothing this
     /// device presents or offers, whatever it held before. Its relay is still
-    /// learned, as from an answer with no key. An answer with no `offer` is held
-    /// as the key that opens from any posture: a vault hands its tenant that key
-    /// that way, and it never stands for this device.
+    /// learned, as from an answer with no key. From a full device of the
+    /// person's own, `present` is held as a key that stands, with an `offer` or
+    /// without one; any other answer's `present` is held as the key that opens,
+    /// which is how a vault hands its tenant that key, and it never stands for
+    /// this device.
     fn learn(
         &self,
         user: &str,
