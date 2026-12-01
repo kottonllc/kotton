@@ -40,10 +40,6 @@ pub struct RendezvousStatusInfo {
     /// nothing keeps it. Read as not held from an answer that does not say.
     #[serde(default)]
     pub key_held: bool,
-    /// ISO 8601 timestamp of the last successful push, if any.
-    pub last_push: Option<String>,
-    /// ISO 8601 timestamp of the last successful lookup, if any.
-    pub last_lookup: Option<String>,
     /// Whether the relay server was reachable on the most recent attempt.
     pub server_reachable: Option<bool>,
 }

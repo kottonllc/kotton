@@ -87,12 +87,6 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
          seals the device's copy under it; the request is not one a remote caller can send",
     ),
     (
-        "core/net/src/provider/transport/turn/client.rs",
-        "TurnClient",
-        "password",
-        "a TURN server's credential, which Kotton presents to that server",
-    ),
-    (
         "core/device/src/config/transport.rs",
         "HttpAuth",
         "password",

@@ -493,9 +493,6 @@ pub enum RemoteRequest {
         user_id: String,
         org_did: String,
     },
-    TurnSet {
-        url: Option<String>,
-    },
     VaultCapacity {
         user_id: String,
     },
@@ -649,7 +646,6 @@ impl From<RemoteRequest> for UserRequest {
             RemoteRequest::TrustAdd { user_id, org_did } => UserRequest::TrustAdd { user_id, org_did },
             RemoteRequest::TrustList { user_id } => UserRequest::TrustList { user_id },
             RemoteRequest::TrustRemove { user_id, org_did } => UserRequest::TrustRemove { user_id, org_did },
-            RemoteRequest::TurnSet { url } => UserRequest::TurnSet { url },
             RemoteRequest::VaultCapacity { user_id } => UserRequest::VaultCapacity { user_id },
             RemoteRequest::VerifyEventLog { user_id } => UserRequest::VerifyEventLog { user_id },
             RemoteRequest::VfsWatch { user_id, paths } => UserRequest::VfsWatch { user_id, paths },

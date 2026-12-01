@@ -188,7 +188,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "RendezvousSet",
             "RendezvousStatus",
             "ConfigStatus",
-            "TurnSet",
             "QuicGatewaySet",
             "QuicGatewayStatus",
             "GetAuthorizedClients",

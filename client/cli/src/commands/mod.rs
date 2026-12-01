@@ -340,7 +340,7 @@ pub enum Commands {
     /// Org identity management (new, show, list, grant, member)
     #[command(subcommand)]
     Org(OrgCommand),
-    /// Device configuration — relay, TURN, STUN
+    /// Device configuration — relay, inference
     #[command(subcommand)]
     Config(ConfigCommand),
     /// The models you have installed — add, ls, rm, use

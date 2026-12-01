@@ -265,8 +265,9 @@ impl FrostSigner for QuicFrostSigner {
 // bi-stream per call, `PeerChannel::request(bytes) -> bytes`, dispatched as a
 // `UserRequest` → `UserResponse` (the same channel file sync and record sync
 // ride). It is NOT a held-open stream, and reaching for a raw `quinn::Connection`
-// would bypass the NAT/TURN/relay channel abstraction. So distributed signing
-// over the daemon models the two FROST rounds as two independent requests:
+// would bypass the channel abstraction that reaches a node directly or through
+// its relay. So distributed signing over the daemon models the two FROST rounds
+// as two independent requests:
 //
 //   coordinator --Round1{session}-->            participant
 //               <--{id, commitment}--           (stashes nonces under `session`)

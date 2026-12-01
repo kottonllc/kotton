@@ -18,10 +18,8 @@
 pub mod connection;
 pub mod introduced;
 pub mod knocked;
-pub mod punch;
 pub mod tls;
 
-pub use punch::{simultaneous_punch, PunchError, PunchResult, PunchRole};
 pub use tls::{
     build_bootstrap_client_config, build_bootstrap_server_config,
     build_peer_client_config, build_peer_rustls_client_config, build_peer_rustls_server_config,
@@ -156,64 +154,6 @@ impl QuicTransport {
         config.transport_config(Arc::new(transport_config));
 
         Ok(config)
-    }
-
-    /// Bind a QUIC listener whose UDP socket is first **STUN-probed** against
-    /// `relay_stun`, so the returned reflexive address is the one peers will use to
-    /// reach this node (RFC-0024 / sprint 07 — the relay subsumes STUN).
-    ///
-    /// Unlike [`Transport::listen`] (which lets quinn bind its own socket and never
-    /// learns a reflexive address), this binds the socket, probes it, then hands the
-    /// **same** socket to quinn via `Endpoint::new` — the pattern proven in `punch`.
-    /// Returns the listener and the learned reflexive `SocketAddr`.
-    pub async fn listen_with_stun(
-        &self,
-        bind_addr: std::net::SocketAddr,
-        relay_stun: std::net::SocketAddr,
-    ) -> TransportResult<(Box<dyn Listener>, std::net::SocketAddr)> {
-        let server_config = self
-            .server_config
-            .as_ref()
-            .ok_or_else(|| {
-                TransportError::ConfigError("Server config required for listening".to_string())
-            })?
-            .clone();
-
-        // Bind the UDP socket and STUN-probe it against the relay's responder, so the
-        // reflexive address is for the *same* socket quinn will accept on.
-        let udp = tokio::net::UdpSocket::bind(bind_addr)
-            .await
-            .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        let reflexive = crate::stun::discover(&udp, relay_stun)
-            .await
-            .map_err(|e| TransportError::ConnectionFailed(format!("STUN discover: {e}")))?;
-
-        // Convert to a non-blocking std socket and build the endpoint from it.
-        let std_sock = udp
-            .into_std()
-            .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        std_sock
-            .set_nonblocking(true)
-            .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        let endpoint = Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_config.as_ref().clone()),
-            std_sock,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-
-        let actual_addr = endpoint
-            .local_addr()
-            .map_err(|e| TransportError::ConnectionFailed(format!("local_addr: {e}")))?;
-
-        Ok((
-            Box::new(QuicListenerImpl {
-                endpoint,
-                local_addr: Address::Quic(actual_addr),
-            }),
-            reflexive,
-        ))
     }
 }
 
@@ -544,81 +484,6 @@ mod tests {
 
         client_conn.close().await.unwrap();
         server_conn.close().await.unwrap();
-    }
-
-    /// Minimal STUN binding responder (IPv4) standing in for the relay's UDP
-    /// responder: echo the observed source in an XOR-MAPPED-ADDRESS attribute.
-    async fn run_test_stun_responder(sock: tokio::net::UdpSocket) {
-        const MAGIC: u32 = 0x2112_A442;
-        let mut buf = [0u8; 256];
-        loop {
-            let (n, src) = match sock.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            // Binding Request (0x0001), 20-byte header minimum.
-            if n < 20 || u16::from_be_bytes([buf[0], buf[1]]) != 0x0001 {
-                continue;
-            }
-            let (ip, port) = match src {
-                std::net::SocketAddr::V4(a) => (u32::from(*a.ip()), a.port()),
-                _ => continue,
-            };
-            let mut resp = Vec::with_capacity(32);
-            resp.extend_from_slice(&0x0101u16.to_be_bytes()); // Binding Response
-            resp.extend_from_slice(&12u16.to_be_bytes()); // attr header (4) + value (8)
-            resp.extend_from_slice(&MAGIC.to_be_bytes());
-            resp.extend_from_slice(&buf[8..20]); // transaction id
-            resp.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
-            resp.extend_from_slice(&8u16.to_be_bytes());
-            resp.push(0); // reserved
-            resp.push(0x01); // family IPv4
-            resp.extend_from_slice(&(port ^ ((MAGIC >> 16) as u16)).to_be_bytes());
-            resp.extend_from_slice(&(ip ^ MAGIC).to_be_bytes());
-            let _ = sock.send_to(&resp, src).await;
-        }
-    }
-
-    /// `listen_with_stun` probes the responder, learns its reflexive address, and
-    /// the resulting listener still accepts a paired connection (the accept path is
-    /// intact on the STUN-probed socket).
-    #[tokio::test]
-    async fn test_listen_with_stun_probes_and_accepts() {
-        init_crypto();
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
-
-        let stun_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let stun_addr = stun_sock.local_addr().unwrap();
-        tokio::spawn(run_test_stun_responder(stun_sock));
-
-        let key_server = SigningKey::generate(&mut OsRng);
-        let key_client = SigningKey::generate(&mut OsRng);
-        let server_allowlist =
-            Arc::new(RwLock::new(HashSet::from([VerifyingKey::from_bytes(&key_client.verifying_key().to_bytes()).unwrap()])));
-        let client_allowlist =
-            Arc::new(RwLock::new(HashSet::from([VerifyingKey::from_bytes(&key_server.verifying_key().to_bytes()).unwrap()])));
-
-        let server_transport = QuicTransport::new_peer(&key_server, server_allowlist).unwrap();
-        let client_transport = QuicTransport::new_peer(&key_client, client_allowlist).unwrap();
-
-        let (listener, reflexive) = server_transport
-            .listen_with_stun("127.0.0.1:0".parse().unwrap(), stun_addr)
-            .await
-            .unwrap();
-        // Localhost has no NAT, so the reflexive address is the bound socket itself.
-        assert_eq!(reflexive.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        assert_ne!(reflexive.port(), 0);
-
-        let bound_addr = listener.local_addr().clone();
-        let accept_handle = tokio::spawn(async move { listener.accept().await });
-
-        let client_conn = client_transport.connect(&bound_addr).await.unwrap();
-        let server_conn = accept_handle.await.unwrap().unwrap();
-        client_conn.send(b"hello via stun-probed listener").await.unwrap();
-        let msg = server_conn.receive().await.unwrap();
-        assert_eq!(msg, b"hello via stun-probed listener");
-        client_conn.close().await.unwrap();
     }
 
     /// A device NOT in the server's allowlist is rejected — connection unusable.

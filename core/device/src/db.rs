@@ -202,6 +202,36 @@ mod tests {
         assert_eq!(get(&agent, "relay_url").await.as_deref(), Some("https://old"));
     }
 
+    /// **The legacy `device_config` keeps no setting for a path the dial does not make**
+    /// (`migrations/0034_device_config_keeps_no_path_settings.sql`): rows left in agent.db
+    /// lose the TURN and STUN keys when it is migrated, and keep every other row, so a
+    /// first-contact move after it carries none of them.
+    #[tokio::test]
+    async fn the_machine_db_migration_drops_the_turn_and_stun_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.db");
+        {
+            let before = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+            sqlx::query("CREATE TABLE device_config (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
+                .execute(&before)
+                .await
+                .unwrap();
+            for (k, v) in [
+                ("turn_url", "turn:turn.example:3478"),
+                ("turn_username", "someone"),
+                ("turn_password", "a secret"),
+                ("stun_urls", "stun:stun.example:3478"),
+                ("relay_url", "http://relay.kept:7700"),
+            ] {
+                sqlx::query("INSERT INTO device_config (key, value) VALUES (?, ?)").bind(k).bind(v).execute(&before).await.unwrap();
+            }
+            before.close().await;
+        }
+        let pool = open_machine_db(&path).await.unwrap();
+        let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM device_config").fetch_all(&pool).await.unwrap();
+        assert_eq!(keys, ["relay_url"]);
+    }
+
     /// Empty everywhere is a clean no-op.
     #[tokio::test]
     async fn empty_source_is_a_no_op() {

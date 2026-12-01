@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 203
+# variants: 202
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -664,8 +664,6 @@ TrustList
 TrustRemove
     user_id: String
     org_did: String
-TurnSet
-    url: Option<String>
 UnlockWithPin
     user_id: String
     pin: crate::ipc::vault_request::SecretText

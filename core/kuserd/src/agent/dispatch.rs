@@ -1682,7 +1682,6 @@ async fn answer_request(
             handlers::device_config::relay_stand(runtime, device_db, users, &user_id, code.expose()).await
         }
         UserRequest::RendezvousStatus => handlers::device_config::coord_status(device_db).await,
-        UserRequest::TurnSet { url } => handlers::device_config::turn_set(device_db, url).await,
         UserRequest::InferenceSet { enabled } => {
             handlers::device_config::inference_set(device_db, enabled).await
         }

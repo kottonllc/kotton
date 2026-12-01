@@ -3,7 +3,7 @@
 //!
 //! Two authorities live apart: the user's fleet (pairing, nodes, mounts, sync
 //! rules), which is `peer`'s, and **the machine's own configuration** — the
-//! coordinator and TURN addresses, the QUIC gateway, the web shell and its
+//! relay it stands at, the QUIC gateway, the web shell and its
 //! credentials, device naming, and the status reporters — which is here.
 //!
 //! The code draws the line itself: every function here touches
@@ -155,15 +155,6 @@ pub(crate) async fn stand_here(
 pub(crate) async fn coord_status(device_db: &Arc<SqlitePool>) -> io::Result<UserResponse> {
     let info = kotton_device::config::ops::coord_status(device_db.as_ref()).await?;
     Ok(UserResponse::RendezvousStatus(info))
-}
-
-/// Set or clear the TURN relay URL stored in `device_config`.
-pub(crate) async fn turn_set(
-    device_db: &Arc<SqlitePool>,
-    url: Option<String>,
-) -> io::Result<UserResponse> {
-    kotton_device::config::ops::set_turn_url(device_db.as_ref(), url.as_deref()).await?;
-    Ok(UserResponse::TurnSet)
 }
 
 /// `device_config` key holding the one network the local door is kept open on — the

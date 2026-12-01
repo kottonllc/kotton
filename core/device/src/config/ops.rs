@@ -28,10 +28,6 @@ use super::db as device_config_db;
 
 /// The `device_config` key holding the coordinator URL.
 const RELAY_URL_KEY: &str = "relay_url";
-/// The `device_config` key holding the TURN relay URL.
-const TURN_URL_KEY: &str = "turn_url";
-/// The `device_config` key holding comma-separated STUN URLs.
-const STUN_URLS_KEY: &str = "stun_urls";
 /// The `device_config` key holding this machine's human name.
 const DEVICE_NAME_KEY: &str = "device-name";
 /// The `device_config` key that decides whether this machine runs a model.
@@ -276,11 +272,9 @@ pub async fn relay_url(db: &SqlitePool) -> io::Result<Option<String>> {
 
 /// This machine's coordinator configuration.
 ///
-/// `last_push`, `last_lookup` and `server_reachable` are always `None`: a relay keeps no
-/// address for a label and answers none, so nothing pushes or looks up, and nothing reads
-/// whether the relay answers here. Stated
-/// rather than left to be discovered: a status field that is structurally unset reads
-/// like a bug when it is a gap.
+/// `server_reachable` is always `None`: nothing here reads whether the relay answers.
+/// Stated rather than left to be discovered: a status field that is structurally unset
+/// reads like a bug when it is a gap.
 pub async fn coord_status(db: &SqlitePool) -> io::Result<RendezvousStatusInfo> {
     let url = relay_url(db).await?;
     let nat = kotton_peer::nat::NatNetworkConfig {
@@ -293,15 +287,8 @@ pub async fn coord_status(db: &SqlitePool) -> io::Result<RendezvousStatusInfo> {
         addresses: nat.relay_list().and_then(|l| l.texts().ok()).unwrap_or_default(),
         key_held,
         url,
-        last_push: None,
-        last_lookup: None,
         server_reachable: None,
     })
-}
-
-/// Set or clear the TURN relay URL.
-pub async fn set_turn_url(db: &SqlitePool, url: Option<&str>) -> io::Result<()> {
-    device_config_db::set_key(db, TURN_URL_KEY, url).await
 }
 
 /// Turn this machine's inference runtime on or off.
@@ -335,8 +322,6 @@ pub async fn inference(db: &SqlitePool) -> io::Result<bool> {
 /// Every device-level config key, with what it enables and how to set it.
 pub async fn config_items(db: &SqlitePool) -> io::Result<Vec<ConfigItem>> {
     let relay_url = relay_url(db).await?;
-    let turn_url = device_config_db::get_key(db, TURN_URL_KEY).await?;
-    let stun_urls = device_config_db::get_key(db, STUN_URLS_KEY).await?;
     let inference = device_config_db::get_key(db, INFERENCE_ENABLED_KEY).await?;
 
     Ok(vec![
@@ -346,20 +331,6 @@ pub async fn config_items(db: &SqlitePool) -> io::Result<Vec<ConfigItem>> {
             key: RELAY_URL_KEY.to_string(),
             capability: "the relay this device stands at: its doors and circuits".to_string(),
             command: "kotton config relay set <url>".to_string(),
-        },
-        ConfigItem {
-            configured: turn_url.is_some(),
-            value: turn_url,
-            key: TURN_URL_KEY.to_string(),
-            capability: "TURN relay for NAT traversal when QUIC direct fails".to_string(),
-            command: "kotton node turn set <url>".to_string(),
-        },
-        ConfigItem {
-            configured: stun_urls.is_some(),
-            value: stun_urls,
-            key: STUN_URLS_KEY.to_string(),
-            capability: "STUN address discovery for peer-to-peer connections".to_string(),
-            command: "kotton node stun set <url>[,<url>...]".to_string(),
         },
         ConfigItem {
             configured: inference.is_some(),
@@ -638,5 +609,41 @@ mod spawn_env_tests {
         assert!(env.contains(&("KHTTPD_BIND", "127.0.0.1".to_string())));
         assert!(env.contains(&("KHTTPD_ALLOW", "10.0.0.0/8".to_string())));
         assert!(env.contains(&("KHTTPD_STATIC_DIR", "/srv/shell".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod config_status_tests {
+    use super::*;
+
+    /// **`config status` lists no row that nothing reads.** Each row it lists is a key the
+    /// device acts on, read here through the reader the product itself calls: the relay's URL
+    /// through `load_nat_config`, which the dial reads, and inference through `inference`,
+    /// which `kuserd` reads at boot. A value written to the row's key is what that reader
+    /// then returns. A row without a reader here is a setting that changes nothing, and it
+    /// fails by name.
+    #[tokio::test]
+    async fn config_status_lists_no_row_nothing_reads() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE device_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let items = config_items(&db).await.unwrap();
+        assert!(!items.is_empty(), "config status lists nothing");
+        for item in &items {
+            match item.key.as_str() {
+                RELAY_URL_KEY => {
+                    device_config_db::set_key(&db, RELAY_URL_KEY, Some("http://relay.read:7700")).await.unwrap();
+                    let nat = device_config_db::load_nat_config(&db).await.unwrap();
+                    assert_eq!(nat.relay_url, "http://relay.read:7700", "the dial does not read `{}`", item.key);
+                }
+                INFERENCE_ENABLED_KEY => {
+                    set_inference(&db, true).await.unwrap();
+                    assert!(inference(&db).await.unwrap(), "boot does not read `{}`", item.key);
+                }
+                other => panic!("config status lists `{other}`, which nothing reads"),
+            }
+        }
     }
 }
