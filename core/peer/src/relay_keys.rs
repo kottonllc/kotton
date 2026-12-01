@@ -84,7 +84,8 @@ pub struct RelayKeys {
 
 /// What a device presented at a relay, by kind and never by key: what it can
 /// say of a refusal there from its own knowledge, since the relay answers every
-/// refusal with one `403` and says nothing more ([`RefusedAtTheRelay`]).
+/// refusal with one answer in its channel, not admitted, and says nothing more
+/// ([`RefusedAtTheRelay`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presented {
     /// No key: none of this device's own was chosen for the address dialled,
@@ -150,16 +151,18 @@ pub enum FirstContact {
     SpokenCode,
 }
 
-/// A relay refused, at its door, what this device presented on a first-contact
-/// dial or reservation: the `403` it answers every refusal with. Typed, so the
-/// dial that met it stops at once instead of waiting for the other side, and
-/// the person is told from this device's own knowledge what it presented there
-/// and which invite admits it.
+/// A relay refused what this device presented on a first-contact dial or
+/// reservation: not admitted, the one answer it gives every refusal, inside its
+/// channel. Typed, so the dial that met it stops at once instead of waiting for
+/// the other side, and the person is told from this device's own knowledge what
+/// it presented there and which invite admits it.
 ///
-/// It says the relay *refused*, never what the relay's rule is: the answer is
-/// an unsigned HTTP status that a proxy in front of the relay, or anything on
-/// the path, could give as well, as decision 0006 reads a relay's `403` for
-/// forget.
+/// It says the relay *refused*, never what the relay's rule is: not admitted
+/// carries no reason. Where the device holds the relay's key, the answer came
+/// in a channel that proved that key; a channel that delivers another key is
+/// not that relay, and nothing it does is read as a refusal
+/// (`TransportError::AnotherKey`). Where it holds none, a joiner at first
+/// contact, the answer is that of whatever completed the channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedAtTheRelay {
     /// The relay's address, as it was dialled.
@@ -171,10 +174,11 @@ pub struct RefusedAtTheRelay {
 }
 
 impl RefusedAtTheRelay {
-    /// `e` as a refusal at the door of the relay at `url`, if it is one: the
-    /// variant a `403` at the WebSocket upgrade comes back as
+    /// `e` as a refusal by the relay at `url`, if it is one: the variant not
+    /// admitted, answered inside the relay's channel, comes back as
     /// (`kotton_net::transport::rendezvous_dial` and `rendezvous_reserve`), and
-    /// no other. Every other failure is not a refusal, and is `None`.
+    /// no other. Every other failure, a channel under another key and an upgrade
+    /// answered with any status among them, is not a refusal, and is `None`.
     pub fn of(
         e: &kotton_sys::net::TransportError,
         url: &str,
@@ -1100,22 +1104,26 @@ pub(crate) mod tests {
         assert_eq!(Presenting::held(invitee.presented_at(&[9u8; 32])).what(), Presented::Nothing, "a relay held nothing for");
     }
 
-    /// **Only the relay's refusal at its door is a refusal**
-    /// ([`RefusedAtTheRelay::of`]): the variant a `403` at the upgrade comes
-    /// back as. A relay not reached, or one that closed the socket, is not —
-    /// those are the other side not there yet, and a dial waits for it.
+    /// **Only the relay's refusal in its channel is a refusal**
+    /// ([`RefusedAtTheRelay::of`]): the variant not admitted comes back as. A
+    /// relay not reached, an upgrade answered with a status, or one that closed
+    /// the socket, is not — those are the other side not there yet, and a dial
+    /// waits for it; nor is a channel under another key than the one held,
+    /// which is not that relay.
     #[test]
     fn only_a_refusal_at_the_relays_door_is_read_as_one() {
         use kotton_sys::net::TransportError;
         let presenting = Presenting::handed(None);
-        let refused = TransportError::AuthenticationFailed("the relay refused: HTTP error: 403 Forbidden".into());
+        let refused = TransportError::AuthenticationFailed("the relay refused: not admitted by this relay's rule".into());
         assert_eq!(
             RefusedAtTheRelay::of(&refused, "http://r", &presenting, FirstContact::SpokenCode),
             Some(RefusedAtTheRelay { url: "http://r".into(), presented: Presented::Nothing, meeting: FirstContact::SpokenCode })
         );
         for other in [
             TransportError::ConnectionFailed("HTTP error: 404 Not Found".into()),
+            TransportError::ConnectionFailed("HTTP error: 403 Forbidden".into()),
             TransportError::ConnectionFailed("Connection refused (os error 111)".into()),
+            TransportError::AnotherKey("the machine at this relay's address does not hold the relay's key".into()),
             TransportError::ListenerClosed,
         ] {
             assert_eq!(RefusedAtTheRelay::of(&other, "http://r", &presenting, FirstContact::VaultInvite), None, "{other}");

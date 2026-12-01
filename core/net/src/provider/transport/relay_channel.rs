@@ -61,7 +61,9 @@
 //!
 //! **What is said.** Not admitted is [`TransportError::AuthenticationFailed`], the one refusal
 //! a relay gives whatever the caller lacked; a relay that did not answer, nobody holds that
-//! door, full, and every other end are [`TransportError::ConnectionFailed`].
+//! door, full, and every other end are [`TransportError::ConnectionFailed`]. A channel that
+//! delivers another key than the one held is [`TransportError::AnotherKey`]: that machine is not
+//! the relay held, so nothing it says is the relay's, and it is never read as a refusal.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use kotton_handshake::relay::{version_answered, Caller, CallerChannel, VersionAnswered, VERSION};
@@ -186,7 +188,7 @@ where
         Err(named) => return Ok(Flight::Version(named)),
     };
     let channel = caller.read_second(&body).map_err(|e| match e {
-        Closed::AnotherKey => TransportError::AuthenticationFailed(
+        Closed::AnotherKey => TransportError::AnotherKey(
             "the machine at this relay's address does not hold the relay's key".into(),
         ),
         Closed::EarlierVersion => TransportError::ConnectionFailed(

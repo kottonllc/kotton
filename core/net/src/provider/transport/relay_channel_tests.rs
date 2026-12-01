@@ -107,7 +107,7 @@ async fn a_caller_that_holds_a_key_closes_on_another_and_says_so() {
     let (_, _, other) = relay_key(0x23);
     let (connect, _) = connections(speaking(x.clone(), Answer::Stands));
     let e = open_with(connect, Some(&other)).await.err().expect("another key");
-    assert!(matches!(e, TransportError::AuthenticationFailed(_)), "{e}");
+    assert!(matches!(e, TransportError::AnotherKey(_)), "another key was said as {e}");
     let (connect, _) = connections(speaking(x, Answer::Stands));
     let opened = open_with(connect, Some(&public)).await.expect("the key held");
     assert_eq!(opened.relay_key(), &public);

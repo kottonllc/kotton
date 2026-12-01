@@ -790,7 +790,7 @@ async fn hold_reservation(
                 }
                 live.write().unwrap().remove(&slot);
             }
-            Err(e) => tracing::warn!(error = %e, "relay reservation refused; retrying"),
+            Err(e) => tracing::warn!(error = %e, "relay reservation not held; retrying"),
         }
         tokio::time::sleep(RELAY_RECONNECT_INTERVAL).await;
     }

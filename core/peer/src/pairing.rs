@@ -1240,8 +1240,9 @@ impl Invite {
 }
 
 /// The relay an invite meets at proved another key than its code names, or
-/// none: refused before the dial, so nothing — not the handle the words
-/// derive, not a byte of the ceremony — reached it.
+/// none, before the dial; or the dial's channel delivered another key than the
+/// code names. Either way nothing — not the handle the words derive, not an
+/// open, not a byte of the ceremony — reached it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotTheInvitedRelay {
     /// Where it was asked.
@@ -1451,6 +1452,11 @@ async fn dial_invite(
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
+        // A channel under another key than the one the code names is not the invited relay,
+        // and nothing was asked of it: said as a relay that proves another key is.
+        if let kotton_sys::net::TransportError::AnotherKey(_) = e {
+            return Err(NotTheInvitedRelay { url: invite.relay_url.clone(), why: e.to_string() }.into());
+        }
         // The relay's one answer to every refusal: it will answer the same
         // to the same key, so it is said now rather than waited out.
         let refused = crate::relay_keys::RefusedAtTheRelay::of(
@@ -3627,7 +3633,8 @@ mod relayed_tests {
     /// **An invite's dial is sealed to the key the code names, and to no other.** The issuer
     /// holds the relay's key it has just proved, so a machine at the relay's address that
     /// completes the channel under another key is sent no open: the channel closes on the key
-    /// it delivered before any ask.
+    /// it delivered before any ask. That machine is not the invited relay, and what it did is
+    /// no relay's refusal: the invite ends as [`NotTheInvitedRelay`].
     #[tokio::test]
     async fn an_invite_dial_sends_no_open_to_a_relay_that_completes_its_channel_under_another_key() {
         let (url, _, asked) =
@@ -3636,7 +3643,16 @@ mod relayed_tests {
         let named = SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes();
         let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).unwrap();
         let dialled = dial_invite(&invite, &named, &rv.handle, &crate::relay_keys::Presenting::handed(None)).await;
-        assert!(dialled.is_err(), "a dial to a machine under another key joined");
+        let Err(e) = dialled else { panic!("a dial to a machine under another key joined") };
+        assert!(
+            e.downcast_ref::<crate::relay_keys::RefusedAtTheRelay>().is_none(),
+            "a channel under another key was said as the relay's refusal: {e}"
+        );
+        assert_eq!(
+            e.downcast_ref::<NotTheInvitedRelay>().map(|n| n.url.as_str()),
+            Some(url.as_str()),
+            "a channel under another key was not said as not the invited relay: {e}"
+        );
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "that machine was sent an open");
     }
 
