@@ -224,8 +224,8 @@ current() {
 # The line of the settings that address goes into, and as what. The vault's is
 # KOTTON_PUBLIC_ADDR, the address itself. The relay's is KOTTON_RELAY_ADVERTISE, the
 # URL it is reached at on the port it binds (KOTTON_RELAY_BIND; the port table's 7700/tcp,
-# infra/README.md, when that names none): what it signs at GET /identity and the hint its
-# line carries, so the line `create` prints names where the relay is
+# infra/README.md, when that names none): the hint its line carries (the relay signs
+# nothing; its key keys its channel), so the line `create` prints names where the relay is
 # (TASK-the-installer-tells-the-relay-the-address-it-announces).
 case "$name" in
     vault) addr_var=KOTTON_PUBLIC_ADDR ;;

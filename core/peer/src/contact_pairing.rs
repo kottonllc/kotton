@@ -316,11 +316,17 @@ fn verify_identity(transcript: &[u8], r: &ContactIdentityRecord) -> Result<Paire
 /// The issuer's half: reserve under the code's handle at `relay_url`, wait up
 /// to `ttl` for the joiner, run the ceremony, and return who arrived.
 ///
+/// `held` is the key this device holds for that relay (Ed25519, from its line), or none where
+/// it holds the relay by its address alone: the door's channel is held to it, and a machine at
+/// the address that completes no channel under it reads no stand.
+///
 /// `admission` is what this device presents at the relay it stands at, with
 /// what it is: a relay that refuses the reservation at its door is said as
 /// [`RefusedAtTheRelay`], what was presented and which invite admits it.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_issuer(
     relay_url: &str,
+    held: Option<&[u8; 32]>,
     code: &str,
     ours: &ContactIdentity,
     identity_key: &SigningKey,
@@ -330,7 +336,7 @@ pub async fn run_issuer(
 ) -> Result<PairedContact> {
     let code = normalize_code(code);
     let rv = rendezvous_for(&code)?;
-    let reservation = rendezvous_reserve(relay_url, &rv.handle_key, admission.key())
+    let reservation = rendezvous_reserve(relay_url, held, &rv.handle_key, admission.key())
         .await
         .map_err(|e| match RefusedAtTheRelay::of(&e, relay_url, admission, FirstContact::SpokenCode) {
             Some(refused) => anyhow::Error::new(refused),
@@ -384,7 +390,9 @@ where
 
 /// The joiner's half: open the ceremony's door, the code's handle, at
 /// `relay_url` as a one-time key, presenting no key of the relay's, run the
-/// ceremony, and return who was waiting.
+/// ceremony, and return who was waiting. `held` is the key this device holds for that relay, or
+/// none, as [`run_issuer`] takes it: the open is sealed to it, and the channel closes on any
+/// other.
 ///
 /// A dial that finds no door is tried again for [`JOIN_DIAL_WINDOW`], since the
 /// issuer may still be reserving: nobody holds that door, and not admitted,
@@ -393,6 +401,7 @@ where
 /// standing*), alike.
 pub async fn run_joiner(
     relay_url: &str,
+    held: Option<&[u8; 32]>,
     code: &str,
     ours: &ContactIdentity,
     identity_key: &SigningKey,
@@ -400,21 +409,27 @@ pub async fn run_joiner(
 ) -> Result<PairedContact> {
     let code = normalize_code(code);
     let rv = rendezvous_for(&code)?;
-    let stream = open_the_ceremonys_door(relay_url, &rv.handle, JOIN_DIAL_WINDOW).await?;
+    let stream = open_the_ceremonys_door(relay_url, held, &rv.handle, JOIN_DIAL_WINDOW).await?;
     let (read, write) = tokio::io::split(stream);
     joiner_half(write, read, rv.sid, &code, ours, identity_key, confirmer).await
 }
 
 /// Open the ceremony's door `handle` at `relay_url` as a key made for this dial
-/// alone, with no tag, trying again within `window` while no door stands there.
-async fn open_the_ceremonys_door(relay_url: &str, handle: &str, window: Duration) -> Result<RelayedByteStream> {
+/// alone, with no tag, holding `held` for the relay where the device holds its key, trying
+/// again within `window` while no door stands there.
+async fn open_the_ceremonys_door(
+    relay_url: &str,
+    held: Option<&[u8; 32]>,
+    handle: &str,
+    window: Duration,
+) -> Result<RelayedByteStream> {
     // A key for this dial only: the relay learns a label that names nobody.
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let dial_key = SigningKey::from_bytes(&seed);
     let deadline = tokio::time::Instant::now() + window;
     loop {
-        let e = match rendezvous_dial(relay_url, None, &dial_key, handle).await {
+        let e = match rendezvous_dial(relay_url, held, &dial_key, handle).await {
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
@@ -818,7 +833,7 @@ mod tests {
     async fn a_joiner_waits_out_not_admitted_as_a_ceremonys_door_not_yet_standing() {
         let (relay, asked) = a_relay_that_refuses_after(2).await;
         let rv = rendezvous_for("ripple canyon ember").unwrap();
-        let Err(err) = open_the_ceremonys_door(&relay, &rv.handle, Duration::from_secs(3)).await else {
+        let Err(err) = open_the_ceremonys_door(&relay, None, &rv.handle, Duration::from_secs(3)).await else {
             panic!("a door that never stood was opened")
         };
         assert!(err.downcast_ref::<RefusedAtTheRelay>().is_none(), "not admitted was said as a refusal of what was presented");
@@ -836,7 +851,7 @@ mod tests {
         let (relay, _) = a_relay_that_refuses_after(0).await;
         let (alice, ka) = identity("alice");
         let presenting = Presenting::held(Some((kotton_net::rendezvous::AdmissionKey::generate(), crate::relay_keys::Tier::Invited)));
-        let err = run_issuer(&relay, "ripple canyon ember", &alice, &ka, &No, Duration::from_secs(5), &presenting)
+        let err = run_issuer(&relay, None, "ripple canyon ember", &alice, &ka, &No, Duration::from_secs(5), &presenting)
             .await
             .expect_err("a reservation the relay refused was held");
         let refused = err.downcast_ref::<RefusedAtTheRelay>().expect("the refusal is typed");

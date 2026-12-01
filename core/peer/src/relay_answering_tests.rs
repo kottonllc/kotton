@@ -26,9 +26,24 @@ async fn frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
 pub(crate) async fn answering(
     answer: impl Fn(usize, u8) -> Answer + Send + Sync + 'static,
 ) -> (String, x25519_dalek::PublicKey, Arc<AtomicUsize>) {
+    answering_with(x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng), answer).await
+}
+
+/// [`answering`], under the Montgomery form of the Ed25519 key `sk`: the relay a line naming
+/// `sk`'s public key names.
+pub(crate) async fn answering_under(
+    sk: &ed25519_dalek::SigningKey,
+    answer: impl Fn(usize, u8) -> Answer + Send + Sync + 'static,
+) -> (String, x25519_dalek::PublicKey, Arc<AtomicUsize>) {
+    answering_with(kotton_crypto::x25519::ed25519_priv_to_x25519(sk), answer).await
+}
+
+async fn answering_with(
+    key: x25519_dalek::StaticSecret,
+    answer: impl Fn(usize, u8) -> Answer + Send + Sync + 'static,
+) -> (String, x25519_dalek::PublicKey, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let key = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
     let public = x25519_dalek::PublicKey::from(&key);
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);

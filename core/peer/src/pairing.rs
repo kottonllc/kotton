@@ -1505,19 +1505,22 @@ pub enum InviteNotReserved {
 
 /// Reserve under the invite's handle at its relay, presenting `admission`, at a
 /// ceremony's door for strangers: the relay admits one open to it, with no tag
-/// whatever its rule, and the door ends.
+/// whatever its rule, and the door ends. The stand is made in a channel held to
+/// `relay_key`, the key the code names: a machine at the relay's address that
+/// completes no channel under it reads no stand, and the mint is refused.
 /// Made **before** the invite is handed to anyone: a relay whose rule refuses this node refuses the mint, and no code is handed
 /// out that its holder would be refused on. Bounded by
 /// [`INVITE_RESERVE_WITHIN`], so a relay that does not answer cannot hold the
 /// request that asked for the invite.
 pub async fn reserve_invite(
     invite: &Invite,
+    relay_key: &[u8; 32],
     admission: Option<&kotton_net::rendezvous::AdmissionKey>,
 ) -> std::result::Result<ReservedInvite, InviteNotReserved> {
     let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).map_err(|e| InviteNotReserved::Unreachable(e.to_string()))?;
     match tokio::time::timeout(
         INVITE_RESERVE_WITHIN,
-        rendezvous_reserve(&invite.relay_url, &rv.handle_key, admission),
+        rendezvous_reserve(&invite.relay_url, Some(relay_key), &rv.handle_key, admission),
     )
     .await
     {
@@ -3582,9 +3585,12 @@ mod relayed_tests {
     /// within [`INVITE_RESERVE_WITHIN`] and not held open past it.
     #[tokio::test]
     async fn a_relay_that_refuses_an_invite_is_told_apart_from_one_that_does_not_answer() {
-        // Refuses every ask in its channel, as the relay's rule refuses one.
+        // Refuses every ask in its channel, as the relay's rule refuses one, under the key the
+        // code names.
+        let relay = SigningKey::from_bytes(&[0x5b; 32]);
+        let key = relay.verifying_key().to_bytes();
         let (refusing, _, _) =
-            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::NotAdmitted).await;
+            crate::relay_answering_tests::answering_under(&relay, |_, _| kotton_wire::relay::Answer::NotAdmitted).await;
         // Takes the connection and says nothing.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_at = silent.local_addr().unwrap();
@@ -3599,19 +3605,44 @@ mod relayed_tests {
 
         let at = |addr: std::net::SocketAddr| Invite::new(&format!("http://{addr}"));
         assert!(
-            matches!(reserve_invite(&Invite::new(&refusing), None).await, Err(InviteNotReserved::Refused(_))),
+            matches!(reserve_invite(&Invite::new(&refusing), &key, None).await, Err(InviteNotReserved::Refused(_))),
             "not admitted, in the relay's channel, is its refusal"
         );
         assert!(
-            matches!(reserve_invite(&at(gone_at), None).await, Err(InviteNotReserved::Unreachable(_))),
+            matches!(reserve_invite(&at(gone_at), &key, None).await, Err(InviteNotReserved::Unreachable(_))),
             "nothing listening is not a refusal"
         );
         let started = tokio::time::Instant::now();
         assert!(
-            matches!(reserve_invite(&at(silent_at), None).await, Err(InviteNotReserved::Unreachable(_))),
+            matches!(reserve_invite(&at(silent_at), &key, None).await, Err(InviteNotReserved::Unreachable(_))),
             "a relay that never answers is not a refusal"
         );
         assert!(started.elapsed() < INVITE_RESERVE_WITHIN + Duration::from_secs(5), "the reservation was not bounded");
+    }
+
+    /// **A code's door stands in a channel held to the key the code names.** The minting node
+    /// holds its relay's key from the relay's line and writes it into the code, so the invite's
+    /// stand is made at a relay whose key is on record: where another key completes the channel
+    /// at the relay's address, the mint is refused and that machine has read no stand; where the
+    /// relay itself completes it, the mint goes on.
+    #[tokio::test]
+    async fn an_invites_door_stands_only_in_a_channel_under_the_key_the_code_names() {
+        let relay = SigningKey::from_bytes(&[0x5c; 32]);
+        let named = relay.verifying_key().to_bytes();
+
+        // Another key completes the channel at the address: no stand is read, and the mint is
+        // refused, as not reached and never as the relay's refusal.
+        let (elsewhere, _, asked) =
+            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::Stands).await;
+        let refused = reserve_invite(&Invite::new(&elsewhere), &named, None).await;
+        assert!(matches!(refused, Err(InviteNotReserved::Unreachable(_))), "{:?}", refused.err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "that machine read a stand");
+
+        // The relay itself: the stand is read, and the mint goes on.
+        let (itself, _, asked) =
+            crate::relay_answering_tests::answering_under(&relay, |_, _| kotton_wire::relay::Answer::Stands).await;
+        assert!(reserve_invite(&Invite::new(&itself), &named, None).await.is_ok(), "the relay itself refused the mint");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the relay read the one stand");
     }
 
     /// **An invite is handed over as its code, and the ceremony reads back

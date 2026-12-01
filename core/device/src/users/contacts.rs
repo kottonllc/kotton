@@ -153,6 +153,9 @@ async fn run(
     // The ceremony meets at this node's relay; the note is what the other
     // side's card keeps.
     let relay_url = relay_url_of(&runtime)?;
+    // The key this device holds for that relay, from its line, or none where it holds the relay
+    // by its address alone: the ceremony's channel at the relay is held to it.
+    let relay_key = kotton_peer::relay_keys::relay_id(runtime.reachability().nat().relay_key.as_deref());
     // The key this device presents at its own relay, if it holds one, and
     // what it is — said when the relay refuses it.
     let admission = runtime.reachability().presenting_at_own_relay();
@@ -185,6 +188,7 @@ async fn run(
                         ceiling,
                         contact_pairing::run_issuer(
                             &relay_url,
+                            relay_key.as_ref(),
                             &code,
                             &ours,
                             &key,
@@ -198,7 +202,7 @@ async fn run(
                 Side::Join => {
                     tokio::time::timeout(
                         ceiling,
-                        contact_pairing::run_joiner(&relay_url, &code, &ours, &key, &confirmer),
+                        contact_pairing::run_joiner(&relay_url, relay_key.as_ref(), &code, &ours, &key, &confirmer),
                     )
                     .await
                 }

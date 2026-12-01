@@ -333,7 +333,11 @@ async fn enroll_then_threshold_sign_over_relay() {
     // at construction, so setting it around these two spoke to every daemon any
     // other test was building in the same window
     // (`TASK-a-process-global-relay-url-is-shared-by-tests-that-run-in-parallel`).
-    let relay = kotton_device::config::db::RelayChoice::At(format!("http://{relay_addr}"));
+    // Named by its line, as a person adds a relay: each channel there is held to that key.
+    let relay = kotton_device::config::db::RelayChoice::Line(
+        format!("http://{relay_addr}"),
+        crate::common::relay::key_in_its_line(&relay_addr).await,
+    );
 
     let base_e = tempfile::tempdir().expect("base_e");
     let ipc_e = unique_ipc();

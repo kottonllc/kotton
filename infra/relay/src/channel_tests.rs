@@ -758,13 +758,15 @@ async fn no_route_a_circuit_is_made_on_reads_a_label_a_signature_or_a_tag_from_a
 /// an open whose seal does not open, one whose signature does not verify, and one whose tag the
 /// rule does not read are each not admitted, in the one form, and each cost the relay the same
 /// work: one unseal, one signature checked, and the rule's tag read under every key it holds.
-/// An open with no tag is read under every key too, and a caller's label that is no key is
-/// checked as any label is. Counted at the relay's own verifier (`admitted_open`), so the case
+/// An open with no tag is read under every key too, and a caller's label the tree's rule refuses
+/// (one the library decodes among them) is checked as any label is. Signatures are counted where
+/// the verification is made under a key the rule took (`auth::check`), and each refused open's
+/// signature is in its form, so each count is a verification that reaches the equation; the case
 /// holds what the relay does and not how long a machine takes to do it.
 #[tokio::test]
 async fn an_opens_three_refusals_are_one_form_and_one_work() {
     use crate::admission::{Tier, TAGS_READ};
-    use crate::auth::CHECKED;
+    use crate::auth::VERIFIED as CHECKED;
     let k = |b: u8| Tier { epoch: 1, current: Some([b; 32]), previous: Some([b ^ 0xff; 32]) };
     let rule = RuleState { rule: AdmissionRule::PeopleIInvite, mine: k(0x71), invited: k(0x72), opens: k(0x73), last_set: 0 };
     let (_, state) = serve_under(rule).await;
@@ -793,9 +795,10 @@ async fn an_opens_three_refusals_are_one_form_and_one_work() {
         ask[last] ^= 1;
         ask
     });
+    // A bit of `S` changed, so `R` stays a point and `S` stays reduced: the equation refuses it.
     let signature_refused = work(&|ch| {
         let mut open = open_over(ch, &caller, &door, Some(&[0x72; 32]));
-        open.signature[0] ^= 1;
+        open.signature[32] ^= 1;
         sealed_ask(ch, &open)
     });
     let tag_refused = work(&|ch| sealed_ask(ch, &open_over(ch, &caller, &door, Some(&[0x99; 32]))));
@@ -804,13 +807,21 @@ async fn an_opens_three_refusals_are_one_form_and_one_work() {
         open.caller = [0xff; 32];
         sealed_ask(ch, &open)
     });
-    let refusals = [seal_refused, signature_refused, tag_refused, no_key_label];
+    // A label the library decodes and the tree's rule refuses: a point of mixed order.
+    let refused_by_the_rule = work(&|ch| {
+        let mut open = open_over(ch, &caller, &door, Some(&[0x72; 32]));
+        open.caller = kotton_ed25519::refused::mixed_order_key();
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&open.caller).is_ok(), "the library decodes it");
+        sealed_ask(ch, &open)
+    });
+    let refusals = [seal_refused, signature_refused, tag_refused, no_key_label, refused_by_the_rule];
     assert!(refusals.iter().all(|r| !r.0), "each is not admitted: {refusals:?}");
     assert!(
         refusals.iter().all(|r| (r.1, r.2) == (refusals[0].1, refusals[0].2)),
         "a refused open costs one work whichever check refused it (signatures checked, tags read): {refusals:?}"
     );
-    assert_eq!(refusals[0].1, 1, "one signature is checked for each");
+    assert_eq!(refusals[0].1, 1, "one signature is verified for each");
+    assert_eq!(admitted.1, 1, "and one for an open admitted");
     // Under *the people I invite*, the rule reads a tag under mine, invited and the key that
     // opens, each current and previous.
     assert_eq!(refusals[0].2, 6, "the rule reads the tag under every key it holds");

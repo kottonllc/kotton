@@ -172,17 +172,39 @@ pub fn verify_push_sig(
 /// `kotton_ed25519::VerifyingKey::from_bytes`, and the signature its `verify`. A key or a
 /// signature the rule refuses is `BadSignature`.
 pub fn check(key: &VerifyingKey, message: &[u8], signature: &Signature) -> Result<(), AuthError> {
+    let key = kotton_ed25519::VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| AuthError::BadSignature)?;
+    // Counted here, where the verification is made, and only where it reaches the equation: a
+    // key the rule took, and a signature whose `R` is a point of prime order and whose `S` is
+    // reduced, which the strict check reads before the equation.
     #[cfg(test)]
-    CHECKED.with(|n| n.set(n.get() + 1));
-    kotton_ed25519::VerifyingKey::from_bytes(key.as_bytes())
-        .and_then(|key| key.verify(message, signature))
-        .map_err(|_| AuthError::BadSignature)
+    if reaches_the_equation(signature) {
+        VERIFIED.with(|n| n.set(n.get() + 1));
+    }
+    key.verify(message, signature).map_err(|_| AuthError::BadSignature)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many signatures this thread has checked, for a case that counts the relay's work.
-    pub(crate) static CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many signatures this thread has verified to the equation under a key the rule took,
+    /// for a case that counts the relay's work.
+    pub(crate) static VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the strict check goes on to the equation for `signature`: its `R` passes the tree's
+/// rule for a point (it decodes, canonically, and is not of small order), and its `S` is below
+/// the group's order. Sufficient, not necessary: an `R` of mixed order also reaches it.
+#[cfg(test)]
+fn reaches_the_equation(signature: &Signature) -> bool {
+    // The order of the prime-order subgroup, little-endian.
+    const L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+    let bytes = signature.to_bytes();
+    let r: [u8; 32] = bytes[..32].try_into().expect("32 bytes");
+    let s: [u8; 32] = bytes[32..].try_into().expect("32 bytes");
+    let s_reduced = s.iter().rev().cmp(L.iter().rev()) == std::cmp::Ordering::Less;
+    kotton_ed25519::VerifyingKey::from_bytes(&r).is_ok() && s_reduced
 }
 
 /// A handle that proved itself: its fingerprint, the timestamp it signed, and the

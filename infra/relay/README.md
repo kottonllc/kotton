@@ -48,7 +48,7 @@ container, `environment:` in `docker-compose.yml`.
 | `KOTTON_RELAY_TLS_KEY` | _(unset)_ | PEM private key path (enables TLS) |
 | `KOTTON_RELAY_NO_AUTH_LOOKUP` | `false` | Disable signed-lookup requirement |
 | `KOTTON_RELAY_STATE_DIR` | _(unset)_ | The rule, the operators' keys and the relay's own key; `/var/lib/kotton-relay` on the host |
-| `KOTTON_RELAY_ADVERTISE` | _(empty)_ | The address the relay announces about itself, signed into its answer at `GET /identity` and carried as the hint in its line; on the host `install.sh` writes `http://<the host's address>:<the port KOTTON_RELAY_BIND names>` here, from `KOTTON_PUBLIC_ADDR` or a yes to the address the ssh session arrived at, only while it is empty or absent; the installer reads `relay.env` only in the plain form — every line blank, a comment, or `KEY=value` (or `KEY="value"`, `KEY='value'`) at the start of a line in printable ASCII with no quote or backslash in the value — and refuses a file with any other line, a line ending in a backslash, a carriage return or a NUL |
+| `KOTTON_RELAY_ADVERTISE` | _(empty)_ | The address the relay announces about itself: the hint its line carries, so whoever adds the relay by its line knows where to dial (the relay signs nothing; its key keys its channel); on the host `install.sh` writes `http://<the host's address>:<the port KOTTON_RELAY_BIND names>` here, from `KOTTON_PUBLIC_ADDR` or a yes to the address the ssh session arrived at, only while it is empty or absent; the installer reads `relay.env` only in the plain form — every line blank, a comment, or `KEY=value` (or `KEY="value"`, `KEY='value'`) at the start of a line in printable ASCII with no quote or backslash in the value — and refuses a file with any other line, a line ending in a backslash, a carriage return or a NUL |
 | `KOTTON_RELAY_STUN_BIND` | `0.0.0.0:7700` | The STUN responder (UDP); `relay.env` binds it to loopback, since no host has published it |
 | `RUST_LOG`, `NO_COLOR` | `info`, `1` in `relay.env` | The journal's level; plain text in it |
 
@@ -105,8 +105,8 @@ an empty one refuses, writes nothing and names `create`. `operator revoke <key>`
 printed — the relay's own, never a vault's (DEC-0087) — and the desktop then says `enrol
 <the relay's line>` and `relay rule [<r>] [<rule>]`, naming the relay only when it operates more than one. **Until its operator sets a rule the relay admits
 nobody**: no reservation, no circuit, no address kept. `curl http://<host>:7700/health` answers
-`{"address_entries":0,"status":"ok"}`; a node is pointed at a relay with
-`kotton config relay set <url>`.
+`{"address_entries":0,"status":"ok"}`; a node is pointed at a relay by its line, with
+`kotton config relay set <the relay's line>`.
 
 ## Security notes
 
@@ -118,14 +118,15 @@ nobody**: no reservation, no circuit, no address kept. `curl http://<host>:7700/
 - TLS is strongly recommended on public relays. Without it, the peer-address lookup
   responses are visible to a network observer (though they contain only DIDs and addresses,
   not content).
-- What it keeps is its own configuration: the rule, the operators' public keys, its own
-  signing key (`identity.key`, mode `0600`, made at creation) and the lock file `create` and a
-  serving relay take (`instance.lock`), in `KOTTON_RELAY_STATE_DIR`. Nothing it carries is kept.
-- **The relay is its key, not its address.** `GET /identity?nonce=<hex>` answers the relay's
-  public key and a signature over the caller's nonce and `KOTTON_RELAY_ADVERTISE`; a device
-  records the key when it learns the relay, so a stand-in at the same address cannot answer
-  as it. Losing `identity.key` makes the relay a stranger to every device that knows it — back
-  it up with the state directory. If it is lost, each device that knows the relay forgets
-  the old key in two steps, `kotton config relay clear` and then `kotton config relay set
-  <url>`, which meets the relay anew; setting the same URL again without the clear keeps the
-  old key and refuses the new one. A relay with no state directory keeps no key.
+- What it keeps is its own configuration: the rule, the operators' public keys, its own key
+  (`identity.key`, mode `0600`, made at creation) and the lock file `create` and a serving
+  relay take (`instance.lock`), in `KOTTON_RELAY_STATE_DIR`. Nothing it carries is kept.
+- **The relay is its key, not its address.** Its key keys its channel and signs nothing: whoever
+  asks the relay who it is completes a channel at `GET /relay` and reads the key the channel
+  delivered. A device holds the key from the relay's line, which `create` and every start
+  print, so a stand-in at the same address completes no channel the device takes.
+  `KOTTON_RELAY_ADVERTISE` is the hint the line carries, and nothing the relay signs. Losing
+  `identity.key` makes the relay a stranger to every device that knows it — back it up with
+  the state directory. If it is lost, the relay prints a new line, and each device that must
+  hold the relay anew does so by `kotton config relay set <its line>`; naming a relay by its
+  address alone holds no key. A relay with no state directory keeps no key.

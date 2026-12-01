@@ -651,16 +651,29 @@ pub struct RendezvousReservation {
 
 /// Stand at `relay_url` under the handle `signing_key` proves, at a ceremony's door for
 /// strangers, presenting `admission`, the key this device stands with there, where it holds one.
-/// Exists from the moment this returns. The device holds no key for the relay here, so the
-/// channel takes the key it delivers, and the coming is held to that key.
+/// Exists from the moment this returns. `held` is the relay's key (Ed25519) where the device
+/// holds one, as it does for any relay a code names: the channel closes on any other before the
+/// stand is asked ([`TransportError::AnotherKey`]), so a machine at the address that completes
+/// no channel under that key reads no stand. Where it holds none, the relay held by its address
+/// alone, the channel takes the key it delivers and keeps nothing. Either way the coming is held
+/// to the key the standing channel delivered.
 pub async fn rendezvous_reserve(
     relay_url: &str,
+    held: Option<&[u8; 32]>,
     signing_key: &SigningKey,
     admission: Option<&AdmissionKey>,
 ) -> Result<RendezvousReservation, TransportError> {
+    let held = held.map(relay_channel::held_key).transpose()?;
     let ws_base = ws_base_of(relay_url);
-    let standing =
-        relay_channel::stand(&ws_base, None, signing_key, admission, 1, kotton_wire::relay::Strangers::Ceremony).await?;
+    let standing = relay_channel::stand(
+        &ws_base,
+        held.as_ref(),
+        signing_key,
+        admission,
+        1,
+        kotton_wire::relay::Strangers::Ceremony,
+    )
+    .await?;
     Ok(RendezvousReservation { ws_base, standing })
 }
 

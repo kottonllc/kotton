@@ -1664,7 +1664,7 @@ pub async fn handle_device_invite(
         .map_err(|e| io::Error::other(format!("the invite names its relay by an address that is none: {e}")))?
         .to_text();
     let admission = runtime.reachability().present_at_own_relay();
-    let reserved = kotton_peer::pairing::reserve_invite(&invite, admission.as_ref())
+    let reserved = kotton_peer::pairing::reserve_invite(&invite, &relay_key, admission.as_ref())
         .await
         .map_err(|e| io::Error::other(not_minted(&invite.relay_url, &e)))?;
     let expires_at = (now_secs() as u64).checked_add(ttl_seconds).ok_or_else(|| {
