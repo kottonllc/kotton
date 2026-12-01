@@ -1490,12 +1490,9 @@ pub async fn run_enroll_issuer_relayed(
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     let dial_key = SigningKey::from_bytes(&seed);
-    let dial_did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&dial_key.verifying_key().to_bytes())
-        .map_err(|e| anyhow!("dial key: {e}"))?
-        .to_string();
     let deadline = tokio::time::Instant::now() + INVITE_DIAL_WINDOW;
     let stream = loop {
-        let e = match rendezvous_dial(&invite.relay_url, &dial_did, &dial_key, &rv.handle, admission.key()).await {
+        let e = match rendezvous_dial(&invite.relay_url, &dial_key, &rv.handle, admission.key()).await {
             Ok(s) => break s,
             Err(e) => e,
         };

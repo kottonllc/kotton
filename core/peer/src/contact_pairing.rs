@@ -9,7 +9,7 @@
 //! code = three words
 //! handle, sid = HKDF(code)                               handle, sid = HKDF(code)
 //! stand as handle, in the relay's channel ─▶
-//!                                    ◀─ open /relay/open?to=handle, as a one-time key
+//!                     ◀─ open the handle's door, sealed, in the relay's channel, as a one-time key
 //! come with the circuit's value, in a new channel ─▶
 //!            ◀════════ raw bridged bytes, mTLS-free ════════▶
 //! J: PairHello{sid} · PAKE keyed by the code · key confirmation
@@ -384,12 +384,9 @@ pub async fn run_joiner(
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let dial_key = SigningKey::from_bytes(&seed);
-    let dial_did = DidKeyMethod::from_public_key_bytes(&dial_key.verifying_key().to_bytes())
-        .map_err(|e| anyhow!("dial key: {e}"))?
-        .to_string();
     let deadline = tokio::time::Instant::now() + JOIN_DIAL_WINDOW;
     let stream = loop {
-        let e = match rendezvous_dial(relay_url, &dial_did, &dial_key, &rv.handle, admission.key()).await {
+        let e = match rendezvous_dial(relay_url, &dial_key, &rv.handle, admission.key()).await {
             Ok(s) => break s,
             Err(e) => e,
         };

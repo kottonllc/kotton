@@ -552,7 +552,7 @@ async fn relayed_dial(
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in attempts {
         let relay = peer_relay(node, config);
-        let client = RelayClient::new(relay, attempt.auth_did, attempt.auth_key)
+        let client = RelayClient::new(relay, attempt.auth_key)
             .with_admission(admission.clone());
         match client
             .dial(&attempt.target, &rt.signing_key, &node.public_key, &offer)

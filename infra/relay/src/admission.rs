@@ -43,7 +43,7 @@ use std::sync::RwLock;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use kotton_wire::relay::stand_tag_input;
+use kotton_wire::relay::{open_tag_input, stand_tag_input};
 use kotton_wire::rendezvous::{
     admission_tag_input, AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
 };
@@ -143,6 +143,19 @@ impl RuleState {
             return false;
         };
         self.reads(&stand_tag_input(hash, label), tag)
+    }
+
+    /// Whether this rule lets `caller` open the door `door`, in the channel of `hash`, with
+    /// `tag`: HMAC-SHA256 over [`open_tag_input`] of the hash and both labels, under a key the
+    /// rule reads. No time enters it.
+    pub fn admits_open(&self, hash: &[u8; 32], caller: &[u8; 32], door: &[u8; 32], tag: Option<&[u8; 32]>) -> bool {
+        if self.rule == AdmissionRule::Anyone {
+            return true;
+        }
+        let Some(tag) = tag else {
+            return false;
+        };
+        self.reads(&open_tag_input(hash, caller, door), tag)
     }
 
     /// Whether a key the rule reads made `tag` over `input`, compared in constant time.
@@ -264,6 +277,23 @@ impl Admission {
         let state = self.state.read().unwrap();
         if state.admits_stand(hash, label, tag) {
             Ok(then())
+        } else {
+            Err(Refusal::NotAdmitted)
+        }
+    }
+
+    /// **The door to open.** Whether an open by `caller` to `door` in the channel of `hash`,
+    /// carrying `tag`, is admitted under the rule held now. Called after the open's seal has
+    /// opened and its signature is verified.
+    pub fn admit_open(
+        &self,
+        hash: &[u8; 32],
+        caller: &[u8; 32],
+        door: &[u8; 32],
+        tag: Option<&[u8; 32]>,
+    ) -> Result<(), Refusal> {
+        if self.state.read().unwrap().admits_open(hash, caller, door, tag) {
+            Ok(())
         } else {
             Err(Refusal::NotAdmitted)
         }

@@ -8,8 +8,8 @@
 //!   GET  /metrics            — Prometheus-format counters
 //!   POST /operator           — the relay's operator reads or sets its one rule
 //!   GET  /identity?nonce=<hex> — the relay's own key, and a signature proving it
-//!   GET  /relay              — the relay's channel (`crate::channel`): to stand, and to come
-//!   GET  /relay/open?to=<did> — an open, by its header, to a label a holder stands at
+//!   GET  /relay              — the relay's channel (`crate::channel`): to stand, to come, and
+//!                              an open, each read from inside the channel and none from a header
 //!
 //! There is no inbox. The relay carries — an address for a handle, a circuit
 //! between two awake devices — and keeps nothing (RFC-0083 R1). Offline delivery
@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -52,16 +51,19 @@ pub struct AppState {
     /// sprint 07 item 2).
     pub circuits: crate::circuit::Circuits,
     /// The relay's own key, proved at `GET /identity`
-    /// (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`). Every relay that
-    /// serves has one — made at creation, or in memory for a relay with no
-    /// state directory (RFC-0084 V18, V19).
+    /// (`TASK-a-relay-has-a-key-of-its-own-and-proves-it`), and whose Montgomery form keys its
+    /// channel and opens a seal. Every relay that serves has one — made at creation, or in
+    /// memory for a relay with no state directory (RFC-0084 V18, V19).
     pub identity: crate::identity::RelayKey,
     /// The address the relay announces about itself (`--advertise`), inside the
     /// signature so a dialler learns where the relay says it is. Empty when it
     /// announces none. A hint: nothing compares it to how the relay was dialled.
     pub advertise: String,
-    /// The relay's one clock, which a header's timestamp is read against.
+    /// The relay's one clock, which a header's timestamp is read against. Nothing in the
+    /// channel reads it.
     pub clock: crate::auth::Clock,
+    /// The places of channels that have not yet made their ask (`crate::channel::MAX_UNASKED`).
+    pub unasked: crate::channel::Unasked,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -76,9 +78,8 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/presence", post(push_handler)) // RFC-0024 sprint 07 name for /push
         .route("/operator", post(operator_handler))
         .route("/identity", get(identity_handler))
-        // The relay's channel: a holder stands, and comes, in it.
+        // The relay's channel: a holder stands and comes in it, and an open is made in it.
         .route("/relay", get(crate::channel::channel_handler))
-        .route("/relay/open", get(open_handler))
         .route("/lookup/:fingerprint", get(lookup_handler))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler)) // backwards compat
@@ -284,78 +285,6 @@ fn kind(answer: &RelayOperatorResponse) -> &'static str {
         RelayOperatorResponse::Rule { .. } => "rule",
         RelayOperatorResponse::Refused { .. } => "refused",
     }
-}
-
-// ---------------------------------------------------------------------------
-// Relayed circuits (RFC-0024 sprint 07 item 2)
-// ---------------------------------------------------------------------------
-
-#[derive(serde::Deserialize)]
-struct OpenParams {
-    /// DID of the label to reach through the relay.
-    to: String,
-}
-
-/// `GET /relay/open?to=<DID>` (WebSocket) — open a circuit to a label a holder stands at, by
-/// the header this open still is. The relay draws a value for each holder of that label and
-/// sends it on that holder's channel (`crate::circuit::Circuits::open`); the first holder to
-/// come in a channel of its own with its value is joined to this leg, and the two are carried
-/// byte for byte. The end-to-end handshake runs inside and the relay reads nothing.
-///
-/// The rule is read here, at the upgrade. A reservation already held is asked again when the
-/// rule changes and dropped if it is no longer admitted (`Circuits::drop_unadmitted`); a
-/// circuit already bridged is not cut, and ends when its legs do.
-async fn open_handler(
-    State(state): State<SharedState>,
-    Query(params): Query<OpenParams>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let auth = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let initiator = match verify_lookup_auth(auth, state.clock.now()) {
-        Ok(h) => h,
-        Err(e) => return error_response(StatusCode::UNAUTHORIZED, e.to_string()),
-    };
-    // The initiator is the caller at this door. The holder was admitted at its own stand —
-    // a reservation is held only by a label the rule now held lets stand, since a set drops
-    // every one it would refuse — so it is not asked again here.
-    if admit(&state, &initiator).is_err() {
-        warn!(device = %tag(&initiator.fingerprint), "circuit refused: not admitted by the relay's rule");
-        return not_admitted();
-    }
-    let target = match ed25519_key_from_did(&params.to) {
-        Ok(key) => key.to_bytes(),
-        Err(_) => return nobody_holds(),
-    };
-    if !state.circuits.has_reservation(&target) {
-        return nobody_holds();
-    }
-    ws.on_upgrade(move |initiator_ws| async move {
-        let Some((circuit, coming)) = state.circuits.open(&target) else {
-            warn!("relay open: nobody could be told");
-            return;
-        };
-        match tokio::time::timeout(crate::circuit::COME_WAIT, coming).await {
-            Ok(Ok(holder)) => {
-                info!("relay circuit bridged");
-                crate::circuit::bridge(Box::new(crate::channel::WsBytes::new(initiator_ws)), holder).await;
-            }
-            _ => {
-                state.circuits.cancel(circuit);
-                warn!("relay open: nobody came in time");
-            }
-        }
-    })
-}
-
-fn nobody_holds() -> Response {
-    error_response(
-        StatusCode::NOT_FOUND,
-        "target has no relay reservation".to_string(),
-    )
 }
 
 // ---------------------------------------------------------------------------

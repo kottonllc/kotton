@@ -86,7 +86,7 @@ pub async fn deliver_by(
         // handle and nothing that opens. Who *wrote* is proved inside the seal,
         // never by this handshake.
         let own = attempt.auth_key.clone();
-        let client = RelayClient::new(relay_url, attempt.auth_did, attempt.auth_key)
+        let client = RelayClient::new(relay_url, attempt.auth_key)
             .with_admission(admission.clone());
         tracing::debug!(
             target = %attempt.target,

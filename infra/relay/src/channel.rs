@@ -22,9 +22,23 @@
 //!    rule, which reads a tag over the same; the answer lets the holder stand, and the channel
 //!    stays, carrying one sealed frame ([`kotton_wire::relay::Coming`]) for each open admitted to
 //!    that door. To come ([`Come`]): the circuit's value, compared in constant time; the answer
-//!    joins, and the connection then carries the circuit's bytes as they are. Any other kind,
-//!    or an ask out of its one form, is answered not admitted, in the one form. After any answer
-//!    but one that joins or lets a holder stand, the relay closes.
+//!    joins, and the connection then carries the circuit's bytes as they are. An open
+//!    ([`OpenAsk`]): its seal, opened with the relay's key and the fresh value kept for this
+//!    channel ([`kotton_handshake::seal::unseal`]), then the caller's signature over the channel's
+//!    hash and the door's label, then the rule, which reads a tag over the hash and both labels;
+//!    then the door. Any other kind, or an ask out of its one form, is answered not admitted, in
+//!    the one form. After any answer but one that joins or lets a holder stand, the relay closes.
+//!
+//! **An open.** A seal that does not open, a signature that does not verify and a tag the rule
+//! does not read are one answer, not admitted, given at one point ([`admitted_open`]). An open
+//! the rule admits to a door nobody stands at is answered nobody holds that door. One whose
+//! holders have no place free is answered full, which says to try again. Otherwise each holder
+//! is told, and the relay waits [`COME_WAIT`](crate::circuit::COME_WAIT) for one to come: the
+//! first that does is joined to this connection, both are answered joined, and the two are
+//! carried byte for byte. Where none comes in that time, or the caller sends a byte or ends its
+//! connection before it is answered, the circuit ends; the caller still there is answered nobody
+//! holds that door. No clock is read: what an open is made over is the channel's hash, and its
+//! freshness is the relay's fresh value, kept for this channel's one ask and no longer.
 //!
 //! **One ask, one answer.** Nothing a holder sends after its stand is read as an ask: the relay
 //! ends the reservation and closes on any byte the holder sends on that channel. This is the
@@ -34,8 +48,9 @@
 //! **A value nobody holds.** An ask to come whose value is not one the relay drew, or has ended,
 //! is answered not admitted: the one form a caller that lacks what admits it is answered with.
 //!
-//! **Full.** A stand the relay has no room for (its reservations, or a label's holders, at their
-//! bound) is answered full, which says to try again.
+//! **Full.** A stand the relay has no room for (its reservations at their bound) is answered
+//! full, which says to try again. A label at its bound of holders is not full to its own key: its
+//! oldest reservation ends (`crate::circuit`).
 //!
 //! **Places.** A stand asks for at most [`MAX_PLACES`] circuits at once; one that asks for more
 //! is answered not admitted. The relay bounds a reservation's places itself.
@@ -48,12 +63,17 @@
 //! connection; the ask's ten seconds from the relay's second message.
 //!
 //! **What is bounded.** What the route reads of a caller it has not admitted is bounded to the
-//! channel's frames ([`MAX_MESSAGE`]).
+//! channel's frames ([`MAX_MESSAGE`]). The relay holds at most [`MAX_UNASKED`] channels at once
+//! that have not yet made their ask, from the upgrade to the ask read or the wait run out; a
+//! connection taken past that bound is closed having been written nothing, as one whose wait ran
+//! out is. A channel whose ask is read gives its place back, whatever the ask was, so a holder
+//! that stands or a circuit that is carried holds none.
 //!
-//! **No clock.** Nothing here reads the time to admit an ask: what a stand is made over is the
-//! channel's hash. The waits are the relay's own, on its connection.
+//! **No clock.** Nothing here reads the time to admit an ask: what a stand and an open are made
+//! over is the channel's hash. The waits are the relay's own, on its connection.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -61,13 +81,17 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures_util::{Sink, Stream};
-use kotton_handshake::relay::{speaks, version_answer, RelayChannel};
-use kotton_wire::relay::{stand_signing_input, Answer, Come, Coming, Stand, KIND_COME, KIND_STAND};
+use kotton_handshake::relay::{speaks, version_answer, FreshPrivate, RelayChannel};
+use kotton_wire::relay::{
+    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, KIND_COME, KIND_OPEN,
+    KIND_STAND,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::info;
 
-use crate::circuit::{Leg, Presented, MAX_PLACES};
+use crate::circuit::{Leg, Presented, COME_WAIT, MAX_PLACES};
 use crate::server::SharedState;
 
 /// How long the relay waits, from taking a connection, for the version byte and the first frame.
@@ -81,6 +105,29 @@ pub const ASK_WAIT: Duration = Duration::from_secs(10);
 /// bounded to the channel's frames; a coming's circuit is written in messages no longer (the
 /// device's writer, `kotton_net`'s `WsByteStream`, sends none longer).
 pub const MAX_MESSAGE: usize = 2 + kotton_wire::handshake::MAX_FRAME_LEN;
+
+/// The most channels the relay holds at once that have not yet made their ask.
+pub const MAX_UNASKED: usize = 1024;
+
+/// The places of channels that have not yet asked ([`MAX_UNASKED`]), relay-wide.
+pub struct Unasked(Arc<Semaphore>);
+
+impl Unasked {
+    /// A bound of `places` channels at once.
+    pub fn new(places: usize) -> Self {
+        Self(Arc::new(Semaphore::new(places)))
+    }
+
+    fn take(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.0).try_acquire_owned().ok()
+    }
+}
+
+impl Default for Unasked {
+    fn default() -> Self {
+        Self::new(MAX_UNASKED)
+    }
+}
 
 /// `GET /relay`: the channel.
 pub async fn channel_handler(State(state): State<SharedState>, ws: WebSocketUpgrade) -> Response {
@@ -115,12 +162,19 @@ pub enum Asked {
     Stood,
     /// The holder came, and the circuit was carried.
     Came,
+    /// The open was joined to a holder that came, and the circuit was carried.
+    Opened,
 }
 
 /// Answer one connection's channel. Generic over the bytes, so a test can run it over a pipe.
 pub async fn answer<S: Leg + 'static>(mut stream: S, state: SharedState) -> Asked {
     let taken = Instant::now();
-    match run(&mut stream, &state, taken).await {
+    // A place among the channels that have not yet asked, or nothing written at all.
+    let Some(unasked) = state.unasked.take() else {
+        let _ = stream.shutdown().await;
+        return Asked::Nothing;
+    };
+    match run(&mut stream, &state, taken, unasked).await {
         Run::Done => {
             let _ = stream.shutdown().await;
             Asked::Nothing
@@ -149,7 +203,43 @@ pub async fn answer<S: Leg + 'static>(mut stream: S, state: SharedState) -> Aske
             }
             Asked::Came
         }
+        Run::Open(circuit, coming, rc) => carry_open(stream, rc, circuit, coming, &state).await,
     }
+}
+
+/// Wait for a holder to come to the circuit an admitted open drew, then join the two.
+async fn carry_open<S: Leg + 'static>(
+    mut stream: S,
+    mut rc: RelayChannel,
+    circuit: u64,
+    coming: tokio::sync::oneshot::Receiver<crate::circuit::Coming>,
+    state: &SharedState,
+) -> Asked {
+    let mut byte = [0u8; 1];
+    let holder = tokio::select! {
+        came = tokio::time::timeout(COME_WAIT, coming) => came.ok().and_then(|c| c.ok()),
+        // The caller sends nothing until it is answered: a byte, or its end, ends the circuit.
+        _ = stream.read(&mut byte) => None,
+    };
+    let Some(holder) = holder else {
+        state.circuits.cancel(circuit);
+        if let Ok(frame) = rc.channel().seal(&Answer::NobodyHolds.encode()) {
+            send(&mut stream, &frame).await;
+        }
+        let _ = stream.shutdown().await;
+        return Asked::Closed(Answer::NobodyHolds);
+    };
+    let Ok(joined) = rc.channel().seal(&Answer::Joined.encode()) else {
+        return Asked::Nothing;
+    };
+    if !send(&mut stream, &joined).await {
+        return Asked::Nothing;
+    }
+    // The channel ends with the answer that joins: what follows is the circuit's.
+    drop(rc);
+    info!("relay circuit bridged");
+    crate::circuit::bridge(Box::new(stream), holder).await;
+    Asked::Opened
 }
 
 enum Run {
@@ -159,9 +249,11 @@ enum Run {
     Closes(Answer, RelayChannel),
     Stand(Stand, RelayChannel),
     Come(tokio::sync::oneshot::Sender<crate::circuit::Coming>, RelayChannel),
+    /// An admitted open: its circuit, and where the holder that comes is handed.
+    Open(u64, tokio::sync::oneshot::Receiver<crate::circuit::Coming>, RelayChannel),
 }
 
-async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant) -> Run {
+async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unasked: OwnedSemaphorePermit) -> Run {
     let first_by = taken + FIRST_WAIT;
     // The version byte, alone: a version this relay does not speak is answered on it.
     let mut version = [0u8; 1];
@@ -181,9 +273,15 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant) -> Run
     if !send(stream, &second).await {
         return Run::Done;
     }
-    let Some(ask) = take_ask(stream, &mut rc, ASK_WAIT).await else {
+    let read = take_ask(stream, &mut rc, ASK_WAIT).await;
+    // The ask is read, or its wait ran out: the channel's place among those not yet asked goes.
+    drop(unasked);
+    let Some((ask, fresh)) = read else {
         return Run::Done;
     };
+    // The kept fresh value serves an open's seal and nothing else: for any other kind it is
+    // dropped, zeroed, here.
+    let fresh = fresh.filter(|_| ask.first() == Some(&KIND_OPEN));
     match ask.first() {
         Some(&KIND_STAND) => match Stand::decode(&ask) {
             // A door for strangers is not built yet, and a stand asks for at most the places
@@ -197,22 +295,54 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant) -> Run
             Some(sender) => Run::Come(sender, rc),
             None => Run::Closes(Answer::NotAdmitted, rc),
         },
+        Some(&KIND_OPEN) => match admitted_open(state, &rc, &ask, fresh) {
+            None => Run::Closes(Answer::NotAdmitted, rc),
+            Some(open) if !state.circuits.has_reservation(&open.door) => Run::Closes(Answer::NobodyHolds, rc),
+            Some(open) => match state.circuits.open(&open.door) {
+                Some((circuit, coming)) => Run::Open(circuit, coming, rc),
+                // Its holders have no place free, or none could be told: try again.
+                None => Run::Closes(Answer::Full, rc),
+            },
+        },
         // An ask of a kind this relay does not serve, whatever follows its kind.
         _ => Run::Closes(Answer::NotAdmitted, rc),
     }
 }
 
-/// The one ask, read within `wait`, opened under the channel. The relay's kept fresh value is
-/// taken and dropped here whatever happens: on reading any ask, of whatever kind, and when the
-/// wait runs out or the connection ends first.
+/// The one ask, read within `wait`, opened under the channel, with the relay's kept fresh value.
+/// The value is taken from the channel here whatever happens: on reading any ask, of whatever
+/// kind, it is handed back with the ask for an open's seal (and dropped by the caller for any
+/// other kind), and when the wait runs out, the connection ends first or the frame does not open
+/// it is dropped, zeroed, here.
 pub(crate) async fn take_ask<S: AsyncRead + Unpin>(
     stream: &mut S,
     rc: &mut RelayChannel,
     wait: Duration,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<FreshPrivate>)> {
     let body = tokio::time::timeout(wait, read_body(stream)).await;
-    drop(rc.take_fresh());
-    rc.channel().open(&body.ok()??).ok()
+    let fresh = rc.take_fresh();
+    let ask = rc.channel().open(&body.ok()??).ok()?;
+    Some((ask, fresh))
+}
+
+/// An open, admitted: its seal opened under the relay's key and `fresh`, the value kept for this
+/// channel; its form read; its signature the caller's over the channel's hash and the door's
+/// label, by the tree's one strict check; and a tag the rule reads over the hash and both labels.
+/// `None` is not admitted, in the one form whichever of these failed: this is the one point an
+/// open is refused at.
+fn admitted_open(state: &SharedState, rc: &RelayChannel, ask: &[u8], fresh: Option<FreshPrivate>) -> Option<Open> {
+    let hash = *rc.hash();
+    let sealed = OpenAsk::decode(ask).ok()?;
+    let opened = kotton_handshake::seal::unseal(&state.identity.montgomery(), fresh?, &hash, &sealed.sealed).ok()?;
+    let open = Open::decode(&opened).ok()?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&open.caller).ok()?;
+    let signature = ed25519_dalek::Signature::from_bytes(&open.signature);
+    crate::auth::check(&key, &open_signing_input(&hash, &open.door), &signature).ok()?;
+    state
+        .admission
+        .admit_open(&hash, &open.caller, &open.door, open.tag.as_ref())
+        .ok()?;
+    Some(open)
 }
 
 /// Whether `stand`'s signature is its label's over the channel of `hash` and that label: the

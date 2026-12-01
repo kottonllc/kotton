@@ -31,10 +31,12 @@ use kotton_crypto::DidKeyMethod;
 use kotton_handshake::relay::{Caller, CallerChannel, SECOND_LEN};
 use kotton_net::rendezvous::AdmissionKey;
 use kotton_net::transport::relayed::WsByteStream;
+use kotton_net::transport::relay_channel::open_ask;
 use kotton_net::transport::RelayClient;
 use kotton_wire::handshake::TAG_LEN;
 use kotton_wire::relay::{
-    stand_signing_input, Answer, Come, Coming, Stand, COME_LEN, COMING_LEN, KIND_NOT_KNOWN, STAND_LEN,
+    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, COME_LEN, COMING_LEN,
+    KIND_NOT_KNOWN, OPEN_ASK_LEN, STAND_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -121,7 +123,8 @@ struct Holder {
 
 impl Holder {
     async fn value(&mut self) -> Option<[u8; 32]> {
-        let body = frame(&mut self.s).await?;
+        // Bounded, so a case whose open was not admitted fails rather than waits forever.
+        let body = tokio::time::timeout(Duration::from_secs(25), frame(&mut self.s)).await.ok()??;
         assert_eq!(body.len(), COMING_LEN + TAG_LEN, "one sealed frame: the value and its tag");
         let plain = self.ch.channel().open(&body).ok()?;
         Coming::decode(&plain).ok().map(|c| c.value)
@@ -143,29 +146,46 @@ async fn come(addr: &str, value: [u8; 32]) -> (Bytes, Option<Answer>) {
     (s, a)
 }
 
-/// An open to `target` by its header, as a stranger: the bytes of its leg once the relay has
-/// upgraded it.
-async fn open_to(addr: &str, target: &SigningKey) -> Bytes {
-    open_at(addr, target, now()).await.expect("the open upgrades")
+/// An open to `target` in a channel, as a stranger, made at the device's one site
+/// (`relay_channel::open_ask`): the connection and its channel, the ask sent. The relay answers
+/// once the door's holder has come, so the answer is read with [`answer`] after it has.
+async fn open_to(addr: &str, target: &SigningKey) -> (Bytes, CallerChannel) {
+    let (mut s, mut ch) = channel(addr).await;
+    let ask = open_ask(&ch, &target.verifying_key().to_bytes(), &random_key(), None).unwrap();
+    send_ask(&mut s, &mut ch, &ask).await;
+    (s, ch)
+}
+
+/// An open to `target`, and its holder's coming: the open's connection once both are answered
+/// joined, and the coming's.
+async fn joined(addr: &str, holder: &mut Holder, target: &SigningKey) -> (Bytes, Bytes) {
+    let (mut s, mut ch) = open_to(addr, target).await;
+    let value = holder.value().await.expect("one frame for the open");
+    let (came, a) = come(addr, value).await;
+    assert_eq!(a, Some(Answer::Joined), "the coming joins");
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Joined), "the open joins");
+    (s, came)
 }
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-async fn open_at(addr: &str, target: &SigningKey, ts: i64) -> Result<Bytes, u16> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let opener = random_key();
-    let did = did_of(&opener);
-    let sig = URL_SAFE_NO_PAD.encode(opener.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
-    let mut req = format!("ws://{addr}/relay/open?to={}", did_of(target)).into_client_request().unwrap();
-    req.headers_mut()
-        .insert("Authorization", format!("Ed25519 fingerprint={did} ts={ts} sig={sig}").parse().unwrap());
-    match tokio_tungstenite::connect_async(req).await {
-        Ok((ws, _)) => Ok(WsByteStream::new(ws)),
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
-        Err(e) => panic!("the open failed for a reason that is not a refusal: {e}"),
-    }
+/// A lookup stamped `ts` by the machine's clock, as a stranger: the status. The relay's one route
+/// that reads a time; the control that a clock a day off is a clock the relay refuses.
+async fn lookup_at(addr: &str, ts: i64) -> u16 {
+    let k = random_key();
+    let did = did_of(&k);
+    let sig = URL_SAFE_NO_PAD.encode(k.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
+    let client = reqwest::Client::new();
+    client
+        .get(format!("http://{addr}/lookup/{did}"))
+        .header("Authorization", format!("Ed25519 fingerprint={did} ts={ts} sig={sig}"))
+        .send()
+        .await
+        .expect("the relay answers")
+        .status()
+        .as_u16()
 }
 
 // ── The tap ───────────────────────────────────────────────────────────────────
@@ -303,7 +323,7 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
     let (tap_addr, legs) = tap(&relay_addr).await;
     let label = random_key();
     let key = crate::common::relay::key_of(&relay_addr).await;
-    let client = RelayClient::new(&format!("http://{tap_addr}"), did_of(&label), label.clone()).holding(Some(key));
+    let client = RelayClient::new(&format!("http://{tap_addr}"), label.clone()).holding(Some(key));
     let reservation = client.reserve().await.expect("the device stands, holding the relay's key");
     assert_eq!(crate::common::relay::reservations(&relay_addr).await, 1);
 
@@ -321,7 +341,8 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
 
     // An open reaches the label it names; one to another label finds nobody.
     let _open = open_to(&tap_addr, &label).await;
-    assert_eq!(open_at(&tap_addr, &random_key(), now()).await.err(), Some(404));
+    let (mut s, mut ch) = open_to(&tap_addr, &random_key()).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::NobodyHolds));
     // Held by another holder under another label is another reservation, not this one's.
     let other = stand(&relay_addr, &random_key()).await;
     assert_eq!(crate::common::relay::reservations(&relay_addr).await, 2);
@@ -341,8 +362,8 @@ async fn a_relay_whose_clock_is_a_day_off_admits_a_reservation() {
     let _holder = stand(&relay_addr, &label).await;
     for skew in [-86_400, 86_400] {
         assert_eq!(
-            open_at(&relay_addr, &label, now() + skew).await.err(),
-            Some(401),
+            lookup_at(&relay_addr, now() + skew).await,
+            401,
             "the control: a header a day off the relay's clock is refused"
         );
         let other = random_key();
@@ -375,21 +396,25 @@ async fn a_holder_is_sent_one_sealed_frame_for_each_open_and_comes_on_a_new_chan
     for (i, value) in values.into_iter().enumerate() {
         let (mut came, a) = come(&tap_addr, value).await;
         assert_eq!(a, Some(Answer::Joined));
+        let (open, ch) = &mut opens[i];
+        assert_eq!(answer(open, ch).await, Some(Answer::Joined), "the open is answered joined");
         let msg = format!("circuit {i}");
-        opens[i].write_all(msg.as_bytes()).await.unwrap();
-        opens[i].flush().await.unwrap();
+        open.write_all(msg.as_bytes()).await.unwrap();
+        open.flush().await.unwrap();
         let mut got = vec![0u8; msg.len()];
         came.read_exact(&mut got).await.unwrap();
         assert_eq!(got, msg.as_bytes(), "the circuit carries the open's bytes to the holder");
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let channels = channel_legs(&legs);
-    assert_eq!(channels.len(), 4, "the standing channel and three comings, each its own connection");
+    assert_eq!(channels.len(), 7, "the standing channel, three opens and three comings, each its own connection");
     let (_, standing_down) = &channels[0];
     let got = frames(&standing_down.binary).expect("frames");
     assert_eq!(got.len(), 2 + 3, "the second message, the answer, and one frame for each open");
     assert!(got[2..].iter().all(|f| f.len() == COMING_LEN + TAG_LEN));
-    for (up, _) in &channels[1..] {
+    let comings: Vec<_> = channels[1..].iter().filter(|(up, _)| up.binary.len() >= 1 + 2 + 32 + 2 + COME_LEN + TAG_LEN && frames(&up.binary[1..1 + 2 + 32 + 2 + COME_LEN + TAG_LEN]).is_some_and(|f| f.len() == 2 && f[1].len() == COME_LEN + TAG_LEN)).collect();
+    assert_eq!(comings.len(), 3, "three comings");
+    for (up, _) in comings {
         let sent = frames(&up.binary[1..1 + 2 + 32 + 2 + COME_LEN + TAG_LEN]).expect("frames");
         assert_eq!(sent[1].len(), COME_LEN + TAG_LEN, "a coming's one ask is the value and nothing more");
     }
@@ -405,8 +430,10 @@ async fn a_circuits_value_is_good_for_one_coming_and_for_20_seconds() {
     let mut holder = stand(&tap_addr, &label).await;
     let mut bystander = stand(&tap_addr, &elsewhere).await;
 
-    let _open = open_to(&tap_addr, &label).await;
-    let value = holder.value().await.unwrap();
+    let (_open, value) = {
+        let open = open_to(&tap_addr, &label).await;
+        (open, holder.value().await.unwrap())
+    };
     let (_came, a) = come(&tap_addr, value).await;
     assert_eq!(a, Some(Answer::Joined), "the first coming joins");
     let (_again, a) = come(&tap_addr, value).await;
@@ -513,7 +540,7 @@ async fn a_relay_waits_10_seconds_for_the_first_frame_and_10_more_for_the_ask_an
 
 /// After any answer but the one that joins and the one that lets a holder stand, the relay
 /// closes: not admitted, for an ask of a kind it does not know, a stand its label did not sign
-/// and a coming with no value drawn; and full, for a ninth holder of one label. After the two
+/// and a coming with no value drawn; and full, for an open past its door's places. After the two
 /// that keep it, the connection stays.
 #[tokio::test]
 async fn after_any_answer_but_one_that_joins_or_lets_a_holder_stand_the_relay_closes() {
@@ -537,29 +564,21 @@ async fn after_any_answer_but_one_that_joins_or_lets_a_holder_stand_the_relay_cl
         assert_eq!(rest(&mut s, Duration::from_secs(5)).await, Some(Vec::new()), "{what}: then closed");
     }
 
-    let mut held = Vec::new();
-    for _ in 0..8 {
-        held.push(stand(&relay_addr, &label).await);
-    }
-    let (mut s, mut ch) = channel(&relay_addr).await;
-    let ask = stand_by(&{ *ch.hash() }, &label, None).encode().unwrap();
-        send_ask(&mut s, &mut ch, &ask).await;
-    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Full), "a ninth holder of one label");
+    // Full: an open to a door whose one holder has its one place taken.
+    let narrow = random_key();
+    let (mut ns, mut nch) = channel(&relay_addr).await;
+    let one_place = Stand { places: 1, ..stand_by(&{ *nch.hash() }, &narrow, None) }.encode().unwrap();
+    send_ask(&mut ns, &mut nch, &one_place).await;
+    assert_eq!(answer(&mut ns, &mut nch).await, Some(Answer::Stands));
+    let _first = open_to(&relay_addr, &narrow).await;
+    let (mut s, mut ch) = open_to(&relay_addr, &narrow).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Full), "an open past its door's places");
     assert_eq!(rest(&mut s, Duration::from_secs(5)).await, Some(Vec::new()), "full: then closed");
 
     // The two answers that keep the connection.
-    let holder = held.last_mut().unwrap();
+    let mut holder = stand(&relay_addr, &label).await;
     assert!(rest(&mut holder.s, Duration::from_millis(500)).await.is_none(), "a holder that stands is kept");
-    let mut open = open_to(&relay_addr, &label).await;
-    let mut value = None;
-    for h in held.iter_mut() {
-        if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(500), h.value()).await {
-            value = Some(v);
-            break;
-        }
-    }
-    let (mut came, a) = come(&relay_addr, value.expect("a holder was told")).await;
-    assert_eq!(a, Some(Answer::Joined));
+    let (mut open, mut came) = joined(&relay_addr, &mut holder, &label).await;
     open.write_all(b"kept").await.unwrap();
     open.flush().await.unwrap();
     let mut got = [0u8; 4];
@@ -615,4 +634,143 @@ async fn nothing_a_listener_reads_of_a_reservation_holds_its_label_signature_or_
             assert!(!contains(&saw, window), "a listener read a window of {what}");
         }
     }
+}
+
+// ── An open, made in the channel ──────────────────────────────────────────────
+
+/// A relay whose rule is narrowed to the operator's devices, under `mine`.
+async fn narrowed(mine: &AdmissionKey) -> (crate::common::relay::Relay, String) {
+    let operator = random_key();
+    let (relay, addr) = crate::common::relay::spawn_with_operator(&hex::encode(operator.verifying_key().to_bytes())).await;
+    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+        rule: kotton_wire::rendezvous::AdmissionRule::OnlyMyDevices,
+        mine: Some(mine.to_text()),
+        invited: None,
+    };
+    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &operator, &set).await {
+        Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
+        other => panic!("the rule was not set: {other:?}"),
+    }
+    (relay, addr)
+}
+
+/// A holder that stands at `addr` as `label` with a tag under `key`.
+async fn stand_with(addr: &str, label: &SigningKey, key: &AdmissionKey) -> Holder {
+    let (mut s, mut ch) = channel(addr).await;
+    let ask = stand_by(&{ *ch.hash() }, label, Some(key)).encode().unwrap();
+    send_ask(&mut s, &mut ch, &ask).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Stands), "the holder stands");
+    Holder { s, ch }
+}
+
+/// `open`, sealed to the relay of `ch`, as the ask it is made in.
+fn sealed(ch: &CallerChannel, open: &Open) -> Vec<u8> {
+    let sealed = kotton_handshake::seal::seal(ch.relay_key(), ch.relay_fresh(), ch.hash(), &open.encode()).unwrap();
+    OpenAsk { sealed: sealed.try_into().unwrap() }.encode().to_vec()
+}
+
+/// An open whose signature was made over one door's label is refused at another door, even where
+/// the open names that other door: not admitted, and that door's holder is told of nothing. The
+/// same open, naming the door it was made for, joins.
+#[tokio::test]
+async fn an_open_made_for_one_door_is_refused_at_another() {
+    let (_relay, relay_addr) = crate::common::relay::spawn().await;
+    let (made_for, another, caller) = (random_key(), random_key(), random_key());
+    let mut holder_of_another = stand(&relay_addr, &another).await;
+    let mut holder = stand(&relay_addr, &made_for).await;
+    let (mut s, mut ch) = channel(&relay_addr).await;
+    let door = made_for.verifying_key().to_bytes();
+    let made = Open {
+        door: another.verifying_key().to_bytes(),
+        caller: caller.verifying_key().to_bytes(),
+        signature: caller.sign(&open_signing_input(ch.hash(), &door)).to_bytes(),
+        tag: None,
+    };
+    let ask = sealed(&ch, &made);
+    send_ask(&mut s, &mut ch, &ask).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::NotAdmitted), "made for one door, presented at another");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), holder_of_another.value()).await.is_err(),
+        "the other door's holder was told of it"
+    );
+    // The control: made for that door, at that door, it joins.
+    let (mut s, mut ch) = channel(&relay_addr).await;
+    let right = Open { door, ..made };
+    let right = Open { signature: caller.sign(&open_signing_input(ch.hash(), &door)).to_bytes(), ..right };
+    let ask = sealed(&ch, &right);
+    send_ask(&mut s, &mut ch, &ask).await;
+    let value = holder.value().await.expect("told");
+    let (_came, a) = come(&relay_addr, value).await;
+    assert_eq!(a, Some(Answer::Joined));
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Joined));
+}
+
+/// A tag made for one caller is refused for another at a narrowed relay: the tag is over the
+/// channel's hash, the caller's label and the door's, so a second caller signing its own open and
+/// presenting the first caller's tag is not admitted. The first caller, with it, is.
+#[tokio::test]
+async fn a_tag_made_for_one_caller_is_refused_for_another() {
+    let mine = AdmissionKey::generate();
+    let (_relay, relay_addr) = narrowed(&mine).await;
+    let (target, made_for, another) = (random_key(), random_key(), random_key());
+    let mut holder = stand_with(&relay_addr, &target, &mine).await;
+    let door = target.verifying_key().to_bytes();
+    let (mut s, mut ch) = channel(&relay_addr).await;
+    let hash = *ch.hash();
+    let tag = mine.open_tag(&hash, &made_for.verifying_key().to_bytes(), &door);
+    let by_another = Open {
+        door,
+        caller: another.verifying_key().to_bytes(),
+        signature: another.sign(&open_signing_input(&hash, &door)).to_bytes(),
+        tag: Some(tag),
+    };
+    let ask = sealed(&ch, &by_another);
+    send_ask(&mut s, &mut ch, &ask).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::NotAdmitted), "another caller with that tag");
+    assert!(tokio::time::timeout(Duration::from_millis(500), holder.value()).await.is_err(), "the holder was told");
+    // The control: the caller it was made for, in its own channel, made at the device's one site.
+    let (mut s, mut ch) = channel(&relay_addr).await;
+    let ask = open_ask(&ch, &door, &made_for, Some(&mine)).unwrap();
+    send_ask(&mut s, &mut ch, &ask).await;
+    let value = holder.value().await.expect("the holder is told");
+    let (_came, a) = come(&relay_addr, value).await;
+    assert_eq!(a, Some(Answer::Joined));
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Joined));
+}
+
+/// After the answer that joins, the connection carries the circuit's bytes as they are: a
+/// listener on the open's leg reads, after the sealed answer, exactly the bytes the holder wrote,
+/// with no frame and no seal of the relay's around them, and the holder reads the open's so.
+#[tokio::test]
+async fn after_the_answer_that_joins_the_connection_carries_the_circuits_bytes_as_they_are() {
+    let (_relay, relay_addr) = crate::common::relay::spawn().await;
+    let (tap_addr, legs) = tap(&relay_addr).await;
+    let label = random_key();
+    let mut holder = stand(&relay_addr, &label).await;
+    let (mut open, mut came) = joined(&tap_addr, &mut holder, &label).await;
+    let (down, up) = (b"the holder's own bytes, as written".to_vec(), b"and the opener's".to_vec());
+    came.write_all(&down).await.unwrap();
+    came.flush().await.unwrap();
+    let mut got = vec![0u8; down.len()];
+    open.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, down);
+    open.write_all(&up).await.unwrap();
+    open.flush().await.unwrap();
+    let mut got = vec![0u8; up.len()];
+    came.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, up);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The open's leg, as a listener read it: the second message and the sealed answer, then the
+    // circuit's bytes as the holder wrote them.
+    let channels = channel_legs(&legs);
+    let ask_len = u16::try_from(OPEN_ASK_LEN + TAG_LEN).unwrap().to_be_bytes();
+    let (open_up, open_down) = channels
+        .iter()
+        .find(|(up, _)| up.binary.get(1 + 2 + 32..1 + 2 + 32 + 2) == Some(&ask_len[..]))
+        .expect("the open's leg");
+    let head = 2 + SECOND_LEN + 2 + 1 + TAG_LEN;
+    assert_eq!(&open_down.binary[head..], &down[..], "after the answer, the holder's bytes as they are");
+    let asked = 1 + 2 + 32 + 2 + OPEN_ASK_LEN + TAG_LEN;
+    assert_eq!(&open_up.binary[asked..], &up[..], "after the ask, the opener's bytes as they are");
 }

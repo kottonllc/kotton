@@ -51,11 +51,8 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use futures::{Sink, Stream};
 use kotton_crypto::DidKeyMethod;
 use kotton_handshake::handshake::{split_message, Answer, AskReply, MessageReader};
@@ -632,28 +629,6 @@ fn ws_base_of(relay_url: &str) -> String {
         .to_string()
 }
 
-/// Signed `Authorization` header (same scheme as rendezvous lookups):
-/// `Ed25519 fingerprint=<fp> ts=<ts> sig=<sig over "fp\nts"> [admit=<tag>]` —
-/// the tag under the relay's admission key when the device holds one, which a
-/// relay whose rule is narrowed reads at the upgrade.
-fn auth_header_for(
-    fingerprint: &str,
-    signing_key: &SigningKey,
-    admission: Option<&AdmissionKey>,
-) -> Result<String, TransportError> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .map_err(|e| TransportError::ConfigError(e.to_string()))?;
-    let payload = format!("{fingerprint}\n{ts}");
-    let sig = URL_SAFE_NO_PAD.encode(signing_key.sign(payload.as_bytes()).to_bytes());
-    let mut header = format!("Ed25519 fingerprint={fingerprint} ts={ts} sig={sig}");
-    if let Some(k) = admission {
-        header.push_str(&format!(" admit={}", k.tag(fingerprint, ts)));
-    }
-    Ok(header)
-}
-
 /// A reservation held under a one-time handle, for a ceremony rather than a
 /// peer: the bridged bytes come back **raw**, with no handshake, because the party
 /// on the other end is a stranger whose key the ceremony exists to learn
@@ -695,23 +670,32 @@ impl RendezvousReservation {
     }
 }
 
-/// Open a raw circuit to the handle `target` at `relay_url`, authenticating the
-/// dial as `fingerprint` (a one-time key — the dialer is a stranger too).
+/// Open a raw circuit to the handle `target` (a `did:key`) at `relay_url`, in the relay's
+/// channel, as the one-time key `signing_key` (the dialer is a stranger too). The device holds
+/// no key for the relay here, so the channel takes the key it delivers and the open is sealed to
+/// it.
 pub async fn rendezvous_dial(
     relay_url: &str,
-    fingerprint: &str,
     signing_key: &SigningKey,
     target: &str,
     admission: Option<&AdmissionKey>,
 ) -> Result<RelayedByteStream, TransportError> {
-    let url = format!("{}/relay/open?to={}", ws_base_of(relay_url), target);
-    let ws = connect_ws(&url, Some(&auth_header_for(fingerprint, signing_key, admission)?)).await?;
-    Ok(WsByteStream::new(ws))
+    relay_channel::open_door(&ws_base_of(relay_url), None, &label_of(target)?, signing_key, admission).await
+}
+
+/// The label a `did:key` names: its Ed25519 key.
+fn label_of(did: &str) -> Result<[u8; 32], TransportError> {
+    let did = kotton_wire::did::Did::parse(did)
+        .map_err(|e| TransportError::ConfigError(format!("the door's label: {e}")))?;
+    DidKeyMethod::to_public_key(&did)
+        .map(|k| *k.as_bytes())
+        .map_err(|e| TransportError::ConfigError(format!("the door's label: {e}")))
 }
 
 /// Client for the relay's circuits — the node's side of the relayed fallback (relay side in
-/// `infra/relay`), under one label: the handle it stands or dials as. A reservation is made in
-/// the relay's channel ([`relay_channel`]); a dial is still an open by its header.
+/// `infra/relay`), under one label: the handle it stands or dials as. A reservation and a dial
+/// are each made in the relay's channel ([`relay_channel`]); a dial is an open, sealed to the
+/// relay of its channel.
 ///
 /// The label is how the relay routes and nothing more. Who answers inside a circuit is the
 /// handshake's: the key a dial names ([`Self::dial`]) and the [`Door`] a reservation
@@ -719,7 +703,6 @@ pub async fn rendezvous_dial(
 pub struct RelayClient {
     /// WebSocket base URL (`ws://` / `wss://`) derived from the relay URL.
     ws_base: String,
-    fingerprint: String,
     /// Proves the label to the relay.
     signing_key: SigningKey,
     /// The relay's admission key this device holds, if any
@@ -730,10 +713,9 @@ pub struct RelayClient {
 }
 
 impl RelayClient {
-    pub fn new(relay_url: &str, fingerprint: String, signing_key: SigningKey) -> Self {
+    pub fn new(relay_url: &str, signing_key: SigningKey) -> Self {
         Self {
             ws_base: ws_base_of(relay_url),
-            fingerprint,
             signing_key,
             admission: None,
             relay: None,
@@ -754,14 +736,9 @@ impl RelayClient {
         self
     }
 
-    /// Signed `Authorization` header (same scheme as rendezvous lookups), with
-    /// the admission tag when this client holds a key.
-    fn auth_header(&self) -> Result<String, TransportError> {
-        auth_header_for(&self.fingerprint, &self.signing_key, self.admission.as_ref())
-    }
-
-    /// Dial through the relay: open a circuit to `target_did` and run the handshake over it
-    /// as `own`, to the door whose key is `responder`, offering `offer` if it asks.
+    /// Dial through the relay: open a circuit to `target_did` in the relay's channel, and run the
+    /// handshake over it as `own`, to the door whose key is `responder`, offering `offer` if it
+    /// asks.
     pub async fn dial(
         &self,
         target_did: &str,
@@ -769,9 +746,16 @@ impl RelayClient {
         responder: &[u8; 32],
         offer: &CircuitOffer,
     ) -> Result<RelayedDial, TransportError> {
-        let url = format!("{}/relay/open?to={}", self.ws_base, target_did);
-        let ws = connect_ws(&url, Some(&self.auth_header()?)).await?;
-        RelayedConnection::connect(WsByteStream::new(ws), own, responder, offer).await
+        let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
+        let stream = relay_channel::open_door(
+            &self.ws_base,
+            held.as_ref(),
+            &label_of(target_did)?,
+            &self.signing_key,
+            self.admission.as_ref(),
+        )
+        .await?;
+        RelayedConnection::connect(stream, own, responder, offer).await
     }
 
     /// Stand at the relay, in its channel. The reservation exists from the moment this
@@ -863,31 +847,17 @@ async fn answer_circuit(
     }
 }
 
-/// Open a WebSocket to `url`, optionally with an `Authorization` header.
-///
-/// A relay that answers the upgrade `403` has refused it by its rule — the one
-/// refusal it gives, whatever the caller lacked (`not admitted by this relay's
-/// rule`) — and that is returned as [`TransportError::AuthenticationFailed`],
-/// apart from every failure to reach the relay at all, which stays
-/// [`TransportError::ConnectionFailed`]. A caller that says *why* to a person
-/// tells the two apart by the variant
-/// (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
-pub(super) async fn connect_ws(url: &str, auth: Option<&str>) -> Result<RelayWs, TransportError> {
-    let mut req = url
+/// Open a WebSocket to `url`, the relay's channel's route. No header is sent: what a relay
+/// admits is read inside its channel, where its one refusal, not admitted, is
+/// [`TransportError::AuthenticationFailed`]; every failure to reach the relay at all is
+/// [`TransportError::ConnectionFailed`].
+pub(super) async fn connect_ws(url: &str) -> Result<RelayWs, TransportError> {
+    let req = url
         .into_client_request()
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
-    if let Some(a) = auth {
-        let value = a
-            .parse()
-            .map_err(|_| TransportError::ConfigError("invalid Authorization header".into()))?;
-        req.headers_mut().insert("Authorization", value);
-    }
-    let (ws, _) = connect_async(req).await.map_err(|e| match e {
-        WsError::Http(ref answer) if answer.status() == 403 => {
-            TransportError::AuthenticationFailed(format!("the relay refused: {e}"))
-        }
-        e => TransportError::ConnectionFailed(e.to_string()),
-    })?;
+    let (ws, _) = connect_async(req)
+        .await
+        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
     Ok(ws)
 }
 

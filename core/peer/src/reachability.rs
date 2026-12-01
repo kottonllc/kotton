@@ -573,7 +573,6 @@ impl Reachability {
                             slot: format!("{relay} {fingerprint}"),
                             relay: relay.clone(),
                             relay_key: *relay_key,
-                            fingerprint,
                             reservation_key: handle.signing_key,
                             cert_key: self.signing_key.clone(),
                             admit: Arc::clone(&self.paired_keys),
@@ -644,7 +643,6 @@ impl Reachability {
                         slot: format!("{relay} {fingerprint}"),
                         relay: relay.clone(),
                         relay_key: *relay_key,
-                        fingerprint,
                         reservation_key: handle.signing_key.clone(),
                         // The pair's key for this epoch, not the device's and
                         // not the identity's: the contact knows the pair and
@@ -685,7 +683,6 @@ impl Reachability {
                 let task = tokio::spawn(hold_reservation(
                     w.relay,
                     w.relay_key,
-                    w.fingerprint,
                     w.reservation_key,
                     w.cert_key,
                     w.admit,
@@ -725,7 +722,6 @@ struct Wanted {
     relay: String,
     /// The key `relay` proved, which the keys presented there are held under.
     relay_key: Option<RelayId>,
-    fingerprint: String,
     /// Proves the label to the relay.
     reservation_key: SigningKey,
     /// The key a served circuit's handshake answers under.
@@ -736,9 +732,9 @@ struct Wanted {
     handler: PeerHandler,
 }
 
-/// Hold one reservation under `fingerprint`, reconnecting until aborted.
+/// Hold one reservation under `reservation_key`'s label, reconnecting until aborted.
 ///
-/// The reservation *label* is the identity given here (a pair handle); the
+/// The reservation *label* is that key's (a pair handle); the
 /// handshake inside a served circuit answers under `device_key` and admits whom
 /// the live set and `admission` admit, asked at every circuit — the label is
 /// how a dial finds this door, never who answers there.
@@ -746,7 +742,6 @@ struct Wanted {
 async fn hold_reservation(
     relay_url: String,
     relay: Option<RelayId>,
-    fingerprint: String,
     reservation_key: SigningKey,
     device_key: SigningKey,
     paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
@@ -777,7 +772,7 @@ async fn hold_reservation(
         }
     };
     loop {
-        let client = RelayClient::new(&relay_url, fingerprint.clone(), reservation_key.clone())
+        let client = RelayClient::new(&relay_url, reservation_key.clone())
         // Read at every attempt, so a key learned or rotated while this waited
         // is the one the next reservation presents.
         .with_admission(relay.and_then(|r| keys.present_at(&r)))
