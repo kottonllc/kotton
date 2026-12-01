@@ -170,16 +170,16 @@ fn every_command_the_daemons_operator_copy_tells_a_person_to_type_is_one_the_she
             seen.extend(backticked(said).into_iter().map(str::to_string));
         }
     }
-    // The line `kvaultd drop` prints where the vault holds an invited key names
+    // The line `kvaultd drop` prints where the vault holds a key that opens names
     // the verb a person types at the desktop, and is held to the shell the same way.
     let url = "http://203.0.113.9:7700";
     let held = kotton_wire::ipc::UserResponse::NodeRelayResult {
         relay_url: Some(url.to_string()),
         relay_key: Some(hex::encode([9u8; 32])),
         admission: None,
-        invited_held: true,
+        opens_held: true,
     };
-    let door = kvaultd::reach::left_to_rotate(Some(&held)).expect("the door's line where an invited key is held");
+    let door = kvaultd::reach::left_to_rotate(Some(&held)).expect("the door's line where a key that opens is held");
     // And the line it prints where the door could not be asked.
     let unasked = kvaultd::reach::left_to_rotate(None).expect("the door's line where it could not be asked");
     for door in [&door, &unasked] {

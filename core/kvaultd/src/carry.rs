@@ -274,9 +274,9 @@ pub async fn pass(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
             return;
         }
     };
-    // Presented as a tenant would present it: the invited key, when the
+    // Presented as a tenant would present it: the key that opens, when the
     // operator has handed the vault its relay's keys.
-    let admission = crate::reach::invited(runtime);
+    let admission = crate::reach::opens(runtime);
     for (user_id, id) in due {
         // Read when its turn comes, not with the rest: a share's range is
         // seven MiB sealed, and a pass that read every due row first would

@@ -563,16 +563,17 @@ pub async fn capacity(ctx: &PeerContext, user_id: &str) -> UserResponse {
 }
 
 /// A tenant's answer to `NodeRelay`: the first relay of the reach set, by its
-/// key and address. A tenant is one of *the people I invite*: handed the
-/// invited key for it, and never *mine*. `invited_held` is the vault's own
-/// terminal's to be told, and is `false` here whatever the vault holds.
+/// key and address. A tenant opens its vault's door there and stands
+/// elsewhere: handed the key that opens, and never a key that stands.
+/// `opens_held` is the vault's own terminal's to be told, and is `false` here
+/// whatever the vault holds.
 pub(crate) fn where_a_tenant_reserves(runtime: &DeviceRuntime) -> UserResponse {
     let (relay_url, relay_key, admission) = crate::reach::for_tenant(runtime);
     UserResponse::NodeRelayResult {
         relay_url,
         relay_key,
         admission,
-        invited_held: false,
+        opens_held: false,
     }
 }
 

@@ -56,12 +56,15 @@
 //! `enrol` tells the vault to stand at the relays you operate, and a relay's
 //! tells every vault told nothing yet; `relay rule [<r>] <rule>` tells every vault you
 //! told to stand at that relay again, with its keys — found by the relay's key,
-//! never a URL — and `vault drop` rotates the invited key at each relay you
-//! operate that the vault stands at, once the vault no longer lists the pool;
-//! a drop the vault did not answer waits on the desktop until then, for seven
-//! days, and one that ends unrotated is said at the next verb with `relay
-//! rotate [<r>]`, which rotates the invited key on the person's word — the one
-//! act that finishes a drop made at `kvaultd drop`. When the
+//! never a URL — and `vault drop` rotates the invited key and the key that opens
+//! at each relay you operate that the vault stands at, once the vault no longer
+//! lists the pool; a drop the vault did not answer waits on the desktop until
+//! then, for seven days, and one that ends unrotated is said at the next verb
+//! with `relay rotate [<r>]`, which rotates both on the person's word — the one
+//! act that finishes a drop made at `kvaultd drop`. A relay's rule tells one who
+//! stands from one who opens: `relay invite` hands the invited key, which stands,
+//! and with it the key that opens, which the invited hand on; your reach note and
+//! your vault's word to its tenants hand the key that opens and no other. When the
 //! ceremony a vault's enrol runs
 //! offers this device the relay the same `enrol` kept, this device stands
 //! there too, held to that relay's key: the line was the person's own, typed
@@ -510,12 +513,13 @@ fn operate<'a>(
 }
 
 /// What `relay rotate` with nothing typed back is answered with: what a
-/// rotation costs the pools that remain, and how to confirm it. The relay reads
-/// two invited keys, the current one and the one before (`SetRule`). A device
-/// of a tenant of one of this operator's vaults learns the new one from its
-/// vault at its next connect, so one rotation refuses nobody who is still
-/// invited, and the one after it refuses every such device that has not
-/// reconnected to its vault in between. A device stood at the relay by
+/// rotation costs the pools that remain, and how to confirm it. A rotation sets
+/// a new invited key and a new key that opens, and the relay reads two of each,
+/// the current one and the one before (`SetRule`). A device of a tenant of one
+/// of this operator's vaults learns the new key that opens from its vault at its
+/// next connect, and a contact from this person's reach note, so one rotation
+/// refuses nobody who is still invited, and the one after it refuses every such
+/// device that has not reconnected to its vault in between. A device stood at the relay by
 /// `relay invite`, with no vault of this operator, holds only the key its
 /// invite carried (kept sealed, and held again from there): nothing hands it
 /// another — a contact's key in a reach note is read at delivery and not
@@ -524,8 +528,8 @@ fn operate<'a>(
 fn rotate_confirm(to: To<'_>) -> String {
     let name = to.name();
     format!(
-        "relay rotate: this gives the relay '{name}' a new key for the people you invite, and tells every vault \
-         that stands there; your own devices' key is not changed. Each device of the people still invited learns \
+        "relay rotate: this gives the relay '{name}' a new key for the people you invite and a new key that opens, \
+         and tells every vault that stands there; your own devices' key is not changed. Each device of the people still invited learns \
          the new key from its vault when it next connects; until then the relay admits it under the key before, \
          and only until the next rotation — a second rotation refuses every such device that has not reconnected \
          to its vault since this one. A device stood at the relay by an invite of yours alone, with no vault of \
@@ -564,7 +568,7 @@ fn parse_relay<'a>(args: &[&'a str], held: &'a [String]) -> Option<Parsed<'a>> {
 #[async_trait::async_trait]
 impl Command for VaultCommand {
     fn help_text(&self) -> &'static str {
-        "vault [stand [<v>] | move [<v>] <r> | people [<v>] | invite [<v>] <name> [--space <bytes>] | invite [<v>] --me | digits [<v>] <name> | space [<v>] <name> <bytes> | drop [<v>] <name> --confirm <name> | forget [<v>]] — the landlord's verbs for a vault of your own, and forget [<v>] for one whose host is gone; <v> only when this desktop operates more than one vault. A drop rotates the invited key at each relay you operate that the vault stands at, once the vault no longer lists the pool; a drop it did not answer waits on this desktop, and rotates when the vault is next reached within seven days; one still waiting then ends, and your next verb says so, with `relay rotate`. mint and enrol make one; relay and vault operate one: `mint vault`, then `enrol <its line>`, makes one"
+        "vault [stand [<v>] | move [<v>] <r> | people [<v>] | invite [<v>] <name> [--space <bytes>] | invite [<v>] --me | digits [<v>] <name> | space [<v>] <name> <bytes> | drop [<v>] <name> --confirm <name> | forget [<v>]] — the landlord's verbs for a vault of your own, and forget [<v>] for one whose host is gone; <v> only when this desktop operates more than one vault. A drop rotates the invited key and the key that opens at each relay you operate that the vault stands at, once the vault no longer lists the pool; a drop it did not answer waits on this desktop, and rotates when the vault is next reached within seven days; one still waiting then ends, and your next verb says so, with `relay rotate`. mint and enrol make one; relay and vault operate one: `mint vault`, then `enrol <its line>`, makes one"
     }
 
     async fn execute(&self, args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -1081,7 +1085,7 @@ fn spoken(asked: &OperatorVerb, to: To<'_>, answer: UserResponse) -> CommandOutp
             CommandOutput::shapes(vec![Out::Record(vec![("rule".into(), rule_word(rule).to_string())])])
         }
         (OperatorVerb::RotateInvited, UserResponse::RelayRule { rule }) => CommandOutput::shapes(vec![Out::Record(vec![
-            ("invited key".into(), format!("rotated at {}", to.name())),
+            ("invited key and the key that opens".into(), format!("rotated at {}", to.name())),
             ("rule".into(), rule_word(rule).to_string()),
         ])]),
         // The relay's invite, in the one code grammar: the person pastes it at
@@ -2586,7 +2590,7 @@ mod tests {
     fn relay_rotate_prints_rotated_only_for_a_rotation_of_its_own() {
         let rotated = spoken(&OperatorVerb::RotateInvited, To::Only("gate"), UserResponse::RelayRule { rule: AdmissionRule::Anyone });
         assert!(
-            matches!(rotated.out.as_slice(), [Out::Record(rows)] if rows.iter().any(|(k, v)| k == "invited key" && v == "rotated at gate")),
+            matches!(rotated.out.as_slice(), [Out::Record(rows)] if rows.iter().any(|(k, v)| k == "invited key and the key that opens" && v == "rotated at gate")),
             "{:?}",
             rotated.out
         );

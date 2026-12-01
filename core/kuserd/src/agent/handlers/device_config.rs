@@ -67,7 +67,8 @@ pub(crate) async fn coord_set(
 /// Stand this device at the relay `code` names, held to the key the code names
 /// (`UserRequest::RelayStand`): a relay's line — the offer an invite's admit
 /// makes, taken on the person's yes — or a relay's invite, whose *invited*
-/// admission key is kept sealed in `user_id`'s store and presented there. The
+/// admission key is kept sealed in `user_id`'s store and presented there, and
+/// its key that opens beside it, which this person's reach note hands on. The
 /// relay proves the code's key before anything is written; the key is kept and
 /// held before the network is reconfigured, so the first reservation there
 /// presents it.
@@ -81,7 +82,7 @@ pub(crate) async fn relay_stand(
     use kotton_wire::line::{Code, InviteCode};
     let (addresses, key, invited) = match Code::parse(code).map_err(io::Error::other)? {
         Code::Line(line) if line.kind == kotton_wire::ipc::OperatedService::Relay => (line.addresses, line.key, None),
-        Code::Invite(InviteCode::Relay { key, addresses, invited }) => (Some(addresses), key, Some(invited)),
+        Code::Invite(InviteCode::Relay { key, addresses, invited, opens }) => (Some(addresses), key, Some((invited, opens))),
         Code::Line(_) => {
             return Err(io::Error::other(
                 "this is a vault's line: a vault is not a relay to stand at — `enrol <line>` completes the key \
@@ -99,12 +100,13 @@ pub(crate) async fn relay_stand(
     };
     stand_here(runtime, device_db, &addresses, key, |relay| match invited {
         None => Ok(()),
-        Some(invited) => {
+        Some((invited, opens)) => {
             let store = users
                 .get(user_id)
                 .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
-            crate::agent::operator::keep_invited(runtime, &store, relay, kotton_net::rendezvous::AdmissionKey::from_bytes(invited))
-                .map_err(|e| format!("could not keep the invite's key: {e:#}"))
+            use kotton_net::rendezvous::AdmissionKey;
+            crate::agent::operator::keep_invited(runtime, &store, relay, AdmissionKey::from_bytes(invited), AdmissionKey::from_bytes(opens))
+                .map_err(|e| format!("could not keep the invite's keys: {e:#}"))
         }
     })
     .await

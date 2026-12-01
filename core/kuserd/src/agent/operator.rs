@@ -24,9 +24,12 @@
 //! The relay's rule is read and set with two more verbs, over HTTP to the
 //! relay's `POST /operator`, signed by the relay's credential. Setting it is
 //! three steps, in this order, so no rule is narrowed before the operator's own
-//! machines hold a key it reads: the relay's two admission keys — *mine* and
-//! *invited* — are minted if this person keeps none for that relay and kept
-//! sealed beside the credentials (a private object, as they are); every vault
+//! machines hold a key it reads: the relay's three admission keys — *mine* and
+//! *invited*, which let their holder stand and open, and the key that opens,
+//! which lets its holder open and nothing else — are minted if this person keeps
+//! none for that relay (the key that opens alone, where keys kept before it was
+//! read carry none) and kept sealed beside the credentials (a private object, as
+//! they are); every vault
 //! **this desktop told to stand at that relay** is told its reach set again,
 //! with the keys riding beside the relay they belong to (`StandAt`, the
 //! operator's row alone) — none when there is none — and the keys are held in
@@ -35,7 +38,8 @@
 //! **When a dropped pool's invited key rotates.** A pool dropped at a vault
 //! rotates *invited* the same way at each relay this person operates, that
 //! this desktop told the vault to stand at and that keys are kept for — once
-//! the pool is gone: the vault answered the drop with `TenantDropped`, or a
+//! the pool is gone — and the key that opens with it, which is the key the vault
+//! handed that pool's devices: the vault answered the drop with `TenantDropped`, or a
 //! `Tenants` answer of that vault does not list the name. Nothing else says
 //! it is gone; a refusal's sentence, whatever it says, rotates nothing. A drop
 //! owed a rotation is kept as waiting ([`DROPS`]) before `DropTenant` is sent,
@@ -84,8 +88,9 @@
 //! that the relay answers, or that relay is forgotten.
 //!
 //! **`relay rotate [<r>]` rotates *invited* on the person's word**
-//! ([`rotate_invited`]): the rule the relay holds is set again with a new
-//! *invited* key, by the path a drop's rotation takes, one at a time with the
+//! ([`rotate_invited`]), and the key that opens with it, since the invited were
+//! handed both: the rule the relay holds is set again with a new *invited* key
+//! and a new key that opens, by the path a drop's rotation takes, one at a time with the
 //! looks. Before it mints, it asks `Tenants` at each vault with a drop waiting
 //! at that relay, as a look does, and answers only the drops whose pool is no
 //! longer listed — none rotates it again for them — and the note of drops
@@ -111,11 +116,20 @@
 //! relay are found: by the relay's key, never by a URL. The relay is told
 //! nothing; the vault's credential names no relay.
 //!
-//! The keys leave this device three ways and no other: to the operator's own
-//! services (the relay, and the vaults that reserve at it), to another of this
-//! person's own devices in its answer to `NodeRelay`, and — *invited* alone —
-//! to their contacts, inside the reach note sealed to each. No guest is ever
-//! handed one: the shell names a rule, and is answered with a rule.
+//! The keys leave this device four ways and no other: to the operator's own
+//! services (the relay; and the vaults that reserve at it, *mine* and the key that
+//! opens), to another of this person's own devices in its answer to `NodeRelay`
+//! (*mine* and the key that opens), in a relay's invite (*invited* and the key
+//! that opens), and — the key that opens alone — to their contacts, inside the
+//! reach note sealed to each. No guest is ever handed one: the shell names a rule,
+//! and is answered with a rule.
+//!
+//! **Choices taken here.** Every rotation, a drop's and `relay rotate`'s, mints the
+//! invited key and the key that opens together: a dropped tenant held the key that
+//! opens, and an invited person held both. *Mine* is rotated by neither. Keys kept
+//! before the key that opens was read carry none: one is minted at the relay's next
+//! set, and until then the reach note hands nothing and `relay invite` refuses,
+//! naming `relay rule`.
 //!
 //! **A `kotton-operator 1` credential is dropped and said.** It
 //! named a host, one credential over both services; the desktop no longer reads
@@ -153,7 +167,7 @@ const KEPT: &str = "operators";
 /// moves out of it and into [`KEPT`] when `enrol` completes it.
 const MINTED: &str = "operators-minted";
 
-/// The private object that keeps each relay's two admission keys.
+/// The private object that keeps each relay's three admission keys.
 const KEYS: &str = "relay-admission";
 
 /// The private object that keeps the *invited* key of each relay this person
@@ -225,6 +239,11 @@ pub(crate) struct RelayKeys {
     pub key: String,
     pub mine: String,
     pub invited: String,
+    /// The key that opens and nothing else, as [`AdmissionKey::to_text`] writes
+    /// it; empty for keys kept before it was read, until the relay's next set
+    /// mints one.
+    #[serde(default)]
+    pub opens: String,
     /// Whether a rotation was begun here — a new *invited* key minted, by
     /// `relay rotate` ([`rotate_invited`]) or by a look for drops found gone
     /// ([`rotate`]) — and the relay has not yet answered a set since. Written
@@ -273,6 +292,11 @@ impl std::fmt::Debug for RelayKeys {
 impl RelayKeys {
     fn relay(&self) -> Option<RelayId> {
         relay_id(Some(&self.key))
+    }
+
+    /// The key that opens, where one is kept.
+    fn opens(&self) -> Option<AdmissionKey> {
+        AdmissionKey::parse(&self.opens)
     }
 }
 
@@ -682,13 +706,17 @@ fn keep_keys(store: &UserStore, all: &[RelayKeys]) -> anyhow::Result<()> {
     kotton_store::runtime::private::write(store, KEYS, &serde_json::to_vec(all)?)
 }
 
-/// One relay invite's key this person stood this device at a relay with.
+/// One relay invite's keys this person stood this device at a relay with.
 #[derive(Clone, Serialize, Deserialize)]
 struct InvitedKey {
     /// The relay's key, 64 hex.
     key: String,
     /// The *invited* admission key, as [`AdmissionKey::to_text`] writes it.
     invited: String,
+    /// The key that opens the invite carried beside it, to offer on; absent
+    /// from an invite kept before it carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opens: Option<String>,
 }
 
 fn kept_invited(store: &UserStore) -> anyhow::Result<Vec<InvitedKey>> {
@@ -699,20 +727,27 @@ fn kept_invited(store: &UserStore) -> anyhow::Result<Vec<InvitedKey>> {
 }
 
 /// Keep `invited` sealed in this person's store as the key they present at
-/// `relay`, replacing any kept for it, and hold it in this device's keyring.
-pub(crate) fn keep_invited(runtime: &DeviceRuntime, store: &UserStore, relay: &RelayId, invited: AdmissionKey) -> anyhow::Result<()> {
+/// `relay`, and `opens` beside it as the key they offer on, replacing any kept
+/// for it, and hold them in this device's keyring.
+pub(crate) fn keep_invited(
+    runtime: &DeviceRuntime,
+    store: &UserStore,
+    relay: &RelayId,
+    invited: AdmissionKey,
+    opens: AdmissionKey,
+) -> anyhow::Result<()> {
     let mut all = kept_invited(store)?;
     all.retain(|k| relay_id(Some(&k.key)).as_ref() != Some(relay));
-    all.push(InvitedKey { key: hex::encode(relay), invited: invited.to_text() });
+    all.push(InvitedKey { key: hex::encode(relay), invited: invited.to_text(), opens: Some(opens.to_text()) });
     kotton_store::runtime::private::write(store, INVITED, &serde_json::to_vec(&all)?)?;
-    runtime.reachability().relay_keys().hold_invited(store.user_id(), relay, invited);
+    runtime.reachability().relay_keys().hold_invited(store.user_id(), relay, invited, Some(opens));
     Ok(())
 }
 
 /// Hold every relay key this person keeps in this device's keyring, so its
 /// reservations and lookups at those relays present *mine*, and its reach note
-/// offers *invited* — and, at a relay they were invited to, the *invited* key
-/// that invite carried. Each relay's keys are held with the address its
+/// offers the key that opens — and, at a relay they were invited to, the
+/// *invited* key that invite carried, with the key that opens beside it. Each relay's keys are held with the address its
 /// operator credential names ([`operated_url`]), so this device presents
 /// *mine* at that relay as its operator's own device whether or not it stands
 /// there. Called when a person's store is there to read; the
@@ -722,9 +757,9 @@ pub(crate) fn present_kept_keys(runtime: &DeviceRuntime, store: &UserStore) {
         Ok(all) => {
             let kept = held(store).unwrap_or_default();
             for k in all {
-                if let (Some(r), Some(m), Some(i)) = (k.relay(), AdmissionKey::parse(&k.mine), AdmissionKey::parse(&k.invited)) {
+                if let (Some(r), Some(m)) = (k.relay(), AdmissionKey::parse(&k.mine)) {
                     let at = operated_url(&kept, &r);
-                    runtime.reachability().relay_keys().hold_as_operator(store.user_id(), &r, at, m, i);
+                    runtime.reachability().relay_keys().hold_as_operator(store.user_id(), &r, at, m, k.opens());
                 }
             }
         }
@@ -734,7 +769,8 @@ pub(crate) fn present_kept_keys(runtime: &DeviceRuntime, store: &UserStore) {
         Ok(all) => {
             for k in all {
                 if let (Some(r), Some(i)) = (relay_id(Some(&k.key)), AdmissionKey::parse(&k.invited)) {
-                    runtime.reachability().relay_keys().hold_invited(store.user_id(), &r, i);
+                    let opens = k.opens.as_deref().and_then(AdmissionKey::parse);
+                    runtime.reachability().relay_keys().hold_invited(store.user_id(), &r, i, opens);
                 }
             }
         }
@@ -1429,11 +1465,12 @@ fn drop_credential(runtime: &DeviceRuntime, store: &UserStore, credential: &Oper
             .unwrap_or_default()
             .into_iter()
             .find(|k| relay_id(Some(&k.key)) == Some(id))
-            .and_then(|k| AdmissionKey::parse(&k.invited));
-        if let Some(i) = theirs {
-            keyring.hold_invited(store.user_id(), &id, i);
+            .and_then(|k| Some((AdmissionKey::parse(&k.invited)?, k.opens.as_deref().and_then(AdmissionKey::parse))));
+        if let Some((i, opens)) = theirs {
+            keyring.hold_invited(store.user_id(), &id, i, opens);
         }
-        // The reach note offered this relay's *invited* key; it no longer does.
+        // The reach note offered this relay's key that opens as its operator's; it
+        // offers only what an invite there carried, if anything.
         runtime.reach_changed().notify_one();
     }
     Ok(drops_touched)
@@ -2152,7 +2189,8 @@ async fn tell(net: &impl Wire, store: &UserStore, vault: &OperatorCredential, re
             key: hex::encode(relay),
             hint: url.clone(),
             mine: held.map(|k| SecretText::new(k.mine.clone())),
-            invited: held.map(|k| SecretText::new(k.invited.clone())),
+            // The key that opens, to hand its tenants: never *invited*, which stands.
+            opens: held.and_then(RelayKeys::opens).map(|k| SecretText::new(k.to_text())),
         });
         told.push(Stood { key: hex::encode(relay), hint: url.clone() });
     }
@@ -2575,8 +2613,8 @@ fn relay_showed_no_key_for_an_invite(name: &str) -> String {
 /// The refusal of an invite from a relay with no invite key kept yet.
 fn relay_has_no_invite_key(name: &str) -> String {
     format!(
-        "the relay '{name}' has no key for the people you invite yet — `relay rule {name} people_i_invite` \
-         mints it and sets the rule that reads it"
+        "the relay '{name}' has no key for the people you invite, or none to hand on to theirs, yet — \
+         `relay rule {name} people_i_invite` mints them and sets the rule that reads them"
     )
 }
 
@@ -3396,9 +3434,11 @@ fn relay_answered_http(name: &str, status: u16, body: Option<&str>) -> String {
 }
 
 /// An invite to the relay a relay's `credential` names, in the one code
-/// grammar (`InviteCode::Relay`): its key, its address, and the
-/// *invited* admission key this desktop keeps for it — a bearer at member
-/// level, the same key every person this operator invites holds. Refused, with the act that mends it, for a relay that showed
+/// grammar (`InviteCode::Relay`): its key, its address, the *invited*
+/// admission key this desktop keeps for it — a bearer at member level, the same
+/// key every person this operator invites holds — and with it the relay's key
+/// that opens, for the invited to hand on. Refused, naming `relay rule`, where
+/// no key that opens is kept yet. Refused, with the act that mends it, for a relay that showed
 /// no key, one with no keys kept here yet, and one whose rule admits only its
 /// operator's devices: under that rule an invite would admit nobody. The rule
 /// is asked of the relay; nothing else is said to it.
@@ -3414,7 +3454,11 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
         Ok(k) => k,
         Err(e) => return refused(format!("the relay keys kept here do not open: {e:#}")),
     };
-    let Some(invited) = kept.iter().find(|k| k.relay() == Some(id)).and_then(|k| AdmissionKey::parse(&k.invited)) else {
+    let Some((invited, opens)) = kept
+        .iter()
+        .find(|k| k.relay() == Some(id))
+        .and_then(|k| Some((AdmissionKey::parse(&k.invited)?, k.opens()?)))
+    else {
         return refused(relay_has_no_invite_key(name));
     };
     // The relay by the one address this credential holds for it, in the one writing
@@ -3428,7 +3472,8 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
         UserResponse::RelayRule { rule: AdmissionRule::OnlyMyDevices } => refused(relay_admits_only_the_operators(name)),
         UserResponse::RelayRule { .. } => UserResponse::RelayInvite {
             invite: SecretText::new(
-                kotton_wire::line::InviteCode::Relay { key: id, addresses, invited: invited.to_bytes() }.to_text(),
+                kotton_wire::line::InviteCode::Relay { key: id, addresses, invited: invited.to_bytes(), opens: opens.to_bytes() }
+                    .to_text(),
             ),
         },
         other => other,
@@ -3675,13 +3720,14 @@ async fn set_rule(
     set_rule_minting(net, users, record_stores, store, credential, rule, Invited::Kept, || Ok(())).await
 }
 
-/// What a set does with the *invited* key kept for its relay.
+/// What a set does with the *invited* key, and the key that opens, kept for its
+/// relay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Invited {
-    /// Sets the key kept, minted only where none is kept: a rule set, and a
-    /// rotation being finished.
+    /// Sets the keys kept, each minted only where none is kept: a rule set, and
+    /// a rotation being finished.
     Kept,
-    /// Mints a new one — a look's rotation, or `relay rotate`'s — and marks
+    /// Mints a new pair — a look's rotation, or `relay rotate`'s — and marks
     /// the rotation begun, dated now ([`RelayKeys::rotation_begun`],
     /// [`RelayKeys::begun_at`]), in the same sealed write as the key, so no
     /// stop leaves the key kept unmarked. A mark already standing stays, with
@@ -3729,8 +3775,12 @@ async fn set_rule_minting(
         Some(mut k) => {
             if minting {
                 k.invited = AdmissionKey::generate().to_text();
+                k.opens = AdmissionKey::generate().to_text();
                 k.rotation_begun = true;
                 k.begun_at = begun_at;
+            } else if k.opens().is_none() {
+                // Kept before the key that opens was read: one is minted now.
+                k.opens = AdmissionKey::generate().to_text();
             }
             k
         }
@@ -3738,6 +3788,7 @@ async fn set_rule_minting(
             key: hex::encode(id),
             mine: AdmissionKey::generate().to_text(),
             invited: AdmissionKey::generate().to_text(),
+            opens: AdmissionKey::generate().to_text(),
             rotation_begun: minting,
             begun_at,
         },
@@ -3762,7 +3813,8 @@ async fn set_rule_minting(
     // 2. To every vault this desktop told to stand at this relay — its whole
     // reach set again, the keys riding with the relay they belong to — and into
     // this device's keyring. A vault needs *mine* to go on reserving at its
-    // relay under *only my devices*, and *invited* to hand its tenants. Found by
+    // relay under *only my devices*, and the key that opens to hand its tenants.
+    // Found by
     // the relay's key in the desktop's own record: a relay no vault was told to
     // stand at tells none.
     let kept = match held(store) {
@@ -3781,12 +3833,12 @@ async fn set_rule_minting(
             return refused(format!("the vault '{}' did not take the relay's keys: {e}", vault.name));
         }
     }
-    if let (Some(m), Some(i)) = (AdmissionKey::parse(&keys.mine), AdmissionKey::parse(&keys.invited)) {
-        runtime.reachability().relay_keys().hold_as_operator(store.user_id(), &id, Some(relay.as_str()), m, i);
+    if let Some(m) = AdmissionKey::parse(&keys.mine) {
+        runtime.reachability().relay_keys().hold_as_operator(store.user_id(), &id, Some(relay.as_str()), m, keys.opens());
     }
-    // A new invited key is a new note for every contact. Under *the people I
-    // invite* — the one rule that admits a contact — handed over before the
-    // relay is told: the set drops every
+    // A new key that opens is a new note for every contact. Under *the people I
+    // invite* — the one rule that reads it — handed over before the relay is
+    // told: the set drops every
     // reservation it refuses, and a contact whose own reach is this relay and
     // who holds no key yet could be handed the note carrying it only while the
     // relay still admits them. A
@@ -3803,6 +3855,7 @@ async fn set_rule_minting(
         rule,
         mine: Some(keys.mine),
         invited: Some(keys.invited),
+        opens: Some(keys.opens),
     };
     let said = tokio::time::timeout(WITHIN, net.relay(&relay, &credential.key, &set))
     .await
@@ -4055,7 +4108,7 @@ mod tests {
         use kotton_wire::line::InstanceLine;
         let credential = a_relay("gate", "http://203.0.113.9:7700", [8u8; 32]);
         let line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap();
-        let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0 };
+        let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 };
         assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(rule))).is_ok());
         let could_not = RelayOperatorResponse::Refused { reason: "a reason".into() };
         assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(could_not))).is_ok());
@@ -4896,6 +4949,7 @@ mod tests {
             key: hex::encode(relay),
             mine: AdmissionKey::from_bytes([b; 32]).to_text(),
             invited: AdmissionKey::from_bytes([b + 1; 32]).to_text(),
+            opens: AdmissionKey::from_bytes([b + 2; 32]).to_text(),
             rotation_begun: false,
             begun_at: 0,
         };
@@ -4905,7 +4959,7 @@ mod tests {
         let text = |name| kotton_peer::operator::minted_text(OperatedService::Vault, name, &ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]), None).unwrap();
         keep_minted(&store, &[text("home"), text("cellar")]).unwrap();
         let ring = runtime.reachability().relay_keys();
-        keep_invited(&runtime, &store, &gate, AdmissionKey::from_bytes([30u8; 32])).unwrap();
+        keep_invited(&runtime, &store, &gate, AdmissionKey::from_bytes([30u8; 32]), AdmissionKey::from_bytes([31u8; 32])).unwrap();
         present_kept_keys(&runtime, &store);
         assert_eq!(ring.present_for("lee", &gate), Some(AdmissionKey::from_bytes([10u8; 32])), "the operator's own key, before");
 
@@ -4921,7 +4975,11 @@ mod tests {
         assert_eq!(kept_keys(&store).unwrap().iter().map(|k| k.key.clone()).collect::<Vec<_>>(), vec![hex::encode(yard)]);
         assert_eq!(stands(&store).unwrap(), vec![stood(4)], "a vault's record naming the forgotten relay is the vault's");
         assert_eq!(ring.present_for("lee", &gate), Some(AdmissionKey::from_bytes([30u8; 32])), "only the invite's key is presented there now");
-        assert_eq!(ring.offer_for("lee", &gate), None, "the forgotten relay's invited key is still offered");
+        assert_eq!(
+            ring.offer_for("lee", &gate),
+            Some(AdmissionKey::from_bytes([31u8; 32])),
+            "after the relay was forgotten, the key that opens offered is not the one the invite carried"
+        );
         assert!(ring.at("lee", &gate).operated_at.is_none(), "the forgotten relay's address is still read as own");
         assert_eq!(ring.present_for("lee", &yard), Some(AdmissionKey::from_bytes([20u8; 32])));
         let elsewhere = tempfile::tempdir().unwrap();
@@ -5184,7 +5242,7 @@ mod tests {
     #[test]
     fn a_relays_answer_is_the_key_standing_revoked_or_unsaid() {
         use kotton_net::rendezvous::RendezvousError;
-        let rule = || Ok(RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0 });
+        let rule = || Ok(RelayOperatorResponse::Rule { rule: AdmissionRule::OnlyMyDevices, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 });
         let http = |status| Err(RendezvousError::HttpError { status, body: "not an operator of this relay".into() });
         assert_eq!(relay_said(true, Some(rule())), Asked::Stands);
         assert_eq!(relay_said(true, Some(Ok(RelayOperatorResponse::Refused { reason: "no".into() }))), Asked::Stands);
@@ -5588,9 +5646,11 @@ mod tests {
         refuse_stands: std::sync::atomic::AtomicUsize,
         /// How many sets never reach the relay, which takes nothing.
         unreached_sets: std::sync::atomic::AtomicUsize,
-        /// The invited key each set at the relay named.
+        /// The key that opens each set at the relay named.
         set_with: std::sync::Mutex<Vec<String>>,
-        /// The invited key each set the relay took held, in order.
+        /// The invited key each set at the relay named, beside it.
+        set_invited: std::sync::Mutex<Vec<String>>,
+        /// The key that opens each set the relay took held, in order.
         took: std::sync::Mutex<Vec<String>>,
         /// The drops that waited when `DropTenant` was sent.
         waiting_at_drop: std::sync::Mutex<Option<Vec<WaitingDrop>>>,
@@ -5618,6 +5678,7 @@ mod tests {
                 refuse_stands: Default::default(),
                 unreached_sets: Default::default(),
                 set_with: Default::default(),
+                set_invited: Default::default(),
                 took: Default::default(),
                 waiting_at_drop: Default::default(),
                 lists_at: Default::default(),
@@ -5673,7 +5734,7 @@ mod tests {
                 } else {
                     let keys = relays
                         .iter()
-                        .map(|r| (r.key.clone(), r.invited.as_ref().map(|k| k.expose().to_string()).unwrap_or_default()))
+                        .map(|r| (r.key.clone(), r.opens.as_ref().map(|k| k.expose().to_string()).unwrap_or_default()))
                         .collect();
                     self.told.lock().unwrap().push((vault.to_string(), keys));
                     UserResponse::Ok
@@ -5712,23 +5773,24 @@ mod tests {
             request: &RelayOperatorRequest,
         ) -> Result<RelayOperatorResponse, kotton_net::rendezvous::RendezvousError> {
             tokio::task::yield_now().await;
-            let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::Anyone, mine_epoch: 0, invited_epoch: 0 };
+            let rule = RelayOperatorResponse::Rule { rule: AdmissionRule::Anyone, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 };
             match request {
                 RelayOperatorRequest::ReadRule => {
                     self.said.lock().unwrap().push("ReadRule");
                     Ok(rule)
                 }
-                RelayOperatorRequest::SetRule { invited, .. } => {
+                RelayOperatorRequest::SetRule { opens, invited, .. } => {
                     self.said.lock().unwrap().push("SetRule");
                     self.set_at.lock().unwrap().push(url.to_string());
-                    self.set_with.lock().unwrap().push(invited.clone().unwrap_or_default());
+                    self.set_with.lock().unwrap().push(opens.clone().unwrap_or_default());
+                    self.set_invited.lock().unwrap().push(invited.clone().unwrap_or_default());
                     if take_one(&self.unreached_sets) {
                         return Err(kotton_net::rendezvous::RendezvousError::Clock("the relay was not reached".into()));
                     }
                     if take_one(&self.refuse_sets) {
                         return Ok(RelayOperatorResponse::Refused { reason: "not now".into() });
                     }
-                    self.took.lock().unwrap().push(invited.clone().unwrap_or_default());
+                    self.took.lock().unwrap().push(opens.clone().unwrap_or_default());
                     if take_one(&self.lose_sets) {
                         // The relay took it; its answer never arrives.
                         return Err(kotton_net::rendezvous::RendezvousError::Clock("the answer was lost".into()));
@@ -5755,8 +5817,9 @@ mod tests {
 
     const GATE: [u8; 32] = [5u8; 32];
     const GATE_URL: &str = "http://203.0.113.9:7700";
-    /// The *invited* key the desk keeps for the relay before any rotation.
-    fn first_invited() -> String {
+    /// The key that opens the desk keeps for the relay before any rotation, which
+    /// every rotation mints anew beside *invited*, and which the vault is told.
+    fn first_opens() -> String {
         AdmissionKey::from_bytes([11u8; 32]).to_text()
     }
 
@@ -5777,6 +5840,7 @@ mod tests {
             key: hex::encode(GATE),
             mine: AdmissionKey::from_bytes([10u8; 32]).to_text(),
             invited: first_invited(),
+            opens: first_opens(),
             rotation_begun: false,
             begun_at: 0,
         };
@@ -5788,8 +5852,17 @@ mod tests {
         (store, runtime, users)
     }
 
+    /// The *invited* key the desk keeps for the relay before any rotation.
+    fn first_invited() -> String {
+        AdmissionKey::from_bytes([15u8; 32]).to_text()
+    }
+
     fn invited_kept(store: &UserStore) -> String {
         kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(GATE)).expect("the relay's keys").invited
+    }
+
+    fn opens_kept(store: &UserStore) -> String {
+        kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(GATE)).expect("the relay's keys").opens
     }
 
     fn pools_waiting(store: &UserStore) -> Vec<(String, Vec<bool>)> {
@@ -5846,9 +5919,12 @@ mod tests {
         let at_drop = fake.waiting_at_drop.lock().unwrap().clone().unwrap();
         assert_eq!(at_drop.iter().map(|d| d.pool.as_str()).collect::<Vec<_>>(), ["sam"], "the record was not kept before the drop was sent");
         assert_eq!(fake.said(), [&["Tenants", "DropTenant"][..], &ROTATION[..]].concat());
-        let now = invited_kept(&store);
-        assert_ne!(now, first_invited(), "the invited key did not rotate");
+        let now = opens_kept(&store);
+        assert_ne!(now, first_opens(), "the key that opens did not rotate");
         assert_eq!(*fake.set_with.lock().unwrap(), [now]);
+        let invited = invited_kept(&store);
+        assert_ne!(invited, first_invited(), "the invited key did not rotate");
+        assert_eq!(*fake.set_invited.lock().unwrap(), [invited], "the relay was not set the new invited key");
         assert!(pools_waiting(&store).is_empty(), "the relay answered and the record stays");
     }
 
@@ -5871,7 +5947,7 @@ mod tests {
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "home", drop_of("sam")).await);
         assert!(message.starts_with("the vault answered: "), "the vault's refusal is not held in kuserd's sentence: {message}");
         assert_eq!(fake.said(), ["Tenants", "DropTenant", "Tenants"], "a refusal with the name listed rotated the key");
-        assert_eq!(invited_kept(&store), first_invited());
+        assert_eq!(opens_kept(&store), first_opens());
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![false])], "a refusal cleared the record");
 
         let temp = tempfile::tempdir().unwrap();
@@ -5884,14 +5960,14 @@ mod tests {
         *fake.drop.lock().unwrap() = keeps_nothing();
         let _ = speak_by(&fake, &users, &stores, "lee", "home", drop_of("sam")).await;
         assert_eq!(fake.said(), ["Tenants", "DropTenant", "Tenants", "DropTenant", "Tenants"], "a refusal rotated the key");
-        assert_eq!(invited_kept(&store), first_invited());
+        assert_eq!(opens_kept(&store), first_opens());
         fake.lists(Some(&[]));
         let _ = speak_by(&fake, &users, &stores, "lee", "home", drop_of("sam")).await;
         assert_eq!(
             fake.said(),
             [&["Tenants", "DropTenant", "Tenants", "DropTenant", "Tenants", "DropTenant", "Tenants"][..], &ROTATION[..]].concat()
         );
-        assert_ne!(invited_kept(&store), first_invited(), "a name no longer listed did not rotate the key");
+        assert_ne!(opens_kept(&store), first_opens(), "a name no longer listed did not rotate the key");
         assert!(pools_waiting(&store).is_empty());
     }
 
@@ -5914,12 +5990,12 @@ mod tests {
         assert!(message.contains("the drop may not have reached it, and the invited key rotates when the vault is next reached"), "{message}");
         assert_eq!(fake.said(), ["Tenants", "DropTenant", "Tenants"]);
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![false])], "the unanswered drop is not kept as waiting");
-        assert_eq!(invited_kept(&store), first_invited());
+        assert_eq!(opens_kept(&store), first_opens());
 
         fake.lists(Some(&[]));
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the rotation was not finished");
         assert_eq!(fake.said(), [&["Tenants", "DropTenant", "Tenants", "Tenants"][..], &ROTATION[..]].concat());
-        assert_ne!(invited_kept(&store), first_invited(), "the key did not rotate once the name was gone");
+        assert_ne!(opens_kept(&store), first_opens(), "the key did not rotate once the name was gone");
         assert!(pools_waiting(&store).is_empty(), "the record outlived its rotation");
     }
 
@@ -5968,7 +6044,7 @@ mod tests {
             "the vault 'home' keeps no pool named 'sam' — nothing was dropped and nothing is kept, so no key rotates"
         );
         assert!(kotton_store::runtime::private::read(&store, DROPS).unwrap().is_none(), "a record was kept for a name never kept");
-        assert_eq!(invited_kept(&store), first_invited());
+        assert_eq!(opens_kept(&store), first_opens());
     }
 
     /// **A drop said twice sets the relay once.** The first is answered and
@@ -5982,14 +6058,14 @@ mod tests {
         let fake = Fake::new(&runtime, &store);
         fake.lists(Some(&["sam"]));
         let _ = speak_by(&fake, &users, &stores, "lee", "home", drop_of("sam")).await;
-        let rotated = invited_kept(&store);
+        let rotated = opens_kept(&store);
         fake.lists(Some(&[]));
         let answer = speak_by(&fake, &users, &stores, "lee", "home", drop_of("sam")).await;
         assert_eq!(*fake.set_with.lock().unwrap(), std::slice::from_ref(&rotated), "a drop said again set the relay again");
         let message = refusal(answer);
         assert!(message.contains("keeps no pool named 'sam'"), "{message}");
         assert_eq!(fake.said(), [&["Tenants", "DropTenant"][..], &ROTATION[..], &["Tenants"][..]].concat());
-        assert_eq!(invited_kept(&store), rotated);
+        assert_eq!(opens_kept(&store), rotated);
         assert!(pools_waiting(&store).is_empty());
     }
 
@@ -6040,7 +6116,7 @@ mod tests {
         let _ = speak_by(&fake, &users, &stores, "lee", "home", OperatorVerb::SetQuota { pool: "kim".into(), quota: 9 }).await;
         assert_eq!(fake.said(), ["SetQuota"], "a verb's look dialled for a drop whose wait is over");
         assert!(pools_waiting(&store).is_empty());
-        assert_eq!(invited_kept(&store), first_invited());
+        assert_eq!(opens_kept(&store), first_opens());
     }
 
     /// **A drop whose vault no kept credential names is cleared on the pass**,
@@ -6097,7 +6173,7 @@ mod tests {
         );
         let set_with = fake.set_with.lock().unwrap().clone();
         assert_eq!(set_with.len(), 1, "two looks set the relay {} times", set_with.len());
-        assert_eq!(set_with, [invited_kept(&store)], "the key set is not the one kept");
+        assert_eq!(set_with, [opens_kept(&store)], "the key set is not the one kept");
         assert!(pools_waiting(&store).is_empty());
     }
 
@@ -6141,13 +6217,13 @@ mod tests {
         assert_eq!(fake.said(), [&["Tenants", "DropTenant"][..], &ROTATION[..]].concat(), "the vaults were not told before the set");
         fake.lists(Some(&[]));
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![true])], "a set the relay refused cleared the record");
-        let minted = invited_kept(&store);
-        assert_ne!(minted, first_invited());
+        let minted = opens_kept(&store);
+        assert_ne!(minted, first_opens());
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
         let set_with = fake.set_with.lock().unwrap().clone();
         assert_eq!(set_with, [minted.clone(), minted.clone()], "the rotation was begun again rather than finished");
-        assert_eq!(invited_kept(&store), minted, "a second key was minted");
+        assert_eq!(opens_kept(&store), minted, "a second key was minted");
         assert!(pools_waiting(&store).is_empty(), "the relay answered and the record stays");
     }
 
@@ -6167,18 +6243,18 @@ mod tests {
         let fake = Fake::new(&runtime, &store);
         let _ = look_at_every_vault(&fake, &users, &stores, &store).await;
         assert_eq!(fake.said(), [&["Tenants"][..], &ROTATION[..]].concat(), "two drops gone rotated the relay twice");
-        assert_ne!(invited_kept(&store), first_invited(), "a drop whose key was not minted was finished with the old one");
+        assert_ne!(opens_kept(&store), first_opens(), "a drop whose key was not minted was finished with the old one");
         assert!(pools_waiting(&store).is_empty());
 
         for pool in ["sam", "kim"] {
             wait_for_rotation(&store, &vault, pool, std::slice::from_ref(&gate)).unwrap();
             mark_minted(&store, &[(vault.clone(), pool.into())], &gate).unwrap();
         }
-        let kept = invited_kept(&store);
+        let kept = opens_kept(&store);
         let fake = Fake::new(&runtime, &store);
         let _ = look_at_every_vault(&fake, &users, &stores, &store).await;
         assert_eq!(*fake.set_with.lock().unwrap(), std::slice::from_ref(&kept), "both minted: the key kept is set, once");
-        assert_eq!(invited_kept(&store), kept);
+        assert_eq!(opens_kept(&store), kept);
     }
 
     /// **A waiting drop is cleared by an invite for its name answered as the
@@ -6280,7 +6356,7 @@ mod tests {
 
         let answer = speak_by(&fake, &users, &stores, "lee", "home", OperatorVerb::Pools).await;
         assert!(matches!(answer, UserResponse::VaultTenants { .. }), "said twice: {answer:?}");
-        assert_eq!(invited_kept(&store), first_invited(), "nothing rotated while it was said");
+        assert_eq!(opens_kept(&store), first_opens(), "nothing rotated while it was said");
     }
 
     /// **`relay rotate` rotates *invited* by the rotation's own path and answers
@@ -6302,16 +6378,19 @@ mod tests {
         assert!(matches!(answer, UserResponse::RelayRule { rule: AdmissionRule::Anyone }), "{answer:?}");
         let path = [&["Tenants"][..], &ROTATION[..]].concat();
         assert_eq!(fake.said(), path, "the rotation took another path");
-        let rotated = invited_kept(&store);
-        assert_ne!(rotated, first_invited(), "the invited key did not rotate");
+        let rotated = opens_kept(&store);
+        assert_ne!(rotated, first_opens(), "the key that opens did not rotate");
         assert_eq!(fake.set_with.lock().unwrap().clone(), std::slice::from_ref(&rotated));
+        let invited = invited_kept(&store);
+        assert_ne!(invited, first_invited(), "the invited key did not rotate");
+        assert_eq!(fake.set_invited.lock().unwrap().clone(), std::slice::from_ref(&invited), "the relay was not set the new invited key");
         assert!(pools_waiting(&store).is_empty(), "a drop waiting at the relay is still owed its rotation");
         assert!(ended_unrotated(&store).unwrap().is_empty(), "the note of drops ended there outlived the rotation");
 
         fake.lists(Some(&[]));
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
         assert_eq!(fake.said(), path, "a look rotated the relay again");
-        assert_eq!(invited_kept(&store), rotated);
+        assert_eq!(opens_kept(&store), rotated);
     }
 
     /// Whether the relay's kept keys say a rotation was begun there.
@@ -6336,14 +6415,14 @@ mod tests {
         counter(&fake).store(1, std::sync::atomic::Ordering::SeqCst);
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         assert!(!matches!(answer, UserResponse::RelayRule { .. }), "{stop}: the stop was answered as a rotation");
-        let minted = invited_kept(&store);
-        assert_ne!(minted, first_invited(), "{stop}: no key was kept");
+        let minted = opens_kept(&store);
+        assert_ne!(minted, first_opens(), "{stop}: no key was kept");
         assert!(rotation_begun(&store), "{stop}: the rotation begun is not marked");
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![true])], "{stop}: the drop found gone is not marked minted");
 
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await);
         assert_eq!(message, rotation_finished_sentence("gate"), "{stop}: the finishing saying did not say so");
-        assert_eq!(invited_kept(&store), minted, "{stop}: the verb said again minted a second key");
+        assert_eq!(opens_kept(&store), minted, "{stop}: the verb said again minted a second key");
         let set_with = fake.set_with.lock().unwrap().clone();
         assert!(!set_with.is_empty() && set_with.iter().all(|k| *k == minted), "{stop}: the relay was handed {set_with:?}");
         assert!(!rotation_begun(&store), "{stop}: the relay answered and the mark stays");
@@ -6351,7 +6430,7 @@ mod tests {
 
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         assert!(matches!(answer, UserResponse::RelayRule { .. }), "{stop}: {answer:?}");
-        assert_ne!(invited_kept(&store), minted, "{stop}: a finished rotation was finished again");
+        assert_ne!(opens_kept(&store), minted, "{stop}: a finished rotation was finished again");
     }
 
     /// [`said_again_after`] the relay refused the set, after the vaults were
@@ -6395,13 +6474,13 @@ mod tests {
         assert!(matches!(answer, UserResponse::RelayRule { .. }), "{answer:?}");
         assert_eq!(fake.said(), [&["Tenants"][..], &ROTATION[..]].concat());
         assert_eq!(pools_waiting(&store), [("kim".to_string(), vec![false])], "a drop still listed was answered");
-        let rotated = invited_kept(&store);
-        assert_ne!(rotated, first_invited());
+        let rotated = opens_kept(&store);
+        assert_ne!(rotated, first_opens());
 
         fake.lists(Some(&[]));
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
         assert_eq!(fake.said(), [&["Tenants"][..], &ROTATION[..], &["Tenants"][..], &ROTATION[..]].concat());
-        assert_ne!(invited_kept(&store), rotated, "the drop found gone later was finished with the verb's key");
+        assert_ne!(opens_kept(&store), rotated, "the drop found gone later was finished with the verb's key");
         assert!(pools_waiting(&store).is_empty());
 
         wait_for_rotation(&store, &vault, "sam", std::slice::from_ref(&gate)).unwrap();
@@ -6481,8 +6560,8 @@ mod tests {
         let answer = speak_by(fake, users, stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         let after = kotton_peer::rendezvous::unix_now();
         assert!(!matches!(answer, UserResponse::RelayRule { .. }), "a relay not reached was answered as a rotation: {answer:?}");
-        let minted = invited_kept(store);
-        assert_ne!(minted, first_invited(), "no key was kept");
+        let minted = opens_kept(store);
+        assert_ne!(minted, first_opens(), "no key was kept");
         assert!(rotation_begun(store), "the rotation begun is not marked");
         let dated = kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(GATE)).expect("the relay's keys").begun_at;
         assert!((before..=after).contains(&dated), "the verb's mint is dated {dated} outside {before}..={after}");
@@ -6514,7 +6593,7 @@ mod tests {
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the pass left the rotation unfinished");
         assert_eq!(fake.said()[at_the_verb..], [&["Tenants"][..], &ROTATION[..]].concat(), "the pass took another path");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&minted), "the relay was handed another key");
-        assert_eq!(invited_kept(&store), minted, "the pass minted a key");
+        assert_eq!(opens_kept(&store), minted, "the pass minted a key");
         assert!(!rotation_begun(&store), "the relay answered and the mark stays");
         assert_eq!(pools_waiting(&store), [("kim".to_string(), vec![false])], "the pass cleared a drop not found gone, or left one found gone");
 
@@ -6548,14 +6627,14 @@ mod tests {
         assert!(message.contains("say `relay rotate gate` again only to rotate anew"), "{message}");
         assert_eq!(fake.said()[at_the_verb..], ROTATION, "the finishing saying asked a vault or took another path");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&minted));
-        assert_eq!(invited_kept(&store), minted, "the finishing saying minted a key");
+        assert_eq!(opens_kept(&store), minted, "the finishing saying minted a key");
         assert!(!rotation_begun(&store));
         assert_eq!(pools_waiting(&store), [("kim".to_string(), vec![false])], "a drop not asked about was answered");
         assert_eq!(ended_unrotated(&store).unwrap().len(), 1, "a saying that minted nothing cleared the note of drops ended");
 
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         assert!(matches!(answer, UserResponse::RelayRule { .. }), "said again it did not rotate anew: {answer:?}");
-        assert_ne!(invited_kept(&store), minted);
+        assert_ne!(opens_kept(&store), minted);
         assert!(pools_waiting(&store).is_empty(), "the drop found gone at the new rotation still waits");
         assert!(ended_unrotated(&store).unwrap().is_empty());
     }
@@ -6579,7 +6658,7 @@ mod tests {
         fake.unreached_sets.store(1, std::sync::atomic::Ordering::SeqCst);
 
         assert!(look_at_every_vault(&fake, &users, &stores, &store).await, "a rotation not reached was said finished");
-        let newer = invited_kept(&store);
+        let newer = opens_kept(&store);
         assert_ne!(newer, first, "the look finished the drop found gone with a key minted before it was found gone");
         assert!(rotation_begun(&store), "the look's key cleared the mark the relay has not answered");
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![true])]);
@@ -6587,7 +6666,7 @@ mod tests {
 
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await);
         assert_eq!(message, rotation_finished_sentence("gate"));
-        assert_eq!(invited_kept(&store), newer, "the verb said again minted a key");
+        assert_eq!(opens_kept(&store), newer, "the verb said again minted a key");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&newer), "the relay was handed a key not kept");
         assert!(!rotation_begun(&store));
         assert!(pools_waiting(&store).is_empty(), "the drop marked minted with the key kept still waits");
@@ -6611,7 +6690,7 @@ mod tests {
         let at_the_verb = fake.said().len();
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the pass left a rotation unfinished");
-        let newer = invited_kept(&store);
+        let newer = opens_kept(&store);
         assert_ne!(newer, first, "the drop found gone was finished with a key minted before it was found gone");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&newer), "the relay took another key, or two");
         assert_eq!(fake.said()[at_the_verb..], [&["Tenants"][..], &ROTATION[..]].concat(), "the pass took another path");
@@ -6634,13 +6713,13 @@ mod tests {
         let set = OperatorVerb::SetRule { rule: AdmissionRule::Anyone };
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", set).await;
         assert!(matches!(answer, UserResponse::RelayRule { .. }), "{answer:?}");
-        assert_eq!(invited_kept(&store), minted, "the rule set minted a key");
+        assert_eq!(opens_kept(&store), minted, "the rule set minted a key");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&minted));
         assert!(!rotation_begun(&store), "the relay answered the rule set and the mark stays");
 
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         assert!(matches!(answer, UserResponse::RelayRule { .. }), "{answer:?}");
-        assert_ne!(invited_kept(&store), minted, "a rotation the rule set finished was finished again");
+        assert_ne!(opens_kept(&store), minted, "a rotation the rule set finished was finished again");
     }
 
     /// **The mark is written in the same write as the key it marks.** A write
@@ -6659,7 +6738,7 @@ mod tests {
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await);
         stop_after_keys_writes(None);
         assert!(message.starts_with("could not keep the relay's keys"), "{message}");
-        assert_eq!(invited_kept(&store), first_invited(), "a failed write kept a key");
+        assert_eq!(opens_kept(&store), first_opens(), "a failed write kept a key");
         assert!(!rotation_begun(&store), "a failed write kept a mark");
         assert_eq!(fake.said(), ["ReadRule"], "a key not kept was told");
 
@@ -6668,7 +6747,7 @@ mod tests {
         let answer = speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await;
         stop_after_keys_writes(None);
         assert!(!matches!(answer, UserResponse::RelayRule { .. }), "{answer:?}");
-        assert_ne!(invited_kept(&store), first_invited(), "the one write did not keep the key");
+        assert_ne!(opens_kept(&store), first_opens(), "the one write did not keep the key");
         assert!(rotation_begun(&store), "a stop after the write that kept the key left it unmarked");
     }
 
@@ -6692,6 +6771,7 @@ mod tests {
             key: hex::encode(YARD),
             mine: AdmissionKey::from_bytes([12u8; 32]).to_text(),
             invited: AdmissionKey::from_bytes([13u8; 32]).to_text(),
+            opens: AdmissionKey::from_bytes([14u8; 32]).to_text(),
             rotation_begun: false,
             begun_at: 0,
         });
@@ -6714,8 +6794,8 @@ mod tests {
         wait_for_rotation(store, &hex::encode([3u8; 32]), "kim", &relays).unwrap();
     }
 
-    fn invited_kept_at(store: &UserStore, relay: [u8; 32]) -> String {
-        kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(relay)).expect("the relay's keys").invited
+    fn opens_kept_at(store: &UserStore, relay: [u8; 32]) -> String {
+        kept_keys(store).unwrap().into_iter().find(|k| k.key == hex::encode(relay)).expect("the relay's keys").opens
     }
 
     /// **One pass sets each relay once for the drops of every vault it finds
@@ -6733,8 +6813,8 @@ mod tests {
         let fake = Fake::new(&runtime, &store);
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the pass left the rotation unfinished");
-        let new = invited_kept(&store);
-        assert_ne!(new, first_invited(), "the invited key did not rotate");
+        let new = opens_kept(&store);
+        assert_ne!(new, first_opens(), "the key that opens did not rotate");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&new), "the relay took more than the one new key");
         assert_eq!(*fake.set_with.lock().unwrap(), std::slice::from_ref(&new), "the relay was set more than once");
         assert_eq!(fake.told_at("home", GATE), std::slice::from_ref(&new), "home was not told the one key");
@@ -6760,14 +6840,14 @@ mod tests {
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
         assert_eq!(fake.said(), ["Tenants", "Tenants", "ReadRule", "StandAt", "StandAt", "SetRule"], "the pass rotated before it read every vault");
-        let first = invited_kept(&store);
-        assert_ne!(first, first_invited());
+        let first = opens_kept(&store);
+        assert_ne!(first, first_opens());
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&first), "one vault answering rotated the relay more than once");
         assert_eq!(pools_waiting(&store), [("kim".to_string(), vec![false])], "the silent vault's drop was answered or marked minted");
 
         fake.lists_at("barn", Some(&[]));
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
-        let second = invited_kept(&store);
+        let second = opens_kept(&store);
         assert_ne!(second, first, "the drop found gone later was finished with a key minted before it was found gone");
         assert_eq!(*fake.took.lock().unwrap(), [first, second.clone()]);
         assert_eq!(fake.told_at("barn", GATE).last(), Some(&second));
@@ -6783,7 +6863,7 @@ mod tests {
         let (store, runtime, users) = a_desk_of_two(&temp, &[GATE, YARD]).await;
         let stores = RecordStores::new();
         a_drop_waiting_at_each(&store, &[GATE, YARD]);
-        let yard_before = invited_kept_at(&store, YARD);
+        let yard_before = opens_kept_at(&store, YARD);
         let fake = Fake::new(&runtime, &store);
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await);
@@ -6792,8 +6872,8 @@ mod tests {
         let mut each = vec![GATE_URL.to_string(), YARD_URL.to_string()];
         each.sort();
         assert_eq!(set_at, each, "a relay was set other than once");
-        let (gate, yard) = (invited_kept(&store), invited_kept_at(&store, YARD));
-        assert!(gate != first_invited() && yard != yard_before, "a relay's invited key did not rotate");
+        let (gate, yard) = (opens_kept(&store), opens_kept_at(&store, YARD));
+        assert!(gate != first_opens() && yard != yard_before, "a relay's key that opens did not rotate");
         let mut took = fake.took.lock().unwrap().clone();
         took.sort();
         let mut want = vec![gate.clone(), yard.clone()];
@@ -6822,7 +6902,7 @@ mod tests {
         let at_the_verb = fake.said().len();
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the pass left a rotation unfinished");
-        let newer = invited_kept(&store);
+        let newer = opens_kept(&store);
         assert_ne!(newer, first, "a drop found gone was finished with a key minted before it was found gone");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&newer), "the relay took another key, or two");
         assert_eq!(fake.said()[at_the_verb..], ["Tenants", "Tenants", "ReadRule", "StandAt", "StandAt", "SetRule"]);
@@ -6851,8 +6931,8 @@ mod tests {
         let unfinished = look_at_every_vault(&fake, &users, &stores, &store).await;
         stop_after_keys_writes(None);
         assert!(unfinished, "a relay not reached was said finished");
-        let minted = invited_kept(&store);
-        assert_ne!(minted, first_invited(), "the one write did not keep the key");
+        let minted = opens_kept(&store);
+        assert_ne!(minted, first_opens(), "the one write did not keep the key");
         assert_eq!(*fake.set_with.lock().unwrap(), std::slice::from_ref(&minted), "the stopped pass sent more than the one key");
         assert!(fake.took.lock().unwrap().is_empty());
         assert_eq!(
@@ -6864,7 +6944,7 @@ mod tests {
 
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "the next pass left the rotation unfinished");
         assert_eq!(fake.said()[stopped..], ["Tenants", "Tenants", "ReadRule", "StandAt", "StandAt", "SetRule"]);
-        assert_eq!(invited_kept(&store), minted, "the next pass minted again");
+        assert_eq!(opens_kept(&store), minted, "the next pass minted again");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&minted), "the relay took a key other than the one kept");
         assert!(pools_waiting(&store).is_empty(), "the relay answered and a drop still waits");
     }
@@ -6895,8 +6975,8 @@ mod tests {
         fake.refuse_sets.store(1, std::sync::atomic::Ordering::SeqCst);
         assert!(look_at_every_vault(&fake, &users, &stores, &store).await, "{by:?}: a set refused was said finished");
         assert_eq!(fake.said(), [&["Tenants"][..], &ROTATION[..]].concat(), "{by:?}: the pass took another path");
-        let minted = invited_kept(&store);
-        assert_ne!(minted, first_invited(), "{by:?}: no key was minted");
+        let minted = opens_kept(&store);
+        assert_ne!(minted, first_opens(), "{by:?}: no key was minted");
         assert_eq!(fake.told_at("home", GATE), std::slice::from_ref(&minted), "{by:?}: the vault was not told the key");
         assert!(fake.took.lock().unwrap().is_empty(), "{by:?}: the relay took a set it refused");
         assert_eq!(pools_waiting(&store), [("sam".to_string(), vec![true])]);
@@ -6920,7 +7000,7 @@ mod tests {
         assert!(!look_at_every_vault(&fake, &users, &stores, &store).await, "{by:?}: the pass left the rotation unfinished");
         assert!(!fake.said()[cleared..].contains(&"Tenants"), "{by:?}: the finish asked a vault: {:?}", fake.said());
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&minted), "{by:?}: the relay did not take the key kept");
-        assert_eq!(invited_kept(&store), minted, "{by:?}: the pass minted a key");
+        assert_eq!(opens_kept(&store), minted, "{by:?}: the pass minted a key");
         assert!(!rotation_begun(&store), "{by:?}: the relay answered and the mark stays");
         let kept = String::from_utf8(kotton_store::runtime::private::read(&store, KEYS).unwrap().expect("the keys are kept")).unwrap();
         assert!(
@@ -6968,11 +7048,12 @@ mod tests {
         let mut keys = kept_keys(store).unwrap();
         let k = keys.iter_mut().find(|k| k.key == hex::encode(GATE)).expect("the relay's keys");
         k.invited = AdmissionKey::from_bytes([14u8; 32]).to_text();
+        k.opens = AdmissionKey::from_bytes([16u8; 32]).to_text();
         k.rotation_begun = true;
         k.begun_at = kotton_peer::rendezvous::unix_now() - A_ROTATION_IS_FINISHED_FOR.as_secs();
-        let invited = k.invited.clone();
+        let opens = k.opens.clone();
         keep_keys(store, &keys).unwrap();
-        invited
+        opens
     }
 
     /// **A rotation begun past its end is not dialled for, and is said once**
@@ -7014,7 +7095,7 @@ mod tests {
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "gate", OperatorVerb::RotateInvited).await);
         assert_eq!(message, rotation_finished_sentence("gate"));
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&kept), "the relay was not handed the key kept");
-        assert_eq!(invited_kept(&store), kept, "the verb minted a key");
+        assert_eq!(opens_kept(&store), kept, "the verb minted a key");
         assert!(!rotation_begun(&store));
     }
 
@@ -7032,7 +7113,7 @@ mod tests {
         assert_eq!(message, rotation_finished_sentence("gate"));
         assert_eq!(fake.said(), ROTATION, "the finish took another path");
         assert_eq!(*fake.took.lock().unwrap(), std::slice::from_ref(&kept));
-        assert_eq!(invited_kept(&store), kept, "the verb minted a key");
+        assert_eq!(opens_kept(&store), kept, "the verb minted a key");
         assert!(!rotation_begun(&store));
         let answer = speak_by(&fake, &users, &stores, "lee", "home", OperatorVerb::Pools).await;
         assert!(matches!(answer, UserResponse::VaultTenants { .. }), "a finished rotation was said as unanswered: {answer:?}");
@@ -7055,7 +7136,7 @@ mod tests {
 
         assert!(look_at_every_vault(&fake, &users, &stores, &store).await, "a set refused was said finished");
         assert_eq!(fake.said()[at_the_verb..], [&["Tenants"][..], &ROTATION[..]].concat(), "the finish followed the look's set");
-        let newer = invited_kept(&store);
+        let newer = opens_kept(&store);
         assert!(rotation_begun(&store));
         let after_the_pass = fake.said().len();
 

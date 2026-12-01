@@ -666,7 +666,7 @@ mod tests {
                 present: kotton_wire::ipc::SecretText::new(kotton_net::rendezvous::AdmissionKey::from_bytes([9; 32]).to_text()),
                 offer: Some(kotton_wire::ipc::SecretText::new(kotton_net::rendezvous::AdmissionKey::from_bytes([8; 32]).to_text())),
             }),
-            invited_held: false,
+            opens_held: false,
         }
     }
 

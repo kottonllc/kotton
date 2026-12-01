@@ -188,6 +188,7 @@ fn rule_state(rule: AdmissionRule, mine: Option<[u8; 32]>, invited: Option<[u8; 
             current: invited,
             previous: None,
         },
+        opens: Tier::default(),
         last_set: 0,
     }
 }
@@ -425,6 +426,7 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
         rule,
         mine: Some(b64(&mine)),
         invited: Some(b64(&invited)),
+        opens: None,
     };
     let (status, _) = operator_says(&addr, &op, &set(AdmissionRule::PeopleIInvite), now()).await;
     assert_eq!(status, 200);
@@ -453,6 +455,7 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
             rule: AdmissionRule::OnlyMyDevices,
             mine: None,
             invited: None,
+            opens: None,
         },
         now() + 1,
     )
@@ -540,6 +543,7 @@ async fn a_tag_under_the_previous_epochs_key_is_admitted_and_one_older_is_refuse
                 rule: AdmissionRule::OnlyMyDevices,
                 mine: Some(b64(k)),
                 invited: None,
+                opens: None,
             },
             now() + i as i64,
         )
@@ -551,6 +555,7 @@ async fn a_tag_under_the_previous_epochs_key_is_admitted_and_one_older_is_refuse
                 rule: AdmissionRule::OnlyMyDevices,
                 mine_epoch: i as u64 + 1,
                 invited_epoch: 0,
+                opens_epoch: 0,
             }
         );
     }
@@ -584,6 +589,7 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
         rule: AdmissionRule::OnlyMyDevices,
         mine: Some(b64(&mine)),
         invited: None,
+        opens: None,
     };
 
     // A key that signs well and is not enrolled: refused, read and set alike.
@@ -640,7 +646,8 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
             RelayOperatorResponse::Rule {
                 rule: AdmissionRule::Anyone,
                 mine_epoch: 0,
-                invited_epoch: 0
+                invited_epoch: 0,
+                opens_epoch: 0,
             }
         )
     );
@@ -656,6 +663,7 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
             rule: AdmissionRule::Anyone,
             mine: None,
             invited: None,
+            opens: None,
         },
         t,
     )
@@ -686,7 +694,8 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
             &RelayOperatorRequest::SetRule {
                 rule: AdmissionRule::Anyone,
                 mine: None,
-                invited: None
+                invited: None,
+                opens: None,
             },
             now() + 5
         )
@@ -797,6 +806,7 @@ async fn a_rule_whose_key_nobody_was_given_is_refused_rather_than_set() {
                 rule,
                 mine: None,
                 invited: None,
+                opens: None,
             },
             now() + i as i64,
         )
@@ -813,6 +823,7 @@ async fn a_rule_whose_key_nobody_was_given_is_refused_rather_than_set() {
             rule: AdmissionRule::PeopleIInvite,
             mine: Some(b64(&key())),
             invited: None,
+            opens: None,
         },
         now() + 3,
     )
@@ -836,7 +847,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     set_to_anyone_first(&dir);
     let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
-    let (mine, invited) = (key(), key());
+    let (mine, invited, opens) = (key(), key(), key());
     assert_eq!(
         operator_says(
             &addr,
@@ -845,6 +856,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
                 rule: AdmissionRule::PeopleIInvite,
                 mine: Some(b64(&mine)),
                 invited: Some(b64(&invited)),
+                opens: Some(b64(&opens)),
             },
             now()
         )
@@ -854,8 +866,9 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
 
     // A device speaks under two handles, one per pair, and admits each with the
-    // network's key; a contact speaks under a handle of its own. None of them
-    // shows the relay anything but a handle and a tag.
+    // network's key; a contact speaks under a handle of its own, and a contact's
+    // contact opens with the key that opens. None of them shows the relay anything
+    // but a handle and a tag.
     let (h1, h2) = (Handle::new(), Handle::new());
     let _r1 = h1.stand(&addr, Some(&mine)).await.expect("stands");
     let _r2 = h2.stand(&addr, Some(&mine)).await.expect("stands");
@@ -867,6 +880,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
     let contact = Handle::new();
     assert_ne!(contact.open(&addr, &h1, Some(&invited)).await, Some(Answer::NotAdmitted), "opens");
+    let opener = Handle::new();
+    assert_ne!(opener.open(&addr, &h2, Some(&opens)).await, Some(Answer::NotAdmitted), "opens");
     assert_eq!(
         http(
             &addr,
@@ -880,9 +895,9 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         200
     );
 
-    // The operator rotates the invited key after all of that, so whatever the
-    // run left in the rule's state is written to disk with it.
-    let invited_next = key();
+    // The operator rotates the invited key and the key that opens after all of that,
+    // so whatever the run left in the rule's state is written to disk with it.
+    let (invited_next, opens_next) = (key(), key());
     assert_eq!(
         operator_says(
             &addr,
@@ -891,6 +906,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
                 rule: AdmissionRule::PeopleIInvite,
                 mine: None,
                 invited: Some(b64(&invited_next)),
+                opens: Some(b64(&opens_next)),
             },
             now() + 1
         )
@@ -915,9 +931,9 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     }
 
     // On disk, exactly the relay's own: its key, its lock, its operators and
-    // its rule — nothing of any device. The rule's has exactly its four fields and
-    // each tier exactly its three: a rule, keys, counts and a time. A field
-    // that kept whom it admitted would be a fifth, and a join key.
+    // its rule — nothing of any device. The rule's has exactly its five fields and
+    // each of its three keys exactly its three: a rule, keys, counts and a time. A
+    // field that kept whom it admitted would be a sixth, and a join key.
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -931,8 +947,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         k.sort();
         k
     };
-    assert_eq!(fields(&kept), ["invited", "last_set", "mine", "rule"]);
-    for tier in ["mine", "invited"] {
+    assert_eq!(fields(&kept), ["invited", "last_set", "mine", "opens", "rule"]);
+    for tier in ["mine", "invited", "opens"] {
         assert_eq!(fields(&kept[tier]), ["current", "epoch", "previous"]);
     }
     // The operators' file holds the one credential the terminal enrolled — the
@@ -944,7 +960,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
     let on_disk = std::fs::read_to_string(dir.join("rule.json")).unwrap();
     assert!(!on_disk.contains("did:"), "the relay's rule names someone: {on_disk}");
-    for h in [&h1, &h2, &contact] {
+    for h in [&h1, &h2, &contact, &opener] {
         assert!(!on_disk.contains(&hex_of(h.sk.verifying_key().as_bytes())));
     }
 
@@ -954,7 +970,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         (rule.mine.current, rule.invited.current, rule.invited.previous),
         (Some(mine), Some(invited_next), Some(invited))
     );
-    assert_eq!((rule.mine.epoch, rule.invited.epoch), (1, 2));
+    assert_eq!((rule.opens.current, rule.opens.previous), (Some(opens_next), Some(opens)));
+    assert_eq!((rule.mine.epoch, rule.invited.epoch, rule.opens.epoch), (1, 2, 2));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -974,6 +991,7 @@ async fn the_rule_and_its_keys_survive_a_restart() {
                     rule: AdmissionRule::PeopleIInvite,
                     mine: Some(b64(&mine)),
                     invited: Some(b64(&invited)),
+                    opens: None,
                 },
                 now()
             )
@@ -1026,6 +1044,7 @@ async fn set(addr: &str, op: &Operator, rule: AdmissionRule, mine: Option<&[u8; 
             rule,
             mine: mine.map(b64),
             invited: invited.map(b64),
+            opens: None,
         },
         ts,
     )
@@ -1163,5 +1182,229 @@ async fn a_created_relay_admits_nobody_before_its_operators_first_rule() {
         
         .expect("a reservation under the rule the operator set");
     admitted_everywhere(&doors(&addr, &Handle::new(), None, &t, Some(&mut hold)).await, "a handle under anyone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// The rule tells one who stands from one who opens
+// ---------------------------------------------------------------------------
+
+/// The three keys of a narrowed rule: *mine*, *invited*, and the key that opens.
+struct Keys {
+    mine: [u8; 32],
+    invited: [u8; 32],
+    opens: [u8; 32],
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self { mine: key(), invited: key(), opens: key() }
+    }
+}
+
+/// Set `rule` naming each key given, and see it taken.
+async fn set_three(addr: &str, op: &Operator, rule: AdmissionRule, keys: [Option<&[u8; 32]>; 3], ts: i64) {
+    let [mine, invited, opens] = keys;
+    let (status, body) = operator_says(
+        addr,
+        op,
+        &RelayOperatorRequest::SetRule { rule, mine: mine.map(b64), invited: invited.map(b64), opens: opens.map(b64) },
+        ts,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(matches!(answer(&body), RelayOperatorResponse::Rule { .. }), "the set was refused: {body}");
+}
+
+/// A created relay, kept in a state directory, whose operator set `rule` with all three keys.
+async fn narrowed(rule: AdmissionRule, keys: &Keys) -> (String, Arc<AppState>, Operator, PathBuf) {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
+    set_three(&addr, &op, rule, [Some(&keys.mine), Some(&keys.invited), Some(&keys.opens)], now()).await;
+    (addr, state, op, dir)
+}
+
+/// **A key that opens does not let its holder stand.** Under *the people I invite*, a holder
+/// of the key that opens, and of it alone, opens a door one of the operator's devices stands
+/// at, and the door's holder is told; its stand is answered not admitted, it holds no
+/// reservation, and the address exchange's header door, which reads the keys that stand,
+/// refuses it too. Under *only my devices*, which reads *mine* alone as it did before there
+/// was a key that opens, the same key is refused at every door, the open's among them.
+#[tokio::test]
+async fn a_key_that_opens_does_not_let_its_holder_stand() {
+    let keys = Keys::new();
+    let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+    let (t, mut hold) = target(&addr, &keys.mine).await;
+    let contact = Handle::new();
+    let d = doors(&addr, &contact, Some(&keys.opens), &t, Some(&mut hold)).await;
+    assert_eq!(d.reserve.err(), Some(Some(Answer::NotAdmitted)), "the key that opens stood");
+    assert_eq!(state.circuits.holders_of(&contact.label()), 0, "the key that opens holds a reservation");
+    assert_ne!(d.open, Some(Answer::NotAdmitted), "the key that opens was refused an open");
+    assert_eq!(d.told, Some(true), "the door's holder was not told of the open");
+    assert_eq!((d.lookup, d.push), (403, 403), "the header door read the key that opens");
+
+    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None], now() + 1).await;
+    refused_everywhere(
+        &doors(&addr, &Handle::new(), Some(&keys.opens), &t, Some(&mut hold)).await,
+        "the key that opens under only my devices",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **The operator's key and the invited's each stand and open**, under *the people I
+/// invite*: at every door, each is admitted, and an open by each is told to the door's
+/// holder. Under *only my devices* the operator's still is, and the invited's stands
+/// nowhere and opens nothing: that rule does not read it.
+#[tokio::test]
+async fn the_operators_key_and_the_inviteds_each_stand_and_open() {
+    let keys = Keys::new();
+    let (addr, _state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+    let (t, mut hold) = target(&addr, &keys.mine).await;
+    for (who, k) in [("the operator's device", &keys.mine), ("an invited person's device", &keys.invited)] {
+        admitted_everywhere(&doors(&addr, &Handle::new(), Some(k), &t, Some(&mut hold)).await, who);
+    }
+    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None], now() + 1).await;
+    admitted_everywhere(
+        &doors(&addr, &Handle::new(), Some(&keys.mine), &t, Some(&mut hold)).await,
+        "the operator's device under only my devices",
+    );
+    refused_everywhere(
+        &doors(&addr, &Handle::new(), Some(&keys.invited), &t, Some(&mut hold)).await,
+        "an invited person's device under only my devices",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A relay whose rule is anyone reads no tag**: with all three keys set, a handle with no
+/// tag, one with a tag under a key nobody set, and one under the key that opens are each
+/// admitted at every door, a stand among them, so the relay cannot tell one who stands from
+/// a stranger.
+#[tokio::test]
+async fn a_relay_whose_rule_is_anyone_reads_no_tag() {
+    let keys = Keys::new();
+    let (addr, _state, _op, dir) = narrowed(AdmissionRule::Anyone, &keys).await;
+    let (t, mut hold) = target(&addr, &keys.mine).await;
+    for (who, k) in [("no tag", None), ("a key nobody set", Some(key())), ("the key that opens", Some(keys.opens))] {
+        admitted_everywhere(&doors(&addr, &Handle::new(), k.as_ref(), &t, Some(&mut hold)).await, who);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A key rotated out is read until the next rotation and not after**, for each of the
+/// three. One key is rotated twice under *the people I invite*, the other two left: after
+/// the first rotation the key before it is still read — a stand under it for a key that
+/// stands, an open for the key that opens — and after the second it is not; the current key
+/// is read throughout.
+#[tokio::test]
+async fn a_key_rotated_out_is_read_until_the_next_rotation_and_not_after() {
+    for which in 0..3 {
+        let keys = Keys::new();
+        let (addr, _state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+        // The door is held under a key this run does not rotate.
+        let (t, _hold) = target(&addr, if which == 0 { &keys.invited } else { &keys.mine }).await;
+        let read = |k: [u8; 32]| {
+            let (addr, t) = (addr.clone(), &t);
+            async move {
+                if which == 2 {
+                    Handle::new().open(&addr, t, Some(&k)).await != Some(Answer::NotAdmitted)
+                } else {
+                    Handle::new().stand(&addr, Some(&k)).await.is_ok()
+                }
+            }
+        };
+        let first = [keys.mine, keys.invited, keys.opens][which];
+        let (second, third) = (key(), key());
+        let named = |k: &[u8; 32]| {
+            let mut three = [None, None, None];
+            three[which] = Some(*k);
+            three
+        };
+        let rotate = |k: [u8; 32], ts: i64| {
+            let (addr, op, [a, b, c]) = (addr.clone(), &op, named(&k));
+            async move {
+                set_three(&addr, op, AdmissionRule::PeopleIInvite, [a.as_ref(), b.as_ref(), c.as_ref()], ts).await
+            }
+        };
+        let ts = now();
+        rotate(second, ts + 1).await;
+        assert!(read(second).await, "key {which}: the current key was not read");
+        assert!(read(first).await, "key {which}: the key before the current was not read until the next rotation");
+        rotate(third, ts + 2).await;
+        assert!(read(third).await, "key {which}: the current key was not read");
+        assert!(!read(first).await, "key {which}: a key two rotations old was still read");
+        assert!(read(second).await, "key {which}: the key before the current was not read");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// **The key that opens is never a key that stands here.** A set naming, as the key that
+/// opens, the current or the previous *mine* or *invited* is refused, and the rule is as it
+/// was.
+#[tokio::test]
+async fn a_key_that_opens_is_never_set_to_a_key_that_stands() {
+    let keys = Keys::new();
+    let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+    let before = state.admission.snapshot();
+    for (i, k) in [keys.mine, keys.invited].iter().enumerate() {
+        let (_, body) = operator_says(
+            &addr,
+            &op,
+            &RelayOperatorRequest::SetRule { rule: AdmissionRule::PeopleIInvite, mine: None, invited: None, opens: Some(b64(k)) },
+            now() + 1 + i as i64,
+        )
+        .await;
+        assert!(matches!(answer(&body), RelayOperatorResponse::Refused { .. }), "a key that stands was set to open: {body}");
+    }
+    // Rotated out, *invited* and *mine* are each still read for one rotation: neither can be
+    // set as the key that opens either.
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [Some(&key()), Some(&key()), None], now() + 3).await;
+    for (i, k) in [keys.invited, keys.mine].iter().enumerate() {
+        assert!(
+            refused_to_set(&addr, &op, [None, None, Some(k)], now() + 4 + i as i64).await,
+            "a key still read to stand ({i}) was set to open"
+        );
+    }
+    assert_eq!(state.admission.snapshot().opens, before.opens, "a refused set changed the key that opens");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether a set naming `keys` as *mine*, *invited* and the key that opens is refused.
+async fn refused_to_set(addr: &str, op: &Operator, keys: [Option<&[u8; 32]>; 3], ts: i64) -> bool {
+    let [mine, invited, opens] = keys;
+    let (_, body) = operator_says(
+        addr,
+        op,
+        &RelayOperatorRequest::SetRule {
+            rule: AdmissionRule::PeopleIInvite,
+            mine: mine.map(b64),
+            invited: invited.map(b64),
+            opens: opens.map(b64),
+        },
+        ts,
+    )
+    .await;
+    matches!(answer(&body), RelayOperatorResponse::Refused { .. })
+}
+
+/// **A key that stands is never a key that opens here**, the other direction of the same
+/// check: a set naming, as *mine* or as *invited*, the current key that opens or the one
+/// before it is refused, and the keys are as they were.
+#[tokio::test]
+async fn a_key_that_stands_is_never_set_to_a_key_that_opens() {
+    let keys = Keys::new();
+    let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
+    let before = state.admission.snapshot();
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 1).await, "the key that opens was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 2).await, "the key that opens was set as invited");
+    // Rotated out, the key that opens is still read for one rotation.
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [None, None, Some(&key())], now() + 3).await;
+    let after_rotation = state.admission.snapshot();
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 4).await, "the key that opened before was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 5).await, "the key that opened before was set as invited");
+    let now_held = state.admission.snapshot();
+    assert_eq!((&now_held.mine, &now_held.invited), (&before.mine, &before.invited), "a refused set changed a key that stands");
+    assert_eq!(now_held.opens, after_rotation.opens);
     let _ = std::fs::remove_dir_all(dir);
 }
