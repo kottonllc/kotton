@@ -570,7 +570,11 @@ async fn after_any_answer_but_one_that_joins_or_lets_a_holder_stand_the_relay_cl
     let one_place = Stand { places: 1, ..stand_by(&{ *nch.hash() }, &narrow, None) }.encode().unwrap();
     send_ask(&mut ns, &mut nch, &one_place).await;
     assert_eq!(answer(&mut ns, &mut nch).await, Some(Answer::Stands));
+    let mut narrow_holder = Holder { s: ns, ch: nch };
     let _first = open_to(&relay_addr, &narrow).await;
+    // The first open holds the door's one place once its holder is told of it; only then is the
+    // second sent, so it is the one past the places.
+    narrow_holder.value().await.expect("the holder is told of the first open");
     let (mut s, mut ch) = open_to(&relay_addr, &narrow).await;
     assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Full), "an open past its door's places");
     assert_eq!(rest(&mut s, Duration::from_secs(5)).await, Some(Vec::new()), "full: then closed");
