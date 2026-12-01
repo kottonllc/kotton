@@ -46,7 +46,6 @@ mod identity_tests;
 mod instance;
 #[cfg(test)]
 mod instance_tests;
-mod logid;
 #[cfg(test)]
 mod operator_file_tests;
 #[cfg(test)]
