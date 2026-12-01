@@ -34,8 +34,9 @@ pub enum RemoteBackend {
     Ipfs {
         gateway: String,
     },
-    /// A drive of the person's, reached through its node — connected on-demand
-    /// via the NAT traversal stack.
+    /// A drive of the person's, reached through its node — connected on demand
+    /// at the address held for the node, else through its relay's circuit, and on
+    /// one local network by the introduction inside it.
     ///
     /// In a `remote add` request, `peer_did` names the node one of the person's
     /// drives is reached through: its label or its DID as stored, each whole, as

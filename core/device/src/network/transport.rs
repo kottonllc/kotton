@@ -119,52 +119,5 @@ pub async fn instantiate_transport(
                 name: "WebSocket".to_string(),
             })
         }
-
-        TransportConfig::Bluetooth {
-            service_uuid: _,
-            adapter: _,
-        } => {
-            use kotton_net::BluetoothTransport;
-
-            let transport = BluetoothTransport;
-
-            event_bus
-                .publish(Event::new(
-                    EventCategory::Network,
-                    EventLevel::Debug,
-                    "Bluetooth transport registered (stub - not yet implemented)",
-                ))
-                .ok();
-
-            Ok(TransportInstance {
-                transport: Box::new(transport) as Box<dyn Transport>,
-                listener: None,
-                name: "Bluetooth".to_string(),
-            })
-        }
-
-        TransportConfig::WebRtc {
-            stun_servers: _,
-            turn_servers: _,
-            signaling_url: _,
-        } => {
-            use kotton_net::WebRtcTransport;
-
-            let transport = WebRtcTransport;
-
-            event_bus
-                .publish(Event::new(
-                    EventCategory::Network,
-                    EventLevel::Debug,
-                    "WebRTC transport registered (stub - not yet implemented)",
-                ))
-                .ok();
-
-            Ok(TransportInstance {
-                transport: Box::new(transport) as Box<dyn Transport>,
-                listener: None,
-                name: "WebRTC".to_string(),
-            })
-        }
     }
 }

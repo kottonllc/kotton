@@ -4,12 +4,14 @@
 //!
 //! A node sends a Binding Request **from its QUIC socket** to this responder; we
 //! echo back the observed UDP source address in an `XOR-MAPPED-ADDRESS` attribute.
-//! That is the node's reflexive (public) address *for that socket* — exactly what
-//! the client-side `kotton_net::stun` parses. This is the STUN half
-//! of "the relay subsumes STUN + TURN" (RFC-0024 / sprint 07; see the sprint spec).
+//! That is the node's reflexive (public) address *for that socket*. No Kotton
+//! device sends one: a device reaches a paired node at the address it holds, else
+//! by its relay's circuit, and on one local network by the introduction inside it.
+//! Whether the responder stays is for the decision on how a direct path across
+//! networks is made to say.
 //!
 //! We only implement the Binding Request → Success Response path; anything else on
-//! the socket is ignored. The wire format mirrors the client codec exactly.
+//! the socket is ignored.
 
 use std::net::{IpAddr, SocketAddr};
 

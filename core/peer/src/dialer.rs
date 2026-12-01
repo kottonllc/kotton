@@ -67,7 +67,8 @@ pub enum RowsSay {
 /// 4. Wrap the channel in a [`KottonPeerObjectStorage`] targeting `user_id`'s
 ///    `"local"` mount on the remote daemon.
 ///
-/// Returns an error if NAT traversal fails.
+/// Returns an error when the node is reached neither at the address held for it
+/// nor through its relay's circuit.
 #[derive(Clone)]
 pub struct Dialer {
     signing_key: ed25519_dalek::SigningKey,
@@ -331,7 +332,7 @@ async fn open_channel(
             // the handshake runs end to end inside it, to the peer's key.
             if peer_relay(node, &config).is_empty() {
                 return Err(anyhow::anyhow!(
-                    "NAT traversal to peer '{}' failed: {}",
+                    "peer '{}' was not reached at an address held ({}), and no relay is known to reach it through",
                     node.device_did,
                     e
                 ));
@@ -373,7 +374,7 @@ async fn open_channel(
                 }
                 Err(relay_err) => {
                     return Err(anyhow::anyhow!(
-                        "NAT traversal to peer '{}' failed ({}); relay fallback failed ({})",
+                        "peer '{}' was not reached at an address held ({}) nor through its relay's circuit ({})",
                         node.device_did,
                         e,
                         relay_err
