@@ -1,0 +1,31 @@
+# kotton-handshake, the seal of an open, version 1: Noise_KNfallback_25519_ChaChaPoly_SHA256
+# (kotton-protocol, *A device connects to the relay it stands at, and to nothing else beyond its
+# own network*: "An open is sealed to the relay that admits it").
+# The relay is in the initiator's place and sends nothing; its two values are a pre-message,
+# entered into the hash in the order written: its fresh value in the channel, then its key. The
+# one who opens sends `e, ee, se` with the open as the payload.
+# The channel is `relay-channel-v1.txt`'s, made from the same fixed values: the relay's key from
+# the seed 22…22 by kotton-crypto's conversion, the relay's fresh value 44…44, and the channel's
+# hash that file holds. The opener's fresh value is fixed at 55…55.
+# `seal_prologue` is `kotton-relay-open-seal` and the channel's hash. `open` is a placeholder in
+# the open's layout (kotton-wire's `relay-ask-v1.txt`): the door's label aa…aa, the caller's label
+# bb…bb, the signature cc…cc, and the tag's place, 01 and the tag dd…dd; 161 bytes.
+# `sealed_open` is the seal's one message: the opener's fresh value, then the open sealed with its
+# tag, 48 bytes more than the open. `ask_open` is the ask an open is made in: its kind (03), then
+# the sealed open, so the kind is inside the channel and outside the seal.
+# Every value is hex but the protocol's name and the length. Held by
+# `the_committed_seal_vectors_are_what_the_seal_makes`; made a second time by a derivation written
+# from the framework's sections that shares no code with this crate, which agrees byte for byte.
+seal_protocol = Noise_KNfallback_25519_ChaChaPoly_SHA256
+relay_static_private = 68c3eb1cd6dbdd0037d503e6655229500a83f464be62ca753bff884c43788778
+relay_static_public = 9d8d78b9c9e6661e552f2f1af02095ee2f8743fa2e6183f41bb7077ef51b5379
+relay_fresh_private = 4444444444444444444444444444444444444444444444444444444444444444
+relay_fresh_public = ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b
+channel_hash = 887c1d69f83ec4cb6647e2ed73943a04552d8eee89193da24b3c30183f7ba577
+seal_prologue = 6b6f74746f6e2d72656c61792d6f70656e2d7365616c887c1d69f83ec4cb6647e2ed73943a04552d8eee89193da24b3c30183f7ba577
+opener_fresh_private = 5555555555555555555555555555555555555555555555555555555555555555
+opener_fresh_public = 38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67
+open = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc01dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+sealed_open = 38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67dc0b9a1efe66418b3f8e93d15d1b08c312845f967ba416ebf0c414741ab3354e8f9bb94d1b7962dd8f097e0c2e2289f14b2c25716824fa96ac35642aa2bc011127f048d40626fab71eb46a469e8299c37a9d071bee2c0984d5921653529081e5e78fe5290c29291ff0fcc4048a142a8da401aafc2ae60597c1658d545833fef6c43da48f688f7c7a01cbfd1696b7cda227cf609aba787ab5693dd75941018ab0eac168bddfa1ef83f872644fec07041a83
+sealed_open_length = 209
+ask_open = 0338ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67dc0b9a1efe66418b3f8e93d15d1b08c312845f967ba416ebf0c414741ab3354e8f9bb94d1b7962dd8f097e0c2e2289f14b2c25716824fa96ac35642aa2bc011127f048d40626fab71eb46a469e8299c37a9d071bee2c0984d5921653529081e5e78fe5290c29291ff0fcc4048a142a8da401aafc2ae60597c1658d545833fef6c43da48f688f7c7a01cbfd1696b7cda227cf609aba787ab5693dd75941018ab0eac168bddfa1ef83f872644fec07041a83

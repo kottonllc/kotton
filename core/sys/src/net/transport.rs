@@ -176,6 +176,12 @@ pub enum TransportError {
     #[error("Authentication failed: {0}")]
     AuthenticationFailed(String),
 
+    /// The machine reached completed its channel under another key than the one held for it,
+    /// so nothing was asked of it. It is not the party the key names, so nothing it does is
+    /// that party's word: never a refusal by it.
+    #[error("Another key: {0}")]
+    AnotherKey(String),
+
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigError(String),

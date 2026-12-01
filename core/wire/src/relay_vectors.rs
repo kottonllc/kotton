@@ -29,6 +29,17 @@ fn vector(name: &str) -> Vec<u8> {
 const HASH: [u8; CHANNEL_HASH_LEN] = [0xaa; CHANNEL_HASH_LEN];
 const LABEL: [u8; LABEL_LEN] = [0x66; LABEL_LEN];
 const VALUE: [u8; CIRCUIT_VALUE_LEN] = [0xc1; CIRCUIT_VALUE_LEN];
+const CALLER: [u8; LABEL_LEN] = [0x77; LABEL_LEN];
+
+/// Placeholders for the layout, as [`stand`]'s: the door's label 66…66 and the caller's 77…77.
+fn open(tag: bool) -> Open {
+    Open {
+        door: LABEL,
+        caller: CALLER,
+        signature: [0x88; SIGNATURE_LEN],
+        tag: tag.then_some([0x99; ADMISSION_TAG_LEN]),
+    }
+}
 
 /// Placeholders for the layout: the signature and the tag are no key's over anything.
 fn stand(tag: bool) -> Stand {
@@ -48,6 +59,10 @@ fn the_committed_ask_vectors_are_what_is_made() {
         ("stand_tag_input", stand_tag_input(&HASH, &LABEL)),
         ("stand_with_tag", stand(true).encode().expect("stand").to_vec()),
         ("stand_without_tag", stand(false).encode().expect("stand").to_vec()),
+        ("open_signing_input", open_signing_input(&HASH, &LABEL)),
+        ("open_tag_input", open_tag_input(&HASH, &CALLER, &LABEL)),
+        ("open_with_tag", open(true).encode().to_vec()),
+        ("open_without_tag", open(false).encode().to_vec()),
         ("come", Come { value: VALUE }.encode().to_vec()),
         ("coming", Coming { value: VALUE }.encode().to_vec()),
         ("answer_stands", Answer::Stands.encode()),
@@ -73,6 +88,8 @@ fn the_committed_ask_vectors_are_what_is_made() {
     // And each reads back as what made it.
     assert!(Stand::decode(&vector("stand_with_tag")) == Ok(stand(true)));
     assert!(Stand::decode(&vector("stand_without_tag")) == Ok(stand(false)));
+    assert!(Open::decode(&vector("open_with_tag")) == Ok(open(true)));
+    assert!(Open::decode(&vector("open_without_tag")) == Ok(open(false)));
     assert!(Come::decode(&vector("come")) == Ok(Come { value: VALUE }));
     assert!(Coming::decode(&vector("coming")) == Ok(Coming { value: VALUE }));
     for (name, answer) in [
@@ -148,6 +165,44 @@ fn a_stand_out_of_its_one_form_is_refused() {
         assert!(Stand::decode(&bytes).is_err(), "{name} was read");
     }
     assert!(Stand { places: 0, ..stand(true) }.encode().is_err());
+}
+
+#[test]
+fn an_open_is_one_length_with_a_tag_or_without_and_has_no_time() {
+    let (with, without) = (open(true).encode(), open(false).encode());
+    assert_eq!(with.len(), OPEN_LEN);
+    assert_eq!(without.len(), OPEN_LEN);
+    // The door's label, the caller's, the signature, the tag's place: no byte for a time.
+    assert_eq!(OPEN_LEN, 32 + 32 + 64 + 1 + 32);
+    assert_eq!(SEALED_OPEN_LEN, OPEN_LEN + 48);
+    assert_eq!(OPEN_ASK_LEN, 1 + SEALED_OPEN_LEN);
+}
+
+#[test]
+fn an_open_out_of_its_one_form_is_refused() {
+    let good = open(true).encode();
+    let mut marked = good.to_vec();
+    marked[128] = 2;
+    let mut none_but_bytes = open(false).encode().to_vec();
+    none_but_bytes[160] = 1;
+    for (name, bytes) in [
+        ("a tag's place marked neither 0 nor 1", marked),
+        ("a place marked empty that is not zeros", none_but_bytes),
+        ("one byte short", good[..OPEN_LEN - 1].to_vec()),
+        ("one byte long", [&good[..], &[0]].concat()),
+    ] {
+        assert!(Open::decode(&bytes).is_err(), "{name} was read");
+    }
+    // The ask an open is made in is its kind and the sealed open, whole.
+    let sealed = [0x5e; SEALED_OPEN_LEN];
+    let ask = OpenAsk { sealed }.encode();
+    assert_eq!(ask[0], KIND_OPEN, "the kind stands before the seal");
+    assert!(OpenAsk::decode(&ask) == Ok(OpenAsk { sealed }));
+    assert!(OpenAsk::decode(&ask[..OPEN_ASK_LEN - 1]).is_err());
+    assert!(OpenAsk::decode(&[&ask[..], &[0]].concat()).is_err());
+    let mut another_kind = ask;
+    another_kind[0] = KIND_COME;
+    assert!(OpenAsk::decode(&another_kind).is_err());
 }
 
 #[test]

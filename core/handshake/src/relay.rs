@@ -32,8 +32,9 @@
 //!
 //! **The relay's half** ([`RelayChannel::answer`]) takes the relay's static private key, and
 //! returns the channel's hash. It keeps the private half of its fresh value for one read
-//! ([`RelayChannel::take_fresh`]), which the seal of an open takes: a second read finds nothing,
-//! and the value is zeroed when whoever took it drops it.
+//! ([`RelayChannel::take_fresh`]), which the seal of an open takes by value
+//! ([`crate::seal::unseal`]): a second read finds nothing, and the value is zeroed when whoever
+//! took it drops it, the seal included.
 //!
 //! **The channel's hash** is the 32 bytes Noise calls `h` once the second message is read. It
 //! covers the prologue, so the version; both fresh values; and the relay's key as that message
@@ -325,12 +326,8 @@ impl CallerChannel {
 /// value, never cloned, shown nowhere; the private half is held in `Zeroizing`, so it is zeroed
 /// when dropped, and is read by this crate alone.
 pub struct FreshPrivate {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the seal of an open reads it, and the seal is not built yet")
-    )]
-    private: Zeroizing<[u8; 32]>,
-    public: PublicKey,
+    pub(crate) private: Zeroizing<[u8; 32]>,
+    pub(crate) public: PublicKey,
 }
 
 impl FreshPrivate {

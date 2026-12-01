@@ -286,6 +286,7 @@ async fn main() -> anyhow::Result<()> {
         identity,
         advertise: cli.advertise,
         clock: Default::default(),
+        unasked: Default::default(),
     });
 
     let router = build_router(state);

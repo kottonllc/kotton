@@ -1240,8 +1240,9 @@ impl Invite {
 }
 
 /// The relay an invite meets at proved another key than its code names, or
-/// none: refused before the dial, so nothing — not the handle the words
-/// derive, not a byte of the ceremony — reached it.
+/// none, before the dial; or the dial's channel delivered another key than the
+/// code names. Either way nothing — not the handle the words derive, not an
+/// open, not a byte of the ceremony — reached it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotTheInvitedRelay {
     /// Where it was asked.
@@ -1430,6 +1431,57 @@ impl<W, R> Transport<W, R> {
     }
 }
 
+/// Open the door an invite's words derive, `handle`, at the invite's relay, holding `relay_key`
+/// for it: the key the code names, which the caller has just proved there. The channel closes
+/// on any other key before anything is sent, so the open is sealed to the key held. A dial
+/// that finds nobody reserved is tried again within [`INVITE_DIAL_WINDOW`]; the relay's one
+/// refusal ends it at once.
+async fn dial_invite(
+    invite: &Invite,
+    relay_key: &[u8; 32],
+    handle: &str,
+    admission: &crate::relay_keys::Presenting,
+) -> Result<kotton_net::transport::RelayedByteStream> {
+    // A key for this dial only: the relay learns a label that names nobody.
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let dial_key = SigningKey::from_bytes(&seed);
+    let deadline = tokio::time::Instant::now() + INVITE_DIAL_WINDOW;
+    loop {
+        let e = match rendezvous_dial(&invite.relay_url, Some(relay_key), &dial_key, handle, admission.key()).await {
+            Ok(s) => return Ok(s),
+            Err(e) => e,
+        };
+        // A channel under another key than the one the code names is not the invited relay,
+        // and nothing was asked of it: said as a relay that proves another key is.
+        if let kotton_sys::net::TransportError::AnotherKey(_) = e {
+            return Err(NotTheInvitedRelay { url: invite.relay_url.clone(), why: e.to_string() }.into());
+        }
+        // The relay's one answer to every refusal: it will answer the same
+        // to the same key, so it is said now rather than waited out.
+        let refused = crate::relay_keys::RefusedAtTheRelay::of(
+            &e,
+            &invite.relay_url,
+            admission,
+            crate::relay_keys::FirstContact::VaultInvite,
+        );
+        match refused {
+            Some(refused) => return Err(refused.into()),
+            None if tokio::time::Instant::now() < deadline => {
+                tracing::debug!(error = %e, "admit by invite: the vault is not reserved yet; retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            None => {
+                return Err(anyhow!(
+                    "no vault is waiting on that invite at {} ({e}) — check the words, and that the \
+                     invite has not expired",
+                    invite.relay_url
+                ))
+            }
+        }
+    }
+}
+
 /// The issuer half over the relay: dial the invite's handle at its relay as a
 /// one-time key, run the ceremony inside the circuit, and return the vault as
 /// a paired node reachable through that relay. What `drive enrol <invite>
@@ -1486,42 +1538,7 @@ pub async fn run_enroll_issuer_relayed(
         .await
         .map_err(|e| NotTheInvitedRelay { url: invite.relay_url.clone(), why: e.to_string() })?;
     let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN)?;
-    // A key for this dial only: the relay learns a label that names nobody.
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    let dial_key = SigningKey::from_bytes(&seed);
-    let dial_did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&dial_key.verifying_key().to_bytes())
-        .map_err(|e| anyhow!("dial key: {e}"))?
-        .to_string();
-    let deadline = tokio::time::Instant::now() + INVITE_DIAL_WINDOW;
-    let stream = loop {
-        let e = match rendezvous_dial(&invite.relay_url, &dial_did, &dial_key, &rv.handle, admission.key()).await {
-            Ok(s) => break s,
-            Err(e) => e,
-        };
-        // The relay's one answer to every refusal: it will answer the same
-        // to the same key, so it is said now rather than waited out.
-        let refused = crate::relay_keys::RefusedAtTheRelay::of(
-            &e,
-            &invite.relay_url,
-            admission,
-            crate::relay_keys::FirstContact::VaultInvite,
-        );
-        match refused {
-            Some(refused) => return Err(refused.into()),
-            None if tokio::time::Instant::now() < deadline => {
-                tracing::debug!(error = %e, "admit by invite: the vault is not reserved yet; retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            None => {
-                return Err(anyhow!(
-                    "no vault is waiting on that invite at {} ({e}) — check the words, and that the \
-                     invite has not expired",
-                    invite.relay_url
-                ))
-            }
-        }
-    };
+    let stream = dial_invite(invite, &relay_key, &rv.handle, admission).await?;
     let (read, write) = tokio::io::split(stream);
     issuer_over(
         Transport::relayed(write, read, &invite.code).pinned_to(pinned),
@@ -3613,27 +3630,42 @@ mod relayed_tests {
         assert!(late.to_string().contains("before the admitting device replied that it heard"), "{late}");
     }
 
+    /// **An invite's dial is sealed to the key the code names, and to no other.** The issuer
+    /// holds the relay's key it has just proved, so a machine at the relay's address that
+    /// completes the channel under another key is sent no open: the channel closes on the key
+    /// it delivered before any ask. That machine is not the invited relay, and what it did is
+    /// no relay's refusal: the invite ends as [`NotTheInvitedRelay`].
+    #[tokio::test]
+    async fn an_invite_dial_sends_no_open_to_a_relay_that_completes_its_channel_under_another_key() {
+        let (url, _, asked) =
+            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::NotAdmitted).await;
+        let invite = Invite::new(&url);
+        let named = SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes();
+        let rv = rendezvous_in(&invite.code, &ENROL_DOMAIN).unwrap();
+        let dialled = dial_invite(&invite, &named, &rv.handle, &crate::relay_keys::Presenting::handed(None)).await;
+        let Err(e) = dialled else { panic!("a dial to a machine under another key joined") };
+        assert!(
+            e.downcast_ref::<crate::relay_keys::RefusedAtTheRelay>().is_none(),
+            "a channel under another key was said as the relay's refusal: {e}"
+        );
+        assert_eq!(
+            e.downcast_ref::<NotTheInvitedRelay>().map(|n| n.url.as_str()),
+            Some(url.as_str()),
+            "a channel under another key was not said as not the invited relay: {e}"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "that machine was sent an open");
+    }
+
     /// **A relay that refuses an invite's reservation is told apart from one
-    /// that was not reached** (`reserve_invite`): a `403` at the upgrade — the
-    /// rule's one refusal — is `Refused`; nothing listening, and a relay that
+    /// that was not reached** (`reserve_invite`): not admitted, in the relay's
+    /// channel — the rule's one refusal — is `Refused`; nothing listening, and a relay that
     /// takes the connection and never answers, are `Unreachable`, the second
     /// within [`INVITE_RESERVE_WITHIN`] and not held open past it.
     #[tokio::test]
     async fn a_relay_that_refuses_an_invite_is_told_apart_from_one_that_does_not_answer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Answers every upgrade as the relay's rule refuses one.
-        let refusing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing_at = refusing.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = refusing.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let body = r#"{"error":"not admitted by this relay's rule"}"#;
-                let _ = s
-                    .write_all(format!("HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes())
-                    .await;
-            }
-        });
+        // Refuses every ask in its channel, as the relay's rule refuses one.
+        let (refusing, _, _) =
+            crate::relay_answering_tests::answering(|_, _| kotton_wire::relay::Answer::NotAdmitted).await;
         // Takes the connection and says nothing.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_at = silent.local_addr().unwrap();
@@ -3648,8 +3680,8 @@ mod relayed_tests {
 
         let at = |addr: std::net::SocketAddr| Invite::new(&format!("http://{addr}"));
         assert!(
-            matches!(reserve_invite(&at(refusing_at), None).await, Err(InviteNotReserved::Refused(_))),
-            "a 403 is the relay's refusal"
+            matches!(reserve_invite(&Invite::new(&refusing), None).await, Err(InviteNotReserved::Refused(_))),
+            "not admitted, in the relay's channel, is its refusal"
         );
         assert!(
             matches!(reserve_invite(&at(gone_at), None).await, Err(InviteNotReserved::Unreachable(_))),

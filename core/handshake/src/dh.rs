@@ -25,6 +25,13 @@ use snow::types::{Cipher, Dh, Hash, Random};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+/// The one exchange: X25519 of `private` and `public`, refused (`None`) where it yields all
+/// zeros. Every message this crate makes or reads runs it, the seal of an open included.
+pub(crate) fn exchange(private: &[u8; 32], public: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+    let shared = StaticSecret::from(*private).diffie_hellman(&PublicKey::from(*public));
+    shared.was_contributory().then(|| Zeroizing::new(*shared.as_bytes()))
+}
+
 /// Where a responder's ephemeral private half is written, for the one read it is kept for.
 pub(crate) type EphemeralSlot = Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>;
 
@@ -136,11 +143,8 @@ impl Dh for Contributory {
             .get(..32)
             .and_then(|p| p.try_into().ok())
             .ok_or(snow::Error::Dh)?;
-        let shared = StaticSecret::from(*self.private).diffie_hellman(&PublicKey::from(public));
-        if !shared.was_contributory() {
-            return Err(snow::Error::Dh);
-        }
-        out[..32].copy_from_slice(shared.as_bytes());
+        let shared = exchange(&self.private, &public).ok_or(snow::Error::Dh)?;
+        out[..32].copy_from_slice(&shared[..]);
         Ok(())
     }
 }

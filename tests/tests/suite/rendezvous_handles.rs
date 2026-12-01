@@ -87,7 +87,7 @@ async fn a_relayed_circuit_connects_under_pair_handles() {
         .into_iter()
         .next()
         .expect("a current-epoch reservation handle derives");
-    let a_client = RelayClient::new(&url, handle.did.to_string(), handle.signing_key);
+    let a_client = RelayClient::new(&url, handle.signing_key);
     let door = Door::new(
         std::slice::from_ref(&a),
         Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap()]))))),
@@ -115,7 +115,7 @@ async fn a_relayed_circuit_connects_under_pair_handles() {
         .into_iter()
         .next()
         .unwrap();
-    let b_client = RelayClient::new(&url, attempt.auth_did, attempt.auth_key);
+    let b_client = RelayClient::new(&url, attempt.auth_key);
     let mut conn = None;
     for _ in 0..20 {
         match b_client

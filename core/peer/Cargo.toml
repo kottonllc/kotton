@@ -82,6 +82,9 @@ tokio = { version = "1", features = ["full"] }
 # through the predicate the mint reads (kottonllc/kotton#597, 45A). Already a direct
 # dependency of `kotton-schemas` and `kotton-wire`.
 icu_properties = "2.2"
+# A relay written for the tests, which answers in its channel as `kotton-relay` does.
+kotton-handshake = { path = "../handshake" }
+tokio-tungstenite = "0.21"
 
 [lints]
 workspace = true

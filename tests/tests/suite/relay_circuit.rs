@@ -88,7 +88,7 @@ async fn hold_door(
 ) -> (String, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
     let label_key = random_key();
     let label = did_of(&pub_of(&label_key));
-    let client = RelayClient::new(relay_url, label.clone(), label_key);
+    let client = RelayClient::new(relay_url, label_key);
     let door = Door::new(std::slice::from_ref(door_key), Arc::new(admits)).unwrap();
     let served = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&served);
@@ -133,7 +133,7 @@ async fn dial(
     offer: &CircuitOffer,
 ) -> Result<kotton_net::transport::RelayedDial, kotton_sys::net::TransportError> {
     let label_key = random_key();
-    RelayClient::new(relay_url, did_of(&pub_of(&label_key)), label_key)
+    RelayClient::new(relay_url, label_key)
         .dial(label, own, &pub_of(door), offer)
         .await
 }
@@ -270,8 +270,8 @@ fn frames(mut stream: &[u8]) -> Option<Vec<&[u8]>> {
     Some(out)
 }
 
-/// A data leg of one circuit, as the relay saw it: the dialer's (`/relay/open`) or the
-/// door's coming (`/relay`, past its channel).
+/// A data leg of one circuit, as the relay saw it: the dialer's open or the door's coming, each
+/// on the relay's one route (`/relay`) and each past its channel.
 struct DataLeg {
     up: Read,
     down: Read,
@@ -290,6 +290,25 @@ fn comings(legs: &Legs) -> Vec<DataLeg> {
         .filter(|l| l.up.binary.get(35..37) == Some(&[0, (kotton_wire::relay::COME_LEN + TAG_LEN) as u8][..]))
         .map(|mut l| {
             l.up.binary.drain(..COMING_UP.min(l.up.binary.len()));
+            l.down.binary.drain(..COMING_DOWN.min(l.down.binary.len()));
+            l
+        })
+        .collect()
+}
+
+/// What an open's channel takes before the circuit's bytes: up, the version byte, the first
+/// frame and the open, sealed; down, the second message and the answer that joins.
+const OPEN_UP: usize = 1 + (2 + 32) + (2 + kotton_wire::relay::OPEN_ASK_LEN + TAG_LEN);
+
+/// The dialers' opens: each leg on the relay's channel whose one ask was an open, its channel
+/// taken off, so what is left is the circuit's bytes as the relay carried them.
+fn opens(legs: &Legs) -> Vec<DataLeg> {
+    let asked = u16::try_from(kotton_wire::relay::OPEN_ASK_LEN + TAG_LEN).unwrap().to_be_bytes();
+    data_legs(legs, "/relay ")
+        .into_iter()
+        .filter(|l| l.up.binary.get(35..37) == Some(&asked[..]))
+        .map(|mut l| {
+            l.up.binary.drain(..OPEN_UP.min(l.up.binary.len()));
             l.down.binary.drain(..COMING_DOWN.min(l.down.binary.len()));
             l
         })
@@ -397,12 +416,12 @@ async fn the_relay_sees_a_version_two_fresh_values_lengths_and_ciphertext() {
     door.abort();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // The control: the tap sees what the relay sees, the label a dial names included.
-    let opens = data_legs(&legs, "/relay/open");
+    // Every leg is on the relay's one route; an open's, past its channel, is the circuit's.
+    let opens = opens(&legs);
     let accepts = comings(&legs);
     assert_eq!((opens.len(), accepts.len()), (4, 4), "four circuits, both legs each");
     for open in &opens {
-        assert!(contains(&open.up.head, label.as_bytes()), "the tap reads the dial's label");
+        assert!(!contains(&open.up.head, label.as_bytes()), "an open's request carries no label");
     }
 
     let mut ephemerals = Vec::new();
@@ -442,6 +461,10 @@ async fn the_relay_sees_a_version_two_fresh_values_lengths_and_ciphertext() {
         needles.push((format!("{who}'s key, Montgomery form"), montgomery(k).to_vec()));
         needles.push((format!("{who}'s did:key"), did_of(&pub_of(k)).into_bytes()));
     }
+    // The door's label, which an open names only inside its seal.
+    let label_key = kotton_crypto::DidKeyMethod::to_public_key(&kotton_wire::did::Did::parse(&label).unwrap()).unwrap();
+    needles.push(("the door's label".into(), label_key.as_bytes().to_vec()));
+    needles.push(("the door's label's did:key".into(), label.as_bytes()[8..].to_vec()));
     needles.extend([
         ("a certificate's name".into(), b"kotton-device".to_vec()),
         ("an Ed25519 certificate key's OID".into(), vec![0x06, 0x03, 0x2b, 0x65, 0x70]),
@@ -484,7 +507,7 @@ async fn a_relay_that_opens_a_circuit_itself_is_sent_nothing() {
         ("nothing", Vec::new()),
     ] {
         let opener = random_key();
-        let mut raw = rendezvous_dial(&relay_url, &did_of(&pub_of(&opener)), &opener, &label, None)
+        let mut raw = rendezvous_dial(&relay_url, None, &opener, &label, None)
             .await
             .expect("anyone may open a circuit to a reservation");
         let started = std::time::Instant::now();
@@ -545,7 +568,7 @@ async fn a_key_the_door_does_not_admit_is_closed_on_without_a_word() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(served.load(Ordering::SeqCst), 0, "no request reached the handler");
 
-    let opens = data_legs(&legs, "/relay/open");
+    let opens = opens(&legs);
     assert_eq!(opens.len(), 3);
     for open in &opens {
         let got = frames(&open.down.binary).expect("frames behind their lengths, only");

@@ -27,6 +27,7 @@ async fn serve(identity: RelayKey, advertise: &str) -> String {
         identity,
         advertise: advertise.to_owned(),
         clock: Default::default(),
+        unasked: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();

@@ -5,12 +5,12 @@
 //! channel, and a holder comes in one").
 //!
 //! A holder **stands** at a door, its label, in a channel (`crate::channel`); the channel stays
-//! for as long as it stands. An open to that label (still the `/relay/open` header until opens
-//! are made in the channel) draws, for each holder told, a **circuit's value**: 32 bytes fresh
-//! from the OS, sent sealed on that holder's channel and to no other connection. The holder
-//! comes on a new channel whose one ask is that value; the relay answers that it joined, and
-//! then **bridges** the coming connection with the open's, byte for byte. The end-to-end
-//! handshake runs inside the bridge, so the relay reads nothing of it.
+//! for as long as it stands. An open to that label, made in a channel of its own, draws, for
+//! each holder told, a **circuit's value**: 32 bytes fresh from the OS, sent sealed on that
+//! holder's channel and to no other connection. The holder comes on a new channel whose one ask
+//! is that value; the relay answers each that it joined, and then **bridges** the coming
+//! connection with the open's, byte for byte. The end-to-end handshake runs inside the bridge,
+//! so the relay reads nothing of it.
 //!
 //! **A value is good for one coming and for [`COME_WAIT`].** It ends when a holder comes with
 //! it, when another holder told of the same circuit came first, or when the open's wait runs
@@ -21,9 +21,19 @@
 //! **A value is drawn from the OS** (`OsRng`), fresh for each holder told of each circuit.
 //!
 //! **Places.** A stand says how many circuits its holder takes at once, at most
-//! [`MAX_PLACES`]; a holder already told of as many values as its places, none of them come or
-//! ended, is not told of another. A place is checked and taken in one step, so opens that race
+//! [`MAX_PLACES`], which is the wire's one constant a device stands with too; [`Circuits::reserve`]
+//! itself refuses more. A holder already told of as many values as its places, none of them come
+//! or ended, is not told of another. A place is checked and taken in one step, so opens that race
 //! never tell a holder of more.
+//!
+//! **A holder is not shut out by its own ended channels.** A label holds at most
+//! [`MAX_HOLDERS_PER_ADDRESS`] reservations. A holder sends nothing on its standing channel, so a
+//! channel that ended without a close (a network that changed, a machine that slept) is not seen
+//! to end and keeps its place. A stand by a label already at that bound therefore ends the
+//! label's oldest reservation and takes its place: only the label's own key could have made the
+//! stand, so what it ends is one of that key's own. This is the default taken where
+//! kotton-protocol leaves open how a holder shows it still stands; a live holder whose channel
+//! was ended so stands again, and the channels that are gone are the oldest.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,9 +56,10 @@ const MAX_RESERVATIONS: usize = 10_000;
 /// without releasing cannot grow the list without limit.
 const MAX_HOLDERS_PER_ADDRESS: usize = 8;
 
-/// The most places one reservation holds: as many circuits at once as a device's door holds
-/// opening. A stand that asks for more is answered not admitted.
-pub const MAX_PLACES: u16 = 16;
+/// The most places one reservation holds: the wire's one bound, which a device's door stands
+/// with. A stand that asks for more is answered not admitted, and [`Circuits::reserve`] refuses
+/// it.
+pub use kotton_wire::relay::MAX_PLACES;
 
 /// How long a circuit's value is good for, from when it is drawn: the open waits this long for
 /// a holder to come, and the value ends with the wait.
@@ -130,6 +141,9 @@ pub struct Circuits {
     /// How many circuits have been bridged since start — a count and nothing about whose, so
     /// two readings compose into nobody's history.
     bridged: Arc<AtomicU64>,
+    /// The wait for a holder, in milliseconds, where a test has set one; 0 is [`COME_WAIT`].
+    #[cfg(test)]
+    come_wait_ms: Arc<AtomicU64>,
 }
 
 fn digest(value: &Value) -> [u8; 32] {
@@ -152,6 +166,7 @@ impl Circuits {
     }
 
     /// How many nodes hold `label` — 0 when nothing answers there.
+    #[cfg(test)]
     pub fn holders_of(&self, label: &Label) -> usize {
         self.reservations.get(label).map(|r| r.value().len()).unwrap_or(0)
     }
@@ -168,20 +183,23 @@ impl Circuits {
         self.drawn.len()
     }
 
+    #[cfg(test)]
     pub fn has_reservation(&self, label: &Label) -> bool {
         self.holders_of(label) > 0
     }
 
     /// Add a holder for `label`, taking `places` circuits at once. Returns **which**
     /// reservation this is and the receiver of the values the holder is told of, or `None` if
-    /// the relay is at capacity or this label already has as many holders as it may.
+    /// the relay is at capacity or `places` is 0 or above [`MAX_PLACES`]. Where the label
+    /// already has as many holders as it may, its oldest reservation ends and this one takes its
+    /// place (the module's *A holder is not shut out by its own ended channels*).
     pub fn reserve(
         &self,
         label: Label,
         presented: Presented,
         places: u16,
     ) -> Option<(u64, mpsc::Receiver<Value>)> {
-        if self.holders.load(Ordering::Relaxed) >= MAX_RESERVATIONS || places == 0 {
+        if places == 0 || places > MAX_PLACES {
             return None;
         }
         let places = usize::from(places);
@@ -191,7 +209,13 @@ impl Circuits {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let mut entry = self.reservations.entry(label).or_default();
         if entry.len() >= MAX_HOLDERS_PER_ADDRESS {
+            // The label's own oldest: ending it drops the only sender of its values, so its
+            // channel's loop ends and that connection closes.
+            entry.remove(0);
+        } else if self.holders.load(Ordering::Relaxed) >= MAX_RESERVATIONS {
             return None;
+        } else {
+            self.holders.fetch_add(1, Ordering::Relaxed);
         }
         entry.push(Holder {
             generation,
@@ -201,7 +225,6 @@ impl Circuits {
             told: Arc::default(),
         });
         drop(entry);
-        self.holders.fetch_add(1, Ordering::Relaxed);
         Some((generation, rx))
     }
 
@@ -242,13 +265,21 @@ impl Circuits {
         dropped
     }
 
+    /// [`Self::try_open`], with why it was not opened set aside, for a test.
+    #[cfg(test)]
+    pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
+        self.try_open(target).ok()
+    }
+
     /// Open a circuit to `target`: draw a value for **every** holder of that label with a place
     /// free, tell each its own, and return the circuit and a receiver that resolves with the
-    /// first holder to come. `None` if nobody holds it, or no holder could be told.
+    /// first holder to come. [`NotTold::NobodyHolds`] where nobody holds it, or every holder it
+    /// had is gone (a channel that has just ended, its reservation not yet released);
+    /// [`NotTold::Full`] where its holders are there and have no place free.
     ///
     /// Every holder is told rather than one chosen, and the race settles itself: the first to
     /// come takes the circuit, and every other value drawn for it ends.
-    pub fn open(&self, target: &Label) -> Option<(u64, oneshot::Receiver<Coming>)> {
+    pub fn try_open(&self, target: &Label) -> Result<(u64, oneshot::Receiver<Coming>), NotTold> {
         let holders: Vec<(u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>)> = self
             .reservations
             .get(target)
@@ -257,7 +288,11 @@ impl Circuits {
                     .iter()
                     .map(|h| (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told)))
                     .collect()
-            })?;
+            })
+            .unwrap_or_default();
+        if holders.is_empty() {
+            return Err(NotTold::NobodyHolds);
+        }
         let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
         // Each holder with a place free takes one, checked and raised in one step, and is drawn
         // a value of its own.
@@ -283,7 +318,7 @@ impl Circuits {
             drawn.push((key, value, generation, sender));
         }
         if drawn.is_empty() {
-            return None;
+            return Err(NotTold::Full);
         }
         // The open waits before any holder is told, so a holder that comes at once finds it.
         let (tx, rx) = oneshot::channel();
@@ -294,17 +329,18 @@ impl Circuits {
                 drawn: drawn.iter().map(|(k, ..)| *k).collect(),
             },
         );
-        let mut told_any = false;
+        let (mut told_any, mut full) = (false, false);
         let mut gone = Vec::new();
         for (key, value, generation, sender) in drawn {
             match sender.try_send(value) {
                 Ok(()) => told_any = true,
                 Err(e) => {
                     self.end(&key);
-                    if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                    match e {
                         // That holder's channel is gone; reap it rather than leave a label
                         // that looks held and is not.
-                        gone.push(generation);
+                        mpsc::error::TrySendError::Closed(_) => gone.push(generation),
+                        mpsc::error::TrySendError::Full(_) => full = true,
                     }
                 }
             }
@@ -314,9 +350,9 @@ impl Circuits {
         }
         if !told_any {
             self.cancel(circuit);
-            return None;
+            return Err(if full { NotTold::Full } else { NotTold::NobodyHolds });
         }
-        Some((circuit, rx))
+        Ok((circuit, rx))
     }
 
     /// End one drawn value, giving its holder's place back.
@@ -341,6 +377,25 @@ impl Circuits {
         Some(waiting.tx)
     }
 
+    /// How long an open waits for a holder to come: [`COME_WAIT`], or what a test has set.
+    pub fn come_wait(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let ms = self.come_wait_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+        COME_WAIT
+    }
+
+    /// Set the wait for a holder, for a test.
+    #[cfg(test)]
+    pub fn set_come_wait(&self, wait: Duration) {
+        self.come_wait_ms
+            .store(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1), Ordering::Relaxed);
+    }
+
     /// Count one circuit bridged.
     pub fn joined(&self) {
         self.bridged.fetch_add(1, Ordering::Relaxed);
@@ -353,6 +408,15 @@ impl Circuits {
             w.drawn.iter().for_each(|k| self.end(k));
         }
     }
+}
+
+/// Why an open told no holder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotTold {
+    /// Nobody holds the door: no reservation, or every holder it had is gone.
+    NobodyHolds,
+    /// Its holders are there, and none has a place free.
+    Full,
 }
 
 /// Carry bytes between two legs until either side ends, then end the other. The relay
@@ -449,6 +513,66 @@ mod tests {
         assert!(circuits.come(&near).is_none(), "one bit off");
         circuits.cancel(circuit);
         assert!(circuits.come(&value).is_none(), "a value ends with its circuit's wait");
+    }
+
+    /// An open that finds a door whose last holder has just gone, its channel ended and its
+    /// reservation not yet released, is told nobody holds that door, and that reservation is
+    /// reaped; one whose holder is there with no place free is told full.
+    #[test]
+    fn an_open_to_a_door_whose_last_holder_has_just_gone_finds_nobody_holding_it() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        let (_, gone) = circuits.reserve(door, Presented::default(), 1).unwrap();
+        drop(gone);
+        assert!(circuits.has_reservation(&door), "not yet released");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds));
+        assert!(!circuits.has_reservation(&door), "the gone holder is reaped");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::NobodyHolds), "and no reservation at all");
+        let (_, _rx) = circuits.reserve(door, Presented::default(), 1).unwrap();
+        let _first = circuits.try_open(&door).expect("told");
+        assert_eq!(circuits.try_open(&door).err(), Some(NotTold::Full), "there, with no place free");
+    }
+
+    /// `reserve` itself refuses no places and places above the relay's bound.
+    #[test]
+    fn reserve_refuses_places_above_the_relays_bound() {
+        let circuits = Circuits::new();
+        let door = [7u8; 32];
+        assert!(circuits.reserve(door, Presented::default(), 0).is_none(), "no places");
+        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES + 1).is_none(), "one above");
+        assert!(circuits.reserve(door, Presented::default(), u16::MAX).is_none());
+        assert_eq!(circuits.reservation_count(), 0);
+        assert!(circuits.reserve(door, Presented::default(), MAX_PLACES).is_some(), "the bound itself");
+    }
+
+    /// A label at its bound of holders, whose channels ended without a close and so still hold
+    /// their places, is not shut out: its next stand ends its own oldest reservation and takes
+    /// the place. No other label's reservation is touched, and the count stays true.
+    #[tokio::test]
+    async fn a_holder_is_not_shut_out_of_its_own_door_by_its_own_ended_channels() {
+        let circuits = Circuits::new();
+        let (door, other) = ([7u8; 32], [8u8; 32]);
+        let (_, _other_rx) = circuits.reserve(other, Presented::default(), 1).unwrap();
+        // Channels that ended without a close: their receivers are held, as a channel whose end
+        // the relay has not seen holds its own.
+        let mut stale = Vec::new();
+        for _ in 0..MAX_HOLDERS_PER_ADDRESS {
+            stale.push(circuits.reserve(door, Presented::default(), 1).expect("within the bound"));
+        }
+        assert_eq!(circuits.holders_of(&door), MAX_HOLDERS_PER_ADDRESS);
+        let (fresh, mut fresh_rx) = circuits.reserve(door, Presented::default(), 1).expect("not shut out");
+        assert_eq!(circuits.holders_of(&door), MAX_HOLDERS_PER_ADDRESS, "it took a place, not one more");
+        assert_eq!(circuits.reservation_count(), MAX_HOLDERS_PER_ADDRESS + 1, "the count is true");
+        assert_eq!(circuits.holders_of(&other), 1, "another label's reservation is untouched");
+        // The oldest was the one ended: its values' sender is gone.
+        let (oldest, mut oldest_rx) = stale.remove(0);
+        assert!(oldest_rx.recv().await.is_none(), "the oldest reservation's channel ends");
+        circuits.release(&door, oldest);
+        assert_eq!(circuits.holders_of(&door), MAX_HOLDERS_PER_ADDRESS, "its release takes no other");
+        // The new holder is told of an open.
+        let (_, _w) = circuits.open(&door).expect("told");
+        assert!(fresh_rx.try_recv().is_ok());
+        let _ = fresh;
     }
 
     /// Opens that race to one label never tell its holder of more circuits than its places.

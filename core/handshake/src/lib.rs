@@ -59,9 +59,16 @@
 //! in which a caller makes each ask of a relay. It shares the exchange, the frames and the
 //! transport with the handshake above, and nothing else: its own protocol name, its own
 //! prologue and its own vectors (`vectors/relay-channel-v1.txt`).
+//!
+//! **The seal of an open** is this crate's too ([`seal`]): one message of
+//! `Noise_KNfallback_25519_ChaChaPoly_SHA256`, made over a relay's channel's hash to that relay's
+//! key and its fresh value in that channel. `snow` does not run the `fallback` modifier, so it is
+//! the one Noise state written here; it shares the exchange and nothing else, and its vectors
+//! are `vectors/seal-v1.txt`.
 
 mod dh;
 pub mod relay;
+pub mod seal;
 
 use std::time::Duration;
 

@@ -9,7 +9,7 @@
 //! code = three words
 //! handle, sid = HKDF(code)                               handle, sid = HKDF(code)
 //! stand as handle, in the relay's channel ─▶
-//!                                    ◀─ open /relay/open?to=handle, as a one-time key
+//!                     ◀─ open the handle's door, sealed, in the relay's channel, as a one-time key
 //! come with the circuit's value, in a new channel ─▶
 //!            ◀════════ raw bridged bytes, mTLS-free ════════▶
 //! J: PairHello{sid} · PAKE keyed by the code · key confirmation
@@ -384,12 +384,9 @@ pub async fn run_joiner(
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let dial_key = SigningKey::from_bytes(&seed);
-    let dial_did = DidKeyMethod::from_public_key_bytes(&dial_key.verifying_key().to_bytes())
-        .map_err(|e| anyhow!("dial key: {e}"))?
-        .to_string();
     let deadline = tokio::time::Instant::now() + JOIN_DIAL_WINDOW;
     let stream = loop {
-        let e = match rendezvous_dial(relay_url, &dial_did, &dial_key, &rv.handle, admission.key()).await {
+        let e = match rendezvous_dial(relay_url, None, &dial_key, &rv.handle, admission.key()).await {
             Ok(s) => break s,
             Err(e) => e,
         };
@@ -773,38 +770,27 @@ mod tests {
         }
     }
 
-    /// A relay at a loopback port that answers its first `answered` upgrades
-    /// `404` — nobody reserved there yet — and every one after `403`, its rule's
-    /// one refusal. Returns its URL and how many upgrades it has been asked.
+    /// A relay at a loopback port that answers its first `answered` asks nobody holds that
+    /// door, as a relay with nobody reserved there yet does, and every one after not admitted,
+    /// its rule's one refusal; each inside its channel. Returns its URL and how many asks it has
+    /// read.
     async fn a_relay_that_refuses_after(answered: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let asked = std::sync::Arc::new(AtomicUsize::new(0));
-        let counted = asked.clone();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let status = if counted.fetch_add(1, Ordering::SeqCst) < answered {
-                    "404 Not Found"
-                } else {
-                    "403 Forbidden"
-                };
-                let body = r#"{"error":"not admitted by this relay's rule"}"#;
-                let _ = s
-                    .write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes())
-                    .await;
+        use kotton_wire::relay::Answer;
+        let (url, _, asked) = crate::relay_answering_tests::answering(move |n, _| {
+            if n < answered {
+                Answer::NobodyHolds
+            } else {
+                Answer::NotAdmitted
             }
-        });
+        })
+        .await;
         (url, asked)
     }
 
     /// **A relay's refusal ends a join at once; anything else is waited out**
     /// (`run_joiner`). A dial that finds nobody reserved is tried again, since
-    /// the person who read the code may still be starting; a `403` at the door
-    /// is the relay's one refusal, which it gives the same key every time, so
+    /// the person who read the code may still be starting; not admitted, in the
+    /// relay's channel, is its one refusal, which it gives the same key every time, so
     /// the joiner stops there with a typed refusal saying what it presented —
     /// here nothing, at the relay this device stands at — and not twenty seconds
     /// later as nobody waiting.

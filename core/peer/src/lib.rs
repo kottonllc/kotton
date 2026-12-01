@@ -19,6 +19,8 @@ pub mod devices;
 mod frost_signing_tests;
 #[cfg(test)]
 mod pair_channel_tests;
+#[cfg(test)]
+mod relay_answering_tests;
 pub mod dialer;
 pub mod membership;
 pub mod nat;

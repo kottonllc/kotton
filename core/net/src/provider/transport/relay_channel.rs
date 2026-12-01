@@ -32,6 +32,17 @@
 //! standing channel delivered, whose one ask is the value and nothing more. On the answer that
 //! joins, the connection carries the circuit's bytes as they are.
 //!
+//! **An open** ([`Opened::open_door`]): the ask names the door's label and the caller's, carries
+//! the caller's signature over the channel's hash and the door's label and, where the device
+//! holds the relay's admission key, a tag over the hash and both labels
+//! ([`kotton_wire::relay::Open`]), and is sealed to the key and the fresh value this channel
+//! delivered (`kotton_handshake::seal`). [`open_ask`] is the one site a device or a vault makes an
+//! open at, and it seals it there: the open's fresh private half is drawn, used and zeroed inside
+//! the seal, in the process that makes the open. Its kind stands before the seal. The relay
+//! answers once a holder of the door has come, or its wait for one has run out, so the answer is
+//! read within [`OPEN_ANSWER_WAIT`]; on the answer that joins, the connection carries the
+//! circuit's bytes as they are.
+//!
 //! **Choices this module makes, with the default taken.**
 //!
 //! - *A door at a relay whose key is not on record* takes the key delivered and keeps nothing;
@@ -39,16 +50,28 @@
 //! - *A coming* is held to the key its standing channel delivered, for that reservation's life.
 //! - *Places.* A device's door stands with [`PLACES`]; a ceremony's one-time handle with one.
 //! - *Each message* this side writes is at most one channel frame (`relayed::MAX_MESSAGE`).
+//! - *An open's answer* is waited for [`OPEN_ANSWER_WAIT`]: the relay waits twenty seconds for a
+//!   holder to come before it answers, and the answer to a carried open is given within thirty.
+//! - *An open is sealed to the key held.* Where the device holds the relay's key (its line, a
+//!   note, or the key an invite's code names, which the issuer has just proved), the channel
+//!   closes on any other key before an ask, so the open is sealed to the key held. Only where
+//!   it holds none, a joiner at first contact, is it sealed to the key the channel delivered.
+//! - *An upgrade's status is no relay's word.* A relay refuses inside its channel; an upgrade
+//!   answered with any status is a failure to reach the channel (`relayed::connect_ws`).
 //!
 //! **What is said.** Not admitted is [`TransportError::AuthenticationFailed`], the one refusal
-//! a relay gives whatever the caller lacked; a relay that did not answer, full, and every other
-//! end are [`TransportError::ConnectionFailed`].
+//! a relay gives whatever the caller lacked; a relay that did not answer, nobody holds that
+//! door, full, and every other end are [`TransportError::ConnectionFailed`]. A channel that
+//! delivers another key than the one held is [`TransportError::AnotherKey`]: that machine is not
+//! the relay held, so nothing it says is the relay's, and it is never read as a refusal.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use kotton_handshake::relay::{version_answered, Caller, CallerChannel, VersionAnswered, VERSION};
 use kotton_handshake::Closed;
 use kotton_sys::net::TransportError;
-use kotton_wire::relay::{stand_signing_input, Answer, Come, Coming, Stand};
+use kotton_wire::relay::{
+    open_signing_input, stand_signing_input, Answer, Come, Coming, Open, OpenAsk, Stand, OPEN_ASK_LEN,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::PublicKey;
 
@@ -59,9 +82,38 @@ use kotton_handshake::FIRST_FRAME_WAIT;
 /// The relay's one route: its channel.
 pub const ROUTE: &str = "/relay";
 
-/// The places a device's reservation asks for: as many circuits at once as a door holds
-/// opening (`relayed::MAX_OPENING`).
-pub const PLACES: u16 = super::relayed::MAX_OPENING as u16;
+/// The places a device's reservation asks for: the most a relay admits a stand for, the wire's
+/// one bound, which is as many circuits at once as a door holds opening (`relayed::MAX_OPENING`,
+/// held equal to it by a test).
+pub const PLACES: u16 = kotton_wire::relay::MAX_PLACES;
+
+/// How long a caller waits for the answer to an open: the relay answers once a holder has come
+/// or its twenty seconds' wait for one has run out.
+pub const OPEN_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The ask an open is made in, in the channel `channel`: `caller`'s open of the door `door`,
+/// signed over the channel's hash and the door's label, with a tag under `admission` over the hash
+/// and both labels where the device holds the relay's key for it, sealed to the relay's key and
+/// fresh value this channel delivered. The one site a device or a vault makes an open at.
+pub fn open_ask(
+    channel: &CallerChannel,
+    door: &[u8; 32],
+    caller: &SigningKey,
+    admission: Option<&AdmissionKey>,
+) -> Result<[u8; OPEN_ASK_LEN], TransportError> {
+    let hash = *channel.hash();
+    let label = caller.verifying_key().to_bytes();
+    let open = Open {
+        door: *door,
+        caller: label,
+        signature: caller.sign(&open_signing_input(&hash, door)).to_bytes(),
+        tag: admission.map(|k| k.open_tag(&hash, &label, door)),
+    };
+    let sealed = kotton_handshake::seal::seal(channel.relay_key(), channel.relay_fresh(), &hash, &open.encode())
+        .map_err(|_| no_answer())?;
+    let sealed = sealed.try_into().map_err(|_| no_answer())?;
+    Ok(OpenAsk { sealed }.encode())
+}
 
 fn no_answer() -> TransportError {
     TransportError::ConnectionFailed("the relay did not answer".into())
@@ -136,7 +188,7 @@ where
         Err(named) => return Ok(Flight::Version(named)),
     };
     let channel = caller.read_second(&body).map_err(|e| match e {
-        Closed::AnotherKey => TransportError::AuthenticationFailed(
+        Closed::AnotherKey => TransportError::AnotherKey(
             "the machine at this relay's address does not hold the relay's key".into(),
         ),
         Closed::EarlierVersion => TransportError::ConnectionFailed(
@@ -192,7 +244,7 @@ where
 pub async fn open(ws_base: &str, held: Option<&PublicKey>) -> Result<Opened<RelayedByteStream>, TransportError> {
     let url = format!("{ws_base}{ROUTE}");
     open_with(
-        || async { super::relayed::connect_ws(&url, None).await.map(WsByteStream::new) },
+        || async { super::relayed::connect_ws(&url).await.map(WsByteStream::new) },
         held,
     )
     .await
@@ -204,10 +256,19 @@ where
 {
     /// Make the channel's one ask and read its one answer.
     pub async fn ask(&mut self, ask: &[u8]) -> Result<Answer, TransportError> {
+        self.ask_within(ask, FIRST_FRAME_WAIT).await
+    }
+
+    /// The channel itself: its hash, the key it delivered and the relay's fresh value in it.
+    pub fn channel(&self) -> &CallerChannel {
+        &self.channel
+    }
+
+    async fn ask_within(&mut self, ask: &[u8], wait: std::time::Duration) -> Result<Answer, TransportError> {
         let frame = self.channel.channel().seal(ask).map_err(|_| no_answer())?;
         self.stream.write_all(&frame).await.map_err(|_| no_answer())?;
         self.stream.flush().await.map_err(|_| no_answer())?;
-        let body = tokio::time::timeout(FIRST_FRAME_WAIT, read_body(&mut self.stream))
+        let body = tokio::time::timeout(wait, read_body(&mut self.stream))
             .await
             .map_err(|_| no_answer())?
             .ok_or_else(no_answer)?;
@@ -241,6 +302,27 @@ where
                 opened: self,
             }),
             Answer::NotAdmitted => Err(not_admitted()),
+            Answer::Full => Err(TransportError::ConnectionFailed("the relay is full; try again".into())),
+            _ => Err(no_answer()),
+        }
+    }
+
+    /// Open the door `door` as `caller`, with a tag under `admission` where the device holds the
+    /// relay's key for it: the channel's one ask, sealed ([`open_ask`]). On the answer that
+    /// joins, the stream carries the circuit's bytes.
+    pub async fn open_door(
+        mut self,
+        door: &[u8; 32],
+        caller: &SigningKey,
+        admission: Option<&AdmissionKey>,
+    ) -> Result<S, TransportError> {
+        let ask = open_ask(&self.channel, door, caller, admission)?;
+        match self.ask_within(&ask, OPEN_ANSWER_WAIT).await? {
+            Answer::Joined => Ok(self.stream),
+            Answer::NotAdmitted => Err(not_admitted()),
+            Answer::NobodyHolds => Err(TransportError::ConnectionFailed(
+                "nobody holds that door at the relay".into(),
+            )),
             Answer::Full => Err(TransportError::ConnectionFailed("the relay is full; try again".into())),
             _ => Err(no_answer()),
         }
@@ -287,6 +369,18 @@ where
 /// key `relay` its standing channel delivered.
 pub async fn come(ws_base: &str, relay: &PublicKey, value: [u8; 32]) -> Result<RelayedByteStream, TransportError> {
     open(ws_base, Some(relay)).await?.come(value).await
+}
+
+/// Open the door `door` at the relay whose WebSocket base is `ws_base`, as `caller`, holding
+/// `held` for the relay, or none.
+pub async fn open_door(
+    ws_base: &str,
+    held: Option<&PublicKey>,
+    door: &[u8; 32],
+    caller: &SigningKey,
+    admission: Option<&AdmissionKey>,
+) -> Result<RelayedByteStream, TransportError> {
+    open(ws_base, held).await?.open_door(door, caller, admission).await
 }
 
 /// Stand at the relay whose WebSocket base is `ws_base`.

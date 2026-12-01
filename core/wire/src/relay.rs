@@ -14,6 +14,12 @@
 //!   none) under [`stand_tag_input`]. It is [`STAND_LEN`] bytes with a tag or without, and it
 //!   has no field for a time: what it is made over is the channel's hash.
 //! - [`Come`], the ask to come: its kind byte and the circuit's value, and nothing more.
+//! - [`Open`], what an open names and carries before it is sealed: the door's label, the
+//!   caller's label, the caller's signature over [`open_signing_input`], and the tag's place
+//!   under [`open_tag_input`]. It is [`OPEN_LEN`] bytes with a tag or without, so a sealed open
+//!   is one length whatever it carries. The ask an open is made in ([`OpenAsk`]) is its kind
+//!   byte and then the seal's message, [`SEALED_OPEN_LEN`] bytes: the kind is inside the channel
+//!   and outside the seal, which is `kotton_handshake::seal`'s.
 //! - [`Coming`], the frame a relay sends a holder that stands, one for each open it admits to
 //!   that door: the circuit's value, 32 bytes the relay draws for that circuit. It is not an
 //!   ask, so it has no kind byte: nothing arrives on that channel that the holder did not ask
@@ -24,8 +30,8 @@
 //! [`KIND_CARRY`]); no kind is 0, and 0xFF is never given ([`KIND_NOT_KNOWN`]), so the golden
 //! encodings have a kind no build knows. An ask begins with its kind, written by whoever makes
 //! it. An ask of a kind a relay does not know, whatever follows that byte, is answered not
-//! admitted, in the one form, and the relay closes as after any such answer. An open's bytes are
-//! its seal's, and the ask to be carried's are the carry's; neither is encoded here.
+//! admitted, in the one form, and the relay closes as after any such answer. The ask to be
+//! carried's bytes are the carry's, and are not encoded here.
 //!
 //! **Choices this module makes, with the default taken.** kotton-protocol hands these to the golden
 //! encodings (`vectors/relay-ask-v1.txt`), which hold each:
@@ -46,6 +52,12 @@
 //!   bytes are the carry's: the key the far relay proved, that channel's hash and the far
 //!   relay's fresh value, which this module does not yet read or write.
 //! - *The frame a relay sends a holder* is the circuit's value alone, 32 bytes.
+//! - *An open's bytes.* Fixed binary, in the order the open's page names them: the door's
+//!   label, the caller's label, the signature, then the tag's place as a stand has it (a byte,
+//!   1 and the tag or 0 and 32 zero bytes, which are checked). Its one length is that layout's,
+//!   161 bytes, so it is padded to one length by its own form and needs no padding after it.
+//! - *The most places a stand asks for* is [`MAX_PLACES`], one constant the relay bounds a
+//!   stand by and a device stands with.
 
 /// The ask to stand at a door.
 pub const KIND_STAND: u8 = 1;
@@ -65,6 +77,13 @@ pub const STAND_SIG_DOMAIN: &[u8] = b"kotton-relay-stand";
 /// door's label follow.
 pub const STAND_TAG_DOMAIN: &[u8] = b"kotton-relay-stand-tag";
 
+/// What an open's signature is made over begins with these ASCII bytes; the channel's hash and
+/// the door's label follow.
+pub const OPEN_SIG_DOMAIN: &[u8] = b"kotton-relay-open";
+/// What an open's tag is made over begins with these ASCII bytes; the channel's hash, the
+/// caller's label and the door's label follow.
+pub const OPEN_TAG_DOMAIN: &[u8] = b"kotton-relay-open-tag";
+
 /// A channel's hash: Noise's `h` once the second message is read.
 pub const CHANNEL_HASH_LEN: usize = 32;
 /// A door's label: an Ed25519 public key.
@@ -82,6 +101,18 @@ pub const STAND_LEN: usize = 1 + LABEL_LEN + 1 + 2 + SIGNATURE_LEN + 1 + ADMISSI
 pub const COME_LEN: usize = 1 + CIRCUIT_VALUE_LEN;
 /// The frame a relay sends a holder that stands.
 pub const COMING_LEN: usize = CIRCUIT_VALUE_LEN;
+/// An open before it is sealed, with a tag or without.
+pub const OPEN_LEN: usize = LABEL_LEN + LABEL_LEN + SIGNATURE_LEN + 1 + ADMISSION_TAG_LEN;
+/// What the seal adds to what it seals: the opener's fresh value and the tag.
+pub const SEAL_OVERHEAD: usize = 32 + 16;
+/// A sealed open: the seal's one message.
+pub const SEALED_OPEN_LEN: usize = OPEN_LEN + SEAL_OVERHEAD;
+/// The ask an open is made in: its kind byte, then the sealed open.
+pub const OPEN_ASK_LEN: usize = 1 + SEALED_OPEN_LEN;
+
+/// The most places a stand asks for: the relay admits no stand that asks for more, and a
+/// device's door stands with this many.
+pub const MAX_PLACES: u16 = 16;
 
 /// An answer that lets a holder stand: the channel stays.
 pub const ANSWER_STANDS: u8 = 1;
@@ -128,6 +159,44 @@ pub fn stand_tag_input(hash: &[u8; CHANNEL_HASH_LEN], label: &[u8; LABEL_LEN]) -
     made_over(STAND_TAG_DOMAIN, hash, &[label])
 }
 
+/// What the caller's label signs to open the door `door` in the channel of `hash`:
+/// [`OPEN_SIG_DOMAIN`], the hash, the door's label.
+pub fn open_signing_input(hash: &[u8; CHANNEL_HASH_LEN], door: &[u8; LABEL_LEN]) -> Vec<u8> {
+    made_over(OPEN_SIG_DOMAIN, hash, &[door])
+}
+
+/// What an open's tag is HMAC-SHA256 over, under a key that lets its holder open:
+/// [`OPEN_TAG_DOMAIN`], the hash, the caller's label, the door's label.
+pub fn open_tag_input(
+    hash: &[u8; CHANNEL_HASH_LEN],
+    caller: &[u8; LABEL_LEN],
+    door: &[u8; LABEL_LEN],
+) -> Vec<u8> {
+    made_over(OPEN_TAG_DOMAIN, hash, &[caller, door])
+}
+
+/// The tag's place, as a stand and an open write it: a byte that says whether it holds a tag,
+/// then 32 bytes, all zero where it holds none.
+fn tag_place(tag: Option<&[u8; ADMISSION_TAG_LEN]>) -> [u8; 1 + ADMISSION_TAG_LEN] {
+    let mut out = [0u8; 1 + ADMISSION_TAG_LEN];
+    if let Some(tag) = tag {
+        out[0] = 1;
+        out[1..].copy_from_slice(tag);
+    }
+    out
+}
+
+/// Read the tag's place: 1 and a tag, or 0 and 32 zero bytes; any other is no form.
+fn read_tag_place(bytes: &[u8]) -> Result<Option<[u8; ADMISSION_TAG_LEN]>, Malformed> {
+    let (&flag, place) = bytes.split_first().ok_or(Malformed)?;
+    let place: [u8; ADMISSION_TAG_LEN] = place.try_into().map_err(|_| Malformed)?;
+    match flag {
+        0 if place == [0; ADMISSION_TAG_LEN] => Ok(None),
+        1 => Ok(Some(place)),
+        _ => Err(Malformed),
+    }
+}
+
 /// The ask to stand at one door. It names one label. It has no `Debug`: it holds a label, a
 /// signature and a tag, none of which belongs in a line.
 #[derive(Clone, PartialEq, Eq)]
@@ -156,10 +225,7 @@ impl Stand {
         out[33] = u8::from(self.for_strangers);
         out[34..36].copy_from_slice(&self.places.to_be_bytes());
         out[36..100].copy_from_slice(&self.signature);
-        if let Some(tag) = &self.tag {
-            out[100] = 1;
-            out[101..133].copy_from_slice(tag);
-        }
+        out[100..133].copy_from_slice(&tag_place(self.tag.as_ref()));
         Ok(out)
     }
 
@@ -178,12 +244,7 @@ impl Stand {
         if places == 0 {
             return Err(Malformed);
         }
-        let place: [u8; ADMISSION_TAG_LEN] = bytes[101..133].try_into().map_err(|_| Malformed)?;
-        let tag = match bytes[100] {
-            0 if place == [0; ADMISSION_TAG_LEN] => None,
-            1 => Some(place),
-            _ => return Err(Malformed),
-        };
+        let tag = read_tag_place(&bytes[100..133])?;
         Ok(Self {
             label: bytes[1..33].try_into().map_err(|_| Malformed)?,
             for_strangers,
@@ -191,6 +252,69 @@ impl Stand {
             signature: bytes[36..100].try_into().map_err(|_| Malformed)?,
             tag,
         })
+    }
+}
+
+/// What an open names and carries, before it is sealed: the door's label, the caller's label,
+/// the caller's signature over [`open_signing_input`], and a tag over [`open_tag_input`] where
+/// the relay's rule is narrowed. No `Debug`: it holds two labels, a signature and a tag.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Open {
+    /// The door's label: the Ed25519 public key its holder stands under.
+    pub door: [u8; LABEL_LEN],
+    /// The caller's label: the Ed25519 public key the signature is under.
+    pub caller: [u8; LABEL_LEN],
+    /// The caller's signature over [`open_signing_input`].
+    pub signature: [u8; SIGNATURE_LEN],
+    /// The tag over [`open_tag_input`], where the relay's rule is narrowed.
+    pub tag: Option<[u8; ADMISSION_TAG_LEN]>,
+}
+
+impl Open {
+    /// The open's one form, [`OPEN_LEN`] bytes with a tag or without: what is sealed.
+    pub fn encode(&self) -> [u8; OPEN_LEN] {
+        let mut out = [0u8; OPEN_LEN];
+        out[0..32].copy_from_slice(&self.door);
+        out[32..64].copy_from_slice(&self.caller);
+        out[64..128].copy_from_slice(&self.signature);
+        out[128..161].copy_from_slice(&tag_place(self.tag.as_ref()));
+        out
+    }
+
+    /// Read the open's one form, as its seal yields it.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let bytes: &[u8; OPEN_LEN] = bytes.try_into().map_err(|_| Malformed)?;
+        Ok(Self {
+            door: bytes[0..32].try_into().map_err(|_| Malformed)?,
+            caller: bytes[32..64].try_into().map_err(|_| Malformed)?,
+            signature: bytes[64..128].try_into().map_err(|_| Malformed)?,
+            tag: read_tag_place(&bytes[128..161])?,
+        })
+    }
+}
+
+/// The ask an open is made in: its kind byte, then the seal's message. What is sealed is an
+/// [`Open`]; a relay that reads this ask reads no label until it has opened the seal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenAsk {
+    pub sealed: [u8; SEALED_OPEN_LEN],
+}
+
+impl OpenAsk {
+    pub fn encode(&self) -> [u8; OPEN_ASK_LEN] {
+        let mut out = [0u8; OPEN_ASK_LEN];
+        out[0] = KIND_OPEN;
+        out[1..].copy_from_slice(&self.sealed);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        match bytes.split_first() {
+            Some((&KIND_OPEN, sealed)) => Ok(Self {
+                sealed: sealed.try_into().map_err(|_| Malformed)?,
+            }),
+            _ => Err(Malformed),
+        }
     }
 }
 

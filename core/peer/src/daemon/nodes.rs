@@ -1749,11 +1749,10 @@ pub fn not_handed_copy(not_handed: &NotHanded) -> String {
 
 /// What a person is told when a relay refused, at its door, what this device
 /// presented on a first contact: which relay, what this device presented there
-/// (from its own knowledge — the relay says nothing past its `403`), and which
-/// invite admits it there. Never what the relay's rule is: a `403` is an
-/// unsigned HTTP answer that anything in front of the relay could give as well
-/// (decision 0006). Never *try again*, which the same code would meet the same
-/// way.
+/// (from its own knowledge — the relay says nothing past not admitted, its one
+/// answer to every refusal, given inside its channel), and which invite admits
+/// it there. Never what the relay's rule is: not admitted carries no reason.
+/// Never *try again*, which the same code would meet the same way.
 pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
     let url = &refused.url;
     let presented = match (refused.presented, refused.meeting) {
@@ -1977,8 +1976,8 @@ mod refusal_copy {
 
     /// **A relay's refusal is said as what this device presented, and which
     /// invite admits it** — never as a lost connection, which sends a person to
-    /// try the same code again, and never as the relay's rule, which a `403`
-    /// does not prove.
+    /// try the same code again, and never as the relay's rule, which not
+    /// admitted does not say.
     #[test]
     fn a_refusal_at_the_relay_is_said_as_what_was_presented_and_which_invite_admits_it() {
         let said = ceremony_failure(&refused(Presented::Nothing, FirstContact::VaultInvite));
@@ -2006,7 +2005,7 @@ mod refusal_copy {
                 let said = ceremony_failure(&refused(presented, meeting));
                 assert!(said.contains("refused") && said.contains("Nothing was shared."), "{said}");
                 assert!(!said.contains("Lost the connection") && !said.contains("Try again"), "{said}");
-                assert!(!said.contains("rule"), "a 403 was said as the relay's rule: {said}");
+                assert!(!said.contains("rule"), "not admitted was said as the relay's rule: {said}");
                 assert!(!said.contains("holds"), "a refusal said what this device holds, not what it presented: {said}");
                 assert!(!said.contains("forget"), "a refusal sent the person to drop a credential: {said}");
             }

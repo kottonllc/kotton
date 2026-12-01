@@ -107,7 +107,7 @@ async fn a_caller_that_holds_a_key_closes_on_another_and_says_so() {
     let (_, _, other) = relay_key(0x23);
     let (connect, _) = connections(speaking(x.clone(), Answer::Stands));
     let e = open_with(connect, Some(&other)).await.err().expect("another key");
-    assert!(matches!(e, TransportError::AuthenticationFailed(_)), "{e}");
+    assert!(matches!(e, TransportError::AnotherKey(_)), "another key was said as {e}");
     let (connect, _) = connections(speaking(x, Answer::Stands));
     let opened = open_with(connect, Some(&public)).await.expect("the key held");
     assert_eq!(opened.relay_key(), &public);
@@ -157,4 +157,74 @@ async fn an_ask_begins_with_its_kind_written_by_the_device() {
     let opened = open_with(&mut connect, None).await.unwrap();
     let _ = opened.come([0xc1; 32]).await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![KIND_STAND, KIND_COME]);
+}
+
+/// A device's door stands with the relay's bound of places, which is as many circuits at once as
+/// it holds opening.
+#[test]
+fn a_devices_places_are_the_relays_bound_and_its_doors_opening() {
+    assert_eq!(PLACES, kotton_wire::relay::MAX_PLACES);
+    assert_eq!(usize::from(PLACES), super::super::relayed::MAX_OPENING);
+}
+
+/// An open, as the device makes it: its kind before its seal, and in what the relay opens in its
+/// channel no window of the door's label, the caller's label in either form, the signature or the
+/// tag. The relay opens the seal with its key and the fresh value it kept, and reads an open whose
+/// signature is the caller's over this channel and the door's label and whose tag is over this
+/// channel and both labels.
+#[tokio::test]
+async fn an_open_is_sealed_to_the_relay_of_its_channel_and_its_labels_are_in_no_window_before_the_seal() {
+    let (_, x, _) = relay_key(0x22);
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let keep = Arc::clone(&seen);
+    let behaviour: Behaviour = Arc::new(move |_, mut far: DuplexStream| {
+        let (x, keep) = (x.clone(), Arc::clone(&keep));
+        tokio::spawn(async move {
+            let mut head = [0u8; 3];
+            far.read_exact(&mut head).await.unwrap();
+            let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+            far.read_exact(&mut first).await.unwrap();
+            let (mut rc, second) = RelayChannel::answer(&x, head[0], &first).unwrap();
+            far.write_all(&second).await.unwrap();
+            let body = read_body(&mut far).await.unwrap();
+            let ask = rc.channel().open(&body).unwrap();
+            let fresh = rc.take_fresh().unwrap();
+            let opened = OpenAsk::decode(&ask)
+                .ok()
+                .and_then(|a| kotton_handshake::seal::unseal(&x, fresh, rc.hash(), &a.sealed).ok());
+            *keep.lock().unwrap() = Some((ask, *rc.hash(), opened));
+            far.write_all(&rc.channel().seal(&Answer::Joined.encode()).unwrap()).await.unwrap();
+        })
+    });
+    let (mut connect, _) = connections(behaviour);
+    let (door, caller) = (SigningKey::from_bytes(&[0x66; 32]), SigningKey::from_bytes(&[0x67; 32]));
+    let admission = AdmissionKey::from_bytes([0x77; 32]);
+    let door_label = door.verifying_key().to_bytes();
+    let opened = open_with(&mut connect, None).await.unwrap();
+    let _ = opened.open_door(&door_label, &caller, Some(&admission)).await.expect("joined");
+    let (ask, hash, opened) = seen.lock().unwrap().take().expect("the relay read the ask");
+    assert_eq!(ask.len(), OPEN_ASK_LEN);
+    assert_eq!(ask[0], kotton_wire::relay::KIND_OPEN, "the kind stands before the seal");
+    let caller_label = caller.verifying_key().to_bytes();
+    let caller_mont = kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::verifying_key(&caller));
+    let open = Open::decode(&opened.expect("the seal opens at the relay of its channel")).unwrap();
+    let tag = open.tag.expect("a tag where the device holds the key");
+    for (what, needle) in [
+        ("the door's label", &door_label[..]),
+        ("the caller's label", &caller_label[..]),
+        ("the caller's label, Montgomery", caller_mont.as_bytes()),
+        ("the signature", &open.signature[..]),
+        ("the tag", &tag[..]),
+    ] {
+        assert!(!ask.windows(needle.len()).any(|w| w == needle), "{what} is in the ask before its seal");
+    }
+    assert_eq!((open.door, open.caller), (door_label, caller_label));
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&caller_label).unwrap();
+    assert!(kotton_crypto::ed25519::verify(
+        &key,
+        &open_signing_input(&hash, &door_label),
+        &ed25519_dalek::Signature::from_bytes(&open.signature)
+    )
+    .is_ok());
+    assert_eq!(tag, admission.open_tag(&hash, &caller_label, &door_label));
 }

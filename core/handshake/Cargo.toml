@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "The handshake every connection begins with, Noise XK, and the relay's channel, Noise NX, over keys handed in in Montgomery form, as pure mechanism"
+description = "The handshake every connection begins with, Noise XK, the relay's channel, Noise NX, and the seal of an open, Noise KNfallback, over keys handed in in Montgomery form, as pure mechanism"
 
 [dependencies]
 kotton-wire = { path = "../wire" }
@@ -21,6 +21,10 @@ zeroize = "1"
 # A recovery claim's tag (the handshake page's *Recovery keeps its door*).
 hkdf = { workspace = true }
 sha2 = { workspace = true }
+# The seal of an open: the one Noise state `snow` does not run (`src/seal.rs`), over the
+# framework's cipher and a fresh value drawn from the OS for each open.
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
@@ -28,7 +32,6 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 # `kotton-crypto`'s one conversion.
 kotton-crypto = { path = "../crypto" }
 ed25519-dalek = { workspace = true }
-rand = { workspace = true }
 # The relay's channel's tests: a stand's signature is checked by the tree's one strict check,
 # and its tag is HMAC-SHA256, as the relay will check both.
 kotton-ed25519 = { path = "../ed25519" }

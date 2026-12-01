@@ -30,14 +30,14 @@ const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 const BOUND: Duration = Duration::from_secs(10);
 
 /// A relay at a loopback port: `/relay` is its channel, as `kotton-relay` answers it, in which
-/// a holder stands under the label its stand names (the signature is not verified here) and
-/// comes with the value it was sent; `/relay/open?to=` is a dial to a label (`404` when nobody
-/// stands there, which a joiner waits out), whose leg is bridged to the holder's coming. What
-/// it holds is what a test reads.
+/// a holder stands under the label its stand names (the signature is not verified here), an open
+/// is made to a label, sealed to this relay (answered nobody holds that door when nobody stands
+/// there, which a joiner waits out), and a holder comes with the value it was sent, which joins
+/// its leg to the open's. What it holds is what a test reads.
 mod relay {
     use kotton_handshake::relay::RelayChannel;
     use kotton_net::transport::relayed::WsByteStream;
-    use kotton_wire::relay::{Answer, Come, Coming, Stand, KIND_COME, KIND_STAND};
+    use kotton_wire::relay::{Answer, Come, Coming, Open, OpenAsk, Stand, KIND_COME, KIND_OPEN, KIND_STAND};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,8 +53,8 @@ mod relay {
     struct State {
         /// Each handle stood at, and where to tell its holder of a circuit.
         reserved: HashMap<String, mpsc::UnboundedSender<[u8; 32]>>,
-        /// Each dial's leg, under the value its holder was sent.
-        circuits: HashMap<[u8; 32], Bytes>,
+        /// Where each open waits for its holder's leg, under the value its holder was sent.
+        circuits: HashMap<[u8; 32], tokio::sync::oneshot::Sender<Bytes>>,
     }
 
     pub struct Relay {
@@ -67,11 +67,6 @@ mod relay {
         pub fn holds(&self, handle: &str) -> bool {
             self.state.lock().unwrap().reserved.contains_key(handle)
         }
-    }
-
-    enum Leg {
-        Channel,
-        Open(String),
     }
 
     pub async fn spawn() -> Relay {
@@ -92,41 +87,16 @@ mod relay {
     // upgrade is its whole HTTP response.
     #[allow(clippy::result_large_err)]
     async fn serve(tcp: TcpStream, state: Arc<Mutex<State>>, key: x25519_dalek::StaticSecret) {
-        let mut leg = None;
         let read = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            let query = request.uri().query().unwrap_or("");
-            let param = |key: &str| query.split('&').find_map(|kv| kv.strip_prefix(key)).map(str::to_string);
-            leg = match request.uri().path() {
-                "/relay" => Some(Leg::Channel),
-                "/relay/open" => param("to=")
-                    .filter(|to| state.lock().unwrap().reserved.contains_key(to))
-                    .map(Leg::Open),
-                _ => None,
-            };
-            match leg {
-                Some(_) => Ok(response),
-                None => Err(http::Response::builder().status(404).body(Some("nobody is here".into())).unwrap()),
+            match request.uri().path() {
+                "/relay" => Ok(response),
+                _ => Err(http::Response::builder().status(404).body(Some("nobody is here".into())).unwrap()),
             }
         };
         let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, read).await else {
             return;
         };
-        let bytes = WsByteStream::new(ws);
-        match leg {
-            Some(Leg::Channel) => channel(bytes, state, key).await,
-            Some(Leg::Open(to)) => {
-                let value: [u8; 32] = rand::random();
-                let tell = {
-                    let mut st = state.lock().unwrap();
-                    st.circuits.insert(value, bytes);
-                    st.reserved.get(&to).cloned()
-                };
-                if let Some(tell) = tell {
-                    let _ = tell.send(value);
-                }
-            }
-            None => {}
-        }
+        channel(WsByteStream::new(ws), state, key).await;
     }
 
     async fn frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
@@ -149,8 +119,9 @@ mod relay {
             return;
         }
         let Some(body) = frame(&mut s).await else { return };
-        drop(rc.take_fresh());
+        let fresh = rc.take_fresh();
         let Ok(ask) = rc.channel().open(&body) else { return };
+        let hash = *rc.hash();
         let mut answer = |a: Answer| rc.channel().seal(&a.encode()).unwrap();
         match ask.first() {
             Some(&KIND_STAND) => {
@@ -180,15 +151,50 @@ mod relay {
                 }
                 state.lock().unwrap().reserved.remove(&handle);
             }
-            Some(&KIND_COME) => {
-                let Ok(come) = Come::decode(&ask) else { return };
-                let dial = state.lock().unwrap().circuits.remove(&come.value);
-                let Some(dial) = dial else { return };
+            Some(&KIND_OPEN) => {
+                let opened = OpenAsk::decode(&ask)
+                    .ok()
+                    .zip(fresh)
+                    .and_then(|(a, fresh)| kotton_handshake::seal::unseal(&key, fresh, &hash, &a.sealed).ok())
+                    .and_then(|b| Open::decode(&b).ok());
+                let Some(open) = opened else { return };
+                let handle = kotton_crypto::DidKeyMethod::from_public_key_bytes(&open.door).unwrap().to_string();
+                let value: [u8; 32] = rand::random();
+                let (came, coming) = tokio::sync::oneshot::channel();
+                let tell = {
+                    let mut st = state.lock().unwrap();
+                    let tell = st.reserved.get(&handle).cloned();
+                    if tell.is_some() {
+                        st.circuits.insert(value, came);
+                    }
+                    tell
+                };
+                let Some(tell) = tell.filter(|t| t.send(value).is_ok()) else {
+                    let nobody = answer(Answer::NobodyHolds);
+                    let _ = s.write_all(&nobody).await;
+                    let _ = s.flush().await;
+                    return;
+                };
+                let _ = tell;
+                let Ok(Ok(holder)) = tokio::time::timeout(std::time::Duration::from_secs(20), coming).await else {
+                    state.lock().unwrap().circuits.remove(&value);
+                    return;
+                };
                 let joined = answer(Answer::Joined);
                 if s.write_all(&joined).await.is_err() || s.flush().await.is_err() {
                     return;
                 }
-                bridge(s, dial).await;
+                bridge(s, holder).await;
+            }
+            Some(&KIND_COME) => {
+                let Ok(come) = Come::decode(&ask) else { return };
+                let open = state.lock().unwrap().circuits.remove(&come.value);
+                let Some(open) = open else { return };
+                let joined = answer(Answer::Joined);
+                if s.write_all(&joined).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+                let _ = open.send(s);
             }
             _ => {}
         }

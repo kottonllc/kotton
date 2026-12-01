@@ -217,11 +217,11 @@ pub struct DeliveryAttempt {
 /// authenticated durably while naming a handle would relink what the handle
 /// unlinked.
 pub struct CircuitAttempt {
-    /// The `fingerprint` this dial authenticates the `/relay/open` as.
+    /// The label this dial opens as, as a `did:key`: `auth_key`'s.
     pub auth_did: String,
-    /// Signs the attempt's `Authorization` header.
+    /// Signs the attempt's open, in the relay's channel.
     pub auth_key: SigningKey,
-    /// The reservation label the dial names (`?to=…`).
+    /// The reservation label the dial's open names.
     pub target: String,
 }
 
