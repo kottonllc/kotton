@@ -3,8 +3,7 @@
 //!
 //! The reachability assembly itself lives in
 //! [`kotton_peer::Reachability`](kotton_peer::reachability::Reachability): it
-//! binds the QUIC socket, keeps the presence registration live, and holds the
-//! relay reservation. What is left here is the device's part — driving the
+//! binds the QUIC socket and holds the relay reservation. What is left here is the device's part — driving the
 //! accept loop and owning its task handle, because that loop ends when the
 //! device shuts down.
 
@@ -97,8 +96,8 @@ impl DeviceRuntime {
     /// The live allowlist of paired device keys, for the daemon to seed from its
     /// records and keep current as devices are paired and revoked.
     ///
-    /// The same set the TLS handshake admits from and the presence registrar
-    /// announces to — see
+    /// The same set the TLS handshake admits from and the reservations stand
+    /// for — see
     /// [`Reachability::paired_keys`](kotton_peer::Reachability::paired_keys).
     pub fn paired_keys(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
         self.reachability.paired_keys()

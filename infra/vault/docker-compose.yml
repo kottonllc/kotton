@@ -44,7 +44,6 @@ services:
       - "${KOTTON_RELAY_BIND:-0.0.0.0:7700}:7700"
     environment:
       KOTTON_RELAY_BIND: "0.0.0.0:7700"
-      KOTTON_RELAY_TTL: "${KOTTON_RELAY_TTL:-60}"
       # The relay's one rule — who may use it — and the operators who may set
       # it, kept here so a restart keeps the last rule it was given. This is the
       # relay's own configuration and none of what it carries: two admission

@@ -1,7 +1,7 @@
 set windows-shell := ["powershell", "-NoLogo", "-Command"]
 set working-directory := ".."
 
-# kotton-relay infrastructure (address exchange + blind circuits; it keeps nothing).
+# kotton-relay infrastructure (doors and blind circuits under its key; it keeps nothing).
 # Standalone — not part of the workspace (lives in infra/relay/).
 # Invoked as `just relay::build`, `just relay::deploy`, `just relay::logs`.
 

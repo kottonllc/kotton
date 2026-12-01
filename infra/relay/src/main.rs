@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `kotton-relay` — peer address exchange and DM store-and-forward server.
+//! `kotton-relay` — the relay: a channel under its key, doors to stand at, and blind circuits.
 //!
 //! # Usage
 //!
@@ -53,7 +53,6 @@ mod rule_tests;
 #[cfg(test)]
 mod strangers_tests;
 mod server;
-mod store;
 mod stun;
 
 use std::net::SocketAddr;
@@ -65,13 +64,12 @@ use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 use server::{build_router, AppState};
-use store::{spawn_eviction_task, RendezvousStore};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "kotton-relay",
     version,
-    about = "The Kotton relay: address exchange and blind circuits between a user's devices. It carries and keeps nothing."
+    about = "The Kotton relay: doors to stand at and blind circuits, under its own key. It carries and keeps nothing."
 )]
 struct Cli {
     /// Address and port to listen on.
@@ -86,17 +84,6 @@ struct Cli {
     #[arg(long, env = "KOTTON_RELAY_TLS_KEY")]
     tls_key: Option<std::path::PathBuf>,
 
-    /// TTL in seconds for stored address entries.
-    #[arg(long, env = "KOTTON_RELAY_TTL", default_value_t = 60)]
-    ttl: u32,
-
-    /// Disable signed Authorization header requirement on lookup requests.
-    /// Useful for development; not recommended in production.
-    #[arg(long, env = "KOTTON_RELAY_NO_AUTH_LOOKUP", default_value_t = false)]
-    no_auth_lookup: bool,
-
-    /// Path to the SQLite database file for the DM inbox store.
-    /// Blobs are persisted here and survive relay restarts.
     /// UDP address for the built-in STUN binding responder (reflexive-address
     /// discovery), so nodes need no 3rd-party STUN server (RFC-0024 / sprint 07).
     #[arg(long, env = "KOTTON_RELAY_STUN_BIND", default_value = "0.0.0.0:7700")]
@@ -265,9 +252,6 @@ async fn main() -> anyhow::Result<()> {
         Err(why) => eprintln!("{why:#}; this start prints no line"),
     }
 
-    let store = RendezvousStore::new();
-    spawn_eviction_task(store.clone());
-
     // Built-in STUN responder (UDP) — reflexive-address discovery without a
     // 3rd-party STUN server (RFC-0024 / sprint 07).
     let stun_sock = tokio::net::UdpSocket::bind(cli.stun_bind)
@@ -278,9 +262,6 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stun::run_stun_responder(stun_sock));
 
     let state = Arc::new(AppState {
-        store,
-        ttl_secs: cli.ttl,
-        require_lookup_auth: !cli.no_auth_lookup,
         admission,
         circuits: circuit::Circuits::new(),
         identity,

@@ -597,7 +597,7 @@ impl DeviceDaemon {
     ///
     /// # Startup order
     /// 1. Open & migrate `agent.db` first so `device_config` rows are available.
-    /// 2. Load NAT settings (relay_url, turn_url, â€¦) from `device_config`.
+    /// 2. Load NAT settings (relay_url, relay_key, â€¦) from `device_config`.
     /// 3. Build `RuntimeConfig` with the persisted NAT settings.
     /// 4. Create `DeviceRuntime` with that config.
     pub async fn new_with_base(base: PathBuf, endpoint: IpcEndpoint) -> io::Result<Self> {

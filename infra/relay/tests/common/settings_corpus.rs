@@ -54,7 +54,7 @@ pub fn refused_forms() -> Vec<(&'static str, &'static [u8], &'static [u8])> {
         ("KOTTON_RELAY_ADVERTISE=\n", b"export KOTTON_RELAY_ADVERTISE=http://kept.example:7700\n" as &[u8], LAST),
         ("KOTTON_RELAY_ADVERTISE=\n", b"KOTTON_RELAY_ADVERTISE=http://kept.example:7700\\\n" as &[u8], LAST),
         // A line naming nothing it reads, continued onto one that does.
-        ("KOTTON_RELAY_TTL=60\n", b"KOTTON_RELAY_TTL=60\\\nKOTTON_RELAY_STATE_DIR=/var/lib/elsewhere\n" as &[u8], b"KOTTON_RELAY_TTL=60\\" as &[u8]),
+        ("NO_COLOR=1\n", b"NO_COLOR=1\\\nKOTTON_RELAY_STATE_DIR=/var/lib/elsewhere\n" as &[u8], b"NO_COLOR=1\\" as &[u8]),
         ("KOTTON_RELAY_STATE_DIR=/var/lib/kotton-relay\n", b"\tKOTTON_RELAY_STATE_DIR=/var/lib/kotton-relay\n" as &[u8], LAST),
         ("KOTTON_RELAY_BIND=0.0.0.0:7700\n", b"KOTTON_RELAY_BIND= 0.0.0.0:7800\n" as &[u8], LAST),
         // A comment continued onto the line that sets it: systemd before v254 reads the
@@ -74,20 +74,20 @@ pub fn refused_forms() -> Vec<(&'static str, &'static [u8], &'static [u8])> {
         // the file as a C string and stops at the first NUL, so every later setting is
         // hidden from it while the installer reads on. Refused for the whole file, at the
         // first line holding one.
-        ("KOTTON_RELAY_TTL=60\n", b"KOTTON_RELAY_TTL=6\x000\n" as &[u8], LAST),
-        ("# Seconds a stored address entry lives.\n", b"# Seconds a stored\x00 address entry lives.\n" as &[u8], LAST),
+        ("NO_COLOR=1\n", b"NO_COLOR=\x001\n" as &[u8], LAST),
+        ("# Plain text in the journal, not terminal colours.\n", b"# Plain text in the\x00 journal, not terminal colours.\n" as &[u8], LAST),
         // A quote opened on a line and not closed on it, on any line, naming a value read
         // or not: systemd runs a quoted value across newlines, so the lines it spans are
         // part of that value and set nothing — closed later, or never, to the end.
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE=\"multi\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\nend\"\n" as &[u8], b"NOTE=\"multi" as &[u8]),
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE='multi\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\nend'\n" as &[u8], b"NOTE='multi" as &[u8]),
-        ("KOTTON_RELAY_TTL=60\n", b"KOTTON_RELAY_TTL=\"60\n" as &[u8], LAST),
+        ("NO_COLOR=1\n", b"NO_COLOR=\"1\n" as &[u8], LAST),
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE=\"ends in an escaped quote\\\"\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\n\"\n" as &[u8], b"NOTE=\"ends in an escaped quote\\\"" as &[u8]),
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE = \"spaced\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\n\"\n" as &[u8], b"NOTE = \"spaced" as &[u8]),
         // Invalid UTF-8 on a line naming nothing read: systemd's load_env_file, which
         // EnvironmentFile= calls, fails the whole file with EINVAL (checked against
         // libsystemd-shared 255), so the unit would not start on settings the installer took.
-        ("KOTTON_RELAY_TTL=60\n", b"NOTE=\xff\nKOTTON_RELAY_TTL=60\n" as &[u8], b"NOTE=\xff" as &[u8]),
+        ("NO_COLOR=1\n", b"NOTE=\xff\nNO_COLOR=1\n" as &[u8], b"NOTE=\xff" as &[u8]),
         // A quote after a closing quote: systemd opens a second quoted run, which crosses
         // newlines like the first, so the address after it is part of NOTE.
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE=\"a\" \"b\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\nend\"\n" as &[u8], b"NOTE=\"a\" \"b" as &[u8]),
@@ -99,8 +99,8 @@ pub fn refused_forms() -> Vec<(&'static str, &'static [u8], &'static [u8])> {
         ("KOTTON_RELAY_ADVERTISE=\n", b"NOTE=x \"b\nKOTTON_RELAY_ADVERTISE=http://kept.example:7700\n" as &[u8], b"NOTE=x \"b" as &[u8]),
         // And a quote outside any value — on a line that sets nothing, or before its `=` —
         // which systemd 255 also reads literally: one rule, quotes only as a value's pair.
-        ("KOTTON_RELAY_TTL=60\n", b"note \"open\nKOTTON_RELAY_TTL=60\n" as &[u8], b"note \"open" as &[u8]),
-        ("KOTTON_RELAY_TTL=60\n", b"NO'TE=x\nKOTTON_RELAY_TTL=60\n" as &[u8], b"NO'TE=x" as &[u8]),
+        ("NO_COLOR=1\n", b"note \"open\nNO_COLOR=1\n" as &[u8], b"note \"open" as &[u8]),
+        ("NO_COLOR=1\n", b"NO'TE=x\nNO_COLOR=1\n" as &[u8], b"NO'TE=x" as &[u8]),
         // Seed 83's file: a line ending in a backslash continues into the next even when
         // that looks like a comment, so `;'\xff` is part of NOTE's value to systemd, which
         // fails the whole file. Any line ending in a backslash is refused.
@@ -128,11 +128,11 @@ pub fn accepted_forms() -> Vec<(&'static str, Vec<u8>)> {
         ("address commented out", with("KOTTON_RELAY_ADVERTISE=\n", b"#KOTTON_RELAY_ADVERTISE=http://old.example:7700\n")),
         ("bind quoted", with("KOTTON_RELAY_BIND=0.0.0.0:7700\n", b"KOTTON_RELAY_BIND=\"0.0.0.0:7800\"\n")),
         ("state directory single-quoted", with("KOTTON_RELAY_STATE_DIR=/var/lib/kotton-relay\n", b"KOTTON_RELAY_STATE_DIR='/var/lib/kotton-relay'\n")),
-        ("another line quoted and closed", with("KOTTON_RELAY_TTL=60\n", b"NOTE=\"a b\"\nOTHER='c'\nKOTTON_RELAY_TTL=60\n")),
-        ("invalid UTF-8 in a comment", with("KOTTON_RELAY_TTL=60\n", b"# caf\xff\nKOTTON_RELAY_TTL=60\n")),
-        ("a quote inside a comment", with("KOTTON_RELAY_TTL=60\n", b"# it's \"open\nKOTTON_RELAY_TTL=60\n")),
+        ("another line quoted and closed", with("NO_COLOR=1\n", b"NOTE=\"a b\"\nOTHER='c'\nNO_COLOR=1\n")),
+        ("invalid UTF-8 in a comment", with("NO_COLOR=1\n", b"# caf\xff\nNO_COLOR=1\n")),
+        ("a quote inside a comment", with("NO_COLOR=1\n", b"# it's \"open\nNO_COLOR=1\n")),
         ("a read key in a semicolon comment", with("KOTTON_RELAY_ADVERTISE=\n", b"; KOTTON_RELAY_ADVERTISE=http://commented.example:7700\nKOTTON_RELAY_ADVERTISE=\n")),
-        ("a semicolon comment, which systemd reads as one", with("KOTTON_RELAY_TTL=60\n", b"; note=\"open, and caf\xc3\xa9\nKOTTON_RELAY_TTL=60\n")),
+        ("a semicolon comment, which systemd reads as one", with("NO_COLOR=1\n", b"; note=\"open, and caf\xc3\xa9\nNO_COLOR=1\n")),
         ("no last newline", shipped.trim_end_matches('\n').as_bytes().to_vec()),
     ]
 }

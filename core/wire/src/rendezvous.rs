@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Wire types for the `kotton-relay` peer-address exchange and DM store-and-forward service.
+//! Wire types for `kotton-relay` that are not asks in its channel: the operator's two requests
+//! and their answers, the error body of the operator's route, a device's view of its relay, and
+//! what a node hands a paired asker for the relay it stands at.
 //!
-//! `kotton-relay` is a lightweight relay binary. Devices push their current external
-//! address (STUN-discovered) and look up peers' addresses so that simultaneous QUIC
-//! hole-punching can be attempted. The relay also accepts and queues encrypted DM blobs
-//! for offline delivery — it never inspects or decrypts any content.
-//!
-//! ## Security model
-//!
-//! Every `POST /push` payload is signed with the device's Ed25519 key so the
-//! rendezvous server can verify that the claim came from the device that owns the
-//! fingerprint. The server verifies the signature and a recency timestamp to
-//! prevent spoofing and replay attacks.
-//!
-//! The rendezvous server does **not** know which devices are paired — it only stores
-//! (fingerprint → external_addr) entries with a short TTL. Pairing verification
-//! stays in the QUIC mTLS layer where it always was.
+//! A relay keeps no address for a label and answers none: there is no type here to publish an
+//! address or to look one up. Every ask a relay reads (to stand, to come, an open) is
+//! `crate::relay`'s, made inside the relay's channel.
 //!
 //! ## Layer note
 //!
@@ -24,90 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Payload sent by a device to register its current external address.
-///
-/// Sent as a JSON body to `POST /push` on the rendezvous server.
-///
-/// The `sig` field is an Ed25519 signature over the canonical string:
-/// `"{fingerprint}\n{addr}\n{timestamp_unix}\n{turn_relay_addr_or_empty}\n{relayable}"`
-/// (newline-separated, no trailing newline). If `turn_relay_addr` is absent the
-/// fourth line is an empty string; the fifth line is `"true"` or `"false"`. The
-/// signing key is the device's identity key (same key whose public half appears
-/// in the `fingerprint` DID).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RendezvousPushPayload {
-    /// DID key fingerprint of the pushing device, e.g. `"did:key:z6Mk..."`.
-    pub fingerprint: String,
-    /// External socket address discovered via STUN, e.g. `"203.0.113.45:51820"`.
-    pub addr: String,
-    /// Unix timestamp (seconds). Server rejects payloads where
-    /// `|server_time - timestamp| > 30`.
-    pub timestamp: i64,
-    /// Base64url-encoded Ed25519 signature over
-    /// `fingerprint\naddr\ntimestamp\nturn_relay_addr_or_empty\nrelayable`.
-    pub sig: String,
-    /// TURN relay address allocated for this device, e.g. `"198.51.100.20:49152"`.
-    ///
-    /// `None` (omitted from JSON) when no TURN relay has been allocated yet.
-    /// Present during the TURN fallback phase so peers can reach each other
-    /// through the relay.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub turn_relay_addr: Option<String>,
-    /// Whether this node accepts a relayed (ciphertext-only) fallback connection
-    /// via the trusted relay (RFC-0024 / sprint 07). Signed as the 5th line so a
-    /// peer can trust the advertisement when direct + hole-punch fail.
-    #[serde(default)]
-    pub relayable: bool,
-    /// The admission tag the relay's rule asks for (see [`admission_tag_input`]):
-    /// a MAC under the relay's current admission key over `fingerprint` and
-    /// `timestamp`. Absent when the device holds no key for this relay, which a
-    /// relay whose rule is [`AdmissionRule::Anyone`] does not ask for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission: Option<String>,
-}
-
-/// Response body returned from `POST /push` on success.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RendezvousPushResponse {
-    /// How many seconds until this entry expires and must be re-pushed.
-    pub expires_in: u32,
-}
-
-/// Query parameters for `GET /lookup/:fingerprint`.
-///
-/// The requester identifies itself so the coord server can enforce a
-/// signed-lookup policy (optional, configurable per deployment). Where the
-/// server does not enforce signed lookups the `Authorization` header is still
-/// produced by the client for forward compatibility.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RendezvousLookupQuery {
-    /// Fingerprint of the device performing the lookup (for audit logging).
-    pub requester: String,
-}
-
-/// Response body returned from `GET /lookup/:fingerprint`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RendezvousLookupResponse {
-    /// External socket address last pushed by the requested device.
-    pub addr: String,
-    /// Seconds remaining before this entry expires.
-    pub expires_in: u32,
-    /// TURN relay address for the device, if one was registered.
-    ///
-    /// `None` (absent from JSON) when the peer has not pushed a relay address.
-    #[serde(default)]
-    pub turn_relay_addr: Option<String>,
-    /// `true` while the device has a live, unexpired presence entry (RFC-0024 /
-    /// sprint 07). A `200` lookup is always `online`; the explicit field makes
-    /// presence part of the response contract.
-    #[serde(default)]
-    pub online: bool,
-    /// Whether the device advertised that it accepts a relayed fallback.
-    #[serde(default)]
-    pub relayable: bool,
-}
-
-/// Error body returned from the rendezvous server for all 4xx / 5xx responses.
+/// Error body returned from the relay's operator route for every 4xx / 5xx answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RendezvousErrorResponse {
     pub error: String,
@@ -228,11 +135,8 @@ pub enum RelayOperatorResponse {
 }
 
 /// The domain an operator's signature is made under, so it can never be read as
-/// a handle's signature or anything else a Kotton key signs.
+/// anything else a Kotton key signs.
 pub const OPERATOR_SIG_DOMAIN: &str = "kotton-relay-operator-v1";
-
-/// The domain of the admission MAC, for the same reason.
-pub const ADMISSION_TAG_DOMAIN: &str = "kotton-relay-admission-v1";
 
 /// The bytes an operator signs: the domain, the operator's key (hex), the
 /// timestamp, and the request body exactly as sent.
@@ -240,14 +144,6 @@ pub fn operator_signing_input(key_hex: &str, ts: i64, body: &[u8]) -> Vec<u8> {
     let mut out = format!("{OPERATOR_SIG_DOMAIN}\n{key_hex}\n{ts}\n").into_bytes();
     out.extend_from_slice(body);
     out
-}
-
-/// The bytes a device MACs under an admission key: the domain, the handle's
-/// fingerprint and the timestamp its own signature covers. HMAC-SHA256, sent
-/// base64url without padding as `admit=` in the `Authorization` header (or
-/// [`RendezvousPushPayload::admission`]).
-pub fn admission_tag_input(fingerprint: &str, ts: i64) -> Vec<u8> {
-    format!("{ADMISSION_TAG_DOMAIN}\n{fingerprint}\n{ts}").into_bytes()
 }
 
 /// What a node hands a paired asker, beside the relay it reserves at
@@ -358,10 +254,6 @@ mod relay_rule_tests {
         assert_eq!(
             operator_signing_input("ab", 7, b"{}"),
             b"kotton-relay-operator-v1\nab\n7\n{}".to_vec()
-        );
-        assert_eq!(
-            admission_tag_input("did:key:zH", 7),
-            b"kotton-relay-admission-v1\ndid:key:zH\n7".to_vec()
         );
     }
 }

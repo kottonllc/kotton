@@ -28,9 +28,7 @@
 //! - the pairing bootstrap QUIC listener ([`crate::pairing::open_pair_listener`]),
 //!   down to the per-family socket bind beneath it
 //! - the mDNS pairing advertise and browse (`kuserd`'s pairing handlers)
-//! - the QUIC peer listener ([`Reachability::bind_peer_listener`]), and with it the
-//!   STUN probe and presence registration — a loopback socket has no reflexive
-//!   address worth announcing
+//! - the QUIC peer listener ([`Reachability::bind_peer_listener`])
 //! - the local-network door ([`crate::local_door`]): its listener through
 //!   [`Reachability::bind_door_listener`], and its announcement, which the device's
 //!   keeper skips

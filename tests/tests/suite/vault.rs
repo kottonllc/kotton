@@ -827,7 +827,7 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
     )
     .await
     {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => panic!("the paired device's key opens the vault directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -1089,7 +1089,7 @@ async fn try_ask_the_vault_with(
 
     let vault_pub: [u8; 32] = hex::decode(&vault.pubkey_hex).unwrap().try_into().unwrap();
     let conn = match nat_connect(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => return Err(format!("no connection: {other:?}")),
     };
     let raw = QuicPeerChannel::new(conn)
@@ -1382,42 +1382,56 @@ pub(crate) async fn a_box() -> ABox {
     }
 }
 
-/// A stranger at `relay_url`: a handle nobody was given, pushing an address
-/// with a tag under `key` if one is named. The relay's answer, as the device's
-/// own client reads it.
-pub(crate) async fn a_push_at(
+/// A stranger at `relay_url`: a label nobody was given, standing at a door of its own in the
+/// relay's channel, with a tag under `key` if one is named, as a device stands. The relay's answer,
+/// as the device's own channel reads it: `Ok` where it let the stranger stand. The probe of the
+/// relay's rule for one who stands (a relay keeps no address for a label, so nothing is pushed).
+pub(crate) async fn a_stand_at(
     relay_url: &str,
     key: Option<kotton_net::rendezvous::AdmissionKey>,
-) -> Result<u32, kotton_net::rendezvous::RendezvousError> {
-    let handle = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&handle.verifying_key().to_bytes())
-        .unwrap()
-        .to_string();
-    kotton_net::rendezvous::RendezvousClient::new(relay_url, did, handle)
-        .with_admission(key)
-        .push("203.0.113.7:4000".parse().unwrap(), None, true)
+) -> Result<(), kotton_sys::net::TransportError> {
+    let label = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let ws_base = kotton_net::transport::relayed::ws_base_of(relay_url);
+    kotton_net::transport::relay_channel::stand(&ws_base, None, &label, key.as_ref(), 1, kotton_wire::relay::Strangers::No)
         .await
+        .map(drop)
 }
 
-/// A lookup by the same kind of stranger, for an address nobody pushed.
-async fn a_lookup_at(
+/// An open by the same kind of stranger, to a door nobody holds, with a tag under `key` if one is
+/// named: the probe of the relay's rule for one who opens. `Err` of not admitted is the rule's
+/// refusal; nobody holds that door is an open the rule let through.
+async fn an_open_at(
     relay_url: &str,
     key: Option<kotton_net::rendezvous::AdmissionKey>,
-) -> Result<(SocketAddr, Option<SocketAddr>), kotton_net::rendezvous::RendezvousError> {
-    let handle = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&handle.verifying_key().to_bytes())
-        .unwrap()
-        .to_string();
-    kotton_net::rendezvous::RendezvousClient::new(relay_url, did.clone(), handle)
-        .with_admission(key)
-        .lookup(&did)
-        .await
+) -> Result<(), kotton_sys::net::TransportError> {
+    let caller = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let door = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().to_bytes();
+    let ws_base = kotton_net::transport::relayed::ws_base_of(relay_url);
+    kotton_net::transport::relay_channel::open_door(&ws_base, None, &door, &caller, key.as_ref()).await.map(drop)
 }
 
-/// Whether the relay refused a request at its door: 403, the one answer its
-/// rule gives, whatever the caller lacked.
-pub(crate) fn refused_by_the_rule<T: std::fmt::Debug>(r: &Result<T, kotton_net::rendezvous::RendezvousError>) -> bool {
-    matches!(r, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. }))
+/// A refusal by a relay's rule, whichever door it was given at: not admitted, in the relay's
+/// channel, for a stand or an open; 403 at the operator's door.
+pub(crate) trait RefusedByTheRule {
+    fn refused_by_the_rule(&self) -> bool;
+}
+
+impl<T> RefusedByTheRule for Result<T, kotton_sys::net::TransportError> {
+    fn refused_by_the_rule(&self) -> bool {
+        matches!(self, Err(kotton_sys::net::TransportError::AuthenticationFailed(_)))
+    }
+}
+
+impl<T> RefusedByTheRule for Result<T, kotton_net::rendezvous::RendezvousError> {
+    fn refused_by_the_rule(&self) -> bool {
+        matches!(self, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. }))
+    }
+}
+
+/// Whether the relay refused a request by its rule: not admitted, the one answer its rule gives,
+/// whatever the caller lacked.
+pub(crate) fn refused_by_the_rule(r: &impl RefusedByTheRule) -> bool {
+    r.refused_by_the_rule()
 }
 
 /// Say `verb` from `client` as `user`, and read the rule the relay answered.
@@ -1466,7 +1480,7 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     bx.enrol_on(&mut desk.client, "lee").await;
 
     // Nobody has set a rule: anyone is admitted.
-    assert!(a_push_at(&bx.relay_url, None).await.is_ok(), "a relay with no rule set refused a stranger");
+    assert!(a_stand_at(&bx.relay_url, None).await.is_ok(), "a relay with no rule set refused a stranger");
     assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::ReadRule).await, AdmissionRule::Anyone);
 
     // The set, and the read back.
@@ -1475,21 +1489,21 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::ReadRule).await, AdmissionRule::OnlyMyDevices);
 
     // A stranger is refused at every door it reaches.
-    let push = a_push_at(&bx.relay_url, None).await;
-    assert!(refused_by_the_rule(&push), "a stranger's push: {push:?}");
-    let lookup = a_lookup_at(&bx.relay_url, None).await;
-    assert!(refused_by_the_rule(&lookup), "a stranger's lookup: {lookup:?}");
+    let stand = a_stand_at(&bx.relay_url, None).await;
+    assert!(refused_by_the_rule(&stand), "a stranger's stand: {stand:?}");
+    let open = an_open_at(&bx.relay_url, None).await;
+    assert!(refused_by_the_rule(&open), "a stranger's open: {open:?}");
 
     // The desktop's own key is the one the relay reads to stand; the key that
-    // opens, which the desktop offers on, never stands, and the address
-    // exchange's header door reads only a key that stands.
+    // opens, which the desktop offers on, never stands.
     let keys = desk.runtime.reachability().relay_keys();
     let mine = keys.present_at(&bx.relay_id).expect("the desktop holds the key it minted");
     let opens = keys.offer_for("lee", &bx.relay_id).expect("and the key that opens, as the operator");
     assert_ne!(mine, opens);
-    assert!(a_push_at(&bx.relay_url, Some(mine.clone())).await.is_ok(), "a tag under mine was refused");
-    assert!(a_lookup_at(&bx.relay_url, Some(mine.clone())).await.is_err_and(|e| !matches!(e, kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. })), "a lookup under mine was refused at the door");
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, Some(opens)).await), "the key that opens was read as one that stands");
+    assert!(a_stand_at(&bx.relay_url, Some(mine.clone())).await.is_ok(), "a tag under mine was refused");
+    let open = an_open_at(&bx.relay_url, Some(mine.clone())).await;
+    assert!(open.is_err() && !refused_by_the_rule(&open), "an open under mine was refused by the rule: {open:?}");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(opens)).await), "the key that opens was read as one that stands");
 
     // The vault holds mine, and presents it: an invite asked for now is
     // reserved at the relay.
@@ -1580,7 +1594,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_
         rule_said(&mut desk.client, "lee", OperatorVerb::SetRule { rule: AdmissionRule::PeopleIInvite }).await,
         AdmissionRule::PeopleIInvite
     );
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "the relay reads a key now");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "the relay reads a key now");
     let opens = desk.runtime.reachability().relay_keys().offer_for("lee", &bx.relay_id).expect("the operator keeps the key that opens");
 
     // The invite, minted at the vault from the desktop, names the relay by its key.
@@ -1659,7 +1673,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_
         "the friend is not handed the key that opens as a tenant"
     );
     assert_eq!(friends.present_at(&bx.relay_id), None, "a tenant holds a key it would stand with");
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "one holding no key is still refused where a key is read");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "one holding no key is still refused where a key is read");
 }
 
 /// Push `client`'s mount to its vault — a connect that asks the vault where it
@@ -1904,7 +1918,7 @@ async fn a_tenant_of_the_boxs_vault_opens_with_the_key_it_is_handed_and_stands_b
         assert_eq!(status.relay.reservations_live, 0, "the key that opens let a tenant stand");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, Some(opens)).await), "the key that opens was read as one that stands");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(opens)).await), "the key that opens was read as one that stands");
 
     // The operator's relay invite, stood at, hands sam *invited*: admitted, its reservations held again.
     let invite = match within_for(WHOLE, "relay invite kotton", desk.client.as_operator("lee", "kotton", OperatorVerb::RelayInvite))
@@ -1917,8 +1931,8 @@ async fn a_tenant_of_the_boxs_vault_opens_with_the_key_it_is_handed_and_stands_b
     within("sam stands at the relay by its invite", sam.env.client.relay_stand("sam", &invite)).await.expect("relay stand");
     assert!(every_reservation_held(&mut sam.env, "sam", 30).await, "sam holds the invited key and was refused");
     let invited = sam.env.runtime.reachability().relay_keys().present_at(&bx.relay_id).expect("sam holds invited now");
-    assert!(a_push_at(&bx.relay_url, Some(invited)).await.is_ok());
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "a stranger is still refused");
+    assert!(a_stand_at(&bx.relay_url, Some(invited)).await.is_ok());
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "a stranger is still refused");
 
     // `init`'s answer is the first rule and only that: set to anyone from
     // Settings, the relay keeps anyone when the same file is enrolled again.
@@ -1991,7 +2005,7 @@ async fn a_dropped_tenant_is_refused_after_the_key_rotates() {
     assert_eq!(sams, first);
     assert_eq!(sam.env.runtime.reachability().relay_keys().present_at(&bx.relay_id), None, "a tenant would stand with it");
     assert!(crate::relay_channel::an_open_is_admitted(&bx.relay_addr, Some(&sams)).await, "an open under the key the vault handed was refused");
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, Some(sams.clone())).await), "the key that opens was read as one that stands");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(sams.clone())).await), "the key that opens was read as one that stands");
 
     // Sam is dropped: the keys rotate, at the desktop and the vault.
     match within_for(WHOLE, "dropping sam", desk.client.as_operator("lee", "kotton", OperatorVerb::Drop { pool: "sam".into() }))
@@ -2709,13 +2723,13 @@ async fn a_relay_minted_with_no_rule_is_only_my_devices_once_enrolled_and_its_va
         .await
         .expect("the door says who the vault is");
     admit_public_at_the_door(&vault, &vault_public).await;
-    assert!(a_push_at(&relay_url, None).await.is_ok(), "a relay nobody has set refused a stranger");
+    assert!(a_stand_at(&relay_url, None).await.is_ok(), "a relay nobody has set refused a stranger");
 
     // `enrol <the vault's line>`: the vault is kept, and no rule is set.
     within("the vault's credential", desk.client.operator_complete("lee", "kotton", &vault_line(&vault, &vault_key_hex)))
         .await
         .expect("the vault's line completes the minted key");
-    assert!(a_push_at(&relay_url, None).await.is_ok(), "a vault's enrol set the relay's rule");
+    assert!(a_stand_at(&relay_url, None).await.is_ok(), "a vault's enrol set the relay's rule");
 
     // `enrol <the relay's line>`, and nothing after it.
     within("the relay's credential", desk.client.operator_complete("lee", "kotton", &relay_line(&relay_url, &relay_id)))
@@ -2723,14 +2737,14 @@ async fn a_relay_minted_with_no_rule_is_only_my_devices_once_enrolled_and_its_va
         .expect("the relay's line completes the minted key");
 
     // Read at the relay, by what it admits: only my devices.
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(refused_by_the_rule(&stranger), "the enrol set no rule: a stranger was admitted: {stranger:?}");
     let keys = desk.runtime.reachability().relay_keys();
     let mine = keys.present_at(&relay_id).expect("the enrol minted and holds the operator's own key");
     let opens = keys.offer_for("lee", &relay_id).expect("and the key that opens, as the operator");
-    let opener = a_push_at(&relay_url, Some(opens)).await;
+    let opener = a_stand_at(&relay_url, Some(opens)).await;
     assert!(refused_by_the_rule(&opener), "the key that opens was read as one that stands: {opener:?}");
-    assert!(a_push_at(&relay_url, Some(mine.clone())).await.is_ok(), "a tag under the operator's own key was refused");
+    assert!(a_stand_at(&relay_url, Some(mine.clone())).await.is_ok(), "a tag under the operator's own key was refused");
     // The vault the desktop told to stand at this relay stands there, by its
     // key, and was handed the same key with it.
     let nat = vault.vault.runtime().reachability().nat();
@@ -2799,7 +2813,7 @@ async fn a_relay_alone_takes_its_rule_and_hands_keys_to_no_vault() {
     within("enrol <the relay's line>", desk.client.operator_complete("lee", "gate", &gate))
         .await
         .expect("the relay's line completes the minted key");
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(refused_by_the_rule(&stranger), "the enrol set no rule: {stranger:?}");
 
     let set = within_for(
@@ -2892,7 +2906,7 @@ async fn a_vault_enrolled_after_its_relays_rule_is_admitted_under_only_my_device
         .await
         .expect("the desktop keeps the relay's credential");
     assert_eq!(bx.rule_at_the_relay().await, AdmissionRule::OnlyMyDevices, "the relay's enrol set the mint's rule");
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "a stranger is refused");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "a stranger is refused");
     assert!(bx.vault.vault.runtime().reachability().nat().relay_url.is_empty(), "the vault stands nowhere yet");
 
     // the vault's `enrol`, and nothing after it.
@@ -3134,7 +3148,7 @@ async fn recovery_works_while_the_boxs_relay_admits_only_my_devices() {
         rule_said(&mut desk.client, "lee", OperatorVerb::SetRule { rule: AdmissionRule::OnlyMyDevices }).await,
         AdmissionRule::OnlyMyDevices
     );
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "a stranger is refused at the relay");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "a stranger is refused at the relay");
 
     let (_cold_device, mut cold) = within_for(WHOLE, "recovering from the phrase", recover_from(&phrase, "sam", &identity)).await;
     assert_eq!(cold.read_file("sam", "notes.txt").await.expect("file").as_slice(), NOTE);
@@ -3210,9 +3224,9 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
         "the vault handed its tenant something other than the key that opens"
     );
 
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, Some(opens.clone())).await), "the key that opens stands");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(opens.clone())).await), "the key that opens stands");
     assert!(!crate::relay_channel::an_open_is_admitted(&bx.relay_addr, Some(&opens)).await, "only my devices reads the key that opens");
-    assert!(a_push_at(&bx.relay_url, Some(mine)).await.is_ok(), "only my devices reads mine");
+    assert!(a_stand_at(&bx.relay_url, Some(mine)).await.is_ok(), "only my devices reads mine");
 
     // Nothing answers at this address, so the dial is the relay's.
     let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -3352,12 +3366,12 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
         UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the relay 'kotton'"), "{message}"),
         other => panic!("a credential was kept for a relay that refused its key: {other:?}"),
     }
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(stranger.is_ok(), "a refused enrol set the relay's rule: {stranger:?}");
 
     // `kotton-relay operator enrol <key>` at the relay's terminal: nothing is set by it.
     relay.operator_enrol(&public);
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(stranger.is_ok(), "enrolling the operator at the terminal set a rule: {stranger:?}");
 
     // The same line, given again: kept, and the mint's first rule set.
@@ -3365,10 +3379,10 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     assert!(matches!(&came[0].came_to, LineCame::Kept { name, .. } if name == "kotton"), "{came:?}");
     assert_eq!((came[0].dialled, came[0].reached, came[0].matched), (true, Some(true), Some(true)), "{came:?}");
     assert!(waiting_for(&mut desk.client, "lee", OperatedService::Relay).await.is_empty(), "the key kept still waits");
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(refused_by_the_rule(&stranger), "the enrol set no rule: a stranger was admitted: {stranger:?}");
     let mine = desk.runtime.reachability().relay_keys().present_at(&relay_id).expect("the desktop holds the operator's own key");
-    assert!(a_push_at(&relay_url, Some(mine)).await.is_ok(), "a tag under the operator's own key was refused");
+    assert!(a_stand_at(&relay_url, Some(mine)).await.is_ok(), "a tag under the operator's own key was refused");
     assert_eq!(rule_carried(&desk, "lee", "kotton"), None, "the rule is set and the credential still carries it");
 
     // Said again, and minted again: both refused.
@@ -3442,7 +3456,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
             other => panic!("a credential was kept under '{name}' for a relay that refused porch's key: {other:?}"),
         }
     }
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(stranger.is_ok(), "a refused enrol set the relay's rule: {stranger:?}");
 
     // The right one.
@@ -3450,7 +3464,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     assert!(matches!(&came[0].came_to, LineCame::Kept { name, .. } if name == "gate"), "{came:?}");
     assert_eq!((came[0].dialled, came[0].reached, came[0].matched), (true, Some(true), Some(true)), "{came:?}");
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Relay).await, vec!["porch".to_string()], "gate's key still waits, or porch's was spent");
-    let stranger = a_push_at(&relay_url, None).await;
+    let stranger = a_stand_at(&relay_url, None).await;
     assert!(refused_by_the_rule(&stranger), "the enrol set no rule: a stranger was admitted: {stranger:?}");
 }
 
@@ -3812,7 +3826,7 @@ async fn revoking_the_operator_credential_ends_the_desktops_standing_at_once() {
     )
     .await
     {
-        NatResult::Direct(c) | NatResult::Punched(c) => c,
+        NatResult::Direct(c) => c,
         other => panic!("the credential's key is admitted at the handshake: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -4949,7 +4963,7 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
         }
         other => panic!("not a relay's invite: {other:?}"),
     };
-    assert!(refused_by_the_rule(&a_push_at(&bx.relay_url, None).await), "the relay reads a key now");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "the relay reads a key now");
 
     // The friend, on no network, pastes it at the door.
     let mut friend = within("the friend's desktop", crate::common::relay::env_without()).await;
@@ -4991,7 +5005,7 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
         Some(opens.to_text()),
         "the friend does not hold the key that opens to hand on"
     );
-    assert!(a_push_at(&bx.relay_url, Some(presented.clone())).await.is_ok(), "the relay's rule reads the key the friend holds");
+    assert!(a_stand_at(&bx.relay_url, Some(presented.clone())).await.is_ok(), "the relay's rule reads the key the friend holds");
     within("letting go of the join", OccupantHost::join_cancel(&host)).await.expect("cancel is idempotent");
 
     // `relay rotate` rotates the invited key too: the friend's is read until the next
@@ -5002,10 +5016,10 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
             AdmissionRule::PeopleIInvite,
             "rotation {round}"
         );
-        let push = a_push_at(&bx.relay_url, Some(presented.clone())).await;
-        assert_eq!(push.is_ok(), read, "after rotation {round}, the friend's invited key read {}: {push:?}", push.is_ok());
+        let stand = a_stand_at(&bx.relay_url, Some(presented.clone())).await;
+        assert_eq!(stand.is_ok(), read, "after rotation {round}, the friend's invited key read {}: {stand:?}", stand.is_ok());
         if !read {
-            assert!(refused_by_the_rule(&push), "after rotation {round}: {push:?}");
+            assert!(refused_by_the_rule(&stand), "after rotation {round}: {stand:?}");
         }
     }
 }

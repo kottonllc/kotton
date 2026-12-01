@@ -19,18 +19,14 @@
 //! the database. This receives an already-resolved node.
 
 use crate::nat::{nat_connect, NatConfig, NatResult};
-use kotton_crypto::ed25519::VerifyingKey;
 use kotton_wire::peer::PairedNode;
 use kotton_wire::ipc::SealedVerb;
 use kotton_wire::{UserRequest, UserResponse};
-use kotton_net::transport::quic::tls::{
-    self, Ed25519DeviceCert, PairedDeviceVerifier,
-};
+use kotton_net::transport::quic::tls;
 use kotton_net::transport::{CircuitOffer, MakesClaim, RelayClient, RelayedDial};
-use kotton_net::TurnUdpSocket;
 use crate::channel::PeerChannel;
 use crate::{KottonPeerObjectStorage, QuicPeerChannel};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// What a key is to a person, by that person's rows: whether an `offer` is
 /// learned from the node holding it, or that the rows could not be read. The
@@ -66,7 +62,7 @@ pub enum RowsSay {
 ///
 /// Steps performed:
 /// 1. Build [`NatConfig`] from `rt.config.nat`.
-/// 2. Run [`nat_connect`] — tries direct QUIC, then hole-punch, then TURN.
+/// 2. Run [`nat_connect`] — tries direct QUIC to the address held, then the relay's circuit.
 /// 3. Wrap the resulting `quinn::Connection` in a [`QuicPeerChannel`].
 /// 4. Wrap the channel in a [`KottonPeerObjectStorage`] targeting `user_id`'s
 ///    `"local"` mount on the remote daemon.
@@ -277,9 +273,8 @@ async fn learn_where_it_reserves(
     }
 }
 
-/// One connection to `node` down the NAT ladder — direct, punched, TURN, then
-/// the relay — and, on the direct and punched paths, the address it was
-/// reached at.
+/// One connection to `node` — direct to the address held, then through the relay's
+/// circuit — and, on the direct path, the address it was reached at.
 async fn open_channel(
     rt: &Dialer,
     node: &PairedNode,
@@ -289,14 +284,13 @@ async fn open_channel(
     // Read the LIVE reachability config (a `relay set` at runtime updates this
     // without a restart), not the immutable boot config.
     let nat = rt.reachability.nat();
-    let mut config = NatConfig::from(&nat);
+    let config = NatConfig::from(&nat);
     // The keys to present are held under the relay's key, never its address:
     // this
     // device's own relay by the key it recorded; a peer's relay gets only what
     // that peer handed over.
     let keys = rt.reachability.relay_keys();
     let own = crate::relay_keys::relay_id(nat.relay_key.as_deref());
-    config.admission = own.and_then(|r| keys.present_at(&r));
     // At the relay a peer named, only the key that peer handed over — never
     // this person's own keys, whatever relay key the peer named beside the
     // address (`RelayKeyring::present_for_peer`). At this device's own relay by
@@ -322,67 +316,14 @@ async fn open_channel(
     )
     .await;
 
-    // The peer's directly-dialable address, captured only on the direct/punched
-    // paths where `remote_address()` is the peer itself (not a TURN/relay hop).
+    // The peer's directly-dialable address, captured only on the direct path,
+    // where `remote_address()` is the peer itself (not a relay hop).
     // The daemon persists this to refresh the stale enrollment-bootstrap address.
     let mut observed_direct_addr: Option<std::net::SocketAddr> = None;
 
     let channel: Arc<dyn crate::channel::PeerChannel> = match result {
-        NatResult::Direct(conn) | NatResult::Punched(conn) => {
+        NatResult::Direct(conn) => {
             observed_direct_addr = Some(conn.remote_address());
-            Arc::new(QuicPeerChannel::new(conn))
-        }
-        NatResult::TurnRelay {
-            client,
-            alloc,
-            peer_relay_addr,
-            peer_reflexive_ip: _,
-        } => {
-            // `channel_bind` was called in nat.rs; extract the live socket.
-            let (socket, channel) = client
-                .into_socket_and_channel(peer_relay_addr)
-                .map_err(|e| anyhow::anyhow!("TURN socket extraction failed: {e}"))?;
-
-            let turn_socket = Arc::new(TurnUdpSocket::new(
-                socket,
-                channel,
-                alloc.relay_addr, // our relay addr reported as local_addr to quinn
-                peer_relay_addr,
-            ));
-
-            // Build a quinn endpoint backed by the TURN socket.
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let device_cert =
-                Ed25519DeviceCert::from_signing_key_with_offer(&rt.signing_key, &rt.offer)
-                    .map_err(|e| anyhow::anyhow!("TURN TLS cert: {e}"))?;
-            // Bytes the Ed25519 rule refuses are no key, and admit nothing.
-            let paired: std::collections::HashSet<_> =
-                VerifyingKey::from_bytes(&node.public_key).into_iter().collect();
-            let verifier = PairedDeviceVerifier::new(Arc::new(RwLock::new(paired)));
-            let client_cfg =
-                tls::build_peer_client_config(&device_cert, verifier, Arc::clone(&provider), config.keepalive())
-                    .map_err(|e| anyhow::anyhow!("TURN TLS config: {e}"))?;
-
-            let endpoint = quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                None, // outbound-only — no server_config
-                turn_socket,
-                Arc::new(quinn::TokioRuntime),
-            )
-            .map_err(|e| anyhow::anyhow!("TURN quinn endpoint: {e}"))?;
-
-            let conn = endpoint
-                .connect_with(client_cfg, peer_relay_addr, "kotton-peer")
-                .map_err(|e| anyhow::anyhow!("TURN connect: {e}"))?
-                .await
-                .map_err(|e| anyhow::anyhow!("TURN QUIC handshake: {e}"))?;
-
-            tracing::info!(
-                relay = %alloc.relay_addr,
-                peer_relay = %peer_relay_addr,
-                "NAT: QUIC connection established over TURN relay",
-            );
-
             Arc::new(QuicPeerChannel::new(conn))
         }
         NatResult::Failed(e) => {
@@ -397,7 +338,7 @@ async fn open_channel(
             }
             tracing::info!(
                 peer = %node.device_did,
-                "NAT direct/punch/TURN failed; trying relayed fallback",
+                "no direct path; trying the relay's circuit",
             );
             match relayed_dial(rt, node, &config, peer_admission).await {
                 Ok(conn) => {
@@ -600,6 +541,8 @@ mod tests {
     //! on, with a relay in the middle that keeps every byte it carries.
 
     use super::*;
+    use kotton_crypto::ed25519::VerifyingKey;
+    use std::sync::RwLock;
     use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedPeer};
     use kotton_net::transport::relayed::RelayedConnection;
     use kotton_sys::net::Listener;

@@ -370,7 +370,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
 /// nothing at would be a line that answers nothing.
 ///
 /// **The address matters more than it looks.** A new machine reaches the vault only
-/// by dialling it directly. Every fallback — hole punch, TURN, the relayed circuit —
+/// by dialling it directly. The fallback, the relayed circuit,
 /// names the node by a per-pair handle derived from the dialer's own device key, and
 /// a new machine has a new key, so no handle it can derive is one the node holds
 /// (RFC-0083 R4, working as designed). So the card says when a line names a private

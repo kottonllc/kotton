@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Per-boot obscuring of durable identifiers in log output.
 //!
-//! The address store is deliberately ephemeral — in memory, TTL-evicted, and gone
-//! on restart (see [`crate::store`]). Writing a DID into a log line puts a durable
-//! copy of the same `(identity → address)` mapping into a stream that outlives the
-//! store, is shipped to aggregators, and is retained by policy rather than by TTL.
+//! The relay keeps nothing it carries. Writing a durable identifier into a log line puts
+//! a copy of it into a stream that outlives the process, is shipped to aggregators, and
+//! is retained by policy. The one identifier the relay logs is an operator's key, on the
+//! operator's route.
 //!
 //! Article VII binds that: an operator "may not accumulate a record of user
 //! behavior from the act of providing the service," and "no identifier it presents

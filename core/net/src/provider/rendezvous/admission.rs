@@ -3,13 +3,12 @@
 //! requests to it
 //! (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`).
 //!
-//! **The tag** is HMAC-SHA256, under a relay's admission key, over
-//! [`admission_tag_input`] — the handle's fingerprint and the timestamp its own
-//! signature covers — sent as `admit=` in the handle's `Authorization` header or
-//! as `admission` in a push. It changes with every request because the
-//! timestamp does, and it is made under a key every member of the set holds
-//! alike, so a relay reading two tags learns that both callers hold the key and
-//! nothing that joins the two: no tag is a durable name for anyone.
+//! **The tag** is HMAC-SHA256, under a relay's admission key, over what an ask
+//! in the relay's channel is made over ([`AdmissionKey::stand_tag`],
+//! [`AdmissionKey::open_tag`]): the channel's hash, so it is good for one
+//! channel, and it is made under a key every member of the set holds alike, so a
+//! relay reading two tags learns that both callers hold the key and nothing that
+//! joins the two: no tag is a durable name for anyone.
 //!
 //! **The operator's requests** go to `POST /operator`, signed by the relay's
 //! operator credential over [`operator_signing_input`] of the body's exact
@@ -26,12 +25,12 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
 use kotton_wire::rendezvous::{
-    admission_tag_input, operator_signing_input, RelayOperatorRequest, RelayOperatorResponse,
+    operator_signing_input, RelayOperatorRequest, RelayOperatorResponse,
     RendezvousErrorResponse,
 };
 use sha2::Sha256;
 
-use super::client::RendezvousError;
+use super::error::RendezvousError;
 
 /// One relay admission key: 32 bytes a set of people hold alike. Prints as
 /// `<redacted>`; the bytes leave only as a tag, as the base64url a sealed
@@ -92,13 +91,6 @@ impl AdmissionKey {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
         mac.update(&kotton_wire::relay::open_tag_input(hash, caller, door));
         mac.finalize().into_bytes().into()
-    }
-
-    /// The tag for a request whose handle `fingerprint` signed `ts`.
-    pub fn tag(&self, fingerprint: &str, ts: i64) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
-        mac.update(&admission_tag_input(fingerprint, ts));
-        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     }
 }
 
@@ -252,16 +244,15 @@ mod tests {
         }
     }
 
-    /// The tag is the relay's own computation: HMAC-SHA256 under the key over
-    /// `admission_tag_input`, base64url. Two requests by one handle carry
-    /// different tags, and the key never prints.
+    /// A stand's tag is the relay's own computation: HMAC-SHA256 under the key over
+    /// `stand_tag_input`. Two channels' tags differ, and the key never prints.
     #[test]
-    fn a_tag_is_the_mac_the_relay_checks_and_changes_every_request() {
+    fn a_tag_is_the_mac_the_relay_checks_and_changes_every_channel() {
         let key = AdmissionKey::from_bytes([9u8; 32]);
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&[9u8; 32]).unwrap();
-        mac.update(b"kotton-relay-admission-v1\ndid:key:zH\n7");
-        assert_eq!(key.tag("did:key:zH", 7), URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
-        assert_ne!(key.tag("did:key:zH", 7), key.tag("did:key:zH", 8));
+        mac.update(&kotton_wire::relay::stand_tag_input(&[1; 32], &[2; 32]));
+        assert_eq!(key.stand_tag(&[1; 32], &[2; 32]), <[u8; 32]>::from(mac.finalize().into_bytes()));
+        assert_ne!(key.stand_tag(&[1; 32], &[2; 32]), key.stand_tag(&[3; 32], &[2; 32]));
         assert_eq!(AdmissionKey::parse(&key.to_text()), Some(key.clone()));
         assert!(!format!("{key:?}").contains(&key.to_text()));
         assert_eq!(AdmissionKey::parse("short"), None);

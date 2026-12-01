@@ -343,7 +343,7 @@ pub async fn config_items(db: &SqlitePool) -> io::Result<Vec<ConfigItem>> {
             configured: relay_url.is_some(),
             value: relay_url,
             key: RELAY_URL_KEY.to_string(),
-            capability: "peer address exchange and DM store-and-forward".to_string(),
+            capability: "the relay this device stands at: its doors and circuits".to_string(),
             command: "kotton config relay set <url>".to_string(),
         },
         ConfigItem {

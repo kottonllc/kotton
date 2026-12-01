@@ -4,8 +4,8 @@
 //! Laid out by tier within the domain: `provider` holds the implementations,
 //! and `daemon` the fleet's IPC verbs and tables.
 
-/// NAT traversal: the connection ladder from direct, through STUN and a
-/// simultaneous hole-punch, to a TURN relay.
+/// The direct rung of a dial: QUIC to the address held for a paired node. Where it
+/// fails, the dialer goes through the relay's circuit.
 ///
 /// "How do I reach my own device behind a NAT" is a mesh *assembly* over the
 /// primitives `net` provides, which is peer authority rather than mechanism:
@@ -49,9 +49,8 @@ pub mod local_door;
 pub mod local_network;
 pub mod contact_pairing;
 pub mod provider;
-/// Being reachable: the bound QUIC socket, the presence registration that says
-/// where to dial this device, and the relay reservation that carries a circuit
-/// when nothing direct works.
+/// Being reachable: the bound QUIC socket, and the relay reservation that carries
+/// a circuit when nothing direct works.
 ///
 /// Not four fields on `DeviceRuntime` used by nothing but these tasks. Which of
 /// a user's devices can

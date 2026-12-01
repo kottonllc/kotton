@@ -73,7 +73,6 @@ mod record_files;
 mod relay_carry;
 mod relay_channel;
 mod relay_circuit;
-mod relay_presence;
 mod headless;
 mod repl_verbs;
 mod rendezvous_handles;

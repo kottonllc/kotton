@@ -44,6 +44,21 @@ fn relay_url_of(runtime: &DeviceRuntime) -> io::Result<String> {
     Ok(url)
 }
 
+/// The key this device holds for its relay (`relay_key` as the configuration keeps it): none where
+/// it holds none, and refused where the text held does not read as a key, so a ceremony never
+/// stands as though at a relay held by its address alone when a key was held.
+fn held_relay_key(held: Option<&str>) -> io::Result<Option<kotton_peer::relay_keys::RelayId>> {
+    match held.map(str::trim).filter(|k| !k.is_empty()) {
+        None => Ok(None),
+        Some(text) => kotton_peer::relay_keys::relay_id(Some(text)).map(Some).ok_or_else(|| {
+            io::Error::other(
+                "the key this device holds for its relay does not read as a key — add the relay again by its \
+                 line (`relay set <its line>`), then try again",
+            )
+        }),
+    }
+}
+
 /// This user, as the other side will see them — with the reach note their
 /// card will start from, signed now if the one held no longer says it.
 async fn own_identity(
@@ -154,8 +169,9 @@ async fn run(
     // side's card keeps.
     let relay_url = relay_url_of(&runtime)?;
     // The key this device holds for that relay, from its line, or none where it holds the relay
-    // by its address alone: the ceremony's channel at the relay is held to it.
-    let relay_key = kotton_peer::relay_keys::relay_id(runtime.reachability().nat().relay_key.as_deref());
+    // by its address alone: the ceremony's channel at the relay is held to it. A key held that
+    // does not read as one is refused, as a mint refuses it, and never read as none.
+    let relay_key = held_relay_key(runtime.reachability().nat().relay_key.as_deref())?;
     // The key this device presents at its own relay, if it holds one, and
     // what it is — said when the relay refuses it.
     let admission = runtime.reachability().presenting_at_own_relay();
@@ -262,4 +278,23 @@ pub async fn handle_contact_pair_join(
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     // The joiner's wait is the SAS dialog; the dial itself has its own window.
     run(Side::Join, runtime, users, pending, user_id, as_name, Some(code), 180).await
+}
+
+#[cfg(test)]
+mod held_relay_key_tests {
+    use super::held_relay_key;
+
+    /// **A key held for the relay that does not read as one is refused**, as the mint refuses a
+    /// relay whose key is not held, and is never read as none; no key held is none, and a key
+    /// held is that key.
+    #[test]
+    fn a_held_relay_key_that_does_not_decode_is_refused_and_not_read_as_none() {
+        assert_eq!(held_relay_key(None).unwrap(), None);
+        assert_eq!(held_relay_key(Some("")).unwrap(), None);
+        assert_eq!(held_relay_key(Some(&"ab".repeat(32))).unwrap(), Some([0xab; 32]));
+        for bad in ["not hex", "abcd", &"zz".repeat(32)] {
+            let err = held_relay_key(Some(bad)).expect_err("a key that does not decode was read");
+            assert!(err.to_string().contains("relay set <its line>"), "{err}");
+        }
+    }
 }

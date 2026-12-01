@@ -93,18 +93,6 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
         "a TURN server's credential, which Kotton presents to that server",
     ),
     (
-        "core/peer/src/nat.rs",
-        "NatConfig",
-        "turn_password",
-        "a TURN server's credential, which Kotton presents to that server",
-    ),
-    (
-        "core/peer/src/nat.rs",
-        "NatNetworkConfig",
-        "turn_password",
-        "a TURN server's credential, which Kotton presents to that server",
-    ),
-    (
         "core/device/src/config/transport.rs",
         "HttpAuth",
         "password",

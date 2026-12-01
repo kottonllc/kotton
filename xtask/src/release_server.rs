@@ -2771,7 +2771,9 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(named >= 3, "{service}: read {named} variables — did the compose file move?");
+            // The relay's compose file sets two (its bind and its state directory) since a relay
+            // keeps no address for a label: no TTL is left to set.
+            assert!(named >= 2, "{service}: read {named} variables — did the compose file move?");
             for key in from_image {
                 assert!(has(key).is_some(), "{}: {key}, which the image set, is not here", server.env_src);
             }

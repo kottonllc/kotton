@@ -363,8 +363,7 @@ fn open_at(
 /// verified to the equation and whose tag the rule reads as any open's are, and a caller's label
 /// that the tree's rule does not take as a key is checked under the stand-in's key. So a refused
 /// open costs the relay one unseal, one signature verified and the rule's reading, whichever of
-/// the seal, the signature and
-/// the tag refused it, and the rule reads a tag under every key it holds whether or not one came
+/// the seal, the signature and the tag refused it, and the rule reads a tag under every key it holds whether or not one came
 /// (`admission::RuleState::admits_open`). This is the default taken where it was left open whether
 /// the three refusals are one time too: they are one work, which is what the relay can make one;
 /// how long that work takes on a given machine is not held by a case.
@@ -394,27 +393,26 @@ fn admitted_open(
 /// key's own over [`STAND_IN_MESSAGE`], so its check reaches the equation and fails there), and a
 /// tag.
 fn stand_in_open() -> Open {
-    Open { door: [0; 32], caller: stand_in_key().to_bytes(), signature: stand_in_signature(), tag: Some([0; 32]) }
+    Open { door: [0; 32], caller: stand_in_key().to_bytes(), signature: STAND_IN_SIGNATURE, tag: Some([0; 32]) }
 }
 
-/// What the stand-in key signs: no open's signing input, which begins with the open's domain.
+/// What the stand-in key signed: no open's signing input, which begins with the open's domain.
+/// Read by the case that holds [`STAND_IN_SIGNATURE`] to it; the relay signs nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 const STAND_IN_MESSAGE: &[u8] = b"kotton-relay-stand-in";
 
-fn stand_in_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
-}
+/// The stand-in key: the Ed25519 public key of the seed `[0x5a; 32]`, fixed here so the relay
+/// derives nothing and signs nothing to make it.
+const STAND_IN_KEY: [u8; 32] = [0x0d, 0x75, 0x50, 0x75, 0x4e, 0x08, 0x00, 0xa5, 0xd2, 0x37, 0xee, 0xf5, 0x82, 0x60, 0x35, 0x76, 0x6b, 0x9b, 0x3e, 0x5a, 0x15, 0x86, 0x8a, 0x94, 0x0a, 0xb2, 0x89, 0x95, 0x87, 0x88, 0xe3, 0xb0];
+
+/// The stand-in key's signature over [`STAND_IN_MESSAGE`], fixed: a signature whose `R` and `S`
+/// are in their form, so checked over anything else it is refused at the equation and not before.
+const STAND_IN_SIGNATURE: [u8; 64] = [0xd6, 0x61, 0xa0, 0x3e, 0x1d, 0xdb, 0x38, 0xd6, 0x68, 0x04, 0x0a, 0xdd, 0x48, 0x90, 0xa9, 0xf4, 0xdd, 0x04, 0xba, 0xdf, 0x7b, 0x09, 0xd2, 0xfe, 0xdc, 0x7f, 0x9d, 0xa3, 0xbd, 0xcb, 0x94, 0x36, 0x43, 0x5c, 0xac, 0x1f, 0x95, 0xad, 0x5a, 0x83, 0x99, 0x67, 0xe4, 0x32, 0x8b, 0x4a, 0x44, 0x7f, 0xec, 0x4e, 0xbc, 0xf1, 0xf7, 0x1f, 0x10, 0x51, 0x8d, 0xa2, 0xb5, 0xfd, 0x5f, 0xac, 0xed, 0x05];
 
 /// The key a caller's label that is no key by the tree's rule is checked under, so its check
 /// costs what any costs.
 fn stand_in_key() -> ed25519_dalek::VerifyingKey {
-    stand_in_signing_key().verifying_key()
-}
-
-/// The stand-in key's signature over [`STAND_IN_MESSAGE`]: a signature whose `R` and `S` are in
-/// their form, so checked over anything else it is refused at the equation and not before.
-fn stand_in_signature() -> [u8; 64] {
-    use ed25519_dalek::Signer as _;
-    stand_in_signing_key().sign(STAND_IN_MESSAGE).to_bytes()
+    ed25519_dalek::VerifyingKey::from_bytes(&STAND_IN_KEY).expect("the stand-in key is a key")
 }
 
 /// Whether `open`'s signature is its caller's over the channel of `hash` and the door's label, by

@@ -166,7 +166,7 @@ as the place your things go, so `kotton sync` sends them there, sealed, each tim
 A desktop that stands at no relay yet then stands at yours, held to its key, so your other
 devices reach it away from its own network.
 
-From your PC, `curl http://<ip>:7700/health` answers `{"address_entries":0,"status":"ok"}`:
+From your PC, `curl http://<ip>:7700/health` answers `{"status":"ok"}`:
 the relay's port is reachable, not merely bound.
 
 ## What this is

@@ -34,7 +34,6 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 # The verifying key and the one Ed25519 check (`auth::check`).
 kotton-ed25519 = { path = "../../core/ed25519" }
 base64 = "0.21"
-bs58 = "0.5"
 rand = "0.8"
 sha2 = "0.10"
 # The admission tag (`src/admission.rs`): HMAC-SHA256 under the relay's admission key.
@@ -66,6 +65,8 @@ anyhow = "1"
 thiserror = "2.0"
 
 [dev-dependencies]
+# A handle's `did:key`, written by the tests that hand the relay one.
+bs58 = "0.5"
 # The keys and signatures the rule refuses, for the tests that hold the relay's check to it.
 kotton-ed25519 = { path = "../../core/ed25519", features = ["test-utils"] }
 # WebSocket client for the relay circuit integration test.

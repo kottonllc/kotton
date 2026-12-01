@@ -119,8 +119,7 @@ pub async fn load_nat_config_with(
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT key, value FROM device_config WHERE key IN \
          ('relay_url','relay_url_previous','relay_url_previous_until','relay_key','relay_key_previous',\
-          'relay_addresses','relay_addresses_previous',\
-          'turn_url','turn_username','turn_password','stun_urls')",
+          'relay_addresses','relay_addresses_previous')",
     )
     .fetch_all(db)
     .await
@@ -136,20 +135,6 @@ pub async fn load_nat_config_with(
             "relay_addresses_previous" => nat.relay_addresses_previous = value,
             "relay_url_previous_until" => {
                 nat.relay_url_previous_until = value.parse().unwrap_or(0)
-            }
-            "turn_url" => nat.turn_url = value,
-            "turn_username" => nat.turn_username = value,
-            "turn_password" => nat.turn_password = value,
-            "stun_urls" => {
-                let servers: Vec<String> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if !servers.is_empty() {
-                    nat.stun_servers = servers;
-                }
             }
             _ => {}
         }
