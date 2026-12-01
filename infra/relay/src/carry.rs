@@ -37,7 +37,12 @@
 //!
 //! **Nothing is written down** of what is carried: no log line names a far relay, its key or its
 //! address, and the one number kept is the count of circuits carried outward
-//! ([`Outward::carried`]).
+//! ([`Outward::carried`]). The relay's filter passes nothing below `debug` from its WebSocket
+//! library, whatever the operator's filter says (`main.rs`'s `log_filter`), so that nothing the
+//! relay writes names where it carried. The suite's conformance run,
+//! `relay_carry::a_relay_that_carried_wrote_nothing_of_where_it_carried`, reads everything a relay
+//! that carried wrote, under each most verbose `RUST_LOG` it names, and the relay's own
+//! `rule_tests::the_relays_state_holds_no_durable_key_after_a_run` reads its log in-process.
 //!
 //! **Choices this module makes, with the default taken.**
 //!

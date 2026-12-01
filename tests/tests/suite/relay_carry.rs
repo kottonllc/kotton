@@ -1174,3 +1174,333 @@ async fn a_device_seals_to_the_key_it_holds_and_not_the_one_it_is_told() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A relay keeps nothing of what it carries outward (kotton-protocol, "A relay keeps nothing of
+// what it carries outward").
+// ---------------------------------------------------------------------------
+
+/// Every spelling a key or a label is written in: hex in either case, base64 in either alphabet
+/// with or without padding, as a `did:key`, and as the decimal byte list a `?field` writes.
+fn spellings(bytes: &[u8; 32]) -> Vec<String> {
+    use base64::Engine as _;
+    let mut out = vec![
+        hex::encode(bytes),
+        hex::encode_upper(bytes),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes),
+        format!("{bytes:?}"),
+    ];
+    if let Ok(did) = kotton_crypto::DidKeyMethod::from_public_key_bytes(bytes) {
+        out.push(did.to_string());
+    }
+    out
+}
+
+/// The Montgomery form of an Ed25519 key's bytes.
+fn montgomery(key: &[u8; 32]) -> [u8; 32] {
+    kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::VerifyingKey::from_bytes(key).unwrap()).to_bytes()
+}
+
+/// Every file under `dir`, read whole.
+fn every_file(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                out.push((path.display().to_string(), std::fs::read(&path).unwrap_or_default()));
+            }
+        }
+    }
+    out
+}
+
+/// A device's carry of one open of `door`, as `caller`, through the relay at `carrier_at` to the far
+/// relay at `far_at`, its connection to the carrying relay made by `connect`.
+#[allow(clippy::too_many_arguments)]
+async fn device_carries_as<S, F, Fut>(
+    connect: F,
+    carrier_at: &str,
+    carry_key: &[u8; 32],
+    far_at: &str,
+    far_key: [u8; 32],
+    door: [u8; 32],
+    caller: &SigningKey,
+    far_admission: [u8; 32],
+) -> Result<S, kotton_sys::net::TransportError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<S, kotton_sys::net::TransportError>>,
+{
+    let carrier_key = crate::common::relay::key_in_its_line(carrier_at).await;
+    let held_carrier = kotton_net::transport::relay_channel::held_key(&carrier_key).unwrap();
+    let opened = kotton_net::transport::relay_channel::open_with(connect, Some(&held_carrier)).await?;
+    opened
+        .carry(
+            Some(&far_key),
+            &list_of(&[addr_of(far_at)]),
+            &AdmissionKey::from_bytes(*carry_key),
+            &door,
+            caller,
+            Some(&AdmissionKey::from_bytes(far_admission)),
+        )
+        .await
+}
+
+/// A WebSocket to the relay route at `to`, from the address `from`.
+async fn ws_from(from: &str, to: SocketAddr) -> Result<Bytes2, kotton_sys::net::TransportError> {
+    let fail = |e: String| kotton_sys::net::TransportError::ConnectionFailed(e);
+    let socket = tokio::net::TcpSocket::new_v4().map_err(|e| fail(e.to_string()))?;
+    socket.bind(addr_of(&format!("{from}:0"))).map_err(|e| fail(e.to_string()))?;
+    let tcp = socket.connect(to).await.map_err(|e| fail(e.to_string()))?;
+    let (ws, _) = tokio_tungstenite::client_async(format!("ws://{to}/relay"), tcp).await.map_err(|e| fail(e.to_string()))?;
+    Ok(WsByteStream::new(ws))
+}
+
+type Bytes2 = WsByteStream<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>>;
+
+/// The `RUST_LOG` each row of the conformance run starts the relay under: its most verbose filter,
+/// every target at `trace`, with the WebSocket library named as itself and by the modules under
+/// it, each of which the relay's filter holds to `debug` all the same.
+const MOST_VERBOSE: &[&str] = &[
+    "trace,tungstenite=trace",
+    "trace,tungstenite::handshake=trace,tungstenite::handshake::client=trace,tungstenite::protocol=trace",
+];
+
+/// **The conformance run: a relay that carried wrote nothing of where it carried.** For each row
+/// of [`MOST_VERBOSE`], the reference's relay, its log filter at that row, carries one open that joins and
+/// whose circuit carries bytes both ways, is asked to carry to a machine that never answers, and
+/// is asked by a tag that does not stand. Then its state directory and everything it wrote, its
+/// standard output and its standard error, are read whole: they hold no far relay's address or
+/// key in any spelling, and no label of the open (the door's or the caller's, in any spelling),
+/// so no line sets a far relay beside the address that asked or the
+/// time it asked; and it counts circuits carried outward as one number, with nothing beside it.
+#[tokio::test]
+async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
+    let far_mine: [u8; 32] = rand::random();
+    let (_far, far_at) = narrowed_far(far_mine).await;
+    let far_key = crate::common::relay::key_in_its_line(&far_at).await;
+    let (silent, _) = silent_listener("127.0.0.1:0").await;
+    for rust_log in MOST_VERBOSE {
+        carried_and_read(rust_log, far_mine, &far_at, far_key, silent).await;
+    }
+}
+
+/// One row of [`a_relay_that_carried_wrote_nothing_of_where_it_carried`]: a relay under
+/// `rust_log` that carries to the far relay at `far_at` and to `silent`, which never answers.
+async fn carried_and_read(rust_log: &str, far_mine: [u8; 32], far_at: &str, far_key: [u8; 32], silent: SocketAddr) {
+    let far_at = far_at.to_string();
+    let keys = crate::common::relay::RuleKeys::new();
+    let args = vec!["--carry-to".to_string(), far_at.clone(), "--carry-to".to_string(), silent.to_string()];
+    let (mut relay, at, wrote) =
+        crate::common::relay::spawn_ruled_recorded(&args, AdmissionRule::PeopleIInvite, &keys, "127.0.0.1:0", rust_log).await;
+
+    // One open carried and joined, its circuit carrying bytes both ways.
+    let (door, caller) = (random_key(), random_key());
+    let door_label = door.verifying_key().to_bytes();
+    let mut holder = stand_tagged(&far_at, &door, &far_mine).await;
+    let device = tokio::spawn({
+        let (at, far_at, caller) = (at.clone(), far_at.clone(), caller.clone());
+        let to = addr_of(&at);
+        async move {
+            device_carries_as(move || ws_from("127.0.0.1", to), &at, &keys.mine, &far_at, far_key, door_label, &caller, far_mine).await
+        }
+    });
+    let v = value(&mut holder).await.expect("the far relay admitted the carried open");
+    let (mut came, mut cch) = channel(&far_at).await;
+    send_ask(&mut came, &mut cch, &Come { value: v }.encode()).await;
+    assert_eq!(answer(&mut came, &mut cch).await, Some(Answer::Joined));
+    let mut device = device.await.unwrap().expect("the carried open joined");
+    device.write_all(b"carried").await.unwrap();
+    device.flush().await.unwrap();
+    let mut got = [0u8; 7];
+    tokio::time::timeout(Duration::from_secs(5), came.read_exact(&mut got)).await.unwrap().unwrap();
+    drop((device, came));
+
+    // One not reached, and one refused.
+    let (_, _, plain, _) = ask_carry(&at, Some(far_key), &list_of(&[silent]), Some(&keys.mine)).await;
+    assert_eq!(plain, Some(Answer::NotReached.encode()));
+    let (_, _, plain, _) = ask_carry(&at, Some(far_key), &list_of(&[addr_of(&far_at)]), Some(&keys.opens)).await;
+    assert_eq!(plain, Some(Answer::NotAdmitted.encode()));
+
+    // One number.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let metrics = reqwest::get(format!("http://{at}/metrics")).await.unwrap().text().await.unwrap();
+    let carried: Vec<&str> = metrics.lines().filter(|l| l.contains("carried_outward") && !l.starts_with('#')).collect();
+    assert_eq!(carried, ["kotton_relay_circuits_carried_outward_total 1"], "{metrics}");
+
+    let state = relay.state_dir().expect("a state directory").to_path_buf();
+    let (stdout, stderr) = wrote.stop(&mut relay);
+    assert!(stdout.len() > 1_000, "under RUST_LOG={rust_log}, the run wrote at trace: {} bytes", stdout.len());
+    let mut written: Vec<(String, Vec<u8>)> = every_file(&state);
+    written.push(("its standard output".into(), stdout));
+    written.push(("its standard error".into(), stderr));
+    written.push(("its metrics".into(), metrics.clone().into_bytes()));
+
+    let mut needles: Vec<(String, Vec<u8>)> = Vec::new();
+    for (what, key) in [
+        ("the far relay's key", far_key),
+        ("the far relay's key, Montgomery form", montgomery(&far_key)),
+        ("the door's label", door_label),
+        ("the door's label, Montgomery form", montgomery(&door_label)),
+        ("the caller's label", caller.verifying_key().to_bytes()),
+        ("the caller's label, Montgomery form", montgomery(&caller.verifying_key().to_bytes())),
+    ] {
+        needles.push((what.to_string(), key.to_vec()));
+        for spelled in spellings(&key) {
+            needles.push((format!("{what}, as {spelled}"), spelled.into_bytes()));
+        }
+    }
+    for (what, addr) in [("the far relay's address", addr_of(&far_at)), ("the machine that never answered", silent)] {
+        let (ip, p) = (addr.ip(), addr.port());
+        let ip_debug = match ip {
+            std::net::IpAddr::V4(ip) => format!("V4({ip})"),
+            std::net::IpAddr::V6(ip) => format!("V6({ip})"),
+        };
+        for spelled in [addr.to_string(), format!(":{p}"), format!("port: {p}"), format!("={p}"), ip_debug] {
+            needles.push((format!("{what}, as {spelled}"), spelled.into_bytes()));
+        }
+    }
+    for (place, bytes) in &written {
+        for (what, needle) in &needles {
+            let line = String::from_utf8_lossy(bytes)
+                .lines()
+                .find(|l| contains(l.as_bytes(), needle))
+                .map(str::to_owned);
+            assert!(!contains(bytes, needle), "under RUST_LOG={rust_log}, {place} holds {what}: {line:?}");
+        }
+    }
+}
+
+/// The remote addresses of the connections the process `pid` holds established on its port
+/// `port`, read from the system's own tables (Linux's `/proc`).
+#[cfg(target_os = "linux")]
+fn accepted_peers(pid: u32, port: u16) -> Vec<std::net::IpAddr> {
+    let mut inodes = std::collections::HashSet::new();
+    if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for fd in fds.flatten() {
+            if let Ok(link) = std::fs::read_link(fd.path()) {
+                let link = link.display().to_string();
+                if let Some(inode) = link.strip_prefix("socket:[").and_then(|l| l.strip_suffix(']')) {
+                    inodes.insert(inode.to_string());
+                }
+            }
+        }
+    }
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let mut peers = Vec::new();
+    for row in table.lines().skip(1) {
+        let f: Vec<&str> = row.split_whitespace().collect();
+        if f.len() < 10 || f[3] != "01" || !inodes.contains(f[9]) {
+            continue;
+        }
+        let read = |hexed: &str| -> Option<(std::net::IpAddr, u16)> {
+            let (ip, p) = hexed.split_once(':')?;
+            let ip = u32::from_str_radix(ip, 16).ok()?;
+            Some((std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip.to_le_bytes())), u16::from_str_radix(p, 16).ok()?))
+        };
+        if let (Some((_, local)), Some((remote, _))) = (read(f[1]), read(f[2])) {
+            if local == port {
+                peers.push(remote);
+            }
+        }
+    }
+    peers
+}
+
+/// **The far relay records the carrying relay's address and no device's.** Two relays on one
+/// machine, each named in the other's configuration; a device connects to the carrying relay from
+/// an address of its own (`127.0.0.2`), and the door's holder stands at the far relay from another
+/// (`127.0.0.3`). Throughout the carry, every remote address the far relay held a connection from,
+/// read from the system's own tables, is the carrying relay's (`127.0.0.1`) or the holder's, and
+/// never the device's. Linux only: it reads `/proc`, and binds `127.0.0.2` and `127.0.0.3`, which
+/// other systems do not give a test by default.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_far_relay_records_the_carrying_relays_address_and_no_devices() {
+    let port = || async {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    };
+    let (pc, pf) = (port().await, port().await);
+    let (carrier_at, far_at) = (format!("127.0.0.1:{pc}"), format!("127.0.0.1:{pf}"));
+    let far_mine: [u8; 32] = rand::random();
+    let far_keys = crate::common::relay::RuleKeys { mine: far_mine, invited: rand::random(), opens: rand::random() };
+    let keys = crate::common::relay::RuleKeys::new();
+    let (far, _) = crate::common::relay::spawn_ruled_at(
+        &["--carry-to".to_string(), carrier_at.clone()],
+        AdmissionRule::OnlyMyDevices,
+        &far_keys,
+        &far_at,
+    )
+    .await;
+    let (_carrier, _) = crate::common::relay::spawn_ruled_at(
+        &["--carry-to".to_string(), far_at.clone()],
+        AdmissionRule::PeopleIInvite,
+        &keys,
+        &carrier_at,
+    )
+    .await;
+    let far_pid = far.pid().expect("the suite started the far relay");
+    let far_key = crate::common::relay::key_in_its_line(&far_at).await;
+
+    let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = std::thread::spawn({
+        let (seen, done) = (Arc::clone(&seen), Arc::clone(&done));
+        move || {
+            while !done.load(Ordering::SeqCst) {
+                seen.lock().unwrap().extend(accepted_peers(far_pid, pf));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // The holder stands at the far relay from 127.0.0.3.
+    let door = random_key();
+    let door_label = door.verifying_key().to_bytes();
+    let held_far = kotton_net::transport::relay_channel::held_key(&far_key).unwrap();
+    let standing = kotton_net::transport::relay_channel::open_with(move || ws_from("127.0.0.3", addr_of(&format!("127.0.0.1:{pf}"))), Some(&held_far))
+        .await
+        .expect("the holder's channel")
+        .stand(&door, Some(&AdmissionKey::from_bytes(far_mine)), 16, kotton_wire::relay::Strangers::No)
+        .await;
+    let mut standing = standing.expect("the holder stands");
+    let device = tokio::spawn({
+        let (carrier_at, far_at) = (carrier_at.clone(), far_at.clone());
+        async move {
+            let to = addr_of(&carrier_at);
+            device_carries_as(move || ws_from("127.0.0.2", to), &carrier_at, &keys.mine, &far_at, far_key, door_label, &random_key(), far_mine).await
+        }
+    });
+    let v = tokio::time::timeout(Duration::from_secs(15), standing.next()).await.unwrap().unwrap().expect("a circuit's value");
+    let relay_key = *standing.relay_key();
+    let mut came = kotton_net::transport::relay_channel::open_with(move || ws_from("127.0.0.3", addr_of(&format!("127.0.0.1:{pf}"))), Some(&relay_key))
+        .await
+        .expect("the holder's second channel")
+        .come(v)
+        .await
+        .expect("the holder came");
+    let mut device = device.await.unwrap().expect("the carried open joined");
+    device.write_all(b"carried").await.unwrap();
+    device.flush().await.unwrap();
+    let mut got = [0u8; 7];
+    tokio::time::timeout(Duration::from_secs(5), came.read_exact(&mut got)).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    done.store(true, Ordering::SeqCst);
+    sampler.join().unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    let carrying: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let holder: std::net::IpAddr = "127.0.0.3".parse().unwrap();
+    let device_at: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    assert!(seen.contains(&carrying), "the far relay held no connection from the carrying relay: {seen:?}");
+    assert!(!seen.contains(&device_at), "the far relay held a connection from the device's address: {seen:?}");
+    for peer in &seen {
+        assert!(*peer == carrying || *peer == holder, "the far relay held a connection from {peer}");
+    }
+}
