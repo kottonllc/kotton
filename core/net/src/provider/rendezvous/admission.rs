@@ -118,10 +118,12 @@ struct Signed {
     /// The latest of the clock's readings: the sequence never reads a time earlier than one it
     /// read before, so a clock set back does not undo what it kept.
     seen: i64,
-    /// The last time signed for each relay, by its key. A relay's time is let go once the clock
-    /// has passed it, since the next request to that relay is then signed at the clock either
-    /// way: so the map holds only relays signed for at or ahead of the clock, and those hold one
-    /// entry each, however long the process runs.
+    /// The last time signed for each relay, by its key, one entry each. A relay's time is let go
+    /// once the clock has passed it, since the next request to that relay is then signed at the
+    /// clock either way. Entries are let go only inside [`Signed::next`], so the map holds the
+    /// relays signed for at or ahead of the clock as of the last call: a process that goes quiet
+    /// keeps the entries of its last second of requests, in memory, until its next operator
+    /// request.
     last: BTreeMap<[u8; 32], i64>,
 }
 
@@ -130,31 +132,34 @@ impl Signed {
         Self { seen: 0, last: BTreeMap::new() }
     }
 
-    /// The time to sign the next request to `relay` at, when the clock reads `clock`.
-    fn next(&mut self, relay: &[u8; 32], clock: i64) -> i64 {
+    /// The time to sign the next request to the relay whose channel proved `proved` at, when the
+    /// clock reads `clock`.
+    fn next(&mut self, proved: &[u8; 32], clock: i64) -> i64 {
         self.seen = self.seen.max(clock);
         let now = self.seen;
         self.last.retain(|_, t| *t >= now);
-        let ts = self.last.get(relay).map_or(now, |t| now.max(t + 1));
-        self.last.insert(*relay, ts);
+        let ts = self.last.get(proved).map_or(now, |t| now.max(t + 1));
+        self.last.insert(*proved, ts);
         ts
     }
 }
 
-/// The time to sign the next operator request to the relay whose key is `relay` at.
-fn next_ts(relay: &[u8; 32]) -> Result<i64, RendezvousError> {
+/// The time to sign the next operator request at, to the relay whose channel completed under
+/// `proved` (the key it delivered, Montgomery form).
+fn next_ts(proved: &[u8; 32]) -> Result<i64, RendezvousError> {
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .map_err(|e| RendezvousError::Clock(e.to_string()))?;
-    Ok(SIGNED.lock().unwrap_or_else(|p| p.into_inner()).next(relay, clock))
+    Ok(SIGNED.lock().unwrap_or_else(|p| p.into_inner()).next(proved, clock))
 }
 
 /// Say `request` to the relay at `relay_url` as its operator `key`, and read
 /// its answer, once the relay is proved by its channel: under `relay`, the
 /// relay's key the operator's credential holds, or, where it holds none, by
-/// whatever completes a channel there, its key taken for this request and kept
-/// nowhere. A machine that completes no channel, or one under another key, is
+/// whatever completes a channel there. Either way the key the channel delivered is
+/// the entry this request's time is kept under, in this process's memory only, and
+/// let go once the clock has passed it. A machine that completes no channel, or one under another key, is
 /// [`RendezvousError::NotTheRelay`], and nothing is said to it. A relay that
 /// refuses the key, or does not answer, is an error; a request it read and
 /// could not do is its `Refused` answer.
@@ -165,7 +170,8 @@ pub async fn say_as_operator(
     request: &RelayOperatorRequest,
 ) -> Result<RelayOperatorResponse, RendezvousError> {
     // The relay first, by its channel: under `relay` where the credential holds its key, and
-    // otherwise whatever completes one, taken for this request and kept nowhere.
+    // otherwise whatever completes one. The key it delivered is the entry this request's time is
+    // kept under, in this process's memory only, and let go once the clock has passed it.
     let proved = crate::transport::relay_channel::prove(relay_url, relay)
         .await
         .map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
