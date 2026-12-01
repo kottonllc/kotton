@@ -1282,19 +1282,19 @@ const MOST_VERBOSE: &[&str] = &[
 /// time it asked; and it counts circuits carried outward as one number, with nothing beside it.
 #[tokio::test]
 async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
-    let far_mine: [u8; 32] = rand::random();
-    let (_far, far_at) = narrowed_far(far_mine).await;
-    let far_key = crate::common::relay::key_in_its_line(&far_at).await;
-    let (silent, _) = silent_listener("127.0.0.1:0").await;
     for rust_log in MOST_VERBOSE {
-        carried_and_read(rust_log, far_mine, &far_at, far_key, silent).await;
+        carried_and_read(rust_log).await;
     }
 }
 
 /// One row of [`a_relay_that_carried_wrote_nothing_of_where_it_carried`]: a relay under
-/// `rust_log` that carries to the far relay at `far_at` and to `silent`, which never answers.
-async fn carried_and_read(rust_log: &str, far_mine: [u8; 32], far_at: &str, far_key: [u8; 32], silent: SocketAddr) {
-    let far_at = far_at.to_string();
+/// `rust_log` that carries to a far relay of the row's own and to a machine of its own that never
+/// answers.
+async fn carried_and_read(rust_log: &str) {
+    let far_mine: [u8; 32] = rand::random();
+    let (_far, far_at) = narrowed_far(far_mine).await;
+    let far_key = crate::common::relay::key_in_its_line(&far_at).await;
+    let (silent, _) = silent_listener("127.0.0.1:0").await;
     let keys = crate::common::relay::RuleKeys::new();
     let args = vec!["--carry-to".to_string(), far_at.clone(), "--carry-to".to_string(), silent.to_string()];
     let (mut relay, at, wrote) =

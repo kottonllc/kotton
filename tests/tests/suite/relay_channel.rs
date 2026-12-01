@@ -796,3 +796,50 @@ async fn after_the_answer_that_joins_the_connection_carries_the_circuits_bytes_a
     let asked = 1 + 2 + 32 + 2 + OPEN_ASK_LEN + TAG_LEN;
     assert_eq!(&open_up.binary[asked..], &up[..], "after the ask, the opener's bytes as they are");
 }
+
+// ── An operator's requests to many relays ─────────────────────────────────────
+
+/// **An operator's request times are kept for each relay**: a process that says more than thirty
+/// requests, as their operator, to several relays inside a few seconds has each taken. Every
+/// request is a set, which a relay takes only within thirty seconds of its clock and only newer
+/// than the last set it took; four relays are each said twelve, in turn, so a sequence kept for
+/// the process would sign the last of them more than thirty seconds ahead of every relay's clock.
+#[tokio::test]
+async fn more_than_thirty_operator_requests_across_several_relays_are_each_taken() {
+    const RELAYS: usize = 4;
+    const EACH: usize = 12;
+    let operator = random_key();
+    let operator_hex = hex::encode(operator.verifying_key().to_bytes());
+    let mut relays = Vec::new();
+    for _ in 0..RELAYS {
+        relays.push(crate::common::relay::spawn_with_operator(&operator_hex).await);
+    }
+    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+        rule: kotton_wire::rendezvous::AdmissionRule::Anyone,
+        mine: None,
+        invited: None,
+        opens: None,
+    };
+    let started = Instant::now();
+    for round in 0..EACH {
+        for (n, (_relay, addr)) in relays.iter().enumerate() {
+            let said = kotton_net::rendezvous::say_as_operator(
+                &format!("http://{addr}"),
+                crate::common::relay::held_at(addr).as_ref(),
+                &operator,
+                &set,
+            )
+            .await;
+            assert!(
+                matches!(said, Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. })),
+                "request {} of {} (relay {n}, its request {round}) was not taken: {said:?}",
+                round * RELAYS + n + 1,
+                RELAYS * EACH,
+            );
+        }
+    }
+    // Inside a few seconds: well under the forty-eight less thirty a process-wide sequence
+    // would need for the clock to keep up with it.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "the requests took {took:?}, too long to say anything of the sequence");
+}
