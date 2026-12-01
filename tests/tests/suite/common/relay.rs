@@ -66,12 +66,55 @@ pub async fn spawn() -> (Relay, String) {
     spawn_with_state().await
 }
 
-/// The key the relay at `relay_addr` proves — what it is named by.
-pub async fn key_of(relay_addr: &str) -> [u8; 32] {
-    kotton_peer::relay_key::prove_relay(&format!("http://{relay_addr}"), None)
-        .await
-        .expect("the relay proves its key")
-        .expect("a relay with a state directory keeps a key")
+/// The key the line of the relay at `relay_addr` names: what it is named by. The suite names its
+/// relays by their lines, as a person adds one, and never by what answers at an address: the
+/// line is the one `kotton-relay create` printed for the state directory the relay serves
+/// ([`create_at`]), kept for the address that relay was started at ([`relay_at`], [`spawn`]).
+/// Async, so a case can bound it as it bounds any step.
+pub async fn key_in_its_line(relay_addr: &str) -> [u8; 32] {
+    held_at(relay_addr).unwrap_or_else(|| {
+        panic!("no relay the suite created serves at {relay_addr}, so no line names its key; a relay is named by its line")
+    })
+}
+
+/// The key the line of the relay served at `relay_addr` names, where the suite created it.
+pub(crate) fn held_at(relay_addr: &str) -> Option<[u8; 32]> {
+    lines().lock().unwrap().served.get(relay_addr).copied()
+}
+
+/// [`held_at`], for a relay named by its URL (`http://<addr>`).
+pub(crate) fn held_by_url(url: &str) -> Option<[u8; 32]> {
+    held_at(url.trim_start_matches("http://").trim_end_matches('/'))
+}
+
+/// The line of the relay the suite created that serves at `url`, as `relay set <its line>` takes
+/// it: how a case moves a device to a relay, by its line and never by its address alone.
+pub fn line_at(url: &str) -> String {
+    let key = held_by_url(url).unwrap_or_else(|| panic!("no relay the suite created serves at {url}, so it has no line"));
+    kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Relay, url, key)
+        .expect("a relay's line")
+        .to_text()
+}
+
+/// The lines the suite's relays were created with: each state directory's key, from its line,
+/// and the address each relay started from one serves at.
+#[derive(Default)]
+struct Lines {
+    created: std::collections::HashMap<PathBuf, [u8; 32]>,
+    served: std::collections::HashMap<String, [u8; 32]>,
+}
+
+fn lines() -> &'static std::sync::Mutex<Lines> {
+    static LINES: std::sync::OnceLock<std::sync::Mutex<Lines>> = std::sync::OnceLock::new();
+    LINES.get_or_init(Default::default)
+}
+
+/// The relay from `state` now serves at `addr`: its line's key is kept for that address.
+fn serving(state: &std::path::Path, addr: &str) {
+    let mut lines = lines().lock().unwrap();
+    if let Some(key) = lines.created.get(state).copied() {
+        lines.served.insert(addr.to_string(), key);
+    }
 }
 
 /// A relay with `operator_hex` — the public half a test's desktop minted — as
@@ -112,7 +155,10 @@ pub fn create_at(state: &std::path::Path, operator_hex: &str) -> String {
         .output()
         .expect("kotton-relay create");
     assert!(out.status.success(), "the relay was not created");
-    String::from_utf8(out.stdout).expect("its line").lines().last().expect("a line").to_owned()
+    let line = String::from_utf8(out.stdout).expect("its line").lines().last().expect("a line").to_owned();
+    let key = kotton_wire::line::InstanceLine::parse(&line).expect("a relay's line").key;
+    lines().lock().unwrap().created.insert(state.to_path_buf(), key);
+    line
 }
 
 /// The operator's first set, *anyone*, said over the wire as its desktop would.
@@ -123,7 +169,7 @@ async fn give_it_a_rule(addr: &str, operator: &ed25519_dalek::SigningKey) {
         invited: None,
         opens: None,
     };
-    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), operator, &set).await {
+    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), held_at(addr).as_ref(), operator, &set).await {
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
         other => panic!("the suite's relay was not given its rule: {other:?}"),
     }
@@ -146,7 +192,9 @@ pub(crate) async fn relay_at(
         .arg(state)
         .args(["--advertise", advertise])
         .env("RUST_LOG", "kotton_relay=info");
-    started(command, bind)
+    let (child, addr, log) = started(command, bind);
+    serving(state, &addr);
+    (child, addr, log)
 }
 
 impl Relay {
@@ -192,6 +240,9 @@ async fn spawn_in(state: Option<tempfile::TempDir>) -> (Relay, String) {
     }
     command.env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into()));
     let (child, addr, _) = started(command, "127.0.0.1:0");
+    if let Some(dir) = &state {
+        serving(dir.path(), &addr);
+    }
     (Relay { child: Some(child), state }, addr)
 }
 
@@ -241,7 +292,9 @@ pub(crate) fn listening_at(line: &str) -> Option<&str> {
     line.strip_prefix("listening http=")?.split_whitespace().next()
 }
 
-/// A `TestEnv` whose daemon is pointed at `relay_addr`.
+/// A `TestEnv` whose daemon is pointed at `relay_addr`, by the relay's line where the suite
+/// created it ([`key_in_its_line`]), as a person adds a relay; a relay somewhere else
+/// (`KOTTON_RELAY_ADDR`) is named by its address alone.
 ///
 /// It used to set `KOTTON_RELAY_URL` around the spawn under a process-wide
 /// lock, because that variable was the only door. A lock over a global is not
@@ -251,7 +304,7 @@ pub(crate) fn listening_at(line: &str) -> Option<&str> {
 /// (`TASK-a-process-global-relay-url-is-shared-by-tests-that-run-in-parallel`).
 pub async fn env_on(relay_addr: &str) -> crate::common::TestEnv {
     keep_the_daemons_log();
-    crate::common::TestEnv::spawn_at_relay(&format!("http://{relay_addr}")).await
+    crate::common::TestEnv::spawn_at_relay(&format!("http://{relay_addr}"), held_at(relay_addr)).await
 }
 
 /// What a relayed delivery's sender logs about each path that failed, kept in the
@@ -288,7 +341,7 @@ fn keep_the_daemons_log() {
 /// under a process-wide lock.
 pub async fn stand_at(vault: &kvaultd::Vault, relay_addr: &str) {
     let stand = kotton_wire::rendezvous::Stand {
-        key: hex::encode(key_of(relay_addr).await),
+        key: hex::encode(key_in_its_line(relay_addr).await),
         hint: format!("http://{relay_addr}"),
         mine: None,
         opens: None,

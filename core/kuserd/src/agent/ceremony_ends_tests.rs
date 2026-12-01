@@ -43,8 +43,6 @@ mod relay {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
-    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-    use tokio_tungstenite::tungstenite::http;
 
     type Ws = tokio_tungstenite::WebSocketStream<TcpStream>;
     type Bytes = WsByteStream<Ws>;
@@ -83,17 +81,10 @@ mod relay {
         Relay { url, state }
     }
 
-    // The handshake callback's type is tungstenite's, `Err` and all: a refused
-    // upgrade is its whole HTTP response.
-    #[allow(clippy::result_large_err)]
+    /// One connection: its upgrade is taken whatever it asks for, as the relay's
+    /// one route reads no header, and every refusal is given inside the channel.
     async fn serve(tcp: TcpStream, state: Arc<Mutex<State>>, key: x25519_dalek::StaticSecret) {
-        let read = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            match request.uri().path() {
-                "/relay" => Ok(response),
-                _ => Err(http::Response::builder().status(404).body(Some("nobody is here".into())).unwrap()),
-            }
-        };
-        let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, read).await else {
+        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
             return;
         };
         channel(WsByteStream::new(ws), state, key).await;

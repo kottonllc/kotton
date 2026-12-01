@@ -1574,10 +1574,13 @@ fn not_kept_as(user_id: &str, refused: &Refused) -> String {
     )
 }
 
-/// Why no invite is minted at a relay that shows no key: a code names its
-/// relay by its key, and the admitting device holds the relay to it.
-const RELAY_SHOWS_NO_KEY: &str = "the relay this invite would meet at shows no key of its own, so an \
-     invite could not name it — nothing was minted. A relay of today proves its key; upgrade it";
+/// Why no invite is minted at a relay whose key this device does not hold: a
+/// code names its relay by its key, and the admitting device holds the relay
+/// to it. A relay named by its address alone holds no key, since nothing an
+/// address answers is a relay's key; its line names one.
+const RELAY_KEY_NOT_HELD: &str = "this device holds its relay by its address alone, not by its line, so a \
+     code could not name it by its key — nothing was minted. Add the relay by its line (`relay set <its \
+     line>`, which its operator has), then mint again";
 
 /// Why no invite is minted when its handle could not be reserved, in the
 /// words of the cause: a relay that answered and refused this node by its rule
@@ -1646,16 +1649,10 @@ pub async fn handle_device_invite(
     };
     let invite = Invite::new(&relay_url);
     // The code names the relay by its key and this node by its own: the
-    // key recorded for this node's relay, or — none
-    // recorded — the key it proves now. A relay that shows none cannot be
-    // named, and nothing is minted.
-    let relay_key = match relay_id(runtime.reachability().nat().relay_key.as_deref()) {
-        Some(k) => k,
-        None => kotton_peer::relay_key::prove_relay(&invite.relay_url, None)
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other(RELAY_SHOWS_NO_KEY))?,
-    };
+    // key this node holds for its relay, from the relay's line. A relay held
+    // by its address alone is named in no code, and nothing is minted.
+    let relay_key = relay_id(runtime.reachability().nat().relay_key.as_deref())
+        .ok_or_else(|| io::Error::other(RELAY_KEY_NOT_HELD))?;
     // The vault reserves the invite's handle at its own relay, presenting the
     // key its operator told it with its reach set (`StandAt`) — and does so
     // before the code is handed to anyone, so a relay that refuses this node

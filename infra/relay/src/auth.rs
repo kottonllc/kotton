@@ -172,9 +172,17 @@ pub fn verify_push_sig(
 /// `kotton_ed25519::VerifyingKey::from_bytes`, and the signature its `verify`. A key or a
 /// signature the rule refuses is `BadSignature`.
 pub fn check(key: &VerifyingKey, message: &[u8], signature: &Signature) -> Result<(), AuthError> {
+    #[cfg(test)]
+    CHECKED.with(|n| n.set(n.get() + 1));
     kotton_ed25519::VerifyingKey::from_bytes(key.as_bytes())
         .and_then(|key| key.verify(message, signature))
         .map_err(|_| AuthError::BadSignature)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many signatures this thread has checked, for a case that counts the relay's work.
+    pub(crate) static CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A handle that proved itself: its fingerprint, the timestamp it signed, and the

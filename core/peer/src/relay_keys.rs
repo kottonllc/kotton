@@ -201,9 +201,10 @@ pub struct RefusedAtTheRelay {
 
 impl RefusedAtTheRelay {
     /// `e` as a refusal by the relay at `url`, if it is one: the variant not
-    /// admitted, answered inside the relay's channel, comes back as
-    /// (`kotton_net::transport::rendezvous_dial` and `rendezvous_reserve`), and
-    /// no other. Every other failure, a channel under another key and an upgrade
+    /// admitted, answered inside the relay's channel to a stand
+    /// (`kotton_net::transport::rendezvous_reserve`), and no other. It is read
+    /// as a refusal for a stand only: a joiner's open carries no tag, so to it
+    /// not admitted is a ceremony's door not standing yet, which it waits out. Every other failure, a channel under another key and an upgrade
     /// answered with any status among them, is not a refusal, and is `None`.
     pub fn of(
         e: &kotton_sys::net::TransportError,
@@ -452,7 +453,8 @@ impl RelayKeyring {
     /// Learn what the paired node `node` answered `user`'s connect to
     /// `NodeRelay` — the relay it reserves at, by that relay's key `relay` and
     /// the address `url` — **once the relay at `url` has proved `relay`**
-    /// ([`crate::relay_key::prove_relay`], with `relay` expected). Answers
+    /// ([`crate::relay_key::prove_relay`], with `relay` held: its channel
+    /// completes under that key's Montgomery form). Answers
     /// whether it was learned. `node` is the key the connect dialled, and
     /// `offers` what that key is to `user` by `user`'s rows
     /// ([`offers_from`], asked by the dialler at the answer): whether an
@@ -461,8 +463,8 @@ impl RelayKeyring {
     /// The proof is what makes the answer safe to act on. A paired node — a
     /// vault someone else runs, say — could otherwise name *this device's own*
     /// relay's key beside an address of its choosing, and the next relayed dial
-    /// to it would present this device's *mine* there. At `url` it cannot sign
-    /// for a key it does not hold, so it teaches nothing: no key is held under
+    /// to it would present this device's *mine* there. At `url` it cannot
+    /// complete a channel under a key it does not hold, so it teaches nothing: no key is held under
     /// its word, and no address is recorded to dial with one. A relay that does
     /// not answer who it is teaches nothing either — the next connect asks again.
     pub async fn learn_proven(
@@ -475,7 +477,7 @@ impl RelayKeyring {
         admission: Option<&RelayAdmission>,
     ) -> bool {
         match crate::relay_key::prove_relay(url, Some(relay)).await {
-            Ok(Some(proved)) if proved == *relay => {
+            Ok(crate::relay_key::Proved::Held) => {
                 self.learn(user, node, offers, url, relay, admission);
                 true
             }
@@ -790,40 +792,9 @@ pub(crate) mod tests {
         assert_eq!(ring.present_at(&R), None);
     }
 
-    /// A relay at a loopback address that proves `key` to whoever asks.
+    /// A relay at a loopback address whose channel completes under `key`.
     pub(crate) async fn proving(key: ed25519_dalek::SigningKey) -> String {
-        use ed25519_dalek::Signer as _;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { return };
-                let key = key.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let nonce = req
-                        .split_once("nonce=")
-                        .and_then(|(_, r)| r.split([' ', '&']).next())
-                        .and_then(|h| hex::decode(h).ok())
-                        .unwrap_or_default();
-                    let body = serde_json::to_string(&kotton_wire::rendezvous::RelayIdentity {
-                        key: hex::encode(key.verifying_key().as_bytes()),
-                        addr: String::new(),
-                        sig: hex::encode(key.sign(&kotton_wire::rendezvous::identity_signing_input(&nonce, "")).to_bytes()),
-                    })
-                    .unwrap();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        url
+        crate::relay_answering_tests::channel_under(std::sync::Arc::new(std::sync::Mutex::new(Some(key)))).await
     }
 
     /// **A paired node that names this device's own relay beside an address

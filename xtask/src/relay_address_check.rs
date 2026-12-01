@@ -77,17 +77,11 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ),
     ("core/net/src/provider/rendezvous/client.rs", "new", 1),
     (
-        "core/net/src/provider/rendezvous/identity.rs",
-        "fetch_relay_identity",
-        1,
-    ),
-    (
         "core/net/src/provider/transport/relayed.rs",
         "ws_base_of",
         1,
     ),
-    // A probe's dial address, and an invite's relay as written and as read back.
-    ("core/peer/src/pairing.rs", "relay_answers", 1),
+    // An invite's relay as written and as read back.
     ("core/peer/src/pairing.rs", "new", 1),
     ("core/peer/src/pairing.rs", "meeting", 1),
 ];
@@ -821,7 +815,7 @@ mod tests {
         );
     }
 
-    /// `fetch_relay_identity`'s shape: the address goes into a request, and the request's
+    /// A fetch's shape: the address goes into a request, and the request's
     /// status is compared. What a call returns is not what was passed into it.
     #[test]
     fn a_value_passed_into_a_call_does_not_make_its_result_an_address() {

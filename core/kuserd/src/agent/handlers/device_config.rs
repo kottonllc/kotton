@@ -33,20 +33,26 @@ const DEVICE_NAME_KEY: &str = "device-name";
 /// The operation is `kotton_device`'s; naming the response frame is this side's. That
 /// split is the point of these wrappers — see `kotton_device::config::ops`.
 ///
-/// The relay being left is the one the node holds reservations at now — read
-/// live, since one stated for the daemon at construction was never persisted —
-/// and becomes the forwarding address when the new one differs.
+/// The relay being left is the one the node holds reservations at now, with the
+/// key it holds for it — both read live, since one stated for the daemon at
+/// construction was never persisted — and becomes the forwarding address when
+/// the new one differs.
 pub(crate) async fn coord_set(
     runtime: &Arc<kotton_device::DeviceRuntime>,
     device_db: &Arc<SqlitePool>,
     url: Option<String>,
 ) -> io::Result<UserResponse> {
-    // The key the relay proves as it is named is recorded beside its URL, and a
-    // relay re-stated is asked with the key recorded for it expected, so
-    // re-stating a recorded relay is not first sight; a refusal is answered
-    // before anything is written.
-    let leaving = runtime.reachability().nat().relay_url;
-    let key = kotton_device::config::ops::name_relay(device_db.as_ref(), Some(&leaving), url.as_deref()).await?;
+    // A relay named by its address records no key; one re-stated, whose key is
+    // held from its line, is held to that key by its channel, and a refusal is
+    // answered before anything is written.
+    let held = runtime.reachability().nat();
+    let key = kotton_device::config::ops::name_relay(
+        device_db.as_ref(),
+        Some(&held.relay_url),
+        held.relay_key.as_deref(),
+        url.as_deref(),
+    )
+    .await?;
     // Apply live: re-load the NAT config from the row just written and
     // reconfigure the running network layer, so the relay change takes effect
     // without a restart. Nothing but the row names a relay, so the row is the
@@ -129,8 +135,8 @@ pub(crate) async fn stand_here(
     key: [u8; 32],
     then: impl FnOnce(&[u8; 32]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let leaving = runtime.reachability().nat().relay_url;
-    kotton_device::config::ops::stand_at(device_db.as_ref(), Some(&leaving), addresses, key)
+    let held = runtime.reachability().nat();
+    kotton_device::config::ops::stand_at(device_db.as_ref(), Some(&held.relay_url), held.relay_key.as_deref(), addresses, key)
         .await
         .map_err(|e| e.to_string())?;
     then(&key)?;

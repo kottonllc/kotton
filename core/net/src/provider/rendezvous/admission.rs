@@ -14,7 +14,10 @@
 //! **The operator's requests** go to `POST /operator`, signed by the relay's
 //! operator credential over [`operator_signing_input`] of the body's exact
 //! bytes. The key is the credential's own; this file holds it only for the
-//! length of a call.
+//! length of a call. Before one is said, the relay is proved by its channel
+//! ([`crate::transport::relay_channel::prove`]): a machine at the address that
+//! completes no channel under the relay's key is said nothing, and the relay
+//! signs no answer (the default taken for where an operator's requests go).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -123,13 +126,24 @@ fn next_ts() -> Result<i64, RendezvousError> {
 }
 
 /// Say `request` to the relay at `relay_url` as its operator `key`, and read
-/// its answer. A relay that refuses the key, or does not answer, is an error;
-/// a request it read and could not do is its `Refused` answer.
+/// its answer, once the relay is proved by its channel: under `relay`, the
+/// relay's key the operator's credential holds, or, where it holds none, by
+/// whatever completes a channel there, its key taken for this request and kept
+/// nowhere. A machine that completes no channel, or one under another key, is
+/// [`RendezvousError::NotTheRelay`], and nothing is said to it. A relay that
+/// refuses the key, or does not answer, is an error; a request it read and
+/// could not do is its `Refused` answer.
 pub async fn say_as_operator(
     relay_url: &str,
+    relay: Option<&[u8; 32]>,
     key: &SigningKey,
     request: &RelayOperatorRequest,
 ) -> Result<RelayOperatorResponse, RendezvousError> {
+    // The relay first, by its channel: under `relay` where the credential holds its key, and
+    // otherwise whatever completes one, taken for this request and kept nowhere.
+    crate::transport::relay_channel::prove(relay_url, relay)
+        .await
+        .map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
     let body = serde_json::to_vec(request).expect("an operator request serialises");
     let key_hex = hex::encode(key.verifying_key().to_bytes());
     let ts = next_ts()?;
@@ -157,6 +171,86 @@ pub async fn say_as_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine at one loopback address: it answers `POST /operator` with a rule, counting each
+    /// request it was said, and answers the relay's channel on its route under `channel`, or
+    /// completes none where that is `None`: it takes the connection and closes it.
+    async fn machine(channel: Option<x25519_dalek::StaticSecret>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let said = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&said);
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (channel, counted) = (channel.clone(), std::sync::Arc::clone(&counted));
+                tokio::spawn(async move {
+                    let mut head = [0u8; 16];
+                    let Ok(n) = tcp.peek(&mut head).await else { return };
+                    if head[..n].starts_with(b"GET /relay") {
+                        // A machine that is no relay takes the connection and closes it.
+                        let Some(key) = channel else { return };
+                        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                        let mut s = crate::transport::relayed::WsByteStream::new(ws);
+                        let mut first = [0u8; 3];
+                        if s.read_exact(&mut first).await.is_err() {
+                            return;
+                        }
+                        let mut body = vec![0u8; usize::from(u16::from_be_bytes([first[1], first[2]]))];
+                        if s.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let Ok((_rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, first[0], &body) else { return };
+                        let _ = s.write_all(&second).await;
+                        let _ = s.flush().await;
+                        let mut rest = [0u8; 1];
+                        let _ = s.read(&mut rest).await;
+                    } else {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut buf = [0u8; 8192];
+                        let _ = tcp.read(&mut buf).await;
+                        let body = r#"{"Rule":{"rule":"anyone","mine_epoch":0,"invited_epoch":0,"opens_epoch":0}}"#;
+                        let _ = tcp
+                            .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                            .await;
+                    }
+                });
+            }
+        });
+        (url, said)
+    }
+
+    /// **A host verb that names a relay refuses a machine that completes no channel under its
+    /// key** (kotton-protocol, "A relay's key has one use, and a channel is not continued": every
+    /// verb that names a relay proves it so, the `host` verbs and an operator's check among
+    /// them). Every operator request a `host relay` verb or an operator's check makes is said
+    /// here. At an address where a machine answers the operator's door but completes no channel,
+    /// or completes one under another key than the relay's the credential holds, the request is
+    /// refused and the machine is said nothing; where the channel completes under the key held,
+    /// the request is said once and answered. A credential that holds no key is said to whatever
+    /// completes a channel, and to nothing that completes none.
+    #[tokio::test]
+    async fn a_host_verb_that_names_a_relay_refuses_a_machine_that_completes_no_channel_under_its_key() {
+        let relay = SigningKey::from_bytes(&[0x61; 32]);
+        let other = SigningKey::from_bytes(&[0x62; 32]);
+        let operator = SigningKey::from_bytes(&[0x63; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let read = RelayOperatorRequest::ReadRule;
+        let montgomery = |k: &SigningKey| kotton_crypto::x25519::ed25519_priv_to_x25519(k);
+
+        for (machine_key, named) in [(None, Some(&held)), (Some(montgomery(&other)), Some(&held)), (None, None)] {
+            let (url, said) = machine(machine_key).await;
+            let got = say_as_operator(&url, named, &operator, &read).await;
+            assert!(matches!(got, Err(RendezvousError::NotTheRelay(_))), "refused: {got:?}");
+            assert_eq!(said.load(std::sync::atomic::Ordering::SeqCst), 0, "the machine was said nothing");
+        }
+        for named in [Some(&held), None] {
+            let (url, said) = machine(Some(montgomery(&relay))).await;
+            let got = say_as_operator(&url, named, &operator, &read).await;
+            assert!(matches!(got, Ok(RelayOperatorResponse::Rule { .. })), "the relay itself is said the request: {got:?}");
+            assert_eq!(said.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
 
     /// The tag is the relay's own computation: HMAC-SHA256 under the key over
     /// `admission_tag_input`, base64url. Two requests by one handle carry

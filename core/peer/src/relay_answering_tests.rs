@@ -62,3 +62,33 @@ pub(crate) async fn answering(
     });
     (url, public, asked)
 }
+
+/// A relay at one loopback address that completes its channel under whichever key `who` holds
+/// (its Montgomery form), so a stand-in can take the address, and, holding none, completes no
+/// channel: it takes the connection and closes it, as a machine that is no relay does. It reads
+/// no ask.
+pub(crate) async fn channel_under(who: Arc<std::sync::Mutex<Option<ed25519_dalek::SigningKey>>>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Some(sk) = who.lock().unwrap().clone() else { continue };
+            tokio::spawn(async move {
+                let key = kotton_crypto::x25519::ed25519_priv_to_x25519(&sk);
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                let mut s = WsByteStream::new(ws);
+                let mut version = [0u8; 1];
+                if s.read_exact(&mut version).await.is_err() {
+                    return;
+                }
+                let Some(first) = frame(&mut s).await else { return };
+                let Ok((_rc, second)) = RelayChannel::answer(&key, version[0], &first) else { return };
+                if s.write_all(&second).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+                let _ = frame(&mut s).await;
+            });
+        }
+    });
+    url
+}

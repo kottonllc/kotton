@@ -76,6 +76,10 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 tempfile = "3.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# A relay written for a test: it completes the relay's channel under a key it is given, as
+# `kotton-relay` does, so a relay is proved by its channel. Both are already in the tree.
+kotton-handshake = { path = "../handshake" }
+tokio-tungstenite = "0.21"
 
 # `a_fresh_node_makes_its_base_dir_and_system_owner_only` sets its process's
 # umask, safely (the workspace denies `unsafe`). Already in the tree.

@@ -3153,7 +3153,7 @@ const STDERR_REASON_MAX: usize = 512;
 /// which it is, and an IPC door that answers a handler's error by closing says
 /// nothing, so it is handed the relay and refuses none of its own.
 const NO_RELAY_FOR_AN_INVITE: &str = "an invite meets at a relay and this device has none — \
-     `kotton config relay set <url>` first";
+     `relay set <its line>` first";
 
 /// Spawn and supervise the `ksyncd` sidecar process.
 ///

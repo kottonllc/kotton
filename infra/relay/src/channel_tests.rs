@@ -168,7 +168,6 @@ async fn serve_bounded(rule: RuleState, unasked: usize) -> (String, Arc<AppState
         admission: Admission::in_memory(&"ab".repeat(32), rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
-        advertise: String::new(),
         clock: Default::default(),
         unasked: Unasked::new(unasked),
     });
@@ -753,4 +752,70 @@ async fn no_route_a_circuit_is_made_on_reads_a_label_a_signature_or_a_tag_from_a
         assert_eq!(ask(&mut conn, &mut ch, &stand.encode().unwrap()).await, Some(answer), "tag {with_tag}");
     }
     assert_eq!(state.circuits.reservation_count(), 1);
+}
+
+/// **An open's three refusals are one form and one work.** At a relay whose rule reads a tag,
+/// an open whose seal does not open, one whose signature does not verify, and one whose tag the
+/// rule does not read are each not admitted, in the one form, and each cost the relay the same
+/// work: one unseal, one signature checked, and the rule's tag read under every key it holds.
+/// An open with no tag is read under every key too, and a caller's label that is no key is
+/// checked as any label is. Counted at the relay's own verifier (`admitted_open`), so the case
+/// holds what the relay does and not how long a machine takes to do it.
+#[tokio::test]
+async fn an_opens_three_refusals_are_one_form_and_one_work() {
+    use crate::admission::{Tier, TAGS_READ};
+    use crate::auth::CHECKED;
+    let k = |b: u8| Tier { epoch: 1, current: Some([b; 32]), previous: Some([b ^ 0xff; 32]) };
+    let rule = RuleState { rule: AdmissionRule::PeopleIInvite, mine: k(0x71), invited: k(0x72), opens: k(0x73), last_set: 0 };
+    let (_, state) = serve_under(rule).await;
+    let caller = SigningKey::from_bytes(&[0x41; 32]);
+    let door = [0x42; 32];
+
+    // Each case: the ask made in a fresh channel, as `make` builds it from that channel.
+    let work = |make: &dyn Fn(&CallerChannel) -> Vec<u8>| {
+        let (caller_half, opening) = Caller::open(None).expect("open");
+        let (mut rc, second) =
+            kotton_handshake::relay::RelayChannel::answer(&state.identity.montgomery(), opening[0], &opening[3..]).expect("answer");
+        let ch = caller_half.read_second(&second[2..]).expect("the channel");
+        let ask = make(&ch);
+        let fresh = rc.take_fresh();
+        let (checked, read) = (CHECKED.with(|n| n.get()), TAGS_READ.with(|n| n.get()));
+        let admitted = super::admitted_open(&state, &rc, &ask, fresh).is_some();
+        (admitted, CHECKED.with(|n| n.get()) - checked, TAGS_READ.with(|n| n.get()) - read)
+    };
+    let tagged = |ch: &CallerChannel| sealed_ask(ch, &open_over(ch, &caller, &door, Some(&[0x72; 32])));
+    let admitted = work(&tagged);
+    assert!(admitted.0, "an open with a tag the rule reads is admitted");
+
+    let seal_refused = work(&|ch| {
+        let mut ask = tagged(ch);
+        let last = ask.len() - 1;
+        ask[last] ^= 1;
+        ask
+    });
+    let signature_refused = work(&|ch| {
+        let mut open = open_over(ch, &caller, &door, Some(&[0x72; 32]));
+        open.signature[0] ^= 1;
+        sealed_ask(ch, &open)
+    });
+    let tag_refused = work(&|ch| sealed_ask(ch, &open_over(ch, &caller, &door, Some(&[0x99; 32]))));
+    let no_key_label = work(&|ch| {
+        let mut open = open_over(ch, &caller, &door, Some(&[0x72; 32]));
+        open.caller = [0xff; 32];
+        sealed_ask(ch, &open)
+    });
+    let refusals = [seal_refused, signature_refused, tag_refused, no_key_label];
+    assert!(refusals.iter().all(|r| !r.0), "each is not admitted: {refusals:?}");
+    assert!(
+        refusals.iter().all(|r| (r.1, r.2) == (refusals[0].1, refusals[0].2)),
+        "a refused open costs one work whichever check refused it (signatures checked, tags read): {refusals:?}"
+    );
+    assert_eq!(refusals[0].1, 1, "one signature is checked for each");
+    // Under *the people I invite*, the rule reads a tag under mine, invited and the key that
+    // opens, each current and previous.
+    assert_eq!(refusals[0].2, 6, "the rule reads the tag under every key it holds");
+
+    // An open with no tag is read under every key too.
+    let no_tag = work(&|ch| sealed_ask(ch, &open_over(ch, &caller, &door, None)));
+    assert_eq!((no_tag.1, no_tag.2), (refusals[0].1, refusals[0].2), "no tag costs the same reading");
 }

@@ -400,7 +400,7 @@ async fn a_share_whose_stream_never_completes_files_nothing_and_is_not_signed_fo
     }
 
     // Bob comes back, and Alice's outbox hands him what it holds.
-    b.client.node_rendezvous_set(Some(&relay_url)).await.expect("bob returns");
+    b.client.relay_stand("bob", &crate::common::relay::line_at(&relay_url)).await.expect("bob returns");
     mailbox_open(&mut b, "bob").await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
@@ -525,7 +525,7 @@ async fn a_share_her_vault_carries_while_her_device_is_off_is_filed_whole() {
     );
 
     // A device of Bob's comes back, and nothing of Alice's is awake.
-    b.client.node_rendezvous_set(Some(&relay_url)).await.expect("bob returns");
+    b.client.relay_stand("bob", &crate::common::relay::line_at(&relay_url)).await.expect("bob returns");
     mailbox_open(&mut b, "bob").await;
     let copy = filed(&mut b, "bob", "Shared with you/alice/harbour.mov", "alice's vault").await;
     assert_eq!(copy.len(), film.len());
@@ -547,7 +547,7 @@ async fn a_share_her_vault_carries_while_her_device_is_off_is_filed_whole() {
         a.client.unlock_with_pin("alice", PASSPHRASE).await.expect("unlock"),
         kotton::PinUnlock::Unlocked
     );
-    a.client.node_rendezvous_set(Some(&relay_url)).await.expect("alice returns");
+    a.client.relay_stand("alice", &crate::common::relay::line_at(&relay_url)).await.expect("alice returns");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
         let readings = a.client.message_deliveries("alice", &bob_did).await.expect("readings");

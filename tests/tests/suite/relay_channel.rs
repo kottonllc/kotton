@@ -322,7 +322,7 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
     let (tap_addr, legs) = tap(&relay_addr).await;
     let label = random_key();
-    let key = crate::common::relay::key_of(&relay_addr).await;
+    let key = crate::common::relay::key_in_its_line(&relay_addr).await;
     let client = RelayClient::new(&format!("http://{tap_addr}"), label.clone()).holding(Some(key));
     let reservation = client.reserve().await.expect("the device stands, holding the relay's key");
     assert_eq!(crate::common::relay::reservations(&relay_addr).await, 1);
@@ -652,7 +652,7 @@ async fn narrowed(mine: &AdmissionKey) -> (crate::common::relay::Relay, String) 
         invited: None,
         opens: None,
     };
-    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &operator, &set).await {
+    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), crate::common::relay::held_at(&addr).as_ref(), &operator, &set).await {
         Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
         other => panic!("the rule was not set: {other:?}"),
     }

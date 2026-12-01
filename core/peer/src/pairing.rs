@@ -49,7 +49,7 @@ use crate::contact_pairing::{generate_code, normalize_code, rendezvous_in, Rende
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use kotton_net::extract_ed25519_pubkey_from_cert;
-use kotton_net::transport::{rendezvous_dial, rendezvous_probe, rendezvous_reserve};
+use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
 use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
 };
@@ -1109,64 +1109,6 @@ const INVITE_DIAL_WINDOW: Duration = Duration::from_secs(20);
 /// Domain separation for the operational-key record signed inside the channel.
 const OP_KEY_CONTEXT: &[u8] = b"kotton:pair-opkey:v1";
 
-/// The domain a bare *does this relay answer* probe derives its handle in.
-///
-/// Its own, and not [`ENROL_DOMAIN`] or `CONTACT_DOMAIN`, for the reason those
-/// two are separate from each other: a handle that could collide with a live
-/// ceremony's would have a probe take the circuit a person was waiting on.
-const PROBE_DOMAIN: RendezvousDomain = RendezvousDomain {
-    rendezvous: b"kotton:relay-probe-rendezvous:v1",
-    sid: b"kotton:relay-probe-sid:v1",
-};
-
-/// How long a relay has to answer a probe before it counts as not answering.
-///
-/// A dial that hangs is a relay that did not answer, from the point of view of
-/// the person who just typed its name — so the probe has a deadline rather than
-/// inheriting whatever the transport's is.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Ask a relay, by its URL, whether it answers — and learn nothing else.
-///
-/// This is what *pairing a relay by naming it* is made of. A person names a
-/// relay; everything else about one is what it answers with when dialled, and a
-/// name that answers nothing should be refused rather than written into the
-/// device's configuration for the pane to draw as a dark row nobody can explain.
-///
-/// **It writes nothing to the relay that the relay could read**, which is the
-/// line Settings itself prints under the row. The handle is derived from 32
-/// random bytes in a domain of its own, so it names nobody, is never used twice,
-/// and composes with nothing (Article VII); the reservation is dropped the
-/// moment the relay accepts it, before any circuit exists. What the relay
-/// learns is that some key it has never seen reserved once — the same thing it
-/// learns from every stranger running a ceremony through it.
-///
-/// `Ok(())` means the relay accepted the reservation. Every other outcome is an
-/// error whose text says what went wrong, because the two cases a person cares
-/// about — *there is nothing there* and *that is not a relay* — are both
-/// "it did not answer" and neither is worth a variant nobody branches on.
-pub async fn relay_answers(relay_url: &str) -> Result<()> {
-    let url = relay_url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return Err(anyhow!("no relay was named"));
-    }
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    let rv = rendezvous_in(&hex::encode(seed), &PROBE_DOMAIN)?;
-    tokio::time::timeout(
-        PROBE_TIMEOUT,
-        // A relay being named holds no key of this device's yet, so the
-        // probe presents none: a relay whose rule is narrowed refuses it, and
-        // that is its answer. The probe meets nobody, so it stands at a door
-        // not for strangers, and lets it go at once: holding it would be this
-        // device advertising a handle it will never meet anyone at.
-        rendezvous_probe(url, &rv.handle_key),
-    )
-    .await
-    .map_err(|_| anyhow!("it did not answer within {}s", PROBE_TIMEOUT.as_secs()))?
-    .map_err(|e| anyhow!("{e}"))
-}
-
 /// Where an invite's ceremony meets, and the words that are its password: the
 /// relay the vault reserves at, and three spoken words.
 ///
@@ -1545,9 +1487,9 @@ pub struct ReservedInvite(kotton_net::transport::RendezvousReservation);
 
 /// How long the minting node waits for its relay to take the invite's
 /// reservation: a relay that does not answer is one the person minting is
-/// told of, and a mint is never held open by it. The same bound, and for the
-/// same reason, as naming a relay ([`PROBE_TIMEOUT`]).
-const INVITE_RESERVE_WITHIN: Duration = PROBE_TIMEOUT;
+/// told of, and a mint is never held open by it. Ten seconds: a person
+/// minting is waiting on it.
+const INVITE_RESERVE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Why an invite's handle was not reserved — two causes a person acts on
 /// differently, so two variants and never one sentence for both.

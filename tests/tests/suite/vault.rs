@@ -1273,12 +1273,14 @@ fn vault_credential_text(vault: &RunningVault, vault_key_hex: &str, key: &ed2551
 }
 
 /// A relay's operator credential, whole, in the `kotton-operator 2` form under
-/// the name `kotton`, for `key` — what `mint relay` and the relay's `enrol` leave.
-fn relay_credential_text(relay_url: &str, key: &ed25519_dalek::SigningKey) -> String {
+/// the name `kotton`, for `key`, naming the relay by the key its line names —
+/// what `mint relay` and the relay's `enrol <its line>` leave.
+fn relay_credential_text(relay_url: &str, relay: &[u8; 32], key: &ed25519_dalek::SigningKey) -> String {
     format!(
-        "kotton-operator 2\nname=kotton\noperator={}\nkey={}\nrelay={relay_url}\n",
+        "kotton-operator 2\nname=kotton\noperator={}\nkey={}\nrelay={relay_url}\nrelay_key={}\n",
         hex::encode(key.to_bytes()),
         hex::encode(key.verifying_key().to_bytes()),
+        hex::encode(relay),
     )
 }
 
@@ -1327,7 +1329,7 @@ impl ABox {
     /// and through no desktop.
     pub async fn rule_at_the_relay(&self) -> kotton_wire::rendezvous::AdmissionRule {
         use kotton_wire::rendezvous::{RelayOperatorRequest, RelayOperatorResponse};
-        match kotton_net::rendezvous::say_as_operator(&self.relay_url, &self.relay_key, &RelayOperatorRequest::ReadRule)
+        match kotton_net::rendezvous::say_as_operator(&self.relay_url, crate::common::relay::held_by_url(&self.relay_url).as_ref(), &self.relay_key, &RelayOperatorRequest::ReadRule)
             .await
             .expect("the relay answers its operator")
         {
@@ -1358,7 +1360,7 @@ pub(crate) async fn a_box() -> ABox {
     )
     .await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let vault = within("starting the vault", spawn_vault("vault")).await;
     let mut door = within("the landlord's door", connect_when_ready(&vault.ipc, "door")).await;
     let (_, vault_key_hex) = within("the vault's identity", door.get_node_identity())
@@ -1366,7 +1368,7 @@ pub(crate) async fn a_box() -> ABox {
         .expect("the door says who the vault is");
     admit_at_the_door(&vault, &vault_key).await;
     let vault_credential = vault_credential_text(&vault, &vault_key_hex, &vault_key);
-    let relay_credential = relay_credential_text(&relay_url, &relay_key);
+    let relay_credential = relay_credential_text(&relay_url, &relay_id, &relay_key);
     ABox {
         _relay: relay,
         relay_addr,
@@ -1540,7 +1542,7 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     }
     // And a key that is not an operator's is refused by the relay itself.
     let stranger = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let said = kotton_net::rendezvous::say_as_operator(&bx.relay_url, &stranger, &RelayOperatorRequest::ReadRule).await;
+    let said = kotton_net::rendezvous::say_as_operator(&bx.relay_url, crate::common::relay::held_by_url(&bx.relay_url).as_ref(), &stranger, &RelayOperatorRequest::ReadRule).await;
     assert!(refused_by_the_rule(&said), "{said:?}");
     assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::ReadRule).await, AdmissionRule::OnlyMyDevices);
 }
@@ -2612,7 +2614,7 @@ async fn a_vault_key_is_refused_at_the_relay_and_a_relay_key_at_the_vault() {
     let bx = a_box().await;
     // Each key crossed: the vault's under a relay's credential, the relay's
     // under a vault's, on a desktop of its own.
-    let crossed_relay = relay_credential_text(&bx.relay_url, &bx.vault_key);
+    let crossed_relay = relay_credential_text(&bx.relay_url, &bx.relay_id, &bx.vault_key);
     let mut door = within("the landlord's door", connect_when_ready(&bx.vault.ipc, "door")).await;
     let (_, vault_key_hex) = within("the vault's identity", door.get_node_identity())
         .await
@@ -2699,7 +2701,7 @@ async fn a_relay_minted_with_no_rule_is_only_my_devices_once_enrolled_and_its_va
     let (_relay, relay_addr) =
         within("starting the relay", crate::common::relay::spawn_with_operator(&relay_public)).await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     // The vault stands nowhere: nothing but its operator's desktop tells it where.
     let vault = within("starting the vault", spawn_vault("vault")).await;
     let mut door = within("the landlord's door", connect_when_ready(&vault.ipc, "door")).await;
@@ -2771,7 +2773,8 @@ async fn a_relay_alone_takes_its_rule_and_hands_keys_to_no_vault() {
     // other relay it operates.
     let (_other, other_addr) = within("another relay", crate::common::relay::spawn_with_state()).await;
     let other_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let other = relay_credential_text(&format!("http://{other_addr}"), &other_key).replace("name=kotton", "name=elsewhere");
+    let other_id = crate::common::relay::key_in_its_line(&other_addr).await;
+    let other = relay_credential_text(&format!("http://{other_addr}"), &other_id, &other_key).replace("name=kotton", "name=elsewhere");
     within("keeping the other relay", desk.client.operator_enrol("lee", &other))
         .await
         .expect("the desktop keeps the other relay's credential");
@@ -2792,7 +2795,7 @@ async fn a_relay_alone_takes_its_rule_and_hands_keys_to_no_vault() {
         .await
         .expect("the desktop mints the relay's key");
     relay.operator_enrol(&public);
-    let gate = relay_line(&relay_url, &crate::common::relay::key_of(&relay_addr).await);
+    let gate = relay_line(&relay_url, &crate::common::relay::key_in_its_line(&relay_addr).await);
     within("enrol <the relay's line>", desk.client.operator_complete("lee", "gate", &gate))
         .await
         .expect("the relay's line completes the minted key");
@@ -2810,7 +2813,7 @@ async fn a_relay_alone_takes_its_rule_and_hands_keys_to_no_vault() {
         matches!(set, UserResponse::RelayRule { rule: AdmissionRule::PeopleIInvite }),
         "the relay alone did not take its rule: {set:?}"
     );
-    let relay_id = crate::common::relay::key_of(&relay_addr).await;
+    let relay_id = crate::common::relay::key_in_its_line(&relay_addr).await;
     let opens = desk.runtime.reachability().relay_keys().offer_for("lee", &relay_id).expect("the key that opens");
     assert!(
         crate::relay_channel::an_open_is_admitted(&relay_addr, Some(&opens)).await,
@@ -3028,7 +3031,7 @@ async fn a_vault_told_a_new_relay_stands_there_and_its_tenant_follows_with_nothi
 
     let (_second, second_addr) = within("a second relay", crate::common::relay::spawn()).await;
     let second_url = format!("http://{second_addr}");
-    let second_id = crate::common::relay::key_of(&second_addr).await;
+    let second_id = crate::common::relay::key_in_its_line(&second_addr).await;
     let stand = |key: [u8; 32]| kotton_wire::rendezvous::Stand {
         key: hex::encode(key),
         hint: second_url.clone(),
@@ -3328,7 +3331,7 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     // A relay created for another key: this one is not enrolled there yet.
     let (relay, relay_addr) = within("starting the relay", crate::common::relay::spawn_with_state()).await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let line = relay_line(&relay_url, &relay_id);
 
     // `enrol <the relay's line>` first: refused at its door, nothing kept.
@@ -3411,7 +3414,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     assert_ne!(gate, porch);
     let (_relay, relay_addr) = within("the relay, created for gate's key", crate::common::relay::spawn_with_operator(&gate)).await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let line = relay_line(&relay_url, &relay_id);
     let both = vec!["gate".to_string(), "porch".to_string()];
 
@@ -4604,7 +4607,7 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
         Some(UserResponse::PairAdvertising { code, .. }) => code.expose().to_string(),
         other => panic!("the first frame is the invite, got {other:?}"),
     };
-    let relay_id = crate::common::relay::key_of(&relay_addr).await;
+    let relay_id = crate::common::relay::key_in_its_line(&relay_addr).await;
     match kotton_wire::line::InviteCode::parse(&invite) {
         Ok(kotton_wire::line::InviteCode::Vault { words, relay_key, relay_addresses, .. }) => {
             assert_eq!(
@@ -5348,7 +5351,7 @@ async fn a_stand_in_at_the_address_receives_no_reach_set() {
         .expect("the desktop mints the relay's key");
     let (_relay, relay_addr) = within("the relay, created for it", crate::common::relay::spawn_with_operator(&relay_public)).await;
     let relay_url = format!("http://{relay_addr}");
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let came = enrol_lines(&mut desk.client, "lee", &[&relay_line(&relay_url, &[0x42; 32])]).await;
     let (line, why) = refused_line(&came);
     assert!(why.contains("not the relay this device knows") && why.contains("nothing is kept"), "{why}");
@@ -5464,8 +5467,8 @@ async fn a_key_already_kept_completes_no_second_service() {
         .expect("the desktop mints the relay's key");
     let (_r1, r1) = within("the first relay", crate::common::relay::spawn_with_operator(&relay_public)).await;
     let (_r2, r2) = within("the second relay, for the same key", crate::common::relay::spawn_with_operator(&relay_public)).await;
-    let r1_line = relay_line(&format!("http://{r1}"), &crate::common::relay::key_of(&r1).await);
-    let r2_line = relay_line(&format!("http://{r2}"), &crate::common::relay::key_of(&r2).await);
+    let r1_line = relay_line(&format!("http://{r1}"), &crate::common::relay::key_in_its_line(&r1).await);
+    let r2_line = relay_line(&format!("http://{r2}"), &crate::common::relay::key_in_its_line(&r2).await);
     let came = enrol_lines(&mut desk.client, "lee", &[&r1_line]).await;
     assert!(matches!(&came[0].came_to, LineCame::Kept { name, .. } if name == "gate"), "the first relay completes the key: {came:?}");
     let came = enrol_lines(&mut desk.client, "lee", &[&r2_line]).await;
@@ -5652,7 +5655,7 @@ async fn a_relay_and_a_vault_not_enrolled(
     let keys = within("mint", desk.client.operator_mints("lee")).await.expect("the keys waiting");
     let key_of = |name: &str| keys.iter().find(|m| m.name == name).map(|m| m.key.clone()).expect("minted");
     let (relay, relay_addr) = within("the relay", crate::common::relay::spawn_with_operator(&key_of("relay"))).await;
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let vault = within("the vault", spawn_vault("vault")).await;
     if stood {
         crate::common::relay::stand_at(&vault.vault, &relay_addr).await;
@@ -5907,7 +5910,7 @@ async fn a_host_enrolled(
     let key_of = |name: &str| keys.iter().find(|m| m.name == name).map(|m| m.key.clone()).expect("minted");
     let (relay_public, vault_public) = (key_of("relay"), key_of("vault"));
     let (relay, relay_addr) = within("the relay", crate::common::relay::spawn_with_operator(&relay_public)).await;
-    let relay_id = within("the relay's key", crate::common::relay::key_of(&relay_addr)).await;
+    let relay_id = within("the relay's key", crate::common::relay::key_in_its_line(&relay_addr)).await;
     let vault = within("the vault", spawn_vault("vault")).await;
     admit_public_at_the_door(&vault, &vault_public).await;
     let mut door = within("the vault's door", connect_when_ready(&vault.ipc, "door")).await;
@@ -6727,8 +6730,8 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
     let (mut relay, addr, _) = crate::common::relay::relay_at(state.path(), "127.0.0.1:0", "").await;
     let url = format!("http://{addr}");
     let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
-    let ours = kotton_net::rendezvous::say_as_operator(&url, &operator, &read).await;
-    let theirs = kotton_net::rendezvous::say_as_operator(&url, &stranger, &read).await;
+    let ours = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &operator, &read).await;
+    let theirs = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &stranger, &read).await;
     let _ = relay.kill();
     let _ = relay.wait();
     assert!(
