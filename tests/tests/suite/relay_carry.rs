@@ -452,9 +452,10 @@ async fn a_machine_that_has_not_proved_the_key_named_is_sent_only_what_the_relay
 /// loopback, link-local, a private range, the shared range (IPv4 only: IPv6 has none), the
 /// unspecified address, a multicast address and an address of the relay itself, in IPv4 and
 /// IPv6, and for a name the row is read on the address it resolves to: where a listener is there
-/// it accepts nothing, and every answer is not reached. The relay itself, here, is at a loopback
-/// address; that it opens nothing to its own address even where its operator named one is held by
-/// the relay's own `carry::tests`.
+/// it accepts nothing, and every answer is not reached. The relay itself is a relay whose own
+/// listening address, a port chosen ahead, is also named in its own `--carry-to`, so only being
+/// its own address refuses it; in IPv4, and in IPv6 where the machine has `::1`. The name is
+/// `localhost`, listened on at one port at every address it resolves to.
 #[tokio::test]
 async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere() {
     let keys = crate::common::relay::RuleKeys::new();
@@ -468,7 +469,22 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
         }
         Err(_) => (addr_of("[::1]:7700"), Arc::new(AtomicUsize::new(0))),
     };
+    // `localhost` at one port, on every address it resolves to.
     let (named, named_took) = silent_listener("127.0.0.1:0").await;
+    let named_v6 = match tokio::net::TcpListener::bind(SocketAddr::new("::1".parse().unwrap(), named.port())).await {
+        Ok(probe) => {
+            drop(probe);
+            Some(silent_listener(&format!("[::1]:{}", named.port())).await.1)
+        }
+        Err(_) => None,
+    };
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", named.port())).await.unwrap().collect();
+    for a in &resolved {
+        assert!(
+            *a == named || (a.is_ipv6() && named_v6.is_some()),
+            "localhost resolves to {a}, where nothing listens for this row"
+        );
+    }
     let mut rows: Vec<(&str, AddressList)> = vec![
         ("loopback", list_of(&[v4])),
         ("link-local", list_of(&[addr_of("169.254.7.7:7700")])),
@@ -476,7 +492,6 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
         ("shared", list_of(&[addr_of("100.64.7.7:7700")])),
         ("unspecified", list_of(&[addr_of("0.0.0.0:7700")])),
         ("multicast", list_of(&[addr_of("224.0.0.7:7700")])),
-        ("the relay itself", list_of(&[addr_of(&at)])),
         ("IPv6 loopback", list_of(&[v6.0])),
         ("IPv6 link-local", list_of(&[addr_of("[fe80::7]:7700")])),
         ("IPv6 private", list_of(&[addr_of("[fd00::7]:7700")])),
@@ -503,7 +518,25 @@ async fn a_relay_opens_nothing_to_an_address_that_is_not_reached_from_anywhere()
     }
     assert_eq!(v4_took.load(Ordering::SeqCst), 0, "loopback was connected to");
     assert_eq!(v6.1.load(Ordering::SeqCst), 0, "IPv6 loopback was connected to");
-    assert_eq!(named_took.load(Ordering::SeqCst), 0, "a name was connected to at a loopback address");
+    let name_took = named_took.load(Ordering::SeqCst) + named_v6.map_or(0, |t| t.load(Ordering::SeqCst));
+    assert_eq!(name_took, 0, "a name was connected to at an address it resolves to");
+
+    // The relay itself, named in its own configuration.
+    let mut own = vec![("IPv4", "127.0.0.1")];
+    if tokio::net::TcpListener::bind("[::1]:0").await.is_ok() {
+        own.push(("IPv6", "::1"));
+    }
+    for (family, ip) in own {
+        let port = tokio::net::TcpListener::bind(SocketAddr::new(ip.parse().unwrap(), 0)).await.unwrap().local_addr().unwrap().port();
+        let itself = SocketAddr::new(ip.parse().unwrap(), port);
+        let args = vec!["--carry-to".to_string(), itself.to_string()];
+        let (_relay, at) =
+            crate::common::relay::spawn_ruled_at(&args, AdmissionRule::PeopleIInvite, &keys, &itself.to_string()).await;
+        assert_eq!(addr_of(&at), itself, "{family}: the relay listens at the port chosen");
+        let key = crate::common::relay::key_in_its_line(&at).await;
+        let (_, _, plain, _) = ask_carry(&at, Some(key), &list_of(&[itself]), Some(&keys.mine)).await;
+        assert_eq!(plain, Some(Answer::NotReached.encode()), "{family}: the relay itself, named in its configuration");
+    }
 }
 
 /// **An address outside the class is carried to only where the operator named it**, by address
@@ -560,6 +593,47 @@ async fn a_relay_carries_as_many_at_once_as_its_operator_set() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_, _, plain, _) = ask_carry(&at, None, &list, Some(&keys.mine)).await;
     assert_eq!(plain.as_ref().map(|p| p[0]), Some(kotton_wire::relay::ANSWER_REACHED), "the place given back");
+}
+
+/// **After reached, the relay passes on one open and nothing else.** It checks two things of the
+/// device's next frame, that its first byte is an open's kind and that it is a sealed open's one
+/// length: an ask to be carried in its one form, an open's kind at another length, and another kind
+/// at an open's length are each answered not admitted, unmarked, and the far machine reads no ask;
+/// a frame of an open's kind and length is passed on byte for byte.
+#[tokio::test]
+async fn after_reached_the_relay_passes_on_an_open_and_nothing_else() {
+    let (far, saw) = far_double(None).await;
+    let keys = crate::common::relay::RuleKeys::new();
+    let (_relay, at) = carrier(&keys, &[far], None).await;
+    let list = list_of(&[far]);
+    let a_carry = Carry { far: None, tag: [0x99; 32], list: list.clone() }.encode().unwrap();
+    let mut short = an_open_shaped_ask();
+    short.pop();
+    let mut another_kind = an_open_shaped_ask();
+    another_kind[0] = kotton_wire::relay::KIND_STAND;
+    for (what, frame_sent) in [("an ask to be carried", a_carry), ("an open's kind at another length", short), ("another kind at an open's length", another_kind)] {
+        let (mut s, mut ch, plain, _) = ask_carry(&at, None, &list, Some(&keys.mine)).await;
+        assert_eq!(plain.as_ref().map(|p| p[0]), Some(kotton_wire::relay::ANSWER_REACHED), "{what}");
+        send_ask(&mut s, &mut ch, &frame_sent).await;
+        let body = tokio::time::timeout(Duration::from_secs(10), frame(&mut s)).await.ok().flatten().expect("an answer");
+        assert_eq!(ch.channel().open(&body).unwrap(), Answer::NotAdmitted.encode(), "{what}: not admitted, unmarked");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(saw.asks.lock().unwrap().is_empty(), "the far machine read an ask the relay should not have passed");
+    let (mut s, mut ch, plain, _) = ask_carry(&at, None, &list, Some(&keys.mine)).await;
+    assert_eq!(plain.as_ref().map(|p| p[0]), Some(kotton_wire::relay::ANSWER_REACHED));
+    let open = an_open_shaped_ask();
+    send_ask(&mut s, &mut ch, &open).await;
+    let passed = async {
+        loop {
+            if let Some(ask) = saw.asks.lock().unwrap().first().cloned() {
+                return ask;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let passed = tokio::time::timeout(Duration::from_secs(5), passed).await.expect("the open was passed on");
+    assert_eq!(passed, open, "the open is passed on byte for byte");
 }
 
 /// An ask shaped as an open: its kind, then bytes of a sealed open's one length.

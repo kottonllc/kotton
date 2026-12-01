@@ -152,21 +152,23 @@ impl Outward {
     /// Whether the relay opens an outward connection to `addr`: not one of its own, and either
     /// reached from anywhere or named by its operator.
     pub fn opens_to(&self, addr: SocketAddr) -> bool {
-        !self.is_own(addr) && (reached_from_anywhere(addr.ip()) || self.named.contains(&addr))
+        let addr = canonical(addr);
+        !self.is_own(addr) && (reached_from_anywhere(addr.ip()) || self.named.iter().any(|n| canonical(*n) == addr))
     }
 
     /// Whether `addr` is an address of the relay itself: the address its listener is bound to,
     /// any address of this machine at that port where it is bound to the unspecified address, or
     /// an address of its own line.
     pub fn is_own(&self, addr: SocketAddr) -> bool {
-        let bound = self.own.bound.is_some_and(|b| {
+        let addr = canonical(addr);
+        let bound = self.own.bound.map(canonical).is_some_and(|b| {
             b == addr || (b.ip().is_unspecified() && b.port() == addr.port() && of_this_machine(addr.ip()))
         });
         let lined = self.own.line.iter().any(|(host, port)| {
             *port == addr.port()
                 && match host {
                     Host::V4(a) => IpAddr::V4(*a) == addr.ip(),
-                    Host::V6(a) => IpAddr::V6(*a) == addr.ip(),
+                    Host::V6(a) => IpAddr::V6(*a).to_canonical() == addr.ip(),
                     Host::Name(_) => false,
                 }
         });
@@ -177,6 +179,12 @@ impl Outward {
     fn names_own(&self, name: &str, port: u16) -> bool {
         self.own.line.iter().any(|(host, p)| *p == port && matches!(host, Host::Name(n) if n == name))
     }
+}
+
+/// `addr` with its address in one spelling: an IPv4-mapped IPv6 address as the IPv4 address it
+/// maps, so an address is compared with an operator's and the relay's own however it is spelled.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 /// Whether `ip` is an address of this machine: one a socket can be bound to here.
@@ -240,6 +248,7 @@ fn v6_reached(a: Ipv6Addr) -> bool {
     const GLOBAL_IN_2001: &[([u16; 8], u32)] = &[
         ([0x2001, 0x1, 0, 0, 0, 0, 0, 0x1], 128),
         ([0x2001, 0x1, 0, 0, 0, 0, 0, 0x2], 128),
+        ([0x2001, 0x1, 0, 0, 0, 0, 0, 0x3], 128),
         ([0x2001, 0x3, 0, 0, 0, 0, 0, 0], 32),
         ([0x2001, 0x4, 0x112, 0, 0, 0, 0, 0], 48),
         ([0x2001, 0x20, 0, 0, 0, 0, 0, 0], 28),
@@ -254,6 +263,7 @@ fn v6_reached(a: Ipv6Addr) -> bool {
         ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),        // IPv4-mapped
         ([0x64, 0xff9b, 0x1, 0, 0, 0, 0, 0], 48),   // local-use IPv4/IPv6 translation
         ([0x100, 0, 0, 0, 0, 0, 0, 0], 64),         // discard-only
+        ([0x100, 0, 0, 0x1, 0, 0, 0, 0], 64),       // the dummy prefix
         ([0x2001, 0, 0, 0, 0, 0, 0, 0], 23),        // IETF protocol assignments
         ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32),    // documentation
         ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),        // 6to4
@@ -438,7 +448,15 @@ async fn one(host: Host, port: u16, held: Option<x25519_dalek::PublicKey>, versi
         Some(name) => format!("{name}:{port}"),
         None => addr.to_string(),
     };
-    let (ws, _) = tokio_tungstenite::client_async(format!("ws://{authority}/relay"), tcp).await.ok()?;
+    // What the relay reads of a far machine is bounded as what its route reads of a caller is:
+    // one channel frame a message.
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(crate::channel::MAX_MESSAGE),
+        max_frame_size: Some(crate::channel::MAX_MESSAGE),
+        ..Default::default()
+    };
+    let (ws, _) =
+        tokio_tungstenite::client_async_with_config(format!("ws://{authority}/relay"), tcp, Some(config)).await.ok()?;
     let mut stream = WsClientBytes::new(ws);
     let (caller, opening) = Caller::open_under(version, held.as_ref()).ok()?;
     if !send(&mut stream, &opening).await {

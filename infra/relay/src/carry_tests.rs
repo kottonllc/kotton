@@ -3,6 +3,7 @@
 //! addresses, and the operator's configuration, which no ask and no operator's request reaches.
 
 use super::*;
+use std::time::Duration;
 
 fn v4(s: &str) -> IpAddr {
     IpAddr::V4(s.parse().unwrap())
@@ -13,38 +14,69 @@ fn v6(s: &str) -> IpAddr {
 }
 
 /// **Only an address reached from anywhere is opened to**, by the IANA special-purpose registries
-/// and kotton-protocol's own two rules: one row each for loopback, link-local, a private range,
-/// the shared range, the unspecified address and a multicast address, in IPv4 and in IPv6 (which
-/// has no shared range; its unique-local range is its private one), and the documentation and
-/// translation ranges beside them; and a public address of each family is.
+/// and kotton-protocol's own two rules: one row for every entry of each table the relay reads,
+/// in IPv4 and IPv6, every exception the registries list as globally reachable inside a range that
+/// is not, and a public address of each family. The rows name the protocol's classes where they
+/// fall: loopback, link-local, a private range, the shared range (IPv4 only), the unspecified
+/// address and a multicast address. `64:ff9b::/96` is read as the registry lists it, reached from
+/// anywhere.
 #[test]
 fn only_an_address_reached_from_anywhere_is_opened_to() {
     for (row, ip) in [
+        ("this network, the unspecified address", v4("0.0.0.0")),
+        ("this network", v4("0.1.2.3")),
+        ("private 10/8", v4("10.1.2.3")),
+        ("shared", v4("100.64.0.1")),
         ("loopback", v4("127.0.0.1")),
         ("link-local", v4("169.254.1.1")),
-        ("private", v4("10.1.2.3")),
-        ("private", v4("172.16.0.1")),
-        ("private", v4("192.168.1.1")),
-        ("shared", v4("100.64.0.1")),
-        ("unspecified", v4("0.0.0.0")),
+        ("private 172.16/12", v4("172.16.0.1")),
+        ("IETF protocol assignments 192.0.0/24", v4("192.0.0.1")),
+        ("IETF protocol assignments, 192.0.0.8", v4("192.0.0.8")),
+        ("documentation 192.0.2/24", v4("192.0.2.1")),
+        ("6to4 relay anycast 192.88.99/24", v4("192.88.99.1")),
+        ("private 192.168/16", v4("192.168.1.1")),
+        ("benchmarking 198.18/15", v4("198.19.0.1")),
+        ("documentation 198.51.100/24", v4("198.51.100.7")),
+        ("documentation 203.0.113/24", v4("203.0.113.7")),
         ("multicast", v4("224.0.0.1")),
-        ("broadcast", v4("255.255.255.255")),
-        ("documentation", v4("203.0.113.7")),
-        ("benchmarking", v4("198.18.0.1")),
-        ("loopback", v6("::1")),
-        ("link-local", v6("fe80::1")),
-        ("private (unique-local)", v6("fc00::1")),
-        ("private (unique-local)", v6("fd12:3456::1")),
+        ("reserved 240/4", v4("240.0.0.1")),
+        ("limited broadcast", v4("255.255.255.255")),
         ("unspecified", v6("::")),
-        ("multicast", v6("ff02::1")),
-        ("an IPv4-mapped address", v6("::ffff:8.8.8.8")),
-        ("documentation", v6("2001:db8::1")),
+        ("loopback", v6("::1")),
+        ("IPv4-mapped", v6("::ffff:8.8.8.8")),
+        ("local-use translation 64:ff9b:1::/48", v6("64:ff9b:1::1")),
+        ("discard-only 100::/64", v6("100::1")),
+        ("dummy prefix 100:0:0:1::/64", v6("100:0:0:1::1")),
+        ("IETF protocol assignments 2001::/23", v6("2001::1")),
+        ("benchmarking 2001:2::/48, in 2001::/23", v6("2001:2::1")),
+        ("documentation 2001:db8::/32", v6("2001:db8::1")),
         ("6to4", v6("2002::1")),
+        ("documentation 3fff::/20", v6("3fff::1")),
+        ("segment routing 5f00::/16", v6("5f00::1")),
+        ("unique-local", v6("fc00::1")),
+        ("unique-local", v6("fd12:3456::1")),
+        ("link-local", v6("fe80::1")),
+        ("multicast", v6("ff02::1")),
     ] {
         assert!(!reached_from_anywhere(ip), "{row}: {ip} was read as reached from anywhere");
     }
-    for ip in [v4("1.1.1.1"), v4("8.8.8.8"), v4("192.0.0.9"), v6("2606:4700::1111"), v6("2001:4860:4860::8888")] {
-        assert!(reached_from_anywhere(ip), "{ip} was read as not reached from anywhere");
+    for (row, ip) in [
+        ("192.0.0.9", v4("192.0.0.9")),
+        ("192.0.0.10", v4("192.0.0.10")),
+        ("2001:1::1", v6("2001:1::1")),
+        ("2001:1::2", v6("2001:1::2")),
+        ("2001:1::3", v6("2001:1::3")),
+        ("2001:3::/32", v6("2001:3::1")),
+        ("2001:4:112::/48", v6("2001:4:112::1")),
+        ("2001:20::/28", v6("2001:20::1")),
+        ("2001:30::/28", v6("2001:30::1")),
+        ("64:ff9b::/96, as the registry lists it", v6("64:ff9b::808:808")),
+        ("public", v4("1.1.1.1")),
+        ("public", v4("8.8.8.8")),
+        ("public", v6("2606:4700::1111")),
+        ("public", v6("2001:4860:4860::8888")),
+    ] {
+        assert!(reached_from_anywhere(ip), "{row}: {ip} was read as not reached from anywhere");
     }
 }
 
@@ -71,6 +103,17 @@ fn an_address_outside_the_class_is_opened_to_only_where_named_and_the_relays_own
     assert!(!everywhere.opens_to("127.0.0.1:7900".parse().unwrap()), "an address of this machine at the relay's port");
     assert!(!everywhere.opens_to("1.1.1.1:443".parse().unwrap()), "an address of the relay's own line");
     assert!(everywhere.opens_to("1.1.1.1:444".parse().unwrap()), "the same host at another port is another's");
+
+    // An address named, or the relay's own, in its IPv4-mapped spelling is the same address.
+    let own: SocketAddr = "127.0.0.1:7950".parse().unwrap();
+    let mapped_own: SocketAddr = "[::ffff:127.0.0.1]:7950".parse().unwrap();
+    let mapped_far: SocketAddr = "[::ffff:127.0.0.1]:7951".parse().unwrap();
+    let spelled = Outward::new(vec![mapped_own, mapped_far], 1, Own { bound: Some(own), line: Vec::new() });
+    assert!(!spelled.opens_to(own), "the relay's own address, named in its mapped spelling");
+    assert!(!spelled.opens_to(mapped_own), "the relay's own address, asked in its mapped spelling");
+    assert!(spelled.opens_to("127.0.0.1:7951".parse().unwrap()), "an address named in its mapped spelling");
+    let bound_mapped = Outward::new(Vec::new(), 1, Own { bound: Some(mapped_own), line: Vec::new() });
+    assert!(bound_mapped.is_own(own), "a listener bound in the mapped spelling");
 
     let by_name = Outward::new(Vec::new(), 1, Own { bound: None, line: vec![(Host::Name("relay.example".into()), 443)] });
     assert!(by_name.names_own("relay.example", 443));
@@ -122,4 +165,93 @@ async fn no_ask_and_no_host_verb_names_an_address_the_relay_carries_to() {
     let _ = crate::channel::tests::carry_to(&addr, &[elsewhere], None, None).await;
     assert_eq!(state.outward.named(), &[named], "what the relay carries to is what its configuration named");
     assert!(!state.outward.opens_to(elsewhere), "an ask named an address the relay now carries to");
+}
+
+/// **What the relay reads of a far machine is bounded as its route's reads are**: a far machine
+/// whose message is longer than one channel frame ends that connection, even where the message
+/// begins with a second message the relay would take. The control: the same second message, alone,
+/// is taken.
+#[tokio::test]
+async fn a_far_message_longer_than_one_channel_frame_ends_that_connection() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message as TMessage;
+    async fn far(pad: usize) -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < 1 + 2 + 32 {
+                match futures_util::StreamExt::next(&mut ws).await {
+                    Some(Ok(TMessage::Binary(b))) => got.extend(b),
+                    _ => return,
+                }
+            }
+            let key = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let (_rc, second) = RelayChannel::answer(&key, got[0], &got[3..35]).unwrap();
+            let mut message = second.clone();
+            message.resize(second.len() + pad, 0);
+            let _ = ws.send(TMessage::Binary(message)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        addr
+    }
+    let outward = Outward::new(Vec::new(), 1, Own::default());
+    let long = far(crate::channel::MAX_MESSAGE).await;
+    let (h, p) = (Host::V4([127, 0, 0, 1].into()), long.port());
+    let named = Outward::new(vec![long], 1, Own::default());
+    assert!(one(h.clone(), p, None, 1, &named).await.is_none(), "a message past one frame was read");
+    let short = far(0).await;
+    let named = Outward::new(vec![short], 1, Own::default());
+    assert!(one(h, short.port(), None, 1, &named).await.is_some(), "the control: the second message alone is taken");
+    drop(outward);
+}
+
+/// **An ask out of its one form, or naming a key the tree's rule refuses, connects to nothing**:
+/// a padding byte set, a list that is no list, and a key of small order, each under a tag that
+/// stands, are answered not admitted, and the listener the relay's operator named took no
+/// connection.
+#[tokio::test]
+async fn an_ask_out_of_its_form_or_naming_a_refused_key_connects_to_nothing() {
+    use kotton_wire::address::{Address, AddressList};
+    use kotton_wire::relay::{carry_tag_input, Answer, Carry};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let named = l.local_addr().unwrap();
+    let took = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t = std::sync::Arc::clone(&took);
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = l.accept().await {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let (addr, _state, _op) = crate::channel::tests::serve_carrying(vec![named], 4).await;
+    let list = AddressList::write(&[Address::Relay { tls: false, host: Host::V4([127, 0, 0, 1].into()), port: named.port() }]).unwrap();
+    let mine = crate::channel::tests::CARRY_MINE;
+    let made = |hash: &[u8; 32], far: Option<[u8; 32]>, list: &AddressList| {
+        let tag = crate::channel::tests::tag(&mine, &carry_tag_input(hash, far.as_ref(), list.as_bytes()));
+        Carry { far, tag, list: list.clone() }.encode().unwrap()
+    };
+    let small_order = kotton_ed25519::refused::SMALL_ORDER_KEYS[4];
+    type MakeAsk<'a> = Box<dyn Fn(&[u8; 32]) -> Vec<u8> + 'a>;
+    let cases: Vec<(&str, MakeAsk)> = vec![
+        ("a padding byte set", Box::new(|h| {
+            let mut ask = made(h, None, &list);
+            *ask.last_mut().unwrap() = 1;
+            ask
+        })),
+        ("a list that is no list", Box::new(|h| {
+            let mut ask = made(h, None, &list);
+            ask[65] = 0;
+            ask
+        })),
+        ("a key the rule refuses", Box::new(|h| made(h, Some(small_order), &list))),
+    ];
+    for (what, ask) in cases {
+        let (mut conn, mut ch) = crate::channel::tests::channel(&addr).await;
+        let bytes = ask(ch.hash());
+        assert_eq!(crate::channel::tests::ask(&mut conn, &mut ch, &bytes).await, Some(Answer::NotAdmitted), "{what}");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(took.load(std::sync::atomic::Ordering::SeqCst), 0, "an ask refused connected to something");
 }

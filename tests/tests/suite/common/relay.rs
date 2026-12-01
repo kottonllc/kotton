@@ -167,6 +167,17 @@ pub async fn spawn_ruled(
     rule: kotton_wire::rendezvous::AdmissionRule,
     keys: &RuleKeys,
 ) -> (Relay, String) {
+    spawn_ruled_at(args, rule, keys, "127.0.0.1:0").await
+}
+
+/// [`spawn_ruled`], listening at `bind`: for a case about the relay's own address, a port chosen
+/// ahead so the relay's configuration can name it.
+pub async fn spawn_ruled_at(
+    args: &[String],
+    rule: kotton_wire::rendezvous::AdmissionRule,
+    keys: &RuleKeys,
+    bind: &str,
+) -> (Relay, String) {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
@@ -175,7 +186,7 @@ pub async fn spawn_ruled(
     let mut command = Command::new(relay_bin());
     command.arg("--state-dir").arg(state.path()).args(args);
     command.env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_else(|_| "kotton_relay=warn".into()));
-    let (child, addr, _) = started(command, "127.0.0.1:0");
+    let (child, addr, _) = started(command, bind);
     serving(state.path(), &addr);
     give_it_a_rule(&addr, &operator).await;
     let b64 = |k: &[u8; 32]| Some(URL_SAFE_NO_PAD.encode(k));

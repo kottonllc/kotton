@@ -177,8 +177,10 @@ impl RuleState {
     /// that is *anyone* reads no tag, so it carries for nobody: it could not tell whom it carried
     /// for. Every key is read whichever made the tag, as a stand's is.
     pub fn admits_carry(&self, hash: &[u8; 32], far: Option<&[u8; 32]>, list: &[u8], tag: &[u8; 32]) -> bool {
-        let stands = self.stands(&carry_tag_input(hash, far, list), tag);
-        stands && self.rule != AdmissionRule::Anyone
+        if self.rule == AdmissionRule::Anyone {
+            return false;
+        }
+        self.stands(&carry_tag_input(hash, far, list), tag)
     }
 
     /// Whom this rule admits `caller` as, to open the door `door` in the channel of `hash`, with

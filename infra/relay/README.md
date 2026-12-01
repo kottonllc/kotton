@@ -50,6 +50,11 @@ container, `environment:` in `docker-compose.yml`.
 | `KOTTON_RELAY_CARRY_AT_ONCE` | `64` | How many opens the relay carries outward at once, for those its rule lets stand; an ask past it is answered full |
 | `RUST_LOG`, `NO_COLOR` | `info`, `1` in `relay.env` | The journal's level; plain text in it |
 
+A relay never carries an open to an address of its own: the address its listener is bound to,
+any address of the machine at its port where it is bound to every address, and each address of
+its line. An address the relay is reached at through a NAT the machine does not know of is the
+line's to name, with `KOTTON_RELAY_ADVERTISE`.
+
 **Keep `relay.env` in its plain form.** Two things read this file — the installer, and systemd
 when it starts the relay — and they agree because each reads one plain form: every line blank,
 a comment (`#` or `;` first, after any blanks), or `KEY=value`, `KEY="value"` or `KEY='value'` at
