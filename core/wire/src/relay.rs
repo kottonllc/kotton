@@ -247,7 +247,9 @@ impl Strangers {
 pub struct Stand {
     /// The door's label: the Ed25519 public key the signature is under.
     pub label: [u8; LABEL_LEN],
-    /// Whether the door admits an open that carries no tag, and of which kind.
+    /// Whether the door admits an open that carries no tag, and of which kind. The byte is not in
+    /// what the label signs ([`stand_signing_input`] is the hash and the label); it is in the
+    /// channel whose hash the label signs, sealed in that channel's one ask.
     pub for_strangers: Strangers,
     /// How many circuits the reservation holds at once. Never 0, and 1 for a ceremony's door.
     pub places: u16,

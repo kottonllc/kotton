@@ -115,7 +115,12 @@ pub enum Presented {
     /// never presented.
     Nothing,
     /// The key another party handed for this one dial, at an address that
-    /// party supplied.
+    /// party supplied. Made now by one dial only: a relayed dial to a paired
+    /// node's relay with the key that node handed (`dialer`, through
+    /// [`RelayKeyring::dialing_supplied_address`]), which reads the key and
+    /// never this kind. No first contact presents a key, so no refusal a
+    /// ceremony reads ([`RefusedAtTheRelay`]) carries it today; its copy is kept
+    /// for the dial that would.
     Handed,
     /// A key this device holds for the relay, of this tier.
     Held(Tier),
