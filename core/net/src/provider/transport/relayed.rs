@@ -849,15 +849,19 @@ async fn answer_circuit(
 
 /// Open a WebSocket to `url`, the relay's channel's route. No header is sent: what a relay
 /// admits is read inside its channel, where its one refusal, not admitted, is
-/// [`TransportError::AuthenticationFailed`]; every failure to reach the relay at all is
+/// [`TransportError::AuthenticationFailed`]. An upgrade answered `403` is taken as that same
+/// refusal; every other failure to reach the relay at all is
 /// [`TransportError::ConnectionFailed`].
 pub(super) async fn connect_ws(url: &str) -> Result<RelayWs, TransportError> {
     let req = url
         .into_client_request()
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
-    let (ws, _) = connect_async(req)
-        .await
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
+    let (ws, _) = connect_async(req).await.map_err(|e| match e {
+        WsError::Http(ref answer) if answer.status() == 403 => {
+            TransportError::AuthenticationFailed(format!("the relay refused: {e}"))
+        }
+        e => TransportError::ConnectionFailed(e.to_string()),
+    })?;
     Ok(ws)
 }
 
