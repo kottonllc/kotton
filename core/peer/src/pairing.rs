@@ -49,7 +49,7 @@ use crate::contact_pairing::{generate_code, normalize_code, rendezvous_in, Rende
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use kotton_net::extract_ed25519_pubkey_from_cert;
-use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
+use kotton_net::transport::{rendezvous_dial, rendezvous_probe, rendezvous_reserve};
 use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
 };
@@ -1153,21 +1153,18 @@ pub async fn relay_answers(relay_url: &str) -> Result<()> {
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     let rv = rendezvous_in(&hex::encode(seed), &PROBE_DOMAIN)?;
-    let reservation = tokio::time::timeout(
+    tokio::time::timeout(
         PROBE_TIMEOUT,
         // A relay being named holds no key of this device's yet, so the
         // probe presents none: a relay whose rule is narrowed refuses it, and
-        // that is its answer.
-        rendezvous_reserve(url, &rv.handle_key, None),
+        // that is its answer. The probe meets nobody, so it stands at a door
+        // not for strangers, and lets it go at once: holding it would be this
+        // device advertising a handle it will never meet anyone at.
+        rendezvous_probe(url, &rv.handle_key),
     )
     .await
     .map_err(|_| anyhow!("it did not answer within {}s", PROBE_TIMEOUT.as_secs()))?
-    .map_err(|e| anyhow!("{e}"))?;
-    // Dropped immediately: the probe is the reservation being *accepted*, and
-    // holding one open would be this device advertising a handle it will never
-    // meet anyone at.
-    drop(reservation);
-    Ok(())
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// Where an invite's ceremony meets, and the words that are its password: the

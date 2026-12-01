@@ -1759,6 +1759,8 @@ pub fn refused_at_the_relay_copy(refused: &RefusedAtTheRelay) -> String {
         (Presented::Nothing, FirstContact::SpokenCode) => format!(
             "The relay at {url}, where this device stands, refused it: this device presented no key there."
         ),
+        // No first contact presents a handed key now (`Presented::Handed` says which dial makes
+        // one); said for the refusal that would carry it.
         (Presented::Handed, _) => format!("The relay at {url} refused the key another party handed this device for it."),
         (Presented::Held(Tier::Invited), _) => format!(
             "The relay at {url} refused the key this device presented there as one of the people its operator \

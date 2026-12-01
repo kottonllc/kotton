@@ -660,6 +660,18 @@ pub async fn rendezvous_reserve(
     Ok(RendezvousReservation { ws_base, standing })
 }
 
+/// Ask the relay at `relay_url` whether it answers: stand under the one-time handle
+/// `signing_key` proves at a door not for strangers, with one place and no key presented, and
+/// let the door go as soon as the relay answers. A probe meets nobody, so its door admits no
+/// open with no tag. A relay whose rule reads a tag answers it not admitted, and that is its
+/// answer.
+pub async fn rendezvous_probe(relay_url: &str, signing_key: &SigningKey) -> Result<(), TransportError> {
+    let standing =
+        relay_channel::stand(&ws_base_of(relay_url), None, signing_key, None, 1, kotton_wire::relay::Strangers::No).await?;
+    drop(standing);
+    Ok(())
+}
+
 impl RendezvousReservation {
     /// Wait for the first circuit to this handle, come to it in a channel of its own, and
     /// hand over the raw bridged stream. The reservation is consumed: a ceremony handle admits
@@ -694,7 +706,16 @@ pub async fn rendezvous_dial(
     target: &str,
 ) -> Result<RelayedByteStream, TransportError> {
     let held = held.map(relay_channel::held_key).transpose()?;
-    relay_channel::open_door(&ws_base_of(relay_url), held.as_ref(), &label_of(target)?, signing_key, None).await
+    relay_channel::open_door(&ws_base_of(relay_url), held.as_ref(), &label_of(target)?, signing_key, None)
+        .await
+        .map_err(|e| match e {
+            // Still the variant of not admitted, which a ceremony reads as the relay's answer,
+            // and said as what it means for an open with no tag.
+            TransportError::AuthenticationFailed(_) => TransportError::AuthenticationFailed(
+                "no ceremony's door stands under that label at the relay yet".into(),
+            ),
+            other => other,
+        })
 }
 
 /// The label a `did:key` names: its Ed25519 key.
@@ -914,6 +935,44 @@ mod tests {
                 "{status} read as {got:?}"
             );
         }
+    }
+
+    /// **A probe meets nobody, so it stands at a door not for strangers.** `rendezvous_probe`
+    /// stands with one place and no key presented, at a door that admits no open with no tag,
+    /// read here off the ask a relay written for this case decodes inside its channel.
+    #[tokio::test]
+    async fn a_probe_stands_at_a_door_not_for_strangers() {
+        use kotton_handshake::relay::RelayChannel;
+        use kotton_wire::relay::{Answer, Stand, Strangers};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tell, stood) = tokio::sync::oneshot::channel::<Stand>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = WsByteStream::new(tokio_tungstenite::accept_async(tcp).await.unwrap());
+            let key = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let mut head = [0u8; 3];
+            s.read_exact(&mut head).await.unwrap();
+            let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+            s.read_exact(&mut first).await.unwrap();
+            let (mut rc, second) = RelayChannel::answer(&key, head[0], &first).unwrap();
+            s.write_all(&second).await.unwrap();
+            s.flush().await.unwrap();
+            let mut len = [0u8; 2];
+            s.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            s.read_exact(&mut body).await.unwrap();
+            let ask = rc.channel().open(&body).unwrap();
+            let frame = rc.channel().seal(&Answer::Stands.encode()).unwrap();
+            let _ = s.write_all(&frame).await;
+            let _ = s.flush().await;
+            let _ = tell.send(Stand::decode(&ask).unwrap());
+        });
+        let handle = SigningKey::from_bytes(&[0x31; 32]);
+        rendezvous_probe(&format!("http://{addr}"), &handle).await.expect("the relay answered");
+        let stand = stood.await.expect("the relay read a stand");
+        assert_eq!(stand.for_strangers, Strangers::No, "a probe's door is not for strangers");
+        assert_eq!((stand.places, stand.tag), (1, None), "one place, and no key presented");
     }
 
     fn pub_of(k: &SigningKey) -> [u8; 32] {

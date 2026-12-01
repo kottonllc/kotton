@@ -3167,8 +3167,10 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
     assert_eq!(desk.runtime.reachability().nat().relay_url, bx.relay_url, "the desktop's own relay is the host's");
 
     // The operator becomes a tenant of their own vault while the relay admits
-    // anyone: an admit at a narrowed relay is
-    // `TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`.
+    // anyone. A ceremony's door would admit the joiner at a narrowed relay too;
+    // the order is this case's own: the keys are minted when the rule narrows,
+    // and what it holds is that a tenant admitted before then is handed them at
+    // its first connect and dials with them after.
     let rx = within_for(WHOLE, "vault invite kotton --me", desk.client.vault_invite_me_stream("lee", "kotton", 60))
         .await
         .expect("the vault minted an invite for the desktop's own user");

@@ -35,9 +35,13 @@
 //! tag learns nothing of which doors stand. An open the rule admitted as a member's is told to
 //! every holder, of whatever door. Of the two kinds:
 //!
-//! - *A ceremony's door* admits one open and ends: the first open told of it, of a member or a
-//!   stranger, takes it, its reservation is released as it is told, and an open that raced it is
-//!   told of nothing there. The holder is sent that one value and its channel then closes.
+//! - *A ceremony's door* admits one open and ends: the first open that reads it, of a member or a
+//!   stranger, takes its holder out of the reservation in the same step, under the label's one
+//!   lock, before any value is drawn ([`Circuits::try_open`]). An open that raced it reads the
+//!   label after and finds the door gone, so it is answered as at no door, never full. That is
+//!   held by `a_ceremonys_door_admits_one_open_and_ends`, whose race asserts both; no window is
+//!   left between taking the door and ending it. The holder is sent that one value and its
+//!   channel then closes.
 //! - *A door for the hour* admits any number, within its reservation's places, as any door does.
 //!
 //! **A holder is not shut out by its own ended channels.** A label holds at most
@@ -49,7 +53,7 @@
 //! kotton-protocol leaves open how a holder shows it still stands; a live holder whose channel
 //! was ended so stands again, and the channels that are gone are the oldest.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,8 +120,6 @@ struct Holder {
     told: Arc<AtomicUsize>,
     /// Whether its door admits an open with no tag, and of which kind.
     strangers: Strangers,
-    /// For a ceremony's door: whether its one open has been taken.
-    taken: Arc<AtomicBool>,
 }
 
 /// One holder's value for one circuit, kept under the value's SHA-256.
@@ -247,7 +249,6 @@ impl Circuits {
             places,
             told: Arc::default(),
             strangers,
-            taken: Arc::default(),
         });
         drop(entry);
         Some((generation, rx))
@@ -299,32 +300,40 @@ impl Circuits {
     /// Open a circuit to `target`, for an open the rule admitted as `opener`: draw a value for
     /// **every** holder of that label it may reach with a place free, tell each its own, and
     /// return the circuit and a receiver that resolves with the first holder to come. A
-    /// stranger reaches only holders whose door is for strangers, and a ceremony's door that
-    /// has taken its one open is reached by nobody. Where none may be reached:
+    /// stranger reaches only holders whose door is for strangers, and a ceremony's door is taken
+    /// out of its reservation by the open that reads it, so no other reaches it. Where none may
+    /// be reached:
     /// [`NotTold::NotForStrangers`] to a stranger, whether the label is held by others or by
     /// nobody; [`NotTold::NobodyHolds`] to a member, as where every holder it had is gone (a
     /// channel that has just ended, its reservation not yet released). [`NotTold::Full`] where
     /// those holders are there and have no place free.
     ///
     /// Every holder is told rather than one chosen, and the race settles itself: the first to
-    /// come takes the circuit, and every other value drawn for it ends. A ceremony's door told
-    /// of this circuit is released here: it admitted its one open.
+    /// come takes the circuit, and every other value drawn for it ends. A ceremony's door read
+    /// here has admitted its one open and ends here, whether or not its holder could be told.
     pub fn try_open(&self, target: &Label, opener: Opener) -> Result<(u64, oneshot::Receiver<Coming>), NotTold> {
-        type Reached = (u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>, Strangers, Arc<AtomicBool>);
-        let holders: Vec<Reached> = self
-            .reservations
-            .get(target)
-            .map(|r| {
-                r.value()
-                    .iter()
-                    .filter(|h| opener == Opener::Member || h.strangers.admits_strangers())
-                    .filter(|h| !(h.strangers == Strangers::Ceremony && h.taken.load(Ordering::Acquire)))
-                    .map(|h| {
-                        (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told), h.strangers, Arc::clone(&h.taken))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        type Reached = (u64, mpsc::Sender<Value>, usize, Arc<AtomicUsize>);
+        let reaches = |h: &Holder| opener == Opener::Member || h.strangers.admits_strangers();
+        let reached = |h: &Holder| (h.generation, h.tx.clone(), h.places, Arc::clone(&h.told));
+        // A ceremony's door this open reaches is taken out of its reservation here, under the
+        // label's one lock, in the step that reads the door: an open that races it reads the
+        // label after and finds that door gone, as if it had never stood. No flag, no window.
+        let mut ceremonies: Vec<Holder> = Vec::new();
+        let holders: Vec<Reached> = match self.reservations.get_mut(target) {
+            None => Vec::new(),
+            Some(mut entry) => {
+                let (taken, stay): (Vec<Holder>, Vec<Holder>) = std::mem::take(entry.value_mut())
+                    .into_iter()
+                    .partition(|h| h.strangers == Strangers::Ceremony && reaches(h));
+                *entry.value_mut() = stay;
+                ceremonies = taken;
+                entry.iter().filter(|h| reaches(h)).chain(ceremonies.iter()).map(reached).collect()
+            }
+        };
+        if !ceremonies.is_empty() {
+            self.holders.fetch_sub(ceremonies.len(), Ordering::Relaxed);
+            self.reservations.remove_if(target, |_, hs| hs.is_empty());
+        }
         let none_reached = match opener {
             Opener::Member => NotTold::NobodyHolds,
             Opener::Stranger => NotTold::NotForStrangers,
@@ -334,20 +343,9 @@ impl Circuits {
         }
         let circuit = self.next_circuit.fetch_add(1, Ordering::Relaxed);
         // Each holder with a place free takes one, checked and raised in one step, and is drawn
-        // a value of its own. A ceremony's door is taken first, in one step, so opens that race
-        // to it never both reach it.
+        // a value of its own. A ceremony's door taken above has its one place free.
         let mut drawn = Vec::new();
-        let mut ceremonies = Vec::new();
-        let mut taken_by_another = 0usize;
-        let reached = holders.len();
-        for (generation, sender, places, told, strangers, taken) in holders {
-            if strangers == Strangers::Ceremony {
-                if taken.swap(true, Ordering::AcqRel) {
-                    taken_by_another += 1;
-                    continue;
-                }
-                ceremonies.push(generation);
-            }
+        for (generation, sender, places, told) in holders {
             if told
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |t| (t < places).then_some(t + 1))
                 .is_err()
@@ -367,12 +365,10 @@ impl Circuits {
             );
             drawn.push((key, value, generation, sender));
         }
-        // The ceremonies' doors this open took have admitted their one open: they end, whether
-        // or not their holder could be told.
-        let end_ceremonies = |this: &Self| ceremonies.iter().for_each(|g| this.release(target, *g));
+        // Every holder reached is there and has no place free. A ceremony's door taken above is
+        // never among them: it is told below, or its channel is gone.
         if drawn.is_empty() {
-            end_ceremonies(self);
-            return Err(if taken_by_another == reached { none_reached } else { NotTold::Full });
+            return Err(NotTold::Full);
         }
         // The open waits before any holder is told, so a holder that comes at once finds it.
         let (tx, rx) = oneshot::channel();
@@ -402,7 +398,9 @@ impl Circuits {
         for generation in gone {
             self.release(target, generation);
         }
-        end_ceremonies(self);
+        // The ceremonies' doors this open took have admitted their one open: they ended above,
+        // and their holders, the only senders of their values left, go with this step.
+        drop(ceremonies);
         if !told_any {
             self.cancel(circuit);
             return Err(if full { NotTold::Full } else { none_reached });

@@ -113,7 +113,8 @@ async fn a_door_for_strangers_admits_an_open_with_no_tag_whatever_the_rule() {
 /// After it, an open with no tag is answered not admitted and one with a tag the rule reads
 /// nobody holds that door: the door is gone, as if it had never stood. And at the relay's
 /// registry, of opens that race to one ceremony's door, exactly one is told, a member's or a
-/// stranger's alike.
+/// stranger's alike, and every other is answered as at no door (nobody holds it to a member, not
+/// for strangers to a stranger), never full.
 #[tokio::test]
 async fn a_ceremonys_door_admits_one_open_and_ends() {
     let (addr, state) = relay(AdmissionRule::PeopleIInvite).await;
@@ -136,6 +137,10 @@ async fn a_ceremonys_door_admits_one_open_and_ends() {
     );
 
     for opener in [Opener::Member, Opener::Stranger] {
+        let ended = match opener {
+            Opener::Member => NotTold::NobodyHolds,
+            Opener::Stranger => NotTold::NotForStrangers,
+        };
         for _ in 0..100 {
             let circuits = Circuits::new();
             let door = [7u8; 32];
@@ -146,8 +151,13 @@ async fn a_ceremonys_door_admits_one_open_and_ends() {
                 for _ in 0..8 {
                     s.spawn(|| {
                         together.wait();
-                        if circuits.try_open(&door, opener).is_ok() {
-                            told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match circuits.try_open(&door, opener) {
+                            Ok(_) => {
+                                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            // An open that lost the race finds the door ended, as at no door:
+                            // never full.
+                            Err(not) => assert_eq!(not, ended, "{opener:?}: an open that lost the race"),
                         }
                     });
                 }

@@ -764,8 +764,8 @@ pub enum UserResponse {
     /// session id; see `DeviceAdd`) until mDNS discovery (P1) removes it; a contact pairing's
     /// spoken words, the PAKE's password; and a vault's invite
     /// (`kotton-invite:vault:…`), whose words are that password and which
-    /// carries its meeting relay's *invited* admission key when the vault holds
-    /// one (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`).
+    /// carries the vault's key, the words and its meeting relay's key and
+    /// addresses, and no admission key.
     /// So it is [`crate::ipc::SecretText`]: the same bytes on the wire, `<redacted>` in a
     /// `{:?}`, read by the one reader that hands it on. Answer to `DeviceAdd`,
     /// `DeviceInvite`, `ContactPairStart` and `OperatorVerb::Invite`: the first
@@ -1779,22 +1779,25 @@ mod pair_advertising_tests {
     use super::UserResponse;
     use crate::ipc::SecretText;
 
-    /// **What a ceremony hands the person never prints**
-    /// (`TASK-a-first-contact-ceremony-meets-at-a-relay-whose-rule-refuses-a-stranger`):
-    /// a vault's invite carries its words and its relay's *invited* admission
-    /// key, so `PairAdvertising`'s derived `Debug` shows the code as
-    /// `<redacted>`, and the wire carries the plain string it carried before.
+    /// **What a ceremony hands the person never prints**: a vault's invite
+    /// carries the vault's key, the words that are the ceremony's password and
+    /// its meeting relay's key and addresses, and no admission key, so
+    /// `PairAdvertising`'s derived `Debug` shows the code as `<redacted>`, and
+    /// the wire carries the plain string it carried before.
     #[test]
     fn an_advertised_code_is_redacted_in_debug_and_plain_on_the_wire() {
-        let invite = format!(
-            "kotton-invite:vault:{}:fame-cheap-unfold:{}:{}@http://relay.example:7700",
-            "cd".repeat(32),
-            "ab".repeat(32),
-            "01".repeat(32)
-        );
+        use crate::line::{Code, InviteCode};
+        let invite = Code::Invite(InviteCode::Vault {
+            key: [0xcd; 32],
+            words: "fame-cheap-unfold".into(),
+            relay_key: [0xab; 32],
+            relay_addresses: crate::address::AddressList::of_relay_url("http://relay.example:7700").unwrap(),
+        })
+        .to_text();
+        assert!(matches!(Code::parse(&invite), Ok(Code::Invite(InviteCode::Vault { .. }))), "a current invite: {invite}");
         let frame = UserResponse::PairAdvertising { code: SecretText::new(invite.clone()), expires_at: 7 };
         let printed = format!("{frame:?}");
-        assert!(!printed.contains("fame-cheap-unfold") && !printed.contains(&"01".repeat(32)), "{printed}");
+        assert!(!printed.contains("fame-cheap-unfold") && !printed.contains(&"ab".repeat(32)), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
         let wire = serde_json::to_string(&frame).unwrap();
         assert_eq!(wire, format!(r#"{{"PairAdvertising":{{"code":"{invite}","expires_at":7}}}}"#));
