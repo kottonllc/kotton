@@ -300,8 +300,10 @@ pub const PROVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// it), and answer the key the channel delivered, Montgomery form, having asked nothing. Where a
 /// key is held the channel closes on any other ([`TransportError::AnotherKey`]), so what is
 /// answered is the key held. Where none is held the answer is the key whatever completed the
-/// channel delivered: the caller takes it for what it is doing and keeps nothing, since two
-/// Ed25519 keys share one Montgomery form and an address is not where a key comes from.
+/// channel delivered: the caller records it nowhere as the relay's key, since two Ed25519 keys
+/// share one Montgomery form and an address is not where a key comes from. An operator request
+/// keeps its time under it, in memory only, until the clock has passed it
+/// (`crate::rendezvous::admission`).
 /// Every verb that names a relay proves it here (kotton-protocol, "A relay's key has one use,
 /// and a channel is not continued"): a relay signs nothing, so a channel is the one proof.
 pub async fn prove(relay_url: &str, held: Option<&[u8; 32]>) -> Result<PublicKey, TransportError> {
