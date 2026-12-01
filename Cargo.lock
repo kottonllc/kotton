@@ -3378,7 +3378,6 @@ dependencies = [
  "system-configuration 0.6.1",
  "thiserror 2.0.20",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite 0.21.0",
  "tracing",
  "url",

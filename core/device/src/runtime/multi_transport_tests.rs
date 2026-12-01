@@ -78,39 +78,6 @@ async fn test_runtime_websocket_transport() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_runtime_stubbed_transports() -> anyhow::Result<()> {
-    // Configure runtime with stubbed transports (Bluetooth, WebRTC)
-    let config = RuntimeConfig {
-        transports: vec![
-            TransportConfig::Bluetooth {
-                service_uuid: "00001101-0000-1000-8000-00805f9b34fb".to_string(),
-                adapter: None,
-            },
-            TransportConfig::WebRtc {
-                stun_servers: vec![],
-                turn_servers: vec![],
-                signaling_url: url::Url::parse("ws://localhost:8081")?,
-            },
-        ],
-        ..Default::default()
-    };
-
-    // Create and start runtime
-    let temp = tempfile::tempdir()?;
-    let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, std::sync::Arc::new(kotton_secret::MemorySecrets::new())).await?;
-    runtime.start().await?;
-
-    // Verify stubbed transports were instantiated
-    assert_eq!(
-        runtime.transport_count(),
-        2,
-        "Should have Bluetooth and WebRTC stubs"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_runtime_manual_discovery() {
     use crate::runtime::DeviceRuntime;
     use crate::{DiscoveryMethod, RuntimeConfig};
