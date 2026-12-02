@@ -414,6 +414,10 @@ pub async fn take_ack(
     // with — the one a channel's roster carries for them, signed by them.
     let note = super::messages::far_note(host, user_id, contact_did).await;
     kotton_crypto::delivery_ack::verify(ack, note.as_ref(), contact_did, &own, message_id, now_secs())?;
+    // Read under the entry's lock, which a try holds from asking after its
+    // entry until it writes it back: what is read here is what is taken out,
+    // and two signatures for one entry on two paths take it out once.
+    let held = filing::outbox_entry(user_id, message_id).await;
     // The one entry, read alone: a range is signed for as it lands, and
     // reading every entry here — every other range's bytes among them — made
     // each landing cost the whole stream.
@@ -428,7 +432,6 @@ pub async fn take_ack(
     // A range of a share is not a message the person sent: its signature takes
     // it out of the outbox, so the stream is not sent again from it, and is
     // not kept as a message signed for.
-    let held = filing::outbox_entry(user_id, &entry.id).await;
     if entry.part_of.is_some() {
         host.drop_outbox_entry(user_id, &entry.id)
             .await
@@ -450,11 +453,13 @@ pub async fn take_ack(
     drop(held);
     // A share signed for was filed whole, so nothing of its stream is owed:
     // a range still waiting is taken out with it, each under its own lock.
-    // Read once per message signed for, not once per range.
+    // Read once per message signed for, not once per range. When it cannot
+    // be read, the ranges stay; each is signed for, and taken out, on its
+    // next try, as a range of a share already filed.
     let entries = match host.outbox_entries(user_id).await {
         Ok(entries) => entries,
         Err(e) => {
-            tracing::info!(user_id, error = %e, "the outbox could not be read for a signed-for share's ranges");
+            tracing::warn!(user_id, error = %e, "the outbox could not be read for a signed-for share's ranges; they stay until their next try");
             Vec::new()
         }
     };
@@ -1016,6 +1021,15 @@ mod tests {
         /// Cards this person holds besides the one for the other person:
         /// somebody who can reach their door and is not the one they message.
         other_cards: Mutex<Vec<(String, [u8; 32])>>,
+        /// How many times every entry of the outbox was read at once
+        /// ([`MessageHost::outbox_entries`]); asking after one entry, or
+        /// reading it alone, is not counted.
+        outbox_reads: std::sync::atomic::AtomicUsize,
+        /// Whether reading every entry of the outbox at once fails, as a store
+        /// that cannot be listed does; one entry is still read alone.
+        fails_outbox_listing: AtomicBool,
+        /// For each entry read alone, whether its lock was held as it was read.
+        entry_reads_locked: Mutex<Vec<bool>>,
     }
 
     fn node(did: &'static str, seed: u8) -> Arc<Node> {
@@ -1047,6 +1061,9 @@ mod tests {
             keeper_at: Mutex::new(None),
             taken_elsewhere_at: Mutex::new(None),
             other_cards: Mutex::new(vec![]),
+            outbox_reads: std::sync::atomic::AtomicUsize::new(0),
+            fails_outbox_listing: AtomicBool::new(false),
+            entry_reads_locked: Mutex::new(vec![]),
         })
     }
 
@@ -1194,7 +1211,18 @@ mod tests {
             (contact_did == self.peer().did).then(|| self.peer().note())
         }
         async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<OutboxEntry>> {
+            self.outbox_reads.fetch_add(1, Ordering::SeqCst);
+            if self.fails_outbox_listing.load(Ordering::SeqCst) {
+                anyhow::bail!("the outbox cannot be listed");
+            }
             Ok(self.outbox.lock().unwrap().clone())
+        }
+        async fn outbox_holds(&self, _: &str, id: &str) -> anyhow::Result<bool> {
+            Ok(self.outbox.lock().unwrap().iter().any(|e| e.id == id))
+        }
+        async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
+            self.entry_reads_locked.lock().unwrap().push(filing::outbox_entry_is_held(user_id, id));
+            Ok(self.outbox.lock().unwrap().iter().find(|e| e.id == id).cloned())
         }
         async fn keep_outbox_entry(&self, _: &str, entry: &OutboxEntry) -> anyhow::Result<()> {
             let mut outbox = self.outbox.lock().unwrap();
@@ -2721,6 +2749,202 @@ mod tests {
         assert!(alice.outbox.lock().unwrap().is_empty(), "every range and the share signed for");
         let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
         assert_eq!(words(&readings), vec![("1", "delivered")]);
+    }
+
+    /// Alice's share of [`a_film`] carried by her vault while every device of
+    /// hers sleeps, as in the test above: it waits whole in her outbox, the
+    /// manifest and three ranges, and Bob's node, back, has kept every range,
+    /// filed the share and signed for each piece. What it returns is each
+    /// piece's signature, the ranges' first and the manifest's last, sealed to
+    /// Alice and not yet picked up.
+    async fn a_share_signed_for_while_she_sleeps(alice: &Node, film: &[u8]) -> Vec<SealedDm> {
+        let bob = alice.peer();
+        bob.awake.store(false, Ordering::SeqCst);
+        alice_shares(alice, "film.mov", film, "Films/film.mov").await;
+        bob.awake.store(true, Ordering::SeqCst);
+        let held = alice.outbox.lock().unwrap().clone();
+        assert_eq!(held.len(), 4, "the manifest and its three ranges wait");
+        let manifest = held.iter().find(|e| e.part_of.is_none()).unwrap().sealed.clone();
+        let mut signatures = Vec::new();
+        assert!(matches!(at_bobs_door(alice, manifest.clone()).await, ContactResponse::Delivered { stored: false, ack: None }));
+        for range in held.iter().filter(|e| e.part_of.is_some()) {
+            let ContactResponse::SignedSealed { stored: true, ack } = at_bobs_door(alice, range.sealed.clone()).await else {
+                panic!("a range not kept")
+            };
+            signatures.push(ack);
+        }
+        let ContactResponse::SignedSealed { ack, .. } = at_bobs_door(alice, manifest).await else { panic!("the manifest, once whole") };
+        signatures.push(ack);
+        assert_eq!(bob.filed(), 1, "the share is filed");
+        signatures
+    }
+
+    async fn picked_up(alice: &Node, ack: SealedDm) -> Result<bool, String> {
+        delivery::file_from_vault(alice, "u", &PendingDelivery { handle_did: String::new(), sealed: ack }).await
+    }
+
+    /// **A signature for a range reads no entry but its own, and the share's
+    /// reads every entry once.** Alice picks up Bob's four signatures: each of
+    /// a range reads only that range's entry; the manifest's reads every entry
+    /// once, to take out a range of the share still waiting. An entry holds
+    /// its sealed bytes, a range four MiB of them, so a signature that read
+    /// every entry to find its own made each range's landing cost the whole
+    /// stream.
+    ///
+    /// Red when a signature reads every entry to find its own, as until
+    /// 2026-11-30: one read for each range.
+    #[tokio::test]
+    async fn a_signature_for_a_range_reads_only_its_own_entry_and_the_shares_reads_every_entry_once() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        let mut signatures = a_share_signed_for_while_she_sleeps(&alice, &a_film(30)).await;
+        let manifest = signatures.pop().unwrap();
+        alice.outbox_reads.store(0, Ordering::SeqCst);
+        for ack in signatures {
+            assert_eq!(picked_up(&alice, ack).await, Ok(true));
+        }
+        assert_eq!(alice.outbox_reads.load(Ordering::SeqCst), 0, "a range's signature read every entry");
+        assert_eq!(alice.outbox.lock().unwrap().len(), 1, "every range taken out, the manifest waiting");
+        assert_eq!(picked_up(&alice, manifest).await, Ok(true));
+        assert_eq!(alice.outbox_reads.load(Ordering::SeqCst), 1, "the share's signature read every entry other than once");
+        assert!(alice.outbox.lock().unwrap().is_empty());
+    }
+
+    /// **A signature reads its entry under the entry's lock** — the lock a try
+    /// holds from asking after its entry until it writes it back — so what a
+    /// signature reads is what it takes out, and two signatures for one entry
+    /// on two paths take it out once.
+    ///
+    /// Red when the entry is read before its lock is taken, as until
+    /// 2026-12-02.
+    #[tokio::test]
+    async fn a_signature_reads_its_entry_under_the_entrys_lock() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        let signatures = a_share_signed_for_while_she_sleeps(&alice, &a_film(31)).await;
+        alice.entry_reads_locked.lock().unwrap().clear();
+        for ack in signatures {
+            assert_eq!(picked_up(&alice, ack).await, Ok(true));
+        }
+        let reads = alice.entry_reads_locked.lock().unwrap().clone();
+        assert_eq!(reads.len(), 4, "each signature read its own entry");
+        assert!(reads.iter().all(|locked| *locked), "an entry was read outside its lock: {reads:?}");
+        assert!(alice.outbox.lock().unwrap().is_empty());
+    }
+
+    /// **A share signed for while the outbox cannot be listed leaves its
+    /// ranges, says so at warn, and the ranges go on their next try.** The
+    /// manifest's signature takes the manifest out and keeps it signed for,
+    /// but which ranges are its cannot be read: they stay, and the log says
+    /// so at warn, naming nothing of the share. On the next pass each range
+    /// is answered at Bob's door as part of a share already filed, signed for,
+    /// and taken out.
+    ///
+    /// Red at the log when the line is said at info, as until 2026-12-02.
+    #[tokio::test]
+    async fn a_shares_ranges_left_when_the_outbox_cannot_be_listed_are_said_at_warn_and_go_on_their_next_try() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        let manifest = a_share_signed_for_while_she_sleeps(&alice, &a_film(32)).await.pop().unwrap();
+        alice.fails_outbox_listing.store(true, Ordering::SeqCst);
+        let logged = Logged::default();
+        let taken = {
+            let _guard = tracing::subscriber::set_default(logged.clone());
+            picked_up(&alice, manifest).await
+        };
+        assert_eq!(taken, Ok(true), "the share is signed for");
+        let left = alice.outbox.lock().unwrap().clone();
+        assert_eq!(left.len(), 3, "the share's three ranges stay");
+        assert!(left.iter().all(|e| e.part_of.is_some()));
+        let said = logged.said("the outbox could not be read for a signed-for share's ranges; they stay until their next try");
+        assert_eq!(said.len(), 1, "{:?}", logged.0.lock().unwrap());
+        let (level, fields) = &said[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert_eq!(fields, &["error", "message", "user_id"], "the line names nothing but the person and the error");
+
+        alice.fails_outbox_listing.store(false, Ordering::SeqCst);
+        assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 3);
+        assert!(alice.outbox.lock().unwrap().is_empty(), "a range stayed after its next try");
+        let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
+        assert_eq!(words(&readings), vec![("1", "delivered")]);
+    }
+
+    /// Every event logged while it is the default subscriber: its level, its
+    /// message, and the names of its fields.
+    #[derive(Clone, Default)]
+    #[allow(clippy::type_complexity)]
+    struct Logged(Arc<Mutex<Vec<(tracing::Level, String, Vec<String>)>>>);
+
+    impl Logged {
+        /// The level and the sorted field names of each event whose message
+        /// is `message`.
+        fn said(&self, message: &str) -> Vec<(tracing::Level, Vec<String>)> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, m, _)| m == message)
+                .map(|(level, _, fields)| {
+                    let mut fields = fields.clone();
+                    fields.sort();
+                    (*level, fields)
+                })
+                .collect()
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String, Vec<String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                    self.1.push(field.name().to_string());
+                }
+            }
+            let mut fields = Fields(String::new(), Vec::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((*event.metadata().level(), fields.0, fields.1));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// **A share's first send reads the whole outbox once, when the share is
+    /// signed for.** Alice shares a film with Bob, whose device is awake: the
+    /// manifest, three ranges, and the manifest again are handed, and each is
+    /// signed for as it lands. Each range's try asks only after its own entry,
+    /// the send reads its manifest alone before its last try, and each range's
+    /// signature reads only that range's entry; the one read of every entry is
+    /// the share's signature, taking out any range of it still waiting.
+    ///
+    /// Red when a try or a signature reads every entry to ask after its own,
+    /// or the send reads every entry to find its manifest, as until
+    /// 2026-11-30.
+    #[tokio::test]
+    async fn a_shares_first_send_reads_the_whole_outbox_once_when_it_is_signed_for() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        let film = a_film(33);
+        let answer = alice_shares(&alice, "film.mov", &film, "Films/film.mov").await;
+        let UserResponse::MessageSent { delivery, .. } = answer else { panic!("{answer:?}") };
+        assert_eq!(delivery, Some(Delivery::Delivered));
+        assert_eq!(alice.handed(), 5, "the manifest, three ranges, and the manifest again");
+        assert!(alice.outbox.lock().unwrap().is_empty());
+        assert_eq!(alice.outbox_reads.load(Ordering::SeqCst), 1, "every entry was read more than once in one send");
     }
 
     /// What a contact can make this node hold is bounded: a range is kept only

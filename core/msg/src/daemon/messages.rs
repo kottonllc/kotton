@@ -4082,6 +4082,9 @@ pub(crate) mod test_node {
         pub outbox_reads: std::sync::atomic::AtomicUsize,
         /// This person's stream shelf, by key.
         pub shelf: Mutex<Vec<(String, Vec<u8>)>>,
+        /// How many times the shelf was listed ([`MessageHost::stream_keys`]);
+        /// asking after one key is not counted.
+        pub shelf_listings: std::sync::atomic::AtomicUsize,
         /// Whether a door this node dials takes what it is handed, as a vault
         /// does — held, and signed for by nothing — rather than answering
         /// nothing. Off by default: nothing travels.
@@ -4133,6 +4136,7 @@ pub(crate) mod test_node {
                 outbox: Mutex::new(Vec::new()),
                 outbox_reads: std::sync::atomic::AtomicUsize::new(0),
                 shelf: Mutex::new(Vec::new()),
+                shelf_listings: std::sync::atomic::AtomicUsize::new(0),
                 takes: std::sync::atomic::AtomicBool::new(false),
                 fails_message_reads: std::sync::atomic::AtomicBool::new(false),
                 fails_roster_reads: std::sync::atomic::AtomicBool::new(false),
@@ -4336,7 +4340,11 @@ pub(crate) mod test_node {
             Ok(())
         }
         async fn stream_keys(&self, _: &str) -> Result<Vec<String>, String> {
+            self.shelf_listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.shelf.lock().unwrap().iter().map(|(k, _)| k.clone()).collect())
+        }
+        async fn stream_holds(&self, _: &str, key: &str) -> Result<bool, String> {
+            Ok(self.shelf.lock().unwrap().iter().any(|(k, _)| k == key))
         }
         async fn stream_read(&self, _: &str, key: &str) -> Result<Vec<u8>, String> {
             self.shelf.lock().unwrap().iter().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| format!("no {key}"))
@@ -5089,6 +5097,47 @@ mod tests_channel_share {
             assert_eq!((kept[0]["channel_did"].as_str(), kept[0]["type"].as_str()), (Some(CHANNEL), Some("share")));
             assert!(node.shelf.lock().unwrap().is_empty(), "{did}: the stream was left on the shelf");
         }
+    }
+
+    /// **A range's landing asks after its own keys and never lists the
+    /// shelf.** Sam's share of six MiB reaches Avery's door: its manifest waits
+    /// on her shelf, then its first range is kept there, which asks whether
+    /// the share was refused, whether its manifest waits and whether this
+    /// range is kept already — each of one key — and judges the stream not yet
+    /// whole by asking after each range's key. The last range is kept, and the
+    /// stream judged whole, the same way. What is on a shelf is four MiB
+    /// ranges, and a listing of a blinded store reads each to learn its name,
+    /// so a landing that listed the shelf made each stream cost its ranges
+    /// squared. The shelf is still listed to let a filed stream go.
+    ///
+    /// Red when keeping a range, or judging a stream whole, takes every key on
+    /// the shelf to ask after a few, as until 2026-11-30: two listings for the
+    /// first range.
+    #[tokio::test]
+    async fn keeping_a_range_and_judging_a_stream_whole_ask_after_their_own_keys_and_never_list_the_shelf() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let household = Household::new();
+        let (sam, avery) = (household.node(SAM), household.node(AVERY));
+        let photo = a_photo(SIX_MIB);
+        sam_shares(&sam, &photo).await;
+        let (manifest, ranges) = outbox_to(&sam, AVERY);
+        assert_eq!(ranges.len(), 2);
+        let waiting = at_the_door(&avery, manifest).await;
+        assert!(matches!(waiting, ContactResponse::Delivered { stored: false, ack: None }), "{waiting:?}");
+
+        avery.shelf_listings.store(0, SeqCst);
+        let kept = at_the_door(&avery, ranges[0].clone()).await;
+        assert!(matches!(kept, ContactResponse::Delivered { stored: true, ack: Some(_) }), "{kept:?}");
+        assert_eq!(avery.shelf_listings.load(SeqCst), 0, "keeping a range, or judging its stream whole, listed the shelf");
+
+        // The last range, kept and judged whole as the door does, short of filing.
+        let inner = opened(&ranges[1], AVERY);
+        let (range, copy) = (inner.range.unwrap(), inner.channel.unwrap());
+        let nonce: [u8; 12] = B64.decode(&copy.nonce).unwrap().try_into().unwrap();
+        let bytes = channel_decrypt(&copy.body, &nonce, &household.e4).unwrap();
+        assert_eq!(crate::daemon::stream::keep_range(&avery, "u", SAM, &range, &bytes, Some(CHANNEL)).await, Ok(true));
+        assert!(crate::daemon::stream::whole_and_waiting(&avery, "u", SAM, &range).await.is_some(), "the stream is whole");
+        assert_eq!(avery.shelf_listings.load(SeqCst), 0, "keeping the last range, or judging its stream whole, listed the shelf");
     }
 
     /// **A pass over a streamed share reads the whole outbox once, however

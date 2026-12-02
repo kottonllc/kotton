@@ -558,7 +558,7 @@ impl UserStore {
     /// as a file is: it is the same `local` mount. What differs is who can name
     /// it. Every person-facing verb above resolves beneath
     /// [`PERSON_TREE_ROOT`], so no path a person types or an app is granted
-    /// reaches a key these four verbs address; only the daemon's own domain
+    /// reaches a key these verbs address; only the daemon's own domain
     /// code calls them (`MemberStore` in `kotton-peer`, `ReadMarkStore` in
     /// `kuserd`).
     ///
