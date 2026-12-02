@@ -184,12 +184,12 @@ const KEYS: &str = "relay-admission";
 /// before the next set is said there (`kotton_net::rendezvous::OwedReads`):
 /// each relay by its key, 64 hex, and nothing else — no address, no rule, no
 /// time and no count. **It is in no root**, sealed beside the relay's keys as
-/// they are. Written before every set is said to that relay, so a daemon that
-/// stops while the set is in the air leaves it; **cleared** when the relay
-/// answers that set, or a read said on its own there is answered with the
-/// rule, and when the
-/// relay's credential is forgotten ([`drop_credential`]). Every write to it is
-/// one read-then-write under [`OWED_WRITES`].
+/// they are. Written before anything is said for a set to that relay, so a
+/// daemon that stops while the set is in the air leaves it; **cleared** by
+/// every end of that set but no answer (a channel never completed included),
+/// by the rule answered to a read said on its own there, and when the relay's
+/// credential is forgotten ([`drop_credential`]). Every write to it is one
+/// read-then-write under [`OWED_WRITES`].
 const READS_OWED: &str = "relay-reads-owed";
 
 /// Held across every read-then-write of [`READS_OWED`], which is written from
@@ -5301,8 +5301,10 @@ mod tests {
             keep_credentials(&store, &[a_relay("gate", &url, id)]).unwrap();
             let said = speak(&runtime, &users, &RecordStores::new(), "lee", "gate", set_rule()).await;
             assert!(matches!(said, UserResponse::RelayRule { rule: AdmissionRule::Anyone }), "{said:?}");
-            let kinds: Vec<bool> = asks.lock().unwrap().iter().map(|s| matches!(s, OperatorSays::Set { .. })).collect();
-            assert_eq!(kinds, [false, true], "relay rule after a restart was not said after a read");
+            assert!(
+                matches!(asks.lock().unwrap().as_slice(), [OperatorSays::Read, OperatorSays::Set { .. }]),
+                "relay rule after a restart was not said as a read, then the set"
+            );
             assert!(reads_owed(&store).unwrap().is_empty(), "the mark stands after the relay answered");
         });
     }
@@ -5334,7 +5336,8 @@ mod tests {
         std::fs::write(dir.join(format!("{READS_OWED}.sealed")), b"not sealed under these keys").unwrap();
     }
 
-    /// **A record of reads owed that does not open owes a read and keeps no mark.**
+    /// **A record of reads owed that does not open owes a read and keeps no mark**, and a set
+    /// over it ends in its refusal with nothing said to the relay.
     #[tokio::test]
     async fn a_record_of_reads_owed_that_does_not_open_owes_a_read_and_keeps_no_mark() {
         use kotton_net::rendezvous::OwedReads as _;
@@ -5342,10 +5345,18 @@ mod tests {
         let users = UserRegistry::new();
         users.insert("lee".into(), Arc::new(a_store(&temp)));
         spoil_reads_owed(&temp);
-        let id = [0x76; 32];
-        let spoiled = KeptReadsOwed { users, user_id: "lee".into(), began: std::time::Instant::now() };
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[0x76; 32]);
+        let id = relay.verifying_key().to_bytes();
+        let long_ago = std::time::Instant::now().checked_sub(kotton_net::rendezvous::OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+        let spoiled = KeptReadsOwed { users, user_id: "lee".into(), began: long_ago };
         assert!(spoiled.owed(&id), "a record that does not open is said to owe no read");
         assert!(!spoiled.owe(&id), "a mark was said kept in a record that does not open");
+        let (url, asks, _) = a_relay_at_loopback(&relay, true).await;
+        let set = OperatorSays::Set { rule: AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let operator = ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]);
+        let got = kotton_net::rendezvous::say_as_operator(&url, &id, &operator, &set, Arc::new(spoiled)).await;
+        assert!(matches!(got, Err(kotton_net::rendezvous::RendezvousError::NotRecorded)), "{got:?}");
+        assert!(asks.lock().unwrap().is_empty(), "the relay was said something over a record that does not open");
     }
 
     /// **A forget whose record of reads owed does not open writes nothing.** Everything is read

@@ -29,7 +29,8 @@
 //! marked, by the relay's key and nothing else, before anything is said for a set, so a process
 //! that ends while a set is in the air leaves the mark behind it; a set whose mark cannot be kept
 //! is not said, and no read is said for it ([`RendezvousError::NotRecorded`]). The mark is cleared
-//! by any answer to the set but its absence, and by the rule answered to a read said on its own.
+//! by every end of the set but no answer (a channel never completed included), and by the rule
+//! answered to a read said on its own.
 //! A device holds it in its person's own store, and a caller with none in this process's memory
 //! ([`HeldInProcess`]).
 //!
