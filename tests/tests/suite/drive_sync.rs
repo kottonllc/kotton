@@ -870,6 +870,73 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
     assert_eq!(personal_tree(&b, &a_id.pubkey_hex).await, again, "B does not follow personal back to A");
 }
 
+/// **A pass that did not read every vault's listing does not say it
+/// followed** (*a drive is where things live*: every device follows a move at
+/// its next pass, and a pass that could not follow says so).
+///
+/// Alice's devices A and B sync with `personal` at vault A. A moves it to vault
+/// B, and then vault B stops: it answers no device. B's next pass reads vault
+/// A's listing, which no longer names `personal`, and cannot read vault B's, so
+/// B records no copy of it and has not learned where it lives: its pass syncs
+/// nothing and ends Failed, saying it did not follow because a vault did not
+/// answer, and naming no vault. A, whose record names the copy at the vault
+/// that stopped, syncs no copy at a vault whose listing it did not read and
+/// says the same. Neither pass ends Complete with nothing synced. No sleep:
+/// each step waits on the pass it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_that_could_not_read_where_personal_moved_is_not_complete() {
+    use kotton_wire::ipc::FIRST_DRIVE_NAME;
+    const NOT_FOLLOWED: &str =
+        "the pass did not follow where 'personal' lives: a vault did not answer, so nothing was synced with it";
+    init_crypto();
+    let vault_a = spawn_vault("vault A").await;
+    let vault_b = spawn_vault("vault B").await;
+    let a = spawn_device("device A").await;
+    let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+    client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
+    let (client_a, a_id) = enrol_vault_from(client_a, "device-a", &vault_a, USER, "vault").await;
+    let (client_a, b_id) = enrol_vault_from(client_a, "device-a", &vault_b, USER, "vault-2").await;
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+
+    // Both devices sync with personal at vault A.
+    client_a.write_file(USER, "before.txt", b"written before the move").await.expect("write on A");
+    synced(&mut client_a, "A").await;
+    synced(&mut client_b, "B").await;
+    let at_a = personal_tree(&b, &a_id.pubkey_hex).await;
+    assert_eq!(personal_tree(&a, &a_id.pubkey_hex).await, at_a, "B syncs with another personal than A's");
+
+    // A moves it to vault B, and vault B stops answering.
+    let moved = client_a.drive_move(USER, FIRST_DRIVE_NAME, "vault-2", None).await.expect("drive move personal");
+    assert_eq!(moved.drives[0].vault_key, b_id.pubkey_hex, "{moved:?}");
+    vault_b.stop().await;
+
+    // B read vault A's listing, which no longer names personal, and could not
+    // read vault B's: its pass was for personal, and ends Failed.
+    let not_followed = |who: &str, said: std::io::Error| {
+        let said = said.to_string();
+        assert_eq!(said, NOT_FOLLOWED, "{who}'s pass did not say it did not follow");
+        for named in [&a_id.pubkey_hex, &b_id.pubkey_hex] {
+            assert!(!said.contains(named.as_str()), "{who}'s pass names a vault: {said}");
+        }
+        assert!(!said.contains("vault-2") && !said.contains("127.0.0.1"), "{who}'s pass names a vault: {said}");
+    };
+    let (job, drives) = client_b.sync_drives(USER).await.expect("B's sync");
+    assert_eq!(drives, 1, "B's pass is not for personal");
+    let said = client_b.sync_await(USER, job, 120).await.expect_err("B's pass says it followed personal");
+    not_followed("B", said);
+
+    // A records personal at vault B, whose listing it could not read: it syncs
+    // no copy there, and says the same.
+    let (job, drives) = client_a.sync_drives(USER).await.expect("A's sync");
+    assert_eq!(drives, 1, "A's pass is not for personal");
+    let said = client_a.sync_await(USER, job, 120).await.expect_err("A's pass says it followed personal");
+    not_followed("A", said);
+    drop(vault_a);
+}
+
 /// **A fresh install's first enrolment makes `personal`, and a vault enrolled
 /// after it receives nothing** (RFC 0002; kotton #124, done-when 1, 3 and 5).
 ///
