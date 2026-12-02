@@ -26,7 +26,12 @@
 //! by the relay's credential (`kotton_net::rendezvous::say_as_operator`), and
 //! answered in that channel: the relay's own word, not admitted included. A
 //! credential that holds no key for its relay says nothing to it as its
-//! operator. Setting it is
+//! operator. Before every set is said, the relay is marked as owed a read of
+//! its rule, by its key alone, in a sealed object of its own beside the relay's
+//! keys ([`READS_OWED`]); so a set said by a daemon that stopped before the
+//! answer came is preceded by a read once the daemon is started again, and a
+//! daemon just started says nothing to any relay as its operator for ten
+//! seconds (`kotton_net::rendezvous::OwedReads`). Setting it is
 //! three steps, in this order, so no rule is narrowed before the operator's own
 //! machines hold a key it reads: the relay's three admission keys — *mine* and
 //! *invited*, which let their holder stand and open, and the key that opens,
@@ -174,6 +179,91 @@ const MINTED: &str = "operators-minted";
 
 /// The private object that keeps each relay's three admission keys.
 const KEYS: &str = "relay-admission";
+
+/// The private object that keeps which relays a read of the rule is owed at
+/// before the next set is said there (`kotton_net::rendezvous::OwedReads`):
+/// each relay by its key, 64 hex, and nothing else — no address, no rule, no
+/// time and no count. **It is in no root**, sealed beside the relay's keys as
+/// they are. Written before anything is said for a set to that relay, so a
+/// daemon that stops while the set is in the air leaves it; **cleared** by
+/// every end of that set but no answer (a channel never completed included),
+/// by the rule answered to a read said on its own there, and when the relay's
+/// credential is forgotten ([`drop_credential`]). Every write to it is one
+/// read-then-write under [`OWED_WRITES`].
+const READS_OWED: &str = "relay-reads-owed";
+
+/// Held across every read-then-write of [`READS_OWED`], which is written from
+/// the task that speaks to a relay as well as by `forget`.
+static OWED_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Every relay, by its key, this person owes a read of its rule at.
+fn reads_owed(store: &UserStore) -> anyhow::Result<Vec<String>> {
+    match kotton_store::runtime::private::read(store, READS_OWED)? {
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Mark a read owed at `relay`, or clear the mark, in one read-then-write. A
+/// record that already says so is not written.
+fn mark_read_owed(store: &UserStore, relay: &RelayId, owed: bool) -> anyhow::Result<()> {
+    let _one = OWED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let key = hex::encode(relay);
+    let mut all = reads_owed(store)?;
+    if all.contains(&key) == owed {
+        return Ok(());
+    }
+    all.retain(|k| *k != key);
+    if owed {
+        all.push(key);
+    }
+    kotton_store::runtime::private::write(store, READS_OWED, &serde_json::to_vec(&all)?)
+}
+
+/// The reads a person owes at the relays they operate, kept in their own store
+/// ([`READS_OWED`]) for `kotton_net::rendezvous::say_as_operator`, which calls
+/// it from a task of its own: so it holds the registry and finds the store by
+/// the person when it is called. `began` is when this daemon began.
+struct KeptReadsOwed {
+    users: UserRegistry,
+    user_id: String,
+    began: std::time::Instant,
+}
+
+impl kotton_net::rendezvous::OwedReads for KeptReadsOwed {
+    fn owed(&self, relay: &[u8; 32]) -> bool {
+        // Not open, or not read: owed, and the read is said.
+        match self.users.get(&self.user_id).map(|store| reads_owed(&store)) {
+            Some(Ok(all)) => all.contains(&hex::encode(relay)),
+            None | Some(Err(_)) => true,
+        }
+    }
+
+    fn owe(&self, relay: &[u8; 32]) -> bool {
+        self.users.get(&self.user_id).is_some_and(|store| mark_read_owed(&store, relay, true).is_ok())
+    }
+
+    fn answered(&self, relay: &[u8; 32]) {
+        // A person not loaded here is not written to, and what is kept for them is not known.
+        let cleared = self.users.get(&self.user_id).map(|store| mark_read_owed(&store, relay, false));
+        if let Some(Err(_)) = cleared {
+            tracing::warn!("a relay answered as its operator, and the mark that a read is owed there stands: the next set there reads first");
+        }
+    }
+
+    fn began(&self) -> std::time::Instant {
+        self.began
+    }
+}
+
+/// The reads `store`'s person owes, for `say_as_operator`.
+fn owed_reads(users: &UserRegistry, store: &UserStore) -> Arc<dyn kotton_net::rendezvous::OwedReads> {
+    Arc::new(KeptReadsOwed {
+        users: users.clone(),
+        user_id: store.user_id().to_string(),
+        began: kotton_net::rendezvous::this_process_began(),
+    })
+}
 
 /// The private object that keeps the *invited* key of each relay this person
 /// stood this device at from a relay's invite, by the relay's key. Theirs, not an operator's: it is never offered on.
@@ -881,9 +971,11 @@ trait Wire: Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<UserResponse>> + Send;
     /// Say `says` to the relay at `url`, signed by `key`, in a channel completed
     /// under `relay`, the key the credential holds for it
-    /// (`kotton_net::rendezvous::say_as_operator`).
+    /// (`kotton_net::rendezvous::say_as_operator`), with the reads `store`'s
+    /// person owes ([`READS_OWED`]).
     fn relay(
         &self,
+        store: &UserStore,
         url: &str,
         relay: &[u8; 32],
         key: &ed25519_dalek::SigningKey,
@@ -891,8 +983,8 @@ trait Wire: Sync {
     ) -> impl std::future::Future<Output = Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>> + Send;
 }
 
-/// The wire itself, from this device.
-struct Live<'a>(&'a DeviceRuntime);
+/// The wire itself, from this device, for the people in its registry.
+struct Live<'a>(&'a DeviceRuntime, &'a UserRegistry);
 
 impl Wire for Live<'_> {
     fn runtime(&self) -> &DeviceRuntime {
@@ -917,12 +1009,13 @@ impl Wire for Live<'_> {
 
     async fn relay(
         &self,
+        store: &UserStore,
         url: &str,
         relay: &[u8; 32],
         key: &ed25519_dalek::SigningKey,
         says: &OperatorSays,
     ) -> Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
-        kotton_net::rendezvous::say_as_operator(url, relay, key, says).await
+        kotton_net::rendezvous::say_as_operator(url, relay, key, says, owed_reads(self.1, store)).await
     }
 }
 
@@ -1323,14 +1416,14 @@ enum Asked {
 /// operator's read. Each step is bounded ([`WITHIN`]); a step that is not
 /// answered is not taken as an answer, and what each answer is, is
 /// [`relay_said`]'s and [`vault_said`]'s to say.
-async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential: &OperatorCredential) -> Asked {
+async fn ask_as_operator(runtime: &DeviceRuntime, users: &UserRegistry, store: &UserStore, credential: &OperatorCredential) -> Asked {
     match &credential.operates {
         Operates::Relay { url, key, .. } => {
             // A device that holds no key for a relay says nothing to it as its operator.
             let Some(key) = key else { return Asked::Silent };
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, key, &credential.key, &OperatorSays::Read),
+                kotton_net::rendezvous::say_as_operator(url, key, &credential.key, &OperatorSays::Read, owed_reads(users, store)),
             )
             .await;
             relay_said(said.ok())
@@ -1370,7 +1463,7 @@ fn relay_said(said: Option<Result<OperatorAnswer, kotton_net::rendezvous::Rendez
         Some(Ok(_)) => Asked::Unsure("the relay answered the read as a set is answered, and not with the rule".into()),
         Some(Err(RendezvousError::NotAdmitted)) => Asked::NotAdmitted,
         Some(Err(RendezvousError::NotTheRelay(_))) => Asked::Silent,
-        Some(Err(e @ RendezvousError::NoAnswer { .. })) => Asked::Unsure(format!("{e}")),
+        Some(Err(e @ (RendezvousError::NoAnswer { .. } | RendezvousError::NotRecorded))) => Asked::Unsure(format!("{e}")),
         None => Asked::Unsure(format!("no answer as its operator within {}s", WITHIN.as_secs())),
     }
 }
@@ -1426,7 +1519,7 @@ pub(crate) async fn forget(runtime: &DeviceRuntime, users: &UserRegistry, user_i
     };
     let key = hex::encode(credential.key.verifying_key().to_bytes());
     let revoke = revoke_at(service, &key);
-    let (answered, not_admitted) = match ask_as_operator(runtime, &store, &credential).await {
+    let (answered, not_admitted) = match ask_as_operator(runtime, users, &store, &credential).await {
         Asked::Stands => {
             return refused(forget_refused_running(word, name, &revoke))
         }
@@ -1490,6 +1583,9 @@ fn drop_credential(runtime: &DeviceRuntime, store: &UserStore, credential: &Oper
     let told = vault.map(|_| stands(store)).transpose()?;
     let drops = waiting_drops(store)?;
     let ended = relay.map(|_| ended_unrotated(store)).transpose()?;
+    // Read here with the rest, so a record that does not open is refused before
+    // anything is written; cleared below by its own locked read-then-write.
+    relay.map(|_| reads_owed(store)).transpose()?;
 
     // The drops waiting at a vault forgotten go with it; a relay forgotten
     // is owed nothing by any drop, and a drop left owed nothing is cleared.
@@ -1515,6 +1611,8 @@ fn drop_credential(runtime: &DeviceRuntime, store: &UserStore, credential: &Oper
     if let (Some(id), Some(mut all)) = (relay, keys) {
         all.retain(|k| k.relay() != Some(id));
         keep_keys(store, &all)?;
+        // Nothing here speaks to it as its operator again: no read is owed there.
+        mark_read_owed(store, &id, false)?;
     }
     if let (Some(v), Some(mut all)) = (vault, told) {
         all.retain(|s| s.vault != hex::encode(v));
@@ -1875,7 +1973,7 @@ async fn enrol_one(
         Ok(c) => c,
         Err(e) => return refused_with(format!("{e:#}")),
     };
-    if let Err(not) = held_to_the_line(runtime, &credential, &line, chosen.is_some()).await {
+    if let Err(not) = held_to_the_line(runtime, owed_reads(users, store), &credential, &line, chosen.is_some()).await {
         return readout(true, not.reached, not.matched_not.then_some(false), LineCame::Refused { why: not.why });
     }
     let service = credential.service();
@@ -1943,6 +2041,7 @@ struct NotHeld {
 /// been sent but the dial and that read.
 async fn held_to_the_line(
     runtime: &DeviceRuntime,
+    owed: Arc<dyn kotton_net::rendezvous::OwedReads>,
     credential: &OperatorCredential,
     line: &kotton_wire::line::InstanceLine,
     chosen: bool,
@@ -1966,7 +2065,7 @@ async fn held_to_the_line(
             // makes, and nothing set.
             let said = tokio::time::timeout(
                 WITHIN,
-                kotton_net::rendezvous::say_as_operator(url, &line.key, &credential.key, &OperatorSays::Read),
+                kotton_net::rendezvous::say_as_operator(url, &line.key, &credential.key, &OperatorSays::Read, owed),
             )
             .await;
             held_at_the_relays_door(credential, line, chosen, said.ok())
@@ -2376,7 +2475,7 @@ pub(crate) async fn after_kept(
     credential: &OperatorCredential,
     pending: bool,
 ) -> Result<(), Unstood> {
-    let net = Live(runtime);
+    let net = Live(runtime, users);
     match credential.service() {
         OperatedService::Vault => stand_as_told(&net, store, credential).await?,
         // A relay newly operated is where every vault this desktop has told
@@ -2867,7 +2966,7 @@ pub(crate) async fn speak(
     name: &str,
     verb: OperatorVerb,
 ) -> UserResponse {
-    speak_by(&Live(runtime), users, record_stores, user_id, name, verb).await
+    speak_by(&Live(runtime, users), users, record_stores, user_id, name, verb).await
 }
 
 /// [`speak`], over `net`.
@@ -2937,7 +3036,7 @@ async fn speak_by(
             }
             OperatorVerb::RelayInvite => relay_invite(net, &store, &credential).await,
             OperatorVerb::RotateInvited => rotate_invited(net, users, record_stores, &store, &credential).await,
-            _ => read_rule(net, &credential).await,
+            _ => read_rule(net, &store, &credential).await,
         };
     }
     // Every verb said to a vault is followed by a look at the drops that wait
@@ -3303,7 +3402,7 @@ async fn rotate(
             }
             continue;
         };
-        let rule = match read_rule(net, relay).await {
+        let rule = match read_rule(net, store, relay).await {
             UserResponse::RelayRule { rule } => rule,
             other => {
                 rule_not_read_to_rotate(&relay.name, &other);
@@ -3358,7 +3457,7 @@ pub(crate) async fn look_on_the_pass(
     record_stores: &RecordStores,
     store: &UserStore,
 ) -> bool {
-    look_at_every_vault(&Live(runtime), users, record_stores, store).await
+    look_at_every_vault(&Live(runtime, users), users, record_stores, store).await
 }
 
 async fn look_at_every_vault(net: &impl Wire, users: &UserRegistry, record_stores: &RecordStores, store: &UserStore) -> bool {
@@ -3523,6 +3622,7 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
         )),
         Err(RendezvousError::NoAnswer { set: false }) => refused(format!("the relay '{name}' did not answer")),
         Err(e @ RendezvousError::NotTheRelay(_)) => refused(format!("the relay '{name}' could not be reached: {e}")),
+        Err(e @ RendezvousError::NotRecorded) => refused(format!("the relay '{name}' was not set: {e}")),
     }
 }
 
@@ -3583,7 +3683,7 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
         Ok(addresses) => addresses,
         Err(why) => return refused(format!("the relay '{name}' is held at an address that is none of a relay's: {why}")),
     };
-    match read_rule(net, credential).await {
+    match read_rule(net, store, credential).await {
         UserResponse::RelayRule { rule: AdmissionRule::OnlyMyDevices } => refused(relay_admits_only_the_operators(name)),
         UserResponse::RelayRule { .. } => UserResponse::RelayInvite {
             invite: SecretText::new(
@@ -3679,7 +3779,7 @@ async fn rotate_invited(
         };
         owed.extend(found_gone(net, store, &kept, &unminted).await);
     }
-    let rule = match read_rule(net, credential).await {
+    let rule = match read_rule(net, store, credential).await {
         UserResponse::RelayRule { rule } => rule,
         other => return other,
     };
@@ -3735,7 +3835,7 @@ async fn finish_begun(
             ))
         }
     };
-    let rule = match read_rule(net, credential).await {
+    let rule = match read_rule(net, store, credential).await {
         UserResponse::RelayRule { rule } => rule,
         other => return other,
     };
@@ -3803,14 +3903,14 @@ async fn found_gone(
 /// Ask the relay a relay's credential names which rule it holds, in a channel
 /// completed under the key the credential holds for it. A credential that holds
 /// none says nothing to the relay, and names the act that mends it.
-async fn read_rule(net: &impl Wire, credential: &OperatorCredential) -> UserResponse {
+async fn read_rule(net: &impl Wire, store: &UserStore, credential: &OperatorCredential) -> UserResponse {
     let Operates::Relay { url, key, .. } = &credential.operates else {
         return refused(format!("'{}' is a vault's credential, and a rule is the relay's", credential.name));
     };
     let Some(key) = key else {
         return refused(relay_showed_no_key_for_a_rule(&credential.name, url));
     };
-    let said = tokio::time::timeout(WITHIN, net.relay(url, key, &credential.key, &OperatorSays::Read))
+    let said = tokio::time::timeout(WITHIN, net.relay(store, url, key, &credential.key, &OperatorSays::Read))
         .await
         .unwrap_or(Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: false }));
     rule_answer(said, &credential.name, &credential.key)
@@ -3971,7 +4071,7 @@ async fn set_rule_minting(
         return refused(format!("the relay '{name}'s keys kept here do not read, so nothing was said to it"));
     };
     let set = OperatorSays::Set { rule, mine: Some(mine), invited: Some(invited), opens: Some(opens) };
-    let Ok(said) = tokio::time::timeout(WITHIN, net.relay(&relay, &id, &credential.key, &set)).await else {
+    let Ok(said) = tokio::time::timeout(WITHIN, net.relay(store, &relay, &id, &credential.key, &set)).await else {
         return refused(set_not_answered_within(name));
     };
     let answer = rule_answer(said, name, &credential.key);
@@ -4329,7 +4429,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = a_store(&temp);
         let runtime = a_runtime(&temp).await;
-        let message = refusal(stand(&Live(&runtime), &store, &a_vault("kotton")).await);
+        let message = refusal(stand(&Live(&runtime, &UserRegistry::new()), &store, &a_vault("kotton")).await);
         assert!(message.contains("operates no relay to tell the vault 'kotton' of"), "{message}");
         assert!(message.contains("`enrol <the relay's line>`"), "{message}");
     }
@@ -4356,13 +4456,13 @@ mod tests {
         };
         keep_stands(&store, std::slice::from_ref(&before)).unwrap();
 
-        let why = stand_as_told(&Live(&runtime), &store, &vault).await.expect_err("a rebuilt relay is not a telling");
+        let why = stand_as_told(&Live(&runtime, &UserRegistry::new()), &store, &vault).await.expect_err("a rebuilt relay is not a telling");
         assert_eq!(why.why, UnstoodWhy::Moved, "{why}");
         assert_eq!(
             why.relays,
             vec![UnstoodRelay { hint: format!("{U}/"), state: UnstoodRelayState::Moved, name: Some("gate".into()) }]
         );
-        let message = refusal(stand(&Live(&runtime), &store, &vault).await);
+        let message = refusal(stand(&Live(&runtime, &UserRegistry::new()), &store, &vault).await);
         assert!(message.contains("`vault move kotton gate`"), "the move, by the held relay's name: {message}");
         assert!(message.contains("to stand the vault 'kotton' there"), "{message}");
         assert!(message.contains("*Move…*"), "{message}");
@@ -4372,7 +4472,7 @@ mod tests {
         // The same relay somewhere else is not a move: it is a relay no longer
         // held, and holding it again is the act.
         keep_credentials(&store, &[vault.clone(), a_relay("gate", "http://198.51.100.4:7700", [5u8; 32])]).unwrap();
-        let why = stand_as_told(&Live(&runtime), &store, &vault).await.expect_err("no relay the vault was told of is held");
+        let why = stand_as_told(&Live(&runtime, &UserRegistry::new()), &store, &vault).await.expect_err("no relay the vault was told of is held");
         assert_eq!(why.why, UnstoodWhy::RelaysNotHeld, "{why}");
     }
 
@@ -4391,7 +4491,7 @@ mod tests {
         keep_credentials(&store, &[vault.clone(), a_relay("gate", U, [5u8; 32])]).unwrap();
         let told = vec![Stood { key: hex::encode([4u8; 32]), hint: format!(" {U} ") }];
         keep_stands(&store, &[StandsAt { vault: hex::encode([2u8; 32]), relays: told, told_at: 1 }]).unwrap();
-        let why = stand_as_told(&Live(&runtime), &store, &vault).await.expect_err("a rebuilt relay is not a telling");
+        let why = stand_as_told(&Live(&runtime, &UserRegistry::new()), &store, &vault).await.expect_err("a rebuilt relay is not a telling");
         assert_eq!(why.why, UnstoodWhy::Moved, "{why}");
     }
 
@@ -4414,7 +4514,7 @@ mod tests {
             Stood { key: hex::encode([6u8; 32]), hint: GONE.into() },
         ];
         keep_stands(&store, &[StandsAt { vault: hex::encode([2u8; 32]), relays: told, told_at: 1 }]).unwrap();
-        let why = stand_as_told(&Live(&runtime), &store, &vault).await.expect_err("no relay the vault was told of is held");
+        let why = stand_as_told(&Live(&runtime, &UserRegistry::new()), &store, &vault).await.expect_err("no relay the vault was told of is held");
         assert_eq!(why.why, UnstoodWhy::RelaysNotHeld, "{why}");
         let act = why.remedy("kotton");
         assert!(act.starts_with("hold that relay again"), "the act that works now leads: {act}");
@@ -4480,7 +4580,7 @@ mod tests {
         let runtime = a_runtime(&temp).await;
         let vault = a_vault("kotton");
         keep_credentials(&store, &[vault.clone(), a_relay("gate", A, [4u8; 32]), a_relay("attic", B, [5u8; 32])]).unwrap();
-        let why = stand_as_told(&Live(&runtime), &store, &vault).await.expect_err("two relays is a question, not a telling");
+        let why = stand_as_told(&Live(&runtime, &UserRegistry::new()), &store, &vault).await.expect_err("two relays is a question, not a telling");
         assert_eq!(why.why, UnstoodWhy::Several, "{why}");
         assert_eq!(
             why.relays,
@@ -4490,7 +4590,7 @@ mod tests {
             ]
         );
         assert!(stands(&store).unwrap().is_empty(), "nothing was told");
-        let message = refusal(stand(&Live(&runtime), &store, &vault).await);
+        let message = refusal(stand(&Live(&runtime, &UserRegistry::new()), &store, &vault).await);
         assert!(message.contains("`vault move kotton <relay>` with one of: gate, attic"), "{message}");
     }
 
@@ -4510,9 +4610,9 @@ mod tests {
             operates: Operates::Relay { url: "http://192.0.2.1:7700".into(), key: None, rule: None },
         };
         keep_credentials(&store, &[vault.clone(), keyless]).unwrap();
-        let message = refusal(move_to(&Live(&runtime), &store, &vault, "gate").await);
+        let message = refusal(move_to(&Live(&runtime, &UserRegistry::new()), &store, &vault, "gate").await);
         assert!(message.contains("runs no relay called 'gate'"), "{message}");
-        let message = refusal(move_to(&Live(&runtime), &store, &vault, "old").await);
+        let message = refusal(move_to(&Live(&runtime, &UserRegistry::new()), &store, &vault, "old").await);
         assert!(message.contains("showed no key"), "{message}");
         assert!(stands(&store).unwrap().is_empty(), "nothing was told");
     }
@@ -5034,6 +5134,269 @@ mod tests {
         let said = serde_json::to_string(&held_of(&users, "lee", OperatedService::Relay)).unwrap();
         assert!(!said.contains("203.0.113.9") && !said.contains(&hex::encode([5u8; 32])), "more than a name: {said}");
         assert!(matches!(held_of(&users, "sam", OperatedService::Vault), UserResponse::Error { .. }), "no runtime, nothing read");
+    }
+
+    /// A relay at a loopback address, under the Ed25519 key `relay`, that completes its channel
+    /// and reads one ask in each: answered with the rule where `answers`, closed without an
+    /// answer where not. Each ask it read, and when it wrote each second message.
+    async fn a_relay_at_loopback(
+        relay: &ed25519_dalek::SigningKey,
+        answers: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<OperatorSays>>>, Arc<std::sync::Mutex<Vec<std::time::Instant>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asks, seconds) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
+        let key = kotton_crypto::x25519::ed25519_priv_to_x25519(relay);
+        let (a, w) = (Arc::clone(&asks), Arc::clone(&seconds));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (key, asks, seconds) = (key.clone(), Arc::clone(&a), Arc::clone(&w));
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let mut s = kotton_net::transport::relayed::WsByteStream::new(ws);
+                    let mut first = [0u8; 3];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; usize::from(u16::from_be_bytes([first[1], first[2]]))];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok((mut rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, first[0], &body) else { return };
+                    seconds.lock().unwrap().push(std::time::Instant::now());
+                    let _ = s.write_all(&second).await;
+                    let _ = s.flush().await;
+                    let mut len = [0u8; 2];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut frame = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                    if s.read_exact(&mut frame).await.is_err() {
+                        return;
+                    }
+                    let Ok(ask) = rc.channel().open(&frame) else { return };
+                    let Ok(ask) = kotton_wire::relay::OperatorAsk::decode(&ask) else { return };
+                    asks.lock().unwrap().push(ask.says);
+                    if answers {
+                        let rule = OperatorAnswer::Rule(kotton_wire::relay::RuleHeld { rule: AdmissionRule::Anyone, mine: 0, invited: 0, opens: 0 });
+                        if let Ok(sealed) = rc.channel().seal(&kotton_wire::relay::Answer::Operator(rule).encode()) {
+                            let _ = s.write_all(&sealed).await;
+                            let _ = s.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+        (url, asks, seconds)
+    }
+
+    /// **A daemon keeps, across a restart, which relays it owes a read before its next set.** A
+    /// set is said to a relay that reads it and closes without an answer, and the daemon stops
+    /// before its wait has passed: the person's own store holds, sealed, that a read is owed
+    /// there, by the relay's key and nothing else. A daemon started again on a fresh runtime, over
+    /// that store, says nothing to the relay as its operator for ten seconds from its start, and
+    /// then says the next set after a read, in a channel of its own; the relay's answers clear the
+    /// mark.
+    #[test]
+    fn a_read_owed_at_a_relay_is_kept_across_a_restart_and_made_before_the_next_set() {
+        let a_daemon = || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let operator = ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]);
+        let id = relay.verifying_key().to_bytes();
+        let set = OperatorSays::Set { rule: AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let owed = |users: &UserRegistry, began: std::time::Instant| -> Arc<dyn kotton_net::rendezvous::OwedReads> {
+            Arc::new(KeptReadsOwed { users: users.clone(), user_id: "lee".into(), began })
+        };
+        let long_ago = std::time::Instant::now().checked_sub(kotton_net::rendezvous::OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+
+        let first = a_daemon();
+        first.block_on(async {
+            let users = UserRegistry::new();
+            users.insert("lee".into(), Arc::new(a_store(&temp)));
+            let (silent, heard, _) = a_relay_at_loopback(&relay, false).await;
+            let (owed, operator, set) = (owed(&users, long_ago), operator.clone(), set.clone());
+            let said = tokio::spawn(async move { kotton_net::rendezvous::say_as_operator(&silent, &id, &operator, &set, owed).await });
+            while heard.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!said.is_finished(), "the silent relay answered");
+        });
+        // The daemon stops with the set in the air.
+        first.shutdown_background();
+
+        let store = a_store(&temp);
+        assert_eq!(reads_owed(&store).unwrap(), vec![hex::encode(id)], "the read owed is not kept by the relay's key alone");
+        let sealed = std::fs::read(temp.path().join("private").join(format!("{READS_OWED}.sealed"))).expect("kept in the person's private objects");
+        assert!(!String::from_utf8_lossy(&sealed).contains(&hex::encode(id)), "the read owed is kept in the clear");
+        assert!(!sealed.windows(id.len()).any(|w| w == id), "the relay's key is kept in the clear");
+
+        a_daemon().block_on(async {
+            let users = UserRegistry::new();
+            users.insert("lee".into(), Arc::new(store));
+            let (url, asks, seconds) = a_relay_at_loopback(&relay, true).await;
+            let began = std::time::Instant::now();
+            let got = kotton_net::rendezvous::say_as_operator(&url, &id, &operator, &set, owed(&users, began)).await;
+            assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
+            let kinds: Vec<bool> = asks.lock().unwrap().iter().map(|s| matches!(s, OperatorSays::Set { .. })).collect();
+            assert_eq!(kinds, [false, true], "the next set after a restart was not said after a read");
+            let first = seconds.lock().unwrap()[0];
+            assert!(
+                first.duration_since(began) >= kotton_net::rendezvous::OPERATOR_ANSWER_WAIT,
+                "a daemon just started said something as an operator before ten seconds: {:?}",
+                first.duration_since(began)
+            );
+            let store = users.get("lee").unwrap();
+            assert!(reads_owed(&store).unwrap().is_empty(), "the mark stands after the relay answered");
+        });
+    }
+
+    /// **`relay rule`, said by the daemon, is said after a read where the daemon that said the
+    /// set before it stopped unanswered.** The verb is said through the wire itself ([`Live`]) to
+    /// a relay at a loopback address that reads the set and closes without an answer, and the
+    /// daemon stops with the set in the air. Started again on a fresh runtime, over the same
+    /// store, with the relay answering at another address under the same key, the verb says a
+    /// read and then the set, each in a channel of its own; the rule is shown and the mark is
+    /// cleared.
+    #[test]
+    fn relay_rule_said_after_a_restart_where_its_set_went_unanswered_is_said_after_a_read() {
+        let a_daemon = || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[0x73; 32]);
+        let id = relay.verifying_key().to_bytes();
+        let set_rule = || OperatorVerb::SetRule { rule: AdmissionRule::Anyone };
+
+        let first = a_daemon();
+        first.block_on(async {
+            let runtime = a_runtime(&temp).await;
+            let users = UserRegistry::new();
+            let store = Arc::new(a_store(&temp));
+            users.insert("lee".into(), Arc::clone(&store));
+            let (silent, heard, _) = a_relay_at_loopback(&relay, false).await;
+            keep_credentials(&store, &[a_relay("gate", &silent, id)]).unwrap();
+            let read = async {
+                while heard.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let stores = RecordStores::new();
+            tokio::select! {
+                said = speak(&runtime, &users, &stores, "lee", "gate", set_rule()) => panic!("the silent relay answered: {said:?}"),
+                () = read => {}
+            }
+            assert!(matches!(heard.lock().unwrap().as_slice(), [OperatorSays::Set { .. }]), "the set was not what was said");
+        });
+        // The daemon stops with the set in the air.
+        first.shutdown_background();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        a_daemon().block_on(async {
+            let runtime = a_runtime(&elsewhere).await;
+            let users = UserRegistry::new();
+            let store = Arc::new(a_store(&temp));
+            users.insert("lee".into(), Arc::clone(&store));
+            assert_eq!(reads_owed(&store).unwrap(), vec![hex::encode(id)], "no read is owed after the daemon stopped");
+            let (url, asks, _) = a_relay_at_loopback(&relay, true).await;
+            keep_credentials(&store, &[a_relay("gate", &url, id)]).unwrap();
+            let said = speak(&runtime, &users, &RecordStores::new(), "lee", "gate", set_rule()).await;
+            assert!(matches!(said, UserResponse::RelayRule { rule: AdmissionRule::Anyone }), "{said:?}");
+            assert!(
+                matches!(asks.lock().unwrap().as_slice(), [OperatorSays::Read, OperatorSays::Set { .. }]),
+                "relay rule after a restart was not said as a read, then the set"
+            );
+            assert!(reads_owed(&store).unwrap().is_empty(), "the mark stands after the relay answered");
+        });
+    }
+
+    /// **A person not loaded here owes a read, and no set is said for them.** The record is
+    /// theirs and cannot be reached: a read is said to be owed, no mark is kept, and a set ends
+    /// in its refusal with nothing said to the relay, not even a read.
+    #[tokio::test]
+    async fn a_person_not_loaded_owes_a_read_and_no_set_is_said_for_them() {
+        use kotton_net::rendezvous::OwedReads as _;
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[0x74; 32]);
+        let id = relay.verifying_key().to_bytes();
+        let long_ago = std::time::Instant::now().checked_sub(kotton_net::rendezvous::OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+        let not_loaded = KeptReadsOwed { users: UserRegistry::new(), user_id: "lee".into(), began: long_ago };
+        assert!(not_loaded.owed(&id), "a person not loaded is said to owe no read");
+        assert!(!not_loaded.owe(&id), "a mark was said kept for a person not loaded");
+        let (url, asks, _) = a_relay_at_loopback(&relay, true).await;
+        let set = OperatorSays::Set { rule: AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let operator = ed25519_dalek::SigningKey::from_bytes(&[0x75; 32]);
+        let got = kotton_net::rendezvous::say_as_operator(&url, &id, &operator, &set, Arc::new(not_loaded)).await;
+        assert!(matches!(got, Err(kotton_net::rendezvous::RendezvousError::NotRecorded)), "{got:?}");
+        assert!(asks.lock().unwrap().is_empty(), "the relay was said something for a person not loaded");
+    }
+
+    /// The sealed record of reads owed, made so it does not open.
+    fn spoil_reads_owed(temp: &tempfile::TempDir) {
+        let dir = temp.path().join("private");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{READS_OWED}.sealed")), b"not sealed under these keys").unwrap();
+    }
+
+    /// **A record of reads owed that does not open owes a read and keeps no mark**, and a set
+    /// over it ends in its refusal with nothing said to the relay.
+    #[tokio::test]
+    async fn a_record_of_reads_owed_that_does_not_open_owes_a_read_and_keeps_no_mark() {
+        use kotton_net::rendezvous::OwedReads as _;
+        let temp = tempfile::tempdir().unwrap();
+        let users = UserRegistry::new();
+        users.insert("lee".into(), Arc::new(a_store(&temp)));
+        spoil_reads_owed(&temp);
+        let relay = ed25519_dalek::SigningKey::from_bytes(&[0x76; 32]);
+        let id = relay.verifying_key().to_bytes();
+        let long_ago = std::time::Instant::now().checked_sub(kotton_net::rendezvous::OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+        let spoiled = KeptReadsOwed { users, user_id: "lee".into(), began: long_ago };
+        assert!(spoiled.owed(&id), "a record that does not open is said to owe no read");
+        assert!(!spoiled.owe(&id), "a mark was said kept in a record that does not open");
+        let (url, asks, _) = a_relay_at_loopback(&relay, true).await;
+        let set = OperatorSays::Set { rule: AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let operator = ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]);
+        let got = kotton_net::rendezvous::say_as_operator(&url, &id, &operator, &set, Arc::new(spoiled)).await;
+        assert!(matches!(got, Err(kotton_net::rendezvous::RendezvousError::NotRecorded)), "{got:?}");
+        assert!(asks.lock().unwrap().is_empty(), "the relay was said something over a record that does not open");
+    }
+
+    /// **A forget whose record of reads owed does not open writes nothing.** Everything is read
+    /// before anything is written: the relay's keys and its credential stay kept, and the forget
+    /// can be said again.
+    #[tokio::test]
+    async fn a_forget_whose_record_of_reads_owed_does_not_open_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = a_store(&temp);
+        let runtime = a_runtime(&temp).await;
+        let gate = [5u8; 32];
+        let keys = RelayKeys {
+            key: hex::encode(gate),
+            mine: AdmissionKey::from_bytes([20; 32]).to_text(),
+            invited: AdmissionKey::from_bytes([21; 32]).to_text(),
+            opens: AdmissionKey::from_bytes([22; 32]).to_text(),
+            rotation_begun: false,
+            begun_at: 0,
+        };
+        keep_keys(&store, &[keys]).unwrap();
+        let credential = a_relay("gate", GATE_URL, gate);
+        keep_credentials(&store, std::slice::from_ref(&credential)).unwrap();
+        spoil_reads_owed(&temp);
+        assert!(drop_credential(&runtime, &store, &credential).is_err(), "a forget went on over a record that does not open");
+        assert_eq!(kept_keys(&store).unwrap().len(), 1, "the relay's keys were dropped before the record was read");
+        assert_eq!(held(&store).unwrap().len(), 1, "the credential was dropped");
+    }
+
+    /// **A relay forgotten is owed no read.** The mark that a read is owed goes with what is kept
+    /// for the relay's credential when it is forgotten; another relay's stays.
+    #[tokio::test]
+    async fn a_read_owed_goes_with_the_relay_forgotten() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = a_store(&temp);
+        let runtime = a_runtime(&temp).await;
+        let (gate, yard) = ([5u8; 32], [6u8; 32]);
+        mark_read_owed(&store, &gate, true).unwrap();
+        mark_read_owed(&store, &yard, true).unwrap();
+        drop_credential(&runtime, &store, &a_relay("gate", GATE_URL, gate)).unwrap();
+        assert_eq!(reads_owed(&store).unwrap(), vec![hex::encode(yard)], "a read is still owed at a relay forgotten");
     }
 
     /// **A pair the relay admitted in place of an invite is sealed in the
@@ -5928,6 +6291,7 @@ mod tests {
 
         async fn relay(
             &self,
+            _store: &UserStore,
             url: &str,
             _relay: &[u8; 32],
             _key: &ed25519_dalek::SigningKey,

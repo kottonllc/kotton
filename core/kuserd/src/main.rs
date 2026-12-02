@@ -35,6 +35,9 @@ async fn main() -> std::io::Result<()> {
         .with_target(false)
         .init();
     tracing_log::LogTracer::init().ok();
+    // What a daemon that stopped said to a relay as its operator may still be in
+    // the air: this one says nothing as an operator for ten seconds from here.
+    kotton_net::rendezvous::this_process_began();
     // Spawned by kdeviced: a per-user door, named from the user DID. That is a
     // different door from the direct-launch one, which `kuserd_door` composes for
     // every caller, so it is composed here and only here.
