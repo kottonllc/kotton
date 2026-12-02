@@ -18,7 +18,6 @@ pub use transport::{
     build_bootstrap_client_config, build_bootstrap_server_config,
     build_peer_client_config, build_peer_server_config,
     extract_ed25519_pubkey_from_cert,
-    BluetoothTransport, BootstrapCertVerifier, Ed25519DeviceCert, PairedDeviceVerifier,
-    QuicTransport, TcpTransport, TlsConfig, WebRtcTransport,
-    WebSocketTransport,
+    BootstrapCertVerifier, Ed25519DeviceCert, PairedDeviceVerifier,
+    QuicTransport, TcpTransport, TlsConfig, WebSocketTransport,
 };

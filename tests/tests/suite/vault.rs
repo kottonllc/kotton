@@ -1410,8 +1410,8 @@ async fn an_open_at(
     kotton_net::transport::relay_channel::open_door(&ws_base, None, &door, &caller, key.as_ref()).await.map(drop)
 }
 
-/// A refusal by a relay's rule, whichever door it was given at: not admitted, in the relay's
-/// channel, for a stand or an open; 403 at the operator's door.
+/// A refusal by a relay, whatever was asked: not admitted, in the relay's channel, for a stand,
+/// an open or an operator's ask.
 pub(crate) trait RefusedByTheRule {
     fn refused_by_the_rule(&self) -> bool;
 }
@@ -2649,7 +2649,7 @@ async fn a_vault_key_is_refused_at_the_relay_and_a_relay_key_at_the_vault() {
         .await
         .expect("the daemon answers")
     {
-        UserResponse::Error { message } => assert!(message.contains("not an operator of this relay"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("did not admit the request, by its own word"), "{message}"),
         other => panic!("the relay answered the vault's key: {other:?}"),
     }
     match within_for(WHOLE, "the vault's people under the relay's key", other.client.as_operator("jo", "kotton", OperatorVerb::Pools))
@@ -3354,7 +3354,7 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'kotton', answered a refusal nothing signed"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'kotton', did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains(&format!("operator enrol {public}`")), "{why}");
@@ -3443,7 +3443,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'porch', answered a refusal nothing signed"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'porch', did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains("`enrol` its line again and choose that one"), "{why}");
@@ -6005,9 +6005,8 @@ async fn an_instance_destroyed_is_forgotten_and_its_name_minted_again() {
 /// it, and nothing is forgotten. Once the vault revokes the key at its own
 /// terminal, `vault forget` forgets it, saying the vault answered — read from
 /// the vault refusing the key at its handshake — and once the relay revokes it
-/// at its terminal, `relay forget` does too, saying the relay did not answer
-/// and printing the revoke: its *not an operator of this relay* is an unsigned
-/// 403 that a proxy in front of it could give as well.
+/// at its terminal, `relay forget` does too, saying the relay did not admit
+/// the ask, by its own word, both things that may mean, and the revoke.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn an_instance_still_running_under_its_key_is_not_forgotten() {
@@ -6048,15 +6047,18 @@ async fn an_instance_still_running_under_its_key_is_not_forgotten() {
     let held = within("the vaults held", desk.client.operator_held("lee", OperatedService::Vault)).await.expect("held");
     assert!(held.is_empty(), "{held:?}");
 
-    // Revoked at the relay's terminal: it proves its key, and its operator door
-    // refuses this one with a 403 — an unsigned answer a proxy could give as
-    // well, so the relay is never said to have answered, and the revoke is said.
+    // Revoked at the relay's terminal: in a channel completed under its key, it
+    // does not admit this one, its own word, which says one of two things: the
+    // forget goes ahead, says both, and says the revoke for the second.
     relay.operator_revoke(&relay_public);
     let forgot = at_the_repl(&mut repl, "relay forget", &[]).await;
     assert!(matches!(forgot.exit_code, kotton_shell::ExitCode::Success), "{:?}", forgot.out);
     let answered = said_as(&forgot, "answered");
     assert!(
-        answered.len() == 1 && answered[0].starts_with("no") && answered[0].contains(&format!("operator revoke {relay_public}`")),
+        answered.len() == 1
+            && answered[0].contains("did not admit the request, by its own word")
+            && answered[0].contains("a build before an operator's ask")
+            && answered[0].contains(&format!("operator revoke {relay_public}`")),
         "{:?}",
         forgot.out
     );

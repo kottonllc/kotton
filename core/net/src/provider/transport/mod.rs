@@ -3,16 +3,13 @@
 
 pub mod admits;
 pub mod bind;
-pub mod bluetooth;
 pub mod quic;
 pub mod relay_channel;
 pub mod relayed;
 pub mod tcp;
-pub mod webrtc;
 pub mod websocket;
 
 pub use bind::outbound_bind_addr;
-pub use bluetooth::BluetoothTransport;
 pub use admits::{Admits, HeldKeys, Peer};
 pub use relayed::{
     rendezvous_dial, rendezvous_reserve, AwaitingAnswer, CircuitOffer, Door, MakesClaim, Openings, Place,
@@ -25,5 +22,4 @@ pub use quic::{
     BootstrapCertVerifier, Ed25519DeviceCert, PairedDeviceVerifier, QuicTransport,
 };
 pub use tcp::{TcpTransport, TlsConfig};
-pub use webrtc::WebRtcTransport;
 pub use websocket::WebSocketTransport;

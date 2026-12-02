@@ -54,7 +54,7 @@ pub use kotton_peer::nat::NatNetworkConfig;
 pub use permissions::{PermissionConfig, PermissionMode};
 pub use relay::RelayConfig;
 pub use storage::{AwsCredentials, StorageConfig};
-pub use transport::{HttpAuth, TlsConfig, TransportConfig, TurnServer};
+pub use transport::{HttpAuth, TlsConfig, TransportConfig};
 
 pub mod discovery;
 pub mod permissions;
@@ -108,7 +108,11 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub peer_listen_port: Option<u16>,
 
-    /// NAT traversal configuration.  Empty strings disable individual features.
+    /// How this device reaches the nodes paired with it, as persisted: the relay it
+    /// stands at (and the one it left, for the forwarding window), and the keep-alive.
+    /// A dial goes to the address held for a node, else through its relay's circuit,
+    /// and on one local network by the introduction inside it. An empty `relay_url`
+    /// means this device stands at no relay.
     #[serde(default)]
     pub nat: NatNetworkConfig,
 
