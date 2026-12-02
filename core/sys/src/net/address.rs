@@ -2,12 +2,16 @@
 //! Addressing for the transports this tree builds
 //!
 //! The `Address` enum is the one type a transport is handed to dial or listen on.
-//! The transports built here read these schemes:
-//! - TCP and QUIC: IP address + port (`SocketAddr`)
-//! - WebSocket: URL
+//! The transports built here read these forms, each its own and no other:
+//! - `Tcp`: the TCP transport, its `SocketAddr`
+//! - `Quic`: the QUIC transports, its `SocketAddr`
+//! - `WebSocket`: the WebSocket transport, its `url` alone
 //!
-//! The `Bluetooth` and `WebRtc` variants name schemes no transport supports: a
-//! transport handed one refuses it.
+//! No transport reads `Udp`, `Http`, `Bluetooth` or `WebRtc`, nor the WebSocket
+//! address's `auth`: a transport handed one of those variants refuses it with
+//! `UnsupportedAddress`, and the WebSocket transport dials and listens without
+//! credentials whatever `auth` holds. `Address` derives `Serialize` and `Deserialize`,
+//! so these forms stay as they are; one leaves by a change of its own.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
