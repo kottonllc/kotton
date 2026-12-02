@@ -66,6 +66,15 @@ pub trait MemberStore: Send + Sync {
     async fn member_read(&self, path: &str) -> Result<Vec<u8>>;
     async fn member_delete(&self, path: &str) -> Result<()>;
     async fn member_list(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// Whether an object is held at `path`, without reading it. By default
+    /// from a listing of the directory it is in, which on a blinded store reads
+    /// every object there to learn its name; a store that can answer from its
+    /// metadata answers from that.
+    async fn member_exists(&self, path: &str) -> Result<bool> {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        Ok(self.member_list(&format!("{dir}/")).await?.iter().any(|k| k == path))
+    }
 }
 
 /// The membership verbs and the views projected from them.
@@ -348,6 +357,12 @@ impl MemberStore for kotton_store::runtime::user::UserStore {
 
     async fn member_list(&self, prefix: &str) -> Result<Vec<String>> {
         self.list_daemon_objects(prefix).await
+    }
+
+    /// From the store's metadata: nothing at `path`, or anywhere beside it, is
+    /// read.
+    async fn member_exists(&self, path: &str) -> Result<bool> {
+        self.daemon_object_exists(path).await
     }
 }
 
@@ -652,5 +667,49 @@ mod tests {
         let mut set = store.list_members().await.unwrap();
         set.sort_by(|a, b| a.did.cmp(&b.did));
         assert_eq!(set, vec![bob, relay]);
+    }
+
+    /// A store that keeps what it is told and answers `member_exists` from the
+    /// trait's default, a listing.
+    #[derive(Default)]
+    struct Listed(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl MemberStore for Listed {
+        async fn member_write(&self, path: &str, data: &[u8]) -> Result<()> {
+            self.0.lock().unwrap().insert(path.to_string(), data.to_vec());
+            Ok(())
+        }
+        async fn member_read(&self, path: &str) -> Result<Vec<u8>> {
+            self.0.lock().unwrap().get(path).cloned().ok_or_else(|| anyhow::anyhow!("nothing at {path}"))
+        }
+        async fn member_delete(&self, path: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(path);
+            Ok(())
+        }
+        async fn member_list(&self, prefix: &str) -> Result<Vec<String>> {
+            Ok(self.0.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+        }
+    }
+
+    /// **Whether an object is held is answered alike by the default and by a
+    /// real store**, which answers from its metadata: held once written, not
+    /// for a name that is a prefix of it or that it is a prefix of, nor for
+    /// its name in another directory, and not once deleted.
+    #[tokio::test]
+    async fn whether_an_object_is_held_is_answered_alike_from_a_listing_and_from_a_real_store() {
+        let temp = TempDir::new().unwrap();
+        let real = store(&temp);
+        let listed = Listed::default();
+        let stores: [&dyn MemberStore; 2] = [&real, &listed];
+        for (which, s) in ["a real store", "the default"].into_iter().zip(stores) {
+            s.member_write("/network/shelf/abc", b"x").await.unwrap();
+            assert!(s.member_exists("/network/shelf/abc").await.unwrap(), "{which}");
+            for other in ["/network/shelf/ab", "/network/shelf/abcd", "/network/other/abc"] {
+                assert!(!s.member_exists(other).await.unwrap(), "{which}: {other}");
+            }
+            s.member_delete("/network/shelf/abc").await.unwrap();
+            assert!(!s.member_exists("/network/shelf/abc").await.unwrap(), "{which}: deleted");
+        }
     }
 }

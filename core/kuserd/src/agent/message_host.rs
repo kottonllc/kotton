@@ -19,7 +19,7 @@
 use crate::residency::UserRegistry;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
-use crate::agent::outbox_shelf::Outbox as _;
+use crate::agent::outbox_shelf::Outbox;
 use kotton_msg::daemon::messages::{judge_reach_note, MessageHost};
 use kotton_msg::daemon::outbox::{OutboxEntry, Retry, SignedFor};
 use kotton_peer::membership::Membership;
@@ -187,11 +187,11 @@ impl MessageHost for DaemonMessageHost<'_> {
     }
 
     async fn outbox_holds(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
-        crate::agent::outbox_shelf::outbox_holds(&*self.store(user_id)?, id).await
+        Outbox::outbox_holds(&*self.store(user_id)?, id).await
     }
 
     async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
-        crate::agent::outbox_shelf::outbox_entry(&*self.store(user_id)?, id).await
+        Outbox::outbox_entry(&*self.store(user_id)?, id).await
     }
 
     async fn keep_outbox_entry(&self, user_id: &str, entry: &OutboxEntry) -> anyhow::Result<()> {
@@ -360,13 +360,7 @@ impl MessageHost for DaemonMessageHost<'_> {
     }
 
     async fn stream_holds(&self, user_id: &str, key: &str) -> Result<bool, String> {
-        // From the store's metadata: a listing of the shelf reads every range
-        // on it to learn its name (`outbox_shelf::outbox_holds` says why).
-        let store = self.store(user_id).map_err(|e| e.to_string())?;
-        store
-            .daemon_object_exists(&format!("{STREAMS_PREFIX}{key}"))
-            .await
-            .map_err(|e| format!("could not ask after part of a share: {e}"))
+        stream_holds(&*self.store(user_id).map_err(|e| e.to_string())?, key).await
     }
 
     async fn stream_read(&self, user_id: &str, key: &str) -> Result<Vec<u8>, String> {
@@ -546,6 +540,16 @@ pub(crate) fn outbox_retry() -> Retry {
 /// Where a share's bytes wait while they stream in (`kotton_msg::daemon::stream`):
 /// a daemon object per range, beside the outbox (`outbox_shelf`).
 const STREAMS_PREFIX: &str = "/network/streams/";
+
+/// Whether `store`'s stream shelf holds `key`, from the store's metadata where
+/// it keeps one: a listing of the shelf reads every range on it to learn its
+/// name (`Outbox::outbox_holds` says why).
+async fn stream_holds<S: kotton_peer::membership::MemberStore + ?Sized>(store: &S, key: &str) -> Result<bool, String> {
+    store
+        .member_exists(&format!("{STREAMS_PREFIX}{key}"))
+        .await
+        .map_err(|e| format!("could not ask after part of a share: {e}"))
+}
 
 /// Build a host for one dispatch arm.
 ///
@@ -779,6 +783,33 @@ mod tests {
             vec!["http://relay.bob.first:7700", "http://relay.shared:7700", "http://relay.bob.second:7700"]
         );
         assert_eq!(contact_relays(card(stored_card()).reach.as_ref(), "", NOW), Vec::<String>::new(), "no relay anywhere: no path");
+    }
+
+    /// **The stream shelf is asked after one key at a time, over a real
+    /// store**, as the outbox is (`outbox_shelf`): a key kept is held, the
+    /// next range's key and the stream's own prefix are not, and once it is
+    /// let go it is not held.
+    #[tokio::test]
+    async fn the_stream_shelf_answers_for_one_key_over_a_real_store() {
+        use kotton_crypto::derive_cek;
+        use kotton_store::runtime::{user::UserStore, UserKeys};
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:zAlice",
+            temp.path().to_path_buf(),
+            UserKeys::new(Some(derive_cek(&[7u8; 32]))),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let key = "0123456789abcdef.digest.6291456.share.0";
+        assert_eq!(super::stream_holds(&store, key).await, Ok(false));
+        store.member_write(&format!("{}{key}", super::STREAMS_PREFIX), b"bytes of a range").await.unwrap();
+        assert_eq!(super::stream_holds(&store, key).await, Ok(true));
+        assert_eq!(super::stream_holds(&store, "0123456789abcdef.digest.6291456.share.4194304").await, Ok(false));
+        assert_eq!(super::stream_holds(&store, "0123456789abcdef.digest.6291456.share").await, Ok(false));
+        store.member_delete(&format!("{}{key}", super::STREAMS_PREFIX)).await.unwrap();
+        assert_eq!(super::stream_holds(&store, key).await, Ok(false));
     }
 
     /// A member store that keeps what it is told.

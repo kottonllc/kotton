@@ -61,8 +61,21 @@ static ENTRIES: [Mutex<()>; STRIPES] = [const { Mutex::const_new(()) }; STRIPES]
 /// a try on another failed is not written back after it was taken out
 /// (`TASK-a-share-above-the-frame-cap-arrives-whole-by-the-streaming-transport`).
 pub(crate) async fn outbox_entry(user_id: &str, id: &str) -> MutexGuard<'static, ()> {
+    ENTRIES[entry_stripe(user_id, id)].lock().await
+}
+
+fn entry_stripe(user_id: &str, id: &str) -> usize {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (user_id, id).hash(&mut h);
-    ENTRIES[(h.finish() as usize) % STRIPES].lock().await
+    (h.finish() as usize) % STRIPES
+}
+
+/// Whether the lock [`outbox_entry`] takes for `id` of `user_id` is held now —
+/// for a test to see that a step runs under it. Another entry hashed onto the
+/// same stripe holds it too, so this can say *held* for a step that is not;
+/// never *not held* for one that is.
+#[cfg(test)]
+pub(crate) fn outbox_entry_is_held(user_id: &str, id: &str) -> bool {
+    ENTRIES[entry_stripe(user_id, id)].try_lock().is_err()
 }
 
