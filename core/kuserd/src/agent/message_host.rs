@@ -21,7 +21,7 @@ use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
 use crate::agent::outbox_shelf::Outbox;
 use kotton_msg::daemon::messages::{judge_reach_note, MessageHost};
-use kotton_msg::daemon::outbox::{OutboxEntry, Retry, SignedFor};
+use kotton_msg::daemon::outbox::{OutboxEntry, OutboxListing, Retry, SignedFor};
 use kotton_peer::membership::Membership;
 use kotton_sys::secret::SecretsStore;
 use serde_json::Value;
@@ -182,8 +182,8 @@ impl MessageHost for DaemonMessageHost<'_> {
         self.runtime.contacts_changed().notify_one();
     }
 
-    async fn outbox_entries(&self, user_id: &str) -> anyhow::Result<Vec<OutboxEntry>> {
-        self.store(user_id)?.outbox_entries().await
+    async fn outbox_entries(&self, user_id: &str) -> anyhow::Result<OutboxListing> {
+        self.store(user_id)?.outbox_entries(user_id).await
     }
 
     async fn outbox_holds(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
@@ -207,7 +207,7 @@ impl MessageHost for DaemonMessageHost<'_> {
     }
 
     async fn all_signed_for(&self, user_id: &str) -> anyhow::Result<Vec<SignedFor>> {
-        self.store(user_id)?.all_signed_for().await
+        self.store(user_id)?.all_signed_for(user_id).await
     }
 
     fn outbox_retry(&self) -> Retry {

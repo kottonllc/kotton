@@ -67,10 +67,12 @@ pub trait MemberStore: Send + Sync {
     async fn member_delete(&self, path: &str) -> Result<()>;
     async fn member_list(&self, prefix: &str) -> Result<Vec<String>>;
 
-    /// Whether an object is held at `path`, without reading it. By default
-    /// from a listing of the directory it is in, which on a blinded store reads
-    /// every object there to learn its name; a store that can answer from its
-    /// metadata answers from that.
+    /// Whether an object is held at `path`.
+    ///
+    /// The default lists the directory `path` is in and looks for it there,
+    /// which on a blinded store reads every object in that directory to learn
+    /// its name, this one among them. A store that keeps metadata overrides
+    /// the default and answers from its metadata, reading nothing.
     async fn member_exists(&self, path: &str) -> Result<bool> {
         let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         Ok(self.member_list(&format!("{dir}/")).await?.iter().any(|k| k == path))
