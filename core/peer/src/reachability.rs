@@ -427,6 +427,8 @@ impl Reachability {
         // "<relay> <fingerprint>" → the task holding that reservation.
         let mut held: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
             std::collections::HashMap::new();
+        // The relay as the device keeps it, by the address it keeps → where its stands go.
+        let mut at: std::collections::HashMap<String, Arc<RelayAddresses>> = std::collections::HashMap::new();
 
         loop {
             // Re-read the live relay each cycle — and the one being left, while
@@ -435,38 +437,44 @@ impl Reachability {
             let now = rendezvous::unix_now();
             // Each with the key it proved, which is what the keys to present
             // there are held under.
-            let (relay_url, forwarding) = {
-                let nat = self.nat.read().unwrap();
-                (
-                    (nat.relay_url.clone(), relay_id(nat.relay_key.as_deref())),
-                    nat.forwarding_relay(now as i64)
-                        .map(|u| (u.to_string(), relay_id(nat.relay_key_previous.as_deref()))),
-                )
-            };
-            if relay_url.0.is_empty() {
+            let relays = held_relays(&self.nat.read().unwrap(), now as i64);
+            if relays.is_empty() {
                 // No relay configured — drop everything and idle until one is set.
                 for (_, task) in held.drain() {
                     task.abort();
                 }
+                at.clear();
                 self.relay_live.write().unwrap().clear();
                 self.relay_wanted.store(0, std::sync::atomic::Ordering::Relaxed);
                 self.relay_changed.notified().await;
                 continue;
             }
+            // Where each relay's stands go: one place per relay held, kept while the relay is,
+            // so every stand there is at the one address its walk last proved.
+            at.retain(|kept, _| relays.iter().any(|(relay, _, _)| relay == kept));
+            for (relay, _, list) in &relays {
+                at.entry(relay.clone()).or_insert_with(|| Arc::new(RelayAddresses::new(relay, list.clone())));
+            }
+            let relays: Vec<(String, Option<RelayId>, Arc<RelayAddresses>)> = relays
+                .into_iter()
+                .map(|(relay, key, _)| {
+                    let addresses = Arc::clone(&at[&relay]);
+                    (relay, key, addresses)
+                })
+                .collect();
 
             // The identities this device should currently be dialable under, at
             // each relay it holds.
-            let relays: Vec<(String, Option<RelayId>)> = std::iter::once(relay_url).chain(forwarding).collect();
             let peers: Vec<[u8; 32]> = self.paired_keys.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
             let mut desired: Vec<Wanted> = Vec::with_capacity(2 * peers.len() * relays.len());
-            for (relay, relay_key) in &relays {
+            for (relay, relay_key, addresses) in &relays {
                 for peer in &peers {
                     for handle in rendezvous::reservation_handles(&self.signing_key, peer, now) {
                         let fingerprint = handle.did.to_string();
                         desired.push(Wanted {
                             slot: format!("{relay} {fingerprint}"),
-                            relay: relay.clone(),
                             relay_key: *relay_key,
+                        addresses: Arc::clone(addresses),
                             reservation_key: handle.signing_key,
                             cert_key: self.signing_key.clone(),
                             admit: Arc::clone(&self.paired_keys),
@@ -514,7 +522,7 @@ impl Reachability {
                     ));
                 }
             }
-            for (relay, relay_key) in &relays {
+            for (relay, relay_key, addresses) in &relays {
                 for (epoch, handle, admit_key, door_handler) in &doors {
                     let fingerprint = handle.did.to_string();
                     // The one thing that could not be seen from outside. A relay
@@ -535,8 +543,8 @@ impl Reachability {
                     let admit: HashSet<_> = VerifyingKey::from_bytes(admit_key).into_iter().collect();
                     desired.push(Wanted {
                         slot: format!("{relay} {fingerprint}"),
-                        relay: relay.clone(),
                         relay_key: *relay_key,
+                        addresses: Arc::clone(addresses),
                         reservation_key: handle.signing_key.clone(),
                         // The pair's key for this epoch, not the device's and
                         // not the identity's: the contact knows the pair and
@@ -575,8 +583,8 @@ impl Reachability {
                 }
                 let slot = w.slot.clone();
                 let task = tokio::spawn(hold_reservation(
-                    w.relay,
                     w.relay_key,
+                    w.addresses,
                     w.reservation_key,
                     w.cert_key,
                     w.admit,
@@ -597,6 +605,7 @@ impl Reachability {
                     for (_, task) in held.drain() {
                         task.abort();
                     }
+                    at.clear();
                     self.relay_live.write().unwrap().clear();
                 }
                 _ = tokio::time::sleep(RESERVATION_RECHECK_INTERVAL) => {}
@@ -613,9 +622,10 @@ impl Reachability {
 /// holds reservations and has no opinion about who is on the other end.
 struct Wanted {
     slot: String,
-    relay: String,
     /// The key `relay` proved, which the keys presented there are held under.
     relay_key: Option<RelayId>,
+    /// The relay's addresses, and the one its stands go to now.
+    addresses: Arc<RelayAddresses>,
     /// Proves the label to the relay.
     reservation_key: SigningKey,
     /// The key a served circuit's handshake answers under.
@@ -634,8 +644,8 @@ struct Wanted {
 /// how a dial finds this door, never who answers there.
 #[allow(clippy::too_many_arguments)]
 async fn hold_reservation(
-    relay_url: String,
     relay: Option<RelayId>,
+    addresses: Arc<RelayAddresses>,
     reservation_key: SigningKey,
     device_key: SigningKey,
     paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
@@ -670,13 +680,21 @@ async fn hold_reservation(
         // from its line, so a channel that delivers another is closed. A door at a relay whose
         // key is not on record takes the key delivered and keeps nothing; a relay named in this
         // build is recorded with its key.
-        let stand = |key: Option<AdmissionKey>| {
-            let client = RelayClient::new(&relay_url, reservation_key.clone()).with_admission(key).holding(relay);
-            async move { client.reserve().await }
+        // At the relay's address its stands go to now, and where that one does not answer, at
+        // each other address of its list ([`stand_at_an_address`]).
+        let stand = |url: String| {
+            let (keys, reservation_key) = (keys.clone(), reservation_key.clone());
+            async move {
+                let stand = |key: Option<AdmissionKey>| {
+                    let client = RelayClient::new(&url, reservation_key.clone()).with_admission(key).holding(relay);
+                    async move { client.reserve().await }
+                };
+                stand_at(&keys, relay, stand).await
+            }
         };
         // Held only once the relay has accepted the reservation: that is the
         // moment a dial by this handle lands, and the moment the readout counts.
-        match stand_at(&keys, relay, stand).await {
+        match stand_at_an_address(&addresses, relay, stand).await {
             Ok(reservation) => {
                 live.write().unwrap().insert(slot.clone());
                 if let Err(e) = reservation.serve(Arc::clone(&door), tx.clone()).await {
@@ -692,6 +710,90 @@ async fn hold_reservation(
         }
         tokio::time::sleep(RELAY_RECONNECT_INTERVAL).await;
     }
+}
+
+/// Each relay this device stands at: the address it keeps for it, the key that relay proved,
+/// and the URL of each address of kind 1 of that relay's own list, in the list's order. The
+/// relay it stands at now with its list, and the one it is leaving, while the forwarding window
+/// is open, with the list kept beside it. Nothing where no relay is set.
+fn held_relays(nat: &NatNetworkConfig, now: i64) -> Vec<(String, Option<RelayId>, Vec<String>)> {
+    if nat.relay_url.is_empty() {
+        return Vec::new();
+    }
+    let urls = |list: Option<kotton_schemas::address::AddressList>| list.and_then(|l| l.relay_urls().ok()).unwrap_or_default();
+    let now_at = (nat.relay_url.clone(), relay_id(nat.relay_key.as_deref()), urls(nat.relay_list()));
+    let leaving = nat
+        .forwarding_relay(now)
+        .map(|u| (u.to_string(), relay_id(nat.relay_key_previous.as_deref()), urls(nat.previous_relay_list(now))));
+    std::iter::once(now_at).chain(leaving).collect()
+}
+
+/// One relay's addresses, as a device that stands there dials them: the list's addresses of
+/// kind 1, and the one address every stand at that relay goes to now (kotton-protocol, "An
+/// address says its kind, and a key may have more than one": a device that stands at a relay
+/// connects to it at one of its addresses at a time, and tries another where that one does not
+/// answer). The address the device keeps is where its stands begin; the one a walk of the list
+/// moves them to is held here, in memory, for as long as the device stands at that relay, and
+/// nothing about it is written.
+pub(crate) struct RelayAddresses {
+    /// The URL of each address of kind 1 of the relay's list, in the list's order.
+    list: Vec<String>,
+    /// Where every stand at the relay goes now. Held across a walk of the list, so the
+    /// device's stands there are at one address at a time and one walk is made for all.
+    in_use: tokio::sync::Mutex<String>,
+}
+
+impl RelayAddresses {
+    fn new(kept: &str, list: Vec<String>) -> Self {
+        Self { list, in_use: tokio::sync::Mutex::new(kept.to_string()) }
+    }
+}
+
+/// Stand at the relay through `stand`, which makes a stand at the address it is given
+/// ([`stand_at`] there). First at the address the relay's stands go to now. Where that stand
+/// fails short of the relay's answer — no channel completed under the relay's key, which is a
+/// machine there that does not answer and one that answers under another key alike — at each
+/// other address of the relay's own list, in the list's order, stopping at the first where the
+/// relay answers; that address is then where every stand at the relay goes, under one lock with
+/// the address the failed stand was made at, so a walk another stand made meanwhile is taken and
+/// not made again. The relay's answer is a stand held or its refusal, the one answer a channel
+/// completed under its key gives a stand that tells it from a machine that does not answer: an
+/// address that answers so has proved the relay's key, and one that does not is never stood at.
+/// Where no address answers, the stands stay where they were and the first failure is the
+/// answer. A relay whose key is not on record has nothing that proves an address, and is stood
+/// at at the one address alone.
+async fn stand_at_an_address<T, F, Fut>(at: &RelayAddresses, relay: Option<RelayId>, mut stand: F) -> Result<T, TransportError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, TransportError>>,
+{
+    let tried = at.in_use.lock().await.clone();
+    let unanswered = match stand(tried.clone()).await {
+        Err(e) if !crate::relay_keys::not_admitted(&e) => e,
+        answered => return answered,
+    };
+    if relay.is_none() {
+        return Err(unanswered);
+    }
+    let mut in_use = at.in_use.lock().await;
+    if *in_use != tried {
+        let moved = in_use.clone();
+        drop(in_use);
+        return stand(moved).await;
+    }
+    for next in at.list.iter().filter(|a| !kotton_schemas::membership::same_relay_address(a, &tried)) {
+        match stand(next.clone()).await {
+            Err(e) if !crate::relay_keys::not_admitted(&e) => {
+                tracing::info!(error = %e, "another address of the relay's list did not answer either");
+            }
+            answered => {
+                tracing::info!("the relay answered at another address of its list; its stands go there now");
+                *in_use = next.clone();
+                return answered;
+            }
+        }
+    }
+    Err(unanswered)
 }
 
 /// Stand at the relay whose key is `relay` through `stand`, which makes one stand in a channel
@@ -1113,5 +1215,171 @@ mod tests {
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "the trials went on past a stand that failed short of an answer");
         assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
         assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+    }
+
+    /// A relay's addresses as a test dials them: what each answers a stand, and every stand
+    /// made, in order, by the address it was made at.
+    #[derive(Clone, Default)]
+    struct Addresses {
+        answers: Arc<std::sync::Mutex<std::collections::HashMap<String, Answer>>>,
+        stands: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// The relay, holding the stand.
+        Stands,
+        /// The relay, refusing it: not admitted.
+        Refuses,
+        /// Nothing there answers.
+        Silent,
+        /// A machine that completes its channel under another key than the relay's.
+        AnotherKey,
+    }
+
+    impl Addresses {
+        fn answering(answers: &[(&str, Answer)]) -> Self {
+            let a = Self::default();
+            a.set(answers);
+            a
+        }
+
+        fn set(&self, answers: &[(&str, Answer)]) {
+            self.answers.lock().unwrap().extend(answers.iter().map(|(u, a)| (u.to_string(), *a)));
+        }
+
+        fn stand(&self, url: String) -> impl std::future::Future<Output = Result<String, TransportError>> {
+            let answer = self.answers.lock().unwrap().get(&url).copied().unwrap_or(Answer::Silent);
+            self.stands.lock().unwrap().push(url.clone());
+            async move {
+                match answer {
+                    Answer::Stands => Ok(url),
+                    Answer::Refuses => Err(TransportError::AuthenticationFailed("not admitted".into())),
+                    Answer::Silent => Err(TransportError::ConnectionFailed("the relay did not answer".into())),
+                    Answer::AnotherKey => Err(TransportError::AnotherKey("another key".into())),
+                }
+            }
+        }
+
+        fn stands(&self) -> Vec<String> {
+            std::mem::take(&mut *self.stands.lock().unwrap())
+        }
+    }
+
+    const A: &str = "http://a:7700";
+    const B: &str = "http://b:7700";
+    const C: &str = "http://c:7700";
+    const D: &str = "http://d:7700";
+
+    fn list(urls: &[&str]) -> Vec<String> {
+        urls.iter().map(|u| u.to_string()).collect()
+    }
+
+    /// **A device whose kept address stops answering tries the other addresses of the relay's
+    /// list, in the list's order, and stands at the first that answers; its stands go there
+    /// after.** It keeps B of A, B, C, D. B and A do not answer, C does: the stands are at B,
+    /// A, C, and the next is at C alone. When C stops answering, the walk is A then B, the list's
+    /// order with C passed over, and B, answering again, is where they go.
+    #[tokio::test]
+    async fn a_kept_address_that_stops_answering_moves_the_stands_to_the_first_other_address_of_the_list_that_answers() {
+        let at = RelayAddresses::new(B, list(&[A, B, C, D]));
+        let relay = Addresses::answering(&[(A, Answer::Silent), (B, Answer::Silent), (C, Answer::Stands), (D, Answer::Stands)]);
+        assert_eq!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap(), C);
+        assert_eq!(relay.stands(), list(&[B, A, C]), "the walk was not the list's order from the address kept");
+        assert_eq!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap(), C);
+        assert_eq!(relay.stands(), list(&[C]), "the stand after went somewhere other than where the walk ended");
+
+        relay.set(&[(C, Answer::Silent), (B, Answer::Stands)]);
+        assert_eq!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap(), B);
+        assert_eq!(relay.stands(), list(&[C, A, B]));
+        assert_eq!(*at.in_use.lock().await, B);
+    }
+
+    /// **An address that does not prove the relay's key is never stood at.** The kept address
+    /// does not answer; the next completes its channel under another key, so nothing is asked
+    /// there, and the walk goes on to the one after, where the relay stands the device. The
+    /// stands go there, not to the machine under another key. Where every other address is
+    /// silent or under another key, nothing moves and the answer is the kept address's failure.
+    #[tokio::test]
+    async fn an_address_that_does_not_prove_the_relays_key_is_never_stood_at() {
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        let relay = Addresses::answering(&[(A, Answer::Silent), (B, Answer::AnotherKey), (C, Answer::Stands)]);
+        assert_eq!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap(), C);
+        assert_eq!(relay.stands(), list(&[A, B, C]));
+        stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap();
+        assert_eq!(relay.stands(), list(&[C]), "the stands went to the machine under another key");
+
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        relay.set(&[(C, Answer::Silent)]);
+        let failed = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert!(matches!(failed, Err(TransportError::ConnectionFailed(_))), "{failed:?}");
+        assert_eq!(relay.stands(), list(&[A, B, C]));
+        assert_eq!(*at.in_use.lock().await, A, "a walk that found no answer moved the stands");
+    }
+
+    /// **No address outside the relay's own list is tried.** Each relay held is walked over its
+    /// own list alone: the relay stood at now over the list kept for it, the one being left over
+    /// the list kept beside it, and a relay named by its address alone over that one address.
+    /// Where the relay's refusal is the answer at the kept address, no other address is tried;
+    /// and a relay whose key is not on record, which nothing can prove an address of, is stood
+    /// at the kept address alone.
+    #[tokio::test]
+    async fn no_address_outside_the_relays_own_list_is_tried() {
+        use kotton_schemas::address::AddressList;
+        let hex = |urls: &[&str]| {
+            let addresses: Vec<_> = urls.iter().map(|u| kotton_schemas::address::Address::relay_from_url(u).unwrap()).collect();
+            AddressList::write(&addresses).unwrap().to_hex()
+        };
+        let nat = NatNetworkConfig {
+            relay_url: B.into(),
+            relay_key: Some(hex::encode(R)),
+            relay_addresses: hex(&[A, B]),
+            relay_url_previous: C.into(),
+            relay_url_previous_until: 100,
+            relay_key_previous: Some(hex::encode([2u8; 32])),
+            relay_addresses_previous: hex(&[C, D]),
+            ..NatNetworkConfig::default()
+        };
+        assert_eq!(
+            held_relays(&nat, 0),
+            vec![(B.to_string(), Some(R), list(&[A, B])), (C.to_string(), Some([2u8; 32]), list(&[C, D]))]
+        );
+        assert_eq!(held_relays(&nat, 100), vec![(B.to_string(), Some(R), list(&[A, B]))], "the window closed");
+        let typed = NatNetworkConfig { relay_url: D.into(), ..NatNetworkConfig::default() };
+        assert_eq!(held_relays(&typed, 0), vec![(D.to_string(), None, list(&[D]))]);
+        assert_eq!(held_relays(&NatNetworkConfig::default(), 0), vec![]);
+
+        let relay = Addresses::answering(&[(A, Answer::Stands), (B, Answer::Refuses)]);
+        let at = RelayAddresses::new(B, list(&[A, B]));
+        assert!(matches!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await, Err(e) if crate::relay_keys::not_admitted(&e)));
+        assert_eq!(relay.stands(), list(&[B]), "the relay's refusal was read as an address that does not answer");
+
+        relay.set(&[(B, Answer::Silent)]);
+        assert!(stand_at_an_address(&at, None, |u| relay.stand(u)).await.is_err());
+        assert_eq!(relay.stands(), list(&[B]), "an address was tried with no key on record to prove it");
+    }
+
+    /// **A device's stands at a relay are at one address at a time, and one walk is made for
+    /// them all.** Two stands meet the kept address silent together. One walks the list, past
+    /// a silent address to the one that answers; the other, finding the stands moved
+    /// meanwhile, stands there and walks nothing.
+    #[tokio::test]
+    async fn two_stands_that_meet_a_silent_address_together_make_one_walk() {
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        let relay = Addresses::answering(&[(A, Answer::Silent), (B, Answer::Silent), (C, Answer::Stands)]);
+        let both_at_a = Arc::new(tokio::sync::Barrier::new(2));
+        let stand = |u: String| {
+            let first = u == A;
+            let (answer, both_at_a) = (relay.stand(u), Arc::clone(&both_at_a));
+            async move {
+                if first {
+                    both_at_a.wait().await;
+                }
+                answer.await
+            }
+        };
+        let (one, two) = tokio::join!(stand_at_an_address(&at, Some(R), stand), stand_at_an_address(&at, Some(R), stand));
+        assert_eq!((one.unwrap(), two.unwrap()), (C.to_string(), C.to_string()));
+        assert_eq!(relay.stands(), list(&[A, A, B, C, C]), "a second walk was made");
     }
 }
