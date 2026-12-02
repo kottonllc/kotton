@@ -26,16 +26,17 @@
 //! **A read owed outlasts the process that owed it.** Where a set was said and no answer came, the
 //! set may have been kept: before a set is said to that relay again, the rule is read there first,
 //! in a channel of its own. Which relays a read is owed at is the caller's to keep ([`OwedReads`]):
-//! marked, by the relay's key and nothing else, before every set is said, so a process that ends
-//! while a set is in the air leaves the mark behind it; a set whose mark cannot be kept is not
-//! said ([`RendezvousError::NotRecorded`]). The mark is cleared by any answer to the set but its
-//! absence, and by the rule answered to a read. A device holds it in its person's own store, and a
-//! caller with none in this process's memory ([`HeldInProcess`]).
+//! marked, by the relay's key and nothing else, before anything is said for a set, so a process
+//! that ends while a set is in the air leaves the mark behind it; a set whose mark cannot be kept
+//! is not said, and no read is said for it ([`RendezvousError::NotRecorded`]). The mark is cleared
+//! by any answer to the set but its absence, and by the rule answered to a read said on its own.
+//! A device holds it in its person's own store, and a caller with none in this process's memory
+//! ([`HeldInProcess`]).
 //!
 //! **A process just begun says nothing as an operator.** What a process that ended said last may
 //! still be in the air, and nothing here keeps when: so nothing is said as an operator, to any
 //! relay, until [`OPERATOR_ANSWER_WAIT`] has passed since this process began
-//! ([`this_process_began`], [`OwedReads::began`]). That keeps no time on disk.
+//! ([`this_process_began`], [`OwedReads::began`]). What is kept holds no time.
 //!
 //! **No other route.** Not admitted, a relay that did not answer, and a machine that completed no
 //! channel under the key held are each said as they are, and the request is said by no other
@@ -218,16 +219,21 @@ async fn speak(
     // A process just begun: what one that ended said may still be in the air.
     tokio::time::sleep_until(tokio::time::Instant::from_std(owed.began() + OPERATOR_ANSWER_WAIT)).await;
     let set = matches!(says, OperatorSays::Set { .. });
-    if set && owed.owed(relay) {
-        match ask_once(relay_url, relay, key, &OperatorSays::Read).await? {
-            OperatorAnswer::Rule(_) => owed.answered(relay),
-            // A read answered as a set is answered is no answer to a read.
-            _ => return Err(RendezvousError::NoAnswer { set: false }),
+    if set {
+        let was = owed.owed(relay);
+        // Marked before anything is said for the set, so a process that ends with the set in the
+        // air leaves it, and a set whose mark cannot be kept spends no ask.
+        if !owed.owe(relay) {
+            return Err(RendezvousError::NotRecorded);
         }
-    }
-    // Marked before the set is said, so a process that ends with the set in the air leaves it.
-    if set && !owed.owe(relay) {
-        return Err(RendezvousError::NotRecorded);
+        if was {
+            // The mark stands across the read: the set is said next, and its end clears it.
+            match ask_once(relay_url, relay, key, &OperatorSays::Read).await? {
+                OperatorAnswer::Rule(_) => {}
+                // A read answered as a set is answered is no answer to a read.
+                _ => return Err(RendezvousError::NoAnswer { set: false }),
+            }
+        }
     }
     let said = ask_once(relay_url, relay, key, says).await;
     match &said {
