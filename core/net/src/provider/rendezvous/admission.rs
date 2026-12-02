@@ -222,6 +222,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+    /// Held for its whole run by every case here that says something as an operator, so that no
+    /// other case's turn under the process-wide lock stands in for a wait a case holds the device
+    /// to.
+    static ONE_CASE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// How a machine at a loopback address answers.
     #[derive(Clone, Copy)]
     enum Machine {
@@ -328,6 +333,7 @@ mod tests {
     /// answer is the channel's. No machine is asked on any other route.
     #[tokio::test]
     async fn a_host_relay_verbs_request_and_answer_cross_only_inside_a_channel_completed_under_the_held_key() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
         let relay = SigningKey::from_bytes(&[0x61; 32]);
         let other = SigningKey::from_bytes(&[0x62; 32]);
         let operator = SigningKey::from_bytes(&[0x63; 32]);
@@ -356,6 +362,7 @@ mod tests {
     /// says the request on no other route, to that relay or to any.
     #[tokio::test]
     async fn a_device_at_a_relay_that_does_not_know_the_kind_says_both_meanings_and_tries_no_other_route() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
         let relay = SigningKey::from_bytes(&[0x64; 32]);
         let operator = SigningKey::from_bytes(&[0x65; 32]);
         let (url, handed) = machine(Machine::Answers(|_| Answer::NotAdmitted), montgomery(&relay)).await;
@@ -376,6 +383,7 @@ mod tests {
     /// after a read, in a channel of its own.
     #[tokio::test]
     async fn one_thing_at_a_time_to_a_relay_and_a_read_before_a_set_is_said_again() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
         let relay = SigningKey::from_bytes(&[0x66; 32]);
         let operator = SigningKey::from_bytes(&[0x67; 32]);
         let held = relay.verifying_key().to_bytes();
@@ -415,6 +423,7 @@ mod tests {
     /// said after a read, in a channel of its own.
     #[tokio::test]
     async fn a_caller_dropped_after_the_ask_is_written_leaves_the_wait_and_the_read_owed() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
         let relay = SigningKey::from_bytes(&[0x68; 32]);
         let operator = SigningKey::from_bytes(&[0x69; 32]);
         let held = relay.verifying_key().to_bytes();
