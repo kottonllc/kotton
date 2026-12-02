@@ -840,14 +840,27 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         "the operator's asks are counted as one number"
     );
 
+    // A device whose key the relay no longer reads is refused, and stands once more under a key
+    // another of its person's devices handed it: one the relay reads, and under another handle
+    // keys it reads none of. A stand under a handed key is a stand, with a tag: what the relay
+    // keeps of it is what it keeps of any stand, and of a refused one nothing.
+    let (stale, handed_read, handed_unread) = (key(), invited_next, key());
+    let (h3, h4) = (Handle::new(), Handle::new());
+    assert!(matches!(h3.stand(&addr, Some(&stale)).await, Err(Some(Answer::NotAdmitted))), "a key the relay does not read stood");
+    let _r3 = h3.stand(&addr, Some(&handed_read)).await.expect("stands under the handed key");
+    for k in [&stale, &handed_unread] {
+        assert!(matches!(h4.stand(&addr, Some(k)).await, Err(Some(Answer::NotAdmitted))), "a key the relay does not read stood");
+    }
+
     // Everything the relay holds in memory is keyed by labels, and only by the labels that
-    // stood: it keeps no address for a label.
+    // stood: it keeps no address for a label, and nothing of a handle it refused.
     for label in state.circuits.labels() {
         assert!(
-            [h1.label(), h2.label()].contains(&label),
+            [h1.label(), h2.label(), h3.label()].contains(&label),
             "the relay holds a label no device stood under"
         );
     }
+    assert_eq!(state.circuits.holders_of(&h4.label()), 0, "the relay holds a handle it refused");
 
     // On disk, exactly the relay's own: its key, its lock, its operators and
     // its rule — nothing of any device. The rule's has exactly its four fields and
@@ -879,8 +892,11 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
     let on_disk = std::fs::read_to_string(dir.join("rule.json")).unwrap();
     assert!(!on_disk.contains("did:"), "the relay's rule names someone: {on_disk}");
-    for h in [&h1, &h2, &contact, &opener] {
+    for h in [&h1, &h2, &h3, &h4, &contact, &opener] {
         assert!(!on_disk.contains(&hex_of(h.sk.verifying_key().as_bytes())));
+    }
+    for k in [&stale, &handed_unread] {
+        assert!(!on_disk.contains(&hex_of(k)), "the relay kept a key it does not read");
     }
 
     // Everything it wrote: no label, nothing of the far relay, and no operator's key.
@@ -911,6 +927,8 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     for (what, k) in [
         ("a handle that stood", h1.label()),
         ("a handle that stood", h2.label()),
+        ("a handle that stood again under a handed key", h3.label()),
+        ("a handle refused under each key it presented", h4.label()),
         ("a contact", contact.label()),
         ("an opener", opener.label()),
         ("the carried open's door", far_door.label()),
@@ -922,6 +940,12 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
             for spelled in spellings(&k) {
                 assert!(!wrote.contains(&spelled), "the relay's log holds {what}{form}, as {spelled}");
             }
+        }
+    }
+    // Nor a key presented to it, read or not: a tag is shown, never a key.
+    for (what, k) in [("a key it refused", stale), ("a handed key it refused", handed_unread), ("a handed key it read", handed_read)] {
+        for spelled in spellings(&k) {
+            assert!(!wrote.contains(&spelled), "the relay's log holds {what}, as {spelled}");
         }
     }
     let p = far.port();

@@ -5025,6 +5025,136 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
     }
 }
 
+/// **A device whose invite the relay no longer reads stands again under the key another of
+/// its person's devices handed it, and a restart presents that key first** (kotton-protocol,
+/// "What a device does when its stand is not admitted"). A laptop and a phone of one person
+/// both stand the operator's first invite. The operator rotates twice and mints a new invite,
+/// which the person stands on the laptop only. The phone's invite is two rotations old: the
+/// relay refuses it. The phone dials the laptop, which hands it, inside the channel their
+/// handshake makes, the pair it stands with. The phone's next refused stand is made once more
+/// under that key, which the relay admits: the phone holds it in place of its invite, with the
+/// key to pass on, and its reservation is held, with no invite stood on it. Its memory emptied
+/// as a restart empties it, what its person keeps sealed is held again, and it is that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_refused_device_stands_again_under_the_key_its_persons_other_device_handed_it() {
+    use kotton_wire::ipc::OperatorVerb;
+    use kotton_wire::rendezvous::AdmissionRule;
+    use kotton_net::rendezvous::AdmissionKey;
+    init_crypto();
+    let bx = a_box().await;
+    let mut desk = within("the operator's desktop", crate::common::relay::env_on(&bx.relay_addr)).await;
+    within("the operator's things", a_person_with_things(&mut desk.client, "lee", NOTE)).await;
+    bx.enrol_on(&mut desk.client, "lee").await;
+    assert_eq!(
+        rule_said(&mut desk.client, "lee", OperatorVerb::SetRule { rule: AdmissionRule::PeopleIInvite }).await,
+        AdmissionRule::PeopleIInvite
+    );
+    /// A relay invite the operator mints now, with the *invited* key and the key that opens it carries.
+    async fn invite(client: &mut kotton::KottonClient) -> (String, AdmissionKey, AdmissionKey) {
+        let text = match within_for(WHOLE, "relay invite kotton", client.as_operator("lee", "kotton", OperatorVerb::RelayInvite))
+            .await
+            .expect("the desktop's daemon answers")
+        {
+            UserResponse::RelayInvite { invite } => invite.expose().to_string(),
+            other => panic!("no relay invite was minted: {other:?}"),
+        };
+        match kotton_wire::line::InviteCode::parse(&text).expect("in the grammar") {
+            kotton_wire::line::InviteCode::Relay { invited, opens, .. } => {
+                (text, AdmissionKey::from_bytes(invited), AdmissionKey::from_bytes(opens))
+            }
+            other => panic!("not a relay's invite: {other:?}"),
+        }
+    }
+    let (first, first_invited, first_opens) = invite(&mut desk.client).await;
+
+    // The person's laptop and phone, one enrolled from the other, each a full device of theirs.
+    let laptop = spawn_device("the laptop").await;
+    let phone = spawn_device("the phone").await;
+    laptop.daemon.start_peer_listener_background(0).await.expect("the laptop's peer listener");
+    let mut client_l = connect_when_ready(&laptop.ipc, "the laptop's client").await;
+    let client_p = connect_when_ready(&phone.ipc, "the phone's client").await;
+    client_l.create_user("sam", crate::common::TEST_PASSPHRASE).await.expect("create_user on the laptop");
+    let (mut client_l, mut client_p, _) = enroll_streamed_as(client_l, client_p, "sam", "laptop", "phone", Posture::Full).await;
+    let (laptop_rt, phone_rt) = (laptop.daemon.runtime(), phone.daemon.runtime());
+    let phone_keys = phone_rt.reachability().relay_keys();
+
+    // Both stand the first invite.
+    for (client, what) in [(&mut client_l, "the laptop"), (&mut client_p, "the phone")] {
+        within(what, client.relay_stand("sam", &first)).await.expect("the first invite is stood at");
+    }
+    let live = |rt: Arc<kotton_device::DeviceRuntime>| async move {
+        for _ in 0..300 {
+            if rt.reachability().relay_readout().reservations_live > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(live(Arc::clone(&phone_rt)).await, "the phone's reservation under the first invite was not held");
+    assert_eq!(phone_keys.present_for("sam", &bx.relay_id), Some(first_invited.clone()));
+
+    // The operator rotates twice; the newest invite is stood on the laptop only.
+    for round in 1..=2 {
+        assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::RotateInvited).await, AdmissionRule::PeopleIInvite, "rotation {round}");
+    }
+    let (newest, newest_invited, newest_opens) = invite(&mut desk.client).await;
+    assert_ne!(newest_invited, first_invited);
+    within("the laptop", client_l.relay_stand("sam", &newest)).await.expect("the newest invite is stood at");
+    assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(first_invited.clone())).await), "the first invite is still read");
+    assert!(a_stand_at(&bx.relay_url, Some(newest_invited.clone())).await.is_ok(), "the newest invite is not read");
+    assert_eq!(phone_keys.present_for("sam", &bx.relay_id), Some(first_invited.clone()), "the phone's key moved with no hand");
+
+    // The phone dials the laptop, which hands it the pair it stands with.
+    let (_, laptop_hex) = client_l.get_node_identity().await.expect("the laptop's identity");
+    let laptop_pub: [u8; 32] = hex::decode(laptop_hex).unwrap().try_into().unwrap();
+    let row = kotton_peer::daemon::db::list_paired_nodes(&phone.daemon.machine_db(), "sam")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|n| n.public_key == laptop_pub)
+        .expect("the phone keeps a row for the laptop");
+    let laptop_addr: SocketAddr = format!("127.0.0.1:{}", crate::common::peer_port(&laptop_rt)).parse().unwrap();
+    let dial = kotton_wire::peer::PairedNode { addresses: vec![laptop_addr], ..row };
+    within("the phone dials the laptop", phone_rt.dialer().connect(dial, "sam")).await.expect("the phone reaches the laptop");
+
+    // At its next refused stand, the phone stands once more under the handed key, which the
+    // relay admits: held in place of the invite, with its key to pass on, and its
+    // reservation held.
+    let mut moved = false;
+    for _ in 0..400 {
+        if phone_keys.present_for("sam", &bx.relay_id) == Some(newest_invited.clone()) {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(moved, "the phone, refused, did not stand again under the key the laptop handed it");
+    assert_eq!(phone_keys.offer_for("sam", &bx.relay_id), Some(newest_opens.clone()), "the key to pass on did not move with it");
+    assert_ne!(phone_keys.offer_for("sam", &bx.relay_id), Some(first_opens));
+    assert!(live(Arc::clone(&phone_rt)).await, "the phone's reservation under the handed key was not held");
+
+    // A restart: nothing held in memory for the relay, then what the person keeps sealed held
+    // again, as the daemon's pass holds it at every start. What the sealed record holds is
+    // held as an invite; what the laptop may hand again meanwhile is held as handed, and is
+    // not what is read here.
+    phone_keys.release("sam", &bx.relay_id);
+    assert_eq!(phone_keys.present_for("sam", &bx.relay_id), None);
+    let mut kept = None;
+    for _ in 0..300 {
+        phone_rt.reach_changed().notify_one();
+        if let Some((key, kotton_peer::relay_keys::Tier::Invited)) = phone_keys.at("sam", &bx.relay_id).present {
+            kept = Some(key);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(kept, Some(newest_invited.clone()), "after a restart the phone's sealed record is not the key the relay admitted");
+    assert_eq!(phone_keys.offer_for("sam", &bx.relay_id), Some(newest_opens));
+    assert!(a_stand_at(&bx.relay_url, kept).await.is_ok(), "the relay does not read what the phone presents after a restart");
+}
+
 /// Where the six digits a device's admit asks for are shown: to the person who
 /// minted the invite, who reads them to the person admitting it. The admit is
 /// only as good as this — the digits are the whole of the security — so the

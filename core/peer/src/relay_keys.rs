@@ -37,10 +37,30 @@
 //! never handed on to this person's own devices as if it were theirs.
 //!
 //! **Held in memory only.** Nothing here is written to disk: the desktop's
-//! sealed record is the durable copy, and every other holder learns its key
-//! again at its next connect. Ranked tiers: *mine* kept here is never replaced,
-//! an invite the person stood this device with replaces what another device's
-//! answer taught, and a key that stands is never replaced by the key that opens.
+//! sealed record and the person's sealed invite are the durable copies, and
+//! every other holder learns its key again at its next connect. Ranked tiers:
+//! *mine* kept here is never replaced, an invite the person stood this device
+//! with replaces what another device handed, and a key that stands is never
+//! replaced by the key that opens.
+//!
+//! **What another of the person's own devices hands is a key to try, and the
+//! relay says which key stands** (kotton-protocol, "What a device does when its
+//! stand is not admitted"). A device that holds no key that stands at a relay
+//! holds the first pair one of its person's own full devices hands it for that
+//! relay. A device that holds one keeps it: a pair handed after is kept beside
+//! it as a key to try, by person and by the relay's key, never by an address a
+//! peer named ([`RelayKeyring::to_try_at`]). Where the relay answers a stand
+//! not admitted, in a channel completed under its own key, the device stands
+//! once more under each key to try that the person whose key was refused was
+//! handed for that relay, newest handed first, and the first the relay admits
+//! takes the place of the key it refused, with the key to pass on handed
+//! beside it, where that key is still the one held ([`RelayKeyring::admitted`]);
+//! where the relay admits none, what was held stays held. Nothing beside a key says
+//! which of two is the later: no count and no time. *Mine* kept here is never
+//! replaced so. A key to try that has not been tried is in memory only; one the
+//! relay admitted in place of an invite is sealed in the invite's place by
+//! whoever keeps that record ([`RelayKeyring::seal_admitted_with`]).
+//!
 //! An operator's device
 //! that is also a tenant of its own vault keeps
 //! presenting the key its own rule reads under *only my devices* — at its own
@@ -66,19 +86,28 @@ use std::sync::{Arc, RwLock};
 /// Which key a device presents at a relay, and where it came from. Ordered:
 /// a key of a higher rank is never replaced by one of a lower. What the person
 /// did on this device — an invite they stood it at the relay with, a credential
-/// it keeps — ranks above what another party's answer taught it.
+/// it keeps — ranks above what another party's answer handed it. A key another
+/// of the person's own devices hands replaces none of these by its rank: it is
+/// held only where no key that stands is, and otherwise takes a key's place
+/// only once the relay has refused that key and admitted it
+/// ([`RelayKeyring::admitted`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     /// The key that opens and nothing else, handed by a vault to its tenant:
     /// presented to open a door there, and never to stand.
     Opens,
-    /// A key that stands, learned from another of the person's own devices:
+    /// A key that stands, handed by another of the person's own devices:
     /// *mine* where the person operates the relay, *invited* where they were
-    /// invited to it.
+    /// invited to it. Held where this device held no key that stands there;
+    /// replaced by a later pair handed only once the relay refused it and
+    /// admitted that pair.
     Learned,
     /// The key the people an operator invites hold, from a relay's invite the
     /// person stood this device at the relay with. It replaces what another
-    /// device's answer taught, so an invite stood at is presented at once.
+    /// device handed, so an invite stood at is presented at once. A pair
+    /// another of the person's devices handed takes its place only once the
+    /// relay refused it and admitted that pair, which then stands in the
+    /// invite's sealed record as the invite did.
     Invited,
     /// The operator's own devices' key, from the sealed record this device
     /// keeps itself. Nothing a peer answers replaces it.
@@ -212,12 +241,19 @@ impl RefusedAtTheRelay {
         presenting: &Presenting,
         meeting: FirstContact,
     ) -> Option<Self> {
-        matches!(e, kotton_sys::net::TransportError::AuthenticationFailed(_)).then(|| Self {
+        not_admitted(e).then(|| Self {
             url: url.to_string(),
             presented: presenting.what(),
             meeting,
         })
     }
+}
+
+/// Whether `e` is a relay's answer not admitted, read inside its channel, and
+/// no other failure: a channel under another key than the one held, an upgrade
+/// answered with a status, a wait run out and *full* are each something else.
+pub fn not_admitted(e: &kotton_sys::net::TransportError) -> bool {
+    matches!(e, kotton_sys::net::TransportError::AuthenticationFailed(_))
 }
 
 impl std::fmt::Display for RefusedAtTheRelay {
@@ -266,6 +302,14 @@ pub fn relay_id(hex_key: Option<&str>) -> Option<RelayId> {
 #[derive(Clone, Default)]
 pub struct RelayKeyring {
     held: Arc<RwLock<HashMap<(String, RelayId), RelayKeys>>>,
+    /// The pairs the person's own full devices handed for a relay where this
+    /// device already held a key that stands there, by person and by the
+    /// relay's key: the keys to try when the relay refuses the one held
+    /// ([`Self::to_try_at`]). In memory only.
+    to_try: Arc<RwLock<HashMap<(String, RelayId), ToTry>>>,
+    /// Who keeps a pair the relay admitted in place of a key held, before it is
+    /// held ([`Self::seal_admitted_with`]).
+    seal: Arc<RwLock<Option<SealAdmitted>>>,
     /// What each paired node told a person about the relay it reserves at,
     /// kept per (person, node): the relay's key, the address it named, and the
     /// admission key **that node handed over**, if any. A relayed dial to that
@@ -286,6 +330,53 @@ struct PeerRelay {
 
 /// Whose answer, from which node: a person, and the node's public key.
 type Reach = (String, [u8; 32]);
+
+/// What keeps a pair the relay admitted in place of the key `user` held there.
+/// Asked before the pair is held, so nothing hands the pair on before its
+/// record has it.
+///
+/// `(user, relay, refused, key that stands, key to pass on)`: the record is to
+/// take the pair only where it still holds `refused`, the key the relay refused.
+pub type SealAdmitted = Arc<dyn Fn(&str, &RelayId, &AdmissionKey, &AdmissionKey, Option<&AdmissionKey>) + Send + Sync>;
+
+/// The pairs kept to try at one person's slot for one relay, one for each device that
+/// handed one, newest handed first ([`RelayKeyring::to_try`]).
+type ToTry = Vec<Handed>;
+
+/// One pair handed for a relay and kept to try ([`RelayKeyring::to_try`]).
+#[derive(Clone)]
+struct Handed {
+    key: AdmissionKey,
+    offer: Option<AdmissionKey>,
+    /// The device that handed it: each of the person's devices has one pair
+    /// to try here, the last it handed.
+    from: [u8; 32],
+}
+
+/// A key to stand under once more at a relay that refused the key held there:
+/// whose it is, the key it would take the place of, the key, and the key to
+/// pass on handed with it ([`RelayKeyring::to_try_at`]). Its `Debug` names no
+/// key.
+#[derive(Clone)]
+pub struct Trial {
+    user: String,
+    refused: AdmissionKey,
+    key: AdmissionKey,
+    offer: Option<AdmissionKey>,
+}
+
+impl Trial {
+    /// The key to stand under.
+    pub fn key(&self) -> &AdmissionKey {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for Trial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Trial(<redacted>)")
+    }
+}
 
 impl std::fmt::Debug for RelayKeyring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -423,19 +514,24 @@ impl RelayKeyring {
     /// invite the person stood here with — is the caller's to hold again.
     pub fn release(&self, user: &str, relay: &RelayId) {
         self.held.write().unwrap().remove(&slot(user, relay));
+        self.to_try.write().unwrap().remove(&slot(user, relay));
     }
 
     /// Forget everything `user` holds at every relay — a vault told a new reach
     /// set drops the keys of the relays it no longer stands at.
     pub fn forget(&self, user: &str) {
         self.held.write().unwrap().retain(|(u, _), _| u != user);
+        self.to_try.write().unwrap().retain(|(u, _), _| u != user);
     }
 
     /// Hold `key` for `user` to present at `relay` as `tier`, and `offer`
-    /// with it where `key` stands. Refused — nothing changes — when a key of a
-    /// higher tier is held; the same tier replaces it (a rotation). The key
+    /// with it where `key` stands: an invite stood here, or the key that opens
+    /// a vault handed. Refused — nothing changes — when a key of a higher tier
+    /// is held; the same tier replaces it (an invite stood again). The key
     /// that opens is offered on only beside a key that stands, and is never
     /// that key: an `offer` equal to `key` is refused, and nothing changes.
+    /// What another of the person's own devices hands goes through
+    /// [`Self::hand`], never this.
     fn hold(&self, user: &str, relay: &RelayId, key: AdmissionKey, tier: Tier, offer: Option<AdmissionKey>) {
         if offer.as_ref() == Some(&key) {
             tracing::warn!("a key that opens handed as the key that stands beside it; nothing held");
@@ -492,10 +588,12 @@ impl RelayKeyring {
     /// is comes from who answered: from a node that `offers` — one of the
     /// person's own full devices, which hands only a key it stands with
     /// ([`Self::for_own_device`]) — `present` is a key that stands, with the key
-    /// that opens beside it where that device holds one; from any other node, a
-    /// vault's word to its tenant, `present` is the key that opens. Neither
-    /// replaces a key the person put on this device, so a peer that answers
-    /// falsely cannot take its place. A key that does not parse teaches nothing.
+    /// that opens beside it where that device holds one, held where no key
+    /// that stands is and otherwise kept to try ([`Self::hand`]); from any
+    /// other node, a vault's word to its tenant, `present` is the key that
+    /// opens. Neither replaces a key that stands on a peer's word: only the
+    /// relay's refusal of the key held and its admission of the key handed do
+    /// ([`Self::admitted`]). A key that does not parse teaches nothing.
     ///
     /// **An `offer` is learned only from a node that `offers`: one the
     /// person's rows say holds their keys** ([`offers_from`]). From a cosigner or a blind storage an
@@ -508,7 +606,7 @@ impl RelayKeyring {
     /// without one; any other answer's `present` is held as the key that opens,
     /// which is how a vault hands its tenant that key, and it never stands for
     /// this device.
-    fn learn(
+    pub(crate) fn learn(
         &self,
         user: &str,
         node: &[u8; 32],
@@ -538,10 +636,106 @@ impl RelayKeyring {
         let (Some(admission), Some(present)) = (admission, present) else { return };
         if offers {
             let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
-            self.hold(user, relay, present, Tier::Learned, offer);
+            self.hand(user, node, relay, present, offer);
         } else {
             self.hold(user, relay, present, Tier::Opens, None);
         }
+    }
+
+    /// A pair `node`, one of `user`'s own full devices, handed for `relay`: the
+    /// key it stands with there, `key`, and the key to pass on, `offer`. Held
+    /// where `user` holds no key that stands at `relay`; otherwise kept beside
+    /// the key held as a key to try, the last `node` handed, newest first. A
+    /// pair whose key to stand with is the key held brings nothing, its key to
+    /// pass on included, whatever is held beside that key. Never kept where this
+    /// device keeps *mine* for the relay it operates. A pair whose key to pass
+    /// on is its key to stand with is refused, and nothing changes.
+    fn hand(&self, user: &str, node: &[u8; 32], relay: &RelayId, key: AdmissionKey, offer: Option<AdmissionKey>) {
+        if offer.as_ref() == Some(&key) {
+            tracing::warn!("a key that opens handed as the key that stands beside it; nothing held");
+            return;
+        }
+        let mut held = self.held.write().unwrap();
+        let entry = held.entry(slot(user, relay)).or_default();
+        match &entry.present {
+            None | Some((_, Tier::Opens)) => {
+                entry.present = Some((key, Tier::Learned));
+                entry.offer = offer;
+            }
+            Some((_, Tier::KeptMine)) => {}
+            Some((have, _)) if *have == key => {}
+            Some(_) => {
+                let mut to_try = self.to_try.write().unwrap();
+                let pairs = to_try.entry(slot(user, relay)).or_default();
+                pairs.retain(|p| p.from != *node && p.key != key);
+                pairs.insert(0, Handed { key, offer, from: *node });
+            }
+        }
+    }
+
+    /// The keys to stand under once more at `relay`, which refused `refused`
+    /// to a stand: the pairs kept to try for the person whose key that stands
+    /// there is `refused`, newest handed first, each distinct from `refused`
+    /// and from each other — and for no one else, so one person's refusal
+    /// never stands another's keys. Where more than one person on this
+    /// machine holds `refused` there, each one's pairs, person by person. None
+    /// where `refused` is *mine* this device keeps for the relay it operates,
+    /// which is never replaced so, and none where nothing was presented.
+    pub fn to_try_at(&self, relay: &RelayId, refused: Option<&AdmissionKey>) -> Vec<Trial> {
+        let Some(refused) = refused else { return Vec::new() };
+        let held = self.held.read().unwrap();
+        let mut whose: Vec<&String> = held
+            .iter()
+            .filter(|((_, r), _)| r == relay)
+            .filter(|(_, k)| matches!(&k.present, Some((key, t)) if key == refused && *t > Tier::Opens && *t != Tier::KeptMine))
+            .map(|((user, _), _)| user)
+            .collect();
+        whose.sort();
+        let to_try = self.to_try.read().unwrap();
+        let mut trials: Vec<Trial> = Vec::new();
+        for user in whose {
+            for p in to_try.get(&slot(user, relay)).into_iter().flatten() {
+                if p.key != *refused && !trials.iter().any(|t| t.key == p.key) {
+                    trials.push(Trial { user: user.clone(), refused: refused.clone(), key: p.key.clone(), offer: p.offer.clone() });
+                }
+            }
+        }
+        trials
+    }
+
+    /// The relay admitted `trial` to a stand after refusing the key its
+    /// person held there. Where that person's slot still holds the refused key
+    /// — compared, and then replaced, under one hold of the keyring — the
+    /// keeper seals the pair in that key's place ([`Self::seal_admitted_with`]),
+    /// and the person holds it in place of that key, with the key to pass on
+    /// handed beside it, at the tier the refused key held. Answers whether it
+    /// did. Where the slot holds anything else — an invite stood since the
+    /// refusal, a pair admitted by another stand, nothing — nothing is
+    /// replaced or sealed. The pair stays among the keys to try, where it is
+    /// never tried while it is the key held. *Mine* kept is never replaced.
+    pub fn admitted(&self, relay: &RelayId, trial: &Trial) -> bool {
+        let seal = self.seal.read().unwrap().clone();
+        let mut held = self.held.write().unwrap();
+        let Some(entry) = held.get_mut(&slot(&trial.user, relay)) else { return false };
+        let tier = match &entry.present {
+            Some((key, t)) if *key == trial.refused && *t > Tier::Opens && *t != Tier::KeptMine => *t,
+            _ => return false,
+        };
+        if let Some(seal) = seal {
+            seal(&trial.user, relay, &trial.refused, &trial.key, trial.offer.as_ref());
+        }
+        entry.present = Some((trial.key.clone(), tier));
+        entry.offer = trial.offer.clone();
+        true
+    }
+
+    /// Who keeps a pair the relay admitted in place of a key held: `kuserd`,
+    /// which seals it in place of the invite it replaced, where that record
+    /// still holds the refused key, so the next start presents it first. Asked
+    /// before the pair is held, under the keyring's hold: the keeper reads
+    /// nothing of the keyring. One keeper; a second call replaces the first.
+    pub fn seal_admitted_with(&self, seal: SealAdmitted) {
+        *self.seal.write().unwrap() = Some(seal);
     }
 
     /// The relay `node` last told `user` it reserves at, by its key, when
@@ -1235,5 +1429,156 @@ pub(crate) mod tests {
         let operator = RelayKeyring::default();
         operator.hold_as_operator("lee", &R, None, k(1), Some(k(1)));
         assert_eq!((operator.present_at(&R), operator.offer_for("lee", &R)), (Some(k(1)), None), "mine was offered on as the key that opens");
+    }
+
+    /// **A pair whose key to pass on is its key to stand with is refused, held
+    /// or not.** Handed to a device that holds no key that stands, nothing is
+    /// held; handed to one that holds an invite, nothing is kept to try, so no
+    /// refusal of the invite ever presents it.
+    #[test]
+    fn a_handed_pair_whose_key_to_pass_on_is_its_key_to_stand_with_is_never_kept_to_try() {
+        let bare = RelayKeyring::default();
+        bare.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(5))));
+        assert_eq!(bare.at("sam", &R).present, None, "a pair whose key to pass on is its key to stand with was held");
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(5))));
+        assert!(ring.to_try_at(&R, Some(&k(1))).is_empty(), "a pair whose key to pass on is its key to stand with was kept to try");
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        assert_eq!(ring.to_try_at(&R, Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>(), vec![k(5)], "the control");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+    }
+
+    /// **The key an operator's device keeps for the relay it operates is never
+    /// replaced by a handed key.** What another of the operator's devices hands
+    /// is not kept to try there; a refusal of *mine* tries nothing; and a pair
+    /// the relay admitted for that person changes nothing held, and is not
+    /// sealed. A learned *mine* is a key handed like any other.
+    #[test]
+    fn the_key_an_operators_device_keeps_is_never_replaced_by_a_handed_key() {
+        let ring = RelayKeyring::default();
+        ring.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
+        ring.learn("lee", &NODE, FULL, URL, &R, Some(&answer(3, Some(4))));
+        assert!(ring.to_try_at(&R, Some(&k(1))).is_empty(), "a key handed beside mine kept is tried");
+        let sealed = Arc::new(std::sync::Mutex::new(0));
+        ring.seal_admitted_with({
+            let sealed = Arc::clone(&sealed);
+            Arc::new(move |_, _, _, _, _| *sealed.lock().unwrap() += 1)
+        });
+        assert!(!ring.admitted(&R, &Trial { user: "lee".into(), refused: k(1), key: k(3), offer: Some(k(4)) }));
+        assert_eq!(ring.at("lee", &R).present, Some((k(1), Tier::KeptMine)), "mine kept was replaced");
+        assert_eq!(ring.offer_for("lee", &R), Some(k(2)));
+        assert_eq!(*sealed.lock().unwrap(), 0, "a pair was sealed in place of mine");
+    }
+
+    /// **A key to try is kept by the relay's key, never by an address a peer
+    /// named.** Two of the person's devices hand keys for one relay, each beside
+    /// an address of its own spelling: both are keys to try at that relay's key,
+    /// newest handed first, and neither is one at another relay. A device hands
+    /// one pair to try: what it hands next replaces what it handed before, and a
+    /// key two devices handed is one key to try.
+    #[test]
+    fn a_key_to_try_is_kept_by_the_relays_key_and_never_by_an_address() {
+        const A: [u8; 32] = [3u8; 32];
+        const B: [u8; 32] = [4u8; 32];
+        const OTHER: RelayId = [2u8; 32];
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.learn("sam", &A, FULL, URL, &R, Some(&answer(5, Some(6))));
+        ring.learn("sam", &B, FULL, "http://r.example:7700/", &R, Some(&answer(7, Some(8))));
+        let tried = |relay: &RelayId| ring.to_try_at(relay, Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>();
+        assert_eq!(tried(&R), vec![k(7), k(5)], "newest handed first, by the relay's key");
+        assert!(tried(&OTHER).is_empty(), "a key handed for one relay is tried at another");
+        ring.learn("sam", &A, FULL, URL, &R, Some(&answer(9, Some(10))));
+        assert_eq!(tried(&R), vec![k(9), k(7)], "a device's earlier pair was kept beside its later one");
+        ring.learn("sam", &B, FULL, URL, &R, Some(&answer(9, Some(10))));
+        assert_eq!(tried(&R), vec![k(9)], "one key handed by two devices is two keys to try");
+        assert_eq!(ring.present_at(&R), Some(k(1)), "a handed key took the place of the invite");
+        ring.release("sam", &R);
+        assert!(tried(&R).is_empty(), "a relay released keeps keys to try");
+    }
+
+    /// A keyring whose keeper records each pair it is asked to seal: whose,
+    /// where, the key refused, and the pair.
+    #[allow(clippy::type_complexity)]
+    fn keeping() -> (RelayKeyring, Arc<std::sync::Mutex<Vec<(String, RelayId, AdmissionKey, AdmissionKey, Option<AdmissionKey>)>>>) {
+        let ring = RelayKeyring::default();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ring.seal_admitted_with({
+            let seen = Arc::clone(&seen);
+            Arc::new(move |user, relay, refused, key, opens| {
+                seen.lock().unwrap().push((user.to_string(), *relay, refused.clone(), key.clone(), opens.cloned()));
+            })
+        });
+        (ring, seen)
+    }
+
+    /// **A pair the relay admitted is sealed and held in place of the key it
+    /// refused.** The keeper is asked with the person, the relay, the key
+    /// refused and the pair; then the pair is held at the refused key's tier,
+    /// with its key to pass on, and is never tried while it is held.
+    #[test]
+    fn a_pair_the_relay_admitted_is_sealed_before_it_is_held() {
+        let (ring, seen) = keeping();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        let trial = ring.to_try_at(&R, Some(&k(1))).remove(0);
+        assert!(ring.admitted(&R, &trial));
+        assert_eq!(*seen.lock().unwrap(), vec![("sam".to_string(), R, k(1), k(5), Some(k(6)))], "not sealed");
+        assert_eq!(ring.at("sam", &R).present, Some((k(5), Tier::Invited)));
+        assert_eq!(ring.offer_for("sam", &R), Some(k(6)));
+        assert!(ring.to_try_at(&R, Some(&k(5))).is_empty(), "the key held is a key to try");
+        assert!(!format!("{trial:?}").contains(&k(5).to_text()), "a trial's Debug names its key");
+    }
+
+    /// **A pair takes the place only of the key the relay refused, where it is
+    /// still held.** Between the refusal and the admission the person stands a
+    /// new invite here: the admission replaces nothing and seals nothing. Nor
+    /// does a second admission after a first replaced the refused key, nor one
+    /// for a slot released meanwhile.
+    #[test]
+    fn a_pair_admitted_after_the_key_held_changed_replaces_and_seals_nothing() {
+        let (ring, seen) = keeping();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        ring.learn("sam", &[8u8; 32], FULL, URL, &R, Some(&answer(7, Some(8))));
+        let trials = ring.to_try_at(&R, Some(&k(1)));
+        ring.hold_invited("sam", &R, k(9), Some(k(10)));
+        assert!(!ring.admitted(&R, &trials[0]), "an invite stood since the refusal was replaced");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(9)), Some(k(10))));
+        assert!(seen.lock().unwrap().is_empty(), "a pair was sealed over an invite stood since the refusal");
+
+        let ring2 = RelayKeyring::default();
+        ring2.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring2.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        ring2.learn("sam", &[8u8; 32], FULL, URL, &R, Some(&answer(7, Some(8))));
+        let trials = ring2.to_try_at(&R, Some(&k(1)));
+        assert!(ring2.admitted(&R, &trials[0]));
+        assert!(!ring2.admitted(&R, &trials[1]), "a second admission replaced the first");
+        assert_eq!(ring2.present_at(&R), Some(trials[0].key().clone()));
+        ring2.release("sam", &R);
+        assert!(!ring2.admitted(&R, &trials[1]), "a released slot was held again");
+        assert_eq!(ring2.present_for("sam", &R), None);
+    }
+
+    /// **One person's refusal never stands another's keys.** Two people on
+    /// this machine hold keys at one relay, each with a key to try their own
+    /// devices handed. The relay refuses one person's key: only that person's
+    /// keys to try are listed; a pair admitted for the other, offered as if
+    /// for that refusal, replaces and seals nothing.
+    #[test]
+    fn the_keys_to_try_are_those_of_the_person_whose_key_was_refused() {
+        let (ring, seen) = keeping();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
+        ring.hold_invited("jo", &R, k(11), Some(k(12)));
+        ring.learn("jo", &[8u8; 32], FULL, URL, &R, Some(&answer(15, Some(16))));
+        let keys = |refused: u8| ring.to_try_at(&R, Some(&k(refused))).iter().map(|t| t.key().clone()).collect::<Vec<_>>();
+        assert_eq!(keys(1), vec![k(5)], "another person's key was listed for a refusal of sam's");
+        assert_eq!(keys(11), vec![k(15)]);
+        assert!(keys(20).is_empty(), "a key no one holds lists keys to try");
+        assert!(!ring.admitted(&R, &Trial { user: "jo".into(), refused: k(1), key: k(15), offer: Some(k(16)) }));
+        assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Invited)), "jo's key was replaced on sam's refusal");
+        assert!(seen.lock().unwrap().is_empty(), "jo's record was sealed on sam's refusal");
     }
 }
