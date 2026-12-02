@@ -123,6 +123,13 @@ impl Operator {
         let signature = self.sk.sign(&operator_signing_input(hash, &signed)).to_bytes();
         OperatorAsk { key: self.key(), says: says.clone(), signature }.encode().to_vec()
     }
+
+    /// `signed`, as written, under this operator's signature over the channel of `hash`: an ask
+    /// whose signature holds whatever its places say.
+    pub(crate) fn sign_as_written(&self, hash: &[u8; 32], signed: &[u8]) -> Vec<u8> {
+        let signature = self.sk.sign(&operator_signing_input(hash, signed)).to_bytes();
+        [signed, &signature[..]].concat()
+    }
 }
 
 pub(crate) fn state_dir() -> PathBuf {

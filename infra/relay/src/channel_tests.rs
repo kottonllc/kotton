@@ -156,12 +156,14 @@ async fn serve(rule: AdmissionRule) -> (String, Arc<AppState>) {
 }
 
 pub(crate) async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
-    serve_bounded(rule, MAX_UNASKED).await
+    serve_bounded(&"ab".repeat(32), rule, MAX_UNASKED).await
 }
 
-async fn serve_bounded(rule: RuleState, unasked: usize) -> (String, Arc<AppState>) {
+/// A relay serving under `rule`, whose operators' file names `operators`, and that holds at most
+/// `unasked` channels with no ask read yet.
+async fn serve_bounded(operators: &str, rule: RuleState, unasked: usize) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
-        admission: Admission::in_memory(&"ab".repeat(32), rule),
+        admission: Admission::in_memory(operators, rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
         operator_asks: Default::default(),
@@ -612,7 +614,7 @@ async fn a_stand_past_the_relays_places_is_not_admitted_and_one_for_strangers_st
 /// is closed having been written nothing, and a channel that asks gives its place back.
 #[tokio::test]
 async fn channels_that_have_not_yet_asked_are_bounded_relay_wide() {
-    let (addr, _) = serve_bounded(RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, 2).await;
+    let (addr, _) = serve_bounded(&"ab".repeat(32), RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, 2).await;
     let (mut a, mut a_ch) = channel(&addr).await;
     let (_b, _b_ch) = channel(&addr).await;
     // A third, while two have not asked: nothing is written, not even a version's answer.
@@ -786,18 +788,61 @@ fn an_operators_ask_not_admitted_is_one_answer_and_the_first_two_one_work() {
     assert!(matches!(admitted, (Answer::Operator(_), 1)), "the operator's read: {admitted:?}");
 }
 
-/// **Over the route, the three are one answer**: a key that is no operator's, a signature that
-/// does not hold, and an ask of a kind the relay does not know are each answered not admitted, the
-/// same bytes once opened, and the relay closes after each.
+/// **An ask under the operator's own signature that is out of its one form is not admitted, and
+/// changes nothing.** A read whose first place holds a key, and a set whose rule's byte is none of
+/// the three, each signed by the operator over the channel's hash so that the signature holds: not
+/// admitted, and the rule and its counts read after them are the rule read before.
+#[test]
+fn an_ask_under_the_operators_signature_out_of_its_one_form_is_not_admitted_and_changes_nothing() {
+    use kotton_wire::relay::{OperatorAsk, OperatorSays, OPERATOR_READ};
+    let op = crate::rule_tests::Operator::new();
+    let (state, mut fresh_channel) = bare_state(&op);
+    let read = |fresh_channel: &mut dyn FnMut() -> (kotton_handshake::relay::RelayChannel, [u8; 32])| {
+        let (rc, hash) = fresh_channel();
+        super::operator_at(&state, &rc, &op.ask(&hash, &OperatorSays::Read))
+    };
+    let before = read(&mut fresh_channel);
+    assert!(matches!(before, Answer::Operator(_)), "the operator's read: {before:?}");
+    let key = [7u8; 32];
+    // A read whose first place holds a key: a set's bytes, its kind made a read's, its rule none.
+    let mut read_naming_a_key =
+        OperatorAsk::signed_part(&op.key(), &OperatorSays::Set { rule: AdmissionRule::OnlyMyDevices, mine: Some(key), invited: None, opens: None });
+    read_naming_a_key[33] = OPERATOR_READ;
+    read_naming_a_key[34] = 0;
+    // A set whose rule's byte is 4, with a key in a place that would take it.
+    let mut rule_of_four =
+        OperatorAsk::signed_part(&op.key(), &OperatorSays::Set { rule: AdmissionRule::OnlyMyDevices, mine: Some(key), invited: None, opens: None });
+    rule_of_four[34] = 4;
+    for (what, signed) in [("a read naming a key", read_naming_a_key), ("a rule byte of 4", rule_of_four)] {
+        let (rc, hash) = fresh_channel();
+        let ask = op.sign_as_written(&hash, &signed);
+        assert_eq!(super::operator_at(&state, &rc, &ask), Answer::NotAdmitted, "{what}");
+        assert_eq!(read(&mut fresh_channel), before, "{what}: the rule or its counts changed");
+    }
+}
+
+/// **Over the route, the three are one answer**: a key that is no operator's, the operator's own
+/// key under a signature that does not hold, and an ask of a kind the relay does not know are each
+/// answered not admitted, the same bytes once opened, and the relay closes after each. The
+/// operator's own read under a signature that holds is admitted at the same relay.
 #[tokio::test]
 async fn an_operators_ask_not_admitted_and_a_kind_not_known_are_one_answer_on_the_route() {
     use kotton_wire::relay::OperatorSays;
-    let (addr, _) = serve(AdmissionRule::Anyone).await;
+    let op = crate::rule_tests::Operator::new();
+    let (addr, _) = serve_bounded(&op.hex(), RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, MAX_UNASKED).await;
     let stranger = crate::rule_tests::Operator::new();
+    {
+        let (mut conn, mut ch) = channel(&addr).await;
+        let ask_bytes = op.ask(ch.hash(), &OperatorSays::Read);
+        conn.send(&ch.channel().seal(&ask_bytes).expect("seal")).await;
+        let body = conn.read_frame().await.expect("an answer");
+        let plain = ch.channel().open(&body).expect("opens");
+        assert!(matches!(Answer::decode(&plain), Ok(Answer::Operator(_))), "the operator's own read is admitted");
+    }
     let cases: [(&str, MakeAsk); 3] = [
         ("a key that is no operator's", Box::new(|h: &[u8; 32]| stranger.ask(h, &OperatorSays::Read))),
         ("a signature that does not hold", Box::new(|h: &[u8; 32]| {
-            let mut ask = stranger.ask(h, &OperatorSays::Read);
+            let mut ask = op.ask(h, &OperatorSays::Read);
             ask[kotton_wire::relay::OPERATOR_SIGNED_LEN + 32] ^= 1;
             ask
         })),

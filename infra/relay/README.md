@@ -117,8 +117,8 @@ nobody**: no reservation, no circuit, no address kept. `curl http://<host>:7700/
   nothing else. Handles are per-contact and per-epoch, so they name no one durably.
 - Circuit frames are mTLS ciphertext between the two devices; the relay cannot read them.
 - Every ask is made inside the relay's channel, under its key; no route reads a label, a
-  signature or a tag from a header. The operator's route reads its operator's own key, a time
-  and a signature.
+  signature or a tag from a header. What its operator says, to read or set the rule, is an ask
+  in the channel too, and the relay reads no clock.
 - What it keeps is its own configuration: the rule, the operators' public keys, its own key
   (`identity.key`, mode `0600`, made at creation) and the lock file `create` and a serving
   relay take (`instance.lock`), in `KOTTON_RELAY_STATE_DIR`. Nothing it carries is kept.
