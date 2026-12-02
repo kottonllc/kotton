@@ -1171,7 +1171,7 @@ fn forgotten(gone: &kotton::ForgottenCredential) -> Vec<Out> {
         format!(
             "yes, and it did not admit the request, by its own word, without saying why: either this key is not one \
              of its operators, and nothing more is owed there, or the {word} is of a build before an operator's ask, \
-             and this key stays enrolled there until you revoke it: `{}` (or upgrade it and forget again)",
+             and this key stays enrolled there until you revoke it: `{}`",
             revoke_at(gone.service, &gone.key)
         )
     } else {
