@@ -699,12 +699,14 @@ async fn hold_reservation(
 /// device holds there ([`RelayKeyring::present_at`], read at every attempt, so a key held or
 /// rotated while the loop waited is the one presented). Where the relay answers that stand not
 /// admitted — inside its channel, and no other failure — once more under each other key the
-/// person's own devices handed for that relay ([`RelayKeyring::to_try_at`]), newest handed
-/// first, stopping at the first it admits, which is then held in place of the key refused
-/// ([`RelayKeyring::admitted`]). So a refusal of the key held costs one stand for each such
-/// key, and a key held that is admitted costs none. Where none is admitted, nothing held
-/// changes and the relay's refusal of the key held is the answer. A relay whose key is not on
-/// record has no keys held for it, and is stood at once.
+/// person whose key was refused was handed for that relay ([`RelayKeyring::to_try_at`]),
+/// newest handed first, stopping at the first it admits, which is then held in place of the
+/// key refused where that key is still the one held ([`RelayKeyring::admitted`]). A stand
+/// that fails short of the relay's answer ends the stands for that refusal. So a refusal of
+/// the key held costs at most one stand for each such key, and a key held that is admitted
+/// costs none. Where none is admitted, nothing held changes and the relay's refusal of the
+/// key held is the answer. A relay whose key is not on record has no keys held for it, and is
+/// stood at once.
 async fn stand_at<T, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, mut stand: F) -> Result<T, TransportError>
 where
     F: FnMut(Option<AdmissionKey>) -> Fut,
@@ -719,11 +721,18 @@ where
     for trial in keys.to_try_at(&relay, held.as_ref()) {
         match stand(Some(trial.key().clone())).await {
             Ok(standing) => {
-                tracing::info!("the relay admitted a key this person's own device handed, in place of the key it refused");
-                keys.admitted(&relay, &trial);
+                if keys.admitted(&relay, &trial) {
+                    tracing::info!("the relay admitted a key this person's own device handed, in place of the key it refused");
+                } else {
+                    tracing::info!("the relay admitted a key this person's own device handed; the key held changed meanwhile, and stays");
+                }
                 return Ok(standing);
             }
-            Err(e) => tracing::debug!(error = %e, "a key this person's own device handed was not admitted either"),
+            Err(e) if crate::relay_keys::not_admitted(&e) => {}
+            Err(e) => {
+                tracing::info!(error = %e, "a stand under a key this person's own device handed failed short of an answer; no more are made for this refusal");
+                break;
+            }
         }
     }
     Err(refused)
@@ -1040,5 +1049,69 @@ mod tests {
         assert!(stand_at(&ring, Some(R), |key| relay.stand(key)).await.is_err());
         assert_eq!(relay.stands(), vec![Some(k(1))], "a refusal of mine kept tried a handed key");
         assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::KeptMine)));
+    }
+
+    /// What one of `user`'s own full devices, `node`, hands for `relay`.
+    fn handed_to(ring: &RelayKeyring, user: &str, node: u8, relay: &RelayId, present: u8, offer: u8) {
+        let a = kotton_wire::rendezvous::RelayAdmission {
+            present: kotton_wire::ipc::SecretText::new(k(present).to_text()),
+            offer: Some(kotton_wire::ipc::SecretText::new(k(offer).to_text())),
+        };
+        ring.learn(user, &[node; 32], true, URL, relay, Some(&a));
+    }
+
+    /// **Two people at one relay: one's key refused, the other's handed key is never stood
+    /// under.** Sam holds an invite, Jo a key one of Jo's devices handed, and each was handed
+    /// another key, which the relay reads only of Jo's. The relay refuses Sam's key, the one
+    /// this machine presents: one stand, under it, and none under Jo's. Jo's key held, Sam's
+    /// and Jo's records, are as they were: nothing is sealed.
+    #[tokio::test]
+    async fn one_persons_refusal_never_stands_anothers_handed_key() {
+        let ring = RelayKeyring::default();
+        let sealed = Arc::new(std::sync::Mutex::new(0));
+        ring.seal_admitted_with({
+            let sealed = Arc::clone(&sealed);
+            Arc::new(move |_, _, _, _, _| *sealed.lock().unwrap() += 1)
+        });
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed_to(&ring, "sam", 3, &R, 3, 4);
+        handed_to(&ring, "jo", 4, &R, 11, 12);
+        handed_to(&ring, "jo", 5, &R, 15, 16);
+        assert_eq!(ring.present_at(&R), Some(k(1)), "the machine presents sam's invite");
+        let relay = ARelay::reading(&[k(15), k(11)]);
+        let answer = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(3))], "a key another person's device handed was stood under");
+        assert!(matches!(&answer, Err(e) if crate::relay_keys::not_admitted(e)), "sam's keys were not refused");
+        assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Learned)), "jo's key held changed");
+        assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::Invited)));
+        assert_eq!(*sealed.lock().unwrap(), 0, "a record was sealed");
+    }
+
+    /// **A trial that fails short of the relay's answer ends the trials for that refusal.**
+    /// The held key is refused; the newest key handed meets a channel under another key, and
+    /// the key handed before it, which the relay would admit, is not stood under. What was held
+    /// stays held, and the answer is the relay's refusal.
+    #[tokio::test]
+    async fn a_trial_that_fails_short_of_an_answer_ends_the_trials() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4);
+        handed(&ring, 4, &R, 5, 6);
+        let relay = ARelay::reading(&[k(3)]);
+        let refused = stand_at(&ring, Some(R), |key| {
+            let short = key == Some(k(5));
+            let answer = relay.stand(key);
+            async move {
+                if short {
+                    Err(TransportError::AnotherKey("another key".into()))
+                } else {
+                    answer.await
+                }
+            }
+        })
+        .await;
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "the trials went on past a stand that failed short of an answer");
+        assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
     }
 }
