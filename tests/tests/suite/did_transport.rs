@@ -162,16 +162,6 @@ async fn quic_mtls_revocation_live() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 7 — a relay keeps no address for a label and answers none, so there is no
-// push and no lookup to stand in for.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Task 8 — the relay inbox — was deleted 2026-09-04 (RFC-0083 R1): the relay
-// carries and keeps nothing, so there is no inbox to be opaque about.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Task 10 — mDNS loopback peer discovery
 // ---------------------------------------------------------------------------
 

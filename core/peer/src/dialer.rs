@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Dialing a paired peer — the direct path to the address held, and the relayed fallback.
 //!
-//! Wires the direct rung ([`nat_connect`]) and the relay's circuit to
+//! Wires the direct rung ([`direct_dial`]) and the relay's circuit to
 //! [`KottonPeerObjectStorage`] so that any caller can obtain a live
 //! `ObjectStorage` backed by a paired peer.
 //!
@@ -18,7 +18,7 @@
 //! Resolving a `peer_did` to a [`PairedNode`] happens in the caller, which has
 //! the database. This receives an already-resolved node.
 
-use crate::nat::{nat_connect, NatConfig, NatResult};
+use crate::nat::{direct_dial, DirectDial, NatConfig};
 use kotton_wire::peer::PairedNode;
 use kotton_wire::ipc::SealedVerb;
 use kotton_wire::{UserRequest, UserResponse};
@@ -62,7 +62,7 @@ pub enum RowsSay {
 ///
 /// Steps performed:
 /// 1. Build [`NatConfig`] from `rt.config.nat`.
-/// 2. Run [`nat_connect`] — tries direct QUIC to the address held, then the relay's circuit.
+/// 2. Run [`direct_dial`] — tries direct QUIC to the address held, then the relay's circuit.
 /// 3. Wrap the resulting `quinn::Connection` in a [`QuicPeerChannel`].
 /// 4. Wrap the channel in a [`KottonPeerObjectStorage`] targeting `user_id`'s
 ///    `"local"` mount on the remote daemon.
@@ -307,7 +307,7 @@ async fn open_channel(
 
     let direct_addr = node.addresses.first().copied();
 
-    let result = nat_connect(
+    let result = direct_dial(
         &rt.signing_key,
         &rt.offer,
         node.public_key,
@@ -323,12 +323,12 @@ async fn open_channel(
     let mut observed_direct_addr: Option<std::net::SocketAddr> = None;
 
     let channel: Arc<dyn crate::channel::PeerChannel> = match result {
-        NatResult::Direct(conn) => {
+        DirectDial::Direct(conn) => {
             observed_direct_addr = Some(conn.remote_address());
             Arc::new(QuicPeerChannel::new(conn))
         }
-        NatResult::Failed(e) => {
-            // Tier 4: relayed fallback through the Kotton relay. The relay bridges a WebSocket;
+        DirectDial::Failed(e) => {
+            // No direct path: the relay's circuit. The relay bridges a WebSocket;
             // the handshake runs end to end inside it, to the peer's key.
             if peer_relay(node, &config).is_empty() {
                 return Err(anyhow::anyhow!(
@@ -462,7 +462,7 @@ fn peer_relay<'a>(node: &'a PairedNode, config: &'a NatConfig) -> &'a str {
     }
 }
 
-/// Dial a paired peer through the Kotton relay (the tier-4 relayed fallback).
+/// Dial a paired peer through the relay's circuit, where the direct path failed.
 ///
 /// The circuit is named at both ends by **per-pair, per-epoch handles**
 /// (ROTATING-RENDEZVOUS-HANDLES step 6): the dial authenticates as this
@@ -507,8 +507,8 @@ async fn relayed_dial(
     Err(last_err.expect("circuit_attempts is never empty"))
 }
 
-/// A [`PeerChannel`] backed by a relayed connection — the tier-4 relayed
-/// fallback. Defined here, in `peer`, because it bridges two tier-03 providers (the `PeerChannel` trait from peer-storage and the
+/// A [`PeerChannel`] backed by a relayed connection — the relay's circuit, where
+/// the direct path failed. Defined here, in `peer`, because it bridges two tier-03 providers (the `PeerChannel` trait from peer-storage and the
 /// `RelayedDial` transport from network) that may not depend on one another.
 ///
 /// The relayed channel is one handshake's channel (not multiplexed like QUIC), so its

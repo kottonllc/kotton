@@ -3117,7 +3117,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.21.0",
  "tracing",
- "url",
  "uuid",
  "workspace-hack",
 ]

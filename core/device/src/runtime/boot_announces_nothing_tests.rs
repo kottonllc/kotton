@@ -60,7 +60,6 @@ async fn the_full_node_preset_boots_and_registers_no_mdns_service() {
         let mut config = RuntimeConfig::full_node(temp.path().join("store"));
         config.transports = vec![TransportConfig::Tcp {
             listen_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-            tls: Default::default(),
         }];
         let runtime = DeviceRuntime::new_with_secrets(
             temp.path().to_path_buf(),

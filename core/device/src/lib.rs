@@ -42,6 +42,6 @@ pub use runtime::network::local_door::{DoorReading, LocalWay};
 
 pub use config::{
     DiscoveryMethod, NatNetworkConfig, PermissionConfig, PermissionMode, RelayConfig,
-    RuntimeConfig, StorageConfig, TlsConfig, TransportConfig,
+    RuntimeConfig, StorageConfig, TransportConfig,
 };
 pub use identity::{ensure_device_identity, DeviceIdentity};
