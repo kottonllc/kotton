@@ -62,7 +62,7 @@ use serde_json::Value;
 /// Each is one commonly read as compatible with AGPL-3.0, which `DEC-0078` rules for the
 /// trust path, so this list should not need to change when that ruling is put in force —
 /// a reading, not counsel's opinion. `OpenSSL` is not here for that reason — its
-/// advertising clause is GPL-incompatible — and enters only as a [`Clarified`] package
+/// advertising clause is GPL-incompatible — and could enter only as a [`Clarified`] package
 /// that is held out of every archive.
 pub const ALLOWED: &[&str] = &[
     "0BSD",
@@ -106,22 +106,9 @@ pub struct Clarified {
     pub workspace_only: Option<&'static str>,
 }
 
-pub const CLARIFIED: &[Clarified] = &[Clarified {
-    name: "ring",
-    version: "0.16.20",
-    expression: "ISC AND MIT AND OpenSSL",
-    file: "LICENSE",
-    sha256: "76b39f9b371688eac9d8323f96ee80b3aef5ecbc2217f25377bd4e4a615296a9",
-    found: "https://github.com/briansmith/ring/blob/0.16.20/LICENSE — ring's own code is \
-            ISC-style, third_party/fiat is MIT, and the BoringSSL-derived code is under the \
-            OpenSSL and original SSLeay licenses, which SPDX's `OpenSSL` id names together. \
-            Resolved in the workspace through libp2p-tls 0.5 -> rcgen 0.11, and held out of \
-            every archive: one whose build reaches it is refused. ring 0.17 declares its own.",
-    workspace_only: Some(
-        "the OpenSSL license's advertising clause is incompatible with the AGPL-3.0 LICENSE \
-         puts the trust path under, so this stays out of every archive",
-    ),
-}];
+/// Empty while every package every shipped workspace resolves declares its own expression.
+/// An entry no lockfile needs is refused (`stale`), so one cannot outlive its package.
+pub const CLARIFIED: &[Clarified] = &[];
 
 /// Crates that compile C sources they carry, whose own license file sits below the
 /// crate's top: the crate's metadata licenses the build glue, and this is the license of
@@ -481,11 +468,13 @@ fn file_sha256(path: &Path) -> Result<String, String> {
 
 /// The license expression Kotton holds `p` to: its metadata's, or its clarification's
 /// when the license file still hashes to what was read.
-pub fn expression_of(p: &Package) -> Result<String, String> {
+///
+/// `clarified` is [`CLARIFIED`] but in this module's tests, which hold a table of their own.
+fn expression_of(p: &Package, clarified: &[Clarified]) -> Result<String, String> {
     if let Some(l) = &p.license {
         return Ok(l.clone());
     }
-    let Some(c) = CLARIFIED.iter().find(|c| c.name == p.name && c.version == p.version) else {
+    let Some(c) = clarified.iter().find(|c| c.name == p.name && c.version == p.version) else {
         return Err(format!(
             "{} {} declares no license{} — read it in the crate's repository and add it to CLARIFIED in xtask/src/license_check.rs, or replace the crate",
             p.name,
@@ -504,6 +493,44 @@ pub fn expression_of(p: &Package) -> Result<String, String> {
         ));
     }
     Ok(c.expression.to_string())
+}
+
+/// Whether a shipped workspace's lockfile may hold `p`: its expression is one [`ALLOWED`]
+/// satisfies, or a clarification of its license file tolerates it there (`workspace_only`).
+/// `Ok(true)` when a clarification held it, so [`stale`] can see which entries are used.
+fn in_lockfile(p: &Package, clarified: &[Clarified]) -> Result<bool, String> {
+    let workspace_only = p.license.is_none()
+        && clarified
+            .iter()
+            .any(|c| c.name == p.name && c.version == p.version && c.workspace_only.is_some());
+    expression_of(p, clarified).and_then(|e| if workspace_only { Ok(()) } else { judge(&e) })?;
+    Ok(p.license.is_none())
+}
+
+/// The expression `p` ships under in an archive, or why it may not ship: a clarification
+/// that tolerates it in a lockfile does not reach here, so a `workspace_only` package is
+/// refused, and the refusal says so.
+fn shipped_expression(p: &Package, clarified: &[Clarified]) -> Result<String, String> {
+    expression_of(p, clarified).and_then(|e| judge(&e).map(|()| e)).map_err(|why| {
+        let held = clarified
+            .iter()
+            .find(|c| c.name == p.name && c.version == p.version)
+            .and_then(|c| c.workspace_only)
+            .map(|w| format!(" — it is clarified for a lockfile only: {w}"))
+            .unwrap_or_default();
+        format!("{} {}: {why}{held}", p.name, p.version)
+    })
+}
+
+/// The entries of `clarified` that no shipped workspace's lockfile used (`used` holds
+/// `name version`), each a refusal.
+fn stale(clarified: &[Clarified], used: &BTreeSet<String>) -> Vec<String> {
+    clarified
+        .iter()
+        .map(|c| format!("{} {}", c.name, c.version))
+        .filter(|key| !used.contains(key))
+        .map(|key| format!("CLARIFIED names {key}, which no shipped workspace resolves any more — delete the entry"))
+        .collect()
 }
 
 /// Every package the build of `roots` compiles, as `cargo tree` resolves that build — the
@@ -628,21 +655,13 @@ pub fn notices(repo: &Path, shipped: &Shipped, revision: &str, target: Option<&s
                 ours.insert(p.name.clone(), p.license.clone().unwrap_or_else(|| "(no license)".into()));
                 continue;
             }
-            match expression_of(p).and_then(|e| judge(&e).map(|()| e)) {
+            match shipped_expression(p, CLARIFIED) {
                 Ok(e) => {
                     third
                         .entry((p.name.clone(), p.version.clone()))
                         .or_insert_with(|| (p.clone(), e));
                 }
-                Err(why) => {
-                    let held = CLARIFIED
-                        .iter()
-                        .find(|c| c.name == p.name && c.version == p.version)
-                        .and_then(|c| c.workspace_only)
-                        .map(|w| format!(" — it is clarified for a lockfile only: {w}"))
-                        .unwrap_or_default();
-                    refused.push(format!("{} {}: {why}{held}", p.name, p.version))
-                }
+                Err(why) => refused.push(why),
             }
         }
     }
@@ -999,17 +1018,11 @@ pub fn run(repo: &Path) {
             Ok(r) => {
                 for p in r.packages.values().filter(|p| !p.ours) {
                     judged += 1;
-                    let workspace_only = p.license.is_none()
-                        && CLARIFIED
-                            .iter()
-                            .any(|c| c.name == p.name && c.version == p.version && c.workspace_only.is_some());
-                    let judged_ok = expression_of(p).and_then(|e| if workspace_only { Ok(()) } else { judge(&e) });
-                    match judged_ok {
-                        Ok(()) => {
-                            if p.license.is_none() {
-                                clarified_used.insert(format!("{} {}", p.name, p.version));
-                            }
+                    match in_lockfile(p, CLARIFIED) {
+                        Ok(true) => {
+                            clarified_used.insert(format!("{} {}", p.name, p.version));
                         }
+                        Ok(false) => {}
                         Err(why) => failures.push(format!("{ws}: {} {}: {why}", p.name, p.version)),
                     }
                 }
@@ -1017,14 +1030,7 @@ pub fn run(repo: &Path) {
             Err(e) => failures.push(e),
         }
     }
-    for c in CLARIFIED {
-        let key = format!("{} {}", c.name, c.version);
-        if !clarified_used.contains(&key) {
-            failures.push(format!(
-                "CLARIFIED names {key}, which no shipped workspace resolves any more — delete the entry"
-            ));
-        }
-    }
+    failures.extend(stale(CLARIFIED, &clarified_used));
 
     // 2. Every archive's notices can be made.
     let mut made = Vec::new();
@@ -1181,23 +1187,65 @@ mod tests {
         }
     }
 
-    /// A package with no expression is unknown unless CLARIFIED names it at that version
+    /// The license file [`FIXTURE`] was read from, and what it hashes to.
+    const FIXTURE_TEXT: &str = "ring fixture: ISC AND MIT AND OpenSSL\n";
+
+    /// A table of this module's own for the cases that drive a clarification, so they hold
+    /// whether or not [`CLARIFIED`] names anything: ring 0.16.20 as it was read, its OpenSSL
+    /// terms tolerated in a lockfile only.
+    const FIXTURE: &[Clarified] = &[Clarified {
+        name: "ring",
+        version: "0.16.20",
+        expression: "ISC AND MIT AND OpenSSL",
+        file: "LICENSE",
+        sha256: "4b32c5e45e2fff0c8b4f9e5577abbf840e0fcf38cf2221e5f92362385556919c",
+        found: "this module's tests",
+        workspace_only: Some("the OpenSSL license's advertising clause"),
+    }];
+
+    /// A package directory holding `text` as its `LICENSE`.
+    fn package_dir(text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("LICENSE"), text).unwrap();
+        dir
+    }
+
+    /// A package with no expression is unknown unless the table names it at that version
     /// and its license file still hashes to what was read.
     #[test]
     fn an_unlicensed_package_is_refused_unless_clarified_against_its_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let e = expression_of(&pkg("mystery", "1.0.0", None, dir.path())).unwrap_err();
-        assert!(e.contains("declares no license"), "{e}");
-        // ring 0.16.20 is clarified, but not against a file that says something else.
-        std::fs::write(dir.path().join("LICENSE"), "GPL, surprise\n").unwrap();
-        let e = expression_of(&pkg("ring", "0.16.20", None, dir.path())).unwrap_err();
-        assert!(e.contains("read it again"), "{e}");
-        // And not at another version.
-        assert!(expression_of(&pkg("ring", "0.16.19", None, dir.path())).is_err());
+        let dir = package_dir(FIXTURE_TEXT);
+        // Clarified at its version, against the file it was read from.
         assert_eq!(
-            expression_of(&pkg("x", "1.0.0", Some("MIT"), dir.path())).as_deref(),
+            expression_of(&pkg("ring", "0.16.20", None, dir.path()), FIXTURE).as_deref(),
+            Ok("ISC AND MIT AND OpenSSL")
+        );
+        let e = expression_of(&pkg("mystery", "1.0.0", None, dir.path()), FIXTURE).unwrap_err();
+        assert!(e.contains("declares no license"), "{e}");
+        // The live table: a package with no expression and no entry is refused.
+        let e = expression_of(&pkg("mystery", "1.0.0", None, dir.path()), CLARIFIED).unwrap_err();
+        assert!(e.contains("declares no license"), "{e}");
+        // Clarified, but not against a file that says something else.
+        let edited = package_dir("GPL, surprise\n");
+        let e = expression_of(&pkg("ring", "0.16.20", None, edited.path()), FIXTURE).unwrap_err();
+        assert!(e.contains("read it again"), "{e}");
+        assert!(in_lockfile(&pkg("ring", "0.16.20", None, edited.path()), FIXTURE).is_err());
+        // And not at another version.
+        assert!(expression_of(&pkg("ring", "0.16.19", None, dir.path()), FIXTURE).is_err());
+        assert_eq!(
+            expression_of(&pkg("x", "1.0.0", Some("MIT"), dir.path()), FIXTURE).as_deref(),
             Ok("MIT")
         );
+    }
+
+    /// An entry no shipped workspace's lockfile used is refused, so it cannot outlive its
+    /// package; one that was used is not.
+    #[test]
+    fn a_clarification_no_lockfile_needs_is_refused() {
+        let found = stale(FIXTURE, &BTreeSet::new());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("CLARIFIED names ring 0.16.20") && found[0].contains("delete the entry"), "{found:?}");
+        assert!(stale(FIXTURE, &BTreeSet::from(["ring 0.16.20".to_string()])).is_empty());
     }
 
     #[test]
@@ -1285,14 +1333,25 @@ mod tests {
         assert_eq!(crate_license(&crates, "infra/release/install.sh"), None);
     }
 
-    /// ring 0.16.20's OpenSSL terms are tolerated in a lockfile and never in an archive:
-    /// its expression is one ALLOWED does not satisfy, so `notices` refuses it.
+    /// ring 0.16.20's OpenSSL terms, as [`FIXTURE`] clarifies them, are tolerated in a
+    /// lockfile and never in an archive: its expression is one ALLOWED does not satisfy, so
+    /// `notices` refuses it.
     #[test]
     fn ring_0_16_is_clarified_for_a_lockfile_and_never_ships() {
-        let c = CLARIFIED.iter().find(|c| c.name == "ring").unwrap();
+        let dir = package_dir(FIXTURE_TEXT);
+        let ring = pkg("ring", "0.16.20", None, dir.path());
+        let c = FIXTURE.iter().find(|c| c.name == "ring").unwrap();
         assert!(c.workspace_only.is_some());
         assert!(judge(c.expression).unwrap_err().contains("OpenSSL (not allowed)"));
         assert!(!ALLOWED.contains(&"OpenSSL"));
+        // A lockfile may hold it, and the clarification is counted as used.
+        assert_eq!(in_lockfile(&ring, FIXTURE), Ok(true));
+        // An archive may not carry it, and the refusal says why it was tolerated at all.
+        let e = shipped_expression(&ring, FIXTURE).unwrap_err();
+        assert!(e.contains("OpenSSL (not allowed)") && e.contains("clarified for a lockfile only"), "{e}");
+        // Neither holds without the clarification.
+        assert!(in_lockfile(&ring, &[]).is_err());
+        assert!(shipped_expression(&ring, &[]).is_err());
     }
 
     fn sample() -> String {
