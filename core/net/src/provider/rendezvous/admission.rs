@@ -19,12 +19,25 @@
 //! **One thing at a time.** A relay reads an ask within ten seconds of its second message or not
 //! at all, so this process says one thing at a time to the relays it operates, and nothing more
 //! until the answer has come or [`OPERATOR_ANSWER_WAIT`] has passed since it read that message.
-//! Where a set was said and no answer came, the set may have been kept: before a set is said to
-//! that relay again, the rule is read there first, in a channel of its own. Which relays a read is
-//! owed at is held in this process's memory only, by the relay's key, until that read is answered.
 //! The default taken where the page leaves it open: the one-at-a-time is this process's, across
 //! every relay it operates, rather than one for each relay, so it keeps no row for each relay
 //! spoken to.
+//!
+//! **A read owed outlasts the process that owed it.** Where a set was said and no answer came, the
+//! set may have been kept: before a set is said to that relay again, the rule is read there first,
+//! in a channel of its own. Which relays a read is owed at is the caller's to keep ([`OwedReads`]):
+//! marked, by the relay's key and nothing else, before anything is said for a set, so a process
+//! that ends while a set is in the air leaves the mark behind it; a set whose mark cannot be kept
+//! is not said, and no read is said for it ([`RendezvousError::NotRecorded`]). The mark is cleared
+//! by every end of the set but no answer (a channel never completed included), and by the rule
+//! answered to a read said on its own.
+//! A device holds it in its person's own store, and a caller with none in this process's memory
+//! ([`HeldInProcess`]).
+//!
+//! **A process just begun says nothing as an operator.** What a process that ended said last may
+//! still be in the air, and nothing here keeps when: so nothing is said as an operator, to any
+//! relay, until [`OPERATOR_ANSWER_WAIT`] has passed since this process began
+//! ([`this_process_began`], [`OwedReads::began`]). What is kept holds no time.
 //!
 //! **No other route.** Not admitted, a relay that did not answer, and a machine that completed no
 //! channel under the key held are each said as they are, and the request is said by no other
@@ -116,9 +129,54 @@ impl AdmissionKey {
 /// reads an ask within ten seconds of that message or not at all.
 pub const OPERATOR_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The relays, by their key, a set went unanswered at: a read is said there before the next set.
-/// Held behind the one lock this process says anything to a relay as its operator under.
-static SPEAKING: tokio::sync::Mutex<BTreeSet<[u8; 32]>> = tokio::sync::Mutex::const_new(BTreeSet::new());
+/// The one lock this process says anything to a relay as its operator under, in the order asked.
+static SPEAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// When this process began, as near as it is known: the first call, which a daemon makes as it
+/// starts. A process that never makes it is held from its first ask as an operator instead, which
+/// is later and holds no less.
+pub fn this_process_began() -> std::time::Instant {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *BEGAN.get_or_init(std::time::Instant::now)
+}
+
+/// Which relays, by their key, a read of the rule is owed at before the next set is said there:
+/// what a device keeps of what it said as an operator, and nothing else. Every call is made under
+/// the one lock this process speaks as an operator under, and from the task that speaks, so a
+/// caller that stops waiting leaves the mark kept or cleared as the answer says.
+pub trait OwedReads: Send + Sync {
+    /// Whether a read is owed at `relay`. A record that cannot be read is said to owe one.
+    fn owed(&self, relay: &[u8; 32]) -> bool;
+    /// Mark a read owed at `relay`, before a set is said there, and say whether it is kept. One
+    /// not kept is a set not said.
+    fn owe(&self, relay: &[u8; 32]) -> bool;
+    /// Clear the mark at `relay`: the relay answered. A mark that cannot be cleared stays, and
+    /// costs one read more.
+    fn answered(&self, relay: &[u8; 32]);
+    /// When the process these are kept for began: nothing is said as an operator until
+    /// [`OPERATOR_ANSWER_WAIT`] has passed since.
+    fn began(&self) -> std::time::Instant {
+        this_process_began()
+    }
+}
+
+/// Reads owed, held in this process's memory only: for a caller that keeps no store.
+pub struct HeldInProcess;
+
+static HELD_IN_PROCESS: std::sync::Mutex<BTreeSet<[u8; 32]>> = std::sync::Mutex::new(BTreeSet::new());
+
+impl OwedReads for HeldInProcess {
+    fn owed(&self, relay: &[u8; 32]) -> bool {
+        HELD_IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner()).contains(relay)
+    }
+    fn owe(&self, relay: &[u8; 32]) -> bool {
+        HELD_IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner()).insert(*relay);
+        true
+    }
+    fn answered(&self, relay: &[u8; 32]) {
+        HELD_IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner()).remove(relay);
+    }
+}
 
 /// Say `says` to the relay at `relay_url` as its operator `key`, in a channel completed under
 /// `relay`, the relay's key (Ed25519) the operator's credential holds, and read the channel's one
@@ -126,7 +184,8 @@ static SPEAKING: tokio::sync::Mutex<BTreeSet<[u8; 32]>> = tokio::sync::Mutex::co
 /// and nothing is said to it. Not admitted is [`RendezvousError::NotAdmitted`], the relay's own
 /// word; a channel that ends with no answer is [`RendezvousError::NoAnswer`], returned once
 /// [`OPERATOR_ANSWER_WAIT`] has passed since the second message was read. One thing at a time, and
-/// a set where one went unanswered is said after a read there.
+/// a set where one is owed (`owed`, [`OwedReads`]) is said after a read there. Nothing is said
+/// until [`OPERATOR_ANSWER_WAIT`] has passed since the process began ([`OwedReads::began`]).
 ///
 /// The lock, the ask and its wait run in a task of their own, which the caller awaits and cannot
 /// end: a caller that stops waiting leaves the ask to finish, so nothing more is said to that relay
@@ -137,10 +196,11 @@ pub async fn say_as_operator(
     relay: &[u8; 32],
     key: &SigningKey,
     says: &OperatorSays,
+    owed: std::sync::Arc<dyn OwedReads>,
 ) -> Result<OperatorAnswer, RendezvousError> {
     let set = matches!(says, OperatorSays::Set { .. });
     let (relay_url, relay, key, says) = (relay_url.to_string(), *relay, key.clone(), says.clone());
-    match tokio::spawn(async move { speak(&relay_url, &relay, &key, &says).await }).await {
+    match tokio::spawn(async move { speak(&relay_url, &relay, &key, &says, &*owed).await }).await {
         Ok(said) => said,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         // The runtime ended the task: whether the ask was said is not known.
@@ -154,25 +214,35 @@ async fn speak(
     relay: &[u8; 32],
     key: &SigningKey,
     says: &OperatorSays,
+    owed: &dyn OwedReads,
 ) -> Result<OperatorAnswer, RendezvousError> {
-    let mut owed = SPEAKING.lock().await;
-    if matches!(says, OperatorSays::Set { .. }) && owed.contains(relay) {
-        match ask_once(relay_url, relay, key, &OperatorSays::Read).await? {
-            OperatorAnswer::Rule(_) => {
-                owed.remove(relay);
+    let _one = SPEAKING.lock().await;
+    // A process just begun: what one that ended said may still be in the air.
+    tokio::time::sleep_until(tokio::time::Instant::from_std(owed.began() + OPERATOR_ANSWER_WAIT)).await;
+    let set = matches!(says, OperatorSays::Set { .. });
+    if set {
+        let was = owed.owed(relay);
+        // Marked before anything is said for the set, so a process that ends with the set in the
+        // air leaves it, and a set whose mark cannot be kept spends no ask.
+        if !owed.owe(relay) {
+            return Err(RendezvousError::NotRecorded);
+        }
+        if was {
+            // The mark stands across the read: the set is said next, and its end clears it.
+            match ask_once(relay_url, relay, key, &OperatorSays::Read).await? {
+                OperatorAnswer::Rule(_) => {}
+                // A read answered as a set is answered is no answer to a read.
+                _ => return Err(RendezvousError::NoAnswer { set: false }),
             }
-            // A read answered as a set is answered is no answer to a read.
-            _ => return Err(RendezvousError::NoAnswer { set: false }),
         }
     }
     let said = ask_once(relay_url, relay, key, says).await;
     match &said {
-        Err(RendezvousError::NoAnswer { set: true }) => {
-            owed.insert(*relay);
-        }
-        Ok(OperatorAnswer::Rule(_)) => {
-            owed.remove(relay);
-        }
+        // The set may have been kept: the mark stands.
+        Err(RendezvousError::NoAnswer { set: true }) => {}
+        // Any other end of a set says what became of it, or that nothing was said.
+        _ if set => owed.answered(relay),
+        Ok(OperatorAnswer::Rule(_)) => owed.answered(relay),
         _ => {}
     }
     said
@@ -312,6 +382,36 @@ mod tests {
         (url, handed)
     }
 
+    fn in_process() -> Arc<dyn OwedReads> {
+        Arc::new(HeldInProcess)
+    }
+
+    /// Reads owed as a device keeps them, in a record that outlives the process: `began` is when
+    /// the process keeping them began, and `keeps` whether a mark is kept when asked.
+    struct Kept {
+        owed: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+        began: std::time::Instant,
+        keeps: bool,
+    }
+
+    impl OwedReads for Kept {
+        fn owed(&self, relay: &[u8; 32]) -> bool {
+            self.owed.lock().unwrap().contains(relay)
+        }
+        fn owe(&self, relay: &[u8; 32]) -> bool {
+            if self.keeps {
+                self.owed.lock().unwrap().insert(*relay);
+            }
+            self.keeps
+        }
+        fn answered(&self, relay: &[u8; 32]) {
+            self.owed.lock().unwrap().remove(relay);
+        }
+        fn began(&self) -> std::time::Instant {
+            self.began
+        }
+    }
+
     fn montgomery(k: &SigningKey) -> x25519_dalek::StaticSecret {
         kotton_crypto::x25519::ed25519_priv_to_x25519(k)
     }
@@ -340,13 +440,13 @@ mod tests {
         let held = relay.verifying_key().to_bytes();
         for (how, key) in [(Machine::NoChannel, &relay), (Machine::Answers(the_rule), &other)] {
             let (url, handed) = machine(how, montgomery(key)).await;
-            let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read).await;
+            let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read, in_process()).await;
             assert!(matches!(got, Err(RendezvousError::NotTheRelay(_))), "not the relay: {got:?}");
             assert!(handed.asks.lock().unwrap().is_empty(), "the machine was said something");
             assert_eq!(handed.elsewhere.load(SeqCst), 0, "another route was tried");
         }
         let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
-        let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read).await;
+        let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read, in_process()).await;
         assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "the relay's answer: {got:?}");
         let asks = handed.asks.lock().unwrap().clone();
         assert_eq!(asks.len(), 1, "one ask, in the channel");
@@ -366,7 +466,7 @@ mod tests {
         let relay = SigningKey::from_bytes(&[0x64; 32]);
         let operator = SigningKey::from_bytes(&[0x65; 32]);
         let (url, handed) = machine(Machine::Answers(|_| Answer::NotAdmitted), montgomery(&relay)).await;
-        let got = say_as_operator(&url, &relay.verifying_key().to_bytes(), &operator, &OperatorSays::Read).await;
+        let got = say_as_operator(&url, &relay.verifying_key().to_bytes(), &operator, &OperatorSays::Read, in_process()).await;
         let Err(e @ RendezvousError::NotAdmitted) = got else { panic!("not admitted: {got:?}") };
         let said = e.to_string();
         assert!(said.contains("by its own word"), "{said}");
@@ -389,7 +489,7 @@ mod tests {
         let held = relay.verifying_key().to_bytes();
         let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
         let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
-        let got = say_as_operator(&silent, &held, &operator, &set).await;
+        let got = say_as_operator(&silent, &held, &operator, &set, in_process()).await;
         assert!(matches!(got, Err(RendezvousError::NoAnswer { set: true })), "{got:?}");
         assert!(got.unwrap_err().to_string().contains("the set may have been kept"));
         // From when the relay wrote its second message: the device read it no sooner.
@@ -400,8 +500,8 @@ mod tests {
         // The relay answers again, at the same key: the set is said after a read.
         let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
         let (a, b) = tokio::join!(
-            say_as_operator(&url, &held, &operator, &set),
-            say_as_operator(&url, &held, &operator, &OperatorSays::Read),
+            say_as_operator(&url, &held, &operator, &set, in_process()),
+            say_as_operator(&url, &held, &operator, &OperatorSays::Read, in_process()),
         );
         assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
         let kinds: Vec<bool> = handed
@@ -435,12 +535,12 @@ mod tests {
             }
         };
         tokio::select! {
-            got = say_as_operator(&silent, &held, &operator, &set) => panic!("answered before it was dropped: {got:?}"),
+            got = say_as_operator(&silent, &held, &operator, &set, in_process()) => panic!("answered before it was dropped: {got:?}"),
             () = written => {}
         }
         // The caller is gone. The relay answers again, at the same key.
         let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
-        let got = say_as_operator(&url, &held, &operator, &set).await;
+        let got = say_as_operator(&url, &held, &operator, &set, in_process()).await;
         assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
         assert_eq!(heard.asks.lock().unwrap().len(), 1, "the silent relay was said more");
         // From when the silent relay wrote its second message: the device read it no sooner, so
@@ -460,6 +560,91 @@ mod tests {
             .map(|ask| matches!(OperatorAsk::decode(ask).map(|a| a.says), Ok(OperatorSays::Set { .. })))
             .collect();
         assert_eq!(kinds, [false, true], "the next set was not said after a read");
+    }
+
+    /// **A process just begun says nothing as an operator for ten seconds.** What a process that
+    /// ended said may still be in the air, and no time of it is kept: a device whose process began
+    /// just now says its first ask no sooner than ten seconds after it began, a read included.
+    #[tokio::test]
+    async fn a_process_just_begun_says_nothing_as_an_operator_for_ten_seconds() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
+        let relay = SigningKey::from_bytes(&[0x6a; 32]);
+        let operator = SigningKey::from_bytes(&[0x6b; 32]);
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let began = std::time::Instant::now();
+        let kept = Arc::new(Kept { owed: Arc::default(), began, keeps: true });
+        let got = say_as_operator(&url, &relay.verifying_key().to_bytes(), &operator, &OperatorSays::Read, kept).await;
+        assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
+        let first = handed.second.lock().unwrap()[0];
+        assert!(first.duration_since(began) >= OPERATOR_ANSWER_WAIT, "said as an operator before ten seconds: {:?}", first.duration_since(began));
+    }
+
+    /// **A set whose mark cannot be kept is not said.** The mark that a read is owed is written
+    /// before every set, so a process that ends with the set in the air leaves it; where it cannot
+    /// be written the set is refused as such, and the relay is said nothing.
+    #[tokio::test]
+    async fn a_set_whose_owed_read_cannot_be_marked_is_not_said() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
+        let relay = SigningKey::from_bytes(&[0x6c; 32]);
+        let operator = SigningKey::from_bytes(&[0x6d; 32]);
+        let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let long_ago = std::time::Instant::now().checked_sub(OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+        let unkept = Arc::new(Kept { owed: Arc::default(), began: long_ago, keeps: false });
+        let got = say_as_operator(&url, &relay.verifying_key().to_bytes(), &operator, &set, unkept).await;
+        assert!(matches!(got, Err(RendezvousError::NotRecorded)), "{got:?}");
+        assert!(handed.asks.lock().unwrap().is_empty(), "a set was said with no mark kept");
+    }
+
+    /// **A read owed outlasts the process: the mark is written before the set and cleared by the
+    /// answer.** On a runtime that ends while a set is in the air, the mark stands; on a fresh one,
+    /// whose process began just now, the next set at that relay is said after a read, no sooner
+    /// than ten seconds after it began, and the read's answer and the set's clear the mark.
+    #[test]
+    fn a_read_owed_is_kept_across_a_runtime_that_ended_and_made_before_the_next_set() {
+        let runtime = || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let relay = SigningKey::from_bytes(&[0x6e; 32]);
+        let operator = SigningKey::from_bytes(&[0x6f; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let record: Arc<Mutex<BTreeSet<[u8; 32]>>> = Arc::default();
+        let long_ago = std::time::Instant::now().checked_sub(OPERATOR_ANSWER_WAIT).unwrap_or_else(std::time::Instant::now);
+
+        let first = runtime();
+        first.block_on(async {
+            let _one = ONE_CASE_AT_A_TIME.lock().await;
+            let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
+            let kept = Arc::new(Kept { owed: Arc::clone(&record), began: long_ago, keeps: true });
+            let (operator, set) = (operator.clone(), set.clone());
+            let said = tokio::spawn(async move { say_as_operator(&silent, &held, &operator, &set, kept).await });
+            while heard.asks.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(!said.is_finished(), "the set was answered");
+        });
+        // The process ends with the set in the air.
+        first.shutdown_background();
+        assert!(record.lock().unwrap().contains(&held), "no read is owed after a set left in the air");
+
+        runtime().block_on(async {
+            let _one = ONE_CASE_AT_A_TIME.lock().await;
+            let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+            let began = std::time::Instant::now();
+            let kept = Arc::new(Kept { owed: Arc::clone(&record), began, keeps: true });
+            let got = say_as_operator(&url, &held, &operator, &set, kept).await;
+            assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
+            let kinds: Vec<bool> = handed
+                .asks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|ask| matches!(OperatorAsk::decode(ask).map(|a| a.says), Ok(OperatorSays::Set { .. })))
+                .collect();
+            assert_eq!(kinds, [false, true], "the next set after a restart was not said after a read");
+            let first = handed.second.lock().unwrap()[0];
+            assert!(first.duration_since(began) >= OPERATOR_ANSWER_WAIT, "said as an operator before ten seconds");
+        });
+        assert!(record.lock().unwrap().is_empty(), "the mark stands after the relay answered");
     }
 
     /// A stand's tag is the relay's own computation: HMAC-SHA256 under the key over

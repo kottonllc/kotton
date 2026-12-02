@@ -32,6 +32,11 @@ pub enum RendezvousError {
         /// Whether what went unanswered was a set.
         set: bool,
     },
+
+    /// A set not said: that a read is owed at the relay before the next set, which is marked
+    /// before every set is said, could not be kept.
+    #[error("nothing was said to the relay: the mark that its rule is read before the next set could not be kept")]
+    NotRecorded,
 }
 
 #[cfg(test)]
