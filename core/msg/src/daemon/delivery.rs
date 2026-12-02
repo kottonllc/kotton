@@ -1327,8 +1327,8 @@ mod reach_note_tests {
         async fn contact_reach_note(&self, _: &str, _: &str) -> Option<ReachNote> {
             None
         }
-        async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<outbox::OutboxEntry>> {
-            Ok(vec![])
+        async fn outbox_entries(&self, _: &str) -> anyhow::Result<outbox::OutboxListing> {
+            Ok(outbox::OutboxListing::default())
         }
         async fn keep_outbox_entry(&self, _: &str, _: &outbox::OutboxEntry) -> anyhow::Result<()> {
             Ok(())
@@ -1634,8 +1634,8 @@ mod rotation_tests {
         async fn contact_reach_note(&self, _: &str, _: &str) -> Option<ReachNote> {
             self.note.lock().unwrap().clone()
         }
-        async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<outbox::OutboxEntry>> {
-            Ok(vec![])
+        async fn outbox_entries(&self, _: &str) -> anyhow::Result<outbox::OutboxListing> {
+            Ok(outbox::OutboxListing::default())
         }
         async fn keep_outbox_entry(&self, _: &str, _: &outbox::OutboxEntry) -> anyhow::Result<()> {
             Ok(())

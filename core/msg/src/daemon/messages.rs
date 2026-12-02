@@ -28,7 +28,7 @@ use kotton_wire::ipc::{
     ContactRequest, ContactResponse, Delivery, DeliveryAck, MemberDelivery, SealedDm,
     UserResponse,
 };
-use crate::daemon::outbox::{self, OutboxEntry, Path, SignedFor};
+use crate::daemon::outbox::{self, OutboxEntry, OutboxListing, Path, SignedFor};
 use crate::envelope::{self, ChannelCopy, ChannelGrant, DmInner, SealedRoster};
 use kotton_crypto::reach_note::{Kept, ReachNote};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -164,9 +164,10 @@ pub trait MessageHost: Send + Sync {
     /// closes their doors as it does a contact's when the cards change.
     fn rosters_changed(&self, _user_id: &str) {}
 
-    /// Every message waiting in `user_id`'s outbox. An error when the outbox
-    /// cannot be listed, never an empty one.
-    async fn outbox_entries(&self, user_id: &str) -> anyhow::Result<Vec<OutboxEntry>>;
+    /// Every message waiting in `user_id`'s outbox, and how many entries it
+    /// holds that could not be read ([`OutboxListing`]). An error when the
+    /// outbox cannot be listed, never an empty one.
+    async fn outbox_entries(&self, user_id: &str) -> anyhow::Result<OutboxListing>;
 
     /// Whether `user_id`'s outbox still holds the entry `id`, asked without
     /// reading it or any other. An error when the outbox cannot be asked.
@@ -177,13 +178,13 @@ pub trait MessageHost: Send + Sync {
     /// streamed share four MiB of them, and a try that read every entry to
     /// ask after one made each pass over a stream cost its ranges squared.
     async fn outbox_holds(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
-        Ok(self.outbox_entries(user_id).await?.iter().any(|e| e.id == id))
+        Ok(self.outbox_entries(user_id).await?.entries.iter().any(|e| e.id == id))
     }
 
     /// The entry under `id` in `user_id`'s outbox, read alone — `None` when the
     /// outbox does not hold it, an error when it cannot be read.
     async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
-        Ok(self.outbox_entries(user_id).await?.into_iter().find(|e| e.id == id))
+        Ok(self.outbox_entries(user_id).await?.entries.into_iter().find(|e| e.id == id))
     }
 
     /// Keep `entry` in `user_id`'s outbox, replacing the one under its id.
@@ -4260,9 +4261,9 @@ pub(crate) mod test_node {
         async fn own_reach_note(&self, _: &str) -> Option<ReachNote> {
             self.notes.lock().unwrap().iter().find(|n| n.did == self.did).cloned()
         }
-        async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<OutboxEntry>> {
+        async fn outbox_entries(&self, _: &str) -> anyhow::Result<OutboxListing> {
             self.outbox_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(self.outbox.lock().unwrap().clone())
+            Ok(OutboxListing { entries: self.outbox.lock().unwrap().clone(), skipped: 0 })
         }
         async fn outbox_holds(&self, _: &str, id: &str) -> anyhow::Result<bool> {
             Ok(self.outbox.lock().unwrap().iter().any(|e| e.id == id))

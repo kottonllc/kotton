@@ -119,6 +119,24 @@ pub struct OutboxEntry {
     pub channel_did: Option<String>,
 }
 
+/// What a listing of the outbox read: every entry it could, and how many it
+/// could not.
+///
+/// **An entry the listing could not read is counted, never left out unsaid.**
+/// What is still owed of a streamed share is read from the listing — which of
+/// its ranges are held — and a range the listing skipped reads as one that is
+/// gone. So a pass that skipped any entry cannot tell a share whose ranges all
+/// landed from one whose range it could not read, and tries no manifest once
+/// more on that reading ([`retry_due`]). The count is the listing's, made as it
+/// reads and kept nowhere: what a share's ranges are stays inside their seal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxListing {
+    /// Every entry the listing read.
+    pub entries: Vec<OutboxEntry>,
+    /// How many entries it holds that could not be read.
+    pub skipped: usize,
+}
+
 /// That a message was signed for by one of its recipient's devices — kept
 /// without which device, or when. The signature was checked when it arrived;
 /// which of someone's devices woke at what time is not the sender's to keep.
@@ -457,7 +475,7 @@ pub async fn take_ack(
     // be read, the ranges stay; each is signed for, and taken out, on its
     // next try, as a range of a share already filed.
     let entries = match host.outbox_entries(user_id).await {
-        Ok(entries) => entries,
+        Ok(listing) => listing.entries,
         Err(e) => {
             tracing::warn!(user_id, error = %e, "the outbox could not be read for a signed-for share's ranges; they stay until their next try");
             Vec::new()
@@ -698,9 +716,15 @@ pub async fn attempt(
 /// having gone first but a range on its manifest, which the grouping already
 /// orders. `carried_for` (kuserd's `vault_doors`) orders within each group too, by
 /// `handed_order`, because the vault it hands to takes the first that fits its room.
+///
+/// **A pass that skipped an entry tries no streamed manifest again.** Whether
+/// a share's ranges are all gone is read from the listing, and a range the
+/// listing could not read is not in it ([`OutboxListing::skipped`]); so in a
+/// pass that skipped any entry, each manifest is tried once, as it is due, and
+/// not again after its ranges. It is tried again at its next turn.
 pub async fn retry_due(host: &dyn MessageHost, user_id: &str, now: u64, retry: Retry) -> usize {
-    let entries = match host.outbox_entries(user_id).await {
-        Ok(e) => e,
+    let OutboxListing { entries, skipped } = match host.outbox_entries(user_id).await {
+        Ok(listing) => listing,
         Err(e) => {
             tracing::info!(user_id, error = %e, "the outbox could not be read this pass");
             return 0;
@@ -730,8 +754,9 @@ pub async fn retry_due(host: &dyn MessageHost, user_id: &str, now: u64, retry: R
     }
     // A share whose last waiting range this pass handed is whole on their node
     // now, and filed there; its manifest, tried before its ranges, is tried
-    // once more, so it is signed for this pass and not at its next turn.
-    if streamed.is_empty() {
+    // once more, so it is signed for this pass and not at its next turn —
+    // unless the listing skipped an entry, which may be one of its ranges.
+    if streamed.is_empty() || skipped > 0 {
         return tried;
     }
     'manifests: for manifest in &streamed {
@@ -774,7 +799,7 @@ pub async fn drop_channel_copies(
     still_in: &(dyn Fn(&str) -> bool + Sync),
 ) -> usize {
     let entries = match host.outbox_entries(user_id).await {
-        Ok(e) => e,
+        Ok(listing) => listing.entries,
         Err(e) => {
             tracing::info!(user_id, error = %e, "the outbox could not be read after a roster changed; nothing is taken out this time");
             return 0;
@@ -821,7 +846,8 @@ pub async fn readings(
     let waiting = host
         .outbox_entries(user_id)
         .await
-        .map_err(|e| format!("could not read the outbox: {e}"))?;
+        .map_err(|e| format!("could not read the outbox: {e}"))?
+        .entries;
     let mut out: Vec<DeliveryReading> = signed
         .iter()
         .filter(|s| s.to_did == peer_did)
@@ -1030,6 +1056,10 @@ mod tests {
         fails_outbox_listing: AtomicBool,
         /// For each entry read alone, whether its lock was held as it was read.
         entry_reads_locked: Mutex<Vec<bool>>,
+        /// Entries the outbox holds that its listing cannot read, by id: left
+        /// out of the listing and counted as skipped, as an entry that cannot
+        /// be opened is. Each is still asked after, and read, alone.
+        unreadable_in_listing: Mutex<Vec<String>>,
     }
 
     fn node(did: &'static str, seed: u8) -> Arc<Node> {
@@ -1064,6 +1094,7 @@ mod tests {
             outbox_reads: std::sync::atomic::AtomicUsize::new(0),
             fails_outbox_listing: AtomicBool::new(false),
             entry_reads_locked: Mutex::new(vec![]),
+            unreadable_in_listing: Mutex::new(vec![]),
         })
     }
 
@@ -1210,12 +1241,15 @@ mod tests {
         async fn contact_reach_note(&self, _: &str, contact_did: &str) -> Option<ReachNote> {
             (contact_did == self.peer().did).then(|| self.peer().note())
         }
-        async fn outbox_entries(&self, _: &str) -> anyhow::Result<Vec<OutboxEntry>> {
+        async fn outbox_entries(&self, _: &str) -> anyhow::Result<OutboxListing> {
             self.outbox_reads.fetch_add(1, Ordering::SeqCst);
             if self.fails_outbox_listing.load(Ordering::SeqCst) {
                 anyhow::bail!("the outbox cannot be listed");
             }
-            Ok(self.outbox.lock().unwrap().clone())
+            let unreadable = self.unreadable_in_listing.lock().unwrap().clone();
+            let (skipped, entries): (Vec<OutboxEntry>, Vec<OutboxEntry>) =
+                self.outbox.lock().unwrap().iter().cloned().partition(|e| unreadable.contains(&e.id));
+            Ok(OutboxListing { entries, skipped: skipped.len() })
         }
         async fn outbox_holds(&self, _: &str, id: &str) -> anyhow::Result<bool> {
             Ok(self.outbox.lock().unwrap().iter().any(|e| e.id == id))
@@ -2865,6 +2899,59 @@ mod tests {
         alice.fails_outbox_listing.store(false, Ordering::SeqCst);
         assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 3);
         assert!(alice.outbox.lock().unwrap().is_empty(), "a range stayed after its next try");
+        let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
+        assert_eq!(words(&readings), vec![("1", "delivered")]);
+    }
+
+    /// **A pass whose listing skipped an entry tries no streamed manifest
+    /// again; a pass that skipped none tries it again once its ranges are
+    /// gone.** Alice's share waits whole in her outbox — its manifest and three
+    /// ranges — while Bob sleeps. He wakes, and her next listing cannot read
+    /// one range: the pass tries the manifest and the two ranges it read, and
+    /// not the manifest again, since the range it could not read may be owed.
+    /// Once the listing reads every entry, the pass tries the manifest and the
+    /// last range, and then the manifest again, which Bob signs for.
+    ///
+    /// Red at the first pass's count when a pass that skipped an entry tries
+    /// a manifest again after its ranges, and at the second's when a pass that
+    /// skipped none does not.
+    #[tokio::test]
+    async fn a_pass_that_skipped_an_entry_tries_no_streamed_manifest_again() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        bob.awake.store(false, Ordering::SeqCst);
+        let film = a_film(34);
+        let answer = alice_shares(&alice, "film.mov", &film, "Films/film.mov").await;
+        let UserResponse::MessageSent { delivery, .. } = answer else { panic!("{answer:?}") };
+        assert!(matches!(delivery, Some(Delivery::Unreachable { .. })), "{delivery:?}");
+        let held = alice.outbox.lock().unwrap().clone();
+        assert_eq!(held.len(), 4, "the manifest and its three ranges wait");
+        let unread = held.iter().find(|e| e.part_of.is_some()).unwrap().id.clone();
+        alice.unreadable_in_listing.lock().unwrap().push(unread.clone());
+        bob.awake.store(true, Ordering::SeqCst);
+
+        let before = alice.handed();
+        assert_eq!(
+            retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await,
+            3,
+            "a pass that skipped an entry tried its manifest other than once"
+        );
+        assert_eq!(alice.handed() - before, 3, "the manifest and the two ranges read, each once");
+        assert!(bob.tree.lock().unwrap().is_empty(), "filed with a range missing");
+        let left: Vec<String> = alice.outbox.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(left.len(), 2, "the manifest and the range not read wait");
+        assert!(left.contains(&unread));
+
+        alice.unreadable_in_listing.lock().unwrap().clear();
+        let before = alice.handed();
+        assert_eq!(
+            retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await,
+            3,
+            "a pass that skipped nothing did not try its manifest again after its last range"
+        );
+        assert_eq!(alice.handed() - before, 3, "the manifest, the last range, and the manifest again");
+        assert_eq!(*bob.tree.lock().unwrap(), vec![("Shared with you/alice/film.mov".to_string(), film)]);
+        assert!(alice.outbox.lock().unwrap().is_empty(), "the share was not signed for this pass");
         let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
         assert_eq!(words(&readings), vec![("1", "delivered")]);
     }
