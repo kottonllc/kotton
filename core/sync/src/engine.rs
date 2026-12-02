@@ -100,8 +100,11 @@
 //! drive may have moved away from it. And where some vault's listing was not
 //! read and no copy of `personal` is recorded, the drive may live at that
 //! vault. Either way the pass has not learned where the drive lives, so it
-//! syncs nothing and its job ends Failed with [`NOT_FOLLOWED`], which names no
-//! vault, rather than Complete with nothing synced ([`Chosen`]).
+//! syncs nothing and its job ends Failed with [`not_followed`], which names no
+//! vault, rather than Complete with nothing synced ([`Chosen`]). This holds of
+//! a pass that reads listings: one that reads none, because the person's store
+//! is not open or the drive record does not read, counts no vault as unread
+//! and chooses from the record as it stands.
 //!
 //! # Tier note
 //! This module lives in `06_daemon` for the `device_sync` sprint. The sync
@@ -516,7 +519,7 @@ impl SyncEngine {
         if chosen.not_followed {
             // Where the drive lives was not learned (module doc): nothing is
             // synced, and the pass does not say it followed.
-            let _ = tx.send(JobState::Failed(NOT_FOLLOWED.to_string()));
+            let _ = tx.send(JobState::Failed(not_followed()));
             return (job_id, target_count);
         }
 
@@ -1016,6 +1019,12 @@ impl HandOverSignal {
 /// What [`SyncEngine::drive_targets`] chose for one pass: the drives to sync,
 /// and whether where the first drive lives was not learned, because a vault's
 /// listing was not read (module doc). When it was not, `targets` is empty.
+///
+/// The record names no copy (`first` is `None`) when no listing read names
+/// one, and also when two copies are listed and this device synced with
+/// neither, which is the person's to resolve. With a vault unread too, the
+/// pass is not learned either way: the vault that did not answer is reason
+/// enough to say so, though not always the whole reason.
 #[derive(Default)]
 struct Chosen {
     targets: Vec<DriveTarget>,
@@ -1024,9 +1033,13 @@ struct Chosen {
 
 /// What a pass that did not learn where the first drive lives ends with
 /// (module doc): said to the person, so it names the drive by the name they
-/// know it by, and no vault.
-pub const NOT_FOLLOWED: &str =
-    "the pass did not follow where 'personal' lives: a vault did not answer, so nothing was synced with it";
+/// know it by, and no vault, and points to the verb that shows where each
+/// drive is kept.
+fn not_followed() -> String {
+    format!(
+        "the pass did not follow where '{FIRST_DRIVE_NAME}' lives: a vault did not answer, so nothing was synced with it; `drive list` shows where each drive is kept"
+    )
+}
 
 /// One drive a pass syncs, and the direction this device's rule chooses for
 /// it (`None` both ways).

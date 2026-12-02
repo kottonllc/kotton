@@ -887,7 +887,7 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
 async fn a_pass_that_could_not_read_where_personal_moved_is_not_complete() {
     use kotton_wire::ipc::FIRST_DRIVE_NAME;
     const NOT_FOLLOWED: &str =
-        "the pass did not follow where 'personal' lives: a vault did not answer, so nothing was synced with it";
+        "the pass did not follow where 'personal' lives: a vault did not answer, so nothing was synced with it; `drive list` shows where each drive is kept";
     init_crypto();
     let vault_a = spawn_vault("vault A").await;
     let vault_b = spawn_vault("vault B").await;

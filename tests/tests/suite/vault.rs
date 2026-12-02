@@ -40,7 +40,7 @@ pub(crate) struct RunningVault {
 
 impl RunningVault {
     /// Stop this vault: its daemon ends and its endpoint closes, so from here
-    /// on it answers no device. Its disk stays until the value is dropped.
+    /// on it answers no device. Its disk is removed when `stop` returns.
     pub(crate) async fn stop(self) {
         let RunningVault { task, vault, _base, .. } = self;
         task.abort();
