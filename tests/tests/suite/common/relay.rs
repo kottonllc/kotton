@@ -316,14 +316,16 @@ async fn give_it_a_rule(addr: &str, operator: &ed25519_dalek::SigningKey) {
 }
 
 /// Say `says` to the suite's relay at `addr` as `operator`, in a channel completed under the
-/// relay's key the suite holds for it, as a desktop says it.
+/// relay's key the suite holds for it, as a desktop says it, with the reads owed held in the
+/// suite's memory.
 pub(crate) async fn say_as_operator_at(
     addr: &str,
     operator: &ed25519_dalek::SigningKey,
     says: &kotton_wire::relay::OperatorSays,
 ) -> Result<kotton_wire::relay::OperatorAnswer, kotton_net::rendezvous::RendezvousError> {
     let held = held_at(addr).unwrap_or_else(|| panic!("the suite holds no key for the relay at {addr}"));
-    kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &held, operator, says).await
+    let owed = std::sync::Arc::new(kotton_net::rendezvous::HeldInProcess);
+    kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), &held, operator, says, owed).await
 }
 
 /// [`say_as_operator_at`], for a relay named by its URL (`http://<addr>`).

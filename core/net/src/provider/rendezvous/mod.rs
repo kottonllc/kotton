@@ -4,5 +4,5 @@
 pub mod admission;
 pub mod error;
 
-pub use admission::{say_as_operator, AdmissionKey, OPERATOR_ANSWER_WAIT};
+pub use admission::{say_as_operator, this_process_began, AdmissionKey, HeldInProcess, OwedReads, OPERATOR_ANSWER_WAIT};
 pub use error::RendezvousError;
