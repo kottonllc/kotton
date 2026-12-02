@@ -4,7 +4,7 @@
 //!
 //! # Where this sits
 //!
-//! [`nat_connect`]'s caller is `crate::dialer`. It tries the address held for the node, where
+//! [`direct_dial`]'s caller is `crate::dialer`. It tries the address held for the node, where
 //! one is held; where that fails, or none is held, the dialer opens a circuit through the relay
 //! the node stands at, and inside it the two may be introduced on a local network
 //! (`crate::introduction`).
@@ -214,9 +214,9 @@ pub enum NatError {
 
 // ── Result ────────────────────────────────────────────────────────────────────
 
-/// Outcome of a [`nat_connect`] attempt.
+/// Outcome of a [`direct_dial`] attempt.
 #[derive(Debug)]
-pub enum NatResult {
+pub enum DirectDial {
     /// The direct QUIC path succeeded (a local network, or an open firewall).
     Direct(quinn::Connection),
 
@@ -233,14 +233,14 @@ pub enum NatResult {
 /// * `direct_addr` — peer's last-known IP:port; `None` is no direct path.
 /// * `config` — the dial's parameters.
 /// * `event_bus` — optional structured event sink.
-pub async fn nat_connect(
+pub async fn direct_dial(
     device_signing_key: &ed25519_dalek::SigningKey,
     offer: &tls::CertOffer,
     peer_pubkey: [u8; 32],
     direct_addr: Option<SocketAddr>,
     config: &NatConfig,
     event_bus: Option<Arc<EventBus>>,
-) -> NatResult {
+) -> DirectDial {
     let emit = |level: EventLevel, msg: String| {
         if let Some(eb) = &event_bus {
             let _ = eb.publish(Event::new(EventCategory::Network, level, msg));
@@ -254,14 +254,14 @@ pub async fn nat_connect(
             Ok(conn) => {
                 info!(peer = %addr, "NAT: direct path succeeded");
                 emit(EventLevel::Info, format!("Direct QUIC to {addr}"));
-                return NatResult::Direct(conn);
+                return DirectDial::Direct(conn);
             }
             Err(e) => debug!(peer = %addr, err = %e, "NAT: direct failed"),
         }
     }
 
     emit(EventLevel::Info, "No direct path; the dial goes through the relay's circuit".into());
-    NatResult::Failed(NatError::AllPathsFailed)
+    DirectDial::Failed(NatError::AllPathsFailed)
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn nat_result_debug() {
-        let err = NatResult::Failed(NatError::AllPathsFailed);
+        let err = DirectDial::Failed(NatError::AllPathsFailed);
         assert!(format!("{:?}", err).contains("AllPathsFailed"));
     }
 

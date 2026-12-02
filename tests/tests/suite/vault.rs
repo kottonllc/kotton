@@ -781,7 +781,7 @@ async fn files_the_engine_syncs_rest_at_the_vault_only_in_packs() {
 async fn a_vault_answers_its_verbs_and_nothing_else() {
     use ed25519_dalek::SigningKey;
     use kotton_net::transport::quic::tls::CertOffer;
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
 
     init_crypto();
@@ -817,7 +817,7 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
         admission: vec![],
         claim: None,
     };
-    let conn = match nat_connect(
+    let conn = match direct_dial(
         &key,
         &offer,
         vault_pub,
@@ -827,7 +827,7 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
     )
     .await
     {
-        NatResult::Direct(c) => c,
+        DirectDial::Direct(c) => c,
         other => panic!("the paired device's key opens the vault directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -1084,12 +1084,12 @@ async fn try_ask_the_vault_with(
     vault: &VaultIdentity,
     request: Vec<u8>,
 ) -> Result<UserResponse, String> {
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
 
     let vault_pub: [u8; 32] = hex::decode(&vault.pubkey_hex).unwrap().try_into().unwrap();
-    let conn = match nat_connect(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) => c,
+    let conn = match direct_dial(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await {
+        DirectDial::Direct(c) => c,
         other => return Err(format!("no connection: {other:?}")),
     };
     let raw = QuicPeerChannel::new(conn)
@@ -3790,7 +3790,7 @@ async fn a_vault_that_is_not_the_credentials_is_refused_at_the_operators_admit()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn revoking_the_operator_credential_ends_the_desktops_standing_at_once() {
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
     use kotton_wire::ipc::OperatorVerb;
 
@@ -3823,11 +3823,11 @@ async fn revoking_the_operator_credential_ends_the_desktops_standing_at_once() {
     };
     let conn = match within(
         "dialling as the credential",
-        nat_connect(&operator_key, &offer, vault_pub, Some(op_addr), &NatConfig::default(), None),
+        direct_dial(&operator_key, &offer, vault_pub, Some(op_addr), &NatConfig::default(), None),
     )
     .await
     {
-        NatResult::Direct(c) => c,
+        DirectDial::Direct(c) => c,
         other => panic!("the credential's key is admitted at the handshake: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);

@@ -42,11 +42,8 @@ pub struct Peer {
 
 /// Network discovery trait (read-only).
 ///
-/// Find peers on the network using various mechanisms:
-/// - mDNS/Bonjour (local network)
-/// - DHT (P2P networks)
-/// - Bluetooth scanning
-/// - Cloud rendezvous servers
+/// Find peers on the network. The implementations are `kotton-net`'s
+/// `StaticDiscovery` (an explicit peer list) and `MdnsDiscovery` (the local network).
 pub trait Discovery: Send + Sync {
     /// Discover peers on the network.
     ///

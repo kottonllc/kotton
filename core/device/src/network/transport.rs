@@ -22,13 +22,9 @@ pub async fn instantiate_transport(
     event_bus: &Arc<EventBus>,
 ) -> Result<TransportInstance> {
     match transport_config {
-        TransportConfig::Tcp {
-            listen_addr,
-            tls: _,
-        } => {
+        TransportConfig::Tcp { listen_addr } => {
             use kotton_net::TcpTransport;
 
-            // TODO: Pass TLS config to TcpTransport
             let transport = TcpTransport::new();
 
             // Start listener
@@ -63,14 +59,9 @@ pub async fn instantiate_transport(
             })
         }
 
-        TransportConfig::Quic {
-            listen_addr,
-            ephemeral: _,
-            cert_key_id: _,
-        } => {
+        TransportConfig::Quic { listen_addr } => {
             use kotton_net::QuicTransport;
 
-            // TODO: Implement ephemeral cert generation and cert loading from secrets
             let transport = QuicTransport::new()
                 .map_err(|e| anyhow::anyhow!("Failed to create QUIC transport: {}", e))?;
 
@@ -89,11 +80,7 @@ pub async fn instantiate_transport(
             })
         }
 
-        TransportConfig::WebSocket {
-            listen_addr,
-            endpoint: _,
-            auth: _,
-        } => {
+        TransportConfig::WebSocket { listen_addr } => {
             use kotton_net::WebSocketTransport;
 
             let transport = if listen_addr.is_some() {

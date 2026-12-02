@@ -39,7 +39,7 @@ impl Command for PeerCommand {
                 // about a peer — *can I reach it, and how* — had no answer here.
                 //
                 // Measured the hard way. A vault on a rented host could not be
-                // reached; the log said NAT traversal and the relay both failed,
+                // reached; the log said the direct path and the relay both failed,
                 // and the obvious next step was to look at the address recorded
                 // for it. There was nowhere to look. Worse, `peer add` — the
                 // command a fresh device ran before `id recover` (until #80, when

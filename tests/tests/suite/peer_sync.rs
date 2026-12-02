@@ -568,7 +568,7 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::quic::tls::CertOffer;
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::UserResponse;
@@ -597,8 +597,8 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
         admission: vec![],
         claim: None,
     };
-    let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) => c,
+    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+        DirectDial::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -644,7 +644,7 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::quic::tls::CertOffer;
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{UserRequest, UserResponse};
@@ -677,8 +677,8 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
         admission: vec![],
         claim: None,
     };
-    let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) => c,
+    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+        DirectDial::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
@@ -725,7 +725,7 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::quic::tls::CertOffer;
-    use kotton_peer::nat::{nat_connect, NatConfig, NatResult};
+    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
     use kotton_peer::{PeerChannel as _, QuicPeerChannel};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{PeerRequest, UserResponse};
@@ -751,8 +751,8 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
         admission: vec![],
         claim: None,
     };
-    let conn = match nat_connect(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        NatResult::Direct(c) => c,
+    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+        DirectDial::Direct(c) => c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
     let channel = QuicPeerChannel::new(conn);
