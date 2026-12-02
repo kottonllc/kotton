@@ -31,13 +31,14 @@ use kotton_wire::ipc::{RelayReadout, RelayState};
 use crate::door::PeerHandler;
 use crate::nat::NatNetworkConfig;
 use crate::rendezvous;
-use crate::relay_keys::{relay_id, RelayId};
+use crate::relay_keys::{relay_id, RelayId, RelayKeyring};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_net::transport::quic::tls::Admission;
 use kotton_net::transport::{Door, HeldKeys, RelayClient, RelayedInbound};
 use kotton_net::QuicTransport;
-use kotton_sys::net::{Address, Listener, Transport};
+use kotton_sys::net::{Address, Listener, Transport, TransportError};
+use kotton_net::rendezvous::AdmissionKey;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -665,17 +666,17 @@ async fn hold_reservation(
         }
     };
     loop {
-        let client = RelayClient::new(&relay_url, reservation_key.clone())
-        // Read at every attempt, so a key learned or rotated while this waited
-        // is the one the next reservation presents.
-        .with_admission(relay.and_then(|r| keys.present_at(&r)))
-        // The relay's key from its line: a channel that delivers another is closed. A door at a
-        // relay whose key is not on record takes the key delivered and keeps nothing; a relay
-        // named in this build is recorded with its key.
-        .holding(relay);
+        // Each stand in a channel of its own at this relay, held to its key: the relay's key
+        // from its line, so a channel that delivers another is closed. A door at a relay whose
+        // key is not on record takes the key delivered and keeps nothing; a relay named in this
+        // build is recorded with its key.
+        let stand = |key: Option<AdmissionKey>| {
+            let client = RelayClient::new(&relay_url, reservation_key.clone()).with_admission(key).holding(relay);
+            async move { client.reserve().await }
+        };
         // Held only once the relay has accepted the reservation: that is the
         // moment a dial by this handle lands, and the moment the readout counts.
-        match client.reserve().await {
+        match stand_at(&keys, relay, stand).await {
             Ok(reservation) => {
                 live.write().unwrap().insert(slot.clone());
                 if let Err(e) = reservation.serve(Arc::clone(&door), tx.clone()).await {
@@ -683,10 +684,49 @@ async fn hold_reservation(
                 }
                 live.write().unwrap().remove(&slot);
             }
+            Err(e) if crate::relay_keys::not_admitted(&e) => tracing::warn!(
+                "the relay did not admit this device's stand, under the key it holds there or any key its person's own \
+                 devices handed it; retrying"
+            ),
             Err(e) => tracing::warn!(error = %e, "relay reservation not held; retrying"),
         }
         tokio::time::sleep(RELAY_RECONNECT_INTERVAL).await;
     }
+}
+
+/// Stand at the relay whose key is `relay` through `stand`, which makes one stand in a channel
+/// of its own completed under that key, presenting the key given. First under the key this
+/// device holds there ([`RelayKeyring::present_at`], read at every attempt, so a key held or
+/// rotated while the loop waited is the one presented). Where the relay answers that stand not
+/// admitted — inside its channel, and no other failure — once more under each other key the
+/// person's own devices handed for that relay ([`RelayKeyring::to_try_at`]), newest handed
+/// first, stopping at the first it admits, which is then held in place of the key refused
+/// ([`RelayKeyring::admitted`]). So a refusal of the key held costs one stand for each such
+/// key, and a key held that is admitted costs none. Where none is admitted, nothing held
+/// changes and the relay's refusal of the key held is the answer. A relay whose key is not on
+/// record has no keys held for it, and is stood at once.
+async fn stand_at<T, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, mut stand: F) -> Result<T, TransportError>
+where
+    F: FnMut(Option<AdmissionKey>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, TransportError>>,
+{
+    let held = relay.and_then(|r| keys.present_at(&r));
+    let refused = match stand(held.clone()).await {
+        Err(e) if crate::relay_keys::not_admitted(&e) => e,
+        other => return other,
+    };
+    let Some(relay) = relay else { return Err(refused) };
+    for trial in keys.to_try_at(&relay, held.as_ref()) {
+        match stand(Some(trial.key().clone())).await {
+            Ok(standing) => {
+                tracing::info!("the relay admitted a key this person's own device handed, in place of the key it refused");
+                keys.admitted(&relay, &trial);
+                return Ok(standing);
+            }
+            Err(e) => tracing::debug!(error = %e, "a key this person's own device handed was not admitted either"),
+        }
+    }
+    Err(refused)
 }
 
 /// Serve requests from one inbound relayed circuit until the peer closes it.
@@ -726,6 +766,7 @@ async fn serve_relayed_conn(conn: RelayedInbound, handler: PeerHandler) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay_keys::Tier;
 
     fn reachability(nat: NatNetworkConfig) -> Reachability {
         Reachability::new(nat, SigningKey::generate(&mut rand::rngs::OsRng))
@@ -810,5 +851,194 @@ mod tests {
             device.paired_keys().read().unwrap().contains(&peer),
             "a second handle sees what the first one wrote"
         );
+    }
+
+    /// A relay that admits a stand under the keys in its set and refuses every other with
+    /// not admitted, and counts every stand made to it, in order, by the key presented.
+    #[derive(Clone, Default)]
+    struct ARelay {
+        reads: Arc<RwLock<Vec<AdmissionKey>>>,
+        stands: Arc<std::sync::Mutex<Vec<Option<AdmissionKey>>>>,
+    }
+
+    impl ARelay {
+        fn reading(keys: &[AdmissionKey]) -> Self {
+            let relay = Self::default();
+            relay.read(keys);
+            relay
+        }
+
+        fn read(&self, keys: &[AdmissionKey]) {
+            *self.reads.write().unwrap() = keys.to_vec();
+        }
+
+        /// One stand under `key`, in a channel of its own.
+        fn stand(&self, key: Option<AdmissionKey>) -> impl std::future::Future<Output = Result<(), TransportError>> {
+            let admitted = key.as_ref().is_some_and(|k| self.reads.read().unwrap().contains(k));
+            self.stands.lock().unwrap().push(key);
+            async move {
+                if admitted {
+                    Ok(())
+                } else {
+                    Err(TransportError::AuthenticationFailed("the relay refused: not admitted by this relay's rule".into()))
+                }
+            }
+        }
+
+        /// The stands made since the last asked, by the key each presented.
+        fn stands(&self) -> Vec<Option<AdmissionKey>> {
+            std::mem::take(&mut *self.stands.lock().unwrap())
+        }
+    }
+
+    fn k(b: u8) -> AdmissionKey {
+        AdmissionKey::from_bytes([b; 32])
+    }
+
+    const R: RelayId = [1u8; 32];
+    const URL: &str = "http://r:7700";
+
+    /// What one of the person's own full devices, `node`, hands for `relay`.
+    fn handed(ring: &RelayKeyring, node: u8, relay: &RelayId, present: u8, offer: u8) {
+        let a = kotton_wire::rendezvous::RelayAdmission {
+            present: kotton_wire::ipc::SecretText::new(k(present).to_text()),
+            offer: Some(kotton_wire::ipc::SecretText::new(k(offer).to_text())),
+        };
+        ring.learn("sam", &[node; 32], true, URL, relay, Some(&a));
+    }
+
+    /// **A device whose key the relay admits stands once, and presents and passes on what it
+    /// did.** It holds an invite the relay reads; its person's own devices hand it an earlier
+    /// key the relay also reads, and a key the relay does not read. Each stand is one stand
+    /// under the invite, and what it presents and what it hands its own devices are the
+    /// invite's pair, round after round.
+    #[tokio::test]
+    async fn a_device_whose_key_the_relay_admits_makes_no_second_stand() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(7), Some(k(8)));
+        handed(&ring, 3, &R, 5, 6);
+        handed(&ring, 4, &R, 9, 10);
+        let relay = ARelay::reading(&[k(7), k(5)]);
+        for round in 0..3 {
+            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the invite is admitted");
+            assert_eq!(relay.stands(), vec![Some(k(7))], "round {round}: a second stand while the key held is admitted");
+        }
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))));
+        let own = ring.for_own_device("sam", &R).expect("handed on");
+        assert_eq!((own.present.expose(), own.offer.map(|o| o.expose().to_string())), (k(7).to_text().as_str(), Some(k(8).to_text())));
+    }
+
+    /// **A device with no invite, handed an earlier and a later key in either order, presents
+    /// one key throughout while the relay admits it.** The relay reads both, as the current
+    /// and the one before. Whichever was handed first is held, the other is kept to try, and
+    /// every stand is one, under the key held.
+    #[tokio::test]
+    async fn a_device_with_no_invite_handed_two_keys_in_either_order_presents_one_throughout() {
+        for (first, second) in [((5, 6), (9, 10)), ((9, 10), (5, 6))] {
+            let ring = RelayKeyring::default();
+            let relay = ARelay::reading(&[k(5), k(9)]);
+            handed(&ring, 3, &R, first.0, first.1);
+            assert_eq!(ring.present_at(&R), Some(k(first.0)));
+            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+            handed(&ring, 4, &R, second.0, second.1);
+            for _ in 0..3 {
+                stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+                handed(&ring, 3, &R, first.0, first.1);
+                handed(&ring, 4, &R, second.0, second.1);
+            }
+            assert_eq!(relay.stands(), vec![Some(k(first.0)); 4], "{first:?} then {second:?}: the key presented moved");
+            assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(first.0)), Some(k(first.1))));
+        }
+    }
+
+    /// **A refused device handed only keys the relay does not read stands once for each, at
+    /// that relay only, keeps what it held and says the relay did not admit it.** Its invite
+    /// is refused; two of its person's devices handed it a key each for that relay, and a
+    /// third a key for another relay it also holds an invite at. The relay reads none: one
+    /// stand under the invite, one under each key for that relay, newest handed first, none
+    /// under the other relay's key; the answer is not admitted, and what is held, presented
+    /// and passed on is the invite's pair. At each refusal, the same again.
+    #[tokio::test]
+    async fn a_refused_device_handed_only_keys_the_relay_does_not_read_stands_once_for_each_and_keeps_what_it_held() {
+        const OTHER: RelayId = [2u8; 32];
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.hold_invited("sam", &OTHER, k(13), Some(k(14)));
+        handed(&ring, 3, &R, 3, 4);
+        handed(&ring, 4, &R, 5, 6);
+        handed(&ring, 5, &OTHER, 11, 12);
+        let relay = ARelay::reading(&[k(20)]);
+        for round in 0..2 {
+            let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect_err("nothing was admitted");
+            assert!(crate::relay_keys::not_admitted(&refused), "round {round}: {refused}");
+            assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5)), Some(k(3))], "round {round}");
+            assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(1), Tier::Invited)), Some(k(2))));
+            assert_eq!(ring.present_at(&OTHER), Some(k(13)), "the other relay's keys changed");
+        }
+    }
+
+    /// **The stands are counted.** One for each other key handed at each refusal of the key
+    /// held: each distinct from the key refused — a key handed that is now the key held is not
+    /// tried — and from each other — one key two devices handed is one stand; newest handed
+    /// first; stopping at the first the relay admits, which is held in place of the key
+    /// refused with the key to pass on handed beside it; and none while the key held is
+    /// admitted. A failure that is not the relay's refusal tries nothing.
+    #[tokio::test]
+    async fn the_stands_are_one_for_each_other_key_at_each_refusal_and_stop_at_the_first_admitted() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4); // A
+        ring.hold_invited("sam", &R, k(3), Some(k(4))); // the person stands an invite with A's key
+        handed(&ring, 7, &R, 9, 10); // E
+        handed(&ring, 4, &R, 5, 6); // B
+        handed(&ring, 5, &R, 5, 6); // C, the key B handed
+        handed(&ring, 6, &R, 7, 8); // D
+        let relay = ARelay::reading(&[k(5), k(9)]);
+
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("a key handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(3)), Some(k(7)), Some(k(5))], "the first refusal");
+        assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
+        for _ in 0..3 {
+            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+        }
+        assert_eq!(relay.stands(), vec![Some(k(5)); 3], "a second stand while the key held is admitted");
+
+        relay.read(&[k(9), k(3)]);
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("a key handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(5)), Some(k(7)), Some(k(9))], "the second refusal");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(9)), Some(k(10))));
+
+        let failed = stand_at(&ring, Some(R), |key| {
+            relay.stands.lock().unwrap().push(key);
+            async { Err::<(), _>(TransportError::AnotherKey("another key".into())) }
+        })
+        .await;
+        assert!(matches!(failed, Err(TransportError::AnotherKey(_))));
+        assert_eq!(relay.stands(), vec![Some(k(9))], "a failure that is not a refusal was read as one");
+        assert_eq!(ring.present_at(&R), Some(k(9)));
+    }
+
+    /// **A relay whose key is not on record is stood at once, and nothing is tried.**
+    #[tokio::test]
+    async fn a_relay_whose_key_is_not_on_record_is_stood_at_once() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4);
+        let relay = ARelay::reading(&[k(3)]);
+        assert!(stand_at(&ring, None, |key| relay.stand(key)).await.is_err());
+        assert_eq!(relay.stands(), vec![None]);
+    }
+
+    /// **The key an operator's device keeps is never replaced by a handed key, and its
+    /// refusal tries nothing.**
+    #[tokio::test]
+    async fn a_refusal_of_mine_kept_tries_nothing() {
+        let ring = RelayKeyring::default();
+        ring.hold_as_operator("sam", &R, Some(URL), k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4);
+        let relay = ARelay::reading(&[k(3)]);
+        assert!(stand_at(&ring, Some(R), |key| relay.stand(key)).await.is_err());
+        assert_eq!(relay.stands(), vec![Some(k(1))], "a refusal of mine kept tried a handed key");
+        assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::KeptMine)));
     }
 }

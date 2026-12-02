@@ -1384,6 +1384,10 @@ impl DeviceDaemon {
         // Each person's reach note: re-signed when this device's relays change
         // and sent sealed to every contact, so a card follows a move. The note is
         // signed by its person, and it is what a contact reaches them by.
+        // A pair one of a person's own devices handed, which the relay they stand
+        // at admitted in place of the invite it refused, is sealed in that
+        // invite's place before it is held.
+        operator::seal_what_relays_admit(&this.runtime, this.users.clone());
         reach_keeper::spawn(
             Arc::clone(&this.runtime),
             this.users.clone(),

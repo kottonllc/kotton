@@ -803,7 +803,7 @@ impl RelayClient {
     /// returns — the relay sends this holder a value for each open to its label until
     /// [`Reservation::serve`] ends — which is what lets a holder say *held* as a fact rather
     /// than *attempted*.
-    pub async fn reserve(&self) -> Result<Reservation<'_>, TransportError> {
+    pub async fn reserve(&self) -> Result<Reservation, TransportError> {
         let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
         let standing = relay_channel::stand(
             &self.ws_base,
@@ -814,7 +814,7 @@ impl RelayClient {
             kotton_wire::relay::Strangers::No,
         )
         .await?;
-        Ok(Reservation { client: self, standing })
+        Ok(Reservation { ws_base: self.ws_base.clone(), standing })
     }
 
     /// Hold a reservation on the relay and answer inbound circuits at `door`, sending each
@@ -829,13 +829,14 @@ impl RelayClient {
     }
 }
 
-/// A reservation held on the relay: the channel the circuits' values arrive on.
-pub struct Reservation<'a> {
-    client: &'a RelayClient,
+/// A reservation held on the relay: the channel the circuits' values arrive on, and the
+/// relay's address each circuit is come to at.
+pub struct Reservation {
+    ws_base: String,
     standing: Standing<RelayedByteStream>,
 }
 
-impl Reservation<'_> {
+impl Reservation {
     /// Answer inbound circuits at `door` for as long as the reservation holds, sending each
     /// admitted connection to `out`. Returns when the relay ends the channel or `out` is
     /// closed.
@@ -849,7 +850,7 @@ impl Reservation<'_> {
         door: Arc<Door>,
         out: mpsc::Sender<RelayedInbound>,
     ) -> Result<(), TransportError> {
-        let ws_base = self.client.ws_base.clone();
+        let ws_base = self.ws_base.clone();
         let relay = *self.standing.relay_key();
         let openings = Openings::default();
         while let Some(value) = self.standing.next().await? {

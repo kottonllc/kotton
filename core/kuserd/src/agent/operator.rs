@@ -749,6 +749,46 @@ pub(crate) fn keep_invited(
     Ok(())
 }
 
+/// Keep `key`, and `opens` beside it, sealed in `store` as the pair this person
+/// presents at `relay`, in place of the invite kept for it: the pair one of their
+/// own devices handed, which the relay admitted after refusing the invite's key.
+/// So the next start presents it first. Answers whether there was an invite kept
+/// for `relay` to take the place of; where there was none, nothing is written —
+/// a key held only in memory stays there.
+pub(crate) fn keep_admitted(
+    store: &UserStore,
+    relay: &RelayId,
+    key: &AdmissionKey,
+    opens: Option<&AdmissionKey>,
+) -> anyhow::Result<bool> {
+    let mut all = kept_invited(store)?;
+    let Some(kept) = all.iter_mut().find(|k| relay_id(Some(&k.key)).as_ref() == Some(relay)) else {
+        return Ok(false);
+    };
+    kept.invited = key.to_text();
+    kept.opens = opens.map(AdmissionKey::to_text);
+    kotton_store::runtime::private::write(store, INVITED, &serde_json::to_vec(&all)?)?;
+    Ok(true)
+}
+
+/// Make this daemon the keeper of a pair a relay admitted in place of a key one
+/// of its people held there ([`RelayKeyring::seal_admitted_with`]): sealed in
+/// place of that person's invite for the relay ([`keep_admitted`]) before the
+/// keyring holds it.
+///
+/// [`RelayKeyring::seal_admitted_with`]: kotton_peer::relay_keys::RelayKeyring::seal_admitted_with
+pub(crate) fn seal_what_relays_admit(runtime: &DeviceRuntime, users: UserRegistry) {
+    runtime.reachability().relay_keys().seal_admitted_with(Arc::new(move |user, relay, key, opens| {
+        let Some(store) = users.get(user) else {
+            tracing::warn!("a relay admitted a key handed by another of a person's devices, and their store is not here to keep it");
+            return;
+        };
+        if let Err(e) = keep_admitted(&store, relay, key, opens) {
+            tracing::warn!(error = %e, "a relay admitted a key handed by another of a person's devices, and it could not be kept");
+        }
+    }));
+}
+
 /// Hold every relay key this person keeps in this device's keyring, so its
 /// reservations and opens at those relays present *mine*, and its reach note
 /// offers the key that opens — and, at a relay they were invited to, the
@@ -4969,6 +5009,49 @@ mod tests {
         let said = serde_json::to_string(&held_of(&users, "lee", OperatedService::Relay)).unwrap();
         assert!(!said.contains("203.0.113.9") && !said.contains(&hex::encode([5u8; 32])), "more than a name: {said}");
         assert!(matches!(held_of(&users, "sam", OperatedService::Vault), UserResponse::Error { .. }), "no runtime, nothing read");
+    }
+
+    /// **A pair the relay admitted in place of an invite is sealed in the
+    /// invite's place, and a restart presents it first.** The person stood this
+    /// device at a relay with an invite; one of their own devices handed it a
+    /// pair, which the relay admitted after refusing the invite's key. The
+    /// daemon's keeper seals that pair in place of the invite, and a fresh
+    /// runtime holding what is kept presents it and offers its key to pass on.
+    /// Where no invite is kept for the relay, nothing is written: a key held
+    /// only in memory stays there.
+    #[tokio::test]
+    async fn a_pair_the_relay_admitted_is_sealed_in_place_of_the_invite_and_presented_first_after_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = a_store(&temp);
+        let runtime = a_runtime(&temp).await;
+        let (gate, yard) = ([5u8; 32], [6u8; 32]);
+        let key = |b: u8| AdmissionKey::from_bytes([b; 32]);
+        keep_invited(&runtime, &store, &gate, key(30), key(31)).unwrap();
+        keep_invited(&runtime, &store, &yard, key(40), key(41)).unwrap();
+
+        // What the daemon's keeper does when the keyring tells it the relay admitted the pair
+        // (`seal_what_relays_admit`), before the keyring holds it.
+        let ring = runtime.reachability().relay_keys();
+        assert!(keep_admitted(&store, &gate, &key(32), Some(&key(33))).unwrap());
+        assert!(!keep_admitted(&store, &[7u8; 32], &key(32), Some(&key(33))).unwrap(), "a pair was kept where no invite was");
+        let kept: Vec<_> = kept_invited(&store).unwrap().into_iter().map(|k| (k.key, k.invited, k.opens)).collect();
+        assert_eq!(
+            kept,
+            vec![
+                (hex::encode(gate), key(32).to_text(), Some(key(33).to_text())),
+                (hex::encode(yard), key(40).to_text(), Some(key(41).to_text())),
+            ],
+            "the admitted pair is not what is kept, in the invite's place, and nothing else"
+        );
+        assert_eq!(ring.present_for("lee", &gate), Some(key(30)), "keeping the pair held it: the keyring holds it, after");
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let restarted = a_runtime(&elsewhere).await;
+        present_kept_keys(&restarted, &store);
+        let again = restarted.reachability().relay_keys();
+        assert_eq!(again.at("lee", &gate).present.map(|(k, t)| (k.to_text(), t)), Some((key(32).to_text(), kotton_peer::relay_keys::Tier::Invited)));
+        assert_eq!(again.offer_for("lee", &gate), Some(key(33)));
+        assert_eq!(again.present_for("lee", &yard), Some(key(40)), "another relay's invite changed");
     }
 
     /// **A credential forgotten takes what was kept for it, and nothing else**
