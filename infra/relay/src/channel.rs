@@ -27,9 +27,27 @@
 //!    channel ([`kotton_handshake::seal::unseal`]), then the caller's signature over the channel's
 //!    hash and the door's label, then the rule, which reads a tag over the hash and both labels;
 //!    then the door. To be carried ([`Carry`]): `crate::carry`, which answers reached or not
-//!    reached and, after reached, passes on one open and the far relay's answer. Any other kind,
-//!    or an ask out of its one form, is answered not admitted, in the one form. After any answer
-//!    but one that joins, lets a holder stand or says reached, the relay closes.
+//!    reached and, after reached, passes on one open and the far relay's answer. What an operator
+//!    says ([`OperatorAsk`]): [`operator_at`], below. Any other kind, or an ask out of its one
+//!    form, is answered not admitted, in the one form. After any answer but one that joins, lets a
+//!    holder stand or says reached, the relay closes.
+//!
+//! **What an operator says** (kotton-protocol, "What an operator says to a relay is an ask, and the
+//! relay's answer is the channel's"). An ask of the operator's kind and of another length is not
+//! admitted before any signature is checked, and so is one whose bytes named as the operator's
+//! key are no key by the tree's one rule (`kotton_ed25519::VerifyingKey::from_bytes`): each tells
+//! the caller only what it wrote. Of one that names a key, the relay reads its operators
+//! ([`crate::admission::Admission::is_operator`], read when the ask is read) and checks the one
+//! signature under the key named, over the channel's hash and the ask from its kind to its last
+//! place, whether or not that key is an operator's, and only then answers: so between a key that
+//! is an operator's and one that is not, not admitted is one in its form and in the work done
+//! before it. Then the ask's form whole (a read whose places hold none, a set whose rule is one of
+//! the three, a place that holds none all zeros), and then the rule, read or set
+//! ([`crate::admission::Admission::answer_operator`]). A set is kept before it is answered, and a
+//! reservation the rule now held would not let stand, asked over the hash and the tag it was made
+//! with, ends: its channel closes. The relay writes no operator's key and nothing made from one:
+//! of an operator's ask it writes that one was answered, and with which kind, and counts them as
+//! one number (`/metrics`).
 //!
 //! **An open.** A seal that does not open, a signature that does not verify, a tag the rule
 //! does not read, and an open with no tag at a relay whose rule reads one to a label where no
@@ -96,8 +114,8 @@ use axum::response::Response;
 use futures_util::{Sink, Stream};
 use kotton_handshake::relay::{speaks, version_answer, FreshPrivate, RelayChannel};
 use kotton_wire::relay::{
-    open_signing_input, stand_signing_input, Answer, Carry, Come, Coming, Open, OpenAsk, Stand, KIND_CARRY, KIND_COME,
-    KIND_OPEN, KIND_STAND,
+    open_signing_input, operator_signing_input, stand_signing_input, Answer, Carry, Come, Coming, Open, OpenAsk,
+    OperatorAnswer, OperatorAsk, Stand, KIND_CARRY, KIND_COME, KIND_OPEN, KIND_OPERATOR, KIND_STAND,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -322,6 +340,12 @@ async fn run<S: Leg>(stream: &mut S, state: &SharedState, taken: Instant, unaske
             Ok((carry, place)) => Run::Carry(Box::new(carry), place, rc, version[0]),
             Err(answer) => Run::Closes(answer, rc),
         },
+        Some(&KIND_OPERATOR) => {
+            let answer = operator_at(state, &rc, &ask);
+            state.operator_asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            info!(answer = operator_answer_kind(&answer), "an operator's ask was answered");
+            Run::Closes(answer, rc)
+        }
         // An ask of a kind this relay does not serve, whatever follows its kind.
         _ => Run::Closes(Answer::NotAdmitted, rc),
     }
@@ -341,6 +365,62 @@ pub(crate) async fn take_ask<S: AsyncRead + Unpin>(
     let fresh = rc.take_fresh();
     let ask = rc.channel().open(&body.ok()??).ok()?;
     Some((ask, fresh))
+}
+
+/// What an operator said, answered. Of an ask of the one length that names a key by the tree's
+/// one rule, the operators are read and the one signature checked under the key named, whichever
+/// it is, before anything is answered; any other is not admitted before either. Not admitted is
+/// given here, in the one form, for every refusal; otherwise the answer is the rule's
+/// ([`crate::admission::Admission::answer_operator`]), and a kept set drops what the rule it now
+/// holds would not let stand.
+pub(crate) fn operator_at(state: &SharedState, rc: &RelayChannel, ask: &[u8]) -> Answer {
+    let Ok(named) = OperatorAsk::named(ask) else {
+        return Answer::NotAdmitted;
+    };
+    // Bytes that are no key by the tree's rule: refused before any signature is checked.
+    if kotton_ed25519::VerifyingKey::from_bytes(&named.key).is_err() {
+        return Answer::NotAdmitted;
+    }
+    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&named.key) else {
+        return Answer::NotAdmitted;
+    };
+    let operator = state.admission.is_operator(&hex_of(&named.key));
+    let signature = ed25519_dalek::Signature::from_bytes(&named.signature);
+    let signed = crate::auth::check(&key, &operator_signing_input(rc.hash(), named.signed), &signature).is_ok();
+    let (operator, signed) = std::hint::black_box((operator, signed));
+    if !(operator && signed) {
+        return Answer::NotAdmitted;
+    }
+    let Ok(ask) = OperatorAsk::decode(ask) else {
+        return Answer::NotAdmitted;
+    };
+    Answer::Operator(state.admission.answer_operator(&ask.says, |rule| {
+        // What the relay holds is asked the rule it now keeps: a reservation made under a wider
+        // rule is not carried past the set that narrowed it.
+        let dropped = state
+            .circuits
+            .drop_unadmitted(|label, p| rule.admits_stand(&p.hash, label, p.tag.as_ref()));
+        if dropped > 0 {
+            info!(dropped, "reservations the rule now held does not let stand were ended");
+        }
+    }))
+}
+
+/// Which kind an answer to an operator's ask is, for the one line written of it.
+fn operator_answer_kind(answer: &Answer) -> &'static str {
+    match answer {
+        Answer::Operator(OperatorAnswer::Rule(_)) => "the rule",
+        Answer::Operator(OperatorAnswer::NoKeyTheRuleReads(_)) => "not kept: no key the rule reads",
+        Answer::Operator(OperatorAnswer::OpensStands(_)) => "not kept: the key to open stands",
+        Answer::Operator(OperatorAnswer::CouldNotKeep(_)) => "not kept: could not keep it",
+        _ => "not admitted",
+    }
+}
+
+/// Bytes as lower-case hex, as the operators' file writes a key: compared in memory, and written
+/// nowhere.
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// An ask to be carried, admitted: in its one form (a list that is a list, padding that is zeros),

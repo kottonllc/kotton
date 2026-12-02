@@ -50,32 +50,43 @@
 //!
 //! **Who sets it.** An operator: the key the relay was created for
 //! (`kotton-relay create`, RFC-0084 V18), and any added at the relay's own
-//! terminal (`kotton-relay operator enrol`), read from its file on every
-//! request so a revocation takes effect at the next one. The set is never
-//! emptied: `operator enrol` refuses a state with none, naming `create`, and
-//! `operator revoke` refuses the last (RFC-0084 V19, fork 3). An operator's standing reaches the two
-//! requests of `POST /operator` and nothing else: its header scheme is read on
-//! that route only, so it admits no one as a device on any other.
+//! terminal (`kotton-relay operator enrol`), read from its file at every
+//! operator's ask, so a key removed there is not admitted at its next ask. The
+//! set is never emptied: `operator enrol` refuses a state with none, naming
+//! `create`, and `operator revoke` refuses the last (RFC-0084 V19, fork 3). An
+//! operator's standing reaches its two asks, to read the rule and to set it
+//! ([`Admission::answer_operator`]; the ask is read in the channel,
+//! `crate::channel`), and nothing else: it lets no one stand, open or be
+//! carried, and a tag lets no one say them.
 //!
-//! **What it keeps.** The rule, the three keys, how many times each rotated, and
-//! the timestamp of the last set — `rule.json`, whose fields are `rule`, `mine`,
-//! `invited`, `opens` and `last_set`, each key's `epoch`, `current` and
-//! `previous` — and the operators' public keys — `operators`. No handle, no
-//! device key, no person's identity, no tenant's name.
-//! A relay that cannot reach its operator keeps the last rule it was given, across
-//! a restart.
+//! **A set.** A key in a place, where it is not the key already read first
+//! there, takes the place, and the place's count rises by one; a place that
+//! holds none, or the key already read first there, changes nothing, so a set
+//! said twice is a set said once. A set that changes nothing is answered with
+//! the rule, as a read is, and nothing is written. Otherwise a set is kept on
+//! disk before it is held and answered; one that would leave the rule reading a
+//! key it holds none of, one whose key to open is a key that stands here, and
+//! one the disk did not take are each answered by name ([`OperatorAnswer`]), and
+//! nothing changes. Asks are done in the order they are read, as many in a
+//! second as the operators say: no time of a set is kept, and no clock is read,
+//! since what an operator's ask is made over is its channel's hash.
+//!
+//! **What it keeps.** The rule, the three keys and how many keys have taken each
+//! place — `rule.json`, whose fields are `rule`, `mine`, `invited` and `opens`,
+//! each key's `epoch`, `current` and `previous` — and the operators' public keys
+//! — `operators`. No handle, no device key, no person's identity, no tenant's
+//! name, and no time. A `rule.json` a build that kept the time of the last set
+//! wrote, with its `last_set`, reads as the rule and keys it holds, and the
+//! next set writes it without one. A relay that cannot reach its operator keeps
+//! the last rule it was given, across a restart.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use kotton_wire::relay::{carry_tag_input, open_tag_input, stand_tag_input};
-use kotton_wire::rendezvous::{
-    AdmissionRule, RelayOperatorRequest, RelayOperatorResponse,
-};
+use kotton_wire::relay::{carry_tag_input, open_tag_input, stand_tag_input, OperatorAnswer, OperatorSays, RuleHeld};
+use kotton_wire::rendezvous::AdmissionRule;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -131,9 +142,6 @@ pub struct RuleState {
     /// was read, which reads as none set.
     #[serde(default)]
     pub opens: Tier,
-    /// The timestamp of the last set an operator made. A set must be newer, so a
-    /// set captured on the wire cannot be replayed to roll a rotation back.
-    pub last_set: i64,
 }
 
 impl Default for RuleState {
@@ -150,7 +158,6 @@ impl Default for RuleState {
             mine: Tier::default(),
             invited: Tier::default(),
             opens: Tier::default(),
-            last_set: 0,
         }
     }
 }
@@ -345,8 +352,8 @@ impl Admission {
     }
 
     /// Whether `key_hex` is an operator of this relay — read from the file on
-    /// every call, so a key revoked at the terminal is refused at its next
-    /// request. With no state directory, the one key it was created for.
+    /// every call, so a key revoked at the terminal is not admitted at its next
+    /// ask. With no state directory, the one key it was created for.
     pub fn is_operator(&self, key_hex: &str) -> bool {
         match &self.dir {
             Some(dir) => match read_operators(dir) {
@@ -366,63 +373,27 @@ impl Admission {
         }
     }
 
-    /// Answer a request an operator signed at `ts`. The caller has verified the
-    /// signature and [`Self::is_operator`]; this is what the standing reaches.
+    /// Answer what an operator said, once the ask's signature has held under a key
+    /// [`Self::is_operator`] names: this is what the standing reaches.
     ///
-    /// `on_set` runs once a set has been kept and held, with the rule as it now
-    /// stands and before any door reads it: it is where what the relay already
-    /// holds is asked the new rule.
-    pub fn answer(
-        &self,
-        request: &RelayOperatorRequest,
-        ts: i64,
-        on_set: impl FnOnce(&RuleState),
-    ) -> RelayOperatorResponse {
-        match request {
-            RelayOperatorRequest::ReadRule => self.read_rule(),
-            RelayOperatorRequest::SetRule {
-                rule,
-                mine,
-                invited,
-                opens,
-            } => match self.set_rule(*rule, [mine.as_deref(), invited.as_deref(), opens.as_deref()], ts, on_set) {
-                Ok(r) => r,
-                Err(reason) => RelayOperatorResponse::Refused { reason },
-            },
+    /// `on_set` runs once a set that changed something has been kept and held, with
+    /// the rule as it now stands and before any door reads it: it is where what the
+    /// relay already holds is asked the new rule.
+    pub fn answer_operator(&self, says: &OperatorSays, on_set: impl FnOnce(&RuleState)) -> OperatorAnswer {
+        match says {
+            OperatorSays::Read => OperatorAnswer::Rule(Self::held(&self.state.read().unwrap())),
+            OperatorSays::Set { rule, mine, invited, opens } => self.set_rule(*rule, [*mine, *invited, *opens], on_set),
         }
     }
 
-    fn read_rule(&self) -> RelayOperatorResponse {
-        let s = self.state.read().unwrap();
-        Self::rule_of(&s)
+    /// The rule `s` holds, as an answer carries it: the rule, and each place's count, never a key.
+    fn held(s: &RuleState) -> RuleHeld {
+        RuleHeld { rule: s.rule, mine: s.mine.epoch, invited: s.invited.epoch, opens: s.opens.epoch }
     }
 
-    /// The answer that says `s`: the rule, and each key's count, never a key.
-    fn rule_of(s: &RuleState) -> RelayOperatorResponse {
-        RelayOperatorResponse::Rule {
-            rule: s.rule,
-            mine_epoch: s.mine.epoch,
-            invited_epoch: s.invited.epoch,
-            opens_epoch: s.opens.epoch,
-        }
-    }
-
-    /// Set `rule`, rotating each of `[mine, invited, opens]` that is named.
-    fn set_rule(
-        &self,
-        rule: AdmissionRule,
-        [mine, invited, opens]: [Option<&str>; 3],
-        ts: i64,
-        on_set: impl FnOnce(&RuleState),
-    ) -> Result<RelayOperatorResponse, String> {
-        let mine = mine.map(parse_key).transpose()?;
-        let invited = invited.map(parse_key).transpose()?;
-        let opens = opens.map(parse_key).transpose()?;
-
+    /// Set `rule`, giving each of `[mine, invited, opens]` that is named its place.
+    fn set_rule(&self, rule: AdmissionRule, [mine, invited, opens]: [Option<[u8; 32]>; 3], on_set: impl FnOnce(&RuleState)) -> OperatorAnswer {
         let mut guard = self.state.write().unwrap();
-        if ts <= guard.last_set {
-            return Err("a set no newer than the last one is refused".into());
-        }
         let mut next = guard.clone();
         if let Some(k) = mine {
             next.mine.rotate(k);
@@ -434,16 +405,20 @@ impl Admission {
             next.opens.rotate(k);
         }
         next.rule = rule;
-        next.last_set = ts;
+        // A set that changes nothing is answered with the rule, as a read is, and writes nothing.
+        if next == *guard {
+            return OperatorAnswer::Rule(Self::held(&guard));
+        }
+        let not_kept = Self::held(&guard);
 
         // A rule whose key nobody was given admits nobody — the operator's own
-        // devices included — so it is refused rather than set.
+        // devices included — so it is not kept.
         let needs_mine = matches!(
             rule,
             AdmissionRule::OnlyMyDevices | AdmissionRule::PeopleIInvite
         );
         if needs_mine && next.mine.current.is_none() {
-            return Err("this rule reads the key your devices hold, and none has been set".into());
+            return OperatorAnswer::NoKeyTheRuleReads(not_kept);
         }
         // The key that opens lets its holder open and nothing else, so it is never a key
         // that stands here, current or the one before.
@@ -453,26 +428,23 @@ impl Admission {
             .flatten()
             .collect();
         if [next.opens.current, next.opens.previous].into_iter().flatten().any(|k| standing.contains(&k)) {
-            return Err("the key that opens is a key that lets its holder stand here, so it is refused".into());
+            return OperatorAnswer::OpensStands(not_kept);
         }
         if rule == AdmissionRule::PeopleIInvite && next.invited.current.is_none() {
-            return Err(
-                "this rule reads the key the people you invite hold, and none has been set".into(),
-            );
+            return OperatorAnswer::NoKeyTheRuleReads(not_kept);
         }
 
-        // Kept before it is held: a set the disk did not take is refused, so the
+        // Kept before it is held: a set the disk did not take is not kept, so the
         // rule a restart comes back with is the rule the operator was told.
         if let Some(dir) = &self.dir {
-            write_private(
-                &dir.join(RULE_FILE),
-                &serde_json::to_vec_pretty(&next).unwrap(),
-            )
-            .map_err(|e| format!("the rule could not be kept: {e}"))?;
+            if let Err(e) = write_private(&dir.join(RULE_FILE), &serde_json::to_vec_pretty(&next).unwrap()) {
+                tracing::warn!(error = %e, "an operator's set could not be kept, and nothing changed");
+                return OperatorAnswer::CouldNotKeep(not_kept);
+            }
         }
         *guard = next;
         on_set(&guard);
-        Ok(Self::rule_of(&guard))
+        OperatorAnswer::Rule(Self::held(&guard))
     }
 }
 
@@ -956,14 +928,6 @@ fn user_name(uid: u32) -> Option<String> {
 
 pub(crate) fn is_key_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn parse_key(b64: &str) -> Result<[u8; 32], String> {
-    URL_SAFE_NO_PAD
-        .decode(b64)
-        .ok()
-        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-        .ok_or_else(|| "an admission key is 32 bytes, base64url without padding".to_string())
 }
 
 #[cfg(test)]

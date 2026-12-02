@@ -156,15 +156,17 @@ async fn serve(rule: AdmissionRule) -> (String, Arc<AppState>) {
 }
 
 pub(crate) async fn serve_under(rule: RuleState) -> (String, Arc<AppState>) {
-    serve_bounded(rule, MAX_UNASKED).await
+    serve_bounded(&"ab".repeat(32), rule, MAX_UNASKED).await
 }
 
-async fn serve_bounded(rule: RuleState, unasked: usize) -> (String, Arc<AppState>) {
+/// A relay serving under `rule`, whose operators' file names `operators`, and that holds at most
+/// `unasked` channels with no ask read yet.
+async fn serve_bounded(operators: &str, rule: RuleState, unasked: usize) -> (String, Arc<AppState>) {
     let state = Arc::new(AppState {
-        admission: Admission::in_memory(&"ab".repeat(32), rule),
+        admission: Admission::in_memory(operators, rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
-        clock: Default::default(),
+        operator_asks: Default::default(),
         unasked: Unasked::new(unasked),
         outward: Default::default(),
     });
@@ -189,16 +191,6 @@ fn did_of(sk: &SigningKey) -> String {
     let mut prefixed = vec![0xed_u8, 0x01];
     prefixed.extend_from_slice(sk.verifying_key().as_bytes());
     format!("did:key:z{}", bs58::encode(&prefixed).into_string())
-}
-
-/// The status an operator's request stamped by the machine's clock is answered with: 401 where
-/// the relay's clock is apart from the machine's by more than it allows, which shows the clock
-/// moved, and 403 otherwise (the key is no operator of the relay). The operator's door is the one
-/// route that reads a time.
-async fn a_request_stamped_by_the_machines_clock(addr: &str) -> u16 {
-    let ts = crate::auth::Clock::default().now();
-    let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
-    crate::rule_tests::operator_says(addr, &crate::rule_tests::Operator::new(), &read, ts).await.0
 }
 
 /// The open `caller` makes to the door `door` in the channel `ch`, with a tag under `key`,
@@ -618,84 +610,11 @@ async fn a_stand_past_the_relays_places_is_not_admitted_and_one_for_strangers_st
     assert_eq!(state.circuits.reservation_count(), 3, "only the stands within the places stand");
 }
 
-/// The relay's clock a day ahead and a day behind: an operator's request stamped by the machine's
-/// clock is refused, which shows the clock moved, and a stand is admitted, and so is one carrying a
-/// tag under a narrowed rule. A stand reads no clock.
-#[tokio::test]
-async fn a_relay_whose_clock_is_a_day_off_admits_a_stand() {
-    let mine = [0x77; 32];
-    let (addr, state) = serve_under(RuleState {
-        rule: AdmissionRule::OnlyMyDevices,
-        mine: Tier {
-            epoch: 1,
-            current: Some(mine),
-            previous: None,
-        },
-        ..RuleState::default()
-    })
-    .await;
-    assert_eq!(a_request_stamped_by_the_machines_clock(&addr).await, 403, "the clock in step reads the key");
-    for skew in [86_400, -86_400] {
-        state.clock.set_skew(skew);
-        assert_eq!(
-            a_request_stamped_by_the_machines_clock(&addr).await,
-            401,
-            "{skew}: a request stamped by the machine's clock is refused"
-        );
-        let tagged = key(if skew > 0 { 0x68 } else { 0x69 });
-        assert!(stand(&addr, &tagged, Some(&mine)).await.is_ok(), "{skew}: a stand with a tag is admitted");
-        assert_eq!(
-            stand(&addr, &key(0x6a), None).await.err(),
-            Some(Some(Answer::NotAdmitted)),
-            "{skew}: the rule still reads the tag"
-        );
-    }
-    let (anyone, anyone_state) = serve(AdmissionRule::Anyone).await;
-    for skew in [86_400, -86_400] {
-        anyone_state.clock.set_skew(skew);
-        assert!(stand(&anyone, &key(0x6b), None).await.is_ok(), "{skew}: a stand is admitted");
-    }
-}
-
-/// The relay's clock, which comes from its state, a day ahead and a day behind: an operator's
-/// request stamped by the machine's clock is refused, which shows the clock moved, and an open is
-/// admitted and joins, with a tag under a narrowed rule. An open reads no clock.
-#[tokio::test]
-async fn a_relay_whose_clock_is_a_day_off_admits_an_open() {
-    let mine = [0x77; 32];
-    let (addr, state) = serve_under(RuleState {
-        rule: AdmissionRule::OnlyMyDevices,
-        mine: Tier { epoch: 1, current: Some(mine), previous: None },
-        ..RuleState::default()
-    })
-    .await;
-    for (n, skew) in [86_400i64, -86_400].into_iter().enumerate() {
-        state.clock.set_skew(skew);
-        assert_eq!(
-            a_request_stamped_by_the_machines_clock(&addr).await,
-            401,
-            "{skew}: a request stamped by the machine's clock is refused"
-        );
-        let target = key(0x60 + n as u8);
-        let mut holder = stand(&addr, &target, Some(&mine)).await.expect("the holder stands");
-        let (a, t) = (addr.clone(), target.clone());
-        let open = tokio::spawn(async move { open_to(&a, &key(0x67), &t, Some(&mine)).await });
-        let value = holder.value().await.expect("the open was admitted: its holder is told");
-        let _came = come(&addr, value).await.expect("the holder comes");
-        assert!(open.await.unwrap().is_ok(), "{skew}: the open joins");
-        assert_eq!(
-            open_to(&addr, &key(0x67), &target, None).await.err(),
-            Some(Some(Answer::NotAdmitted)),
-            "{skew}: the rule still reads the tag"
-        );
-    }
-}
-
 /// The relay holds at most its bound of channels that have not yet asked: a connection past it
 /// is closed having been written nothing, and a channel that asks gives its place back.
 #[tokio::test]
 async fn channels_that_have_not_yet_asked_are_bounded_relay_wide() {
-    let (addr, _) = serve_bounded(RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, 2).await;
+    let (addr, _) = serve_bounded(&"ab".repeat(32), RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, 2).await;
     let (mut a, mut a_ch) = channel(&addr).await;
     let (_b, _b_ch) = channel(&addr).await;
     // A third, while two have not asked: nothing is written, not even a version's answer.
@@ -729,7 +648,7 @@ async fn no_route_a_circuit_is_made_on_reads_a_label_a_signature_or_a_tag_from_a
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
         let did = did_of(&caller);
-        let ts = crate::auth::Clock::default().now();
+        let ts = 1_790_000_000u64;
         let sig = URL_SAFE_NO_PAD.encode(caller.sign(format!("{did}\n{ts}").as_bytes()).to_bytes());
         let admit = URL_SAFE_NO_PAD.encode(tag(&mine, format!("{did}\n{ts}").as_bytes()));
         format!("Ed25519 fingerprint={did} ts={ts} sig={sig} admit={admit}")
@@ -771,7 +690,7 @@ async fn an_opens_three_refusals_are_one_form_and_one_work() {
     use crate::admission::{Tier, TAGS_READ};
     use crate::auth::VERIFIED as CHECKED;
     let k = |b: u8| Tier { epoch: 1, current: Some([b; 32]), previous: Some([b ^ 0xff; 32]) };
-    let rule = RuleState { rule: AdmissionRule::PeopleIInvite, mine: k(0x71), invited: k(0x72), opens: k(0x73), last_set: 0 };
+    let rule = RuleState { rule: AdmissionRule::PeopleIInvite, mine: k(0x71), invited: k(0x72), opens: k(0x73) };
     let (_, state) = serve_under(rule).await;
     let caller = SigningKey::from_bytes(&[0x41; 32]);
     let door = [0x42; 32];
@@ -834,6 +753,183 @@ async fn an_opens_three_refusals_are_one_form_and_one_work() {
     assert_eq!((no_tag.1, no_tag.2), (refusals[0].1, refusals[0].2), "no tag costs the same reading");
 }
 
+/// **An operator's ask not admitted is one answer, and the first two refusals one work.** At a
+/// relay whose operators' file names one key: a key that is no operator's, with a signature that
+/// holds, and the operator's key with a signature that does not hold are each not admitted, after
+/// the same work: the operators read and one signature verified to its equation, as for the
+/// operator's own read, which is admitted.
+#[test]
+fn an_operators_ask_not_admitted_is_one_answer_and_the_first_two_one_work() {
+    use crate::auth::VERIFIED as CHECKED;
+    use kotton_wire::relay::OperatorSays;
+    let op = crate::rule_tests::Operator::new();
+    let (state, mut fresh_channel) = bare_state(&op);
+    let stranger = crate::rule_tests::Operator::new();
+    let work = |make: &dyn Fn(&[u8; 32]) -> Vec<u8>, ch: &mut dyn FnMut() -> (kotton_handshake::relay::RelayChannel, [u8; 32])| {
+        let (rc, hash) = ch();
+        let ask = make(&hash);
+        let checked = CHECKED.with(|n| n.get());
+        let answer = super::operator_at(&state, &rc, &ask);
+        (answer, CHECKED.with(|n| n.get()) - checked)
+    };
+    let no_operator = work(&|h| stranger.ask(h, &OperatorSays::Read), &mut fresh_channel);
+    let bad_signature = work(
+        &|h| {
+            let mut ask = op.ask(h, &OperatorSays::Read);
+            // A bit of `S` changed, so `R` stays a point and `S` stays reduced: the equation refuses it.
+            ask[kotton_wire::relay::OPERATOR_SIGNED_LEN + 32] ^= 1;
+            ask
+        },
+        &mut fresh_channel,
+    );
+    let admitted = work(&|h| op.ask(h, &OperatorSays::Read), &mut fresh_channel);
+    assert_eq!(no_operator, (Answer::NotAdmitted, 1), "a key that is no operator's: one signature checked");
+    assert_eq!(bad_signature, (Answer::NotAdmitted, 1), "a signature that does not hold: the same work");
+    assert!(matches!(admitted, (Answer::Operator(_), 1)), "the operator's read: {admitted:?}");
+}
+
+/// **An ask under the operator's own signature that is out of its one form is not admitted, and
+/// changes nothing.** A read whose first place holds a key, and a set whose rule's byte is none of
+/// the three, each signed by the operator over the channel's hash so that the signature holds: not
+/// admitted after one signature verified, so the refusal is the form's, and the rule and its counts
+/// read after them are the rule read before.
+#[test]
+fn an_ask_under_the_operators_signature_out_of_its_one_form_is_not_admitted_and_changes_nothing() {
+    use crate::auth::VERIFIED as CHECKED;
+    use kotton_wire::relay::{OperatorAsk, OperatorSays, OPERATOR_READ};
+    let op = crate::rule_tests::Operator::new();
+    let (state, mut fresh_channel) = bare_state(&op);
+    let read = |fresh_channel: &mut dyn FnMut() -> (kotton_handshake::relay::RelayChannel, [u8; 32])| {
+        let (rc, hash) = fresh_channel();
+        super::operator_at(&state, &rc, &op.ask(&hash, &OperatorSays::Read))
+    };
+    let before = read(&mut fresh_channel);
+    assert!(matches!(before, Answer::Operator(_)), "the operator's read: {before:?}");
+    let key = [7u8; 32];
+    // A read whose first place holds a key: a set's bytes, its kind made a read's, its rule none.
+    let mut read_naming_a_key =
+        OperatorAsk::signed_part(&op.key(), &OperatorSays::Set { rule: AdmissionRule::OnlyMyDevices, mine: Some(key), invited: None, opens: None });
+    read_naming_a_key[33] = OPERATOR_READ;
+    read_naming_a_key[34] = 0;
+    // A set whose rule's byte is 4, with a key in a place that would take it.
+    let mut rule_of_four =
+        OperatorAsk::signed_part(&op.key(), &OperatorSays::Set { rule: AdmissionRule::OnlyMyDevices, mine: Some(key), invited: None, opens: None });
+    rule_of_four[34] = 4;
+    for (what, signed) in [("a read naming a key", read_naming_a_key), ("a rule byte of 4", rule_of_four)] {
+        let (rc, hash) = fresh_channel();
+        let ask = op.sign_as_written(&hash, &signed);
+        let checked = CHECKED.with(|n| n.get());
+        assert_eq!(super::operator_at(&state, &rc, &ask), Answer::NotAdmitted, "{what}");
+        assert_eq!(CHECKED.with(|n| n.get()) - checked, 1, "{what}: one signature verified");
+        assert_eq!(read(&mut fresh_channel), before, "{what}: the rule or its counts changed");
+    }
+}
+
+/// **Over the route, the three are one answer**: a key that is no operator's, the operator's own
+/// key under a signature that does not hold, and an ask of a kind the relay does not know are each
+/// answered not admitted, the same bytes once opened, and the relay closes after each. The
+/// operator's own read under a signature that holds is admitted at the same relay.
+#[tokio::test]
+async fn an_operators_ask_not_admitted_and_a_kind_not_known_are_one_answer_on_the_route() {
+    use kotton_wire::relay::OperatorSays;
+    let op = crate::rule_tests::Operator::new();
+    let (addr, _) = serve_bounded(&op.hex(), RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }, MAX_UNASKED).await;
+    let stranger = crate::rule_tests::Operator::new();
+    {
+        let (mut conn, mut ch) = channel(&addr).await;
+        let ask_bytes = op.ask(ch.hash(), &OperatorSays::Read);
+        conn.send(&ch.channel().seal(&ask_bytes).expect("seal")).await;
+        let body = conn.read_frame().await.expect("an answer");
+        let plain = ch.channel().open(&body).expect("opens");
+        assert!(matches!(Answer::decode(&plain), Ok(Answer::Operator(_))), "the operator's own read is admitted");
+    }
+    let cases: [(&str, MakeAsk); 3] = [
+        ("a key that is no operator's", Box::new(|h: &[u8; 32]| stranger.ask(h, &OperatorSays::Read))),
+        ("a signature that does not hold", Box::new(|h: &[u8; 32]| {
+            let mut ask = op.ask(h, &OperatorSays::Read);
+            ask[kotton_wire::relay::OPERATOR_SIGNED_LEN + 32] ^= 1;
+            ask
+        })),
+        ("a kind the relay does not know", Box::new(|h: &[u8; 32]| {
+            let mut ask = stranger.ask(h, &OperatorSays::Read);
+            ask[0] = KIND_NOT_KNOWN;
+            ask
+        })),
+    ];
+    let mut answers = Vec::new();
+    for (what, make) in cases {
+        let (mut conn, mut ch) = channel(&addr).await;
+        let ask_bytes = make(ch.hash());
+        conn.send(&ch.channel().seal(&ask_bytes).expect("seal")).await;
+        let body = conn.read_frame().await.expect("an answer");
+        let plain = ch.channel().open(&body).expect("opens");
+        assert_eq!(Answer::decode(&plain), Ok(Answer::NotAdmitted), "{what}");
+        assert_eq!(conn.rest(Duration::from_secs(5)).await, Some(Vec::new()), "{what}: then closed");
+        answers.push((body.len(), plain));
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "one form: {answers:?}");
+}
+
+/// **Bytes that are no key are refused with no signature checked**, and so is an ask of another
+/// length: not admitted, and no signature verified. Bytes the library does not decode, and a key
+/// of small order the library decodes and the tree's rule refuses, are each no key.
+#[test]
+fn bytes_that_are_no_key_are_refused_with_no_signature_checked() {
+    use crate::auth::{CALLED, VERIFIED as CHECKED};
+    use kotton_wire::relay::OperatorSays;
+    let op = crate::rule_tests::Operator::new();
+    let (state, mut fresh_channel) = bare_state(&op);
+    let mut cases: Vec<(&str, MakeAsk)> = Vec::new();
+    cases.push(("bytes the library does not decode", Box::new(|h: &[u8; 32]| {
+        let mut ask = op.ask(h, &OperatorSays::Read);
+        ask[1..33].copy_from_slice(&[0xff; 32]);
+        ask
+    })));
+    cases.push(("a key of small order", Box::new(|h: &[u8; 32]| {
+        let mut ask = op.ask(h, &OperatorSays::Read);
+        ask[1..33].copy_from_slice(&kotton_ed25519::refused::SMALL_ORDER_KEY);
+        ask
+    })));
+    cases.push(("one byte short", Box::new(|h: &[u8; 32]| {
+        let ask = op.ask(h, &OperatorSays::Read);
+        ask[..ask.len() - 1].to_vec()
+    })));
+    cases.push(("one byte long", Box::new(|h: &[u8; 32]| [op.ask(h, &OperatorSays::Read), vec![0]].concat())));
+    for (what, make) in cases {
+        let (rc, hash) = fresh_channel();
+        let ask = make(&hash);
+        let (checked, called) = (CHECKED.with(|n| n.get()), CALLED.with(|n| n.get()));
+        assert_eq!(super::operator_at(&state, &rc, &ask), Answer::NotAdmitted, "{what}");
+        assert_eq!(CHECKED.with(|n| n.get()) - checked, 0, "{what}: a signature was checked");
+        assert_eq!(CALLED.with(|n| n.get()) - called, 0, "{what}: the check was asked");
+    }
+}
+
+/// An ask made over a channel's hash.
+type MakeAsk<'a> = Box<dyn Fn(&[u8; 32]) -> Vec<u8> + 'a>;
+
+/// A relay's state whose operator is `op`, served nowhere, and a maker of fresh channels to it:
+/// the relay's half and the channel's hash.
+#[allow(clippy::type_complexity)]
+fn bare_state(op: &crate::rule_tests::Operator) -> (Arc<AppState>, Box<dyn FnMut() -> (kotton_handshake::relay::RelayChannel, [u8; 32])>) {
+    let state = Arc::new(AppState {
+        admission: Admission::in_memory(&op.hex(), RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() }),
+        circuits: Circuits::new(),
+        identity: crate::identity::RelayKey::in_memory(),
+        operator_asks: Default::default(),
+        unasked: Default::default(),
+        outward: Default::default(),
+    });
+    let montgomery = state.identity.montgomery();
+    let fresh = Box::new(move || {
+        let (caller_half, opening) = Caller::open(None).expect("open");
+        let (rc, second) = kotton_handshake::relay::RelayChannel::answer(&montgomery, opening[0], &opening[3..]).expect("answer");
+        let ch = caller_half.read_second(&second[2..]).expect("the channel");
+        (rc, *ch.hash())
+    });
+    (state, fresh)
+}
+
 /// The stand-in key and its signature are fixed bytes, and they are what they say: the signature
 /// verifies under the key over `STAND_IN_MESSAGE`, by the tree's one rule, and the key is the
 /// public key of the seed it is said to be.
@@ -868,7 +964,7 @@ pub(crate) async fn serve_carrying(
         admission: Admission::in_memory(&op.hex(), rule),
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
-        clock: Default::default(),
+        operator_asks: Default::default(),
         unasked: Default::default(),
         outward: crate::carry::Outward::new(named, at_once, crate::carry::Own { bound: Some(bound), line: Vec::new() }),
     });

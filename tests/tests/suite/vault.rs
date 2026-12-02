@@ -1328,12 +1328,12 @@ impl ABox {
     /// The rule the relay itself reports, asked under the relay's operator key
     /// and through no desktop.
     pub async fn rule_at_the_relay(&self) -> kotton_wire::rendezvous::AdmissionRule {
-        use kotton_wire::rendezvous::{RelayOperatorRequest, RelayOperatorResponse};
-        match kotton_net::rendezvous::say_as_operator(&self.relay_url, crate::common::relay::held_by_url(&self.relay_url).as_ref(), &self.relay_key, &RelayOperatorRequest::ReadRule)
+        use kotton_wire::relay::{OperatorAnswer, OperatorSays};
+        match crate::common::relay::say_as_operator_by_url(&self.relay_url, &self.relay_key, &OperatorSays::Read)
             .await
             .expect("the relay answers its operator")
         {
-            RelayOperatorResponse::Rule { rule, .. } => rule,
+            OperatorAnswer::Rule(held) => held.rule,
             other => panic!("the relay did not say its rule: {other:?}"),
         }
     }
@@ -1410,8 +1410,8 @@ async fn an_open_at(
     kotton_net::transport::relay_channel::open_door(&ws_base, None, &door, &caller, key.as_ref()).await.map(drop)
 }
 
-/// A refusal by a relay's rule, whichever door it was given at: not admitted, in the relay's
-/// channel, for a stand or an open; 403 at the operator's door.
+/// A refusal by a relay, whatever was asked: not admitted, in the relay's channel, for a stand,
+/// an open or an operator's ask.
 pub(crate) trait RefusedByTheRule {
     fn refused_by_the_rule(&self) -> bool;
 }
@@ -1424,7 +1424,7 @@ impl<T> RefusedByTheRule for Result<T, kotton_sys::net::TransportError> {
 
 impl<T> RefusedByTheRule for Result<T, kotton_net::rendezvous::RendezvousError> {
     fn refused_by_the_rule(&self) -> bool {
-        matches!(self, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. }))
+        matches!(self, Err(kotton_net::rendezvous::RendezvousError::NotAdmitted))
     }
 }
 
@@ -1469,7 +1469,8 @@ async fn rule_said(
 #[serial]
 async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_stranger_is_refused() {
     use kotton_wire::ipc::OperatorVerb;
-    use kotton_wire::rendezvous::{AdmissionRule, RelayOperatorRequest};
+    use kotton_wire::relay::OperatorSays;
+    use kotton_wire::rendezvous::AdmissionRule;
 
     init_crypto();
     let bx = a_box().await;
@@ -1556,7 +1557,7 @@ async fn a_desktop_holding_the_operator_credential_sets_the_relays_rule_and_a_st
     }
     // And a key that is not an operator's is refused by the relay itself.
     let stranger = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let said = kotton_net::rendezvous::say_as_operator(&bx.relay_url, crate::common::relay::held_by_url(&bx.relay_url).as_ref(), &stranger, &RelayOperatorRequest::ReadRule).await;
+    let said = crate::common::relay::say_as_operator_by_url(&bx.relay_url, &stranger, &OperatorSays::Read).await;
     assert!(refused_by_the_rule(&said), "{said:?}");
     assert_eq!(rule_said(&mut desk.client, "lee", OperatorVerb::ReadRule).await, AdmissionRule::OnlyMyDevices);
 }
@@ -2648,7 +2649,7 @@ async fn a_vault_key_is_refused_at_the_relay_and_a_relay_key_at_the_vault() {
         .await
         .expect("the daemon answers")
     {
-        UserResponse::Error { message } => assert!(message.contains("not an operator of this relay"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("did not admit the request, by its own word"), "{message}"),
         other => panic!("the relay answered the vault's key: {other:?}"),
     }
     match within_for(WHOLE, "the vault's people under the relay's key", other.client.as_operator("jo", "kotton", OperatorVerb::Pools))
@@ -3353,7 +3354,7 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'kotton', answered a refusal nothing signed"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'kotton', did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains(&format!("operator enrol {public}`")), "{why}");
@@ -3442,7 +3443,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'porch', answered a refusal nothing signed"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'porch', did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains("`enrol` its line again and choose that one"), "{why}");
@@ -6004,9 +6005,8 @@ async fn an_instance_destroyed_is_forgotten_and_its_name_minted_again() {
 /// it, and nothing is forgotten. Once the vault revokes the key at its own
 /// terminal, `vault forget` forgets it, saying the vault answered — read from
 /// the vault refusing the key at its handshake — and once the relay revokes it
-/// at its terminal, `relay forget` does too, saying the relay did not answer
-/// and printing the revoke: its *not an operator of this relay* is an unsigned
-/// 403 that a proxy in front of it could give as well.
+/// at its terminal, `relay forget` does too, saying the relay did not admit
+/// the ask, by its own word, both things that may mean, and the revoke.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn an_instance_still_running_under_its_key_is_not_forgotten() {
@@ -6047,15 +6047,18 @@ async fn an_instance_still_running_under_its_key_is_not_forgotten() {
     let held = within("the vaults held", desk.client.operator_held("lee", OperatedService::Vault)).await.expect("held");
     assert!(held.is_empty(), "{held:?}");
 
-    // Revoked at the relay's terminal: it proves its key, and its operator door
-    // refuses this one with a 403 — an unsigned answer a proxy could give as
-    // well, so the relay is never said to have answered, and the revoke is said.
+    // Revoked at the relay's terminal: in a channel completed under its key, it
+    // does not admit this one, its own word, which says one of two things: the
+    // forget goes ahead, says both, and says the revoke for the second.
     relay.operator_revoke(&relay_public);
     let forgot = at_the_repl(&mut repl, "relay forget", &[]).await;
     assert!(matches!(forgot.exit_code, kotton_shell::ExitCode::Success), "{:?}", forgot.out);
     let answered = said_as(&forgot, "answered");
     assert!(
-        answered.len() == 1 && answered[0].starts_with("no") && answered[0].contains(&format!("operator revoke {relay_public}`")),
+        answered.len() == 1
+            && answered[0].contains("did not admit the request, by its own word")
+            && answered[0].contains("a build before an operator's ask")
+            && answered[0].contains(&format!("operator revoke {relay_public}`")),
         "{:?}",
         forgot.out
     );
@@ -6717,7 +6720,7 @@ async fn dialled(vault: &RunningVault) -> VaultIdentity {
 /// **A vault and a relay created for a key each admit that key and refuse
 /// every other** (RFC-0084 V18, V19): the vault at its handshake, where the key
 /// it was created for completes one and is answered as its operator; the relay
-/// at `/operator`, where it reads the rule and another key is refused.
+/// in its channel, where it reads the rule and another key is not admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other() {
     init_crypto();
@@ -6743,17 +6746,17 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
     crate::common::relay::create_at(state.path(), &hex::encode(operator.verifying_key().to_bytes()));
     let (mut relay, addr, _) = crate::common::relay::relay_at(state.path(), "127.0.0.1:0", "").await;
     let url = format!("http://{addr}");
-    let read = kotton_wire::rendezvous::RelayOperatorRequest::ReadRule;
-    let ours = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &operator, &read).await;
-    let theirs = kotton_net::rendezvous::say_as_operator(&url, crate::common::relay::held_by_url(&url).as_ref(), &stranger, &read).await;
+    let read = kotton_wire::relay::OperatorSays::Read;
+    let ours = crate::common::relay::say_as_operator_by_url(&url, &operator, &read).await;
+    let theirs = crate::common::relay::say_as_operator_by_url(&url, &stranger, &read).await;
     let _ = relay.kill();
     let _ = relay.wait();
     assert!(
-        matches!(ours, Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. })),
+        matches!(ours, Ok(kotton_wire::relay::OperatorAnswer::Rule(_))),
         "the key the relay was created for was not its operator: {ours:?}"
     );
     assert!(
-        matches!(theirs, Err(kotton_net::rendezvous::RendezvousError::HttpError { status: 403, .. })),
+        matches!(theirs, Err(kotton_net::rendezvous::RendezvousError::NotAdmitted)),
         "a key the relay was not created for was answered: {theirs:?}"
     );
 }

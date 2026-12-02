@@ -34,8 +34,18 @@
 //! - [`Reached`], the answer a relay that carries gives once the far relay's channel is made:
 //!   the key the far relay proved, that channel's hash and the far relay's fresh value in it.
 //!
+//! - [`OperatorAsk`], what a relay's operator says to it (kotton-protocol's "What an operator says
+//!   to a relay is an ask, and the relay's answer is the channel's"): its kind byte, the
+//!   operator's key, which of the two it says ([`OperatorSays`]: read the rule, or set it), the
+//!   rule's place, a place for each of the rule's three keys, then the operator's signature over
+//!   [`operator_signing_input`]. It is [`OPERATOR_ASK_LEN`] bytes whatever it says, and it has no
+//!   field for a time: what it is made over is the channel's hash.
+//! - [`OperatorAnswer`], the relay's answer to an operator's ask: the rule, or one of three that
+//!   say a set was not kept, each carrying the rule the relay now holds and three counts
+//!   ([`RuleHeld`]), at one length, [`OPERATOR_ANSWER_LEN`]. A count and never a key.
+//!
 //! The kinds of ask are one numbering ([`KIND_STAND`], [`KIND_COME`], [`KIND_OPEN`],
-//! [`KIND_CARRY`]); no kind is 0, and 0xFF is never given ([`KIND_NOT_KNOWN`]), so the golden
+//! [`KIND_CARRY`], [`KIND_OPERATOR`]); no kind is 0, and 0xFF is never given ([`KIND_NOT_KNOWN`]), so the golden
 //! encodings have a kind no build knows. An ask begins with its kind, written by whoever makes
 //! it. An ask of a kind a relay does not know, whatever follows that byte, is answered not
 //! admitted, in the one form, and the relay closes as after any such answer.
@@ -83,6 +93,24 @@
 //!   161 bytes, so it is padded to one length by its own form and needs no padding after it.
 //! - *The most places a stand asks for* is [`MAX_PLACES`], one constant the relay bounds a
 //!   stand by and a device stands with.
+//! - *An operator's ask's bytes.* Its kind (5, the next after the ask to be carried), the
+//!   operator's key (32 bytes, the Ed25519 key the operators' file names), one byte for which it
+//!   says (1 read, 2 set; any other is no ask), the rule's place (one byte: 0 none, 1 only its
+//!   operator's devices, 2 the people its operator invites, 3 anyone, in the order the rule's
+//!   page names them; any other is no ask), the places of *mine*, *invited* and the key that
+//!   opens in that order, each as a stand's tag's place is written (a byte, 1 and the key or 0
+//!   and 32 zero bytes, which are checked), then the signature: 1 + 32 + 1 + 1 + 3 x 33 + 64 =
+//!   [`OPERATOR_ASK_LEN`]. A read's rule and three places each hold none; a set's rule is one of
+//!   the three. The signature covers the ask from its kind to the last of its places
+//!   ([`OPERATOR_SIGNED_LEN`] bytes), after the domain and the channel's hash.
+//! - *An operator's answers.* Kinds 9 to 12, the next after a far relay's answer: 9 the rule
+//!   ([`ANSWER_OPERATOR_RULE`]); 10 a set not kept because the rule named reads a key for which
+//!   the relay would then hold none; 11 a set not kept because the key to open is a key that
+//!   stands; 12 a set the relay could not keep. Each is its kind, the rule's byte as the ask
+//!   writes it, and the three counts, *mine*'s, *invited*'s and the key that opens', each eight
+//!   bytes, most significant first: [`OPERATOR_ANSWER_LEN`] bytes.
+
+use crate::rendezvous::AdmissionRule;
 
 /// The ask to stand at a door.
 pub const KIND_STAND: u8 = 1;
@@ -92,6 +120,8 @@ pub const KIND_COME: u8 = 2;
 pub const KIND_OPEN: u8 = 3;
 /// The ask to be carried.
 pub const KIND_CARRY: u8 = 4;
+/// What a relay's operator says to it: to read its rule, or to set it.
+pub const KIND_OPERATOR: u8 = 5;
 /// Never given: the kind of ask no build knows, which the golden encodings use.
 pub const KIND_NOT_KNOWN: u8 = 0xFF;
 
@@ -112,6 +142,10 @@ pub const OPEN_TAG_DOMAIN: &[u8] = b"kotton-relay-open-tag";
 /// What an ask to be carried's tag is made over begins with these ASCII bytes; the channel's
 /// hash, the far relay's key (or 32 zero bytes) and the list as written follow.
 pub const CARRY_TAG_DOMAIN: &[u8] = b"kotton-relay-carry-tag";
+
+/// What an operator's signature is made over begins with these ASCII bytes; the channel's hash and
+/// the ask from its kind to the last of its places follow.
+pub const OPERATOR_SIG_DOMAIN: &[u8] = b"kotton-relay-operator-ask";
 
 /// A channel's hash: Noise's `h` once the second message is read.
 pub const CHANNEL_HASH_LEN: usize = 32;
@@ -144,6 +178,22 @@ pub const CARRY_LEN: usize = 1 + LABEL_LEN + ADMISSION_TAG_LEN + crate::address:
 /// The answer reached: kind, the key the far relay proved, that channel's hash, its fresh value.
 pub const REACHED_LEN: usize = 1 + 32 + CHANNEL_HASH_LEN + 32;
 
+/// One of the rule's keys' places: a byte that says whether it holds a key, then 32 bytes, all
+/// zero where it holds none.
+pub const KEY_PLACE_LEN: usize = 1 + 32;
+/// What an operator's signature covers: its kind, the operator's key, which it says, the rule's
+/// place and the three keys' places.
+pub const OPERATOR_SIGNED_LEN: usize = 1 + LABEL_LEN + 1 + 1 + 3 * KEY_PLACE_LEN;
+/// An operator's ask, a read or a set, naming three keys or none.
+pub const OPERATOR_ASK_LEN: usize = OPERATOR_SIGNED_LEN + SIGNATURE_LEN;
+/// An answer to an operator's ask, of any of its four kinds: kind, rule, three counts.
+pub const OPERATOR_ANSWER_LEN: usize = 1 + 1 + 3 * 8;
+
+/// An operator's ask says to read the rule.
+pub const OPERATOR_READ: u8 = 1;
+/// An operator's ask says to set the rule.
+pub const OPERATOR_SET: u8 = 2;
+
 /// The most places a stand asks for: the relay admits no stand that asks for more, and a
 /// device's door stands with this many.
 pub const MAX_PLACES: u16 = 16;
@@ -164,6 +214,15 @@ pub const ANSWER_REACHED: u8 = 6;
 pub const ANSWER_NOT_REACHED: u8 = 7;
 /// A far relay's answer follows, as a relay that carries passes it back.
 pub const ANSWER_FAR_RELAYS: u8 = 8;
+/// To an operator: the rule the relay holds, answering a read or a set it kept.
+pub const ANSWER_OPERATOR_RULE: u8 = 9;
+/// To an operator: a set not kept, because the rule named reads a key for which the relay would
+/// then hold none.
+pub const ANSWER_NOT_KEPT_NO_KEY_THE_RULE_READS: u8 = 10;
+/// To an operator: a set not kept, because the key to open is a key that stands.
+pub const ANSWER_NOT_KEPT_OPENS_STANDS: u8 = 11;
+/// To an operator: a set the relay could not keep.
+pub const ANSWER_NOT_KEPT_COULD_NOT_KEEP: u8 = 12;
 
 /// Bytes that are not the one form of what they were read as. Nothing of why: a reader that
 /// refuses an ask answers not admitted, in the one form.
@@ -215,6 +274,13 @@ pub fn open_tag_input(
 /// written: its count and each address with its kind and its length.
 pub fn carry_tag_input(hash: &[u8; CHANNEL_HASH_LEN], far: Option<&[u8; LABEL_LEN]>, list: &[u8]) -> Vec<u8> {
     made_over(CARRY_TAG_DOMAIN, hash, &[far.unwrap_or(&[0; LABEL_LEN]), list])
+}
+
+/// What a relay's operator signs in the channel of `hash`: [`OPERATOR_SIG_DOMAIN`], the hash, and
+/// `signed`, the ask as it is written from its kind to the last of its places
+/// ([`OperatorAsk::signed_part`]).
+pub fn operator_signing_input(hash: &[u8; CHANNEL_HASH_LEN], signed: &[u8]) -> Vec<u8> {
+    made_over(OPERATOR_SIG_DOMAIN, hash, &[signed])
 }
 
 /// The tag's place, as a stand and an open write it: a byte that says whether it holds a tag,
@@ -518,6 +584,204 @@ fn list_extent(bytes: &[u8]) -> Option<usize> {
     Some(at)
 }
 
+/// The rule's byte in an operator's ask and in its answers: 1, 2 and 3 in the order the rule's
+/// page names the three. 0 is the place that holds none.
+fn rule_byte(rule: AdmissionRule) -> u8 {
+    match rule {
+        AdmissionRule::OnlyMyDevices => 1,
+        AdmissionRule::PeopleIInvite => 2,
+        AdmissionRule::Anyone => 3,
+    }
+}
+
+/// The rule a byte names; `None` for 0 and for any byte that names none of the three.
+fn rule_of_byte(b: u8) -> Option<AdmissionRule> {
+    match b {
+        1 => Some(AdmissionRule::OnlyMyDevices),
+        2 => Some(AdmissionRule::PeopleIInvite),
+        3 => Some(AdmissionRule::Anyone),
+        _ => None,
+    }
+}
+
+/// Which of the two an operator says, and, for a set, what. No `Debug`: a set holds the rule's
+/// keys, none of which belongs in a line.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OperatorSays {
+    /// Read the rule. Its places, the rule's among them, each hold none.
+    Read,
+    /// Set the rule named, and give each key named its place: *mine*, *invited*, and the key
+    /// that opens. A place that holds none changes nothing.
+    Set {
+        rule: AdmissionRule,
+        mine: Option<[u8; 32]>,
+        invited: Option<[u8; 32]>,
+        opens: Option<[u8; 32]>,
+    },
+}
+
+/// What a relay's operator says to it, as the channel's one ask. No `Debug`: it holds the
+/// operator's key, a signature and, in a set, the rule's keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OperatorAsk {
+    /// The operator's key, Ed25519: the key the signature is under.
+    pub key: [u8; LABEL_LEN],
+    pub says: OperatorSays,
+    /// The operator's key's signature over [`operator_signing_input`] of the channel's hash and
+    /// [`Self::signed_part`].
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// An operator's ask read for its key and its signature alone: its one length and its kind, and
+/// nothing else of its form, which is read once the signature has been checked.
+pub struct OperatorNamed<'a> {
+    /// The bytes named as the operator's key. Whether they are a key is the relay's to read.
+    pub key: [u8; LABEL_LEN],
+    /// The ask from its kind to the last of its places: what the signature covers.
+    pub signed: &'a [u8],
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+impl OperatorAsk {
+    /// The ask from its kind to the last of its places, as `key` says `says`: what the signature
+    /// covers.
+    pub fn signed_part(key: &[u8; LABEL_LEN], says: &OperatorSays) -> [u8; OPERATOR_SIGNED_LEN] {
+        let mut out = [0u8; OPERATOR_SIGNED_LEN];
+        out[0] = KIND_OPERATOR;
+        out[1..33].copy_from_slice(key);
+        let (which, rule, keys) = match says {
+            OperatorSays::Read => (OPERATOR_READ, 0, [None, None, None]),
+            OperatorSays::Set { rule, mine, invited, opens } => (OPERATOR_SET, rule_byte(*rule), [*mine, *invited, *opens]),
+        };
+        out[33] = which;
+        out[34] = rule;
+        for (i, k) in keys.iter().enumerate() {
+            let at = 35 + i * KEY_PLACE_LEN;
+            out[at..at + KEY_PLACE_LEN].copy_from_slice(&tag_place(k.as_ref()));
+        }
+        out
+    }
+
+    /// The ask's one form, [`OPERATOR_ASK_LEN`] bytes, a read or a set.
+    pub fn encode(&self) -> [u8; OPERATOR_ASK_LEN] {
+        let mut out = [0u8; OPERATOR_ASK_LEN];
+        out[..OPERATOR_SIGNED_LEN].copy_from_slice(&Self::signed_part(&self.key, &self.says));
+        out[OPERATOR_SIGNED_LEN..].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// Read the ask's one length and kind, and the key, the signed part and the signature in
+    /// it: what a relay checks before it reads anything else of the ask.
+    pub fn named(bytes: &[u8]) -> Result<OperatorNamed<'_>, Malformed> {
+        if bytes.len() != OPERATOR_ASK_LEN || bytes[0] != KIND_OPERATOR {
+            return Err(Malformed);
+        }
+        Ok(OperatorNamed {
+            key: bytes[1..33].try_into().map_err(|_| Malformed)?,
+            signed: &bytes[..OPERATOR_SIGNED_LEN],
+            signature: bytes[OPERATOR_SIGNED_LEN..].try_into().map_err(|_| Malformed)?,
+        })
+    }
+
+    /// Read the ask's one form whole: a read whose rule and places each hold none, or a set whose
+    /// rule is one of the three and whose places each hold a key or none, every byte of a place
+    /// that holds none checked.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let named = Self::named(bytes)?;
+        let mut keys = [None; 3];
+        for (i, k) in keys.iter_mut().enumerate() {
+            let at = 35 + i * KEY_PLACE_LEN;
+            *k = read_tag_place(&bytes[at..at + KEY_PLACE_LEN])?;
+        }
+        let says = match (bytes[33], bytes[34]) {
+            (OPERATOR_READ, 0) if keys == [None, None, None] => OperatorSays::Read,
+            (OPERATOR_SET, rule) => {
+                let rule = rule_of_byte(rule).ok_or(Malformed)?;
+                let [mine, invited, opens] = keys;
+                OperatorSays::Set { rule, mine, invited, opens }
+            }
+            _ => return Err(Malformed),
+        };
+        Ok(Self { key: named.key, says, signature: named.signature })
+    }
+}
+
+/// The rule a relay holds, as it answers its operator: the rule, and how many keys have taken
+/// each of the three places. Counts, never a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleHeld {
+    pub rule: AdmissionRule,
+    /// How many keys have taken *mine*'s place.
+    pub mine: u64,
+    /// How many keys have taken *invited*'s place.
+    pub invited: u64,
+    /// How many keys have taken the place of the key that opens.
+    pub opens: u64,
+}
+
+/// A relay's answer to its operator's ask, each with the rule it now holds. Three say a set was
+/// not kept, after which nothing has changed. No answer carries a reason beyond its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorAnswer {
+    /// The rule: a read's answer, and a kept set's.
+    Rule(RuleHeld),
+    /// Not kept: the rule named reads a key for which the relay would then hold none.
+    NoKeyTheRuleReads(RuleHeld),
+    /// Not kept: the key to open is a key that stands.
+    OpensStands(RuleHeld),
+    /// Not kept: the relay could not keep it.
+    CouldNotKeep(RuleHeld),
+}
+
+impl OperatorAnswer {
+    /// The rule the relay holds, as this answer carries it.
+    pub fn held(&self) -> &RuleHeld {
+        match self {
+            Self::Rule(h) | Self::NoKeyTheRuleReads(h) | Self::OpensStands(h) | Self::CouldNotKeep(h) => h,
+        }
+    }
+
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Rule(_) => ANSWER_OPERATOR_RULE,
+            Self::NoKeyTheRuleReads(_) => ANSWER_NOT_KEPT_NO_KEY_THE_RULE_READS,
+            Self::OpensStands(_) => ANSWER_NOT_KEPT_OPENS_STANDS,
+            Self::CouldNotKeep(_) => ANSWER_NOT_KEPT_COULD_NOT_KEEP,
+        }
+    }
+
+    fn encode(&self) -> [u8; OPERATOR_ANSWER_LEN] {
+        let held = self.held();
+        let mut out = [0u8; OPERATOR_ANSWER_LEN];
+        out[0] = self.kind();
+        out[1] = rule_byte(held.rule);
+        out[2..10].copy_from_slice(&held.mine.to_be_bytes());
+        out[10..18].copy_from_slice(&held.invited.to_be_bytes());
+        out[18..26].copy_from_slice(&held.opens.to_be_bytes());
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let bytes: &[u8; OPERATOR_ANSWER_LEN] = bytes.try_into().map_err(|_| Malformed)?;
+        let count = |at: usize| -> Result<u64, Malformed> {
+            Ok(u64::from_be_bytes(bytes[at..at + 8].try_into().map_err(|_| Malformed)?))
+        };
+        let held = RuleHeld {
+            rule: rule_of_byte(bytes[1]).ok_or(Malformed)?,
+            mine: count(2)?,
+            invited: count(10)?,
+            opens: count(18)?,
+        };
+        Ok(match bytes[0] {
+            ANSWER_OPERATOR_RULE => Self::Rule(held),
+            ANSWER_NOT_KEPT_NO_KEY_THE_RULE_READS => Self::NoKeyTheRuleReads(held),
+            ANSWER_NOT_KEPT_OPENS_STANDS => Self::OpensStands(held),
+            ANSWER_NOT_KEPT_COULD_NOT_KEEP => Self::CouldNotKeep(held),
+            _ => return Err(Malformed),
+        })
+    }
+}
+
 /// What a relay that carries tells the device once the far relay's channel is made: what the
 /// device makes its one open from, and keeps none of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,6 +839,8 @@ pub enum Answer {
     NotReached,
     /// The far relay's answer, marked as the far relay's.
     FarRelays(FarAnswer),
+    /// The answer to an operator's ask.
+    Operator(OperatorAnswer),
 }
 
 impl Answer {
@@ -588,6 +854,7 @@ impl Answer {
             Self::Reached(r) => [&[ANSWER_REACHED][..], &r.key, &r.hash, &r.fresh].concat(),
             Self::NotReached => vec![ANSWER_NOT_REACHED],
             Self::FarRelays(far) => vec![ANSWER_FAR_RELAYS, far.byte()],
+            Self::Operator(answer) => answer.encode().to_vec(),
         }
     }
 
@@ -606,6 +873,7 @@ impl Answer {
             [ANSWER_FULL] => Self::Full,
             [ANSWER_NOT_REACHED] => Self::NotReached,
             [ANSWER_FAR_RELAYS, far] => Self::FarRelays(FarAnswer::from_byte(*far)?),
+            [ANSWER_OPERATOR_RULE..=ANSWER_NOT_KEPT_COULD_NOT_KEEP, ..] => Self::Operator(OperatorAnswer::decode(bytes)?),
             _ => return Err(Malformed),
         })
     }

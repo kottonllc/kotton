@@ -475,8 +475,8 @@ pub enum UserRequest {
     /// Speak one of the landlord's verbs to the vault or the relay named
     /// `name`, under the operator credential this person enrolled for it — the
     /// verb says which service (`OperatorVerb::service`). A vault's verbs go
-    /// over the sealed channel a device already uses, a relay's to its
-    /// `POST /operator`. `verb` can name nothing else, so this daemon has no
+    /// over the sealed channel a device already uses, a relay's as an ask in
+    /// the relay's channel, completed under its key. `verb` can name nothing else, so this daemon has no
     /// way to send any other request under that key. Answered with what the
     /// service answered.
     AsOperator {
