@@ -1290,8 +1290,10 @@ async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential:
 
 /// What a relay's answer to its rule, asked under the credential's key in a
 /// channel completed under the relay's key, says of that key — `said` is
-/// `None` when it gave none within the bound. An answer to an operator is
-/// given only to an operator: the key stands. Not admitted is the relay's own
+/// `None` when it gave none within the bound. The rule, answered to a read,
+/// is the relay's word that the key is one of its operators, and the one check
+/// of that: the key stands. Any other answer to a read is not the rule, and
+/// says nothing either way. Not admitted is the relay's own
 /// word, and says one of two things it does not tell apart ([`Asked::NotAdmitted`]).
 /// A channel that completed and ended with no answer says nothing either way,
 /// and is unsure. A machine that completed no channel under the key held is
@@ -1299,7 +1301,8 @@ async fn ask_as_operator(runtime: &DeviceRuntime, store: &UserStore, credential:
 fn relay_said(said: Option<Result<OperatorAnswer, kotton_net::rendezvous::RendezvousError>>) -> Asked {
     use kotton_net::rendezvous::RendezvousError;
     match said {
-        Some(Ok(_)) => Asked::Stands,
+        Some(Ok(OperatorAnswer::Rule(_))) => Asked::Stands,
+        Some(Ok(_)) => Asked::Unsure("the relay answered the read as a set is answered, and not with the rule".into()),
         Some(Err(RendezvousError::NotAdmitted)) => Asked::NotAdmitted,
         Some(Err(RendezvousError::NotTheRelay(_))) => Asked::Silent,
         Some(Err(e @ RendezvousError::NoAnswer { .. })) => Asked::Unsure(format!("{e}")),
@@ -1945,8 +1948,10 @@ async fn held_to_the_line(
 /// What a relay that proved its line's key said to an operator's read, asked
 /// under the key minted for `credential` ([`held_to_the_line`]) — `chosen` is
 /// whether the person named that key among several waiting, and `said` is
-/// `None` when it gave no answer within the bound. An answer to an operator is
-/// given only to an operator: the relay stands the key, and it is held.
+/// `None` when it gave no answer within the bound. The rule, answered to a
+/// read, is the relay's word that the key is one of its operators, and the
+/// one check of that: the relay stands the key, and it is held. Any other
+/// answer to a read is not the rule, and keeps nothing.
 ///
 /// Not admitted is the relay's own word, under its key, and it says one of two
 /// things and not which: this key is not one of its operators, or the relay is
@@ -1965,7 +1970,15 @@ fn held_at_the_relays_door(
     let (hint, name) = (&line.hint(), &credential.name);
     let kept_nothing = KEPT_NOTHING;
     match said {
-        Some(Ok(_)) => Ok(()),
+        Some(Ok(OperatorAnswer::Rule(_))) => Ok(()),
+        Some(Ok(_)) => Err(NotHeld {
+            reached: Some(true),
+            matched_not: false,
+            why: format!(
+                "the relay at {hint} proved the key its line names and answered the read made under the key minted \
+                 for the relay '{name}' as a set is answered, and not with the rule — {kept_nothing}"
+            ),
+        }),
         Some(Err(RendezvousError::NotAdmitted)) => {
             Err(NotHeld {
                 reached: Some(true),
@@ -3448,6 +3461,19 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
     }
 }
 
+/// What a set to the relay `name` that had no answer within [`WITHIN`] says.
+/// The set goes on without the verb: it was said, or is said once what this
+/// device said to relays before it is answered or its wait has passed, and a
+/// set left unanswered is said again only after a read there.
+fn set_not_answered_within(name: &str) -> String {
+    format!(
+        "the relay '{name}' gave no answer within {}s, so the set may have been kept there, or may yet be: \
+         nothing more is said to it as its operator until that set is answered or its wait has passed, and a set \
+         it did not answer is said again only after the rule is read there",
+        WITHIN.as_secs()
+    )
+}
+
 /// A rule as the person types it (`relay rule <r> <rule>`).
 fn rule_word(rule: AdmissionRule) -> &'static str {
     match rule {
@@ -3880,9 +3906,9 @@ async fn set_rule_minting(
         return refused(format!("the relay '{name}'s keys kept here do not read, so nothing was said to it"));
     };
     let set = OperatorSays::Set { rule, mine: Some(mine), invited: Some(invited), opens: Some(opens) };
-    let said = tokio::time::timeout(WITHIN, net.relay(&relay, &id, &credential.key, &set))
-        .await
-        .unwrap_or(Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: true }));
+    let Ok(said) = tokio::time::timeout(WITHIN, net.relay(&relay, &id, &credential.key, &set)).await else {
+        return refused(set_not_answered_within(name));
+    };
     let answer = rule_answer(said, name, &credential.key);
     // The relay answered a set: a rotation begun here — by `relay rotate` or
     // by a look — is finished, and the verb said again mints anew.
@@ -4112,9 +4138,9 @@ mod tests {
     }
 
     /// **A relay that proved its line's key is held to the minted key by its
-    /// answer to an operator's read, and not admitted keeps nothing.** Any
-    /// answer to an operator, the rule or a set not kept, is the relay
-    /// standing the key. Not admitted is the relay's own word and says one of
+    /// answer to an operator's read, and not admitted keeps nothing.** The
+    /// rule is the relay standing the key; a read answered as a set is
+    /// answered is not the rule, and keeps nothing. Not admitted is the relay's own word and says one of
     /// two things and not which, so it is not told as the key not matching: it
     /// is said with both, the enrol at the host for the first, the upgrade for
     /// the second, and, only when the key was chosen among several, the line
@@ -4129,7 +4155,11 @@ mod tests {
         let line = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [8u8; 32]).unwrap();
         let held = RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 0, invited: 0, opens: 0 };
         assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(OperatorAnswer::Rule(held)))).is_ok());
-        assert!(held_at_the_relays_door(&credential, &line, false, Some(Ok(OperatorAnswer::CouldNotKeep(held)))).is_ok());
+        for not_the_rule in [OperatorAnswer::NoKeyTheRuleReads(held), OperatorAnswer::OpensStands(held), OperatorAnswer::CouldNotKeep(held)] {
+            let not = held_at_the_relays_door(&credential, &line, false, Some(Ok(not_the_rule))).unwrap_err();
+            assert_eq!((not.reached, not.matched_not), (Some(true), false), "{not:?}");
+            assert!(not.why.contains("not with the rule") && not.why.contains("nothing is kept"), "{}", not.why);
+        }
 
         let not_admitted = || Some(Err(RendezvousError::NotAdmitted));
         let key = hex::encode(credential.key.verifying_key().to_bytes());
@@ -5247,9 +5277,10 @@ mod tests {
         assert_eq!(cards[0].key, None);
     }
 
-    /// **What a relay's answer says of the key** (decision 0006). Any answer
-    /// to an operator, the rule or a set not kept, is given only to an
-    /// operator: the key stands. Not admitted is the relay's own word, said in
+    /// **What a relay's answer says of the key** (decision 0006). The rule,
+    /// answered to a read, is the relay's word that the key is one of its
+    /// operators: the key stands. A read answered as a set is answered is not
+    /// the rule, and is unsure. Not admitted is the relay's own word, said in
     /// a channel completed under its key, and says one of two things and not
     /// which: it is neither the key standing nor the key revoked. A channel
     /// that completed and ended with no answer, and no answer within the bound,
@@ -5261,7 +5292,9 @@ mod tests {
         use kotton_wire::relay::RuleHeld;
         let held = RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 0, invited: 0, opens: 0 };
         assert_eq!(relay_said(Some(Ok(OperatorAnswer::Rule(held)))), Asked::Stands);
-        assert_eq!(relay_said(Some(Ok(OperatorAnswer::OpensStands(held)))), Asked::Stands);
+        for not_the_rule in [OperatorAnswer::NoKeyTheRuleReads(held), OperatorAnswer::OpensStands(held), OperatorAnswer::CouldNotKeep(held)] {
+            assert!(matches!(relay_said(Some(Ok(not_the_rule))), Asked::Unsure(_)), "only the rule is the key standing");
+        }
         assert_eq!(relay_said(Some(Err(RendezvousError::NotAdmitted))), Asked::NotAdmitted);
         assert!(matches!(relay_said(Some(Err(RendezvousError::NoAnswer { set: false }))), Asked::Unsure(_)));
         assert!(matches!(relay_said(None), Asked::Unsure(_)), "no answer within the bound");
@@ -5656,6 +5689,8 @@ mod tests {
         refuse_sets: std::sync::atomic::AtomicUsize,
         /// How many sets the relay takes whose answer is then lost.
         lose_sets: std::sync::atomic::AtomicUsize,
+        /// How many sets the relay takes whose answer does not come within any bound.
+        hang_sets: std::sync::atomic::AtomicUsize,
         /// How many `StandAt` the vault refuses before it takes one.
         refuse_stands: std::sync::atomic::AtomicUsize,
         /// How many sets never reach the relay, which takes nothing.
@@ -5689,6 +5724,7 @@ mod tests {
                 lists: std::sync::Mutex::new(Some(Vec::new())),
                 refuse_sets: Default::default(),
                 lose_sets: Default::default(),
+                hang_sets: Default::default(),
                 refuse_stands: Default::default(),
                 unreached_sets: Default::default(),
                 set_with: Default::default(),
@@ -5809,6 +5845,10 @@ mod tests {
                     self.took.lock().unwrap().push(text(opens));
                     if take_one(&self.lose_sets) {
                         // The relay took it; its answer never arrives.
+                        return Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: true });
+                    }
+                    if take_one(&self.hang_sets) {
+                        tokio::time::sleep(WITHIN * 10).await;
                         return Err(kotton_net::rendezvous::RendezvousError::NoAnswer { set: true });
                     }
                     Ok(rule)
@@ -6091,14 +6131,25 @@ mod tests {
     /// and the relay's answer is the channel's"). A kept relay's credential that
     /// recorded no key for its relay: `relay rule` read, `relay rule` set,
     /// `relay invite` and `relay rotate` each say nothing to the relay, and the
-    /// refusal names `enrol` of the relay's line.
+    /// refusal names `enrol` of the relay's line; `relay forget` says nothing
+    /// to it either, and forgets the credential as one nothing answered for.
     #[tokio::test]
     async fn a_device_that_holds_no_key_for_a_relay_says_nothing_to_it_as_its_operator() {
         let temp = tempfile::tempdir().unwrap();
         let (store, runtime, users) = a_desk(&temp).await;
         let stores = RecordStores::new();
         let fake = Fake::new(&runtime, &store);
-        let mut keyless = a_relay("bare", "http://203.0.113.9:7700", [0x2b; 32]);
+        // The relay's address is a listener that counts every connection made to it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reached);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut keyless = a_relay("bare", &format!("http://{at}"), [0x2b; 32]);
         if let Operates::Relay { key, .. } = &mut keyless.operates {
             *key = None;
         }
@@ -6114,8 +6165,40 @@ mod tests {
             let message = refusal(speak_by(&fake, &users, &stores, "lee", "bare", verb.clone()).await);
             assert!(message.contains("`enrol <its line>`"), "{verb:?}: {message}");
         }
+        match forget(&runtime, &users, "lee", OperatedService::Relay, "bare").await {
+            UserResponse::OperatorForgotten { name, answered, not_admitted, .. } => {
+                assert_eq!((name.as_str(), answered, not_admitted), ("bare", false, false));
+            }
+            other => panic!("the keyless relay was not forgotten: {other:?}"),
+        }
+        assert!(!held(&store).unwrap().iter().any(|c| c.name == "bare"), "the credential is still kept");
         assert!(fake.said().is_empty(), "something was said to the relay: {:?}", fake.said());
         assert!(fake.set_at.lock().unwrap().is_empty());
+        tokio::task::yield_now().await;
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "the relay's address was connected to");
+    }
+
+    /// **A set with no answer within the bound is said as what is true of it
+    /// either way.** The relay takes the set and its answer does not come
+    /// within [`WITHIN`]: the verb says the set may have been kept or may yet
+    /// be, that nothing more is said to the relay as its operator until it is
+    /// answered or its wait has passed, and that a set it did not answer is
+    /// said again only after a read; it never says the set was kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_with_no_answer_within_the_bound_is_said_as_what_is_true_either_way() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, runtime, users) = a_desk(&temp).await;
+        let stores = RecordStores::new();
+        let fake = Fake::new(&runtime, &store);
+        fake.hang_sets.store(1, std::sync::atomic::Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let set = OperatorVerb::SetRule { rule: AdmissionRule::Anyone };
+        let message = refusal(speak_by(&fake, &users, &stores, "lee", "gate", set).await);
+        assert!(started.elapsed() <= WITHIN + Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(message, set_not_answered_within("gate"));
+        assert!(message.contains("may have been kept there, or may yet be"), "{message}");
+        assert!(message.contains("said again only after the rule is read there"), "{message}");
+        assert_eq!(fake.set_at.lock().unwrap().len(), 1, "the set was said other than once");
     }
 
     /// **A vault that cannot be asked whether it keeps the name is not sent
