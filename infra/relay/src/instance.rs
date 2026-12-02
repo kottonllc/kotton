@@ -199,7 +199,8 @@ pub fn create(dir: &Path, operator_hex: &str, advertise: &str) -> anyhow::Result
     remove_leftover_secret(dir)?;
     // 7. The operator, as the first line of `operators`.
     crate::admission::write_operators(dir, &[operator_hex.to_owned()])?;
-    tracing::info!(operator = %operator_hex, "a relay is created for its operator's key");
+    // The key is in the file its operator wrote and nowhere else the relay writes.
+    tracing::info!("a relay is created for its operator's key");
     // 8. The line.
     line(&key, advertise)
 }

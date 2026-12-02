@@ -61,7 +61,8 @@
 //!   key afresh.
 //! - *A relay is proved by its channel* ([`prove`]): it signs nothing, so every verb that names
 //!   a relay completes a channel and reads the key delivered, compared with the key held in the
-//!   Montgomery form. An operator's request is said only after that ([`crate::rendezvous::say_as_operator`]).
+//!   Montgomery form. What an operator says to a relay is an ask in such a channel, completed
+//!   under the key held for that relay ([`crate::rendezvous::say_as_operator`]).
 //! - *A coming* is held to the key its standing channel delivered, for that reservation's life.
 //! - *Places.* A device's door stands with [`PLACES`]; a ceremony's one-time handle with one.
 //! - *Each message* this side writes is at most one channel frame (`relayed::MAX_MESSAGE`).
@@ -301,9 +302,7 @@ pub const PROVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// key is held the channel closes on any other ([`TransportError::AnotherKey`]), so what is
 /// answered is the key held. Where none is held the answer is the key whatever completed the
 /// channel delivered: the caller records it nowhere as the relay's key, since two Ed25519 keys
-/// share one Montgomery form and an address is not where a key comes from. An operator request
-/// keeps its time under it, in memory only, until the clock has passed it
-/// (`crate::rendezvous::admission`).
+/// share one Montgomery form and an address is not where a key comes from.
 /// Every verb that names a relay proves it here (kotton-protocol, "A relay's key has one use,
 /// and a channel is not continued"): a relay signs nothing, so a channel is the one proof.
 pub async fn prove(relay_url: &str, held: Option<&[u8; 32]>) -> Result<PublicKey, TransportError> {
@@ -329,10 +328,17 @@ where
     }
 
     async fn ask_within(&mut self, ask: &[u8], wait: std::time::Duration) -> Result<Answer, TransportError> {
+        self.ask_by(ask, tokio::time::Instant::now() + wait).await
+    }
+
+    /// Make the channel's one ask and read its one answer by `by`: an operator's ask, whose
+    /// answer is waited for until ten seconds after the second message was read
+    /// (`crate::rendezvous::OPERATOR_ANSWER_WAIT`).
+    pub async fn ask_by(&mut self, ask: &[u8], by: tokio::time::Instant) -> Result<Answer, TransportError> {
         let frame = self.channel.channel().seal(ask).map_err(|_| no_answer())?;
         self.stream.write_all(&frame).await.map_err(|_| no_answer())?;
         self.stream.flush().await.map_err(|_| no_answer())?;
-        let body = tokio::time::timeout(wait, read_body(&mut self.stream))
+        let body = tokio::time::timeout_at(by, read_body(&mut self.stream))
             .await
             .map_err(|_| no_answer())?
             .ok_or_else(no_answer)?;

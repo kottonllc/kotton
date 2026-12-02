@@ -48,13 +48,17 @@ pub struct KeptCredential {
 /// An operator credential forgotten (`relay forget`, `vault forget`): the name
 /// and service it was kept under, its key's public half, and whether its
 /// instance answered when it was asked. An instance that did not answer may
-/// still run, with the key enrolled until it is revoked there.
+/// still run, with the key enrolled until it is revoked there. `not_admitted`
+/// is a relay that answered, by its own word, that it did not admit the ask:
+/// either the key is not one of its operators, or the relay is of a build
+/// before an operator's ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgottenCredential {
     pub name: String,
     pub service: kotton_wire::ipc::OperatedService,
     pub key: String,
     pub answered: bool,
+    pub not_admitted: bool,
 }
 
 /// The `net` domain, bound to one user.
@@ -240,8 +244,8 @@ impl KottonClient {
     ) -> io::Result<ForgottenCredential> {
         let request = UserRequest::OperatorForget { user_id: user_id.to_string(), service, name: name.to_string() };
         match self.client.send(&request).await? {
-            UserResponse::OperatorForgotten { name, service, key, answered } => {
-                Ok(ForgottenCredential { name, service, key, answered })
+            UserResponse::OperatorForgotten { name, service, key, answered, not_admitted } => {
+                Ok(ForgottenCredential { name, service, key, answered, not_admitted })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

@@ -68,12 +68,7 @@ const COMPARATOR: (&str, &str) = ("core/schemas/src/membership.rs", "same_relay_
 const BASELINE: &[(&str, &str, usize)] = &[
     // The comparison itself.
     ("core/schemas/src/membership.rs", "same_relay_address", 1),
-    // Request-path builders: `/operator`, and the `ws://` base a circuit dials.
-    (
-        "core/net/src/provider/rendezvous/admission.rs",
-        "say_as_operator",
-        1,
-    ),
+    // Request-path builders: the `ws://` base a channel dials.
     (
         "core/net/src/provider/transport/relayed.rs",
         "ws_base_of",

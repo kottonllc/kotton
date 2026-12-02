@@ -3,9 +3,8 @@
 //! (`TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`).
 //!
 //! Every test here runs the relay's own router on a real socket and speaks to it
-//! as a device does: a stand and an open in the relay's channel, plain HTTP for an
-//! operator's request. A stand's and an open's refusal is the
-//! channel's one answer, not admitted.
+//! as a device does: a stand, an open and what an operator says, each in the
+//! relay's channel. A refusal is the channel's one answer, not admitted.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,10 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
-use kotton_wire::rendezvous::{
-    operator_signing_input, AdmissionRule, RelayOperatorRequest,
-    RelayOperatorResponse,
-};
+use kotton_wire::relay::{operator_signing_input, OperatorAnswer, OperatorAsk, OperatorSays, RuleHeld};
+use kotton_wire::rendezvous::AdmissionRule;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -94,10 +91,6 @@ fn key() -> [u8; 32] {
     rand::random()
 }
 
-fn b64(k: &[u8; 32]) -> String {
-    URL_SAFE_NO_PAD.encode(k)
-}
-
 /// An operator: an Ed25519 key, enrolled at the relay by its hex.
 pub(crate) struct Operator {
     sk: SigningKey,
@@ -119,13 +112,23 @@ impl Operator {
             .collect()
     }
 
-    fn header(&self, body: &[u8], ts: i64) -> String {
-        let sig = self.sk.sign(&operator_signing_input(&self.hex(), ts, body));
-        format!(
-            "KottonOperator key={} ts={ts} sig={}",
-            self.hex(),
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
-        )
+    /// The operator's key, as the ask names it.
+    pub(crate) fn key(&self) -> [u8; 32] {
+        self.sk.verifying_key().to_bytes()
+    }
+
+    /// What this operator says in the channel of `hash`: the ask, signed over the hash.
+    pub(crate) fn ask(&self, hash: &[u8; 32], says: &OperatorSays) -> Vec<u8> {
+        let signed = OperatorAsk::signed_part(&self.key(), says);
+        let signature = self.sk.sign(&operator_signing_input(hash, &signed)).to_bytes();
+        OperatorAsk { key: self.key(), says: says.clone(), signature }.encode().to_vec()
+    }
+
+    /// `signed`, as written, under this operator's signature over the channel of `hash`: an ask
+    /// whose signature holds whatever its places say.
+    pub(crate) fn sign_as_written(&self, hash: &[u8; 32], signed: &[u8]) -> Vec<u8> {
+        let signature = self.sk.sign(&operator_signing_input(hash, signed)).to_bytes();
+        [signed, &signature[..]].concat()
     }
 }
 
@@ -139,8 +142,7 @@ pub(crate) fn state_dir() -> PathBuf {
 }
 
 /// A created relay whose operator's first set was *anyone* — what the tests
-/// that narrow a rule start from. Written as the set leaves it, at time zero,
-/// so every later set in the test is newer.
+/// that narrow a rule start from. Written as the set leaves it.
 fn set_to_anyone_first(dir: &std::path::Path) {
     let state = RuleState { rule: AdmissionRule::Anyone, ..RuleState::default() };
     std::fs::write(dir.join("rule.json"), serde_json::to_vec_pretty(&state).unwrap()).unwrap();
@@ -164,7 +166,6 @@ fn rule_state(rule: AdmissionRule, mine: Option<[u8; 32]>, invited: Option<[u8; 
             previous: None,
         },
         opens: Tier::default(),
-        last_set: 0,
     }
 }
 
@@ -178,7 +179,7 @@ async fn serve_carrying_to(admission: Admission, named: Vec<std::net::SocketAddr
         admission,
         circuits: Circuits::new(),
         identity: crate::identity::RelayKey::in_memory(),
-        clock: Default::default(),
+        operator_asks: Default::default(),
         unasked: Default::default(),
         outward: crate::carry::Outward::new(named, crate::carry::AT_ONCE, Default::default()),
     });
@@ -234,29 +235,32 @@ pub(crate) async fn http(
     (status, body)
 }
 
-pub(crate) async fn operator_says(
-    addr: &str,
-    op: &Operator,
-    request: &RelayOperatorRequest,
-    ts: i64,
-) -> (u16, String) {
-    let body = serde_json::to_vec(request).unwrap();
-    http(
-        addr,
-        "POST",
-        "/operator",
-        Some(&op.header(&body, ts)),
-        &body,
-    )
-    .await
+/// Say `says` to the relay at `addr` as `op`, in a channel of its own, and read the one answer.
+pub(crate) async fn operator_says(addr: &str, op: &Operator, says: &OperatorSays) -> Option<Answer> {
+    let (mut conn, mut ch) = crate::channel::tests::channel(addr).await;
+    let ask = op.ask(ch.hash(), says);
+    crate::channel::tests::ask(&mut conn, &mut ch, &ask).await
 }
 
-fn answer(body: &str) -> RelayOperatorResponse {
-    // A chunked body carries its length lines around the JSON; the JSON is the
-    // one line that parses.
-    body.lines()
-        .find_map(|l| serde_json::from_str(l.trim()).ok())
-        .unwrap_or_else(|| panic!("no operator answer in {body:?}"))
+/// A set of `rule`, naming each key given.
+pub(crate) fn set_of(rule: AdmissionRule, mine: Option<&[u8; 32]>, invited: Option<&[u8; 32]>, opens: Option<&[u8; 32]>) -> OperatorSays {
+    OperatorSays::Set { rule, mine: mine.copied(), invited: invited.copied(), opens: opens.copied() }
+}
+
+/// The rule an answer gives, where it is the rule; a panic naming the answer where it is not.
+fn the_rule(answer: Option<Answer>) -> RuleHeld {
+    match answer {
+        Some(Answer::Operator(OperatorAnswer::Rule(held))) => held,
+        other => panic!("the answer was not the rule: {other:?}"),
+    }
+}
+
+/// Whether an answer says a set was not kept, of any of the three.
+fn not_kept(answer: &Option<Answer>) -> bool {
+    matches!(
+        answer,
+        Some(Answer::Operator(OperatorAnswer::NoKeyTheRuleReads(_) | OperatorAnswer::OpensStands(_) | OperatorAnswer::CouldNotKeep(_)))
+    )
 }
 
 /// Each door a device passes, asked as `handle` with a tag under `key`.
@@ -375,14 +379,7 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
 
-    let set = |rule| RelayOperatorRequest::SetRule {
-        rule,
-        mine: Some(b64(&mine)),
-        invited: Some(b64(&invited)),
-        opens: None,
-    };
-    let (status, _) = operator_says(&addr, &op, &set(AdmissionRule::PeopleIInvite), now()).await;
-    assert_eq!(status, 200);
+    the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, Some(&mine), Some(&invited), None)).await);
     let (t, mut hold) = target(&addr, &mine).await;
 
     // A contact holds the key the people the operator invites are handed.
@@ -401,19 +398,7 @@ async fn a_contacts_device_is_admitted_under_the_people_i_invite_and_refused_und
     );
 
     // The rule narrows; the same contact, the same key, is refused at once.
-    let (status, _) = operator_says(
-        &addr,
-        &op,
-        &RelayOperatorRequest::SetRule {
-            rule: AdmissionRule::OnlyMyDevices,
-            mine: None,
-            invited: None,
-            opens: None,
-        },
-        now() + 1,
-    )
-    .await;
-    assert_eq!(status, 200);
+    the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::OnlyMyDevices, None, None, None)).await);
     refused_everywhere(
         &doors(&addr, &contact, Some(&invited), &t, Some(&mut hold)).await,
         "a contact under only my devices",
@@ -476,27 +461,9 @@ async fn a_tag_under_the_previous_epochs_key_is_admitted_and_one_older_is_refuse
 
     let (k0, k1, k2) = (key(), key(), key());
     for (i, k) in [k0, k1, k2].iter().enumerate() {
-        let (status, body) = operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::OnlyMyDevices,
-                mine: Some(b64(k)),
-                invited: None,
-                opens: None,
-            },
-            now() + i as i64,
-        )
-        .await;
-        assert_eq!(status, 200);
         assert_eq!(
-            answer(&body),
-            RelayOperatorResponse::Rule {
-                rule: AdmissionRule::OnlyMyDevices,
-                mine_epoch: i as u64 + 1,
-                invited_epoch: 0,
-                opens_epoch: 0,
-            }
+            the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::OnlyMyDevices, Some(k), None, None)).await),
+            RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: i as u64 + 1, invited: 0, opens: 0 }
         );
     }
     let reserve = |k: [u8; 32]| {
@@ -517,6 +484,12 @@ async fn a_tag_under_the_previous_epochs_key_is_admitted_and_one_older_is_refuse
 // The operator
 // ---------------------------------------------------------------------------
 
+/// **An operator's ask is admitted by the operators the relay's state names and its signature,
+/// and by nothing else** (kotton-protocol, "What an operator says to a relay is an ask, and the
+/// relay's answer is the channel's"). A key that signs well and is no operator's is not admitted,
+/// read and set alike; the operator's key over another channel's hash, or over an ask it did not
+/// sign, is not admitted; a key removed at the relay's machine is not admitted at its next ask,
+/// with no restart. The operator reads, then sets, and the set holds.
 #[tokio::test]
 async fn only_the_operator_key_reads_or_sets_the_rule() {
     let dir = state_dir();
@@ -525,123 +498,41 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
     set_to_anyone_first(&dir);
     let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
     let mine = key();
-    let set = RelayOperatorRequest::SetRule {
-        rule: AdmissionRule::OnlyMyDevices,
-        mine: Some(b64(&mine)),
-        invited: None,
-        opens: None,
-    };
+    let set = set_of(AdmissionRule::OnlyMyDevices, Some(&mine), None, None);
 
-    // A key that signs well and is not enrolled: refused, read and set alike.
+    // A key that signs well and is not enrolled: not admitted, read and set alike.
     let stranger = Operator::new();
-    assert_eq!(
-        operator_says(&addr, &stranger, &RelayOperatorRequest::ReadRule, now())
-            .await
-            .0,
-        403
-    );
-    assert_eq!(operator_says(&addr, &stranger, &set, now()).await.0, 403);
+    assert_eq!(operator_says(&addr, &stranger, &OperatorSays::Read).await, Some(Answer::NotAdmitted));
+    assert_eq!(operator_says(&addr, &stranger, &set).await, Some(Answer::NotAdmitted));
 
-    // A device admitted by the rule, speaking as a handle: not an operator.
-    let body = serde_json::to_vec(&set).unwrap();
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/operator",
-            Some(&Handle::new().header()),
-            &body
-        )
-        .await
-        .0,
-        401
-    );
-
-    // The operator's key over a body it did not sign: refused.
-    let signed = serde_json::to_vec(&RelayOperatorRequest::ReadRule).unwrap();
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/operator",
-            Some(&op.header(&signed, now())),
-            &body
-        )
-        .await
-        .0,
-        401
-    );
-    assert_eq!(
-        state.admission.rule(),
-        AdmissionRule::Anyone,
-        "a refused set changed the rule"
-    );
+    // The operator's key over an ask it did not sign: not admitted.
+    let (mut conn, mut ch) = crate::channel::tests::channel(&addr).await;
+    let mut ask = op.ask(ch.hash(), &OperatorSays::Read);
+    let read_signature = ask[kotton_wire::relay::OPERATOR_SIGNED_LEN..].to_vec();
+    ask = op.ask(ch.hash(), &set);
+    ask[kotton_wire::relay::OPERATOR_SIGNED_LEN..].copy_from_slice(&read_signature);
+    assert_eq!(crate::channel::tests::ask(&mut conn, &mut ch, &ask).await, Some(Answer::NotAdmitted));
+    assert_eq!(state.admission.rule(), AdmissionRule::Anyone, "a set not admitted changed the rule");
 
     // The operator: reads, then sets.
-    let (status, body) = operator_says(&addr, &op, &RelayOperatorRequest::ReadRule, now()).await;
     assert_eq!(
-        (status, answer(&body)),
-        (
-            200,
-            RelayOperatorResponse::Rule {
-                rule: AdmissionRule::Anyone,
-                mine_epoch: 0,
-                invited_epoch: 0,
-                opens_epoch: 0,
-            }
-        )
+        the_rule(operator_says(&addr, &op, &OperatorSays::Read).await),
+        RuleHeld { rule: AdmissionRule::Anyone, mine: 0, invited: 0, opens: 0 }
     );
-    let t = now();
-    assert_eq!(operator_says(&addr, &op, &set, t).await.0, 200);
+    the_rule(operator_says(&addr, &op, &set).await);
     assert_eq!(state.admission.rule(), AdmissionRule::OnlyMyDevices);
 
-    // The same set again — captured on the wire and replayed — changes nothing.
-    let (_, body) = operator_says(
-        &addr,
-        &op,
-        &RelayOperatorRequest::SetRule {
-            rule: AdmissionRule::Anyone,
-            mine: None,
-            invited: None,
-            opens: None,
-        },
-        t,
-    )
-    .await;
-    assert!(
-        matches!(answer(&body), RelayOperatorResponse::Refused { .. }),
-        "a set no newer than the last was taken"
-    );
-    assert_eq!(state.admission.rule(), AdmissionRule::OnlyMyDevices);
-
-    // Revoked at the terminal: the next request is refused, with no restart.
+    // Removed at the relay's machine: the next ask is not admitted, with no restart.
     // Another operator is enrolled first, because the last is never revoked.
     admission::enrol_operator(&dir, &Operator::new().hex()).unwrap();
     assert_eq!(
         admission::revoke_operator(&dir, admission::Revoke::One(&op.hex())).unwrap(),
         1
     );
+    assert_eq!(operator_says(&addr, &op, &OperatorSays::Read).await, Some(Answer::NotAdmitted));
     assert_eq!(
-        operator_says(&addr, &op, &RelayOperatorRequest::ReadRule, now())
-            .await
-            .0,
-        403
-    );
-    assert_eq!(
-        operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::Anyone,
-                mine: None,
-                invited: None,
-                opens: None,
-            },
-            now() + 5
-        )
-        .await
-        .0,
-        403
+        operator_says(&addr, &op, &set_of(AdmissionRule::Anyone, None, None, None)).await,
+        Some(Answer::NotAdmitted)
     );
     assert_eq!(
         state.admission.rule(),
@@ -651,6 +542,57 @@ async fn only_the_operator_key_reads_or_sets_the_rule() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// **The same ask under another channel's hash is not admitted.** An operator's ask made over one
+/// channel's hash, said in another channel, is not admitted, and the rule is as it was: what an
+/// operator says is good for one channel.
+#[tokio::test]
+async fn the_same_ask_under_another_channels_hash_is_not_admitted() {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    set_to_anyone_first(&dir);
+    let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
+    let set = set_of(AdmissionRule::OnlyMyDevices, Some(&key()), None, None);
+    let (mut first, mut first_ch) = crate::channel::tests::channel(&addr).await;
+    let ask = op.ask(first_ch.hash(), &set);
+    let (mut second, mut second_ch) = crate::channel::tests::channel(&addr).await;
+    assert_ne!(first_ch.hash(), second_ch.hash());
+    assert_eq!(crate::channel::tests::ask(&mut second, &mut second_ch, &ask).await, Some(Answer::NotAdmitted));
+    assert_eq!(state.admission.rule(), AdmissionRule::Anyone, "an ask made over another channel set the rule");
+    // Said in the channel it was made over, it is the operator's.
+    the_rule(crate::channel::tests::ask(&mut first, &mut first_ch, &ask).await);
+    assert_eq!(state.admission.rule(), AdmissionRule::OnlyMyDevices);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **Two sets inside one second are both kept, and many more than thirty.** No time is in an
+/// operator's ask and none is kept of a set, so sets said one after another, each in its own
+/// channel and each naming a new key for *invited*, are each kept, in the order they were read:
+/// the count of *invited* is the number said, within whatever second they fall.
+#[tokio::test]
+async fn two_sets_inside_one_second_are_both_kept_and_many_more_than_thirty() {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
+    let mine = key();
+    let started = std::time::Instant::now();
+    let a = the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, Some(&mine), Some(&key()), None)).await);
+    let b = the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, Some(&key()), None)).await);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "the two sets took a second or more");
+    assert_eq!((a.invited, b.invited), (1, 2), "the second set in one second was not kept");
+    let mut last = key();
+    for n in 3..=64u64 {
+        last = key();
+        assert_eq!(the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, Some(&last), None)).await).invited, n);
+    }
+    assert_eq!(state.admission.snapshot().invited.current, Some(last), "the last set read stands");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **The operator's standing reaches the rule and nothing else.** The operator's key presented as
+/// a handle is a stranger's; an ask of the operator's kind that says neither of the two is not
+/// admitted and enrols nobody; and a read answers counts, never a key a device could admit with.
 #[tokio::test]
 async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
     let dir = state_dir();
@@ -665,11 +607,9 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
     let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
     let (t, mut hold) = target(&addr, &mine).await;
 
-    // The operator's header on a device's door is no header at all. (A stand is made in
-    // the relay's channel, whose route reads no header.)
-    let hdr = op.header(b"", now());
+    // The open's header route is no route, whatever header it carries.
     assert_eq!(
-        upgrade(&addr, &format!("/relay/open?to={}", t.did), &hdr)
+        upgrade(&addr, &format!("/relay/open?to={}", t.did), &t.header())
             .await
             .err(),
         Some(404),
@@ -691,20 +631,14 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
         "the operator's key as a handle",
     );
 
-    // Two requests and no third: nothing on this wire enrols an operator.
-    let enrol = format!(r#"{{"Enrol":{{"key":"{}"}}}}"#, Operator::new().hex());
-    assert_eq!(
-        http(
-            &addr,
-            "POST",
-            "/operator",
-            Some(&op.header(enrol.as_bytes(), now())),
-            enrol.as_bytes()
-        )
-        .await
-        .0,
-        400
-    );
+    // Two things and no third: an ask that says neither enrols nobody.
+    let (mut conn, mut ch) = crate::channel::tests::channel(&addr).await;
+    let mut third = op.ask(ch.hash(), &OperatorSays::Read);
+    third[33] = 3;
+    let signed = third[..kotton_wire::relay::OPERATOR_SIGNED_LEN].to_vec();
+    let signature = op.sk.sign(&operator_signing_input(ch.hash(), &signed)).to_bytes();
+    third[kotton_wire::relay::OPERATOR_SIGNED_LEN..].copy_from_slice(&signature);
+    assert_eq!(crate::channel::tests::ask(&mut conn, &mut ch, &third).await, Some(Answer::NotAdmitted));
     assert_eq!(
         std::fs::read_to_string(dir.join("operators"))
             .unwrap()
@@ -714,14 +648,17 @@ async fn the_operator_standing_reaches_the_rule_and_nothing_else() {
     );
 
     // And a read answers counts, never a key a device could admit with.
-    let (_, body) = operator_says(&addr, &op, &RelayOperatorRequest::ReadRule, now()).await;
+    let read = operator_says(&addr, &op, &OperatorSays::Read).await.expect("an answer");
     assert!(
-        !body.contains(&b64(&mine)),
-        "the rule's read handed out the key: {body}"
+        !read.encode().windows(32).any(|w| w == mine),
+        "the rule's read handed out the key"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// **A set the relay could not keep says which of the three, and nothing changed.** A rule whose
+/// key nobody was given is answered that the rule named reads a key for which the relay would
+/// then hold none, and the rule is as it was.
 #[tokio::test]
 async fn a_rule_whose_key_nobody_was_given_is_refused_rather_than_set() {
     let dir = state_dir();
@@ -729,44 +666,71 @@ async fn a_rule_whose_key_nobody_was_given_is_refused_rather_than_set() {
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     set_to_anyone_first(&dir);
     let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
-    for (i, rule) in [AdmissionRule::OnlyMyDevices, AdmissionRule::PeopleIInvite]
-        .into_iter()
-        .enumerate()
-    {
-        let (_, body) = operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule {
-                rule,
-                mine: None,
-                invited: None,
-                opens: None,
-            },
-            now() + i as i64,
-        )
-        .await;
+    let before = std::fs::read(dir.join("rule.json")).unwrap();
+    for rule in [AdmissionRule::OnlyMyDevices, AdmissionRule::PeopleIInvite] {
+        let answer = operator_says(&addr, &op, &set_of(rule, None, None, None)).await;
         assert!(
-            matches!(answer(&body), RelayOperatorResponse::Refused { .. }),
-            "{rule:?} with no key was set"
+            matches!(answer, Some(Answer::Operator(OperatorAnswer::NoKeyTheRuleReads(held))) if held.rule == AdmissionRule::Anyone),
+            "{rule:?} with no key: {answer:?}"
         );
     }
-    let (_, body) = operator_says(
-        &addr,
-        &op,
-        &RelayOperatorRequest::SetRule {
-            rule: AdmissionRule::PeopleIInvite,
-            mine: Some(b64(&key())),
-            invited: None,
-            opens: None,
-        },
-        now() + 3,
-    )
-    .await;
+    let answer = operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, Some(&key()), None, None)).await;
     assert!(
-        matches!(answer(&body), RelayOperatorResponse::Refused { .. }),
-        "the people I invite with no key for them was set"
+        matches!(answer, Some(Answer::Operator(OperatorAnswer::NoKeyTheRuleReads(_)))),
+        "the people I invite with no key for them: {answer:?}"
     );
     assert_eq!(state.admission.rule(), AdmissionRule::Anyone);
+    assert_eq!(state.admission.snapshot().mine.epoch, 0, "a set not kept moved a count");
+    assert_eq!(std::fs::read(dir.join("rule.json")).unwrap(), before, "a set not kept wrote the rule");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A set that changes nothing is answered the rule**, and writes nothing: the rule held named
+/// with no key, and the keys already read first in each place named again, each answer the rule
+/// and its counts as they were, and the rule's file is as it was.
+#[tokio::test]
+async fn a_set_that_changes_nothing_is_answered_the_rule() {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
+    // A created relay holds *only my devices* with no key, and a set of that, naming none, is the rule.
+    assert_eq!(
+        the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::OnlyMyDevices, None, None, None)).await),
+        RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 0, invited: 0, opens: 0 }
+    );
+    assert!(!dir.join("rule.json").exists(), "a set that changed nothing wrote the rule");
+    let keys = Keys::new();
+    let set = set_of(AdmissionRule::PeopleIInvite, Some(&keys.mine), Some(&keys.invited), Some(&keys.opens));
+    let held = the_rule(operator_says(&addr, &op, &set).await);
+    let kept = std::fs::read(dir.join("rule.json")).unwrap();
+    assert_eq!(the_rule(operator_says(&addr, &op, &set).await), held, "a set said twice is a set said once");
+    assert_eq!(the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, None, None)).await), held);
+    assert_eq!(std::fs::read(dir.join("rule.json")).unwrap(), kept, "a set that changed nothing wrote the rule");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A set the relay could not keep is answered so, and nothing changed.** With the rule's file
+/// a directory, the disk does not take the set: it is answered that the relay could not keep it,
+/// with the rule it holds, and the rule and the reservations held are as they were.
+#[tokio::test]
+async fn a_set_the_relay_could_not_keep_is_answered_so_and_nothing_changed() {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    set_to_anyone_first(&dir);
+    let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
+    let _held = Handle::new().stand(&addr, None).await.expect("anyone stands");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    std::fs::remove_file(dir.join("rule.json")).unwrap();
+    std::fs::create_dir(dir.join("rule.json")).unwrap();
+    let answer = operator_says(&addr, &op, &set_of(AdmissionRule::OnlyMyDevices, Some(&key()), None, None)).await;
+    assert!(
+        matches!(answer, Some(Answer::Operator(OperatorAnswer::CouldNotKeep(held))) if held == RuleHeld { rule: AdmissionRule::Anyone, mine: 0, invited: 0, opens: 0 }),
+        "{answer:?}"
+    );
+    assert_eq!(state.admission.rule(), AdmissionRule::Anyone, "a set not kept changed the rule");
+    assert_eq!(state.circuits.reservation_count(), 1, "a set not kept ended a reservation");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -837,22 +801,9 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     set_to_anyone_first(&dir);
     let (addr, state) = serve_carrying_to(Admission::open(&dir).unwrap(), vec![far]).await;
     let (mine, invited, opens) = (key(), key(), key());
-    assert_eq!(
-        operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::PeopleIInvite,
-                mine: Some(b64(&mine)),
-                invited: Some(b64(&invited)),
-                opens: Some(b64(&opens)),
-            },
-            now()
-        )
-        .await
-        .0,
-        200
-    );
+    // The operator reads the rule, then sets it: two asks answered, each in its channel.
+    the_rule(operator_says(&addr, &op, &OperatorSays::Read).await);
+    the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, Some(&mine), Some(&invited), Some(&opens))).await);
 
     // A device speaks under two handles, one per pair, and admits each with the
     // network's key; a contact speaks under a handle of its own, and a contact's
@@ -882,21 +833,11 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     // The operator rotates the invited key and the key that opens after all of that,
     // so whatever the run left in the rule's state is written to disk with it.
     let (invited_next, opens_next) = (key(), key());
+    the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, Some(&invited_next), Some(&opens_next))).await);
     assert_eq!(
-        operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::PeopleIInvite,
-                mine: None,
-                invited: Some(b64(&invited_next)),
-                opens: Some(b64(&opens_next)),
-            },
-            now() + 1
-        )
-        .await
-        .0,
-        200
+        state.operator_asks.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "the operator's asks are counted as one number"
     );
 
     // Everything the relay holds in memory is keyed by labels, and only by the labels that
@@ -909,9 +850,9 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     }
 
     // On disk, exactly the relay's own: its key, its lock, its operators and
-    // its rule — nothing of any device. The rule's has exactly its five fields and
-    // each of its three keys exactly its three: a rule, keys, counts and a time. A
-    // field that kept whom it admitted would be a sixth, and a join key.
+    // its rule — nothing of any device. The rule's has exactly its four fields and
+    // each of its three keys exactly its three: a rule, keys and counts, and no
+    // time. A field that kept whom it admitted would be a fifth, and a join key.
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -925,7 +866,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         k.sort();
         k
     };
-    assert_eq!(fields(&kept), ["invited", "last_set", "mine", "opens", "rule"]);
+    assert_eq!(fields(&kept), ["invited", "mine", "opens", "rule"]);
     for tier in ["mine", "invited", "opens"] {
         assert_eq!(fields(&kept[tier]), ["current", "epoch", "previous"]);
     }
@@ -942,9 +883,10 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         assert!(!on_disk.contains(&hex_of(h.sk.verifying_key().as_bytes())));
     }
 
-    // Everything it wrote: no label, and nothing of the far relay.
+    // Everything it wrote: no label, nothing of the far relay, and no operator's key.
     let wrote = String::from_utf8_lossy(&written.0.lock().unwrap()).into_owned();
     assert!(wrote.contains("a holder stands"), "the run's log was read: {} bytes:\n{wrote}", wrote.len());
+    assert!(wrote.contains("an operator's ask was answered"), "the run's operator's asks were written of: {} bytes", wrote.len());
     assert!(
         wrote.lines().any(|l| l.contains("DEBUG") && l.contains("tungstenite")),
         "the run read no line of the WebSocket library's: {} bytes",
@@ -974,6 +916,7 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
         ("the carried open's door", far_door.label()),
         ("the carried open's caller", carried_caller.label()),
         ("the far relay's key", far_state.identity.public()),
+        ("the operator's key", op.key()),
     ] {
         for (form, k) in [("", k), (", Montgomery form", montgomery(&k))] {
             for spelled in spellings(&k) {
@@ -994,6 +937,16 @@ async fn the_relays_state_holds_no_durable_key_after_a_run() {
     );
     assert_eq!((rule.opens.current, rule.opens.previous), (Some(opens_next), Some(opens)));
     assert_eq!((rule.mine.epoch, rule.invited.epoch, rule.opens.epoch), (1, 2, 2));
+    // No operator's key in any spelling outside the file its operator wrote: the state
+    // directory's other files are read whole for it.
+    for file in ["identity.key", "instance.lock", "rule.json"] {
+        let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!bytes.windows(32).any(|w| w == op.key()), "{file} holds the operator's key");
+        for spelled in spellings(&op.key()) {
+            assert!(!text.contains(&spelled), "{file} holds the operator's key, as {spelled}");
+        }
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1005,22 +958,7 @@ async fn the_rule_and_its_keys_survive_a_restart() {
     let (mine, invited) = (key(), key());
     {
         let (addr, _state) = serve(Admission::open(&dir).unwrap()).await;
-        assert_eq!(
-            operator_says(
-                &addr,
-                &op,
-                &RelayOperatorRequest::SetRule {
-                    rule: AdmissionRule::PeopleIInvite,
-                    mine: Some(b64(&mine)),
-                    invited: Some(b64(&invited)),
-                    opens: None,
-                },
-                now()
-            )
-            .await
-            .0,
-            200
-        );
+        the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, Some(&mine), Some(&invited), None)).await);
     }
 
     // A second process on the same directory, and no operator anywhere near it:
@@ -1047,6 +985,31 @@ async fn the_rule_and_its_keys_survive_a_restart() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// **A rule kept by a build that kept the time of the last set still reads.** A `rule.json` with
+/// its `last_set` field, as that build wrote it, opens as the rule and keys it holds; the operator
+/// reads it, the next set is kept whatever that time was, and is written with no time.
+#[tokio::test]
+async fn a_rule_kept_with_the_time_of_its_last_set_still_reads() {
+    let dir = state_dir();
+    let op = Operator::new();
+    crate::instance::create(&dir, &op.hex(), "").unwrap();
+    let mine = key();
+    let mut earlier = serde_json::to_value(rule_state(AdmissionRule::OnlyMyDevices, Some(mine), None)).unwrap();
+    earlier["last_set"] = serde_json::json!(4_102_444_800i64);
+    std::fs::write(dir.join("rule.json"), serde_json::to_vec_pretty(&earlier).unwrap()).unwrap();
+    let (addr, state) = serve(Admission::open(&dir).expect("a rule with the time of its last set reads")).await;
+    assert_eq!(state.admission.snapshot().mine.current, Some(mine));
+    assert_eq!(
+        the_rule(operator_says(&addr, &op, &OperatorSays::Read).await),
+        RuleHeld { rule: AdmissionRule::OnlyMyDevices, mine: 1, invited: 0, opens: 0 }
+    );
+    the_rule(operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, Some(&key()), None)).await);
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("rule.json")).unwrap()).unwrap();
+    assert!(kept.get("last_set").is_none(), "the set was written with a time: {kept}");
+    assert_eq!(kept["rule"], "people_i_invite");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Whether a holder's channel was closed by the relay within a few seconds, having been
 /// sent nothing more.
 async fn closed_by_the_relay(holder: &mut Holder) -> bool {
@@ -1058,24 +1021,8 @@ async fn still_open(holder: &mut Holder) -> bool {
     holder.conn().rest(std::time::Duration::from_millis(300)).await.is_none()
 }
 
-async fn set(addr: &str, op: &Operator, rule: AdmissionRule, mine: Option<&[u8; 32]>, invited: Option<&[u8; 32]>, ts: i64) {
-    let (status, body) = operator_says(
-        addr,
-        op,
-        &RelayOperatorRequest::SetRule {
-            rule,
-            mine: mine.map(b64),
-            invited: invited.map(b64),
-            opens: None,
-        },
-        ts,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        matches!(answer(&body), RelayOperatorResponse::Rule { .. }),
-        "the set was refused: {body}"
-    );
+async fn set(addr: &str, op: &Operator, rule: AdmissionRule, mine: Option<&[u8; 32]>, invited: Option<&[u8; 32]>) {
+    the_rule(operator_says(addr, op, &set_of(rule, mine, invited, None)).await);
 }
 
 /// **What a narrowed rule no longer admits is dropped, and what it admits is
@@ -1107,7 +1054,7 @@ async fn a_reservation_the_narrowed_rule_no_longer_admits_is_dropped() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(state.circuits.reservation_count(), 3);
 
-    set(&addr, &op, AdmissionRule::OnlyMyDevices, Some(&mine), Some(&invited), now()).await;
+    set(&addr, &op, AdmissionRule::OnlyMyDevices, Some(&mine), Some(&invited)).await;
 
     assert_eq!(
         state.circuits.holders_of(&stranger.label()),
@@ -1150,19 +1097,18 @@ async fn a_reservation_under_a_key_two_rotations_old_is_dropped() {
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
     let (mine, first, second, third) = (key(), key(), key(), key());
-    let ts = now();
-    set(&addr, &op, AdmissionRule::PeopleIInvite, Some(&mine), Some(&first), ts).await;
+    set(&addr, &op, AdmissionRule::PeopleIInvite, Some(&mine), Some(&first)).await;
 
     let contact = Handle::new();
     let mut ws = contact.stand(&addr, Some(&first)).await
         .expect("a contact stands with the invited key");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&second), ts + 1).await;
+    set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&second)).await;
     assert_eq!(state.circuits.holders_of(&contact.label()), 1, "the previous key's grace was not kept");
     assert!(still_open(&mut ws).await);
 
-    set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&third), ts + 2).await;
+    set(&addr, &op, AdmissionRule::PeopleIInvite, None, Some(&third)).await;
     assert_eq!(
         state.circuits.holders_of(&contact.label()),
         0,
@@ -1196,7 +1142,7 @@ async fn a_created_relay_admits_nobody_before_its_operators_first_rule() {
     assert_eq!(state.circuits.reservation_count(), 0, "nothing reserved before the first rule");
 
     // The operator's first set, and the doors are its rule's.
-    set(&addr, &op, AdmissionRule::Anyone, None, None, now()).await;
+    set(&addr, &op, AdmissionRule::Anyone, None, None).await;
     let (t, mut hold) = target
         .stand(&addr, None)
         .await
@@ -1225,17 +1171,9 @@ impl Keys {
 }
 
 /// Set `rule` naming each key given, and see it taken.
-async fn set_three(addr: &str, op: &Operator, rule: AdmissionRule, keys: [Option<&[u8; 32]>; 3], ts: i64) {
+async fn set_three(addr: &str, op: &Operator, rule: AdmissionRule, keys: [Option<&[u8; 32]>; 3]) {
     let [mine, invited, opens] = keys;
-    let (status, body) = operator_says(
-        addr,
-        op,
-        &RelayOperatorRequest::SetRule { rule, mine: mine.map(b64), invited: invited.map(b64), opens: opens.map(b64) },
-        ts,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(matches!(answer(&body), RelayOperatorResponse::Rule { .. }), "the set was refused: {body}");
+    the_rule(operator_says(addr, op, &set_of(rule, mine, invited, opens)).await);
 }
 
 /// A created relay, kept in a state directory, whose operator set `rule` with all three keys.
@@ -1244,7 +1182,7 @@ async fn narrowed(rule: AdmissionRule, keys: &Keys) -> (String, Arc<AppState>, O
     let op = Operator::new();
     crate::instance::create(&dir, &op.hex(), "").unwrap();
     let (addr, state) = serve(Admission::open(&dir).unwrap()).await;
-    set_three(&addr, &op, rule, [Some(&keys.mine), Some(&keys.invited), Some(&keys.opens)], now()).await;
+    set_three(&addr, &op, rule, [Some(&keys.mine), Some(&keys.invited), Some(&keys.opens)]).await;
     (addr, state, op, dir)
 }
 
@@ -1265,7 +1203,7 @@ async fn a_key_that_opens_does_not_let_its_holder_stand() {
     assert_ne!(d.open, Some(Answer::NotAdmitted), "the key that opens was refused an open");
     assert_eq!(d.told, Some(true), "the door's holder was not told of the open");
 
-    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None], now() + 1).await;
+    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None]).await;
     refused_everywhere(
         &doors(&addr, &Handle::new(), Some(&keys.opens), &t, Some(&mut hold)).await,
         "the key that opens under only my devices",
@@ -1285,7 +1223,7 @@ async fn the_operators_key_and_the_inviteds_each_stand_and_open() {
     for (who, k) in [("the operator's device", &keys.mine), ("an invited person's device", &keys.invited)] {
         admitted_everywhere(&doors(&addr, &Handle::new(), Some(k), &t, Some(&mut hold)).await, who);
     }
-    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None], now() + 1).await;
+    set_three(&addr, &op, AdmissionRule::OnlyMyDevices, [None, None, None]).await;
     admitted_everywhere(
         &doors(&addr, &Handle::new(), Some(&keys.mine), &t, Some(&mut hold)).await,
         "the operator's device under only my devices",
@@ -1341,17 +1279,16 @@ async fn a_key_rotated_out_is_read_until_the_next_rotation_and_not_after() {
             three[which] = Some(*k);
             three
         };
-        let rotate = |k: [u8; 32], ts: i64| {
+        let rotate = |k: [u8; 32]| {
             let (addr, op, [a, b, c]) = (addr.clone(), &op, named(&k));
             async move {
-                set_three(&addr, op, AdmissionRule::PeopleIInvite, [a.as_ref(), b.as_ref(), c.as_ref()], ts).await
+                set_three(&addr, op, AdmissionRule::PeopleIInvite, [a.as_ref(), b.as_ref(), c.as_ref()]).await
             }
         };
-        let ts = now();
-        rotate(second, ts + 1).await;
+        rotate(second).await;
         assert!(read(second).await, "key {which}: the current key was not read");
         assert!(read(first).await, "key {which}: the key before the current was not read until the next rotation");
-        rotate(third, ts + 2).await;
+        rotate(third).await;
         assert!(read(third).await, "key {which}: the current key was not read");
         assert!(!read(first).await, "key {which}: a key two rotations old was still read");
         assert!(read(second).await, "key {which}: the key before the current was not read");
@@ -1367,22 +1304,16 @@ async fn a_key_that_opens_is_never_set_to_a_key_that_stands() {
     let keys = Keys::new();
     let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
     let before = state.admission.snapshot();
-    for (i, k) in [keys.mine, keys.invited].iter().enumerate() {
-        let (_, body) = operator_says(
-            &addr,
-            &op,
-            &RelayOperatorRequest::SetRule { rule: AdmissionRule::PeopleIInvite, mine: None, invited: None, opens: Some(b64(k)) },
-            now() + 1 + i as i64,
-        )
-        .await;
-        assert!(matches!(answer(&body), RelayOperatorResponse::Refused { .. }), "a key that stands was set to open: {body}");
+    for k in [keys.mine, keys.invited] {
+        let answer = operator_says(&addr, &op, &set_of(AdmissionRule::PeopleIInvite, None, None, Some(&k))).await;
+        assert!(matches!(answer, Some(Answer::Operator(OperatorAnswer::OpensStands(_)))), "a key that stands was set to open: {answer:?}");
     }
     // Rotated out, *invited* and *mine* are each still read for one rotation: neither can be
     // set as the key that opens either.
-    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [Some(&key()), Some(&key()), None], now() + 3).await;
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [Some(&key()), Some(&key()), None]).await;
     for (i, k) in [keys.invited, keys.mine].iter().enumerate() {
         assert!(
-            refused_to_set(&addr, &op, [None, None, Some(k)], now() + 4 + i as i64).await,
+            refused_to_set(&addr, &op, [None, None, Some(k)]).await,
             "a key still read to stand ({i}) was set to open"
         );
     }
@@ -1390,22 +1321,10 @@ async fn a_key_that_opens_is_never_set_to_a_key_that_stands() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Whether a set naming `keys` as *mine*, *invited* and the key that opens is refused.
-async fn refused_to_set(addr: &str, op: &Operator, keys: [Option<&[u8; 32]>; 3], ts: i64) -> bool {
+/// Whether a set naming `keys` as *mine*, *invited* and the key that opens is answered not kept.
+async fn refused_to_set(addr: &str, op: &Operator, keys: [Option<&[u8; 32]>; 3]) -> bool {
     let [mine, invited, opens] = keys;
-    let (_, body) = operator_says(
-        addr,
-        op,
-        &RelayOperatorRequest::SetRule {
-            rule: AdmissionRule::PeopleIInvite,
-            mine: mine.map(b64),
-            invited: invited.map(b64),
-            opens: opens.map(b64),
-        },
-        ts,
-    )
-    .await;
-    matches!(answer(&body), RelayOperatorResponse::Refused { .. })
+    not_kept(&operator_says(addr, op, &set_of(AdmissionRule::PeopleIInvite, mine, invited, opens)).await)
 }
 
 /// **A key that stands is never a key that opens here**, the other direction of the same
@@ -1416,13 +1335,13 @@ async fn a_key_that_stands_is_never_set_to_a_key_that_opens() {
     let keys = Keys::new();
     let (addr, state, op, dir) = narrowed(AdmissionRule::PeopleIInvite, &keys).await;
     let before = state.admission.snapshot();
-    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 1).await, "the key that opens was set as mine");
-    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 2).await, "the key that opens was set as invited");
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None]).await, "the key that opens was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None]).await, "the key that opens was set as invited");
     // Rotated out, the key that opens is still read for one rotation.
-    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [None, None, Some(&key())], now() + 3).await;
+    set_three(&addr, &op, AdmissionRule::PeopleIInvite, [None, None, Some(&key())]).await;
     let after_rotation = state.admission.snapshot();
-    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None], now() + 4).await, "the key that opened before was set as mine");
-    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None], now() + 5).await, "the key that opened before was set as invited");
+    assert!(refused_to_set(&addr, &op, [Some(&keys.opens), None, None]).await, "the key that opened before was set as mine");
+    assert!(refused_to_set(&addr, &op, [None, Some(&keys.opens), None]).await, "the key that opened before was set as invited");
     let now_held = state.admission.snapshot();
     assert_eq!((&now_held.mine, &now_held.invited), (&before.mine, &before.invited), "a refused set changed a key that stands");
     assert_eq!(now_held.opens, after_rotation.opens);

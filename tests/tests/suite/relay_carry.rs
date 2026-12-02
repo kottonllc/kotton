@@ -1275,11 +1275,13 @@ const MOST_VERBOSE: &[&str] = &[
 /// **The conformance run: a relay that carried wrote nothing of where it carried.** For each row
 /// of [`MOST_VERBOSE`], the reference's relay, its log filter at that row, carries one open that joins and
 /// whose circuit carries bytes both ways, is asked to carry to a machine that never answers, and
-/// is asked by a tag that does not stand. Then its state directory and everything it wrote, its
-/// standard output and its standard error, are read whole: they hold no far relay's address or
-/// key in any spelling, and no label of the open (the door's or the caller's, in any spelling),
-/// so no line sets a far relay beside the address that asked or the
-/// time it asked; and it counts circuits carried outward as one number, with nothing beside it.
+/// is asked by a tag that does not stand, and answers its operator's read and set. Then its state
+/// directory and everything it wrote, its standard output and its standard error, are read whole:
+/// they hold no far relay's address or key in any spelling, no label of the open (the door's or
+/// the caller's, in any spelling), and no operator's key in any spelling outside the file its
+/// operator wrote, so no line sets a far relay beside the address that asked or the time it asked;
+/// and it counts circuits carried outward as one number, and its operator's asks as one number,
+/// with nothing beside either.
 #[tokio::test]
 async fn a_relay_that_carried_wrote_nothing_of_where_it_carried() {
     for rust_log in MOST_VERBOSE {
@@ -1328,16 +1330,40 @@ async fn carried_and_read(rust_log: &str) {
     let (_, _, plain, _) = ask_carry(&at, Some(far_key), &list_of(&[addr_of(&far_at)]), Some(&keys.opens)).await;
     assert_eq!(plain, Some(Answer::NotAdmitted.encode()));
 
-    // One number.
+    // Its operator reads the rule and sets it, each answered in a channel of its own.
+    let operator = relay.operator().expect("the suite's operator").clone();
+    let read = crate::common::relay::say_as_operator_at(&at, &operator, &kotton_wire::relay::OperatorSays::Read).await;
+    assert!(matches!(read, Ok(kotton_wire::relay::OperatorAnswer::Rule(_))), "the read was answered: {read:?}");
+    let set = kotton_wire::relay::OperatorSays::Set {
+        rule: AdmissionRule::PeopleIInvite,
+        mine: None,
+        invited: Some(rand::random()),
+        opens: Some(rand::random()),
+    };
+    let set = crate::common::relay::say_as_operator_at(&at, &operator, &set).await;
+    assert!(matches!(set, Ok(kotton_wire::relay::OperatorAnswer::Rule(_))), "the set was answered: {set:?}");
+
+    // One number for what it carried, and one for its operator's asks: the two the suite said
+    // when it started the relay, and the read and the set.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let metrics = reqwest::get(format!("http://{at}/metrics")).await.unwrap().text().await.unwrap();
     let carried: Vec<&str> = metrics.lines().filter(|l| l.contains("carried_outward") && !l.starts_with('#')).collect();
     assert_eq!(carried, ["kotton_relay_circuits_carried_outward_total 1"], "{metrics}");
+    let asks: Vec<&str> = metrics.lines().filter(|l| l.contains("operator_asks") && !l.starts_with('#')).collect();
+    assert_eq!(asks, ["kotton_relay_operator_asks_total 4"], "{metrics}");
 
     let state = relay.state_dir().expect("a state directory").to_path_buf();
     let (stdout, stderr) = wrote.stop(&mut relay);
     assert!(stdout.len() > 1_000, "under RUST_LOG={rust_log}, the run wrote at trace: {} bytes", stdout.len());
-    let mut written: Vec<(String, Vec<u8>)> = every_file(&state);
+    // Everything it wrote but the file its operator wrote: the operators' file holds the
+    // operator's key, and only it.
+    let operators = state.join("operators");
+    assert_eq!(
+        std::fs::read_to_string(&operators).expect("the operators' file"),
+        format!("{}\n", hex::encode(operator.verifying_key().to_bytes()))
+    );
+    let mut written: Vec<(String, Vec<u8>)> =
+        every_file(&state).into_iter().filter(|(path, _)| std::path::Path::new(path) != operators).collect();
     written.push(("its standard output".into(), stdout));
     written.push(("its standard error".into(), stderr));
     written.push(("its metrics".into(), metrics.clone().into_bytes()));
@@ -1350,6 +1376,8 @@ async fn carried_and_read(rust_log: &str) {
         ("the door's label, Montgomery form", montgomery(&door_label)),
         ("the caller's label", caller.verifying_key().to_bytes()),
         ("the caller's label, Montgomery form", montgomery(&caller.verifying_key().to_bytes())),
+        ("the operator's key", operator.verifying_key().to_bytes()),
+        ("the operator's key, Montgomery form", montgomery(&operator.verifying_key().to_bytes())),
     ] {
         needles.push((what.to_string(), key.to_vec()));
         for spelled in spellings(&key) {

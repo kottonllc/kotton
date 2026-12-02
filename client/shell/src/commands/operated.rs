@@ -46,7 +46,8 @@
 //! From then on the vault's four acts — invite someone with the space set
 //! aside for them, list who keeps there, change one person's space, drop one
 //! person — and the relay's rule are said from here, over the same sealed
-//! channel your devices use for the vault and to the relay's `/operator`.
+//! channel your devices use for the vault, and in the relay's own channel,
+//! completed under the relay's key, for the relay.
 //! Nothing else is: a credential reads no one's data, and an invite it mints
 //! admits a device blind, exactly as `kvaultd invite` does. Settings ›
 //! Networking lists the vault as *Yours* once it is enrolled.
@@ -1081,9 +1082,14 @@ fn spoken(asked: &OperatorVerb, to: To<'_>, answer: UserResponse) -> CommandOutp
             action: format!("dropped — {} bytes, {} device(s) unpaired", tenant.held, tenant.devices),
             subject: tenant.user_id,
         }]),
-        (OperatorVerb::ReadRule | OperatorVerb::SetRule { .. }, UserResponse::RelayRule { rule }) => {
+        (OperatorVerb::ReadRule, UserResponse::RelayRule { rule }) => {
             CommandOutput::shapes(vec![Out::Record(vec![("rule".into(), rule_word(rule).to_string())])])
         }
+        // The relay's answer to a set it kept is the rule it now holds: shown, and that it was kept.
+        (OperatorVerb::SetRule { .. }, UserResponse::RelayRule { rule }) => CommandOutput::shapes(vec![Out::Record(vec![
+            ("rule".into(), rule_word(rule).to_string()),
+            ("set".into(), format!("kept at {}", to.name())),
+        ])]),
         (OperatorVerb::RotateInvited, UserResponse::RelayRule { rule }) => CommandOutput::shapes(vec![Out::Record(vec![
             ("invited key and the key that opens".into(), format!("rotated at {}", to.name())),
             ("rule".into(), rule_word(rule).to_string()),
@@ -1161,6 +1167,13 @@ fn forgotten(gone: &kotton::ForgottenCredential) -> Vec<Out> {
     let word = gone.service.word();
     let answered = if gone.answered {
         format!("yes, and the {word} no longer stands this key as its operator")
+    } else if gone.not_admitted {
+        format!(
+            "yes, and it did not admit the request, by its own word, without saying why: either this key is not one \
+             of its operators, and nothing more is owed there, or the {word} is of a build before an operator's ask, \
+             and this key stays enrolled there until you revoke it: `{}`",
+            revoke_at(gone.service, &gone.key)
+        )
     } else {
         format!(
             "no — if the {word} still runs somewhere, this key stays enrolled there until you revoke it: `{}`",
@@ -1583,6 +1596,7 @@ mod tests {
             service,
             key: "ab".repeat(32),
             answered,
+            not_admitted: false,
         };
         let record = |out: Vec<Out>| match out.as_slice() {
             [Out::Confirm { action, .. }, Out::Record(rows)] if action == "forgotten" => rows.clone(),
@@ -1596,6 +1610,11 @@ mod tests {
         assert_eq!(rows[1].1, "`mint relay gate`");
         let rows = record(forgotten(&gone(OperatedService::Vault, "home", true)));
         assert!(rows[0].1.starts_with("yes") && !rows[0].1.contains("revoke"), "{rows:?}");
+        // Not admitted, the relay's own word: both things it may mean, and the revoke for the one
+        // in which the key stays enrolled there.
+        let rows = record(forgotten(&kotton::ForgottenCredential { not_admitted: true, ..gone(OperatedService::Relay, "gate", false) }));
+        assert!(rows[0].1.contains("not one of its operators") && rows[0].1.contains("a build before an operator's ask"), "{rows:?}");
+        assert!(rows[0].1.contains(&format!("kotton-relay operator revoke {}`", "ab".repeat(32))), "{rows:?}");
     }
 
     /// **The usage and the help show the name in brackets and say when it is

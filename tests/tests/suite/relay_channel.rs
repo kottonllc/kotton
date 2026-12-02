@@ -24,8 +24,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 use kotton_crypto::DidKeyMethod;
 use kotton_handshake::relay::{Caller, CallerChannel, SECOND_LEN};
@@ -165,32 +163,6 @@ async fn joined(addr: &str, holder: &mut Holder, target: &SigningKey) -> (Bytes,
     assert_eq!(a, Some(Answer::Joined), "the coming joins");
     assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Joined), "the open joins");
     (s, came)
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
-}
-
-/// An operator's request, `ReadRule`, stamped `ts` by the machine's clock under a key that is no
-/// operator of the relay: the status. The operator's door is the relay's one route that reads a
-/// time, so this is the control that a clock a day off is a clock the relay refuses (401); in
-/// step, the request is read on and refused as no operator's (403). It is no ask, and nothing in
-/// the channel reads it.
-async fn an_operators_request_at(addr: &str, ts: i64) -> u16 {
-    let k = random_key();
-    let key: String = k.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let body = serde_json::to_vec(&kotton_wire::rendezvous::RelayOperatorRequest::ReadRule).unwrap();
-    let sig = URL_SAFE_NO_PAD.encode(k.sign(&kotton_wire::rendezvous::operator_signing_input(&key, ts, &body)).to_bytes());
-    reqwest::Client::new()
-        .post(format!("http://{addr}/operator"))
-        .header("Authorization", format!("KottonOperator key={key} ts={ts} sig={sig}"))
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .expect("the relay answers")
-        .status()
-        .as_u16()
 }
 
 // ── The tap ───────────────────────────────────────────────────────────────────
@@ -355,29 +327,32 @@ async fn a_reservation_is_made_in_the_channel_and_names_one_label() {
 }
 
 /// The ask to stand has no field for a time: its length is its kind, the label, the strangers'
-/// byte, the places, the signature and the tag's place, and nothing else. A device whose clock
-/// is a day apart from the relay's stands, beside a control that an operator's request stamped a
-/// day off is refused. The relay's own clock, moved a day ahead and a day behind, is held by the relay's
-/// own test, `channel::tests::a_relay_whose_clock_is_a_day_off_admits_a_stand`: this suite
-/// runs the built relay and cannot move its clock.
+/// byte, the places, the signature and the tag's place, and nothing else; and no route of the
+/// built relay reads a time from a header, its operator's old route among them, which answers as
+/// a path with no route. The relay's own case, `identity_tests::no_route_of_the_relay_reads_a_label_a_signature_or_a_tag_from_a_header`,
+/// reads every route's handler.
 #[tokio::test]
-async fn a_relay_whose_clock_is_a_day_off_admits_a_reservation() {
+async fn an_ask_to_stand_has_no_field_for_a_time_and_no_route_reads_one() {
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
     let label = random_key();
     let _holder = stand(&relay_addr, &label).await;
-    assert_eq!(an_operators_request_at(&relay_addr, now()).await, 403, "in step, the request is read on");
-    for skew in [-86_400, 86_400] {
-        assert_eq!(
-            an_operators_request_at(&relay_addr, now() + skew).await,
-            401,
-            "the control: a request a day off the relay's clock is refused"
-        );
-        let other = random_key();
-        let (mut s, mut ch) = channel(&relay_addr).await;
-        let ask = stand_by(&{ *ch.hash() }, &other, None).encode().unwrap();
-        send_ask(&mut s, &mut ch, &ask).await;
-        assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Stands), "a stand {skew} seconds off is admitted");
-    }
+    let other = random_key();
+    let (mut s, mut ch) = channel(&relay_addr).await;
+    let ask = stand_by(&{ *ch.hash() }, &other, None).encode().unwrap();
+    send_ask(&mut s, &mut ch, &ask).await;
+    assert_eq!(answer(&mut s, &mut ch).await, Some(Answer::Stands), "a stand is admitted");
+    let k = random_key();
+    let key: String = k.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let status = reqwest::Client::new()
+        .post(format!("http://{relay_addr}/operator"))
+        .header("Authorization", format!("KottonOperator key={key} ts=1790000000 sig={}", "A".repeat(86)))
+        .body("\"ReadRule\"")
+        .send()
+        .await
+        .expect("the relay answers")
+        .status()
+        .as_u16();
+    assert_eq!(status, 404, "the operator's old route is no route");
     // And the ask to stand has no field for a time: its kind, the label, strangers, places, the
     // signature, and the tag's place, and nothing else.
     assert_eq!(STAND_LEN, 1 + 32 + 1 + 2 + 64 + 1 + 32);
@@ -652,14 +627,14 @@ async fn nothing_a_listener_reads_of_a_reservation_holds_its_label_signature_or_
 async fn narrowed(mine: &AdmissionKey) -> (crate::common::relay::Relay, String) {
     let operator = random_key();
     let (relay, addr) = crate::common::relay::spawn_with_operator(&hex::encode(operator.verifying_key().to_bytes())).await;
-    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
+    let set = kotton_wire::relay::OperatorSays::Set {
         rule: kotton_wire::rendezvous::AdmissionRule::OnlyMyDevices,
-        mine: Some(mine.to_text()),
+        mine: Some(mine.to_bytes()),
         invited: None,
         opens: None,
     };
-    match kotton_net::rendezvous::say_as_operator(&format!("http://{addr}"), crate::common::relay::held_at(&addr).as_ref(), &operator, &set).await {
-        Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. }) => {}
+    match crate::common::relay::say_as_operator_at(&addr, &operator, &set).await {
+        Ok(kotton_wire::relay::OperatorAnswer::Rule(_)) => {}
         other => panic!("the rule was not set: {other:?}"),
     }
     (relay, addr)
@@ -797,13 +772,12 @@ async fn after_the_answer_that_joins_the_connection_carries_the_circuits_bytes_a
     assert_eq!(&open_up.binary[asked..], &up[..], "after the ask, the opener's bytes as they are");
 }
 
-// ── An operator's requests to many relays ─────────────────────────────────────
+// ── An operator's asks to many relays ─────────────────────────────────────────
 
-/// **An operator's request times are kept for each relay**: a process that says more than thirty
-/// requests, as their operator, to several relays inside a few seconds has each taken. Every
-/// request is a set, which a relay takes only within thirty seconds of its clock and only newer
-/// than the last set it took; four relays are each said twelve, in turn, so a sequence kept for
-/// the process would sign the last of them more than thirty seconds ahead of every relay's clock.
+/// **Many more than thirty sets, inside a few seconds, are each kept.** An operator's ask carries
+/// no time and a relay keeps none, so a process that says more than thirty sets, as their
+/// operator, to several relays inside a few seconds has each kept, each answered the rule, and each
+/// naming a new key for *invited*, so each changes the rule.
 #[tokio::test]
 async fn more_than_thirty_operator_requests_across_several_relays_are_each_taken() {
     const RELAYS: usize = 4;
@@ -814,32 +788,26 @@ async fn more_than_thirty_operator_requests_across_several_relays_are_each_taken
     for _ in 0..RELAYS {
         relays.push(crate::common::relay::spawn_with_operator(&operator_hex).await);
     }
-    let set = kotton_wire::rendezvous::RelayOperatorRequest::SetRule {
-        rule: kotton_wire::rendezvous::AdmissionRule::Anyone,
-        mine: None,
-        invited: None,
-        opens: None,
-    };
+    let mine: [u8; 32] = rand::random();
     let started = Instant::now();
     for round in 0..EACH {
         for (n, (_relay, addr)) in relays.iter().enumerate() {
-            let said = kotton_net::rendezvous::say_as_operator(
-                &format!("http://{addr}"),
-                crate::common::relay::held_at(addr).as_ref(),
-                &operator,
-                &set,
-            )
-            .await;
+            let set = kotton_wire::relay::OperatorSays::Set {
+                rule: kotton_wire::rendezvous::AdmissionRule::PeopleIInvite,
+                mine: Some(mine),
+                invited: Some(rand::random()),
+                opens: None,
+            };
+            let said = crate::common::relay::say_as_operator_at(addr, &operator, &set).await;
             assert!(
-                matches!(said, Ok(kotton_wire::rendezvous::RelayOperatorResponse::Rule { .. })),
+                matches!(said, Ok(kotton_wire::relay::OperatorAnswer::Rule(held)) if held.invited == round as u64 + 1),
                 "request {} of {} (relay {n}, its request {round}) was not taken: {said:?}",
                 round * RELAYS + n + 1,
                 RELAYS * EACH,
             );
         }
     }
-    // Inside a few seconds: well under the forty-eight less thirty a process-wide sequence
-    // would need for the clock to keep up with it.
+    // Inside a few seconds: well more than one set a second to each relay.
     let took = started.elapsed();
     assert!(took < Duration::from_secs(15), "the requests took {took:?}, too long to say anything of the sequence");
 }

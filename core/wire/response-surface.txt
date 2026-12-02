@@ -270,6 +270,8 @@ OperatorForgotten
     service: crate::ipc::vault_request::OperatedService
     key: String
     answered: bool
+    #[serde(default)]
+    not_admitted: bool
 OperatorHeld
     names: Vec<String>
 OperatorMinted

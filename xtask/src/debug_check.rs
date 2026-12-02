@@ -157,7 +157,7 @@ pub(crate) const ANSWERS: &[&str] = &[
     "PairingPayload",
     "RendezvousError",
     "ContactResponse",
-    "RelayOperatorResponse",
+    "OperatorAnswer",
     "Answer",
     "FarAnswer",
     "AskReply",
