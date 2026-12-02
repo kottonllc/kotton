@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Universal addressing for heterogeneous transports
+//! Addressing for the transports this tree builds
 //!
-//! Different transport protocols use different addressing schemes:
-//! - TCP/UDP: IP address + port (SocketAddr)
-//! - Bluetooth: MAC address + optional service UUID
-//! - HTTP(S): URL with optional authentication
-//! - WebRTC: ICE candidates + signaling server URL
+//! The `Address` enum is the one type a transport is handed to dial or listen on.
+//! The transports built here read these schemes:
+//! - TCP and QUIC: IP address + port (`SocketAddr`)
+//! - WebSocket: URL
 //!
-//! The `Address` enum provides a unified type that can represent any of these.
+//! The `Bluetooth` and `WebRtc` variants name schemes no transport supports: a
+//! transport handed one refuses it.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

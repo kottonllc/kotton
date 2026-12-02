@@ -907,7 +907,7 @@ pub async fn remote_add(
     credentials: Option<JsonValue>,
 ) -> io::Result<UserResponse> {
     // Handle Kotton peer remotes separately — they require DB access for node
-    // lookup and NAT traversal, bypassing the standard add_user_remote path.
+    // lookup and a dial to the node, bypassing the standard add_user_remote path.
     if let RemoteBackend::Kotton {
         ref peer_did,
         ref label,
@@ -1045,7 +1045,7 @@ async fn remote_add_kotton(
     // the store, whichever of its names was given.
     let peer_did = node.device_did.to_string();
 
-    // 2. NAT traversal → KottonPeerObjectStorage.
+    // 2. Dial the node (the address held, else its relay's circuit) → KottonPeerObjectStorage.
     let user_store = host.user_store(&user_id);
     let storage = match host
         .open_peer_storage(node, &user_id, user_store.as_deref())

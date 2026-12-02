@@ -14,7 +14,7 @@
 //! ## Structure
 //!
 //! Config types are split into focused modules:
-//! - [transport] - TransportConfig, TlsConfig, HttpAuth
+//! - [transport] - TransportConfig
 //! - [discovery] - DiscoveryMethod
 //! - [storage] - StorageConfig
 //! - [relay] - RelayConfig
@@ -54,7 +54,7 @@ pub use kotton_peer::nat::NatNetworkConfig;
 pub use permissions::{PermissionConfig, PermissionMode};
 pub use relay::RelayConfig;
 pub use storage::{AwsCredentials, StorageConfig};
-pub use transport::{HttpAuth, TlsConfig, TransportConfig};
+pub use transport::TransportConfig;
 
 pub mod discovery;
 pub mod permissions;
@@ -161,7 +161,6 @@ impl RuntimeConfig {
         Self {
             transports: vec![TransportConfig::Tcp {
                 listen_addr: "0.0.0.0:7734".parse().unwrap(),
-                tls: TlsConfig::default(),
             }],
             // No discovery: the local network is the door's, opened on purpose.
             discovery: vec![],
@@ -211,7 +210,6 @@ impl RuntimeConfig {
         Self {
             transports: vec![TransportConfig::Tcp {
                 listen_addr: "0.0.0.0:7734".parse().unwrap(),
-                tls: TlsConfig::default(),
             }],
             // No discovery: the local network is the door's, opened on purpose.
             discovery: vec![],
@@ -278,7 +276,6 @@ mod tests {
         let config = RuntimeConfig {
             transports: vec![TransportConfig::Tcp {
                 listen_addr: "0.0.0.0:7734".parse().unwrap(),
-                tls: TlsConfig::default(),
             }],
             discovery: vec![DiscoveryMethod::Manual {
                 peers: vec!["192.168.1.10:7734".parse().unwrap()],
@@ -301,14 +298,6 @@ mod tests {
         assert_eq!(config.discovery.len(), 1);
         assert_eq!(config.stores.len(), 1);
         assert!(config.relay.is_none());
-    }
-
-    #[test]
-    fn test_tls_defaults_to_mutual() {
-        let tls = TlsConfig::default();
-        assert!(tls.require_client_cert);
-        assert!(tls.cert_path.is_none()); // Auto-generate
-        assert!(tls.key_path.is_none());
     }
 
     #[test]
@@ -353,17 +342,12 @@ mod tests {
             transports: vec![
                 TransportConfig::Tcp {
                     listen_addr: "0.0.0.0:7734".parse().unwrap(),
-                    tls: TlsConfig::default(),
                 },
                 TransportConfig::Quic {
                     listen_addr: "0.0.0.0:7735".parse().unwrap(),
-                    ephemeral: true,
-                    cert_key_id: None,
                 },
                 TransportConfig::WebSocket {
                     listen_addr: Some("0.0.0.0:8080".parse().unwrap()),
-                    endpoint: None,
-                    auth: None,
                 },
             ],
             discovery: vec![

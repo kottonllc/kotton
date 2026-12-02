@@ -64,7 +64,6 @@ semver = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
-url = "2.5"
 hex = "0.4"
 
 # Identity-drift warnings when the crypto library tag changes.

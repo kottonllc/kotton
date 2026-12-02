@@ -19,12 +19,9 @@ async fn test_runtime_multiple_transports() -> anyhow::Result<()> {
     config.transports = vec![
         TransportConfig::Tcp {
             listen_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-            tls: Default::default(),
         },
         TransportConfig::Quic {
             listen_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-            ephemeral: true,
-            cert_key_id: None,
         },
     ];
 
@@ -52,14 +49,10 @@ async fn test_runtime_multiple_transports() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_runtime_websocket_transport() -> anyhow::Result<()> {
-    use url::Url;
-
     // Configure runtime with WebSocket transport only
     let mut config = RuntimeConfig::relay_only();
     config.transports = vec![TransportConfig::WebSocket {
         listen_addr: Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)),
-        endpoint: Some(Url::parse("ws://localhost:8080")?),
-        auth: None,
     }];
 
     // Create and start runtime

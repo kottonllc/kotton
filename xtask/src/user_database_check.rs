@@ -87,12 +87,6 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
          seals the device's copy under it; the request is not one a remote caller can send",
     ),
     (
-        "core/device/src/config/transport.rs",
-        "HttpAuth",
-        "password",
-        "a field nothing reads: no transport or discovery code reads `auth`",
-    ),
-    (
         "core/sys/src/net/address.rs",
         "HttpAuth",
         "password",

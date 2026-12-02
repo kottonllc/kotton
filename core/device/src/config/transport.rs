@@ -9,85 +9,37 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use url::Url;
 
 /// Transport configuration - each variant corresponds to a specific Transport implementation
 ///
-/// Separates transport configuration from discovery configuration.
+/// Separates transport configuration from discovery configuration. Every field
+/// is read by `network::transport::instantiate_transport`, the path that builds
+/// the transport.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TransportConfig {
-    /// TCP transport with TLS
-    Tcp {
-        listen_addr: SocketAddr,
-        tls: TlsConfig,
-    },
+    /// TCP transport
+    Tcp { listen_addr: SocketAddr },
 
     /// QUIC transport (UDP-based, multiplexed, built-in TLS 1.3)
-    Quic {
-        listen_addr: SocketAddr,
-        /// Use ephemeral self-signed certs (true) or load from secrets store (false)
-        ephemeral: bool,
-        /// Key ID in secrets store (only used if ephemeral = false)
-        cert_key_id: Option<String>,
-    },
+    Quic { listen_addr: SocketAddr },
 
     /// WebSocket transport (HTTP/HTTPS upgrade)
     WebSocket {
         /// Listen address for server mode (None = client-only)
         listen_addr: Option<SocketAddr>,
-        /// Endpoint URL for client mode
-        endpoint: Option<Url>,
-        /// HTTP authentication
-        auth: Option<HttpAuth>,
     },
-}
-
-/// TLS configuration for mutual authentication
-///
-/// Both client and server present certificates to establish identity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TlsConfig {
-    /// Path to certificate file (None = auto-generate self-signed)
-    pub cert_path: Option<PathBuf>,
-
-    /// Path to private key file (None = auto-generate)
-    pub key_path: Option<PathBuf>,
-
-    /// Require client certificate for mutual TLS (default: true)
-    #[serde(default = "default_require_client_cert")]
-    pub require_client_cert: bool,
-}
-
-fn default_require_client_cert() -> bool {
-    true
-}
-
-impl Default for TlsConfig {
-    fn default() -> Self {
-        Self {
-            cert_path: None, // Auto-generate
-            key_path: None,  // Auto-generate
-            require_client_cert: true,
-        }
-    }
-}
-
-/// HTTP authentication for WebSocket
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum HttpAuth {
-    /// Bearer token authentication
-    Bearer { token: String },
-    /// Basic authentication (username + password)
-    Basic { username: String, password: String },
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpAuth, TlsConfig, TransportConfig};
-    use serde::de::{self, DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
+    use super::TransportConfig;
+    use crate::config::DiscoveryMethod;
+    use serde::de::{
+        self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    };
     use serde::Deserialize;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// The end of one read: what serde was told has been recorded, and nothing is built.
     #[derive(Debug)]
@@ -107,23 +59,54 @@ mod tests {
         }
     }
 
-    /// A deserializer that builds nothing and records the names a derived
-    /// `Deserialize` hands it: an enum's variants, the variant it is asked for,
-    /// and that variant's (or a struct's) fields. The lists are the ones serde
-    /// derives from the type itself, so a variant or field added to the type is
-    /// in them without this case changing.
+    /// A deserializer that builds nothing and walks one path through the names a
+    /// derived `Deserialize` hands it. Each step of `path` picks a variant of an enum
+    /// or a field of a struct (or of a struct variant), and the walk goes on into the
+    /// type that variant or field is built from; `Option`, a sequence's element and a
+    /// newtype are passed through. Where the path ends, the names serde lists there
+    /// (an enum's variants, a struct's fields) are recorded. The lists are the ones
+    /// serde derives from each type, so a variant, a field or a type a field is built
+    /// from, added anywhere under the root, is in them without this case changing.
     struct Reader<'a> {
-        /// The variant to ask for, by its place in the enum's list.
-        pick: usize,
-        /// The enum's variant names, once read.
-        variants: &'a RefCell<&'static [&'static str]>,
-        /// The names read: a variant's, then its fields; or a struct's fields.
-        names: &'a RefCell<Vec<&'static str>>,
+        path: &'a [usize],
+        /// How many steps of `path` have been taken.
+        at: Cell<usize>,
+        /// The names listed where the path ends; empty at a value with none.
+        seen: RefCell<Vec<&'static str>>,
+    }
+
+    impl Reader<'_> {
+        /// The next step, or `None` where the path ends.
+        fn step(&self) -> Option<usize> {
+            let at = self.at.get();
+            let next = self.path.get(at).copied();
+            self.at.set(at + 1);
+            next
+        }
+
+        /// The path ends here, at a node listing `names`.
+        fn end(&self, names: &'static [&'static str]) -> Read {
+            self.seen.borrow_mut().extend_from_slice(names);
+            Read
+        }
+
+        /// Into the one name `pick` chose of `names`: a struct's field, as a map of one entry.
+        fn field<'de, V: Visitor<'de>>(
+            &self,
+            names: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Read> {
+            match self.step() {
+                None => Err(self.end(names)),
+                Some(pick) => visitor.visit_map(OneField { reader: self, name: Some(names[pick]) }),
+            }
+        }
     }
 
     impl<'de> de::Deserializer<'de> for &Reader<'_> {
         type Error = Read;
 
+        /// A value serde lists no names for: the path ends at it.
         fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Read> {
             Err(Read)
         }
@@ -132,10 +115,9 @@ mod tests {
             self,
             _: &'static str,
             fields: &'static [&'static str],
-            _: V,
+            visitor: V,
         ) -> Result<V::Value, Read> {
-            self.names.borrow_mut().extend_from_slice(fields);
-            Err(Read)
+            self.field(fields, visitor)
         }
 
         fn deserialize_enum<V: Visitor<'de>>(
@@ -144,29 +126,50 @@ mod tests {
             variants: &'static [&'static str],
             visitor: V,
         ) -> Result<V::Value, Read> {
-            *self.variants.borrow_mut() = variants;
-            if self.pick >= variants.len() {
-                return Err(Read);
+            match self.step() {
+                None => Err(self.end(variants)),
+                Some(pick) => visitor.visit_enum(OneVariant { reader: self, name: variants[pick] }),
             }
-            visitor.visit_enum(self)
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Read> {
+            visitor.visit_some(self)
+        }
+
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Read> {
+            visitor.visit_seq(OneElement { reader: self, given: false })
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Read> {
+            visitor.visit_newtype_struct(self)
         }
 
         serde::forward_to_deserialize_any! {
             bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map identifier ignored_any
+            bytes byte_buf unit unit_struct tuple tuple_struct map identifier ignored_any
         }
     }
 
-    impl<'de> EnumAccess<'de> for &Reader<'_> {
-        type Error = Read;
-        type Variant = Self;
+    /// One variant of an enum, by name.
+    struct OneVariant<'r, 'a> {
+        reader: &'r Reader<'a>,
+        name: &'static str,
+    }
 
-        fn variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<(S::Value, Self), Read> {
-            let name = self.variants.borrow()[self.pick];
-            self.names.borrow_mut().push(name);
-            let named: de::value::StrDeserializer<'_, Read> = name.into_deserializer();
-            Ok((seed.deserialize(named)?, self))
+    impl<'de, 'r, 'a> EnumAccess<'de> for OneVariant<'r, 'a> {
+        type Error = Read;
+        type Variant = &'r Reader<'a>;
+
+        fn variant_seed<S: DeserializeSeed<'de>>(
+            self,
+            seed: S,
+        ) -> Result<(S::Value, &'r Reader<'a>), Read> {
+            let named: de::value::StrDeserializer<'_, Read> = self.name.into_deserializer();
+            Ok((seed.deserialize(named)?, self.reader))
         }
     }
 
@@ -177,8 +180,8 @@ mod tests {
             Err(Read)
         }
 
-        fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, _: S) -> Result<S::Value, Read> {
-            Err(Read)
+        fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Read> {
+            seed.deserialize(self)
         }
 
         fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, Read> {
@@ -188,29 +191,69 @@ mod tests {
         fn struct_variant<V: Visitor<'de>>(
             self,
             fields: &'static [&'static str],
-            _: V,
+            visitor: V,
         ) -> Result<V::Value, Read> {
-            self.names.borrow_mut().extend_from_slice(fields);
-            Err(Read)
+            self.field(fields, visitor)
         }
     }
 
-    /// Every name a type's derived `Deserialize` carries: for an enum, each variant's
-    /// name with its fields; for a struct, its fields.
-    fn names_of<T: for<'de> Deserialize<'de>>() -> Vec<Vec<&'static str>> {
-        let variants = RefCell::new(&[][..]);
-        let mut read = Vec::new();
-        for pick in 0.. {
-            let names = RefCell::new(Vec::new());
-            let reader = Reader { pick, variants: &variants, names: &names };
-            let _ = T::deserialize(&reader);
-            let names = names.into_inner();
-            if names.is_empty() {
-                break;
+    /// One field of a struct, by name, whose value is read on along the path.
+    struct OneField<'r, 'a> {
+        reader: &'r Reader<'a>,
+        name: Option<&'static str>,
+    }
+
+    impl<'de> MapAccess<'de> for OneField<'_, '_> {
+        type Error = Read;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Read> {
+            match self.name.take() {
+                None => Ok(None),
+                Some(name) => {
+                    let named: de::value::StrDeserializer<'_, Read> = name.into_deserializer();
+                    seed.deserialize(named).map(Some)
+                }
             }
-            read.push(names);
-            if variants.borrow().is_empty() {
-                break; // a struct: one read is all of it
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Read> {
+            seed.deserialize(self.reader)
+        }
+    }
+
+    /// A sequence's one element, read on along the path.
+    struct OneElement<'r, 'a> {
+        reader: &'r Reader<'a>,
+        given: bool,
+    }
+
+    impl<'de> SeqAccess<'de> for OneElement<'_, '_> {
+        type Error = Read;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Read> {
+            if std::mem::replace(&mut self.given, true) {
+                return Ok(None);
+            }
+            seed.deserialize(self.reader).map(Some)
+        }
+    }
+
+    /// Every name under `T`'s derived `Deserialize`, each with the names on the way to
+    /// it: `T`'s variants or fields, and those of every type they are built from.
+    fn names_under<T: for<'de> Deserialize<'de>>() -> Vec<(Vec<&'static str>, &'static str)> {
+        let mut read = Vec::new();
+        let mut paths: Vec<(Vec<usize>, Vec<&'static str>)> = vec![(Vec::new(), Vec::new())];
+        while let Some((path, way)) = paths.pop() {
+            assert!(path.len() < 32, "the walk under {way:?} does not end");
+            let reader = Reader { path: &path, at: Cell::new(0), seen: RefCell::new(Vec::new()) };
+            let _ = T::deserialize(&reader);
+            for (pick, name) in reader.seen.into_inner().into_iter().enumerate() {
+                read.push((way.clone(), name));
+                let mut deeper = path.clone();
+                deeper.push(pick);
+                let mut further = way.clone();
+                further.push(name);
+                paths.push((deeper, further));
             }
         }
         read
@@ -235,30 +278,32 @@ mod tests {
         words
     }
 
-    /// No transport configuration names a STUN or TURN server: the path such a
-    /// server would serve is not one this device makes, so a setting for one
-    /// would be read by nothing. Read from the variant and field lists serde
-    /// derives from `TransportConfig` and the types its variants are built from.
+    /// No transport or discovery configuration names a STUN or TURN server: the path
+    /// such a server would serve is not one this device makes, so a setting for one
+    /// would be read by nothing. Read from the variant and field lists serde derives
+    /// from `TransportConfig` and `DiscoveryMethod` and from every type under them.
     #[test]
     fn no_transport_config_names_a_stun_or_turn_server() {
-        let transport = names_of::<TransportConfig>();
-        let read: Vec<&'static str> = transport.iter().map(|names| names[0]).collect();
-        assert!(
-            read.contains(&"Tcp") && read.contains(&"Quic"),
-            "the reader must see the variants the type has; it saw {read:?}"
-        );
+        let transport = names_under::<TransportConfig>();
+        let discovery = names_under::<DiscoveryMethod>();
+        for (seen, want) in [
+            (&transport, ["Tcp", "Quic", "listen_addr"].as_slice()),
+            (&discovery, ["Manual", "peers"].as_slice()),
+        ] {
+            for want in want {
+                assert!(
+                    seen.iter().any(|(_, name)| name == want),
+                    "the reader must see the names the type has; it saw {seen:?}"
+                );
+            }
+        }
 
-        let mut every = transport;
-        every.extend(names_of::<TlsConfig>());
-        every.extend(names_of::<HttpAuth>());
-        for names in &every {
-            for name in names {
-                for word in words(name) {
-                    assert!(
-                        word != "stun" && word != "turn",
-                        "`{name}` (in {names:?}) names a STUN or TURN server, which no path reads"
-                    );
-                }
+        for (way, name) in transport.iter().chain(&discovery) {
+            for word in words(name) {
+                assert!(
+                    word != "stun" && word != "turn",
+                    "`{name}` (under {way:?}) names a STUN or TURN server, which no path reads"
+                );
             }
         }
 
@@ -283,6 +328,24 @@ mod tests {
         ] {
             let err = serde_json::from_value::<TransportConfig>(old)
                 .expect_err("a transport that is not built must not decode");
+            assert!(
+                err.to_string().contains(&format!("unknown variant `{name}`")),
+                "`{name}` must be refused by name, got: {err}"
+            );
+        }
+
+        // Nor is a discovery method no path builds: its name is refused the same way.
+        for (name, old) in [
+            ("MDns", serde_json::json!({ "MDns": {} })),
+            ("Dht", serde_json::json!({ "Dht": { "bootstrap_nodes": [] } })),
+            ("BluetoothScan", serde_json::json!({ "BluetoothScan": { "scan_duration_secs": 5 } })),
+            (
+                "HttpRendezvous",
+                serde_json::json!({ "HttpRendezvous": { "server_url": "https://example.org", "auth": null } }),
+            ),
+        ] {
+            let err = serde_json::from_value::<DiscoveryMethod>(old)
+                .expect_err("a discovery method no path builds must not decode");
             assert!(
                 err.to_string().contains(&format!("unknown variant `{name}`")),
                 "`{name}` must be refused by name, got: {err}"

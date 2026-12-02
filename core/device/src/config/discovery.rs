@@ -5,9 +5,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use url::Url;
-
-use super::transport::HttpAuth;
 
 /// Discovery method configuration - separate from transport
 ///
@@ -19,30 +16,14 @@ use super::transport::HttpAuth;
 /// device was carried onto, which is a join key that composes into a location history.
 /// Nothing browsed through it; the runtime only counted it. The local network is reached
 /// through the door (`runtime::network::local_door`), which announces only while the
-/// person holds it open, under names that change with the day. A
-/// config file that still names `MDns` fails to parse rather than announcing.
+/// person holds it open, under names that change with the day. Nothing loads a
+/// `RuntimeConfig` from a file: a discovery method is named in code, and a
+/// serialized value that names `MDns` is refused by name when it is decoded.
+///
+/// Every field is read by `network::discovery::instantiate_discovery`, the path
+/// that builds the method.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscoveryMethod {
-    /// Distributed Hash Table - P2P discovery across internet
-    Dht {
-        /// Bootstrap nodes to connect to initially
-        bootstrap_nodes: Vec<SocketAddr>,
-    },
-
-    /// Bluetooth Low Energy scanning - mobile devices
-    BluetoothScan {
-        /// How long to scan for devices
-        scan_duration_secs: u64,
-    },
-
-    /// HTTP rendezvous server - centralized discovery
-    HttpRendezvous {
-        /// Server URL
-        server_url: Url,
-        /// Authentication
-        auth: Option<HttpAuth>,
-    },
-
     /// Manual discovery - explicit peer list
     Manual {
         /// Known peer addresses
