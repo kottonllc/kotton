@@ -26,15 +26,16 @@ impl Command for StatusCommand {
     }
 
     fn help_text(&self) -> &'static str {
-        "status — when this device last synced, what it keeps of each drive, and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
+        "status — when this device last synced, what it keeps of each drive, and the notices: a drive no device of yours keeps whole, this device short of room, and how many entries waiting to be sent it could not read\n\nUSAGE:\n  status"
     }
 }
 
 /// What `status` says, in order: first what the person must know of
 /// `personal` (kotton-protocol's storage model; kotton #124) — that it is not found, or found twice,
 /// or that no device keeps it whole, so losing the one vault it lives on loses
-/// it — then when this device last synced, what it keeps of each drive, and
-/// every other notice.
+/// it — then when this device last synced, what it keeps of each drive, how
+/// many entries waiting to be sent this device could not read (said only when
+/// some could not, and naming none), and every other notice.
 fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
     use kotton_wire::ipc::{PinNotice, FIRST_DRIVE_NAME};
     let first = |n: &PinNotice| match n {
@@ -71,9 +72,19 @@ fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
                 })
                 .collect(),
         });
+        if let Some(n) = status.outbox_skipped.filter(|n| *n > 0) {
+            out.push(Out::Note(outbox_skipped(n)));
+        }
         out.extend(super::pin::notices(&rest));
     }
     out
+}
+
+/// The line for `n` entries of the outbox this device could not read: how
+/// many, and what becomes of them.
+fn outbox_skipped(n: u64) -> String {
+    let (entries, they) = if n == 1 { ("entry", "it is kept, and not tried") } else { ("entries", "they are kept, and not tried") };
+    format!("{n} {entries} waiting to be sent could not be read on this device: {they}")
 }
 
 #[cfg(test)]
@@ -95,10 +106,51 @@ mod tests {
                 PinNotice::NoWholeDevice { drive: "photos".into() },
                 PinNotice::NoWholeDevice { drive: "personal".into() },
             ],
+            outbox_skipped: None,
         };
         let out = said(&status);
         assert!(matches!(&out[0], Out::Warn { what, .. } if what == "no device keeps 'personal' whole"), "{out:?}");
         assert!(matches!(&out[1], Out::Record(_)), "{out:?}");
         assert!(matches!(out.last(), Some(Out::Warn { what, .. }) if what == "no device keeps 'photos' whole"), "{out:?}");
+    }
+
+    /// **`status` says how many entries waiting to be sent did not read, and
+    /// only when some did not.** Two are said once, by their number, after the
+    /// readout and before the remaining notices, and nothing of any entry;
+    /// none, and a count not said, say no such line.
+    ///
+    /// Red when the line is missing, or said for none or for a count not said.
+    #[test]
+    fn status_says_how_many_entries_did_not_read_and_only_when_some_did_not() {
+        let status = |outbox_skipped| DeviceStatus {
+            last_sync_at: None,
+            default: PinValue::Whole,
+            drives: Vec::new(),
+            notices: vec![PinNotice::NoWholeDevice { drive: "photos".into() }],
+            outbox_skipped,
+        };
+        let line = |out: &[Out]| -> Vec<String> {
+            out.iter()
+                .filter_map(|o| match o {
+                    Out::Note(n) if n.contains("waiting to be sent") => Some(n.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let out = said(&status(Some(2)));
+        assert_eq!(
+            line(&out),
+            vec!["2 entries waiting to be sent could not be read on this device: they are kept, and not tried".to_string()],
+            "{out:?}"
+        );
+        let at = out.iter().position(|o| matches!(o, Out::Note(_))).unwrap();
+        assert!(matches!(out[at - 1], Out::Table { .. }), "the line follows the readout: {out:?}");
+        assert!(matches!(out[at + 1], Out::Warn { .. }), "the line comes before the remaining notices: {out:?}");
+        assert_eq!(line(&said(&status(Some(1)))), vec!["1 entry waiting to be sent could not be read on this device: it is kept, and not tried".to_string()]);
+        for none in [Some(0), None] {
+            let out = said(&status(none));
+            assert!(line(&out).is_empty(), "{none:?}: {out:?}");
+            assert_eq!(out.len(), 3, "{none:?} said more than the readout and the notice: {out:?}");
+        }
     }
 }

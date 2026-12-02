@@ -471,9 +471,11 @@ pub async fn take_ack(
     drop(held);
     // A share signed for was filed whole, so nothing of its stream is owed:
     // a range still waiting is taken out with it, each under its own lock.
-    // Read once per message signed for, not once per range. When it cannot
-    // be read, the ranges stay; each is signed for, and taken out, on its
-    // next try, as a range of a share already filed.
+    // Read once per message signed for, not once per range. When the outbox
+    // cannot be listed, the ranges stay; each is signed for, and taken out, on
+    // its next try, as a range of a share already filed. A range the listing
+    // could not read stays too, and has no next try: it is not tried and not
+    // taken out while it does not read.
     let entries = match host.outbox_entries(user_id).await {
         Ok(listing) => listing.entries,
         Err(e) => {
@@ -717,6 +719,24 @@ pub async fn attempt(
 /// orders. `carried_for` (kuserd's `vault_doors`) orders within each group too, by
 /// `handed_order`, because the vault it hands to takes the first that fits its room.
 ///
+/// How many entries of `user_id`'s outbox could not be read, as `status`
+/// says it; `None` when the outbox could not be listed, which is said in the
+/// log and not as none.
+///
+/// The count is the listing's, made as it reads and kept nowhere
+/// ([`OutboxListing`]): each call lists the outbox again. An entry counted here
+/// stays where it is: it is not tried ([`retry_due`]) and nothing takes it out
+/// while it does not read, since what takes an entry out is read from it.
+pub async fn skipped(host: &dyn MessageHost, user_id: &str) -> Option<u64> {
+    match host.outbox_entries(user_id).await {
+        Ok(listing) => Some(listing.skipped as u64),
+        Err(e) => {
+            tracing::info!(user_id, error = %e, "the outbox could not be read for status");
+            None
+        }
+    }
+}
+
 /// **A pass that skipped an entry tries no streamed manifest again.** Whether
 /// a share's ranges are all gone is read from the listing, and a range the
 /// listing could not read is not in it ([`OutboxListing::skipped`]); so in a
@@ -1058,7 +1078,8 @@ mod tests {
         entry_reads_locked: Mutex<Vec<bool>>,
         /// Entries the outbox holds that its listing cannot read, by id: left
         /// out of the listing and counted as skipped, as an entry that cannot
-        /// be opened is. Each is still asked after, and read, alone.
+        /// be opened is. Each is still asked after alone, and reading it alone
+        /// is an error, as the shelf's is for an entry it holds and cannot read.
         unreadable_in_listing: Mutex<Vec<String>>,
     }
 
@@ -1256,7 +1277,11 @@ mod tests {
         }
         async fn outbox_entry(&self, user_id: &str, id: &str) -> anyhow::Result<Option<OutboxEntry>> {
             self.entry_reads_locked.lock().unwrap().push(filing::outbox_entry_is_held(user_id, id));
-            Ok(self.outbox.lock().unwrap().iter().find(|e| e.id == id).cloned())
+            let held = self.outbox.lock().unwrap().iter().find(|e| e.id == id).cloned();
+            if held.is_some() && self.unreadable_in_listing.lock().unwrap().iter().any(|u| u == id) {
+                anyhow::bail!("an outbox entry could not be read");
+            }
+            Ok(held)
         }
         async fn keep_outbox_entry(&self, _: &str, entry: &OutboxEntry) -> anyhow::Result<()> {
             let mut outbox = self.outbox.lock().unwrap();
@@ -2954,6 +2979,80 @@ mod tests {
         assert!(alice.outbox.lock().unwrap().is_empty(), "the share was not signed for this pass");
         let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
         assert_eq!(words(&readings), vec![("1", "delivered")]);
+    }
+
+    /// **An entry the listing cannot read stays, is not tried, is not taken
+    /// out, and is counted.** Alice's share waits whole in her outbox while
+    /// Bob sleeps, and one of its ranges does not read: `status`'s count is
+    /// one. Bob wakes; a pass tries the manifest and the two ranges that read,
+    /// and not the one that does not, which stays. Bob signs for the manifest:
+    /// it is taken out, and the range that does not read is still held. A
+    /// signature of his for that range is an error, and keeps nothing signed
+    /// for under its id; a roster that no longer names him takes nothing out.
+    /// Bob's readings say the message is delivered and nothing of the range.
+    /// Once it reads again, the next pass tries it, its signature takes it
+    /// out, and the count is none. An outbox that cannot be listed has no
+    /// count: not said, not none.
+    ///
+    /// Red when an entry that does not read is tried, or taken out by a
+    /// manifest's signature, its own, or a roster, or left out of the count.
+    #[tokio::test]
+    async fn an_entry_that_does_not_read_stays_untried_and_is_counted() {
+        let (alice, bob) = (node("did:kel:alice", 1), node("did:kel:bob", 2));
+        pair(&alice, &bob);
+        bob.awake.store(false, Ordering::SeqCst);
+        alice_shares(&alice, "film.mov", &a_film(35), "Films/film.mov").await;
+        let held = alice.outbox.lock().unwrap().clone();
+        assert_eq!(held.len(), 4, "the manifest and its three ranges wait");
+        let manifest = held.iter().find(|e| e.part_of.is_none()).unwrap().id.clone();
+        let unread = held.iter().find(|e| e.part_of.is_some()).unwrap().id.clone();
+        alice.unreadable_in_listing.lock().unwrap().push(unread.clone());
+        assert_eq!(skipped(alice.as_ref(), "u").await, Some(1), "an entry that does not read was not counted");
+
+        // A pass tries every other entry, and not that one.
+        bob.awake.store(true, Ordering::SeqCst);
+        let before = alice.handed();
+        assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 3);
+        assert_eq!(alice.handed() - before, 3, "the manifest and the two ranges that read, each once");
+        assert!(alice.outbox.lock().unwrap().iter().any(|e| e.id == unread), "an entry that does not read was taken out by a pass");
+
+        // The manifest signed for: it goes, and the range that does not read stays.
+        let ack = bob.sign_delivery_ack(&manifest, bob.did, alice.did);
+        assert_eq!(take_ack(alice.as_ref(), "u", bob.did, &manifest, &ack).await, Ok(true));
+        let left: Vec<String> = alice.outbox.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(left, vec![unread.clone()], "the manifest's signature took out an entry that does not read");
+        assert!(alice.outbox_holds("u", &unread).await.unwrap());
+
+        // A signature for it is an error; nothing is kept signed for under its id.
+        let ack = bob.sign_delivery_ack(&unread, bob.did, alice.did);
+        assert!(take_ack(alice.as_ref(), "u", bob.did, &unread, &ack).await.is_err());
+        assert!(alice.outbox_holds("u", &unread).await.unwrap(), "its own signature took out an entry that does not read");
+        assert!(!alice.signed.lock().unwrap().iter().any(|s| s.id == unread), "kept as signed for");
+
+        // A roster that names nobody takes out no copy it cannot read.
+        let channel = "did:kel:channel";
+        for e in alice.outbox.lock().unwrap().iter_mut() {
+            e.channel_did = Some(channel.into());
+        }
+        assert_eq!(drop_channel_copies(alice.as_ref(), "u", channel, &|_| false).await, 0);
+        assert!(alice.outbox_holds("u", &unread).await.unwrap(), "a roster took out an entry that does not read");
+        for e in alice.outbox.lock().unwrap().iter_mut() {
+            e.channel_did = None;
+        }
+
+        let readings = readings(alice.as_ref(), "u", bob.did).await.unwrap();
+        assert_eq!(words(&readings), vec![("1", "delivered")]);
+
+        // Once it reads again, it is tried and its signature takes it out.
+        alice.unreadable_in_listing.lock().unwrap().clear();
+        let before = alice.handed();
+        assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 1);
+        assert_eq!(alice.handed() - before, 1, "the entry that reads again was not tried");
+        assert!(alice.outbox.lock().unwrap().is_empty(), "the entry that reads again was not taken out by its signature");
+        assert_eq!(skipped(alice.as_ref(), "u").await, Some(0));
+
+        alice.fails_outbox_listing.store(true, Ordering::SeqCst);
+        assert_eq!(skipped(alice.as_ref(), "u").await, None, "an outbox that cannot be listed read as a count");
     }
 
     /// Every event logged while it is the default subscriber: its level, its

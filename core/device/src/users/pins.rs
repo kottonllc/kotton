@@ -686,7 +686,9 @@ impl Read {
     }
 
     /// `status`: what this device keeps of each drive, the devices that claim
-    /// each whole, and the notices, `personal`'s first ([`notices`]).
+    /// each whole, and the notices, `personal`'s first ([`notices`]). How many
+    /// outbox entries did not read is not said here: this crate does not read
+    /// the outbox, and the daemon that does fills it in.
     pub async fn status(&self, db: &Arc<SqlitePool>, user_id: &str, last_sync_at: Option<i64>) -> io::Result<DeviceStatus> {
         let readout = self.readout(db, user_id).await?;
         let recorded = kotton_peer::daemon::drives::kept(db, user_id).await?;
@@ -716,7 +718,7 @@ impl Read {
                 name,
             });
         }
-        Ok(DeviceStatus { last_sync_at, default: readout.default, drives, notices: readout.notices })
+        Ok(DeviceStatus { last_sync_at, default: readout.default, drives, notices: readout.notices, outbox_skipped: None })
     }
 }
 

@@ -90,7 +90,7 @@ pub trait Outbox: MemberStore {
             .context("keep that a message was signed for")
     }
 
-    /// Every message of `user_id`'s signed for.
+    /// Every message `user_id` sent that was signed for.
     async fn all_signed_for(&self, user_id: &str) -> Result<Vec<SignedFor>> {
         Ok(read_all(self, user_id, SIGNED_FOR_PREFIX).await?.0)
     }
@@ -289,15 +289,16 @@ mod tests {
         assert_eq!(listing.entries, vec![entry(held)], "the entry that reads is listed");
         assert_eq!(listing.skipped, 2, "an entry that could not be read was not counted");
 
+        let line = "an outbox object could not be read; it is skipped";
         let said: Vec<_> = logged
             .0
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, f)| f.get("message").is_some_and(|m| m == "an outbox object could not be read; it is skipped"))
+            .filter(|(_, f)| f.get("message").is_some_and(|m| m == line))
             .cloned()
             .collect();
-        assert_eq!(said.len(), 2, "each skipped entry is said once: {said:?}");
+        assert_eq!(said.len(), 2, "each skipped entry is said once, as \"{line}\": {said:?}");
         for (level, fields) in &said {
             assert_eq!(*level, tracing::Level::WARN);
             assert_eq!(
