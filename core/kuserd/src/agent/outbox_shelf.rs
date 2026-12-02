@@ -19,7 +19,7 @@
 //! them on, reached through [`kotton_msg::daemon::messages::MessageHost`].
 
 use anyhow::{Context, Result};
-use kotton_msg::daemon::outbox::{OutboxEntry, SignedFor};
+use kotton_msg::daemon::outbox::{OutboxEntry, OutboxListing, SignedFor};
 use kotton_peer::membership::MemberStore;
 
 /// Where messages waiting to be signed for are kept, one object each.
@@ -43,11 +43,13 @@ pub trait Outbox: MemberStore {
             .context("keep an outbox entry")
     }
 
-    /// Every entry waiting. A listing that cannot be taken is an error, never
-    /// an empty outbox — read as empty, nothing would be retried and nothing
-    /// would say so. One unreadable entry among many is skipped.
-    async fn outbox_entries(&self) -> Result<Vec<OutboxEntry>> {
-        read_all(self, OUTBOX_PREFIX).await
+    /// Every entry waiting in `user_id`'s outbox. A listing that cannot be
+    /// taken is an error, never an empty outbox — read as empty, nothing would
+    /// be retried and nothing would say so. One unreadable entry among many is
+    /// skipped, said at warn, and counted ([`OutboxListing::skipped`]).
+    async fn outbox_entries(&self, user_id: &str) -> Result<OutboxListing> {
+        let (entries, skipped) = read_all(self, user_id, OUTBOX_PREFIX).await?;
+        Ok(OutboxListing { entries, skipped })
     }
 
     /// Whether the outbox holds the entry `id`, asked without reading it or
@@ -88,28 +90,43 @@ pub trait Outbox: MemberStore {
             .context("keep that a message was signed for")
     }
 
-    /// Every message signed for.
-    async fn all_signed_for(&self) -> Result<Vec<SignedFor>> {
-        read_all(self, SIGNED_FOR_PREFIX).await
+    /// Every message of `user_id`'s signed for.
+    async fn all_signed_for(&self, user_id: &str) -> Result<Vec<SignedFor>> {
+        Ok(read_all(self, user_id, SIGNED_FOR_PREFIX).await?.0)
     }
 }
 
 #[async_trait::async_trait]
 impl<T: MemberStore + ?Sized> Outbox for T {}
 
+/// Every object under `prefix` that can be read, and how many could not.
+///
+/// **The line said for one that cannot names the person and the error, and no
+/// object**: its path carries the entry's id. The error is said by its own
+/// words alone, which name nothing of the object: what the store or the
+/// decoder said beneath them, the path among it, stays under that context.
 async fn read_all<S: MemberStore + ?Sized, T: serde::de::DeserializeOwned>(
     store: &S,
+    user_id: &str,
     prefix: &str,
-) -> Result<Vec<T>> {
+) -> Result<(Vec<T>, usize)> {
     let keys = store.member_list(prefix).await.context("list the outbox — this node may be locked")?;
     let mut out = Vec::new();
+    let mut skipped = 0;
     for key in keys.into_iter().filter(|k| !k.ends_with('/')) {
-        match store.member_read(&key).await.map(|b| serde_json::from_slice::<T>(&b)) {
-            Ok(Ok(v)) => out.push(v),
-            _ => tracing::warn!(%key, "an outbox object could not be read; it is skipped"),
+        let read = match store.member_read(&key).await.context("an outbox object could not be read") {
+            Ok(bytes) => serde_json::from_slice::<T>(&bytes).context("an outbox object is not one this build reads"),
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                skipped += 1;
+                tracing::warn!(user_id, error = %e, "an outbox object could not be read; it is skipped");
+            }
         }
     }
-    Ok(out)
+    Ok((out, skipped))
 }
 
 #[cfg(test)]
@@ -155,13 +172,13 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let store = store(&temp);
         let id = "ab/c+d==";
-        assert!(store.outbox_entries().await.unwrap().is_empty());
+        assert!(store.outbox_entries("alice").await.unwrap().entries.is_empty());
         store.keep_outbox_entry(&entry(id)).await.unwrap();
         let mut again = entry(id);
         again.attempts = 3;
         again.carried = true;
         store.keep_outbox_entry(&again).await.unwrap();
-        assert_eq!(store.outbox_entries().await.unwrap(), vec![again.clone()]);
+        assert_eq!(store.outbox_entries("alice").await.unwrap(), OutboxListing { entries: vec![again.clone()], skipped: 0 });
         assert!(store.outbox_holds(id).await.unwrap());
         assert_eq!(store.outbox_entry(id).await.unwrap(), Some(again.clone()));
         assert!(!store.outbox_holds("not/held").await.unwrap());
@@ -170,17 +187,19 @@ mod tests {
         let signed = SignedFor { id: id.into(), to_did: "did:kel:bob".into(), record_id: "7".into() };
         store.keep_signed_for(&signed).await.unwrap();
         store.drop_outbox_entry(id).await.unwrap();
-        assert!(store.outbox_entries().await.unwrap().is_empty());
+        assert!(store.outbox_entries("alice").await.unwrap().entries.is_empty());
         assert!(!store.outbox_holds(id).await.unwrap());
         assert_eq!(store.outbox_entry(id).await.unwrap(), None);
-        assert_eq!(store.all_signed_for().await.unwrap(), vec![signed]);
+        assert_eq!(store.all_signed_for("alice").await.unwrap(), vec![signed]);
         assert!(store.list_members().await.unwrap().is_empty());
     }
 
     /// A store that keeps what it is told and lists it, and is not a
-    /// `UserStore`: it asks after one object by the trait's default.
+    /// `UserStore`: it asks after one object by the trait's default. A read of
+    /// a path in its second field fails, with an error naming the path, as a
+    /// store's own error does.
     #[derive(Default)]
-    struct Kept(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+    struct Kept(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
 
     #[async_trait::async_trait]
     impl MemberStore for Kept {
@@ -189,6 +208,9 @@ mod tests {
             Ok(())
         }
         async fn member_read(&self, path: &str) -> Result<Vec<u8>> {
+            if self.1.lock().unwrap().iter().any(|p| p == path) {
+                anyhow::bail!("Failed to read file '{path}'");
+            }
             self.0.lock().unwrap().get(path).cloned().ok_or_else(|| anyhow::anyhow!("nothing at {path}"))
         }
         async fn member_delete(&self, path: &str) -> Result<()> {
@@ -216,5 +238,79 @@ mod tests {
         store.drop_outbox_entry(id).await.unwrap();
         assert!(!store.outbox_holds(id).await.unwrap());
         assert_eq!(store.outbox_entry(id).await.unwrap(), None);
+    }
+
+    /// Each event logged on this thread while it is the default subscriber:
+    /// its level, and each field's name and debug text, `message` among them.
+    #[derive(Clone, Default)]
+    #[allow(clippy::type_complexity)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, std::collections::BTreeMap<String, String>)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Fields(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.insert(field.name().to_string(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(Default::default());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+        }
+    }
+
+    /// **The outbox's listing counts each entry it could not read, and the
+    /// line it says for one names the person and the error and nothing of the
+    /// entry.** Of three entries kept, one cannot be read from the store, whose
+    /// error names its path, and one is bytes no build reads: the listing holds
+    /// the third and counts two skipped, and each of the two is said at warn
+    /// with the fields `user_id` and `error` beside its message, none of whose
+    /// words carry either entry's id or the path it is kept under.
+    ///
+    /// Red at the count when the listing leaves an unreadable entry out
+    /// unsaid, and at the fields when the line names the entry's path.
+    #[tokio::test]
+    async fn the_listing_counts_what_it_could_not_read_and_its_warn_line_names_no_entry() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let store = Kept::default();
+        let (unread, undecoded, held) = ("ab/c+d==", "ef/g+h==", "ij/k+l==");
+        for id in [unread, held] {
+            store.keep_outbox_entry(&entry(id)).await.unwrap();
+        }
+        store.member_write(&format!("{OUTBOX_PREFIX}{}", segment(undecoded)), b"not an entry").await.unwrap();
+        store.1.lock().unwrap().push(format!("{OUTBOX_PREFIX}{}", segment(unread)));
+
+        let logged = Logged::default();
+        let listing = {
+            let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+            store.outbox_entries("alice").await.unwrap()
+        };
+        assert_eq!(listing.entries, vec![entry(held)], "the entry that reads is listed");
+        assert_eq!(listing.skipped, 2, "an entry that could not be read was not counted");
+
+        let said: Vec<_> = logged
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, f)| f.get("message").is_some_and(|m| m == "an outbox object could not be read; it is skipped"))
+            .cloned()
+            .collect();
+        assert_eq!(said.len(), 2, "each skipped entry is said once: {said:?}");
+        for (level, fields) in &said {
+            assert_eq!(*level, tracing::Level::WARN);
+            assert_eq!(
+                fields.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["error", "message", "user_id"],
+                "the line names nothing but the person and the error"
+            );
+            assert_eq!(fields["user_id"], "\"alice\"");
+            for id in [unread, undecoded] {
+                for word in [id.to_string(), segment(id), OUTBOX_PREFIX.to_string()] {
+                    assert!(!fields.values().any(|v| v.contains(&word)), "the line carries {word}: {fields:?}");
+                }
+            }
+        }
     }
 }

@@ -428,7 +428,7 @@ pub async fn carried_for(
 ) -> anyhow::Result<Vec<CarriedMessage>> {
     use crate::agent::outbox_shelf::Outbox as _;
     let mut out = Vec::new();
-    let mut entries = store.outbox_entries().await?;
+    let mut entries = store.outbox_entries(store.user_id()).await?.entries;
     handed_order(&mut entries);
     // A window is the pair's, not the message's: derived once per contact, so
     // a share of sixty-four ranges costs one week of doors here, not 65.
