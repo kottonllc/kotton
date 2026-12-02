@@ -3467,9 +3467,9 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
 /// set left unanswered is said again only after a read there.
 fn set_not_answered_within(name: &str) -> String {
     format!(
-        "the relay '{name}' gave no answer within {}s, so the set may have been kept there, or may yet be: \
-         nothing more is said to it as its operator until that set is answered or its wait has passed, and a set \
-         it did not answer is said again only after the rule is read there",
+        "the relay '{name}' gave no answer within {}s, so the set may have been kept there, or may yet be said: \
+         what this device says to it as its operator after that set waits until the set is answered or its wait \
+         has passed, and a set it did not answer is said again only after the rule is read there",
         WITHIN.as_secs()
     )
 }
@@ -6181,9 +6181,10 @@ mod tests {
     /// **A set with no answer within the bound is said as what is true of it
     /// either way.** The relay takes the set and its answer does not come
     /// within [`WITHIN`]: the verb says the set may have been kept or may yet
-    /// be, that nothing more is said to the relay as its operator until it is
-    /// answered or its wait has passed, and that a set it did not answer is
-    /// said again only after a read; it never says the set was kept.
+    /// be said, that what is said to the relay as its operator after that set
+    /// waits until it is answered or its wait has passed, and that a set it did
+    /// not answer is said again only after a read; it never says the set was
+    /// kept.
     #[tokio::test(start_paused = true)]
     async fn a_set_with_no_answer_within_the_bound_is_said_as_what_is_true_either_way() {
         let temp = tempfile::tempdir().unwrap();

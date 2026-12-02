@@ -245,6 +245,8 @@ mod tests {
         most: AtomicUsize,
         /// When it read each ask.
         at: Mutex<Vec<std::time::Instant>>,
+        /// When it wrote each second message, just before writing it.
+        second: Mutex<Vec<std::time::Instant>>,
     }
 
     /// A machine at one loopback address that answers as `how`, under the channel key `key`.
@@ -279,6 +281,7 @@ mod tests {
                     let Ok((mut rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, first[0], &body) else { return };
                     let now = h.open.fetch_add(1, SeqCst) + 1;
                     h.most.fetch_max(now, SeqCst);
+                    h.second.lock().unwrap().push(std::time::Instant::now());
                     let _ = s.write_all(&second).await;
                     let _ = s.flush().await;
                     let mut len = [0u8; 2];
@@ -378,11 +381,12 @@ mod tests {
         let held = relay.verifying_key().to_bytes();
         let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
         let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
-        let started = std::time::Instant::now();
         let got = say_as_operator(&silent, &held, &operator, &set).await;
         assert!(matches!(got, Err(RendezvousError::NoAnswer { set: true })), "{got:?}");
         assert!(got.unwrap_err().to_string().contains("the set may have been kept"));
-        assert!(started.elapsed() >= OPERATOR_ANSWER_WAIT, "said again before ten seconds: {:?}", started.elapsed());
+        // From when the relay wrote its second message: the device read it no sooner.
+        let written = heard.second.lock().unwrap()[0];
+        assert!(written.elapsed() >= OPERATOR_ANSWER_WAIT, "said again before ten seconds: {:?}", written.elapsed());
         assert_eq!(heard.asks.lock().unwrap().len(), 1);
 
         // The relay answers again, at the same key: the set is said after a read.
@@ -416,7 +420,6 @@ mod tests {
         let held = relay.verifying_key().to_bytes();
         let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
         let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
-        let started = std::time::Instant::now();
         let written = async {
             while heard.asks.lock().unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -431,11 +434,14 @@ mod tests {
         let got = say_as_operator(&url, &held, &operator, &set).await;
         assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
         assert_eq!(heard.asks.lock().unwrap().len(), 1, "the silent relay was said more");
+        // From when the silent relay wrote its second message: the device read it no sooner, so
+        // this holds however long the ask waited for its turn.
+        let second = heard.second.lock().unwrap()[0];
         let first = handed.at.lock().unwrap()[0];
         assert!(
-            first.duration_since(started) >= OPERATOR_ANSWER_WAIT,
+            first.duration_since(second) >= OPERATOR_ANSWER_WAIT,
             "said to the relay before ten seconds: {:?}",
-            first.duration_since(started)
+            first.duration_since(second)
         );
         let kinds: Vec<bool> = handed
             .asks

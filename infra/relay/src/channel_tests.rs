@@ -791,9 +791,11 @@ fn an_operators_ask_not_admitted_is_one_answer_and_the_first_two_one_work() {
 /// **An ask under the operator's own signature that is out of its one form is not admitted, and
 /// changes nothing.** A read whose first place holds a key, and a set whose rule's byte is none of
 /// the three, each signed by the operator over the channel's hash so that the signature holds: not
-/// admitted, and the rule and its counts read after them are the rule read before.
+/// admitted after one signature verified, so the refusal is the form's, and the rule and its counts
+/// read after them are the rule read before.
 #[test]
 fn an_ask_under_the_operators_signature_out_of_its_one_form_is_not_admitted_and_changes_nothing() {
+    use crate::auth::VERIFIED as CHECKED;
     use kotton_wire::relay::{OperatorAsk, OperatorSays, OPERATOR_READ};
     let op = crate::rule_tests::Operator::new();
     let (state, mut fresh_channel) = bare_state(&op);
@@ -816,7 +818,9 @@ fn an_ask_under_the_operators_signature_out_of_its_one_form_is_not_admitted_and_
     for (what, signed) in [("a read naming a key", read_naming_a_key), ("a rule byte of 4", rule_of_four)] {
         let (rc, hash) = fresh_channel();
         let ask = op.sign_as_written(&hash, &signed);
+        let checked = CHECKED.with(|n| n.get());
         assert_eq!(super::operator_at(&state, &rc, &ask), Answer::NotAdmitted, "{what}");
+        assert_eq!(CHECKED.with(|n| n.get()) - checked, 1, "{what}: one signature verified");
         assert_eq!(read(&mut fresh_channel), before, "{what}: the rule or its counts changed");
     }
 }
