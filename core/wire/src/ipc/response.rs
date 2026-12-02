@@ -540,12 +540,19 @@ pub enum UserResponse {
     /// answered at all when it was asked. `false` is a host that is gone, or
     /// one not reached within the bound — the key stays enrolled at it, if it
     /// runs, until it is revoked there. `true` is an instance that answered
-    /// and does not stand the key.
+    /// and does not stand the key. `not_admitted` is a relay that answered, in
+    /// a channel completed under its key, that it did not admit the operator's
+    /// ask: its own word, which says one of two things and not which (the key
+    /// is not one of its operators, or the relay is of a build before an
+    /// operator's ask, where the key may stay enrolled); `answered` is then
+    /// `false`. Read as `false` from an answer that does not say.
     OperatorForgotten {
         name: String,
         service: crate::ipc::vault_request::OperatedService,
         key: String,
         answered: bool,
+        #[serde(default)]
+        not_admitted: bool,
     },
     /// Answer to [`crate::UserRequest::OperatorEnrol`], and the door's one
     /// line: the credential kept,

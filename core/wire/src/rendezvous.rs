@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Wire types for `kotton-relay` that are not asks in its channel: the operator's two requests
-//! and their answers, the error body of the operator's route, a device's view of its relay, and
-//! what a node hands a paired asker for the relay it stands at.
+//! Wire types for `kotton-relay` that are not asks in its channel: the relay's rule, a device's
+//! view of its relay, and what a node hands a paired asker for the relay it stands at.
 //!
 //! A relay keeps no address for a label and answers none: there is no type here to publish an
-//! address or to look one up. Every ask a relay reads (to stand, to come, an open) is
-//! `crate::relay`'s, made inside the relay's channel.
+//! address or to look one up. Every ask a relay reads (to stand, to come, an open, to be
+//! carried, and what its operator says) is `crate::relay`'s, made inside the relay's channel.
 //!
 //! ## Layer note
 //!
@@ -13,12 +12,6 @@
 //! `05_runtime` or higher.
 
 use serde::{Deserialize, Serialize};
-
-/// Error body returned from the relay's operator route for every 4xx / 5xx answer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RendezvousErrorResponse {
-    pub error: String,
-}
 
 /// Summary of this device's current relay configuration and recent activity.
 ///
@@ -45,19 +38,13 @@ pub struct RendezvousStatusInfo {
 }
 
 // ---------------------------------------------------------------------------
-// The relay's one rule, and its operator's two requests
+// The relay's one rule
 // ---------------------------------------------------------------------------
 //
-// `TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`. A relay
-// holds one rule, and the rule is who may use it. It is checked at the upgrade —
-// before a reservation is held or a circuit opened — and it
-// is checked by *proof*, never by who you are: a device presents a MAC under an
-// admission key beside its handle's signature, and the relay learns only that the
-// caller is one of the set that holds the key. The handle still rotates and still
-// names nobody (RFC-0083 R4); the relay never holds an allowlist of keys.
-//
-// These types are pinned by `cargo xtask wire-check` (the relay operator channel,
-// `core/wire/relay-operator-surface.txt`).
+// A relay holds one rule, and the rule is who may use it. It is checked by *proof*, never by who
+// you are: a device presents a tag under an admission key, and the relay learns only that the
+// caller is one of the set that holds the key. What its operator says to it, to read the rule and
+// to set it, is an ask in the relay's channel (`crate::relay::OperatorAsk`), answered there.
 
 /// Who a relay admits. One of three, and a relay holds exactly one.
 ///
@@ -82,64 +69,6 @@ pub enum AdmissionRule {
     /// Every request with a valid handle signature. No tag is read, so the relay
     /// cannot tell one who stands from a stranger.
     Anyone,
-}
-
-/// What the relay's operator may say to it: read the rule, or set it.
-///
-/// Sent as the JSON body of `POST /operator`, under an `Authorization:
-/// KottonOperator key=<hex> ts=<unix> sig=<base64url>` header whose signature is
-/// over [`operator_signing_input`] of these exact body bytes. There is no third
-/// request: who the operators are is set at the relay's own terminal
-/// (`kotton-relay operator enrol|revoke`) and never over the wire, so no key on
-/// the wire can enrol a key or keep itself from being revoked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RelayOperatorRequest {
-    /// The rule and each key's epoch. Never the keys themselves.
-    ReadRule,
-    /// Set the rule, and rotate any of its three keys by naming a new one (32
-    /// bytes, base64url without padding): *mine*, *invited*, and `opens`, the
-    /// key that opens and nothing else. A rotated key's predecessor is still
-    /// accepted for one epoch — until the next rotation — so a device that has
-    /// not yet learned the new key is not refused in between.
-    SetRule {
-        rule: AdmissionRule,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mine: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        invited: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        opens: Option<String>,
-    },
-}
-
-/// The relay's answer to a [`RelayOperatorRequest`] it authenticated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RelayOperatorResponse {
-    /// The rule now held, and how many times each key has been rotated. A count
-    /// and not a key, so a read tells nobody anything they could admit with.
-    Rule {
-        rule: AdmissionRule,
-        mine_epoch: u64,
-        invited_epoch: u64,
-        /// How many times the key that opens has been set; 0 from a relay that
-        /// reads no such key.
-        #[serde(default)]
-        opens_epoch: u64,
-    },
-    /// The request was the operator's and could not be done; nothing changed.
-    Refused { reason: String },
-}
-
-/// The domain an operator's signature is made under, so it can never be read as
-/// anything else a Kotton key signs.
-pub const OPERATOR_SIG_DOMAIN: &str = "kotton-relay-operator-v1";
-
-/// The bytes an operator signs: the domain, the operator's key (hex), the
-/// timestamp, and the request body exactly as sent.
-pub fn operator_signing_input(key_hex: &str, ts: i64, body: &[u8]) -> Vec<u8> {
-    let mut out = format!("{OPERATOR_SIG_DOMAIN}\n{key_hex}\n{ts}\n").into_bytes();
-    out.extend_from_slice(body);
-    out
 }
 
 /// What a node hands a paired asker, beside the relay it reserves at
@@ -192,10 +121,9 @@ pub struct Stand {
 mod relay_rule_tests {
     use super::*;
 
-    /// The three rules and the two requests, byte for byte. A rename here is a
-    /// relay that no longer understands its operator's desktop.
+    /// The three rules, byte for byte, as the user channel and the relay's kept rule spell them.
     #[test]
-    fn the_rule_and_its_requests_have_a_fixed_shape_on_the_wire() {
+    fn the_rule_has_a_fixed_shape_in_json() {
         assert_eq!(
             serde_json::to_string(&AdmissionRule::OnlyMyDevices).unwrap(),
             "\"only_my_devices\""
@@ -205,51 +133,5 @@ mod relay_rule_tests {
             "\"people_i_invite\""
         );
         assert_eq!(serde_json::to_string(&AdmissionRule::Anyone).unwrap(), "\"anyone\"");
-        assert_eq!(
-            serde_json::to_string(&RelayOperatorRequest::ReadRule).unwrap(),
-            "\"ReadRule\""
-        );
-        assert_eq!(
-            serde_json::to_string(&RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::Anyone,
-                mine: None,
-                invited: None,
-                opens: None,
-            })
-            .unwrap(),
-            r#"{"SetRule":{"rule":"anyone"}}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&RelayOperatorRequest::SetRule {
-                rule: AdmissionRule::PeopleIInvite,
-                mine: Some("m".into()),
-                invited: Some("i".into()),
-                opens: Some("o".into()),
-            })
-            .unwrap(),
-            r#"{"SetRule":{"rule":"people_i_invite","mine":"m","invited":"i","opens":"o"}}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&RelayOperatorResponse::Rule {
-                rule: AdmissionRule::OnlyMyDevices,
-                mine_epoch: 1,
-                invited_epoch: 2,
-                opens_epoch: 3,
-            })
-            .unwrap(),
-            r#"{"Rule":{"rule":"only_my_devices","mine_epoch":1,"invited_epoch":2,"opens_epoch":3}}"#
-        );
-        // A relay that reads no key that opens answers with no count of it.
-        assert_eq!(
-            serde_json::from_str::<RelayOperatorResponse>(
-                r#"{"Rule":{"rule":"anyone","mine_epoch":0,"invited_epoch":0}}"#
-            )
-            .unwrap(),
-            RelayOperatorResponse::Rule { rule: AdmissionRule::Anyone, mine_epoch: 0, invited_epoch: 0, opens_epoch: 0 }
-        );
-        assert_eq!(
-            operator_signing_input("ab", 7, b"{}"),
-            b"kotton-relay-operator-v1\nab\n7\n{}".to_vec()
-        );
     }
 }

@@ -173,8 +173,8 @@ pub struct LineEnrolled {
     /// dialled, or when the dial failed in a way that does not say.
     pub reached: Option<bool>,
     /// Whether the instance there proved the line's key and answered as its
-    /// operator under the key this desktop minted for it — a relay at its
-    /// operator door, a vault to the operator's read: `None` when nothing was
+    /// operator under the key this desktop minted for it — a relay to an
+    /// operator's read in its channel, a vault to the operator's read: `None` when nothing was
     /// dialled, or it could not be told.
     pub matched: Option<bool>,
     pub came_to: LineCame,

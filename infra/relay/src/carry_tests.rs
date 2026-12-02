@@ -135,35 +135,25 @@ fn a_relay_carries_as_many_at_once_as_its_operator_set() {
     assert!(outward.place().is_some(), "a place given back is taken again");
 }
 
-/// **No ask and no operator's request names an address the relay carries to.** The operator's
-/// requests, in every form, carry no field but the rule and its keys; and a relay that answered
-/// each, and an ask to be carried naming an address, carries to what its configuration named and
-/// to nothing more.
+/// **No ask and no operator's ask names an address the relay carries to.** An operator's ask, in
+/// every form, carries no field but which it says, the rule and its keys; and a relay that answered
+/// a read and a set, and an ask to be carried naming an address, carries to what its configuration
+/// named and to nothing more.
 #[tokio::test]
 async fn no_ask_and_no_host_verb_names_an_address_the_relay_carries_to() {
-    use kotton_wire::rendezvous::{AdmissionRule, RelayOperatorRequest};
-    let requests = [
-        RelayOperatorRequest::ReadRule,
-        RelayOperatorRequest::SetRule { rule: AdmissionRule::PeopleIInvite, mine: None, invited: None, opens: None },
+    use kotton_wire::relay::{OperatorSays, KEY_PLACE_LEN, OPERATOR_SIGNED_LEN};
+    use kotton_wire::rendezvous::AdmissionRule;
+    // Kind, the operator's key, which, the rule's place and three keys' places: nothing else.
+    assert_eq!(OPERATOR_SIGNED_LEN, 1 + 32 + 1 + 1 + 3 * KEY_PLACE_LEN);
+    let says = [
+        OperatorSays::Read,
+        OperatorSays::Set { rule: AdmissionRule::PeopleIInvite, mine: None, invited: None, opens: None },
     ];
-    for request in &requests {
-        let json: serde_json::Value = serde_json::to_value(request).unwrap();
-        let fields: Vec<String> = match &json {
-            serde_json::Value::Object(outer) => outer
-                .values()
-                .flat_map(|inner| inner.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default())
-                .collect(),
-            _ => Vec::new(),
-        };
-        for field in fields {
-            assert!(["rule", "mine", "invited", "opens"].contains(&field.as_str()), "an operator's request names {field}");
-        }
-    }
     let named: SocketAddr = "127.0.0.1:7811".parse().unwrap();
     let (addr, state, op) = crate::channel::tests::serve_carrying(vec![named], 4).await;
-    for (n, request) in requests.iter().enumerate() {
-        let (status, _) = crate::rule_tests::operator_says(&addr, &op, request, crate::rule_tests::now() + n as i64).await;
-        assert_eq!(status, 200);
+    for said in &says {
+        let answer = crate::rule_tests::operator_says(&addr, &op, said).await;
+        assert!(matches!(answer, Some(kotton_wire::relay::Answer::Operator(_))), "{answer:?}");
     }
     let elsewhere: SocketAddr = "127.0.0.1:7812".parse().unwrap();
     let _ = crate::channel::tests::carry_to(&addr, &[elsewhere], None, None).await;

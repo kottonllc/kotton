@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The admission tag a device presents at a relay, and the operator's two
-//! requests to it
-//! (`TASK-a-device-presents-its-relays-admission-tag-and-the-reach-row-sets-the-rule`).
+//! The admission tag a device presents at a relay, and what a relay's operator says to it
+//! (kotton-protocol, "What an operator says to a relay is an ask, and the relay's answer is the
+//! channel's").
 //!
 //! **The tag** is HMAC-SHA256, under a relay's admission key, over what an ask
 //! in the relay's channel is made over ([`AdmissionKey::stand_tag`],
@@ -10,24 +10,32 @@
 //! relay reading two tags learns that both callers hold the key and nothing that
 //! joins the two: no tag is a durable name for anyone.
 //!
-//! **The operator's requests** go to `POST /operator`, signed by the relay's
-//! operator credential over [`operator_signing_input`] of the body's exact
-//! bytes. The key is the credential's own; this file holds it only for the
-//! length of a call. Before one is said, the relay is proved by its channel
-//! ([`crate::transport::relay_channel::prove`]): a machine at the address that
-//! completes no channel under the relay's key is said nothing, and the relay
-//! signs no answer (the default taken for where an operator's requests go).
+//! **What an operator says** ([`say_as_operator`]) is an ask in a channel this device makes to the
+//! relay it operates, under the key it holds for that relay and under no other, and the answer is
+//! that channel's one answer: the relay's own word, not admitted included. Its signature is over
+//! the channel's hash, so it carries no time, and nothing here keeps a time or a count for a
+//! relay. A channel carries one ask, so a read and a set are two channels.
+//!
+//! **One thing at a time.** A relay reads an ask within ten seconds of its second message or not
+//! at all, so this process says one thing at a time to the relays it operates, and nothing more
+//! until the answer has come or [`OPERATOR_ANSWER_WAIT`] has passed since it read that message.
+//! Where a set was said and no answer came, the set may have been kept: before a set is said to
+//! that relay again, the rule is read there first, in a channel of its own. Which relays a read is
+//! owed at is held in this process's memory only, by the relay's key, until that read is answered.
+//! The default taken where the page leaves it open: the one-at-a-time is this process's, across
+//! every relay it operates, rather than one for each relay, so it keeps no row for each relay
+//! spoken to.
+//!
+//! **No other route.** Not admitted, a relay that did not answer, and a machine that completed no
+//! channel under the key held are each said as they are, and the request is said by no other
+//! route, to that relay or to any.
 
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
-use kotton_wire::rendezvous::{
-    operator_signing_input, RelayOperatorRequest, RelayOperatorResponse,
-    RendezvousErrorResponse,
-};
+use kotton_wire::relay::{operator_signing_input, Answer, OperatorAnswer, OperatorAsk, OperatorSays};
 use sha2::Sha256;
 
 use super::error::RendezvousError;
@@ -103,184 +111,355 @@ impl AdmissionKey {
     }
 }
 
-/// The times operator requests from this process were signed at, kept for each relay by the
-/// relay's key: the key its channel completed under, which is the one the relay keeps beside the
-/// rule its guard reads. A relay refuses a set no newer than the last one it took (its guard
-/// against a repeated request, which is its own), and its clock counts whole seconds, so each
-/// request to a relay is signed at least one second after the one before it to that relay, and
-/// never earlier. A request to one relay moves no other relay's time: a relay takes a request
-/// within thirty seconds of its clock, and requests to many relays each stay at the clock.
-static SIGNED: std::sync::Mutex<Signed> = std::sync::Mutex::new(Signed::new());
+/// How long, from reading the relay's second message, a device waits for the answer to what it
+/// said as the relay's operator, and says nothing more to that relay as its operator: the relay
+/// reads an ask within ten seconds of that message or not at all.
+pub const OPERATOR_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The clock as the sequence reads it, and the last time signed for each relay that is still at
-/// or ahead of it.
-struct Signed {
-    /// The latest of the clock's readings: the sequence never reads a time earlier than one it
-    /// read before, so a clock set back does not undo what it kept.
-    seen: i64,
-    /// The last time signed for each relay, by its key, one entry each. A relay's time is let go
-    /// once the clock has passed it, since the next request to that relay is then signed at the
-    /// clock either way. Entries are let go only inside [`Signed::next`], so the map holds the
-    /// relays signed for at or ahead of the clock as of the last call: a process that goes quiet
-    /// keeps the entries of its last second of requests, in memory, until its next operator
-    /// request.
-    last: BTreeMap<[u8; 32], i64>,
-}
+/// The relays, by their key, a set went unanswered at: a read is said there before the next set.
+/// Held behind the one lock this process says anything to a relay as its operator under.
+static SPEAKING: tokio::sync::Mutex<BTreeSet<[u8; 32]>> = tokio::sync::Mutex::const_new(BTreeSet::new());
 
-impl Signed {
-    const fn new() -> Self {
-        Self { seen: 0, last: BTreeMap::new() }
-    }
-
-    /// The time to sign the next request to the relay whose channel proved `proved` at, when the
-    /// clock reads `clock`.
-    fn next(&mut self, proved: &[u8; 32], clock: i64) -> i64 {
-        self.seen = self.seen.max(clock);
-        let now = self.seen;
-        self.last.retain(|_, t| *t >= now);
-        let ts = self.last.get(proved).map_or(now, |t| now.max(t + 1));
-        self.last.insert(*proved, ts);
-        ts
-    }
-}
-
-/// The time to sign the next operator request at, to the relay whose channel completed under
-/// `proved` (the key it delivered, Montgomery form).
-fn next_ts(proved: &[u8; 32]) -> Result<i64, RendezvousError> {
-    let clock = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .map_err(|e| RendezvousError::Clock(e.to_string()))?;
-    Ok(SIGNED.lock().unwrap_or_else(|p| p.into_inner()).next(proved, clock))
-}
-
-/// Say `request` to the relay at `relay_url` as its operator `key`, and read
-/// its answer, once the relay is proved by its channel: under `relay`, the
-/// relay's key the operator's credential holds, or, where it holds none, by
-/// whatever completes a channel there. Either way the key the channel delivered is
-/// the entry this request's time is kept under, in this process's memory only, and
-/// let go once the clock has passed it. A machine that completes no channel, or one under another key, is
-/// [`RendezvousError::NotTheRelay`], and nothing is said to it. A relay that
-/// refuses the key, or does not answer, is an error; a request it read and
-/// could not do is its `Refused` answer.
+/// Say `says` to the relay at `relay_url` as its operator `key`, in a channel completed under
+/// `relay`, the relay's key (Ed25519) the operator's credential holds, and read the channel's one
+/// answer. A machine that completes no channel under that key is [`RendezvousError::NotTheRelay`],
+/// and nothing is said to it. Not admitted is [`RendezvousError::NotAdmitted`], the relay's own
+/// word; a channel that ends with no answer is [`RendezvousError::NoAnswer`], returned once
+/// [`OPERATOR_ANSWER_WAIT`] has passed since the second message was read. One thing at a time, and
+/// a set where one went unanswered is said after a read there.
+///
+/// The lock, the ask and its wait run in a task of their own, which the caller awaits and cannot
+/// end: a caller that stops waiting leaves the ask to finish, so nothing more is said to that relay
+/// as its operator until its answer has come or its wait has passed, and a set it left unanswered
+/// is still owed a read.
 pub async fn say_as_operator(
     relay_url: &str,
-    relay: Option<&[u8; 32]>,
+    relay: &[u8; 32],
     key: &SigningKey,
-    request: &RelayOperatorRequest,
-) -> Result<RelayOperatorResponse, RendezvousError> {
-    // The relay first, by its channel: under `relay` where the credential holds its key, and
-    // otherwise whatever completes one. The key it delivered is the entry this request's time is
-    // kept under, in this process's memory only, and let go once the clock has passed it.
-    let proved = crate::transport::relay_channel::prove(relay_url, relay)
-        .await
-        .map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
-    let body = serde_json::to_vec(request).expect("an operator request serialises");
-    let key_hex = hex::encode(key.verifying_key().to_bytes());
-    let ts = next_ts(proved.as_bytes())?;
-    let sig = URL_SAFE_NO_PAD.encode(key.sign(&operator_signing_input(&key_hex, ts, &body)).to_bytes());
-    let resp = reqwest::Client::new()
-        .post(format!("{}/operator", relay_url.trim_end_matches('/')))
-        .header("Authorization", format!("KottonOperator key={key_hex} ts={ts} sig={sig}"))
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let err: RendezvousErrorResponse = resp.json().await.unwrap_or(RendezvousErrorResponse {
-            error: "(no body)".to_owned(),
-        });
-        return Err(RendezvousError::HttpError {
-            status: status.as_u16(),
-            body: err.error,
-        });
+    says: &OperatorSays,
+) -> Result<OperatorAnswer, RendezvousError> {
+    let set = matches!(says, OperatorSays::Set { .. });
+    let (relay_url, relay, key, says) = (relay_url.to_string(), *relay, key.clone(), says.clone());
+    match tokio::spawn(async move { speak(&relay_url, &relay, &key, &says).await }).await {
+        Ok(said) => said,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime ended the task: whether the ask was said is not known.
+        Err(_) => Err(RendezvousError::NoAnswer { set }),
     }
-    Ok(resp.json().await?)
+}
+
+/// [`say_as_operator`]'s own work, under the one lock, in the task it spawned.
+async fn speak(
+    relay_url: &str,
+    relay: &[u8; 32],
+    key: &SigningKey,
+    says: &OperatorSays,
+) -> Result<OperatorAnswer, RendezvousError> {
+    let mut owed = SPEAKING.lock().await;
+    if matches!(says, OperatorSays::Set { .. }) && owed.contains(relay) {
+        match ask_once(relay_url, relay, key, &OperatorSays::Read).await? {
+            OperatorAnswer::Rule(_) => {
+                owed.remove(relay);
+            }
+            // A read answered as a set is answered is no answer to a read.
+            _ => return Err(RendezvousError::NoAnswer { set: false }),
+        }
+    }
+    let said = ask_once(relay_url, relay, key, says).await;
+    match &said {
+        Err(RendezvousError::NoAnswer { set: true }) => {
+            owed.insert(*relay);
+        }
+        Ok(OperatorAnswer::Rule(_)) => {
+            owed.remove(relay);
+        }
+        _ => {}
+    }
+    said
+}
+
+/// One channel, one ask, one answer.
+async fn ask_once(
+    relay_url: &str,
+    relay: &[u8; 32],
+    key: &SigningKey,
+    says: &OperatorSays,
+) -> Result<OperatorAnswer, RendezvousError> {
+    use crate::transport::relay_channel;
+    let set = matches!(says, OperatorSays::Set { .. });
+    let held = relay_channel::held_key(relay).map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
+    let ws_base = crate::transport::relayed::ws_base_of(relay_url.trim());
+    let mut opened = tokio::time::timeout(relay_channel::PROVE_WAIT, relay_channel::open(&ws_base, Some(&held)))
+        .await
+        .map_err(|_| RendezvousError::NotTheRelay("no channel completed in time".into()))?
+        .map_err(|e| RendezvousError::NotTheRelay(e.to_string()))?;
+    // The second message is read: the relay reads an ask within ten seconds of it or not at all.
+    let read_at = tokio::time::Instant::now();
+    let by = read_at + OPERATOR_ANSWER_WAIT;
+    let operator = key.verifying_key().to_bytes();
+    let signed = OperatorAsk::signed_part(&operator, says);
+    let ask = OperatorAsk {
+        key: operator,
+        says: says.clone(),
+        signature: key.sign(&operator_signing_input(opened.hash(), &signed)).to_bytes(),
+    }
+    .encode();
+    match opened.ask_by(&ask, by).await {
+        Ok(Answer::Operator(answer)) => Ok(answer),
+        Ok(Answer::NotAdmitted) => Err(RendezvousError::NotAdmitted),
+        // Any other answer, or none: nothing more is said to that relay until its wait has passed.
+        _ => {
+            tokio::time::sleep_until(by).await;
+            Err(RendezvousError::NoAnswer { set })
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    /// A machine at one loopback address: it answers `POST /operator` with a rule, counting each
-    /// request it was said, and answers the relay's channel on its route under `channel`, or
-    /// completes none where that is `None`: it takes the connection and closes it.
-    async fn machine(channel: Option<x25519_dalek::StaticSecret>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    /// Held for its whole run by every case here that says something as an operator, so that no
+    /// other case's turn under the process-wide lock stands in for a wait a case holds the device
+    /// to.
+    static ONE_CASE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// How a machine at a loopback address answers.
+    #[derive(Clone, Copy)]
+    enum Machine {
+        /// It takes the connection and closes it: no channel.
+        NoChannel,
+        /// It completes the relay's channel under its key and answers the one ask with this.
+        Answers(fn(&[u8]) -> Answer),
+        /// It completes the channel, reads the ask, and closes without an answer.
+        Silent,
+    }
+
+    /// What a machine was handed.
+    #[derive(Default)]
+    struct Handed {
+        /// Each ask it read inside a channel, as it read it.
+        asks: Mutex<Vec<Vec<u8>>>,
+        /// Requests on any other route than the channel's.
+        elsewhere: AtomicUsize,
+        /// Channels open at once, and the most there ever were.
+        open: AtomicUsize,
+        most: AtomicUsize,
+        /// When it read each ask.
+        at: Mutex<Vec<std::time::Instant>>,
+        /// When it wrote each second message, just before writing it.
+        second: Mutex<Vec<std::time::Instant>>,
+    }
+
+    /// A machine at one loopback address that answers as `how`, under the channel key `key`.
+    async fn machine(how: Machine, key: x25519_dalek::StaticSecret) -> (String, Arc<Handed>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let said = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = std::sync::Arc::clone(&said);
+        let handed = Arc::new(Handed::default());
+        let h = Arc::clone(&handed);
         tokio::spawn(async move {
-            while let Ok((mut tcp, _)) = listener.accept().await {
-                let (channel, counted) = (channel.clone(), std::sync::Arc::clone(&counted));
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (key, h) = (key.clone(), Arc::clone(&h));
                 tokio::spawn(async move {
                     let mut head = [0u8; 16];
                     let Ok(n) = tcp.peek(&mut head).await else { return };
-                    if head[..n].starts_with(b"GET /relay") {
-                        // A machine that is no relay takes the connection and closes it.
-                        let Some(key) = channel else { return };
-                        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
-                        let mut s = crate::transport::relayed::WsByteStream::new(ws);
-                        let mut first = [0u8; 3];
-                        if s.read_exact(&mut first).await.is_err() {
-                            return;
-                        }
-                        let mut body = vec![0u8; usize::from(u16::from_be_bytes([first[1], first[2]]))];
-                        if s.read_exact(&mut body).await.is_err() {
-                            return;
-                        }
-                        let Ok((_rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, first[0], &body) else { return };
-                        let _ = s.write_all(&second).await;
-                        let _ = s.flush().await;
-                        let mut rest = [0u8; 1];
-                        let _ = s.read(&mut rest).await;
-                    } else {
-                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut buf = [0u8; 8192];
-                        let _ = tcp.read(&mut buf).await;
-                        let body = r#"{"Rule":{"rule":"anyone","mine_epoch":0,"invited_epoch":0,"opens_epoch":0}}"#;
-                        let _ = tcp
-                            .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
-                            .await;
+                    if !head[..n].starts_with(b"GET /relay") {
+                        h.elsewhere.fetch_add(1, SeqCst);
+                        return;
                     }
+                    if matches!(how, Machine::NoChannel) {
+                        return;
+                    }
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let mut s = crate::transport::relayed::WsByteStream::new(ws);
+                    let mut first = [0u8; 3];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; usize::from(u16::from_be_bytes([first[1], first[2]]))];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok((mut rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, first[0], &body) else { return };
+                    let now = h.open.fetch_add(1, SeqCst) + 1;
+                    h.most.fetch_max(now, SeqCst);
+                    h.second.lock().unwrap().push(std::time::Instant::now());
+                    let _ = s.write_all(&second).await;
+                    let _ = s.flush().await;
+                    let mut len = [0u8; 2];
+                    if s.read_exact(&mut len).await.is_ok() {
+                        let mut frame = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                        if s.read_exact(&mut frame).await.is_ok() {
+                            if let Ok(ask) = rc.channel().open(&frame) {
+                                h.asks.lock().unwrap().push(ask.clone());
+                                h.at.lock().unwrap().push(std::time::Instant::now());
+                                if let Machine::Answers(answer) = how {
+                                    if let Ok(sealed) = rc.channel().seal(&answer(&ask).encode()) {
+                                        let _ = s.write_all(&sealed).await;
+                                        let _ = s.flush().await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    h.open.fetch_sub(1, SeqCst);
                 });
             }
         });
-        (url, said)
+        (url, handed)
     }
 
-    /// **A host verb that names a relay refuses a machine that completes no channel under its
-    /// key** (kotton-protocol, "A relay's key has one use, and a channel is not continued": every
-    /// verb that names a relay proves it so, the `host` verbs and an operator's check among
-    /// them). Every operator request a `host relay` verb or an operator's check makes is said
-    /// here. At an address where a machine answers the operator's door but completes no channel,
-    /// or completes one under another key than the relay's the credential holds, the request is
-    /// refused and the machine is said nothing; where the channel completes under the key held,
-    /// the request is said once and answered. A credential that holds no key is said to whatever
-    /// completes a channel, and to nothing that completes none.
+    fn montgomery(k: &SigningKey) -> x25519_dalek::StaticSecret {
+        kotton_crypto::x25519::ed25519_priv_to_x25519(k)
+    }
+
+    fn the_rule(_: &[u8]) -> Answer {
+        Answer::Operator(OperatorAnswer::Rule(kotton_wire::relay::RuleHeld {
+            rule: kotton_wire::rendezvous::AdmissionRule::Anyone,
+            mine: 0,
+            invited: 0,
+            opens: 0,
+        }))
+    }
+
+    /// **A `host relay` verb's request and answer cross only inside a channel completed under the
+    /// held key** (kotton-protocol, "What an operator says to a relay is an ask, and the relay's
+    /// answer is the channel's"). At a machine that completes no channel, and one that completes
+    /// one under another key than the relay's the credential holds, nothing is said; at the relay
+    /// itself the ask is read inside the channel, signed by the operator over that channel, and the
+    /// answer is the channel's. No machine is asked on any other route.
     #[tokio::test]
-    async fn a_host_verb_that_names_a_relay_refuses_a_machine_that_completes_no_channel_under_its_key() {
+    async fn a_host_relay_verbs_request_and_answer_cross_only_inside_a_channel_completed_under_the_held_key() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
         let relay = SigningKey::from_bytes(&[0x61; 32]);
         let other = SigningKey::from_bytes(&[0x62; 32]);
         let operator = SigningKey::from_bytes(&[0x63; 32]);
         let held = relay.verifying_key().to_bytes();
-        let read = RelayOperatorRequest::ReadRule;
-        let montgomery = |k: &SigningKey| kotton_crypto::x25519::ed25519_priv_to_x25519(k);
+        for (how, key) in [(Machine::NoChannel, &relay), (Machine::Answers(the_rule), &other)] {
+            let (url, handed) = machine(how, montgomery(key)).await;
+            let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read).await;
+            assert!(matches!(got, Err(RendezvousError::NotTheRelay(_))), "not the relay: {got:?}");
+            assert!(handed.asks.lock().unwrap().is_empty(), "the machine was said something");
+            assert_eq!(handed.elsewhere.load(SeqCst), 0, "another route was tried");
+        }
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let got = say_as_operator(&url, &held, &operator, &OperatorSays::Read).await;
+        assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "the relay's answer: {got:?}");
+        let asks = handed.asks.lock().unwrap().clone();
+        assert_eq!(asks.len(), 1, "one ask, in the channel");
+        let ask = OperatorAsk::decode(&asks[0]).expect("an operator's ask");
+        assert_eq!(ask.key, operator.verifying_key().to_bytes());
+        assert!(ask.says == OperatorSays::Read);
+        assert_eq!(handed.elsewhere.load(SeqCst), 0, "another route was tried");
+    }
 
-        for (machine_key, named) in [(None, Some(&held)), (Some(montgomery(&other)), Some(&held)), (None, None)] {
-            let (url, said) = machine(machine_key).await;
-            let got = say_as_operator(&url, named, &operator, &read).await;
-            assert!(matches!(got, Err(RendezvousError::NotTheRelay(_))), "refused: {got:?}");
-            assert_eq!(said.load(std::sync::atomic::Ordering::SeqCst), 0, "the machine was said nothing");
+    /// **A device at a relay that does not know the kind says both meanings and tries no other
+    /// route.** A relay of a build before an operator's ask answers it as any kind it does not
+    /// know, not admitted: the device says the relay's own word with both things it may mean, and
+    /// says the request on no other route, to that relay or to any.
+    #[tokio::test]
+    async fn a_device_at_a_relay_that_does_not_know_the_kind_says_both_meanings_and_tries_no_other_route() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
+        let relay = SigningKey::from_bytes(&[0x64; 32]);
+        let operator = SigningKey::from_bytes(&[0x65; 32]);
+        let (url, handed) = machine(Machine::Answers(|_| Answer::NotAdmitted), montgomery(&relay)).await;
+        let got = say_as_operator(&url, &relay.verifying_key().to_bytes(), &operator, &OperatorSays::Read).await;
+        let Err(e @ RendezvousError::NotAdmitted) = got else { panic!("not admitted: {got:?}") };
+        let said = e.to_string();
+        assert!(said.contains("by its own word"), "{said}");
+        assert!(said.contains("not one of its operators") && said.contains("a build before an operator's ask"), "both meanings: {said}");
+        assert_eq!(handed.asks.lock().unwrap().len(), 1, "said once, in the channel");
+        assert_eq!(handed.elsewhere.load(SeqCst), 0, "another route was tried");
+    }
+
+    /// **One thing at a time, and nothing more until the answer or ten seconds; then a read
+    /// before the set is said again.** A relay that reads a set and closes without an answer:
+    /// the device says it did not answer, and that the set may have been kept, no sooner than
+    /// ten seconds after it read the relay's second message. Two things said at once to it are
+    /// said one after the other, never two channels at a time; and the set said again is said
+    /// after a read, in a channel of its own.
+    #[tokio::test]
+    async fn one_thing_at_a_time_to_a_relay_and_a_read_before_a_set_is_said_again() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
+        let relay = SigningKey::from_bytes(&[0x66; 32]);
+        let operator = SigningKey::from_bytes(&[0x67; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
+        let got = say_as_operator(&silent, &held, &operator, &set).await;
+        assert!(matches!(got, Err(RendezvousError::NoAnswer { set: true })), "{got:?}");
+        assert!(got.unwrap_err().to_string().contains("the set may have been kept"));
+        // From when the relay wrote its second message: the device read it no sooner.
+        let written = heard.second.lock().unwrap()[0];
+        assert!(written.elapsed() >= OPERATOR_ANSWER_WAIT, "said again before ten seconds: {:?}", written.elapsed());
+        assert_eq!(heard.asks.lock().unwrap().len(), 1);
+
+        // The relay answers again, at the same key: the set is said after a read.
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let (a, b) = tokio::join!(
+            say_as_operator(&url, &held, &operator, &set),
+            say_as_operator(&url, &held, &operator, &OperatorSays::Read),
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        let kinds: Vec<bool> = handed
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ask| matches!(OperatorAsk::decode(ask).map(|a| a.says), Ok(OperatorSays::Set { .. })))
+            .collect();
+        let first_set = kinds.iter().position(|&set| set).expect("the set was said");
+        assert!(first_set > 0 && !kinds[first_set - 1], "the set was said again before a read: {kinds:?}");
+        assert_eq!(handed.most.load(SeqCst), 1, "two channels at once to the relay as its operator");
+    }
+
+    /// **A caller that stops waiting does not end what it said.** A set is said to a relay that
+    /// reads it and closes without an answer, and the caller is dropped once the ask is written,
+    /// as a verb's bound drops it. Nothing more is said to that relay as its operator until ten
+    /// seconds have passed since the device read its second message, and the next set there is
+    /// said after a read, in a channel of its own.
+    #[tokio::test]
+    async fn a_caller_dropped_after_the_ask_is_written_leaves_the_wait_and_the_read_owed() {
+        let _one = ONE_CASE_AT_A_TIME.lock().await;
+        let relay = SigningKey::from_bytes(&[0x68; 32]);
+        let operator = SigningKey::from_bytes(&[0x69; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
+        let written = async {
+            while heard.asks.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            got = say_as_operator(&silent, &held, &operator, &set) => panic!("answered before it was dropped: {got:?}"),
+            () = written => {}
         }
-        for named in [Some(&held), None] {
-            let (url, said) = machine(Some(montgomery(&relay))).await;
-            let got = say_as_operator(&url, named, &operator, &read).await;
-            assert!(matches!(got, Ok(RelayOperatorResponse::Rule { .. })), "the relay itself is said the request: {got:?}");
-            assert_eq!(said.load(std::sync::atomic::Ordering::SeqCst), 1);
-        }
+        // The caller is gone. The relay answers again, at the same key.
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let got = say_as_operator(&url, &held, &operator, &set).await;
+        assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
+        assert_eq!(heard.asks.lock().unwrap().len(), 1, "the silent relay was said more");
+        // From when the silent relay wrote its second message: the device read it no sooner, so
+        // this holds however long the ask waited for its turn.
+        let second = heard.second.lock().unwrap()[0];
+        let first = handed.at.lock().unwrap()[0];
+        assert!(
+            first.duration_since(second) >= OPERATOR_ANSWER_WAIT,
+            "said to the relay before ten seconds: {:?}",
+            first.duration_since(second)
+        );
+        let kinds: Vec<bool> = handed
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ask| matches!(OperatorAsk::decode(ask).map(|a| a.says), Ok(OperatorSays::Set { .. })))
+            .collect();
+        assert_eq!(kinds, [false, true], "the next set was not said after a read");
     }
 
     /// A stand's tag is the relay's own computation: HMAC-SHA256 under the key over
@@ -295,53 +474,5 @@ mod tests {
         assert_eq!(AdmissionKey::parse(&key.to_text()), Some(key.clone()));
         assert!(!format!("{key:?}").contains(&key.to_text()));
         assert_eq!(AdmissionKey::parse("short"), None);
-    }
-
-    /// **Requests to one relay are signed a second apart, and never earlier than the last**: the
-    /// relay's guard refuses a set no newer than the last one it took, and its clock counts whole
-    /// seconds. Under a clock that stands still or is set back, each request to one relay is
-    /// signed one second after the one before it to that relay.
-    #[test]
-    fn each_operator_request_to_a_relay_is_signed_after_the_last_to_it() {
-        let mut s = Signed::new();
-        let relay = [1u8; 32];
-        assert_eq!([s.next(&relay, 100), s.next(&relay, 100), s.next(&relay, 100)], [100, 101, 102]);
-        assert_eq!(s.next(&relay, 90), 103, "a clock set back moves no relay's time back");
-        assert_eq!(s.next(&relay, 200), 200, "a relay's time is the clock once the clock has passed it");
-        assert_eq!(s.next(&relay, 200), 201);
-        // The process's own sequence: two requests to one relay, through the clock.
-        let a = next_ts(&[0xa5; 32]).unwrap();
-        let b = next_ts(&[0xa5; 32]).unwrap();
-        assert!(b > a);
-    }
-
-    /// **A request to one relay moves no other relay's time**: requests to many relays in one
-    /// second are each signed at the clock, where one sequence for the process would have run the
-    /// last of them as many seconds ahead of it as there were requests.
-    #[test]
-    fn requests_to_many_relays_each_stay_at_the_clock() {
-        let mut s = Signed::new();
-        for n in 0..64u8 {
-            assert_eq!(s.next(&[n; 32], 100), 100, "relay {n}");
-        }
-        assert_eq!(s.next(&[0; 32], 100), 101, "within one relay the sequence still holds");
-    }
-
-    /// **The sequence holds only relays at or ahead of the clock**: once the clock passes a
-    /// relay's time it is let go, so a process that speaks to a relay and then to others for
-    /// years keeps no row for each one it spoke to.
-    #[test]
-    fn the_sequence_lets_a_relay_go_once_the_clock_has_passed_it() {
-        let mut s = Signed::new();
-        for n in 0..64u8 {
-            s.next(&[n; 32], 100);
-        }
-        s.next(&[0; 32], 100);
-        s.next(&[0; 32], 100);
-        assert_eq!(s.last.len(), 64);
-        s.next(&[0xff; 32], 101);
-        assert_eq!(s.last.len(), 2, "only the relay still ahead of the clock, and the one just signed for");
-        s.next(&[0xff; 32], 103);
-        assert_eq!(s.last.len(), 1);
     }
 }

@@ -91,6 +91,21 @@ fn the_committed_ask_vectors_are_what_is_made() {
         ("ask_to_be_carried_with_a_padding_byte_set", padding_set()),
         ("answer_to_a_padding_byte_set", Answer::NotAdmitted.encode()),
         ("answer_reached", Answer::Reached(reached()).encode()),
+        ("operator_signing_input_read", operator_signing_input(&HASH, &OperatorAsk::signed_part(&OPERATOR, &OperatorSays::Read))),
+        ("operator_signing_input_set_naming_three_keys", operator_signing_input(&HASH, &OperatorAsk::signed_part(&OPERATOR, &set_three()))),
+        ("operator_ask_read", operator_ask(OperatorSays::Read).encode().to_vec()),
+        ("operator_ask_set_naming_three_keys", operator_ask(set_three()).encode().to_vec()),
+        ("operator_ask_set_naming_no_key", operator_ask(set_none()).encode().to_vec()),
+        ("operator_answer_rule", Answer::Operator(OperatorAnswer::Rule(held())).encode()),
+        ("operator_answer_not_kept_no_key_the_rule_reads", Answer::Operator(OperatorAnswer::NoKeyTheRuleReads(held())).encode()),
+        ("operator_answer_not_kept_opens_stands", Answer::Operator(OperatorAnswer::OpensStands(held())).encode()),
+        ("operator_answer_not_kept_could_not_keep", Answer::Operator(OperatorAnswer::CouldNotKeep(held())).encode()),
+        ("operator_ask_of_another_length", operator_ask(OperatorSays::Read).encode()[..OPERATOR_ASK_LEN - 1].to_vec()),
+        ("answer_to_an_operator_ask_of_another_length", Answer::NotAdmitted.encode()),
+        ("operator_ask_with_a_rule_none_of_the_three", rule_none_of_the_three()),
+        ("answer_to_a_rule_none_of_the_three", Answer::NotAdmitted.encode()),
+        ("operator_ask_with_a_byte_set_in_a_place_that_holds_none", byte_set_in_a_place_that_holds_none()),
+        ("answer_to_a_byte_set_in_a_place_that_holds_none", Answer::NotAdmitted.encode()),
     ];
     let made: Vec<(String, String)> = made
         .into_iter()
@@ -127,6 +142,154 @@ fn the_committed_ask_vectors_are_what_is_made() {
     assert!(Carry::decode(&vector("ask_to_be_carried_with_a_padding_byte_set")).is_err());
     assert_eq!(Answer::decode(&vector("answer_to_a_padding_byte_set")), Ok(Answer::NotAdmitted));
     assert_eq!(Answer::decode(&vector("answer_reached")), Ok(Answer::Reached(reached())));
+    assert!(OperatorAsk::decode(&vector("operator_ask_read")) == Ok(operator_ask(OperatorSays::Read)));
+    assert!(OperatorAsk::decode(&vector("operator_ask_set_naming_three_keys")) == Ok(operator_ask(set_three())));
+    assert!(OperatorAsk::decode(&vector("operator_ask_set_naming_no_key")) == Ok(operator_ask(set_none())));
+    for (name, answer) in [
+        ("operator_answer_rule", OperatorAnswer::Rule(held())),
+        ("operator_answer_not_kept_no_key_the_rule_reads", OperatorAnswer::NoKeyTheRuleReads(held())),
+        ("operator_answer_not_kept_opens_stands", OperatorAnswer::OpensStands(held())),
+        ("operator_answer_not_kept_could_not_keep", OperatorAnswer::CouldNotKeep(held())),
+    ] {
+        assert_eq!(Answer::decode(&vector(name)), Ok(Answer::Operator(answer)), "{name}");
+    }
+    for name in [
+        "operator_ask_of_another_length",
+        "operator_ask_with_a_rule_none_of_the_three",
+        "operator_ask_with_a_byte_set_in_a_place_that_holds_none",
+    ] {
+        assert!(OperatorAsk::decode(&vector(name)).is_err(), "{name} was read");
+    }
+    for name in [
+        "answer_to_an_operator_ask_of_another_length",
+        "answer_to_a_rule_none_of_the_three",
+        "answer_to_a_byte_set_in_a_place_that_holds_none",
+    ] {
+        assert_eq!(Answer::decode(&vector(name)), Ok(Answer::NotAdmitted), "{name}");
+    }
+}
+
+/// The operator's key named in an operator's ask: a placeholder for the layout.
+const OPERATOR: [u8; LABEL_LEN] = [0x5c; LABEL_LEN];
+
+/// An operator's ask: placeholders for the layout, the signature 88…88 under no key.
+fn operator_ask(says: OperatorSays) -> OperatorAsk {
+    OperatorAsk { key: OPERATOR, says, signature: [0x88; SIGNATURE_LEN] }
+}
+
+/// A set of *the people I invite* naming three keys: *mine* 71…71, *invited* 72…72, the key that
+/// opens 73…73.
+fn set_three() -> OperatorSays {
+    OperatorSays::Set {
+        rule: crate::rendezvous::AdmissionRule::PeopleIInvite,
+        mine: Some([0x71; 32]),
+        invited: Some([0x72; 32]),
+        opens: Some([0x73; 32]),
+    }
+}
+
+/// A set of *anyone* naming no key.
+fn set_none() -> OperatorSays {
+    OperatorSays::Set { rule: crate::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None }
+}
+
+/// The rule an answer carries: *the people I invite*, with counts 1, 2 and 258, so the order of
+/// a count's bytes shows.
+fn held() -> RuleHeld {
+    RuleHeld { rule: crate::rendezvous::AdmissionRule::PeopleIInvite, mine: 1, invited: 2, opens: 258 }
+}
+
+/// The set naming no key, its rule's byte 04: a rule that is none of the three.
+fn rule_none_of_the_three() -> Vec<u8> {
+    let mut ask = operator_ask(set_none()).encode().to_vec();
+    ask[34] = 4;
+    ask
+}
+
+/// The read, with the last byte of the place of the key that opens, a place that holds none, 01.
+fn byte_set_in_a_place_that_holds_none() -> Vec<u8> {
+    let mut ask = operator_ask(OperatorSays::Read).encode().to_vec();
+    ask[OPERATOR_SIGNED_LEN - 1] = 1;
+    ask
+}
+
+#[test]
+fn an_operators_ask_is_one_length_whatever_it_says_and_has_no_time() {
+    let asks = [
+        vector("operator_ask_read"),
+        vector("operator_ask_set_naming_three_keys"),
+        vector("operator_ask_set_naming_no_key"),
+    ];
+    // Kind, key, which, rule, three places, signature: no byte is left for a time.
+    assert_eq!(OPERATOR_ASK_LEN, 1 + 32 + 1 + 1 + 3 * 33 + 64);
+    assert_eq!(OPERATOR_ASK_LEN, 198);
+    for ask in &asks {
+        assert_eq!(ask.len(), OPERATOR_ASK_LEN);
+        assert_eq!(ask[0], KIND_OPERATOR, "an ask begins with its kind");
+        assert_eq!(ask[1..33], OPERATOR, "the operator's key follows its kind");
+    }
+    // What the signature is made over: the domain, the hash, and the ask from its kind to the
+    // last of its places, the signature itself not among it.
+    for (input, ask) in [("operator_signing_input_read", &asks[0]), ("operator_signing_input_set_naming_three_keys", &asks[1])] {
+        assert_eq!(vector(input), [OPERATOR_SIG_DOMAIN, &HASH, &ask[..OPERATOR_SIGNED_LEN]].concat(), "{input}");
+    }
+    // Every answer to an operator is one length, whatever its kind.
+    for name in [
+        "operator_answer_rule",
+        "operator_answer_not_kept_no_key_the_rule_reads",
+        "operator_answer_not_kept_opens_stands",
+        "operator_answer_not_kept_could_not_keep",
+    ] {
+        let answer = vector(name);
+        assert_eq!(answer.len(), OPERATOR_ANSWER_LEN, "{name}");
+        assert_eq!(answer[1], 2, "{name}: the rule held");
+        assert_eq!(answer[2..], [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1, 2], "{name}: three counts, most significant byte first");
+    }
+}
+
+#[test]
+fn an_operators_ask_out_of_its_one_form_is_refused() {
+    let read = vector("operator_ask_read");
+    let set = vector("operator_ask_set_naming_three_keys");
+    let mut cases: Vec<(&str, Vec<u8>)> = vec![
+        ("one byte short", read[..OPERATOR_ASK_LEN - 1].to_vec()),
+        ("one byte long", [&read[..], &[0]].concat()),
+        ("a rule none of the three", vector("operator_ask_with_a_rule_none_of_the_three")),
+        ("a byte set in a place that holds none", vector("operator_ask_with_a_byte_set_in_a_place_that_holds_none")),
+    ];
+    let mut with = |name, from: &Vec<u8>, at: usize, b: u8| {
+        let mut s = from.clone();
+        s[at] = b;
+        cases.push((name, s));
+    };
+    with("another kind", &read, 0, KIND_CARRY);
+    with("which, 0", &read, 33, 0);
+    with("which, 3", &read, 33, 3);
+    with("a read that names a rule", &read, 34, 1);
+    with("a read that holds a key", &read, 35, 1);
+    with("a set whose rule's place holds none", &set, 34, 0);
+    with("a key's place marked neither 0 nor 1", &set, 35, 2);
+    for (name, bytes) in cases {
+        assert!(OperatorAsk::decode(&bytes).is_err(), "{name} was read");
+    }
+    // Only the length and the kind are read before the signature.
+    assert!(OperatorAsk::named(&read[..OPERATOR_ASK_LEN - 1]).is_err());
+    let named = OperatorAsk::named(&set).expect("named");
+    assert_eq!(named.key, OPERATOR);
+    assert_eq!(named.signed, &set[..OPERATOR_SIGNED_LEN]);
+    assert_eq!(named.signature, [0x88; 64]);
+}
+
+#[test]
+fn an_answer_to_an_operator_is_its_kind_the_rule_and_three_counts() {
+    let rule = vector("operator_answer_rule");
+    assert!(Answer::decode(&rule[..OPERATOR_ANSWER_LEN - 1]).is_err(), "one byte short");
+    assert!(Answer::decode(&[&rule[..], &[0]].concat()).is_err(), "one byte long");
+    for b in [0u8, 4, 0xff] {
+        let mut r = rule.clone();
+        r[1] = b;
+        assert!(Answer::decode(&r).is_err(), "a rule byte of {b}");
+    }
 }
 
 /// The far relay's key named in an ask to be carried: a placeholder for the layout.
@@ -260,7 +423,8 @@ fn an_ask_of_a_kind_not_known_is_no_ask_of_any_kind_known() {
     assert_eq!(ask[0], KIND_NOT_KNOWN, "an ask begins with its kind");
     assert!(Stand::decode(&ask).is_err());
     assert!(Come::decode(&ask).is_err());
-    for known in [KIND_STAND, KIND_COME, KIND_OPEN, KIND_CARRY] {
+    assert!(OperatorAsk::decode(&ask).is_err());
+    for known in [KIND_STAND, KIND_COME, KIND_OPEN, KIND_CARRY, KIND_OPERATOR] {
         assert_ne!(known, KIND_NOT_KNOWN);
         assert_ne!(known, 0, "no kind is 0");
     }

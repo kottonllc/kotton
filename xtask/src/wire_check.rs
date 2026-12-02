@@ -195,15 +195,13 @@
 //! answer enum), at which point the compiler holds the pair and this rule can retire
 //! rather than grow. The handler-derived check is kotton #382, with that design.
 //!
-//! **One answer type of five.** `core/wire/src` declares five response enums:
+//! **One answer type of four.** `core/wire/src` declares four response enums:
 //! `KuidResponse` (`kuid_ipc.rs`), `ContactResponse` (`ipc/contact_request.rs`),
-//! `DeviceResponse` (`sys_ipc.rs`), `RelayOperatorResponse` (`rendezvous.rs`) and
-//! `UserResponse` (`ipc/response.rs`). The rule reads `UserResponse` alone: every claim
+//! `DeviceResponse` (`sys_ipc.rs`) and `UserResponse` (`ipc/response.rs`). The rule reads `UserResponse` alone: every claim
 //! is held to `response-surface.txt`, and only `UserResponse`'s "Answer to" lists are
 //! read. A bare claimed name that is not a `UserResponse` variant is a finding, and
 //! another enum's path is not read as a claim. Holding another enum
-//! needs its recording (`RelayOperatorResponse` shares `relay-operator-surface.txt`
-//! with its request; the other three have none) and its lists read here.
+//! needs its recording (the other three have none) and its lists read here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -242,26 +240,14 @@ struct Channel {
     golden: &'static str,
 }
 
-/// Every channel pinned. The user channel is the first; the second is what a
-/// relay's operator says to it and the rule it sets
-/// (`TASK-a-relays-admission-rule-is-set-by-its-operator-over-the-wire`) — the
-/// relay is its own binary on its own host, so a desktop and a relay of different
-/// releases meet on this wire, and a renamed variant is a relay that no longer
-/// understands its operator.
+/// Every channel pinned. The user channel is the first. What a relay's operator
+/// says to it is not here: it is an ask in the relay's channel, of fixed bytes that
+/// `core/wire/vectors/relay-ask-v1.txt` holds, and no JSON crosses to a relay.
 const CHANNELS: &[Channel] = &[
     Channel {
         what: "IPC request",
         sources: SOURCES,
         golden: GOLDEN,
-    },
-    Channel {
-        what: "relay operator",
-        sources: &[
-            ("core/wire/src/rendezvous.rs", "RelayOperatorRequest"),
-            ("core/wire/src/rendezvous.rs", "RelayOperatorResponse"),
-            ("core/wire/src/rendezvous.rs", "AdmissionRule"),
-        ],
-        golden: "core/wire/relay-operator-surface.txt",
     },
     // `OperatorVerb` rides inside `UserRequest::AsOperator`: what a desktop may
     // say under an instance's operator credential. It was unpinned until it gained
@@ -410,7 +396,7 @@ const RESPONSE_RECORDING: &str = "core/wire/response-surface.txt";
 /// ("Answer to `DriveMove`"), and the rule holds that list against the verbs' own docs.
 const RESPONSE_SOURCE: &str = "core/wire/src/ipc/response.rs";
 
-/// The one answer type the rule holds. A second answer type (the relay operator's,
+/// The one answer type the rule holds. A second answer type (the contact channel's,
 /// say) would need its own recording and its own "Answer to" docs held here.
 const RESPONSE_ENUM: &str = "UserResponse";
 

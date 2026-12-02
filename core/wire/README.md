@@ -9,7 +9,7 @@ This crate contains **only** the shared protocol contract:
 1. **IPC wire types** — `UserRequest`/`UserResponse` (kuserd, user daemon) and `DeviceRequest`/`DeviceResponse` (kdeviced, device daemon) — the request/response vocabularies for each IPC socket
 2. **Peer and session types** — `PairedNode`, `EphemeralSession`, `SessionPermissions`, `SyncRule`, `MountConfig`
 3. **Remote backend types** — `RemoteBackend`, `RemoteConfig`
-4. **Relay types** — the asks and answers inside a relay's channel (`relay`), and the operator's requests and a device's view of its relay (`rendezvous`): a relay keeps no address for a label and answers none, so there is no type to push or look one up
+4. **Relay types** — the asks and answers inside a relay's channel, what its operator says among them (`relay`), and the relay's rule and a device's view of its relay (`rendezvous`): a relay keeps no address for a label and answers none, so there is no type to push or look one up
 5. **DID types** — `Did`, `DidDocument`, `VerificationMethod`
 
 **Not** user record schemas. Those live in `crates/01_schemas`.

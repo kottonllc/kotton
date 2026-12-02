@@ -46,7 +46,6 @@ mod identity_tests;
 mod instance;
 #[cfg(test)]
 mod instance_tests;
-mod logid;
 #[cfg(test)]
 mod operator_file_tests;
 #[cfg(test)]
@@ -289,7 +288,7 @@ async fn main() -> anyhow::Result<()> {
         admission,
         circuits: circuit::Circuits::new(),
         identity,
-        clock: Default::default(),
+        operator_asks: Default::default(),
         unasked: Default::default(),
         outward: carry::Outward::new(
             cli.carry_to,
