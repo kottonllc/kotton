@@ -127,7 +127,29 @@ static SPEAKING: tokio::sync::Mutex<BTreeSet<[u8; 32]>> = tokio::sync::Mutex::co
 /// word; a channel that ends with no answer is [`RendezvousError::NoAnswer`], returned once
 /// [`OPERATOR_ANSWER_WAIT`] has passed since the second message was read. One thing at a time, and
 /// a set where one went unanswered is said after a read there.
+///
+/// The lock, the ask and its wait run in a task of their own, which the caller awaits and cannot
+/// end: a caller that stops waiting leaves the ask to finish, so nothing more is said to that relay
+/// as its operator until its answer has come or its wait has passed, and a set it left unanswered
+/// is still owed a read.
 pub async fn say_as_operator(
+    relay_url: &str,
+    relay: &[u8; 32],
+    key: &SigningKey,
+    says: &OperatorSays,
+) -> Result<OperatorAnswer, RendezvousError> {
+    let set = matches!(says, OperatorSays::Set { .. });
+    let (relay_url, relay, key, says) = (relay_url.to_string(), *relay, key.clone(), says.clone());
+    match tokio::spawn(async move { speak(&relay_url, &relay, &key, &says).await }).await {
+        Ok(said) => said,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime ended the task: whether the ask was said is not known.
+        Err(_) => Err(RendezvousError::NoAnswer { set }),
+    }
+}
+
+/// [`say_as_operator`]'s own work, under the one lock, in the task it spawned.
+async fn speak(
     relay_url: &str,
     relay: &[u8; 32],
     key: &SigningKey,
@@ -221,6 +243,8 @@ mod tests {
         /// Channels open at once, and the most there ever were.
         open: AtomicUsize,
         most: AtomicUsize,
+        /// When it read each ask.
+        at: Mutex<Vec<std::time::Instant>>,
     }
 
     /// A machine at one loopback address that answers as `how`, under the channel key `key`.
@@ -263,6 +287,7 @@ mod tests {
                         if s.read_exact(&mut frame).await.is_ok() {
                             if let Ok(ask) = rc.channel().open(&frame) {
                                 h.asks.lock().unwrap().push(ask.clone());
+                                h.at.lock().unwrap().push(std::time::Instant::now());
                                 if let Machine::Answers(answer) = how {
                                     if let Ok(sealed) = rc.channel().seal(&answer(&ask).encode()) {
                                         let _ = s.write_all(&sealed).await;
@@ -377,6 +402,49 @@ mod tests {
         let first_set = kinds.iter().position(|&set| set).expect("the set was said");
         assert!(first_set > 0 && !kinds[first_set - 1], "the set was said again before a read: {kinds:?}");
         assert_eq!(handed.most.load(SeqCst), 1, "two channels at once to the relay as its operator");
+    }
+
+    /// **A caller that stops waiting does not end what it said.** A set is said to a relay that
+    /// reads it and closes without an answer, and the caller is dropped once the ask is written,
+    /// as a verb's bound drops it. Nothing more is said to that relay as its operator until ten
+    /// seconds have passed since the device read its second message, and the next set there is
+    /// said after a read, in a channel of its own.
+    #[tokio::test]
+    async fn a_caller_dropped_after_the_ask_is_written_leaves_the_wait_and_the_read_owed() {
+        let relay = SigningKey::from_bytes(&[0x68; 32]);
+        let operator = SigningKey::from_bytes(&[0x69; 32]);
+        let held = relay.verifying_key().to_bytes();
+        let set = OperatorSays::Set { rule: kotton_wire::rendezvous::AdmissionRule::Anyone, mine: None, invited: None, opens: None };
+        let (silent, heard) = machine(Machine::Silent, montgomery(&relay)).await;
+        let started = std::time::Instant::now();
+        let written = async {
+            while heard.asks.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            got = say_as_operator(&silent, &held, &operator, &set) => panic!("answered before it was dropped: {got:?}"),
+            () = written => {}
+        }
+        // The caller is gone. The relay answers again, at the same key.
+        let (url, handed) = machine(Machine::Answers(the_rule), montgomery(&relay)).await;
+        let got = say_as_operator(&url, &held, &operator, &set).await;
+        assert!(matches!(got, Ok(OperatorAnswer::Rule(_))), "{got:?}");
+        assert_eq!(heard.asks.lock().unwrap().len(), 1, "the silent relay was said more");
+        let first = handed.at.lock().unwrap()[0];
+        assert!(
+            first.duration_since(started) >= OPERATOR_ANSWER_WAIT,
+            "said to the relay before ten seconds: {:?}",
+            first.duration_since(started)
+        );
+        let kinds: Vec<bool> = handed
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ask| matches!(OperatorAsk::decode(ask).map(|a| a.says), Ok(OperatorSays::Set { .. })))
+            .collect();
+        assert_eq!(kinds, [false, true], "the next set was not said after a read");
     }
 
     /// A stand's tag is the relay's own computation: HMAC-SHA256 under the key over
