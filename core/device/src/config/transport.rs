@@ -62,11 +62,16 @@ mod tests {
     /// A deserializer that builds nothing and walks one path through the names a
     /// derived `Deserialize` hands it. Each step of `path` picks a variant of an enum
     /// or a field of a struct (or of a struct variant), and the walk goes on into the
-    /// type that variant or field is built from; `Option`, a sequence's element and a
-    /// newtype are passed through. Where the path ends, the names serde lists there
-    /// (an enum's variants, a struct's fields) are recorded. The lists are the ones
-    /// serde derives from each type, so a variant, a field or a type a field is built
-    /// from, added anywhere under the root, is in them without this case changing.
+    /// type that variant or field is built from; `Option`, a sequence's element, a
+    /// newtype and a newtype variant are passed through. Where the path ends, the
+    /// names serde lists there (an enum's variants, the fields of a struct or struct
+    /// variant) are recorded. The lists are the ones serde derives from each type, so
+    /// a variant or a field added under the root, in a type the walk reaches, is in
+    /// them without this case changing. The walk ends unread at a tuple, a tuple
+    /// struct, the contents of a tuple variant, a map (and so a field marked
+    /// `#[serde(flatten)]`) and an enum serde reads self-describingly (untagged or
+    /// internally tagged); a config type of one of those shapes is read by hand when
+    /// it is added.
     struct Reader<'a> {
         path: &'a [usize],
         /// How many steps of `path` have been taken.
@@ -239,7 +244,10 @@ mod tests {
     }
 
     /// Every name under `T`'s derived `Deserialize`, each with the names on the way to
-    /// it: `T`'s variants or fields, and those of every type they are built from.
+    /// it: `T`'s variants or fields, and those of every type they are built from,
+    /// as far as the walk goes. It ends unread at a tuple, a tuple struct, the
+    /// contents of a tuple variant, a map (and so a flattened field) and an enum
+    /// serde reads self-describingly; see `Reader`.
     fn names_under<T: for<'de> Deserialize<'de>>() -> Vec<(Vec<&'static str>, &'static str)> {
         let mut read = Vec::new();
         let mut paths: Vec<(Vec<usize>, Vec<&'static str>)> = vec![(Vec::new(), Vec::new())];
