@@ -538,13 +538,17 @@ pub enum NotStood {
     /// the stand ended inside it: the relay's answer at that address, not admitted or full, or
     /// the channel ending before one.
     InChannel(TransportError),
+    /// The key on record for the relay is no key: text that is not 32 bytes of hex, or 32 bytes
+    /// that are not an Ed25519 key. Nothing was dialled and nothing was asked, so nothing is
+    /// learned of any address; the relay is added again to stand there.
+    NoKey(TransportError),
 }
 
 impl NotStood {
     /// What failed, as every other ask says it.
     pub fn error(&self) -> &TransportError {
         match self {
-            Self::NoChannel(e) | Self::InChannel(e) => e,
+            Self::NoChannel(e) | Self::InChannel(e) | Self::NoKey(e) => e,
         }
     }
 }
@@ -552,7 +556,7 @@ impl NotStood {
 impl From<NotStood> for TransportError {
     fn from(not: NotStood) -> Self {
         match not {
-            NotStood::NoChannel(e) | NotStood::InChannel(e) => e,
+            NotStood::NoChannel(e) | NotStood::InChannel(e) | NotStood::NoKey(e) => e,
         }
     }
 }

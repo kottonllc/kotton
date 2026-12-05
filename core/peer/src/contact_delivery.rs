@@ -21,6 +21,7 @@
 //! not hold. A message reaches them by every path at once, and they keep one
 //! copy.
 
+use crate::reachability::{OpenAt, Reachability};
 use crate::rendezvous;
 use anyhow::{anyhow, Result};
 use ed25519_dalek::SigningKey;
@@ -31,11 +32,17 @@ use kotton_wire::ipc::{ContactRequest, ContactResponse};
 /// presenting a tag under `admission` when the sender holds a key for that
 /// relay — the invited key the contact's reach note handed them, or their own.
 ///
+/// Where `relay_url` is an address of a relay this device stands at, the open is
+/// made where its stands are, in a channel held to that relay's key
+/// ([`Reachability::open_at`]); the key presented is still the one chosen for
+/// `relay_url`.
+///
 /// Tries the current epoch's mailbox, then the previous one — a recipient whose
 /// clock sits either side of the boundary still answers. An error here means
 /// nothing was handed over: the caller's own copy is already written, so a
 /// failure is a message waiting at home rather than a message lost.
 pub async fn deliver(
+    reachability: &Reachability,
     relay_url: &str,
     own_identity: &SigningKey,
     contact_pub: &[u8; 32],
@@ -52,7 +59,7 @@ pub async fn deliver(
         contact_pub,
         rendezvous::unix_now(),
     )?;
-    deliver_by(relay_url, attempts, request, admission).await
+    deliver_at(Some(reachability), relay_url, attempts, request, admission).await
 }
 
 /// Hand `request` over at `relay_url` by `attempts` already derived — the
@@ -65,6 +72,18 @@ pub async fn deliver(
 /// they open nothing, so a carrier dialling with them can say nothing the
 /// sender did not seal.
 pub async fn deliver_by(
+    relay_url: &str,
+    attempts: Vec<rendezvous::DeliveryAttempt>,
+    request: &ContactRequest,
+    admission: Option<kotton_net::rendezvous::AdmissionKey>,
+) -> Result<ContactResponse> {
+    deliver_at(None, relay_url, attempts, request, admission).await
+}
+
+/// [`deliver_by`], made where `reachability` says an open through `relay_url`
+/// is made, where one is given, and at `relay_url` holding nothing where none is.
+async fn deliver_at(
+    reachability: Option<&Reachability>,
     relay_url: &str,
     attempts: Vec<rendezvous::DeliveryAttempt>,
     request: &ContactRequest,
@@ -86,11 +105,18 @@ pub async fn deliver_by(
         // handle and nothing that opens. Who *wrote* is proved inside the seal,
         // never by this handshake.
         let own = attempt.auth_key.clone();
-        let client = RelayClient::new(relay_url, attempt.auth_key)
-            .with_admission(admission.clone());
+        // Read at each attempt, so an open waits out a walk of the stands and goes where it
+        // ended.
+        let open = match reachability {
+            Some(r) => r.open_at(relay_url).await,
+            None => OpenAt { address: relay_url.to_string(), holding: None },
+        };
+        let client = RelayClient::new(&open.address, attempt.auth_key)
+            .with_admission(admission.clone())
+            .holding(open.holding);
         tracing::debug!(
             target = %attempt.target,
-            relay = %relay_url,
+            relay = %open.address,
             "dialling a contact's door"
         );
         match client
@@ -174,4 +200,88 @@ pub async fn deliver_here(
             .map_err(|e| anyhow!("the recipient answered something unreadable: {e}"));
     }
     Err(anyhow!("none of the doors open on this network is theirs"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reachability::tests::{holding_its_relays, key_of, move_stands, silent, standing_at, walk_at};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A relay at a loopback address under the key `key_of(n)` names, answering every open that
+    /// nobody holds that door, and how many asks it has read.
+    async fn relay_under(n: u8) -> (String, Arc<AtomicUsize>) {
+        let sk = SigningKey::from_bytes(&[n; 32]);
+        let (url, _, asked) =
+            crate::relay_answering_tests::answering_under(&sk, |_, _| kotton_wire::relay::Answer::NobodyHolds).await;
+        (url, asked)
+    }
+
+    fn a_message() -> ContactRequest {
+        ContactRequest::CarryMessage {
+            sealed: kotton_wire::ipc::SealedDm { ephemeral_pub: String::new(), nonce: String::new(), body: String::new() },
+        }
+    }
+
+    fn asks(asked: &AtomicUsize) -> usize {
+        asked.load(Ordering::SeqCst)
+    }
+
+    /// **After the stands move, a delivery to a contact whose note names an address of this
+    /// device's relay is made at the address the stands are at and at no other; before any
+    /// move, at the address kept.**
+    #[tokio::test]
+    async fn after_the_stands_move_a_delivery_goes_to_the_address_they_are_at() {
+        let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
+        let reach = Reachability::new(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32]));
+        holding_its_relays(&reach);
+        let (me, them) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes());
+
+        assert!(deliver(&reach, &kept, &me, &them, &a_message(), None).await.is_err(), "nobody holds the door");
+        assert!(asks(&at_kept) > 0, "before any move, no delivery was made at the address kept");
+        assert_eq!(asks(&at_other), 0, "before any move, a delivery was made at the other address");
+
+        move_stands(&reach, &kept, &other).await;
+        let before = asks(&at_kept);
+        assert!(deliver(&reach, &kept, &me, &them, &a_message(), None).await.is_err());
+        assert!(asks(&at_other) > 0, "no delivery was made where the stands are");
+        assert_eq!(asks(&at_kept), before, "a delivery was made at the address kept after the stands moved");
+    }
+
+    /// **A delivery under a deadline ends at that deadline while the stands walk:** it waits for
+    /// the walk inside its own time, and no timer of its own is added.
+    #[tokio::test]
+    async fn a_delivery_under_a_deadline_ends_at_it_while_the_stands_walk() {
+        let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
+        let reach = Arc::new(Reachability::new(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32])));
+        holding_its_relays(&reach);
+        let walking = Arc::new(tokio::sync::Notify::new());
+        let walk = {
+            let (reach, kept, walking) = (Arc::clone(&reach), kept.clone(), Arc::clone(&walking));
+            tokio::spawn(async move {
+                walk_at(&reach, &kept, |u| {
+                    let first = u == kept;
+                    let walking = Arc::clone(&walking);
+                    async move {
+                        if first {
+                            return Err(silent());
+                        }
+                        walking.notify_one();
+                        std::future::pending().await
+                    }
+                })
+                .await
+            })
+        };
+        walking.notified().await;
+        let (me, them) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes());
+        let deadline = std::time::Duration::from_millis(300);
+        let began = std::time::Instant::now();
+        let ended = tokio::time::timeout(deadline, deliver(&reach, &kept, &me, &them, &a_message(), None)).await;
+        assert!(ended.is_err(), "the delivery did not wait for the walk");
+        assert!(began.elapsed() < deadline + std::time::Duration::from_millis(200), "the delivery outlived its deadline");
+        assert_eq!((asks(&at_kept), asks(&at_other)), (0, 0));
+        walk.abort();
+    }
 }

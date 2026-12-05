@@ -456,7 +456,14 @@ impl DaemonMessageHost<'_> {
         let admission = self.runtime.reachability().present_at_supplied(user_id, relay, handed);
         match tokio::time::timeout(
             PATH_TIMEOUT,
-            kotton_peer::contact_delivery::deliver(relay, key, &member.public_key, request, admission),
+            kotton_peer::contact_delivery::deliver(
+                self.runtime.reachability(),
+                relay,
+                key,
+                &member.public_key,
+                request,
+                admission,
+            ),
         )
         .await
         {
