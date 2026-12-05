@@ -9,6 +9,16 @@
 //! the node stands at, and inside it the two may be introduced on a local network
 //! (`crate::introduction`).
 //!
+//! # What crosses
+//!
+//! The dial carries the one handshake on one QUIC stream, under TLS that carries no identity
+//! (`kotton_net::transport::quic::connection::dial`): the same handshake, the same ask and the
+//! same offer as a circuit's. Where no second message opened under the key held for the node,
+//! the rung failed (nothing there, or another machine at that address) and the dial goes on to
+//! the circuit. Where it opened, the node is there, and what follows is its answer: an ask that
+//! is not satisfied, or a close, ends the dial ([`DirectDial::Answered`]) and the circuit is
+//! not tried, since the same door would answer the same.
+//!
 //! A relay keeps no address for a label and answers none (the decision kotton-protocol records as
 //! *a relay keeps no address for a label and answers none; the addresses of a direct path cross
 //! inside the circuit the two ends already have*). So there is no rung that publishes an address
@@ -16,15 +26,11 @@
 //! by an address so exchanged: a direct path across networks is made through the circuit, and is
 //! not built here.
 
-use std::{
-    collections::HashSet,
-    net::SocketAddr,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use kotton_net::transport::quic::tls::{self, Ed25519DeviceCert, PairedDeviceVerifier};
-use kotton_crypto::ed25519::VerifyingKey;
+use kotton_net::transport::quic::connection::{self as quic, QuicChannel};
+use kotton_net::transport::{CircuitOffer, DialEnded};
+use kotton_sys::net::TransportError;
 use kotton_diag::{Event, EventBus, EventCategory, EventLevel};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -226,8 +232,14 @@ pub enum NatError {
 /// Outcome of a [`direct_dial`] attempt.
 #[derive(Debug)]
 pub enum DirectDial {
-    /// The direct QUIC path succeeded (a local network, or an open firewall).
-    Direct(quinn::Connection),
+    /// The direct QUIC path succeeded (a local network, or an open firewall), and the node
+    /// admitted this dial.
+    Direct(Box<QuicChannel>),
+
+    /// The node answered at the address held, under the key held for it, and did not admit
+    /// this dial: [`TransportError::NotAdmitted`] where it asked and nothing was offered. The
+    /// circuit is not tried.
+    Answered(TransportError),
 
     /// No direct path: the dialer goes through the relay's circuit.
     Failed(NatError),
@@ -237,14 +249,16 @@ pub enum DirectDial {
 
 /// Attempt a direct QUIC connection to `peer_pubkey` at the address held for it.
 ///
-/// * `device_signing_key` — local Ed25519 signing key (mTLS).
+/// * `device_signing_key` — local Ed25519 signing key, whose Montgomery form is the dial's
+///   static in the handshake.
+/// * `offer` — what the dial offers if the node asks for its events.
 /// * `peer_pubkey` — remote device's 32-byte Ed25519 public key.
 /// * `direct_addr` — peer's last-known IP:port; `None` is no direct path.
 /// * `config` — the dial's parameters.
 /// * `event_bus` — optional structured event sink.
 pub async fn direct_dial(
     device_signing_key: &ed25519_dalek::SigningKey,
-    offer: &tls::CertOffer,
+    offer: &CircuitOffer,
     peer_pubkey: [u8; 32],
     direct_addr: Option<SocketAddr>,
     config: &NatConfig,
@@ -263,9 +277,10 @@ pub async fn direct_dial(
             Ok(conn) => {
                 info!(peer = %addr, "NAT: direct path succeeded");
                 emit(EventLevel::Info, format!("Direct QUIC to {addr}"));
-                return DirectDial::Direct(conn);
+                return DirectDial::Direct(Box::new(conn));
             }
-            Err(e) => debug!(peer = %addr, err = %e, "NAT: direct failed"),
+            Err(DialEnded::Answered(e)) => return DirectDial::Answered(e),
+            Err(DialEnded::Unanswered(e)) => debug!(peer = %addr, err = %e, "NAT: direct failed"),
         }
     }
 
@@ -277,36 +292,20 @@ pub async fn direct_dial(
 
 async fn try_direct_quic(
     device_signing_key: &ed25519_dalek::SigningKey,
-    offer: &tls::CertOffer,
+    offer: &CircuitOffer,
     peer_pubkey: [u8; 32],
     peer_addr: SocketAddr,
     config: &NatConfig,
-) -> Result<quinn::Connection, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let device_cert = Ed25519DeviceCert::from_signing_key_with_offer(device_signing_key, offer)
-        .map_err(|e| e.to_string())?;
-    // Bytes the Ed25519 rule refuses are no key, and admit nothing.
-    let paired: HashSet<_> = VerifyingKey::from_bytes(&peer_pubkey).into_iter().collect();
-    let verifier = PairedDeviceVerifier::new(Arc::new(RwLock::new(paired)));
-    let client_cfg = tls::build_peer_client_config(&device_cert, verifier, provider, config.keepalive())
-        .map_err(|e| e.to_string())?;
-
-    let bind = kotton_net::transport::outbound_bind_addr(peer_addr);
-    let endpoint = quinn::Endpoint::client(bind).map_err(|e| e.to_string())?;
-
-    let conn_fut = async {
-        endpoint
-            .connect_with(client_cfg, peer_addr, "kotton-peer")
-            .map_err(|e| e.to_string())?
-            .await
-            .map_err(|e| e.to_string())
-    };
-
-    match tokio::time::timeout(config.direct_timeout, conn_fut).await {
-        Ok(Ok(conn)) => Ok(conn),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(format!("direct timeout {:?}", config.direct_timeout)),
-    }
+) -> Result<QuicChannel, DialEnded> {
+    quic::dial(
+        peer_addr,
+        device_signing_key,
+        &peer_pubkey,
+        offer,
+        config.keepalive(),
+        config.direct_timeout,
+    )
+    .await
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -329,35 +328,57 @@ mod tests {
         assert!(format!("{:?}", err).contains("AllPathsFailed"));
     }
 
+    /// A peer listener on loopback under `server`'s key admitting `client`'s, answering every
+    /// request with its own bytes, its connections timed out after `idle` with nothing
+    /// received.
+    pub(crate) fn echo_listener(
+        server: &ed25519_dalek::SigningKey,
+        client: &ed25519_dalek::SigningKey,
+        idle: Duration,
+    ) -> SocketAddr {
+        use kotton_net::transport::quic::beneath;
+        use kotton_net::transport::{Door, HeldKeys};
+        let mut transport = beneath::listener_transport();
+        transport.max_idle_timeout(Some(idle.try_into().unwrap()));
+        let config = beneath::listener_config_with(beneath::listener_tls().unwrap(), transport).unwrap();
+        let admitted = kotton_crypto::ed25519::VerifyingKey::from_bytes(&client.verifying_key().to_bytes()).unwrap();
+        let door = Door::new(
+            std::slice::from_ref(server),
+            Arc::new(HeldKeys::only(Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admitted]))))),
+        )
+        .unwrap();
+        let listener = quic::QuicDoorListener::bind_with(config, "127.0.0.1:0".parse().unwrap(), door).unwrap();
+        let addr = listener.local_addr();
+        tokio::spawn(async move {
+            while let Some(conn) = listener.accept().await {
+                tokio::spawn(async move { while let Ok(true) = conn.serve_one_request(|req| async move { req }).await {} });
+            }
+        });
+        addr
+    }
+
     /// The direct rung carries the configured keep-alive, so a connection a
     /// remote holds outlives a quiet spell longer than the idle timeout. Red
     /// while `try_direct_quic` built its client with no keep-alive — the
     /// landlord-drop tests' `open_bi failed: timed out`.
     #[tokio::test]
     async fn a_direct_connection_outlives_a_quiet_spell_longer_than_its_idle_timeout() {
-        use crate::channel::redial_tests::{echo_peer, keys};
         use crate::channel::PeerChannel;
-        let (server, client) = keys();
+        let (server, client) = (ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]), ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]));
         let idle = Duration::from_millis(2500);
-        let addr = echo_peer(&server, &client, idle);
+        let addr = echo_listener(&server, &client, idle);
         let config = NatConfig {
             keepalive_interval_secs: 1,
             ..NatConfig::default()
         };
-        let conn = try_direct_quic(
-            &client,
-            &tls::CertOffer::default(),
-            server.verifying_key().to_bytes(),
-            addr,
-            &config,
-        )
-        .await
-        .expect("a direct dial on loopback");
+        let conn = try_direct_quic(&client, &CircuitOffer::default(), server.verifying_key().to_bytes(), addr, &config)
+            .await
+            .expect("a direct dial on loopback");
 
         tokio::time::sleep(idle + Duration::from_millis(1500)).await;
 
-        assert!(conn.close_reason().is_none(), "kept alive: {:?}", conn.close_reason());
-        let link = crate::QuicPeerChannel::new(conn);
+        assert!(!conn.is_closed(), "kept alive: {:?}", conn.connection().close_reason());
+        let link = crate::DirectChannel::new(conn);
         assert_eq!(link.request(b"still here").await.unwrap(), b"still here");
     }
 

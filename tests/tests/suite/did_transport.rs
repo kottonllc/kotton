@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::SigningKey;
-use kotton_sys::net::{Address, Discovery, Transport};
-use kotton_net::{Ed25519DeviceCert, QuicTransport};
+use kotton_sys::net::Discovery;
+use kotton_net::Ed25519DeviceCert;
 use kotton_schemas::AppManifest;
 use rand::rngs::OsRng;
 
@@ -30,135 +30,339 @@ fn cert_pubkey_matches_signing_key() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 2 — QUIC mTLS bidirectional data
+// The peer listener's QUIC path: the handshake on one stream, beneath it TLS
+// that carries no identity (kotton-protocol's *One handshake admits a device,
+// by the identity's log*).
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn quic_mtls_bidirectional_data() {
-    let key_a = SigningKey::generate(&mut OsRng);
-    let key_b = SigningKey::generate(&mut OsRng);
-    let pub_a = key_a.verifying_key().to_bytes();
-    let pub_b = key_b.verifying_key().to_bytes();
+use kotton_net::transport::quic::{beneath, QuicDoorListener};
+use kotton_net::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Peer, RelayedConnection};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    let allowlist_a = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_b).unwrap()])));
-    let allowlist_b = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_a).unwrap()])));
-
-    let transport_a = QuicTransport::new_peer(&key_a, allowlist_a).unwrap();
-    let transport_b = QuicTransport::new_peer(&key_b, allowlist_b).unwrap();
-
-    let listener = transport_a
-        .listen(&Address::Quic("127.0.0.1:0".parse().unwrap()))
-        .await
-        .unwrap();
-    let server_addr = listener.local_addr().clone();
-
-    // One-shot channel: client signals server once it has received the echo,
-    // so the server keeps its Quinn connection alive until delivery is certain.
-    let (echo_received_tx, echo_received_rx) = tokio::sync::oneshot::channel::<()>();
-
-    // Server: accept one connection, receive a message, echo it back.
-    let server = tokio::spawn(async move {
-        let conn = listener.accept().await.expect("server accept");
-        let data = conn.receive().await.expect("server receive");
-        conn.send(&data).await.expect("server echo");
-        // Hold connection alive until client confirms receipt.
-        let _ = echo_received_rx.await;
-        data
-    });
-
-    let conn_b = transport_b
-        .connect(&server_addr)
-        .await
-        .expect("client connect");
-    let msg = b"hello quic mTLS";
-    conn_b.send(msg).await.expect("client send");
-    let echo = conn_b.receive().await.expect("client receive");
-    // Signal server it may now drop the connection.
-    let _ = echo_received_tx.send(());
-
-    assert_eq!(echo, msg, "echo must match sent payload");
-
-    let server_received = server.await.expect("server task");
-    assert_eq!(server_received, msg, "server received the same payload");
+/// How a recorded stream's reading ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ended {
+    /// The far side finished the stream.
+    Finished,
+    /// The far side reset the stream.
+    Reset,
+    /// The connection was lost under the close it carried.
+    Lost(quinn::ConnectionError),
 }
 
-// ---------------------------------------------------------------------------
-// Task 3 — Allowlist rejection
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn quic_mtls_rejects_unpaired_device() {
-    let key_a = SigningKey::generate(&mut OsRng);
-    let key_b = SigningKey::generate(&mut OsRng);
-    let key_c = SigningKey::generate(&mut OsRng);
-    let pub_a = key_a.verifying_key().to_bytes();
-    let pub_b = key_b.verifying_key().to_bytes();
-
-    // A allows only B; C is unknown to A.
-    let allowlist_a = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_b).unwrap()])));
-    // C trusts A so C's TLS verifier accepts A's server cert — only A's
-    // verifier of C's client cert matters for the rejection.
-    let allowlist_c = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_a).unwrap()])));
-
-    let transport_a = QuicTransport::new_peer(&key_a, allowlist_a).unwrap();
-    let transport_c = QuicTransport::new_peer(&key_c, allowlist_c).unwrap();
-
-    let listener = transport_a
-        .listen(&Address::Quic("127.0.0.1:0".parse().unwrap()))
-        .await
-        .unwrap();
-    let server_addr = listener.local_addr().clone();
-
-    // C attempts to connect; A rejects C's client cert at the TLS handshake.
-    let result = transport_c.connect(&server_addr).await;
-    assert!(
-        result.is_err(),
-        "unpaired device must be rejected at TLS handshake"
-    );
+/// What a recorded stream read and wrote, and how its reading ended.
+#[derive(Default)]
+struct Record {
+    read: Vec<u8>,
+    written: Vec<u8>,
+    ended: Option<Ended>,
 }
 
-// ---------------------------------------------------------------------------
-// Task 4 — Revocation (live allowlist update)
-// ---------------------------------------------------------------------------
+/// One QUIC stream, opened raw, read and written as the handshake reads and writes it, with
+/// every byte and the end of its reading recorded. A connection lost under its close reads as
+/// the stream's end, as the transport's own stream reads it.
+struct Recorded {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    record: Arc<std::sync::Mutex<Record>>,
+}
 
-#[tokio::test]
-async fn quic_mtls_revocation_live() {
-    let key_a = SigningKey::generate(&mut OsRng);
-    let key_b = SigningKey::generate(&mut OsRng);
-    let pub_a = key_a.verifying_key().to_bytes();
-    let pub_b = key_b.verifying_key().to_bytes();
+impl AsyncRead for Recorded {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let record = Arc::clone(&self.record);
+        match Pin::new(&mut self.recv).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let got = &buf.filled()[before..];
+                let mut record = record.lock().unwrap();
+                if got.is_empty() {
+                    record.ended.get_or_insert(Ended::Finished);
+                }
+                record.read.extend_from_slice(got);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                let read = e.get_ref().and_then(|i| i.downcast_ref::<quinn::ReadError>()).cloned();
+                let mut record = record.lock().unwrap();
+                match read {
+                    Some(quinn::ReadError::ConnectionLost(lost)) => {
+                        record.ended.get_or_insert(Ended::Lost(lost));
+                        Poll::Ready(Ok(()))
+                    }
+                    Some(quinn::ReadError::Reset(_)) => {
+                        record.ended.get_or_insert(Ended::Reset);
+                        Poll::Ready(Err(e))
+                    }
+                    _ => Poll::Ready(Err(e)),
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
 
-    let allowlist_a = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_b).unwrap()])));
-    let allowlist_b = Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_a).unwrap()])));
+impl AsyncWrite for Recorded {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let record = Arc::clone(&self.record);
+        match AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                record.lock().unwrap().written.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
-    // Keep a clone of allowlist_a to modify after transport creation.
-    let transport_a = QuicTransport::new_peer(&key_a, Arc::clone(&allowlist_a)).unwrap();
-    let transport_b = QuicTransport::new_peer(&key_b, allowlist_b).unwrap();
-
-    let listener = transport_a
-        .listen(&Address::Quic("127.0.0.1:0".parse().unwrap()))
+/// A QUIC connection to the listener at `addr`, dialled as the direct rung dials (the dial's
+/// own configuration), and its one stream opened.
+async fn raw_open(addr: std::net::SocketAddr) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint
+        .connect_with(beneath::dial_config(None).unwrap(), addr, beneath::UNSENT_NAME)
+        .unwrap()
         .await
-        .unwrap();
-    let server_addr = listener.local_addr().clone();
+        .expect("the listener completes QUIC with anyone");
+    let (send, recv) = conn.open_bi().await.unwrap();
+    (endpoint, conn, send, recv)
+}
 
-    // Pre-revocation: connection from B must succeed.
-    let (conn_result, _server_conn) =
-        tokio::join!(transport_b.connect(&server_addr), listener.accept());
-    assert!(
-        conn_result.is_ok(),
-        "pre-revocation connection must succeed; error: {:?}",
-        conn_result.err()
-    );
+/// A recorded stream to the listener at `addr`, and its record.
+async fn recorded(addr: std::net::SocketAddr) -> (quinn::Endpoint, quinn::Connection, Recorded, Arc<std::sync::Mutex<Record>>) {
+    let (endpoint, conn, send, recv) = raw_open(addr).await;
+    let record = Arc::new(std::sync::Mutex::new(Record::default()));
+    (endpoint, conn, Recorded { send, recv, record: Arc::clone(&record) }, record)
+}
 
-    // Revoke B — write to the shared allowlist without restarting any process.
-    allowlist_a.write().unwrap().remove(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&pub_b).unwrap());
+/// A listener at loopback answering under `door_key`, admitting the live set `keys`.
+fn listening(door_key: &SigningKey, keys: Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>>) -> QuicDoorListener {
+    let door = Door::new(std::slice::from_ref(door_key), Arc::new(HeldKeys::only(keys))).unwrap();
+    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap()
+}
 
-    // Post-revocation: B's next connection must be rejected.
-    let result = transport_b.connect(&server_addr).await;
-    assert!(
-        result.is_err(),
-        "post-revocation connection must fail without daemon restart"
-    );
+fn held(keys: &[&SigningKey]) -> Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>> {
+    Arc::new(RwLock::new(
+        keys.iter()
+            .map(|k| kotton_crypto::ed25519::VerifyingKey::from_bytes(&k.verifying_key().to_bytes()).unwrap())
+            .collect(),
+    ))
+}
+
+/// The certificate the listener showed on `conn`.
+fn shown(conn: &quinn::Connection) -> Vec<u8> {
+    let identity = conn.peer_identity().expect("the listener shows a certificate");
+    let chain = identity
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .expect("a certificate chain");
+    assert_eq!(chain.len(), 1, "one certificate, and no chain");
+    chain[0].to_vec()
+}
+
+/// Every byte string a key is: its Ed25519 form and its Montgomery form.
+fn forms_of(key: &SigningKey) -> [[u8; 32]; 2] {
+    let public = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap();
+    [*public.as_bytes(), kotton_crypto::x25519::ed25519_pub_to_x25519(&public).to_bytes()]
+}
+
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// **The first flights on the QUIC path hold no durable key.** The listener's certificate is
+/// neither the listener's key nor the dialer's, in either form, and two connections to one
+/// listener are shown two different certificates. The dialer presents no certificate: the
+/// listener's side of the admitted connection has no peer identity from TLS. And every byte
+/// the handshake wrote and read on the stream, the first three frames and what follows, holds
+/// neither side's static in either form. The connection is admitted all the same, as the
+/// dialer's key.
+#[tokio::test]
+async fn the_first_flights_on_quic_hold_no_durable_key() {
+    let door_key = SigningKey::generate(&mut OsRng);
+    let dialer = SigningKey::generate(&mut OsRng);
+    let listener = listening(&door_key, held(&[&dialer]));
+    let addr = listener.local_addr();
+    let door_pub = door_key.verifying_key().to_bytes();
+
+    let mut certificates = Vec::new();
+    for _ in 0..2 {
+        let (_endpoint, conn, stream, record) = recorded(addr).await;
+        certificates.push(shown(&conn));
+        let dialled = RelayedConnection::dial(stream, &dialer, &door_pub, &CircuitOffer::default()).await;
+        assert!(dialled.is_ok(), "the held key is admitted: {:?}", dialled.err());
+        let admitted = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the listener hands out the admitted connection")
+            .expect("the listener is open");
+        assert!(
+            admitted.connection().peer_identity().is_none(),
+            "the dialer presented a certificate"
+        );
+        assert_eq!(
+            admitted.peer(),
+            &Peer::Key(kotton_crypto::DidKeyMethod::from_public_key_bytes(&dialer.verifying_key().to_bytes()).unwrap().to_string()),
+            "the handshake names the dialer by its key"
+        );
+        let record = record.lock().unwrap();
+        assert!(record.written.len() > 3 && !record.read.is_empty(), "the handshake crossed the stream");
+        for key in [&door_key, &dialer] {
+            for form in forms_of(key) {
+                assert!(!holds(&record.written, &form), "a static crossed in the dialer's frames");
+                assert!(!holds(&record.read, &form), "a static crossed in the listener's frames");
+            }
+        }
+    }
+    for certificate in &certificates {
+        for key in [&door_key, &dialer] {
+            for form in forms_of(key) {
+                assert!(!holds(certificate, &form), "the listener's certificate holds a durable key");
+            }
+        }
+    }
+    assert_ne!(certificates[0], certificates[1], "two connections were shown one certificate");
+}
+
+/// The frames a stream read, each as its two length bytes say.
+fn frames(mut read: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while read.len() >= 2 {
+        let len = usize::from(u16::from_be_bytes([read[0], read[1]]));
+        assert!(read.len() >= 2 + len, "a frame read in part: {} of {len} bytes", read.len() - 2);
+        out.push(read[2..2 + len].to_vec());
+        read = &read[2 + len..];
+    }
+    assert!(read.is_empty(), "bytes after the last whole frame: {read:?}");
+    out
+}
+
+/// The one close: QUIC's application close, code 0, no reason.
+fn the_one_close() -> Ended {
+    Ended::Lost(quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+        error_code: 0u32.into(),
+        reason: Default::default(),
+    }))
+}
+
+/// **Every refusal on the QUIC path reads the same.** A dial under another responder key and
+/// an opening in a version the listener does not speak are read one frame and written
+/// nothing. A key the listener does not hold, offering nothing, has completed the handshake,
+/// so it is written the second message and the ask, as anyone who holds the listener's key
+/// is; the ask is the length the admitting frame is. A stream that stops in the middle of its
+/// first frame is closed when the wait runs out, having been written nothing. After each,
+/// the stream's reading ends in the connection lost under the one close, the application
+/// close with code 0 and no reason, and not in the stream finished or reset; and no byte
+/// follows the last handshake frame. Nothing of timing is asserted.
+#[tokio::test]
+async fn every_refusal_reads_the_same() {
+    let door_key = SigningKey::generate(&mut OsRng);
+    let (admitted, stranger) = (SigningKey::generate(&mut OsRng), SigningKey::generate(&mut OsRng));
+    let listener = listening(&door_key, held(&[&admitted]));
+    let addr = listener.local_addr();
+    let door_pub = door_key.verifying_key().to_bytes();
+
+    // The control: the held key is written the second message and the admitting frame.
+    let (_e, _c, stream, record) = recorded(addr).await;
+    RelayedConnection::dial(stream, &admitted, &door_pub, &CircuitOffer::default())
+        .await
+        .expect("the held key is admitted");
+    let admitting = frames(&record.lock().unwrap().read);
+    assert_eq!(admitting.len(), 2, "the second message and the admitting frame: {admitting:?}");
+
+    // Another responder key: one frame read, nothing written.
+    let other = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+    let (_e, conn, stream, record) = recorded(addr).await;
+    let dialled = RelayedConnection::dial(stream, &admitted, &other, &CircuitOffer::default()).await;
+    assert!(matches!(dialled, Err(DialEnded::Unanswered(_))), "{:?}", dialled.err());
+    conn.closed().await;
+    {
+        let record = record.lock().unwrap();
+        assert!(record.read.is_empty(), "another key's dial was written {} bytes", record.read.len());
+        assert_eq!(record.ended, Some(the_one_close()), "another key: the close");
+    }
+
+    // A version the listener does not speak: the opening, with its version byte changed.
+    let (_e, conn, mut send, mut recv) = raw_open(addr).await;
+    let (_, mut opening) = kotton_handshake::Initiator::open(
+        &kotton_crypto::x25519::ed25519_priv_to_x25519(&admitted),
+        &kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&door_pub).unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    opening[0] = opening[0].wrapping_add(0x70);
+    send.write_all(&opening).await.unwrap();
+    let read = recv.read_to_end(1 << 16).await;
+    match read {
+        Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(lost))) => {
+            assert_eq!(Ended::Lost(lost), the_one_close(), "an unspoken version: the close")
+        }
+        other => panic!("an unspoken version: the stream ended otherwise: {other:?}"),
+    }
+    drop(conn);
+
+    // A key the listener does not hold, offering nothing: the second message and the ask,
+    // the ask the admitting frame's length, then the close.
+    let (_e, conn, stream, record) = recorded(addr).await;
+    let dialled = RelayedConnection::dial(stream, &stranger, &door_pub, &CircuitOffer::default()).await;
+    match dialled {
+        Err(DialEnded::Answered(kotton_sys::net::TransportError::NotAdmitted)) => {}
+        other => panic!("a key not held, offering nothing: {:?}", other.err()),
+    }
+    conn.closed().await;
+    {
+        let record = record.lock().unwrap();
+        let asked = frames(&record.read);
+        assert_eq!(asked.len(), 2, "the second message and the ask: {asked:?}");
+        assert_eq!(asked[0].len(), admitting[0].len(), "the second message is the second message");
+        assert_eq!(asked[1].len(), admitting[1].len(), "the ask is not the admitting frame's length");
+        assert_eq!(record.ended, Some(the_one_close()), "a key not held: the close");
+    }
+
+    // A stream stopped in its first frame: closed at the wait, having been written nothing.
+    let (_e, _conn, mut send, mut recv) = raw_open(addr).await;
+    send.write_all(&opening[..2]).await.unwrap();
+    let read = recv.read_to_end(1 << 16).await;
+    match read {
+        Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(lost))) => {
+            assert_eq!(Ended::Lost(lost), the_one_close(), "a wait run out: the close")
+        }
+        other => panic!("a wait run out: the stream ended otherwise: {other:?}"),
+    }
+}
+
+/// **A key removed from the live set is refused at its next connection**, with no restart:
+/// admitted before, and after the removal its dial ends in the listener's answer that the key
+/// is not admitted.
+#[tokio::test]
+async fn a_removed_key_is_refused_at_its_next_connection() {
+    use kotton_net::transport::quic::connection::dial;
+    let door_key = SigningKey::generate(&mut OsRng);
+    let device = SigningKey::generate(&mut OsRng);
+    let keys = held(&[&device]);
+    let listener = listening(&door_key, Arc::clone(&keys));
+    let addr = listener.local_addr();
+    let door_pub = door_key.verifying_key().to_bytes();
+    let within = Duration::from_secs(5);
+
+    let before = dial(addr, &device, &door_pub, &CircuitOffer::default(), None, within).await;
+    assert!(before.is_ok(), "the held key is admitted: {:?}", before.err());
+
+    keys.write()
+        .unwrap()
+        .remove(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&device.verifying_key().to_bytes()).unwrap());
+
+    match dial(addr, &device, &door_pub, &CircuitOffer::default(), None, within).await {
+        Err(DialEnded::Answered(kotton_sys::net::TransportError::NotAdmitted)) => {}
+        other => panic!("the removed key's next dial: {:?}", other.err()),
+    }
 }
 
 // ---------------------------------------------------------------------------

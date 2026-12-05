@@ -105,7 +105,7 @@ type Forms = HashMap<[u8; 32], Option<[u8; 32]>>;
 pub struct HeldKeys {
     keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     /// Each held key's Montgomery form, made once per key rather than at every connection.
-    /// Entries for keys no longer held are let go the next time a key is added.
+    /// Entries for keys no longer held are let go at the next connection's lookup.
     forms: Arc<Mutex<Forms>>,
     admission: Admission,
 }

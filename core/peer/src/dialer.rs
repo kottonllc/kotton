@@ -62,13 +62,15 @@ pub enum RowsSay {
 ///
 /// Steps performed:
 /// 1. Build [`NatConfig`] from `rt.config.nat`.
-/// 2. Run [`direct_dial`] — tries direct QUIC to the address held, then the relay's circuit.
-/// 3. Wrap the resulting `quinn::Connection` in a [`QuicPeerChannel`].
+/// 2. Run [`direct_dial`] — the handshake over direct QUIC to the address held, then over
+///    the relay's circuit.
+/// 3. Wrap the handshake's channel in a [`PeerChannel`].
 /// 4. Wrap the channel in a [`KottonPeerObjectStorage`] targeting `user_id`'s
 ///    `"local"` mount on the remote daemon.
 ///
 /// Returns an error when the node is reached neither at the address held for it
-/// nor through its relay's circuit.
+/// nor through its relay's circuit, or when it answered at the address held and did not
+/// admit the dial.
 #[derive(Clone)]
 pub struct Dialer {
     signing_key: ed25519_dalek::SigningKey,
@@ -144,8 +146,9 @@ impl Dialer {
         self
     }
 
-    /// What a circuit offers a door that asks: the same events the certificate carries, or
-    /// the claim.
+    /// What a dial offers a door that asks, on the direct rung and on a circuit alike: the
+    /// same events the certificate carries, or the claim. The signed claim a certificate
+    /// carries is not sent to a peer listener.
     fn circuit_offer(&self) -> CircuitOffer {
         CircuitOffer {
             events: self.offer.admission.clone(),
@@ -309,7 +312,7 @@ async fn open_channel(
 
     let result = direct_dial(
         &rt.signing_key,
-        &rt.offer,
+        &rt.circuit_offer(),
         node.public_key,
         direct_addr,
         &config,
@@ -325,7 +328,16 @@ async fn open_channel(
     let channel: Arc<dyn crate::channel::PeerChannel> = match result {
         DirectDial::Direct(conn) => {
             observed_direct_addr = Some(conn.remote_address());
-            Arc::new(QuicPeerChannel::new(conn))
+            Arc::new(crate::DirectChannel::new(*conn))
+        }
+        // The node answered at the address held, under its key, and did not admit this dial.
+        // The circuit is not tried: the same door would answer the same.
+        DirectDial::Answered(e) => {
+            let said = format!(
+                "peer '{}' answered at the address held and did not admit this dial: {e}",
+                node.device_did
+            );
+            return Err(anyhow::Error::new(e).context(said));
         }
         DirectDial::Failed(e) => {
             // No direct path: the relay's circuit. The relay bridges a WebSocket;
@@ -373,12 +385,13 @@ async fn open_channel(
                     }
                 }
                 Err(relay_err) => {
-                    return Err(anyhow::anyhow!(
+                    let said = format!(
                         "peer '{}' was not reached at an address held ({}) nor through its relay's circuit ({})",
-                        node.device_did,
-                        e,
-                        relay_err
-                    ));
+                        node.device_did, e, relay_err
+                    );
+                    // The circuit's error is kept beneath, so the door's word that this key is
+                    // not admitted is read by its type ([`crate::refused_this_key`]).
+                    return Err(relay_err.context(said));
                 }
             }
         }
@@ -518,7 +531,10 @@ async fn relayed_dial(
             .await
         {
             Ok(conn) => return Ok(conn),
-            Err(e) => last_err = Some(anyhow::anyhow!("relay dial: {e}")),
+            Err(e) => {
+                let said = format!("relay dial: {e}");
+                last_err = Some(anyhow::Error::new(e).context(said));
+            }
         }
     }
     Err(last_err.expect("circuit_attempts is never empty"))

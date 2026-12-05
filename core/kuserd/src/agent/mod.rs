@@ -4173,6 +4173,9 @@ mod revoke_device_tests;
 mod peer_key_tests;
 
 #[cfg(test)]
+mod claim_request_tests;
+
+#[cfg(test)]
 mod co_member_tests;
 
 #[cfg(test)]

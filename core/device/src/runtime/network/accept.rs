@@ -6,8 +6,15 @@
 //! peer closes the connection.  Each request is dispatched through the
 //! caller-supplied [`PeerHandler`].  The loop ends when its listener
 //! closes or its handle is aborted.
+//!
+//! `spawn_door_accept_loop` serves the peer listener's QUIC path, where the handshake
+//! has already admitted each connection before it is handed here: every request on
+//! it is served as the [`Peer`](kotton_peer::door::Peer) the handshake named. A
+//! connection the door refused never reaches this loop, and nothing here writes a
+//! line naming the peer.
 
 use crate::runtime::DeviceRuntime;
+use kotton_net::transport::quic::QuicDoorListener;
 use kotton_peer::PeerHandler;
 use kotton_sys::net::{Listener, RequestHandler, TransportError};
 use kotton_diag::{Event, EventCategory, EventLevel};
@@ -108,6 +115,44 @@ impl DeviceRuntime {
                     }
                 }
             }
+        })
+    }
+}
+
+impl DeviceRuntime {
+    /// Spawn the accept loop for the peer listener's handshake path.
+    ///
+    /// Each admitted connection is served on its own task, request by request, as the
+    /// peer the handshake named, until it closes or a request fails. The loop ends when
+    /// the listener closes or the returned handle is aborted.
+    pub(crate) fn spawn_door_accept_loop(
+        self: &Arc<Self>,
+        listener: Arc<QuicDoorListener>,
+        handler: PeerHandler,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            tracing::info!("peer listener accept loop started");
+            while let Some(conn) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let h = handler.clone();
+                        let peer = conn.peer().clone();
+                        match conn
+                            .serve_one_request(move |req| async move { h.serve(peer, req).await })
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::debug!(error = %e, "peer listener connection ended");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            tracing::info!("peer listener accept loop stopped");
         })
     }
 }

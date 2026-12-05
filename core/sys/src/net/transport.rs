@@ -182,6 +182,13 @@ pub enum TransportError {
     #[error("Another key: {0}")]
     AnotherKey(String),
 
+    /// The door answered under the key held for it that this key is not admitted there as
+    /// things stand: it asked for events, and the dialer had none to offer. The ask is sealed
+    /// in the handshake's channel, so only the holder of the door's key could have made it;
+    /// nothing between the two can say this.
+    #[error("the peer answered under its key that this key is not admitted there")]
+    NotAdmitted,
+
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigError(String),

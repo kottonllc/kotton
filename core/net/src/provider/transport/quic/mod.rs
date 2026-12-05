@@ -8,13 +8,22 @@
 //! - Multiple bidirectional streams per connection
 //! - Built-in congestion control
 //!
-//! # Peer-to-peer connections
+//! # The peer listener
 //!
-//! Use `QuicTransport::new_peer()` for Kotton-to-Kotton device connections.
-//! This sets up mutual TLS (mTLS) using the device's Ed25519 identity key, so
-//! any unpaired device is rejected at the TLS handshake before it can exchange
-//! any messages.
+//! A device's and a vault's peer listener, and the direct dial to one, carry the one
+//! handshake on one stream, under TLS that carries no identity
+//! ([`connection::QuicDoorListener`], [`connection::dial`], [`beneath`]).
+//!
+//! # Local doors, the introduced connection, pairing's socket
+//!
+//! `QuicTransport::new_peer()` still sets up mutual TLS (mTLS) using the device's Ed25519
+//! identity key for these, so any unpaired device is rejected at the TLS handshake before it
+//! can exchange any messages. Whatever it is built for, `QuicTransport::connect` writes no
+//! server name and no protocol name into its hello.
 
+pub mod beneath;
+#[cfg(test)]
+mod beneath_tests;
 pub mod connection;
 pub mod introduced;
 pub mod knocked;
@@ -26,6 +35,8 @@ pub use tls::{
     build_peer_server_config, extract_ed25519_pubkey_from_cert,
     BootstrapCertVerifier, Ed25519DeviceCert, PairedDeviceVerifier,
 };
+
+pub use connection::{QuicChannel, QuicDoorListener, QuicStream};
 
 use async_trait::async_trait;
 use connection::{QuicConnection, QuicListenerImpl};
@@ -139,9 +150,10 @@ impl QuicTransport {
 
     /// Default client config — accepts self-signed certs (used for non-peer connections).
     fn default_client_config() -> Result<ClientConfig, TransportError> {
-        let crypto = rustls::ClientConfig::builder()
+        let mut crypto = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
+        crypto.enable_sni = false;
 
         let mut config = ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(crypto)

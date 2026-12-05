@@ -36,6 +36,7 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_net::transport::quic::tls::Admission;
 use kotton_net::transport::relay_channel::NotStood;
+use kotton_net::transport::quic::QuicDoorListener;
 use kotton_net::transport::{Door, HeldKeys, RelayClient, RelayedInbound};
 use kotton_net::QuicTransport;
 use kotton_sys::net::{Address, Listener, Transport, TransportError};
@@ -101,7 +102,8 @@ pub struct DmDoor {
 
 pub struct Reachability {
     /// The device's operational Ed25519 key. Its Montgomery form is the static a circuit's
-    /// handshake answers under, and it authenticates the QUIC path's TLS.
+    /// handshake answers under, on a circuit and at the peer listener alike, and it
+    /// authenticates the local door's TLS.
     signing_key: SigningKey,
 
     /// The live reachability config — the source of truth both the dial side and
@@ -135,7 +137,7 @@ pub struct Reachability {
     relay_wanted: std::sync::atomic::AtomicUsize,
 
     /// The live allowlist of paired device keys — raw Ed25519 public keys,
-    /// consulted at every handshake, TLS or the circuit's, so removing one
+    /// consulted at every handshake, the local door's TLS or a door's, so removing one
     /// revokes access without a restart.
     ///
     /// It lives here because it answers two questions that must not diverge: who
@@ -390,7 +392,7 @@ impl Reachability {
     /// The live paired-key allowlist, for the daemon to seed and keep current as
     /// devices are paired and revoked.
     ///
-    /// One set, shared: the TLS verifier admits exactly the devices the
+    /// One set, shared: the peer listener admits exactly the devices the
     /// reservations stand for. Handing out the `Arc` rather than copies is what
     /// keeps that true — a second copy would drift the day one of them was updated
     /// and the other was not.
@@ -408,24 +410,6 @@ impl Reachability {
 
     pub fn paired_keys(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
         Arc::clone(&self.paired_keys)
-    }
-
-    /// Bind the QUIC peer-listener on `port`.
-    ///
-    /// Returns the bound listener; the caller owns the accept loop. Only devices
-    /// in [`paired_keys`](Self::paired_keys) can complete the handshake, and the
-    /// set is consulted at each one — removing a key revokes access without a
-    /// restart.
-    ///
-    /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1`: the run has
-    /// declared that nothing off this machine will dial it.
-    /// Read the bound address back off the socket and keep it, so this node can
-    /// tell a peer where to dial it. `local_addr()` is the only source that is
-    /// right for a port-0 bind.
-    fn remember_peer_listen_addr(&self, listener: &dyn Listener) {
-        if let Address::Quic(addr) = listener.local_addr() {
-            *self.peer_listen_addr.write().unwrap() = Some(*addr);
-        }
     }
 
     /// Bind the local-network door's listener
@@ -467,13 +451,22 @@ impl Reachability {
             .collect()
     }
 
-    pub async fn bind_peer_listener(&self, port: u16) -> Result<Box<dyn Listener>> {
-        let transport = QuicTransport::new_peer_with_admission(
-            &self.signing_key,
-            self.paired_keys(),
-            self.admission(),
+    /// Bind the QUIC peer listener on `port`: the handshake on each connection's one stream,
+    /// under TLS that carries no identity ([`QuicDoorListener`]).
+    ///
+    /// Returns the bound listener; the caller owns the accept loop. The listener answers under
+    /// this device's key, as each reservation's door does, and admits whom
+    /// [`paired_keys`](Self::paired_keys) and [`admission`](Self::admission) admit, asked at
+    /// each connection, so removing a key refuses it at its next connection without a restart.
+    ///
+    /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1`: the run has
+    /// declared that nothing off this machine will dial it.
+    pub async fn bind_peer_listener(&self, port: u16) -> Result<QuicDoorListener> {
+        let door = Door::new(
+            std::slice::from_ref(&self.signing_key),
+            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
         )
-        .map_err(|e| anyhow::anyhow!("failed to create peer QUIC transport: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("no door for the peer listener: {e}"))?;
 
         // A same-machine run binds loopback: peers on this host dial 127.0.0.1, so
         // the wide bind reaches nobody it needs to and costs a firewall dialog.
@@ -481,10 +474,11 @@ impl Reachability {
         let local_only = crate::scope::local_only();
         let bind = SocketAddr::from((crate::scope::bind_ip_for(local_only), port));
 
-        let listener = transport.listen(&Address::Quic(bind)).await.map_err(|e| {
+        let listener = QuicDoorListener::bind(bind, door).map_err(|e| {
             anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}")
         })?;
-        self.remember_peer_listen_addr(listener.as_ref());
+        // Read back off the socket: the only source that is right for a port-0 bind.
+        *self.peer_listen_addr.write().unwrap() = Some(listener.local_addr());
         tracing::info!(%bind, "QUIC peer listener bound");
         Ok(listener)
     }
@@ -1137,9 +1131,8 @@ pub(crate) mod tests {
             .await
             .expect("binding needs no relay and no paired peers");
 
-        let Address::Quic(addr) = listener.local_addr() else {
-            panic!("the peer listener is QUIC");
-        };
+        let addr = listener.local_addr();
+        assert_eq!(device.peer_listen_addr(), Some(addr), "the bound address is kept");
         assert_eq!(
             addr.ip(),
             std::net::IpAddr::V4(crate::scope::inbound_bind_ip()),
@@ -1147,7 +1140,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The allowlist the TLS handshake admits from is the one the caller seeds —
+    /// The allowlist the peer listener's door admits from is the one the caller seeds —
     /// one set, not a copy, or "who may connect" and "who I announce to" drift.
     #[tokio::test]
     async fn the_allowlist_is_shared_not_copied() {

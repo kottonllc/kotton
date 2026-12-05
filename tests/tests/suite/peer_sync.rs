@@ -567,9 +567,9 @@ async fn a_drive_serving_another_key_domain_is_refused() {
 async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() {
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
-    use kotton_net::transport::quic::tls::CertOffer;
+    use kotton_net::transport::CircuitOffer;
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::UserResponse;
 
@@ -593,15 +593,12 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
 
     // B dials as itself: its operational key, A's direct address.
     let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
-    let offer = CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = CircuitOffer::default();
     let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
-    let channel = QuicPeerChannel::new(conn);
+    let channel = DirectChannel::new(conn);
 
     let retired = serde_json::json!({
         "ApplyRecordChangeset": {
@@ -643,9 +640,9 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
 async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device() {
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
-    use kotton_net::transport::quic::tls::CertOffer;
+    use kotton_net::transport::CircuitOffer;
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{UserRequest, UserResponse};
 
@@ -673,15 +670,12 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
     let a_addr: std::net::SocketAddr = format!("127.0.0.1:{}", peer_port(&a.daemon.runtime())).parse().unwrap();
 
     let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
-    let offer = CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = CircuitOffer::default();
     let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
-    let channel = QuicPeerChannel::new(conn);
+    let channel = DirectChannel::new(conn);
 
     // The door's own spelling of the verb, every field filled.
     let insert = UserRequest::RecordInsert {
@@ -724,9 +718,9 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
 async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no_slot() {
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
-    use kotton_net::transport::quic::tls::CertOffer;
+    use kotton_net::transport::CircuitOffer;
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{PeerRequest, UserResponse};
 
@@ -747,15 +741,12 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
     let a_addr: std::net::SocketAddr = format!("127.0.0.1:{}", peer_port(&a.daemon.runtime())).parse().unwrap();
 
     let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
-    let offer = CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = CircuitOffer::default();
     let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
-    let channel = QuicPeerChannel::new(conn);
+    let channel = DirectChannel::new(conn);
 
     let base = a.daemon.runtime().base_dir().to_path_buf();
     let users = base.join("users");

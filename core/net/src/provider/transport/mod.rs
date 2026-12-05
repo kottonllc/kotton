@@ -12,7 +12,7 @@ pub mod websocket;
 pub use bind::outbound_bind_addr;
 pub use admits::{Admits, HeldKeys, Peer};
 pub use relayed::{
-    rendezvous_dial, rendezvous_reserve, AwaitingAnswer, CircuitOffer, Door, MakesClaim, Openings, Place,
+    rendezvous_dial, rendezvous_reserve, AwaitingAnswer, CircuitOffer, DialEnded, Door, MakesClaim, Openings, Place,
     RecoveryClaim, RelayClient, RelayedByteStream, RelayedConnection, RelayedDial, RelayedInbound, RendezvousReservation,
 };
 pub use quic::{

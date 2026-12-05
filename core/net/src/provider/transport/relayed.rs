@@ -5,7 +5,9 @@
 //! through the Kotton relay, which bridges a WebSocket between them (see `infra/relay`).
 //! Over that bridged byte stream runs the one handshake every connection begins with
 //! (kotton-protocol's *One handshake admits a device, by the identity's log*;
-//! [`kotton_handshake`]): a version byte, three Noise XK messages each behind a two-byte
+//! [`kotton_handshake`]), and over the one stream of a QUIC connection to a peer listener,
+//! which is one more byte stream ([`crate::transport::quic::connection`]): this is the
+//! handshake's one driver over either. It is a version byte, three Noise XK messages each behind a two-byte
 //! length, then Noise's transport in sealed frames of at most 65535 bytes. A request and
 //! its answer each cross as one message across as many frames as it takes
 //! ([`kotton_wire::handshake::split_message`]), one at a time on a circuit.
@@ -89,6 +91,16 @@ pub const MAX_OPENING: usize = 16;
 /// past the bound is closed on, having been written nothing.
 pub const MAX_ADMITTING: usize = 16;
 
+/// The most connections a QUIC peer listener holds before their version byte and first frame
+/// are whole, TLS beneath included. A reservation is reached by those its relay's rule lets
+/// open; a listener by whoever holds its address, so its bounds are larger. One that arrives
+/// past the bound is sent nothing ([`crate::transport::quic::connection::QuicDoorListener`]).
+pub const MAX_LISTENER_OPENING: usize = 64;
+
+/// The most connections a QUIC peer listener holds once their first frame is whole and before
+/// they are admitted or refused; one past the bound is closed on, having been written nothing.
+pub const MAX_LISTENER_ADMITTING: usize = 64;
+
 /// How long a door waits for the relay to answer the dial-back of a circuit's data leg.
 pub const DIAL_BACK_WAIT: Duration = FIRST_FRAME_WAIT;
 
@@ -101,6 +113,28 @@ pub const ADMIT_WAIT: Duration = Duration::from_secs(3 * FIRST_FRAME_WAIT.as_sec
 /// says nothing of why, to the far side or to whoever reads this side's log.
 fn closed() -> TransportError {
     TransportError::ConnectionFailed("the circuit closed".into())
+}
+
+/// How a dial that was not admitted ended, as far as the dialer can tell where
+/// ([`RelayedConnection::dial`]).
+#[derive(Debug)]
+pub enum DialEnded {
+    /// No second message opened under the key the dialer holds for the door: nothing answered
+    /// there, or another machine did. Nothing here is the word of the door that key names.
+    Unanswered(TransportError),
+    /// The second message opened under the key held, so the door is there, and what followed
+    /// was its answer: [`TransportError::NotAdmitted`] where it asked and nothing was offered,
+    /// the one reading of every other end where not.
+    Answered(TransportError),
+}
+
+impl DialEnded {
+    /// The error, wherever the dial ended.
+    pub fn into_error(self) -> TransportError {
+        match self {
+            Self::Unanswered(e) | Self::Answered(e) => e,
+        }
+    }
 }
 
 /// The keys a door answers under, and who it admits.
@@ -168,22 +202,38 @@ pub struct Openings {
 }
 
 impl Default for Openings {
+    /// A reservation's places: [`MAX_OPENING`] and [`MAX_ADMITTING`].
     fn default() -> Self {
-        Self {
-            opening: Arc::new(Semaphore::new(MAX_OPENING)),
-            admitting: Arc::new(Semaphore::new(MAX_ADMITTING)),
-        }
+        Self::bounded(MAX_OPENING, MAX_ADMITTING)
     }
 }
 
 impl Openings {
-    /// A place for one more circuit's opening, or `None` where [`MAX_OPENING`] are held.
+    /// A QUIC peer listener's places: [`MAX_LISTENER_OPENING`] and [`MAX_LISTENER_ADMITTING`].
+    pub fn for_listener() -> Self {
+        Self::bounded(MAX_LISTENER_OPENING, MAX_LISTENER_ADMITTING)
+    }
+
+    fn bounded(opening: usize, admitting: usize) -> Self {
+        Self {
+            opening: Arc::new(Semaphore::new(opening)),
+            admitting: Arc::new(Semaphore::new(admitting)),
+        }
+    }
+
+    /// A place for one more circuit's opening, or `None` where every opening place is held.
     pub fn admit(&self) -> Option<Place> {
         let opening = Arc::clone(&self.opening).try_acquire_owned().ok()?;
         Some(Place {
             opening,
             admitting: Arc::clone(&self.admitting),
         })
+    }
+
+    /// Whether an opening place is free now, taking none: a connection is told nothing until
+    /// one is ([`crate::transport::quic::connection::QuicDoorListener`]).
+    pub fn has_room(&self) -> bool {
+        self.opening.available_permits() > 0
     }
 }
 
@@ -283,18 +333,37 @@ impl<S> RelayedConnection<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    /// Dial the door whose key is `responder` over `stream` (the relay-bridged channel), as
-    /// `own`, offering `offer` if the door asks for events. Admitted within [`ADMIT_WAIT`], or
-    /// closed: a refusal, an expiry and any end of the stream during the handshake read as one.
+    /// Dial the door whose key is `responder` over `stream` (the relay-bridged channel, or a
+    /// QUIC stream), as `own`, offering `offer` if the door asks for events. Admitted within
+    /// [`ADMIT_WAIT`], or not: [`Self::dial`] says where it ended, and this gives its error.
     pub async fn connect(
         stream: S,
         own: &SigningKey,
         responder: &[u8; 32],
         offer: &CircuitOffer,
     ) -> Result<Self, TransportError> {
-        tokio::time::timeout(ADMIT_WAIT, Self::dial_in(stream, own, responder, offer))
+        Self::dial(stream, own, responder, offer).await.map_err(DialEnded::into_error)
+    }
+
+    /// [`Self::connect`], saying whether the door the key names answered before the dial ended.
+    ///
+    /// A refusal, an expiry and any end of the stream during the handshake read as one, but
+    /// for one: a dial that offered nothing, neither an event nor a claim, and was asked for its
+    /// events ends in [`TransportError::NotAdmitted`]. It still answers the ask with the frame of
+    /// kind 1 that holds no event, as every initiator does, and reads the close. A close with no
+    /// ask before it, or after an offer was made, says nothing: it reads as the connection
+    /// ending.
+    pub async fn dial(
+        stream: S,
+        own: &SigningKey,
+        responder: &[u8; 32],
+        offer: &CircuitOffer,
+    ) -> Result<Self, DialEnded> {
+        let mut answered = false;
+        let dialled = tokio::time::timeout(ADMIT_WAIT, Self::dial_in(stream, own, responder, offer, &mut answered))
             .await
-            .map_err(|_| closed())?
+            .unwrap_or_else(|_| Err(closed()));
+        dialled.map_err(|e| if answered { DialEnded::Answered(e) } else { DialEnded::Unanswered(e) })
     }
 
     async fn dial_in(
@@ -302,6 +371,7 @@ where
         own: &SigningKey,
         responder: &[u8; 32],
         offer: &CircuitOffer,
+        answered: &mut bool,
     ) -> Result<Self, TransportError> {
         let own_static = kotton_crypto::x25519::ed25519_priv_to_x25519(own);
         let responder = kotton_crypto::ed25519::VerifyingKey::from_bytes(responder)
@@ -312,6 +382,8 @@ where
         to_door(&mut stream, &opening).await?;
         let second = from_door(&mut stream).await?;
         let (awaiting, third) = initiator.read_second(&second).map_err(|_| closed())?;
+        // The second message opened under the key held: the door that key names is there.
+        *answered = true;
         to_door(&mut stream, &third).await?;
         let claim = offer.claim.as_ref().and_then(|maker| maker.claim(&awaiting));
         let first = from_door(&mut stream).await?;
@@ -331,10 +403,16 @@ where
                     AskReply::latest_of(&events)
                 }
             };
+            let offered_nothing = matches!(&reply, AskReply::Events(events) if events.is_empty());
             let body = reply.encode().map_err(|_| closed())?;
             to_door(&mut stream, &channel.seal(&body).map_err(|_| closed())?).await?;
-            let admitted = from_door(&mut stream).await?;
-            channel.read_admitted(&admitted).map_err(|_| closed())?;
+            let admitted = match from_door(&mut stream).await {
+                Ok(admitted) => channel.read_admitted(&admitted).map_err(|_| closed()),
+                Err(e) => Err(e),
+            };
+            // Asked, and nothing offered: the ask was the door's answer, sealed under its key,
+            // that this key is not admitted there as things stand.
+            admitted.map_err(|e| if offered_nothing { TransportError::NotAdmitted } else { e })?;
         }
         Ok(Self {
             inner: Mutex::new(Carried { stream, channel }),
@@ -348,13 +426,32 @@ where
     /// refusal, and every expiry, is the stream dropped, having written nothing past what the
     /// handshake writes to anyone who holds the door's key, and reads the same.
     pub async fn accept(stream: S, door: &Door, place: Place) -> Result<Self, TransportError> {
-        tokio::time::timeout(ADMIT_WAIT, Self::admit(stream, door, place))
+        let now = tokio::time::Instant::now();
+        Self::accept_by(stream, door, place, now + FIRST_FRAME_WAIT, now + ADMIT_WAIT).await
+    }
+
+    /// [`Self::accept`], with the first frame to be whole by `first_by` and the whole admitted
+    /// by `admitted_by`: for a carrier whose waits began before its stream did, as a QUIC
+    /// listener's begin when it is handed the connection, before TLS completes.
+    pub(crate) async fn accept_by(
+        stream: S,
+        door: &Door,
+        place: Place,
+        first_by: tokio::time::Instant,
+        admitted_by: tokio::time::Instant,
+    ) -> Result<Self, TransportError> {
+        tokio::time::timeout_at(admitted_by, Self::admit(stream, door, place, first_by))
             .await
             .map_err(|_| closed())?
     }
 
-    async fn admit(mut stream: S, door: &Door, place: Place) -> Result<Self, TransportError> {
-        let bytes = tokio::time::timeout(FIRST_FRAME_WAIT, read_opening_bytes(&mut stream))
+    async fn admit(
+        mut stream: S,
+        door: &Door,
+        place: Place,
+        first_by: tokio::time::Instant,
+    ) -> Result<Self, TransportError> {
+        let bytes = tokio::time::timeout_at(first_by, read_opening_bytes(&mut stream))
             .await
             .map_err(|_| closed())?
             .map_err(|_| closed())?;
@@ -1287,9 +1384,14 @@ mod tests {
         let phrase = SigningKey::from_bytes(&derive_kel_recovery_key(&seed, 0));
 
         let by_key = [pub_of(&held)];
+        // Every refusal reads as the circuit closing, but for one: a dial that offered nothing
+        // and was asked reads the ask, sealed under the door's key, as the door's word that it
+        // is not admitted.
+        let one = format!("{:?}", closed());
+        let not_admitted = format!("{:?}", TransportError::NotAdmitted);
         // What is refused; whom the door admits by key, and whom by its admission; the dial it
-        // refuses, and the dial it admits.
-        type Case<'a> = (&'a str, &'a [[u8; 32]], &'a Admission, Dial, Dial);
+        // refuses, and the dial it admits; and what the refused dialer reads.
+        type Case<'a> = (&'a str, &'a [[u8; 32]], &'a Admission, Dial, Dial, &'a str);
         let cases: [Case; 10] = [
             (
                 "a door dialled under another key",
@@ -1297,6 +1399,7 @@ mod tests {
                 &Admission::default(),
                 dial(&held, &key(44), CircuitOffer::default()),
                 dial(&held, &door_key, CircuitOffer::default()),
+                &one
             ),
             (
                 "a circuit past the bound of circuits being admitted",
@@ -1307,6 +1410,7 @@ mod tests {
                     ..dial(&held, &door_key, CircuitOffer::default())
                 },
                 dial(&held, &door_key, CircuitOffer::default()),
+                &one
             ),
             (
                 "a key the door does not hold, offering nothing",
@@ -1314,6 +1418,7 @@ mod tests {
                 &Admission::default(),
                 dial(&stranger, &door_key, CircuitOffer::default()),
                 dial(&held, &door_key, CircuitOffer::default()),
+                &not_admitted
             ),
             (
                 "a key the door does not hold, offering events for an identity it does not host",
@@ -1321,6 +1426,7 @@ mod tests {
                 &Admission::default(),
                 dial(&recovered, &door_key, offering(vec![rotation.clone()])),
                 dial(&held, &door_key, CircuitOffer::default()),
+                &one
             ),
             (
                 "a key the door does not hold, offering events that name another key",
@@ -1328,6 +1434,7 @@ mod tests {
                 &hosting_tip,
                 dial(&stranger, &door_key, offering(vec![rotation.clone()])),
                 dial(&recovered, &door_key, offering(vec![rotation.clone()])),
+                &one
             ),
             (
                 "a key the door does not hold, offering events naming it that the hosted tip does not admit",
@@ -1335,6 +1442,7 @@ mod tests {
                 &hosting_tip,
                 dial(&stranger, &door_key, offering(vec![unadmitted])),
                 dial(&recovered, &door_key, offering(vec![rotation.clone()])),
+                &one
             ),
             (
                 "a claim by an authority no hosted identity holds",
@@ -1342,6 +1450,7 @@ mod tests {
                 &hosting_authority,
                 dial(&claimant, &door_key, claiming(key(12))),
                 dial(&claimant, &door_key, claiming(authority.clone())),
+                &one
             ),
             (
                 "a claim whose tag was not made by the authority it names",
@@ -1359,6 +1468,7 @@ mod tests {
                     },
                 ),
                 dial(&claimant, &door_key, claiming(authority.clone())),
+                &one
             ),
             (
                 "a claim whose named key is not an Ed25519 point",
@@ -1376,6 +1486,7 @@ mod tests {
                     },
                 ),
                 dial(&claimant, &door_key, claiming(authority.clone())),
+                &one
             ),
             (
                 "a claim by a key the hosted chain carries and does not commit",
@@ -1383,15 +1494,15 @@ mod tests {
                 &hosting_uncommitted,
                 dial(&claimant, &door_key, claiming(outside)),
                 dial(&claimant, &door_key, claiming(phrase)),
+                &one
             ),
         ];
 
-        let one = format!("{:?}", closed());
-        for (what, admitted, admission, refused, admits) in &cases {
+        for (what, admitted, admission, refused, admits, reads) in &cases {
             let (dialer, door) = readings(&door_key, admitted, admission, admits).await;
             assert!(dialer.is_ok() && door.is_ok(), "{what}: the same door admits its counterpart");
             let (dialer, door) = readings(&door_key, admitted, admission, refused).await;
-            assert_eq!(dialer.as_ref(), Err(&one), "{what}: refusals must not be distinguishable");
+            assert_eq!(dialer.as_ref().map_err(String::as_str), Err(*reads), "{what}: the dialer reads one refusal as another");
             assert_eq!(door.as_ref(), Err(&one), "{what}: nor read apart at the door");
         }
 
