@@ -308,7 +308,7 @@ impl KottonClient {
     }
 
     /// `status`: when this device last synced, what it keeps of each drive,
-    /// and the notices.
+    /// how many entries of the outbox it could not read, and the notices.
     pub async fn status(&mut self, user_id: &str) -> io::Result<kotton_wire::ipc::DeviceStatus> {
         match self.client.send(&UserRequest::Status { user_id: user_id.into() }).await? {
             UserResponse::Status { status } => Ok(status),

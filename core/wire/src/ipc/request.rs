@@ -799,8 +799,9 @@ pub enum UserRequest {
         user_id: String,
     },
     /// `status`: when this device last synced, what it keeps of each drive,
-    /// and the notices. Read on this device, asking no vault. Answered with
-    /// `Status`.
+    /// how many entries of the outbox it could not read, and the notices.
+    /// Read on this device, asking no vault; the outbox is listed again each
+    /// time it is asked. Answered with `Status`.
     Status {
         user_id: String,
     },

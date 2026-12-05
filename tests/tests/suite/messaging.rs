@@ -246,3 +246,34 @@ async fn channel_history_is_scoped_to_its_own_channel() {
         "a message sent to one channel must not appear in another"
     );
 }
+
+// ── The outbox ────────────────────────────────────────────────────────────────
+
+/// **A daemon's `status` says how many entries of the outbox it could not
+/// read, and the entry stays.** Asked before anything is waiting, `status`
+/// says none: the outbox was read and every entry in it read. An object no
+/// build reads is then written under the person's outbox, as a newer build
+/// on another of their devices might have written one; `status` says one,
+/// and the object is still there.
+///
+/// Red when the `Status` arm does not fill the count: an unfilled count is
+/// not said anywhere, so nothing but this case would see it go.
+#[tokio::test]
+async fn status_says_how_many_outbox_entries_this_device_could_not_read() {
+    let (mut env, _me) = spawn_with_did().await;
+    let status = env.client.status(USER).await.expect("status");
+    assert_eq!(status.outbox_skipped, Some(0), "an outbox that was read was not said: {status:?}");
+
+    // Where the daemon keeps one outbox entry: its id, hex, under the outbox.
+    let path = format!("/network/outbox/{}", hex::encode("an entry no build here reads"));
+    let store = env.users.get(USER).expect("the person is resident");
+    store.write_daemon_object(&path, b"not an entry").await.expect("write under the outbox");
+
+    let status = env.client.status(USER).await.expect("status");
+    assert_eq!(status.outbox_skipped, Some(1), "an entry this device could not read was not counted: {status:?}");
+    assert_eq!(
+        store.read_daemon_object(&path).await.expect("the entry is still held"),
+        b"not an entry",
+        "the entry that does not read was changed"
+    );
+}

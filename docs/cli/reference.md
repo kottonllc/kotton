@@ -139,7 +139,7 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `sync` — Sync this device's drives, now — the REPL's `sync`, one parser for both
 * `drive` — Your drives — create, list, show, move, enrol — the REPL's `drive`, one parser for both
 * `pin` — What this device keeps of your drives — default, a drive or folder, list — the REPL's `pin`, one parser for both
-* `status` — When this device last synced, what it keeps of each drive, and the notices — shares the REPL's `status` verb
+* `status` — When this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read, and the notices — shares the REPL's `status` verb
 * `logs` — Read your event log — by level, category or age, or follow it live — shares the REPL's `logs` verb
 * `issuer` — Trusted-issuer registry (add, remove, list) — shares the REPL's `issuer` verb
 * `cp` — Copy files into and out of your tree — shares the REPL's `cp` verb. `host:` names this computer's own files, a relative one from the directory the command is run in
@@ -1059,12 +1059,12 @@ EXAMPLES:
 
 ## `Kotton status`
 
-When this device last synced, what it keeps of each drive, and the notices — shares the REPL's `status` verb
+When this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read, and the notices — shares the REPL's `status` verb
 
 **Usage:** `Kotton status [OPTIONS]`
 
 ```text
-status — when this device last synced, what it keeps of each drive, and the notices: a drive no device of yours keeps whole, and this device short of room
+status — when this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room
 
 USAGE:
   status
