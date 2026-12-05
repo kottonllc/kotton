@@ -240,6 +240,26 @@ mod tests {
         assert_eq!(store.outbox_entry(id).await.unwrap(), None);
     }
 
+    /// **An entry the outbox holds and cannot read is an error when read
+    /// alone, and stays held**: one whose read fails at the store, and one
+    /// whose bytes no build reads. Neither is answered as not held, which
+    /// would read as taken out.
+    ///
+    /// Red when either is answered `None`, or is no longer held after it is
+    /// asked for.
+    #[tokio::test]
+    async fn an_entry_held_that_does_not_read_is_an_error_read_alone_and_stays() {
+        let store = Kept::default();
+        let (unread, undecoded) = ("ab/c+d==", "ef/g+h==");
+        store.keep_outbox_entry(&entry(unread)).await.unwrap();
+        store.member_write(&format!("{OUTBOX_PREFIX}{}", segment(undecoded)), b"not an entry").await.unwrap();
+        store.1.lock().unwrap().push(format!("{OUTBOX_PREFIX}{}", segment(unread)));
+        for id in [unread, undecoded] {
+            assert!(store.outbox_entry(id).await.is_err(), "{id}, held and not read, was answered as an entry or as none");
+            assert!(store.outbox_holds(id).await.unwrap(), "{id} is no longer held after it was read alone");
+        }
+    }
+
     /// Each event logged on this thread while it is the default subscriber:
     /// its level, and each field's name and debug text, `message` among them.
     #[derive(Clone, Default)]

@@ -709,16 +709,6 @@ pub async fn attempt(
     delivery
 }
 
-/// Try every entry in `user_id`'s outbox that is due at `now`. Returns how many
-/// were tried.
-///
-/// Every message before any range; within each group the order is the outbox
-/// listing's, which is undefined and differs between platforms. That is enough
-/// here, because each entry is tried on its own and none depends on another's
-/// having gone first but a range on its manifest, which the grouping already
-/// orders. `carried_for` (kuserd's `vault_doors`) orders within each group too, by
-/// `handed_order`, because the vault it hands to takes the first that fits its room.
-///
 /// How many entries of `user_id`'s outbox could not be read, as `status`
 /// says it; `None` when the outbox could not be listed, which is said in the
 /// log and not as none.
@@ -737,6 +727,16 @@ pub async fn skipped(host: &dyn MessageHost, user_id: &str) -> Option<u64> {
     }
 }
 
+/// Try every entry in `user_id`'s outbox that is due at `now`. Returns how many
+/// were tried.
+///
+/// Every message before any range; within each group the order is the outbox
+/// listing's, which is undefined and differs between platforms. That is enough
+/// here, because each entry is tried on its own and none depends on another's
+/// having gone first but a range on its manifest, which the grouping already
+/// orders. `carried_for` (kuserd's `vault_doors`) orders within each group too, by
+/// `handed_order`, because the vault it hands to takes the first that fits its room.
+///
 /// **A pass that skipped an entry tries no streamed manifest again.** Whether
 /// a share's ranges are all gone is read from the listing, and a range the
 /// listing could not read is not in it ([`OutboxListing::skipped`]); so in a
@@ -2991,8 +2991,10 @@ mod tests {
     /// for under its id; a roster that no longer names him takes nothing out.
     /// Bob's readings say the message is delivered and nothing of the range.
     /// Once it reads again, the next pass tries it, its signature takes it
-    /// out, and the count is none. An outbox that cannot be listed has no
-    /// count: not said, not none.
+    /// out, and the count is none. A second share's manifest, which Bob holds
+    /// waiting for its ranges, then does not read while its ranges do: it is
+    /// counted, its ranges are tried and signed for, and it stays. An outbox
+    /// that cannot be listed has no count: not said, not none.
     ///
     /// Red when an entry that does not read is tried, or taken out by a
     /// manifest's signature, its own, or a roster, or left out of the count.
@@ -3050,6 +3052,30 @@ mod tests {
         assert_eq!(alice.handed() - before, 1, "the entry that reads again was not tried");
         assert!(alice.outbox.lock().unwrap().is_empty(), "the entry that reads again was not taken out by its signature");
         assert_eq!(skipped(alice.as_ref(), "u").await, Some(0));
+
+        // A manifest that does not read while its ranges do. Bob holds the
+        // manifest, waiting for its ranges, which do not read here yet.
+        bob.awake.store(false, Ordering::SeqCst);
+        let clip = a_film(36);
+        alice_shares(&alice, "clip.mov", &clip, "Films/clip.mov").await;
+        let held = alice.outbox.lock().unwrap().clone();
+        assert_eq!(held.len(), 4, "the second share's manifest and its three ranges wait");
+        let unread_manifest = held.iter().find(|e| e.part_of.is_none()).unwrap().id.clone();
+        let ranges: Vec<String> = held.iter().filter(|e| e.part_of.is_some()).map(|e| e.id.clone()).collect();
+        alice.unreadable_in_listing.lock().unwrap().extend(ranges.iter().cloned());
+        bob.awake.store(true, Ordering::SeqCst);
+        assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 1, "the manifest alone was not tried");
+        assert_eq!(alice.outbox.lock().unwrap().len(), 4, "the manifest waits at Bob's for its ranges, and is not signed for");
+        // Now the manifest does not read and its ranges do: the ranges are
+        // tried and signed for, and the manifest stays.
+        *alice.unreadable_in_listing.lock().unwrap() = vec![unread_manifest.clone()];
+        assert_eq!(skipped(alice.as_ref(), "u").await, Some(1), "a manifest that does not read was not counted");
+        let before = alice.handed();
+        assert_eq!(retry_due(alice.as_ref(), "u", u64::MAX, NOW_AGAIN).await, 3);
+        assert_eq!(alice.handed() - before, 3, "the three ranges that read, each once, and not the manifest");
+        let left: Vec<String> = alice.outbox.lock().unwrap().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(left, vec![unread_manifest], "a range was not signed for, or the manifest that does not read was taken out");
+        assert!(bob.tree.lock().unwrap().iter().any(|(_, bytes)| *bytes == clip), "the ranges did not complete the share Bob holds");
 
         alice.fails_outbox_listing.store(true, Ordering::SeqCst);
         assert_eq!(skipped(alice.as_ref(), "u").await, None, "an outbox that cannot be listed read as a count");

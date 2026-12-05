@@ -207,7 +207,7 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_parser = verb_word)]
         args: Vec<String>,
     },
-    /// When this device last synced, what it keeps of each drive, and the notices — shares the REPL's `status` verb
+    /// When this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read, and the notices — shares the REPL's `status` verb
     #[command(after_help = shell_help("status"))]
     Status {
         /// Identity to act as (defaults to the active identity / KOTTON_USER)

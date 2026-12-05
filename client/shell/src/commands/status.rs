@@ -26,7 +26,7 @@ impl Command for StatusCommand {
     }
 
     fn help_text(&self) -> &'static str {
-        "status — when this device last synced, what it keeps of each drive, and the notices: a drive no device of yours keeps whole, this device short of room, and how many entries waiting to be sent it could not read\n\nUSAGE:\n  status"
+        "status — when this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
     }
 }
 
