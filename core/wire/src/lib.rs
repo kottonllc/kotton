@@ -60,6 +60,9 @@ pub mod grant;
 pub mod handshake;
 pub mod ipc;
 pub mod kel;
+/// The log that names devices held to its golden encodings, `vectors/kel-event-v1.txt`.
+#[cfg(test)]
+mod kel_vectors;
 pub mod kuid_ipc;
 pub mod line;
 pub mod note;

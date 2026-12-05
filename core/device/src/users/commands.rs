@@ -761,13 +761,15 @@ pub async fn add_recovery_phrase(
     // `committed_set` returns for it. The prior set is carried on the event that
     // committed it, which is why a set travels in the clear — containment is not a
     // property a Merkle root can prove. A tip that commits a set and carries none
-    // that makes it has nothing to grow from, so nothing is appended or sealed.
-    let mut set = match kotton_crypto::kel_verify::committed_set(prev) {
-        Some(committed) => committed.to_vec(),
-        None if prev.recovery_commitment == kotton_crypto::kel_verify::empty_recovery_root() => {
+    // that makes it has nothing to grow from, and a tip that carries a set its commitment
+    // does not make is refused whatever it commits, so nothing is appended or sealed.
+    use kotton_crypto::kel_verify::{carried_set, Carried};
+    let mut set = match carried_set(prev) {
+        Carried::Makes(committed) => committed.to_vec(),
+        Carried::Nothing if prev.recovery_commitment == kotton_crypto::kel_verify::empty_recovery_root() => {
             Vec::new()
         }
-        None => {
+        Carried::Nothing | Carried::DoesNotMake => {
             return Err(anyhow!(
                 "this identity's log does not carry the recovery set its tip commits, so an \
                  authority cannot be added to it"
@@ -1478,9 +1480,10 @@ mod tests {
     }
 
     /// A tip that commits a set and carries none (a cooperative rotation) has no set to grow
-    /// from either: adding a phrase is refused, and nothing is written. A chain adopted with
-    /// such a rotation carrying a set that does not make its commitment teaches the index none
-    /// of it, and adding a phrase after it is refused the same way.
+    /// from either: adding a phrase is refused, and nothing is written. A chain offered with
+    /// such a rotation carrying a set that does not make its commitment is refused at adoption
+    /// (an event of any kind that carries a set its commitment does not make is refused): it
+    /// teaches the index none of it, and the stored log is as it was.
     #[tokio::test]
     async fn adding_a_phrase_on_a_tip_that_carries_no_set_it_commits_changes_nothing() {
         use kotton_wire::kel::{Authorization, EventKind, KelEvent};
@@ -1510,16 +1513,19 @@ mod tests {
             e
         };
 
-        // Adopted from a peer, past the stored tip: the chain replays and is kept.
+        // Offered by a peer, past the stored tip: the chain does not replay and is not kept.
         let admission = kotton_net::transport::quic::tls::Admission::default();
-        crate::users::admission::Chains::new(rt.base_dir().clone(), admission.clone())
-            .adopt("alice", &[cooperative(vec![x])])
-            .expect("the extended chain replays");
+        let before = stored(rt.base_dir());
+        assert!(
+            crate::users::admission::Chains::new(rt.base_dir().clone(), admission.clone())
+                .adopt("alice", &[cooperative(vec![x])])
+                .is_err(),
+            "a cooperative rotation carrying a set its commitment does not make is refused at adoption"
+        );
+        assert!(stored(rt.base_dir()) == before, "the refused chain was written");
         assert_eq!(admission.authority(&x), None, "the carried set taught the index nothing");
-        for m in &committed {
-            assert!(admission.authority(m).is_some(), "the committed set is still indexed");
-        }
         // And the stored chain, read again at the next start, teaches it none either.
+        kotton_identity::kel_store::save_chain(rt.base_dir(), "alice", &[chain.clone(), vec![cooperative(vec![x])]].concat()).unwrap();
         let restarted = kotton_net::transport::quic::tls::Admission::default();
         crate::users::admission::reproject(rt.base_dir(), &["alice".to_string()], &restarted);
         assert_eq!(restarted.authority(&x), None, "the stored chain taught the index nothing");
@@ -1537,12 +1543,14 @@ mod tests {
         assert!(stored(rt.base_dir()) == before, "the log or the copy changed");
     }
 
-    /// A tip whose commitment is the empty set's root commits nothing, whatever it carries:
-    /// adding a phrase there grows from the empty set, and what it appends is what `validate`
-    /// accepts under its growth rule. Held on three such tips: a fresh inception, an inception
-    /// carrying a set that does not make its commitment, and an interaction after it carrying
-    /// one too. The add-recovery installs the phrase's first rung and nothing the tip carried,
-    /// the stored log replays, and the phrase is an authority over it.
+    /// A tip whose commitment is the empty set's root commits nothing: adding a phrase there
+    /// grows from the empty set, and what it appends is what `validate` accepts under its growth
+    /// rule. Held on two such tips, a fresh inception and an interaction after it that carries
+    /// nothing: the add-recovery installs the phrase's first rung, the stored log replays, and
+    /// the phrase is an authority over it. An inception carrying a set its commitment does not
+    /// make is refused (kotton-protocol's *One handshake admits a device, by the identity's
+    /// log*: an event that sets a commitment is not valid unless what it carries makes it), so
+    /// the log does not replay and adding a phrase there is refused and changes nothing.
     #[tokio::test]
     async fn adding_a_phrase_on_a_tip_that_commits_nothing_appends_what_validation_accepts() {
         use kotton_crypto::kel_verify::{committed_set, empty_recovery_root, validate, Verdict};
@@ -1552,7 +1560,7 @@ mod tests {
         for (case, carried, interaction) in [
             ("a fresh inception", Vec::new(), false),
             ("an inception carrying a set it does not commit", vec![x], false),
-            ("an interaction carrying a set it does not commit", vec![x], true),
+            ("an interaction carrying nothing", Vec::new(), true),
         ] {
             let temp = TempDir::new().unwrap();
             let rt = make_runtime(&temp).await;
@@ -1583,6 +1591,17 @@ mod tests {
             let prev = chain.last().unwrap().clone();
             assert_eq!(prev.recovery_commitment, empty_recovery_root(), "{case}: the premise, a tip that commits nothing");
             assert_eq!(prev.recovery_set, carried, "{case}: the premise, the tip carries what the case says");
+            if !carried.is_empty() {
+                assert!(
+                    kotton_identity::kel_store::resolve_current_key_for(rt.base_dir(), "alice", false).is_err(),
+                    "{case}: an event carrying a set its commitment does not make is refused"
+                );
+                let kel = rt.base_dir().join("users").join("alice").join("identity").join("kel.json");
+                let before = std::fs::read(&kel).unwrap();
+                assert!(add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.is_err(), "{case}: a phrase was added");
+                assert!(std::fs::read(&kel).unwrap() == before, "{case}: the log changed");
+                continue;
+            }
             kotton_identity::kel_store::resolve_current_key_for(rt.base_dir(), "alice", false)
                 .unwrap_or_else(|e| panic!("{case}: the premise, the log before the phrase replays: {e}"));
 
