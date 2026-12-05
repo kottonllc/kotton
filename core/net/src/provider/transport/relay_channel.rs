@@ -79,7 +79,9 @@
 //! a relay gives whatever the caller lacked; a relay that did not answer, nobody holds that
 //! door, full, and every other end are [`TransportError::ConnectionFailed`]. A channel that
 //! delivers another key than the one held is [`TransportError::AnotherKey`]: that machine is not
-//! the relay held, so nothing it says is the relay's, and it is never read as a refusal.
+//! the relay held, so nothing it says is the relay's, and it is never read as a refusal. A stand
+//! that is not held says besides where it ended ([`NotStood`]): short of a channel completed under
+//! the key held, or inside one, where what was read is the relay's answer at that address.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use kotton_handshake::relay::{version_answered, Caller, CallerChannel, VersionAnswered, VERSION};
@@ -293,7 +295,8 @@ pub async fn open(ws_base: &str, held: Option<&PublicKey>) -> Result<Opened<Rela
 }
 
 /// How long a proof of a relay waits for its channel to complete: a person naming a relay is
-/// waiting on it.
+/// waiting on it. A stand waits as long for its channel ([`stand_with`]), so an address that
+/// completes none is left within a known time.
 pub const PROVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Prove the relay at the HTTP address `relay_url`: complete a channel with it, holding `held`
@@ -519,6 +522,90 @@ pub async fn stand(
     for_strangers: Strangers,
 ) -> Result<Standing<RelayedByteStream>, TransportError> {
     open(ws_base, held).await?.stand(label, admission, places, for_strangers).await
+}
+
+/// A stand that was not held, by where it ended. The seam a device that stands reads to tell an
+/// address where the relay does not answer from the relay's answer there (kotton-protocol, "An
+/// address says its kind, and a key may have more than one": a device that stands at a relay
+/// tries another of its addresses where that one does not answer).
+#[derive(Debug)]
+pub enum NotStood {
+    /// No channel completed at the address within [`PROVE_WAIT`] under the key held for the
+    /// relay: nothing there answered, or a machine there completed its channel under another key
+    /// ([`TransportError::AnotherKey`]). Nothing was asked.
+    NoChannel(TransportError),
+    /// A channel completed under the key held, or under the key delivered where none is held, and
+    /// the stand ended inside it: the relay's answer at that address, not admitted or full, or
+    /// the channel ending before one.
+    InChannel(TransportError),
+}
+
+impl NotStood {
+    /// What failed, as every other ask says it.
+    pub fn error(&self) -> &TransportError {
+        match self {
+            Self::NoChannel(e) | Self::InChannel(e) => e,
+        }
+    }
+}
+
+impl From<NotStood> for TransportError {
+    fn from(not: NotStood) -> Self {
+        match not {
+            NotStood::NoChannel(e) | NotStood::InChannel(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for NotStood {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error().fmt(f)
+    }
+}
+
+impl std::error::Error for NotStood {}
+
+/// Stand over the streams `connect` makes, as [`Opened::stand`] does, waiting [`PROVE_WAIT`] for
+/// the channel to complete, and saying where a stand not held ended ([`NotStood`]).
+pub async fn stand_with<S, F, Fut>(
+    connect: F,
+    held: Option<&PublicKey>,
+    label: &SigningKey,
+    admission: Option<&AdmissionKey>,
+    places: u16,
+    for_strangers: Strangers,
+) -> Result<Standing<S>, NotStood>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<S, TransportError>>,
+{
+    let opened = tokio::time::timeout(PROVE_WAIT, open_with(connect, held))
+        .await
+        .map_err(|_| NotStood::NoChannel(no_answer()))?
+        .map_err(NotStood::NoChannel)?;
+    opened.stand(label, admission, places, for_strangers).await.map_err(NotStood::InChannel)
+}
+
+/// [`stand_with`] at the relay whose WebSocket base is `ws_base`.
+pub async fn stand_at_address(
+    ws_base: &str,
+    held: Option<&PublicKey>,
+    label: &SigningKey,
+    admission: Option<&AdmissionKey>,
+    places: u16,
+    for_strangers: Strangers,
+) -> Result<Standing<RelayedByteStream>, NotStood> {
+    let url = format!("{ws_base}{ROUTE}");
+    stand_with(
+        || async { super::relayed::connect_ws(&url).await.map(WsByteStream::new) },
+        held,
+        label,
+        admission,
+        places,
+        for_strangers,
+    )
+    .await
 }
 
 async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {

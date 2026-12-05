@@ -35,6 +35,7 @@ use crate::relay_keys::{relay_id, RelayId, RelayKeyring};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_net::transport::quic::tls::Admission;
+use kotton_net::transport::relay_channel::NotStood;
 use kotton_net::transport::{Door, HeldKeys, RelayClient, RelayedInbound};
 use kotton_net::QuicTransport;
 use kotton_sys::net::{Address, Listener, Transport, TransportError};
@@ -702,7 +703,7 @@ async fn hold_reservation(
                 }
                 live.write().unwrap().remove(&slot);
             }
-            Err(e) if crate::relay_keys::not_admitted(&e) => tracing::warn!(
+            Err(e) if e.refused() => tracing::warn!(
                 "the relay did not admit this device's stand, under the key it holds there or any key its person's own \
                  devices handed it; retrying"
             ),
@@ -738,57 +739,98 @@ fn held_relays(nat: &NatNetworkConfig, now: i64) -> Vec<(String, Option<RelayId>
 pub(crate) struct RelayAddresses {
     /// The URL of each address of kind 1 of the relay's list, in the list's order.
     list: Vec<String>,
-    /// Where every stand at the relay goes now. Held across a walk of the list, so the
-    /// device's stands there are at one address at a time and one walk is made for all.
-    in_use: tokio::sync::Mutex<String>,
+    /// Where every stand at the relay goes now, and how many walks of the list have been made.
+    /// Held across a walk, so the device's stands there are at one address at a time and one
+    /// walk serves every stand that met the same failure.
+    in_use: tokio::sync::Mutex<InUse>,
+}
+
+/// Where a relay's stands go now, and the walks made so far.
+struct InUse {
+    at: String,
+    walks: u64,
 }
 
 impl RelayAddresses {
     fn new(kept: &str, list: Vec<String>) -> Self {
-        Self { list, in_use: tokio::sync::Mutex::new(kept.to_string()) }
+        Self { list, in_use: tokio::sync::Mutex::new(InUse { at: kept.to_string(), walks: 0 }) }
+    }
+}
+
+/// What a stand that was not held says of the relay: whether it is the relay's refusal, not
+/// admitted, read inside a channel completed under its key.
+trait Refusal: std::fmt::Display {
+    fn refused(&self) -> bool;
+}
+
+impl Refusal for TransportError {
+    fn refused(&self) -> bool {
+        crate::relay_keys::not_admitted(self)
+    }
+}
+
+impl Refusal for NotStood {
+    fn refused(&self) -> bool {
+        matches!(self, NotStood::InChannel(e) if crate::relay_keys::not_admitted(e))
     }
 }
 
 /// Stand at the relay through `stand`, which makes a stand at the address it is given
-/// ([`stand_at`] there). First at the address the relay's stands go to now. Where that stand
-/// fails short of the relay's answer — no channel completed under the relay's key, which is a
-/// machine there that does not answer and one that answers under another key alike — at each
-/// other address of the relay's own list, in the list's order, stopping at the first where the
-/// relay answers; that address is then where every stand at the relay goes, under one lock with
-/// the address the failed stand was made at, so a walk another stand made meanwhile is taken and
-/// not made again. The relay's answer is a stand held or its refusal, the one answer a channel
-/// completed under its key gives a stand that tells it from a machine that does not answer: an
-/// address that answers so has proved the relay's key, and one that does not is never stood at.
-/// Where no address answers, the stands stay where they were and the first failure is the
-/// answer. A relay whose key is not on record has nothing that proves an address, and is stood
-/// at at the one address alone.
-async fn stand_at_an_address<T, F, Fut>(at: &RelayAddresses, relay: Option<RelayId>, mut stand: F) -> Result<T, TransportError>
+/// ([`stand_at`] there), each waiting a known time for its channel
+/// ([`kotton_net::transport::relay_channel::PROVE_WAIT`]). First at the address the relay's
+/// stands go to now. Where no channel completed there under the relay's key
+/// ([`NotStood::NoChannel`]), which is a machine there that does not answer and one that answers
+/// under another key alike, at each other address of the relay's own list, in the list's order,
+/// stopping at the first where a channel completes under its key; that address is then where
+/// every stand at the relay goes. What is read inside such a channel is the relay's answer at
+/// that address, a stand held, not admitted or full alike: at the address in use it starts no
+/// walk, and at a walked address it ends the walk there. An address that answers so has proved
+/// the relay's key, and one that does not is never stood at.
+///
+/// A walk is made under one lock with the address the stands go to, and is counted whatever it
+/// found. A stand that failed where no walk has been made since it read the address walks; one
+/// that finds a walk made since takes that walk's outcome and makes none: where the walk moved
+/// the stands it stands there once, and where it found nothing its own failure is the answer. So
+/// the stands that met one failure make one walk. Where no address answers, the stands stay
+/// where they were and the first failure is the answer. A relay whose key is not on record has
+/// nothing that proves an address, and is stood at at the one address alone.
+async fn stand_at_an_address<T, F, Fut>(at: &RelayAddresses, relay: Option<RelayId>, mut stand: F) -> Result<T, NotStood>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<T, TransportError>>,
+    Fut: std::future::Future<Output = Result<T, NotStood>>,
 {
-    let tried = at.in_use.lock().await.clone();
+    let (tried, walks) = {
+        let in_use = at.in_use.lock().await;
+        (in_use.at.clone(), in_use.walks)
+    };
     let unanswered = match stand(tried.clone()).await {
-        Err(e) if !crate::relay_keys::not_admitted(&e) => e,
+        Err(e @ NotStood::NoChannel(_)) => e,
         answered => return answered,
     };
     if relay.is_none() {
         return Err(unanswered);
     }
     let mut in_use = at.in_use.lock().await;
-    if *in_use != tried {
-        let moved = in_use.clone();
+    if in_use.walks != walks {
+        // `tried` is a copy of `in_use.at` as it was read, so the text is the same where the
+        // walk made since moved nothing.
+        if in_use.at == tried {
+            return Err(unanswered);
+        }
+        let moved = in_use.at.clone();
         drop(in_use);
         return stand(moved).await;
     }
+    in_use.walks += 1;
+    // Passed over by the address's form, as the list holds it: `tried` is the address in use.
     for next in at.list.iter().filter(|a| !kotton_schemas::membership::same_relay_address(a, &tried)) {
         match stand(next.clone()).await {
-            Err(e) if !crate::relay_keys::not_admitted(&e) => {
+            Err(NotStood::NoChannel(e)) => {
                 tracing::info!(error = %e, "another address of the relay's list did not answer either");
             }
             answered => {
                 tracing::info!("the relay answered at another address of its list; its stands go there now");
-                *in_use = next.clone();
+                in_use.at = next.clone();
                 return answered;
             }
         }
@@ -809,14 +851,15 @@ where
 /// costs none. Where none is admitted, nothing held changes and the relay's refusal of the
 /// key held is the answer. A relay whose key is not on record has no keys held for it, and is
 /// stood at once.
-async fn stand_at<T, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, mut stand: F) -> Result<T, TransportError>
+async fn stand_at<T, E, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, mut stand: F) -> Result<T, E>
 where
+    E: Refusal,
     F: FnMut(Option<AdmissionKey>) -> Fut,
-    Fut: std::future::Future<Output = Result<T, TransportError>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     let held = relay.and_then(|r| keys.present_at(&r));
     let refused = match stand(held.clone()).await {
-        Err(e) if crate::relay_keys::not_admitted(&e) => e,
+        Err(e) if e.refused() => e,
         other => return other,
     };
     let Some(relay) = relay else { return Err(refused) };
@@ -830,7 +873,7 @@ where
                 }
                 return Ok(standing);
             }
-            Err(e) if crate::relay_keys::not_admitted(&e) => {}
+            Err(e) if e.refused() => {}
             Err(e) => {
                 tracing::info!(error = %e, "a stand under a key this person's own device handed failed short of an answer; no more are made for this refusal");
                 break;
@@ -1235,6 +1278,8 @@ mod tests {
         Silent,
         /// A machine that completes its channel under another key than the relay's.
         AnotherKey,
+        /// The relay, saying it is full.
+        Full,
     }
 
     impl Addresses {
@@ -1248,15 +1293,16 @@ mod tests {
             self.answers.lock().unwrap().extend(answers.iter().map(|(u, a)| (u.to_string(), *a)));
         }
 
-        fn stand(&self, url: String) -> impl std::future::Future<Output = Result<String, TransportError>> {
+        fn stand(&self, url: String) -> impl std::future::Future<Output = Result<String, NotStood>> {
             let answer = self.answers.lock().unwrap().get(&url).copied().unwrap_or(Answer::Silent);
             self.stands.lock().unwrap().push(url.clone());
             async move {
                 match answer {
                     Answer::Stands => Ok(url),
-                    Answer::Refuses => Err(TransportError::AuthenticationFailed("not admitted".into())),
-                    Answer::Silent => Err(TransportError::ConnectionFailed("the relay did not answer".into())),
-                    Answer::AnotherKey => Err(TransportError::AnotherKey("another key".into())),
+                    Answer::Refuses => Err(NotStood::InChannel(TransportError::AuthenticationFailed("not admitted".into()))),
+                    Answer::Silent => Err(NotStood::NoChannel(TransportError::ConnectionFailed("the relay did not answer".into()))),
+                    Answer::AnotherKey => Err(NotStood::NoChannel(TransportError::AnotherKey("another key".into()))),
+                    Answer::Full => Err(NotStood::InChannel(TransportError::ConnectionFailed("the relay is full; try again".into()))),
                 }
             }
         }
@@ -1292,7 +1338,7 @@ mod tests {
         relay.set(&[(C, Answer::Silent), (B, Answer::Stands)]);
         assert_eq!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await.unwrap(), B);
         assert_eq!(relay.stands(), list(&[C, A, B]));
-        assert_eq!(*at.in_use.lock().await, B);
+        assert_eq!(at.in_use.lock().await.at, B);
     }
 
     /// **An address that does not prove the relay's key is never stood at.** The kept address
@@ -1312,9 +1358,9 @@ mod tests {
         let at = RelayAddresses::new(A, list(&[A, B, C]));
         relay.set(&[(C, Answer::Silent)]);
         let failed = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
-        assert!(matches!(failed, Err(TransportError::ConnectionFailed(_))), "{failed:?}");
+        assert!(matches!(failed, Err(NotStood::NoChannel(TransportError::ConnectionFailed(_)))), "{failed:?}");
         assert_eq!(relay.stands(), list(&[A, B, C]));
-        assert_eq!(*at.in_use.lock().await, A, "a walk that found no answer moved the stands");
+        assert_eq!(at.in_use.lock().await.at, A, "a walk that found no answer moved the stands");
     }
 
     /// **No address outside the relay's own list is tried.** Each relay held is walked over its
@@ -1351,7 +1397,7 @@ mod tests {
 
         let relay = Addresses::answering(&[(A, Answer::Stands), (B, Answer::Refuses)]);
         let at = RelayAddresses::new(B, list(&[A, B]));
-        assert!(matches!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await, Err(e) if crate::relay_keys::not_admitted(&e)));
+        assert!(matches!(stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await, Err(e) if e.refused()));
         assert_eq!(relay.stands(), list(&[B]), "the relay's refusal was read as an address that does not answer");
 
         relay.set(&[(B, Answer::Silent)]);
@@ -1381,5 +1427,71 @@ mod tests {
         let (one, two) = tokio::join!(stand_at_an_address(&at, Some(R), stand), stand_at_an_address(&at, Some(R), stand));
         assert_eq!((one.unwrap(), two.unwrap()), (C.to_string(), C.to_string()));
         assert_eq!(relay.stands(), list(&[A, A, B, C, C]), "a second walk was made");
+    }
+
+    /// **One walk serves every stand that met the same failure, whatever the walk found.** Three
+    /// stands meet the kept address silent together, and no other address of the list answers.
+    /// One walks the list and finds nothing; the others, finding a walk made since they read
+    /// where the stands go, take its outcome and walk nothing.
+    #[tokio::test]
+    async fn stands_that_meet_a_list_where_nothing_answers_make_one_walk() {
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        let relay = Addresses::answering(&[(A, Answer::Silent), (B, Answer::Silent), (C, Answer::Silent)]);
+        let all_at_a = Arc::new(tokio::sync::Barrier::new(3));
+        let stand = |u: String| {
+            let first = u == A;
+            let (answer, all_at_a) = (relay.stand(u), Arc::clone(&all_at_a));
+            async move {
+                if first {
+                    all_at_a.wait().await;
+                }
+                answer.await
+            }
+        };
+        let (one, two, three) = tokio::join!(
+            stand_at_an_address(&at, Some(R), stand),
+            stand_at_an_address(&at, Some(R), stand),
+            stand_at_an_address(&at, Some(R), stand)
+        );
+        for failed in [one, two, three] {
+            assert!(matches!(failed, Err(NotStood::NoChannel(_))), "{failed:?}");
+        }
+        assert_eq!(relay.stands(), list(&[A, A, A, B, C]), "a walk that found nothing was made again");
+        assert_eq!(at.in_use.lock().await.at, A);
+    }
+
+    /// **Full is the relay's answer at that address.** Read inside a channel completed under the
+    /// relay's key, it starts no walk at the address in use, and at a walked address it ends the
+    /// walk there, as not admitted does: the stands go there.
+    #[tokio::test]
+    async fn full_is_the_relays_answer_and_starts_no_walk_and_ends_one_where_it_is_read() {
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        let relay = Addresses::answering(&[(A, Answer::Full), (B, Answer::Stands), (C, Answer::Stands)]);
+        let full = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert!(matches!(full, Err(NotStood::InChannel(_))), "{full:?}");
+        assert_eq!(relay.stands(), list(&[A]), "the relay's full at the address in use started a walk");
+
+        relay.set(&[(A, Answer::Silent), (B, Answer::Full)]);
+        let full = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert!(matches!(full, Err(NotStood::InChannel(_))), "{full:?}");
+        assert_eq!(relay.stands(), list(&[A, B]), "the walk went on past the relay's full");
+        assert_eq!(at.in_use.lock().await.at, B, "the stands did not go where the relay answered");
+        let _ = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert_eq!(relay.stands(), list(&[B]));
+    }
+
+    /// **A refusal at a walked address moves the stands there.** Not admitted, read inside a
+    /// channel completed under the relay's key, has proved the key at that address; the walk ends
+    /// there, and the key trials of the next stand run there.
+    #[tokio::test]
+    async fn a_refusal_at_a_walked_address_moves_the_stands_there() {
+        let at = RelayAddresses::new(A, list(&[A, B, C]));
+        let relay = Addresses::answering(&[(A, Answer::Silent), (B, Answer::Refuses), (C, Answer::Stands)]);
+        let refused = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert!(matches!(&refused, Err(e) if e.refused()), "{refused:?}");
+        assert_eq!(relay.stands(), list(&[A, B]), "the walk went on past the relay's refusal");
+        assert_eq!(at.in_use.lock().await.at, B);
+        let _ = stand_at_an_address(&at, Some(R), |u| relay.stand(u)).await;
+        assert_eq!(relay.stands(), list(&[B]), "the stand after the refusal went elsewhere");
     }
 }

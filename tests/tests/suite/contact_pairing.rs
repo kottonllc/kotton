@@ -248,6 +248,12 @@ async fn a_device_stands_again_at_another_address_of_its_relays_list_when_the_on
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
     mailbox_open(&mut a, "alice").await;
+    let alice = a.client.network_status("alice").await.expect("alice's network status").relay;
+    assert_eq!(
+        common::relay::reservations(&second).await,
+        alice.reservations_live,
+        "a reservation at the relay's other address is not alice's: bob, whose list is the one address, stood there"
+    );
     assert_eq!(a.runtime.reachability().nat().relay_url, format!("http://{first}"), "the address kept was rewritten");
 }
 
