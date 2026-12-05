@@ -47,12 +47,13 @@
 //! relay says which key stands** (kotton-protocol, "What a device does when its
 //! stand is not admitted"). A device that holds no key that stands at a relay
 //! holds the first pair one of its person's own full devices hands it for that
-//! relay. A device that holds one keeps it: a pair handed after is kept beside
-//! it as a key to try, by person and by the relay's key, never by an address a
-//! peer named ([`RelayKeyring::to_try_at`]). Where the relay answers a stand
-//! not admitted, in a channel completed under its own key, the device stands
-//! once more under each key to try that the person whose key was refused was
-//! handed for that relay, newest handed first, and the first the relay admits
+//! relay. A device that holds one keeps it. Of the pairs each device handed it
+//! keeps the last, the pair held among them, by person and by the relay's key,
+//! never by an address a peer named ([`RelayKeyring::to_try_at`]). Where the
+//! relay answers a stand not admitted, in a channel completed under its own key,
+//! the device stands once more under each other key that a device last handed
+//! the person whose key was refused for that relay, newest handed first, one
+//! stand for each key, and the first the relay admits
 //! takes the place of the key it refused, with the key to pass on handed
 //! beside it, where that key is still the one held ([`RelayKeyring::admitted`]);
 //! where the relay admits none, what was held stays held. Nothing beside a key says
@@ -302,10 +303,11 @@ pub fn relay_id(hex_key: Option<&str>) -> Option<RelayId> {
 #[derive(Clone, Default)]
 pub struct RelayKeyring {
     held: Arc<RwLock<HashMap<(String, RelayId), RelayKeys>>>,
-    /// The pairs the person's own full devices handed for a relay where this
-    /// device already held a key that stands there, by person and by the
-    /// relay's key: the keys to try when the relay refuses the one held
-    /// ([`Self::to_try_at`]). In memory only.
+    /// The last pair each of the person's own full devices handed for a relay,
+    /// by person and by the relay's key, and nothing earlier: the pair held
+    /// among them where a device handed it, so it is still that device's last
+    /// once an invite is stood in its place. The keys to try when the relay
+    /// refuses the one held ([`Self::to_try_at`]). In memory only.
     to_try: Arc<RwLock<HashMap<(String, RelayId), ToTry>>>,
     /// Who keeps a pair the relay admitted in place of a key held, before it is
     /// held ([`Self::seal_admitted_with`]).
@@ -339,17 +341,18 @@ type Reach = (String, [u8; 32]);
 /// take the pair only where it still holds `refused`, the key the relay refused.
 pub type SealAdmitted = Arc<dyn Fn(&str, &RelayId, &AdmissionKey, &AdmissionKey, Option<&AdmissionKey>) + Send + Sync>;
 
-/// The pairs kept to try at one person's slot for one relay, one for each device that
-/// handed one, newest handed first ([`RelayKeyring::to_try`]).
+/// The pairs kept at one person's slot for one relay: the last each device handed,
+/// one for each device that handed one, newest handed first ([`RelayKeyring::to_try`]).
+/// Two devices that handed one key each have their pair here.
 type ToTry = Vec<Handed>;
 
-/// One pair handed for a relay and kept to try ([`RelayKeyring::to_try`]).
+/// One pair a device handed for a relay, the last it handed ([`RelayKeyring::to_try`]).
 #[derive(Clone)]
 struct Handed {
     key: AdmissionKey,
     offer: Option<AdmissionKey>,
     /// The device that handed it: each of the person's devices has one pair
-    /// to try here, the last it handed.
+    /// here, the last it handed, whether or not it is the pair held.
     from: [u8; 32],
 }
 
@@ -589,7 +592,8 @@ impl RelayKeyring {
     /// person's own full devices, which hands only a key it stands with
     /// ([`Self::for_own_device`]) — `present` is a key that stands, with the key
     /// that opens beside it where that device holds one, held where no key
-    /// that stands is and otherwise kept to try ([`Self::hand`]); from any
+    /// that stands is, and kept as the last pair that device handed
+    /// ([`Self::hand`]); from any
     /// other node, a vault's word to its tenant, `present` is the key that
     /// opens. Neither replaces a key that stands on a peer's word: only the
     /// relay's refusal of the key held and its admission of the key handed do
@@ -643,13 +647,15 @@ impl RelayKeyring {
     }
 
     /// A pair `node`, one of `user`'s own full devices, handed for `relay`: the
-    /// key it stands with there, `key`, and the key to pass on, `offer`. Held
-    /// where `user` holds no key that stands at `relay`; otherwise kept beside
-    /// the key held as a key to try, the last `node` handed, newest first. A
-    /// pair whose key to stand with is the key held brings nothing, its key to
-    /// pass on included, whatever is held beside that key. Never kept where this
-    /// device keeps *mine* for the relay it operates. A pair whose key to pass
-    /// on is its key to stand with is refused, and nothing changes.
+    /// key it stands with there, `key`, and the key to pass on, `offer`. It is
+    /// `node`'s last pair, kept in place of the one `node` handed before it,
+    /// newest first ([`Self::to_try`]), whatever is held: so the last pair each
+    /// device handed is one record, the pair held among them. Held besides
+    /// where `user` holds no key that stands at `relay`. A pair whose key to
+    /// stand with is the key held changes nothing held, its key to pass on
+    /// included, whatever is held beside that key. Neither held nor kept where
+    /// this device keeps *mine* for the relay it operates. A pair whose key to
+    /// pass on is its key to stand with is refused, and nothing changes.
     fn hand(&self, user: &str, node: &[u8; 32], relay: &RelayId, key: AdmissionKey, offer: Option<AdmissionKey>) {
         if offer.as_ref() == Some(&key) {
             tracing::warn!("a key that opens handed as the key that stands beside it; nothing held");
@@ -658,26 +664,26 @@ impl RelayKeyring {
         let mut held = self.held.write().unwrap();
         let entry = held.entry(slot(user, relay)).or_default();
         match &entry.present {
+            Some((_, Tier::KeptMine)) => return,
             None | Some((_, Tier::Opens)) => {
-                entry.present = Some((key, Tier::Learned));
-                entry.offer = offer;
+                entry.present = Some((key.clone(), Tier::Learned));
+                entry.offer = offer.clone();
             }
-            Some((_, Tier::KeptMine)) => {}
-            Some((have, _)) if *have == key => {}
-            Some(_) => {
-                let mut to_try = self.to_try.write().unwrap();
-                let pairs = to_try.entry(slot(user, relay)).or_default();
-                pairs.retain(|p| p.from != *node && p.key != key);
-                pairs.insert(0, Handed { key, offer, from: *node });
-            }
+            Some(_) => {}
         }
+        let mut to_try = self.to_try.write().unwrap();
+        let pairs = to_try.entry(slot(user, relay)).or_default();
+        pairs.retain(|p| p.from != *node);
+        pairs.insert(0, Handed { key, offer, from: *node });
     }
 
     /// The keys to stand under once more at `relay`, which refused `refused`
-    /// to a stand: the pairs kept to try for the person whose key that stands
-    /// there is `refused`, newest handed first, each distinct from `refused`
-    /// and from each other — and for no one else, so one person's refusal
-    /// never stands another's keys. Where more than one person on this
+    /// to a stand: the last pair each device handed the person whose key that
+    /// stands there is `refused`, newest handed first, each distinct from
+    /// `refused` and from each other — and for no one else, so one person's
+    /// refusal never stands another's keys. A key two of the person's devices
+    /// handed is one trial, with the key to pass on of the pair handed last of
+    /// the two. Where more than one person on this
     /// machine holds `refused` there, each one's pairs, person by person, and
     /// a key handed to several of them is one trial, for each of them: one
     /// stand under it, and the admission is theirs alike ([`Self::admitted`]).
@@ -700,6 +706,9 @@ impl RelayKeyring {
             for p in to_try.get(&slot(user, relay)).into_iter().flatten().filter(|p| p.key != *refused) {
                 let mine = (user.clone(), p.offer.clone());
                 match trials.iter_mut().find(|t| t.key == p.key) {
+                    // Two of this person's devices handed this key: the pair handed last,
+                    // met first, is the one its admission takes.
+                    Some(t) if t.whose.iter().any(|(u, _)| u == user) => {}
                     Some(t) => t.whose.push(mine),
                     None => trials.push(Trial { refused: refused.clone(), key: p.key.clone(), whose: vec![mine] }),
                 }
@@ -719,8 +728,8 @@ impl RelayKeyring {
     /// anything else — an invite stood since the refusal, a pair admitted by
     /// another stand, nothing — nothing of that person's is replaced or
     /// sealed. A person who holds the refused key and was not handed this one
-    /// keeps what they hold. The pair stays among the keys to try, where it is
-    /// never tried while it is the key held. *Mine* kept is never replaced.
+    /// keeps what they hold. The pair stays the last its device handed, where
+    /// it is never tried while it is the key held. *Mine* kept is never replaced.
     pub fn admitted(&self, relay: &RelayId, trial: &Trial) -> bool {
         let seal = self.seal.read().unwrap().clone();
         let mut held = self.held.write().unwrap();
