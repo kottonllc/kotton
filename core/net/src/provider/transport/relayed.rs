@@ -802,10 +802,17 @@ impl RelayClient {
     /// Stand at the relay, in its channel. The reservation exists from the moment this
     /// returns — the relay sends this holder a value for each open to its label until
     /// [`Reservation::serve`] ends — which is what lets a holder say *held* as a fact rather
-    /// than *attempted*.
-    pub async fn reserve(&self) -> Result<Reservation, TransportError> {
-        let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
-        let standing = relay_channel::stand(
+    /// than *attempted*. A stand not held says where it ended: short of a channel completed
+    /// under the relay's key, within [`relay_channel::PROVE_WAIT`], or inside one, where what was
+    /// read is the relay's answer ([`relay_channel::NotStood`]).
+    pub async fn reserve(&self) -> Result<Reservation, relay_channel::NotStood> {
+        let held = self
+            .relay
+            .as_ref()
+            .map(relay_channel::held_key)
+            .transpose()
+            .map_err(relay_channel::NotStood::NoChannel)?;
+        let standing = relay_channel::stand_at_address(
             &self.ws_base,
             held.as_ref(),
             &self.signing_key,
