@@ -233,7 +233,8 @@ async fn a_hello_holds_no_server_name_and_no_protocol_name() {
 /// **Two certificates a listener made differ in their key, and in nothing that does not
 /// follow from it.** Every field is the same but the key, the serial number, which is the
 /// first twenty bytes of the key's SHA-256 with the top bit cleared, and the signature.
-/// There is no extension, and so no alternative name.
+/// There is no extension, and so no alternative name. The subject, the issuer and the
+/// validity are the tree's constants, read as exact values.
 #[test]
 fn two_certificates_differ_in_their_key_and_what_follows_from_it() {
     use sha2::Digest;
@@ -250,6 +251,13 @@ fn two_certificates_differ_in_their_key_and_what_follows_from_it() {
         serial[0] &= 0x7f;
         assert_eq!(cert.raw_serial(), serial.as_slice(), "the serial number follows from the key");
         assert!(cert.extensions().is_empty(), "an extension: {:?}", cert.extensions());
+        assert!(cert.subject_alternative_name().unwrap().is_none(), "an alternative name");
+        // The constants, read off the certificate: one common name and nothing else in the
+        // subject or the issuer, and a validity of two fixed days that no clock moves.
+        assert_eq!(cert.subject().to_string(), "CN=rcgen self signed cert", "the subject");
+        assert_eq!(cert.issuer().to_string(), "CN=rcgen self signed cert", "the issuer");
+        assert_eq!(cert.validity().not_before.timestamp(), 157_766_400, "not before 1975-01-01");
+        assert_eq!(cert.validity().not_after.timestamp(), 67_090_118_400, "not after 4096-01-01");
     }
     assert_eq!(a.version(), b.version());
     assert_eq!(a.subject().as_raw(), b.subject().as_raw());

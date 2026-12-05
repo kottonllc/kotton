@@ -4,6 +4,9 @@
 //! the frames are one stream, and TLS still runs beneath, as QUIC requires, with a certificate
 //! made for the connection and checked by nobody, no protocol name and no ticket").
 //!
+//! Nothing rests on this layer: who carries it holds what a relay holds on a circuit, the
+//! handshake's frames and no more.
+//!
 //! Who a peer is, and whether it is admitted, is the handshake's ([`super::connection`],
 //! [`crate::transport::relayed`]). What TLS presents beneath it proves nothing and is made to
 //! join nothing:
@@ -13,9 +16,10 @@
 //! - **A certificate made for each connection.** The listener answers each hello with a
 //!   certificate made then, under an Ed25519 key made then and dropped with the connection.
 //!   Every field but the key, and what follows from the key (its serial number, which is taken
-//!   from it, and the signature), is a constant of the build: one subject, no alternative
-//!   name, one fixed validity, no extension. It carries no clock reading and nothing of the
-//!   machine. Two connections to one listener are shown two certificates that share no key,
+//!   from it, and the signature), is a constant of the build: one subject
+//!   ([`CERTIFICATE_SUBJECT`]), no alternative name, one fixed validity
+//!   ([`CERTIFICATE_NOT_BEFORE`], [`CERTIFICATE_NOT_AFTER`]), no extension. It carries no
+//!   clock reading and nothing of the machine. Two connections to one listener are shown two certificates that share no key,
 //!   and the constants every Kotton listener shows. The certificate is signed by its own key,
 //!   which signs nothing else: the handshake signs nothing.
 //! - **Checked by nobody.** The dialer's verifier answers yes to any certificate and to its
@@ -53,13 +57,43 @@ fn config_error(e: impl std::fmt::Display) -> TransportError {
     TransportError::ConfigError(e.to_string())
 }
 
+/// The one subject every listener's certificate shows: a common name that names no device,
+/// person or build. It is the string the certificate library writes by default, kept here as
+/// a constant so the bytes on the wire are this tree's to change, and it marks only the class
+/// of listener.
+pub const CERTIFICATE_SUBJECT: &str = "rcgen self signed cert";
+
+/// The first day every listener's certificate is valid from, as (year, month, day), UTC
+/// midnight: a constant, never a clock reading.
+pub const CERTIFICATE_NOT_BEFORE: (i32, u8, u8) = (1975, 1, 1);
+
+/// The day every listener's certificate is valid until, as (year, month, day), UTC midnight:
+/// a constant, never a clock reading.
+pub const CERTIFICATE_NOT_AFTER: (i32, u8, u8) = (4096, 1, 1);
+
 /// A certificate and its key, made for one connection: a fresh Ed25519 key, and every other
 /// field a constant of the build.
 pub fn made_for_one_connection() -> Result<CertifiedKey, TransportError> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(config_error)?;
-    // The default parameters: one subject, no alternative name, one fixed validity, no
-    // extension, and a serial number taken from the key.
-    let cert = rcgen::CertificateParams::default().self_signed(&key).map_err(config_error)?;
+    // One subject, one fixed validity, no alternative name, no extension of any kind, and a
+    // serial number the library takes from the key.
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, CERTIFICATE_SUBJECT);
+    let (y, m, d) = CERTIFICATE_NOT_BEFORE;
+    params.not_before = rcgen::date_time_ymd(y, m, d);
+    let (y, m, d) = CERTIFICATE_NOT_AFTER;
+    params.not_after = rcgen::date_time_ymd(y, m, d);
+    params.serial_number = None;
+    params.subject_alt_names = Vec::new();
+    params.is_ca = rcgen::IsCa::NoCa;
+    params.key_usages = Vec::new();
+    params.extended_key_usages = Vec::new();
+    params.name_constraints = None;
+    params.crl_distribution_points = Vec::new();
+    params.custom_extensions = Vec::new();
+    params.use_authority_key_identifier_extension = false;
+    let cert = params.self_signed(&key).map_err(config_error)?;
     let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     CertifiedKey::from_der(vec![cert.der().clone()], private, &provider()).map_err(config_error)
 }

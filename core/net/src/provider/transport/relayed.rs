@@ -353,6 +353,13 @@ where
     /// kind 1 that holds no event, as every initiator does, and reads the close. A close with no
     /// ask before it, or after an offer was made, says nothing: it reads as the connection
     /// ending.
+    ///
+    /// Where it ended is read by one fact: whether the second message opened under the key
+    /// held. Where none did, nothing that key names answered, and the dial is
+    /// [`DialEnded::Unanswered`]: a caller may go on to another path. Once one has, any end
+    /// that follows (an ask not satisfied, a close, the wait run out, the path lost) is
+    /// [`DialEnded::Answered`]: the dial ends there and the circuit is not tried, since the
+    /// same door would answer the same.
     pub async fn dial(
         stream: S,
         own: &SigningKey,

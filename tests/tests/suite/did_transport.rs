@@ -288,8 +288,8 @@ async fn every_refusal_reads_the_same() {
         assert_eq!(record.ended, Some(the_one_close()), "another key: the close");
     }
 
-    // A version the listener does not speak: the opening, with its version byte changed.
-    let (_e, conn, mut send, mut recv) = raw_open(addr).await;
+    // A version the listener does not speak: the opening, with its version byte changed, sent
+    // on a recorded stream and read to its end.
     let (_, mut opening) = kotton_handshake::Initiator::open(
         &kotton_crypto::x25519::ed25519_priv_to_x25519(&admitted),
         &kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&door_pub).unwrap()),
@@ -298,15 +298,9 @@ async fn every_refusal_reads_the_same() {
     )
     .unwrap();
     opening[0] = opening[0].wrapping_add(0x70);
-    send.write_all(&opening).await.unwrap();
-    let read = recv.read_to_end(1 << 16).await;
-    match read {
-        Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(lost))) => {
-            assert_eq!(Ended::Lost(lost), the_one_close(), "an unspoken version: the close")
-        }
-        other => panic!("an unspoken version: the stream ended otherwise: {other:?}"),
-    }
-    drop(conn);
+    let record = sent_and_read_to_the_end(addr, &opening).await;
+    assert!(record.read.is_empty(), "an unspoken version was written {} bytes", record.read.len());
+    assert_eq!(record.ended, Some(the_one_close()), "an unspoken version: the close");
 
     // A key the listener does not hold, offering nothing: the second message and the ask,
     // the ask the admitting frame's length, then the close.
@@ -327,15 +321,23 @@ async fn every_refusal_reads_the_same() {
     }
 
     // A stream stopped in its first frame: closed at the wait, having been written nothing.
-    let (_e, _conn, mut send, mut recv) = raw_open(addr).await;
-    send.write_all(&opening[..2]).await.unwrap();
-    let read = recv.read_to_end(1 << 16).await;
-    match read {
-        Err(quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(lost))) => {
-            assert_eq!(Ended::Lost(lost), the_one_close(), "a wait run out: the close")
-        }
-        other => panic!("a wait run out: the stream ended otherwise: {other:?}"),
-    }
+    let record = sent_and_read_to_the_end(addr, &opening[..2]).await;
+    assert!(record.read.is_empty(), "a stopped first frame was written {} bytes", record.read.len());
+    assert_eq!(record.ended, Some(the_one_close()), "a wait run out: the close");
+}
+
+/// `bytes` written on a recorded stream to the listener at `addr`, then the stream read until
+/// it ends: what was read, and how the reading ended.
+async fn sent_and_read_to_the_end(addr: std::net::SocketAddr, bytes: &[u8]) -> Record {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_endpoint, conn, mut stream, record) = recorded(addr).await;
+    stream.write_all(bytes).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest).await;
+    conn.closed().await;
+    let mut record = record.lock().unwrap();
+    std::mem::take(&mut *record)
 }
 
 /// **A key removed from the live set is refused at its next connection**, with no restart:
