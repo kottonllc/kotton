@@ -140,8 +140,9 @@ impl Admits for HeldKeys {
     }
 
     fn by_events(&self, initiator: &[u8; 32], events: &[Vec<u8>]) -> Option<[u8; 32]> {
-        // Each event's JSON until step 1 of #496 gives events their binary form (#512); step 1
-        // replaces this decoding.
+        // Each event's JSON: the log in today's form, which no event's fixed bytes carry. The
+        // log that names devices has its fixed form (`kotton_wire::kel::DeviceKelEvent`), and
+        // this site reads it once a connection carries that log.
         let offered: Vec<kotton_wire::kel::KelEvent> = events
             .iter()
             .map(|e| serde_json::from_slice(e).ok())

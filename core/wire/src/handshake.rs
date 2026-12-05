@@ -369,9 +369,9 @@ impl std::fmt::Debug for RecoveryClaim {
 /// on it.
 #[derive(Clone, Debug)]
 pub enum AskReply {
-    /// At most [`MAX_EVENTS`], in the log's order, each as the bytes of its canonical form.
-    /// Until step 1 of #496 gives events their binary form, those bytes are each event's JSON
-    /// (#512).
+    /// At most [`MAX_EVENTS`], in the log's order. Each is the bytes of one event: today's log
+    /// as each event's JSON, until a connection carries the log that names devices, whose events
+    /// are [`crate::kel::DeviceKelEvent`]'s fixed bytes.
     Events(Vec<Vec<u8>>),
     /// A recovery claim, in place of events.
     Claim(RecoveryClaim),

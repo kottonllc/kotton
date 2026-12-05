@@ -320,8 +320,11 @@ where
             let reply = match claim {
                 Some(claim) => AskReply::Claim(claim),
                 None => {
-                    // Each event's JSON until step 1 of #496 gives events their binary form
-                    // (#512); step 1 replaces this encoding.
+                    // Each event's JSON: the log in today's form, which no event's fixed bytes
+                    // carry. The log that names devices has its fixed form
+                    // (`kotton_wire::kel::DeviceKelEvent`), and this site carries it once a
+                    // connection carries that log; until then nothing durable is written as this
+                    // JSON, which crosses sealed inside the channel.
                     let events: Vec<Vec<u8>> = offer
                         .events
                         .iter()

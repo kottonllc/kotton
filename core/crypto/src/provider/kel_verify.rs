@@ -21,6 +21,8 @@ use kotton_wire::did::Did;
 use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState, ContestWindow};
 use sha2::{Digest, Sha256};
 
+pub mod devices;
+
 /// Resolves a `did:kel` AID to its current authoritative key by replaying its KEL
 /// (RFC-0038 Phase 3). The verification surfaces (grant checks, mTLS, peer auth)
 /// dispatch a `did:kel` issuer through this instead of decoding a `did:key`. For
@@ -156,17 +158,61 @@ pub fn recovery_root(pubkeys: &[[u8; 32]]) -> [u8; 32] {
     level[0]
 }
 
-/// The set `event` carries, where that set is not empty and [`recovery_root`] of it is the
-/// event's commitment; otherwise nothing.
+/// What an event carries beside its commitment, checked against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carried<'a> {
+    /// No set is carried.
+    Nothing,
+    /// A set that is not empty and whose [`recovery_root`] is the event's commitment.
+    Makes(&'a [[u8; 32]]),
+    /// A set that is not empty and does not make the event's commitment.
+    DoesNotMake,
+}
+
+/// The set `event` carries, checked against its commitment.
 ///
 /// This is the one reader of [`KelEvent::recovery_set`]: what an event committed is read from
 /// its commitment, which its digest covers, and a carried set is that commitment's members only
 /// where it makes it. The root is of the set, so a set carried in another order or
-/// with a member repeated is returned as carried. Outside tests nothing else reads the field;
+/// with a member repeated makes it as carried. Outside tests nothing else reads the field;
 /// `cargo xtask recovery-set-check` holds that.
-pub fn committed_set(event: &KelEvent) -> Option<&[[u8; 32]]> {
+pub fn carried_set(event: &KelEvent) -> Carried<'_> {
     let set = event.recovery_set.as_slice();
-    (!set.is_empty() && recovery_root(set) == event.recovery_commitment).then_some(set)
+    if set.is_empty() {
+        Carried::Nothing
+    } else if recovery_root(set) == event.recovery_commitment {
+        Carried::Makes(set)
+    } else {
+        Carried::DoesNotMake
+    }
+}
+
+/// The set `event` carries, where that set is not empty and [`recovery_root`] of it is the
+/// event's commitment; otherwise nothing. Read through [`carried_set`].
+pub fn committed_set(event: &KelEvent) -> Option<&[[u8; 32]]> {
+    match carried_set(event) {
+        Carried::Makes(set) => Some(set),
+        Carried::Nothing | Carried::DoesNotMake => None,
+    }
+}
+
+/// Whether `event` carries what kotton-protocol's *One handshake admits a device, by the
+/// identity's log* requires of it, or why it is refused: an event that sets a commitment (an
+/// inception, an add-recovery, a recovery rotation) carries the set that makes it, the empty
+/// commitment by carrying none; and an event of any kind that carries a set its commitment does
+/// not make is refused, so a chain is the same bytes for every holder.
+fn carries_what_it_commits(event: &KelEvent) -> Result<(), String> {
+    let sets = matches!(
+        event.kind,
+        EventKind::Inception | EventKind::RotationAddRecovery | EventKind::RotationMnemonic | EventKind::RotationGuardian
+    );
+    match carried_set(event) {
+        Carried::DoesNotMake => Err("the event carries a recovery set its commitment does not make".into()),
+        Carried::Nothing if sets && event.recovery_commitment != empty_recovery_root() => {
+            Err("the event sets a recovery commitment and does not carry the set that makes it".into())
+        }
+        Carried::Nothing | Carried::Makes(_) => Ok(()),
+    }
 }
 
 /// The sibling path proving `pubkey` is in the set, or `None` if it is not.
@@ -416,14 +462,13 @@ pub fn build_mnemonic_rotation(
 // An authority is a member of the set [`committed_set`] returns for an event: the set it
 // carries where that set makes the event's commitment, which the digest covers; and a revealed
 // authority, when a recovery rotation shows it. A set that does not make its event's commitment
-// is not that event's authorities and nothing reads it: add-recovery refuses it, validation of
-// the other kinds passes over it, and every reader outside validation (the index of
-// authorities, `tip_commits_recovery_key`, and the commands that build on a tip's set) reads
-// through `committed_set` and finds nothing there.
+// is not that event's authorities: validation refuses the event, whatever its kind, and every
+// reader outside validation (the index of authorities, `tip_commits_recovery_key`, and the
+// commands that build on a tip's set) reads through `committed_set` and finds nothing there.
 //
-// The log as built names no device value apart from its identity key: the device a log
-// admits is the one that holds that key (`admits_device`), so no value here is dropped as
-// no device. An event that names device values beside its identity key is not built yet.
+// This form names no device value apart from its identity key: the device such a log admits is
+// the one that holds that key (`admits_device`), so no value here is dropped as no device. The
+// log that names devices is the second form, in [`devices`].
 
 /// `bytes` as the identity key an event sets, or why the event is invalid.
 fn identity_key(bytes: &[u8; 32]) -> Result<VerifyingKey, String> {
@@ -474,6 +519,7 @@ fn check_inception(event: &KelEvent) -> Result<VerifyingKey, String> {
         return Err("aid is not the self-addressing digest of the inception".into());
     }
     let key = identity_key(&event.key_state.group_key)?;
+    carries_what_it_commits(event)?;
     authorities_pass(event)?;
     // Inception is self-signed by the key-state it establishes.
     match &event.authorization {
@@ -507,6 +553,7 @@ fn check(prev: &KelEvent, prev_key: &VerifyingKey, event: &KelEvent) -> Result<(
         return Err("prev_event_digest does not chain to the predecessor".into());
     }
     let key = identity_key(&event.key_state.group_key)?;
+    carries_what_it_commits(event)?;
     authorities_pass(event)?;
 
     let verdict = match (event.kind, &event.authorization) {
@@ -996,7 +1043,7 @@ mod tests {
             kind: EventKind::Inception,
             key_state: keystate(group_sk, 1, 1),
             recovery_commitment: recovery_commitment_for(&krec0),
-            recovery_set: Vec::new(),
+            recovery_set: vec![krec0],
             authorization: Authorization::Quorum { sig: vec![0u8; 64] },
             contest_window: None,
         };
@@ -1317,7 +1364,7 @@ mod tests {
             kind: EventKind::RotationMnemonic,
             key_state: keystate(&survivor, 1, 1),
             recovery_commitment: recovery_commitment_for(&krec1),
-            recovery_set: Vec::new(),
+            recovery_set: vec![krec1],
             authorization: Authorization::Mnemonic {
                 revealed_rec_pubkey: krec0.verifying_key().to_bytes(),
                 proof: Vec::new(),
@@ -1459,7 +1506,7 @@ mod tests {
             kind: EventKind::RotationMnemonic,
             key_state: keystate(&survivor, 1, 1),
             recovery_commitment: recovery_commitment_for(&krec1),
-            recovery_set: Vec::new(),
+            recovery_set: vec![krec1],
             authorization: Authorization::Mnemonic {
                 revealed_rec_pubkey: krec0.verifying_key().to_bytes(),
                 proof: Vec::new(),
@@ -2051,10 +2098,13 @@ mod tests {
             (EventKind::RotationMnemonic, &reserve),
             (EventKind::RotationGuardian, &reserve),
         ] {
-            let honest = a_rotation_naming(&inc, kind, pk(9), &[], signer);
+            // A recovery rotation carries the set it commits; a cooperative one keeps the
+            // commitment and carries none.
+            let next: &[[u8; 32]] = if kind == EventKind::RotationCooperative { &[] } else { &[pk(4)] };
+            let honest = a_rotation_naming(&inc, kind, pk(9), next, signer);
             assert!(!is_invalid(&validate(&inc, &honest)), "{kind:?}: the honest rotation stands");
             let accepted = accepted_by(|key| {
-                let rot = a_rotation_naming(&inc, kind, *key, &[], signer);
+                let rot = a_rotation_naming(&inc, kind, *key, next, signer);
                 let chain = [inc.clone(), rot.clone()];
                 !is_invalid(&validate(&inc, &rot))
                     || resolve_current_key(&chain, &LocalArbiter, false).is_ok()
@@ -2109,10 +2159,14 @@ mod tests {
         let mut stood = Vec::new();
         for kind in [EventKind::RotationMnemonic, EventKind::RotationGuardian] {
             let accepted = accepted_by(|authority| {
-                // Committed, not carried.
+                // Committed, not carried. Such an inception is itself refused now, since an event
+                // that sets a commitment carries the set that makes it, and the authority would
+                // be refused where it is carried; the rotation is checked against it alone, and
+                // carries the set it commits, so only the revealed authority's clause can refuse
+                // it.
                 let inc = an_inception_naming(current.verifying_key().to_bytes(), &[], recovery_root(&[*authority]), Some(&current));
-                assert_eq!(validate_inception(&inc), Verdict::Valid);
-                let mut rot = a_rotation_naming(&inc, kind, installed, &[], &current);
+                assert!(is_invalid(&validate_inception(&inc)), "an inception that does not carry what it commits");
+                let mut rot = a_rotation_naming(&inc, kind, installed, &[pk(4)], &current);
                 let sig = signature_under(authority, rot.canonical().as_bytes()).unwrap_or_else(|| vec![0u8; 64]);
                 rot.authorization = match kind {
                     EventKind::RotationMnemonic => Authorization::Mnemonic { revealed_rec_pubkey: *authority, proof: Vec::new(), sig },
@@ -2129,33 +2183,65 @@ mod tests {
         assert!(stood.is_empty(), "a recovery revealed as an authority: {stood:?}");
     }
 
-    /// A set an event carries that does not make the event's commitment is not that event's
-    /// authorities: an inception, and a recovery rotation carrying its next set, are not refused
-    /// for what such a set holds. An add-recovery is refused for carrying one
-    /// (`add_recovery_rejects_a_commitment_that_does_not_match_its_set`).
+    /// An event of any kind that carries a set its commitment does not make is refused, and an
+    /// event that sets a commitment and carries no set is refused unless the commitment is the
+    /// empty one: kotton-protocol's *One handshake admits a device, by the identity's log* ("An
+    /// event that sets a commitment carries the keys under it and is not valid unless they make
+    /// that root"). This reverses what this test held before, that validation passed over such a
+    /// set: so a chain is the same bytes for every holder. The carried set is outside the
+    /// canonical form, so each refused event is the honest one, signature and all, with only its
+    /// carried set changed.
     #[test]
-    fn a_carried_set_that_does_not_make_the_commitment_is_not_read_as_authorities() {
+    fn a_carried_set_that_does_not_make_the_commitment_is_refused() {
         let current = SigningKey::from_bytes(&[7u8; 32]);
         let reserve = SigningKey::from_bytes(&[5u8; 32]);
         let committed = reserve.verifying_key().to_bytes();
         let tip = an_inception_naming(current.verifying_key().to_bytes(), &[committed], recovery_root(&[committed]), Some(&current));
-        let mut refused_for_the_set = Vec::new();
-        for (name, key) in refused_keys() {
-            let inc = an_inception_naming(current.verifying_key().to_bytes(), &[key], recovery_root(&[committed]), Some(&current));
-            if validate_inception(&inc) != Verdict::Valid {
-                refused_for_the_set.push(format!("inception: {name}"));
-            }
-            for kind in [EventKind::RotationMnemonic, EventKind::RotationGuardian] {
-                // Commits `{pk(4)}` and carries `{key}`.
-                let mut rot = a_rotation_naming(&tip, kind, pk(9), &[pk(4)], &reserve);
-                rot.recovery_set = vec![key];
-                assert_ne!(recovery_root(&rot.recovery_set), rot.recovery_commitment);
-                if validate(&tip, &rot) != Verdict::PendingRecovery {
-                    refused_for_the_set.push(format!("{kind:?}: {name}"));
+        assert_eq!(validate_inception(&tip), Verdict::Valid);
+        let honest: Vec<(&str, KelEvent)> = vec![
+            ("cooperative", a_rotation_naming(&tip, EventKind::RotationCooperative, pk(9), &[], &current)),
+            ("add-recovery", build_add_recovery(&tip, &[committed, pk(4)], &current)),
+            ("interaction", {
+                let mut e = a_rotation_naming(&tip, EventKind::RotationCooperative, current.verifying_key().to_bytes(), &[], &current);
+                e.kind = EventKind::Interaction;
+                sign_quorum(e, &current)
+            }),
+            ("mnemonic", a_rotation_naming(&tip, EventKind::RotationMnemonic, pk(9), &[pk(4)], &reserve)),
+            ("guardian", a_rotation_naming(&tip, EventKind::RotationGuardian, pk(9), &[pk(4)], &reserve)),
+        ];
+        let mut stood = Vec::new();
+        for (name, event) in &honest {
+            assert!(!is_invalid(&validate(&tip, event)), "{name}: the honest event stands");
+            for carried in [vec![pk(6)], vec![committed, pk(6)], vec![pk(4), pk(6)]] {
+                let mut e = event.clone();
+                e.recovery_set = carried.clone();
+                assert_ne!(recovery_root(&e.recovery_set), e.recovery_commitment);
+                if !matches!(validate(&tip, &e), Verdict::Invalid(why) if why.contains("does not make")) {
+                    stood.push(format!("{name} carrying {} member(s)", carried.len()));
                 }
             }
         }
-        assert!(refused_for_the_set.is_empty(), "refused for a set that is not its authorities: {refused_for_the_set:?}");
+        // An inception carrying a set that does not make its commitment.
+        let inc = an_inception_naming(current.verifying_key().to_bytes(), &[pk(6)], recovery_root(&[committed]), Some(&current));
+        if !matches!(validate_inception(&inc), Verdict::Invalid(why) if why.contains("does not make")) {
+            stood.push("inception".into());
+        }
+        // An event that sets a commitment and carries no set.
+        for (name, event) in honest.iter().filter(|(n, _)| matches!(*n, "add-recovery" | "mnemonic" | "guardian")) {
+            let mut e = event.clone();
+            e.recovery_set.clear();
+            if !matches!(validate(&tip, &e), Verdict::Invalid(why) if why.contains("does not carry")) {
+                stood.push(format!("{name} carrying nothing"));
+            }
+        }
+        let bare = an_inception_naming(current.verifying_key().to_bytes(), &[], recovery_root(&[committed]), Some(&current));
+        if !matches!(validate_inception(&bare), Verdict::Invalid(why) if why.contains("does not carry")) {
+            stood.push("inception carrying nothing".into());
+        }
+        // The empty commitment is made by carrying none.
+        let fresh = an_inception_naming(current.verifying_key().to_bytes(), &[], empty_recovery_root(), Some(&current));
+        assert_eq!(validate_inception(&fresh), Verdict::Valid);
+        assert!(stood.is_empty(), "stood: {stood:?}");
     }
 
     /// `validate` refuses a cooperative rotation onto an honest key after a predecessor whose
