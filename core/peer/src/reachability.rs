@@ -997,10 +997,11 @@ where
 /// of its own completed under that key, presenting the key given. First under the key this
 /// device holds there ([`RelayKeyring::present_at`], read at every attempt, so a key held or
 /// rotated while the loop waited is the one presented). Where the relay answers that stand not
-/// admitted — inside its channel, and no other failure — once more under each other key the
-/// person whose key was refused was handed for that relay ([`RelayKeyring::to_try_at`]),
-/// newest handed first, stopping at the first it admits, which is then held in place of the
-/// key refused where that key is still the one held ([`RelayKeyring::admitted`]). A stand
+/// admitted — inside its channel, and no other failure — once more under each other key a
+/// person who held the key refused was handed for that relay ([`RelayKeyring::to_try_at`]),
+/// newest handed first, one stand for each key however many were handed it, stopping at the
+/// first it admits, which is then held in place of the key refused by each person who was
+/// handed it and still holds that key ([`RelayKeyring::admitted`]). A stand
 /// that fails short of the relay's answer ends the stands for that refusal. So a refusal of
 /// the key held costs at most one stand for each such key, and a key held that is admitted
 /// costs none. Where none is admitted, nothing held changes and the relay's refusal of the
@@ -1385,6 +1386,68 @@ pub(crate) mod tests {
         assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Learned)), "jo's key held changed");
         assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::Invited)));
         assert_eq!(*sealed.lock().unwrap(), 0, "a record was sealed");
+    }
+
+    /// **Two people on this machine who hold one refused key, each handed the key the relay
+    /// admits, take it alike.** Sam, Jo and Lu each stood here with the same invite. One of
+    /// Sam's devices and one of Jo's each handed the key the relay now reads, each with its own
+    /// key to pass on; one of Lu's handed a key the relay does not read. The relay refuses the
+    /// invite: one stand under it, one under the key handed, and no more. Sam and Jo each hold
+    /// the key handed in the invite's place, with the key to pass on handed to each, and the
+    /// keeper is asked to seal each one's record; Lu, who was not handed it, keeps the invite,
+    /// and nothing of Lu's is sealed.
+    #[tokio::test]
+    async fn two_people_who_hold_one_refused_key_each_take_the_pair_the_relay_admits() {
+        let ring = RelayKeyring::default();
+        let sealed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ring.seal_admitted_with({
+            let sealed = Arc::clone(&sealed);
+            Arc::new(move |user: &str, relay: &RelayId, refused: &AdmissionKey, key: &AdmissionKey, opens: Option<&AdmissionKey>| {
+                sealed.lock().unwrap().push((user.to_string(), *relay, refused.clone(), key.clone(), opens.cloned()));
+            })
+        });
+        for user in ["sam", "jo", "lu"] {
+            ring.hold_invited(user, &R, k(1), Some(k(2)));
+        }
+        handed_to(&ring, "sam", 3, &R, 5, 6);
+        handed_to(&ring, "jo", 4, &R, 5, 7);
+        handed_to(&ring, "lu", 5, &R, 9, 10);
+        let relay = ARelay::reading(&[k(5)]);
+
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the key handed");
+        for (user, offer) in [("sam", 6), ("jo", 7)] {
+            assert_eq!(
+                (ring.at(user, &R).present, ring.offer_for(user, &R)),
+                (Some((k(5), Tier::Invited)), Some(k(offer))),
+                "{user} does not hold the pair the relay admitted"
+            );
+        }
+        assert_eq!((ring.at("lu", &R).present, ring.offer_for("lu", &R)), (Some((k(1), Tier::Invited)), Some(k(2))), "lu's key changed");
+        let mut sealed = sealed.lock().unwrap().clone();
+        sealed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            sealed,
+            vec![("jo".to_string(), R, k(1), k(5), Some(k(7))), ("sam".to_string(), R, k(1), k(5), Some(k(6)))],
+            "each one handed the key is not sealed holding the pair, or someone else is"
+        );
+    }
+
+    /// **Of the pairs one device handed, the last is kept and no earlier one is stood under.**
+    /// One of Sam's devices hands a pair and then another; the relay reads only the first. The
+    /// refusal of Sam's invite stands under it and under the last pair, and not under the first,
+    /// and Sam keeps the invite.
+    #[tokio::test]
+    async fn of_the_pairs_one_device_handed_only_the_last_is_stood_under() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4);
+        handed(&ring, 3, &R, 5, 6);
+        let relay = ARelay::reading(&[k(3)]);
+        let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "an earlier pair the device handed was stood under");
+        assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
     }
 
     /// **A trial that fails short of the relay's answer ends the trials for that refusal.**
