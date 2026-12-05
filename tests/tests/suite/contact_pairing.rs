@@ -257,6 +257,90 @@ async fn a_device_stands_again_at_another_address_of_its_relays_list_when_the_on
     assert_eq!(a.runtime.reachability().nat().relay_url, format!("http://{first}"), "the address kept was rewritten");
 }
 
+/// **A message to a contact through the relay both stand at is handed over at the address the
+/// sender's stands are at** (kotton-protocol, "An address says its kind, and a key may have more
+/// than one": a device that stands at a relay connects to it at one of its addresses at a time).
+///
+/// Alice and Bob pair at one relay and each adds it again by a line that lists two of its
+/// addresses: the one it serves at, which sorts first in the list and so is the one each note
+/// names and each keeps, and one where nothing listens yet. The relay then starts again at the
+/// other address, and both stand there. Alice's message to Bob, whose note names the address
+/// both keep, is handed over there; and the address each keeps, which `status`, a paired node's
+/// row and the answer to where a device stands give, is unchanged.
+#[tokio::test]
+async fn a_message_through_the_relay_both_stand_at_is_handed_over_where_the_stands_went() {
+    let (mut relay, first) = common::relay::spawn_with_state().await;
+    let (mut a, mut b) = (common::relay::env_on(&first).await, common::relay::env_on(&first).await);
+    a.client.create_user("alice", TEST_PASSPHRASE).await.expect("alice");
+    let (bob_did, _) = b.client.create_user("bob", TEST_PASSPHRASE).await.expect("bob");
+    let (oa, ob) = pair(&a, &b).await;
+    assert_eq!((oa.failed, ob.failed), (None, None), "paired");
+
+    // Another address of the relay, free now, whose port sorts after the first's.
+    let port = |at: &str| at.rsplit_once(':').expect("a port").1.parse::<u16>().expect("a port");
+    let second = loop {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let at = free.local_addr().expect("its address").to_string();
+        if port(&at) > port(&first) {
+            break at;
+        }
+    };
+    let address = |at: &str| kotton_wire::address::Address::relay_from_url(&format!("http://{at}")).expect("an address");
+    let both = kotton_wire::address::AddressList::write(&[address(&first), address(&second)]).expect("a list of the two");
+    assert_eq!(
+        both.relay_urls().expect("the list's addresses").first().map(String::as_str),
+        Some(format!("http://{first}").as_str()),
+        "the address served at is the first of the list"
+    );
+    let one = common::relay::line_at(&format!("http://{first}"));
+    let line = format!("{}@{}", one.split_once('@').expect("a line names its addresses after `@`").0, both.to_hex());
+    for (env, user) in [(&mut a, "alice"), (&mut b, "bob")] {
+        env.client.relay_stand(user, &line).await.expect("the relay added by its line of two addresses");
+        assert_eq!(env.runtime.reachability().nat().relay_url, format!("http://{first}"), "{user} keeps the address that answered");
+    }
+    mailbox_open(&mut a, "alice").await;
+    mailbox_open(&mut b, "bob").await;
+
+    relay.stop();
+    let state = relay.state_dir().expect("the relay's state directory").to_path_buf();
+    /// The relay started again, stopped with the case however it ends.
+    struct Again(std::process::Child);
+    impl Drop for Again {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let (again, at, _) = common::relay::relay_at(&state, &second, "").await;
+    let _again = Again(again);
+    assert_eq!(at, second, "the relay serves at the second address");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    for (env, user) in [(&mut a, "alice"), (&mut b, "bob")] {
+        loop {
+            let status = env.client.network_status(user).await.expect("network status").relay;
+            if status.reservations_wanted >= 2 && status.reservations_live >= status.reservations_wanted {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{user}'s doors never stood at the relay's other address: {status:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+
+    let (_id, delivery) = a
+        .client
+        .message_send_delivery("alice", &bob_did, "the relay moved", None)
+        .await
+        .expect("send");
+    assert_eq!(delivery, Some(Delivery::Delivered), "the message was not handed over where alice's stands are");
+    let inbox = b.client.message_poll_inbox("bob").await.expect("bob's inbox");
+    assert_eq!(inbox.len(), 1, "one message, once: {inbox:?}");
+    for (env, user) in [(&a, "alice"), (&b, "bob")] {
+        let nat = env.runtime.reachability().nat();
+        assert_eq!((nat.relay_url, nat.relay_addresses), (format!("http://{first}"), both.to_hex()), "{user}'s address kept was rewritten");
+    }
+}
+
 /// Wait until `user`'s node is holding the mailbox reservations its contacts
 /// imply — RFC-0083 R6's readout, used for what it is for. A message sent
 /// before the mailbox is open would be an honest `Unreachable`, and asserting

@@ -88,7 +88,8 @@ impl Default for NatConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatNetworkConfig {
     /// The relay this device stands at, by the address it keeps for it: where its stands there
-    /// begin and where its opens through it are made. Empty where there is none.
+    /// begin, and, where its key on record is a key, where its opens through it are made until
+    /// the stands move to another address of its list. Empty where there is none.
     #[serde(default)]
     pub relay_url: String,
 
@@ -118,9 +119,13 @@ pub struct NatNetworkConfig {
     /// hexadecimal (kotton-protocol, "An address says its kind, and a key may have more than one");
     /// empty where the relay was named by a URL a person typed, whose one address is its list
     /// ([`NatNetworkConfig::relay_list`]). `relay_url` is the address of it this device keeps:
-    /// its stands begin there and its opens are made there. Where a stand finds no channel there
-    /// under the relay's key, the device tries the list's other addresses, and the one its stands
-    /// go to then is held in memory and written nowhere; `status` prints the address kept.
+    /// its stands begin there. Where a stand finds no channel there under the relay's key, the
+    /// device tries the list's other addresses, and the one its stands go to then is held in
+    /// memory and written nowhere. An open through the relay, at any address of its list where
+    /// the relay's key is on record, is made where the stands are, in a channel held to that key;
+    /// where the key on record is no key, no open is made through it
+    /// ([`crate::Reachability::open_at`]). `status`, a paired node's row and the answer to
+    /// where this device stands give the address kept.
     #[serde(default)]
     pub relay_addresses: String,
 

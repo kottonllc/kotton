@@ -473,6 +473,13 @@ fn peer_relay<'a>(node: &'a PairedNode, config: &'a NatConfig) -> &'a str {
 /// (or a membership-mode relay, which cannot admit a rotating identifier) is
 /// still reachable. The handshake inside the circuit is under this device's key, to the
 /// peer's key, either way — the label is how the relay routes, never who answers.
+///
+/// Each attempt is made where [`crate::Reachability::open_at`] says, read afresh. While the
+/// stands at that relay are trying the other addresses of its list, an attempt waits for that
+/// to end. Nothing here adds a deadline to that wait: it is bounded by the walk, in which each
+/// address is left within a known time (`relay_channel::PROVE_WAIT` for its channel, and the
+/// wait for the relay's answer inside one), and by the caller's own deadline where it has one.
+/// Where the relay's key on record is no key, no attempt is made, and the error says so.
 async fn relayed_dial(
     rt: &Dialer,
     node: &PairedNode,
@@ -493,9 +500,19 @@ async fn relayed_dial(
 
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in attempts {
-        let relay = peer_relay(node, config);
-        let client = RelayClient::new(relay, attempt.auth_key)
-            .with_admission(admission.clone());
+        // At a relay this device stands at, where its stands are, in a channel held to its key;
+        // anywhere else, at the address as named. Read at each attempt. The key presented was
+        // chosen on the address as named.
+        let open = match rt.reachability.open_at(peer_relay(node, config)).await {
+            Ok(open) => open,
+            Err(no_key) => {
+                last_err = Some(anyhow::anyhow!("relay dial: {no_key}"));
+                continue;
+            }
+        };
+        let client = RelayClient::new(&open.address, attempt.auth_key)
+            .with_admission(admission.clone())
+            .holding(open.holding);
         match client
             .dial(&attempt.target, &rt.signing_key, &node.public_key, &offer)
             .await
@@ -890,6 +907,223 @@ mod tests {
         assert!(gave_up.is_err());
         assert!(started.elapsed() < crate::introduction::DIRECT_WITHIN + Duration::from_millis(500));
         drop(unanswered);
+    }
+    use crate::reachability::tests::{key_of, move_stands, holding_its_relays, silent, standing_at, walk_at};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A relay at a loopback address under the key `key_of(n)` names, answering every open that
+    /// nobody holds that door, and how many asks it has read.
+    async fn relay_under(n: u8) -> (String, Arc<AtomicUsize>) {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+        let (url, _, asked) =
+            crate::relay_answering_tests::answering_under(&sk, |_, _| kotton_wire::relay::Answer::NobodyHolds).await;
+        (url, asked)
+    }
+
+    /// A device standing as `nat` says, with its relays held as the reservation loop holds them.
+    fn device_at(nat: crate::nat::NatNetworkConfig) -> Dialer {
+        let reach = Arc::new(crate::Reachability::new(nat, key(1)));
+        holding_its_relays(&reach);
+        Dialer::new(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
+    }
+
+    /// A paired node that named `relay` as where it stands.
+    fn naming(relay: &str) -> PairedNode {
+        PairedNode { relay_url: Some(relay.to_owned()), ..dialled_as_full() }
+    }
+
+    /// An open to `node` through the relay's circuit, as a connect makes it where the direct
+    /// path failed.
+    async fn open(rt: &Dialer, node: &PairedNode) -> anyhow::Result<RelayedDial> {
+        let config = NatConfig::from(&rt.reachability.nat());
+        relayed_dial(rt, node, &config, None).await
+    }
+
+    fn asks(asked: &AtomicUsize) -> usize {
+        asked.load(Ordering::SeqCst)
+    }
+
+    /// **After the stands move, an open to a paired node through this device's relay is made at
+    /// the address the stands are at and at no other; before any move, at the address kept.**
+    /// The relay answers at both addresses of its list. Before the stands move, every ask of the
+    /// open is read at the address kept, whichever of the two the node named; once they moved,
+    /// every ask is read at the other, and none at the address kept.
+    #[tokio::test]
+    async fn after_the_stands_move_an_open_to_a_paired_node_goes_to_the_address_they_are_at() {
+        let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
+        let rt = device_at(standing_at(&kept, &key_of(11), &[&kept, &other]));
+
+        for named in [&kept, &other] {
+            assert!(open(&rt, &naming(named)).await.is_err(), "nobody holds the door");
+        }
+        assert!(asks(&at_kept) > 0, "before any move, no open was made at the address kept");
+        assert_eq!(asks(&at_other), 0, "before any move, an open was made at the other address");
+
+        move_stands(&rt.reachability, &kept, &other).await;
+        let before = asks(&at_kept);
+        for named in [&kept, &other] {
+            assert!(open(&rt, &naming(named)).await.is_err());
+        }
+        assert!(asks(&at_other) > 0, "no open was made where the stands are");
+        assert_eq!(asks(&at_kept), before, "an open was made at the address kept after the stands moved");
+        // A node that named no relay is reached through this device's own, as it is.
+        assert!(open(&rt, &dialled_as_full()).await.is_err());
+        assert_eq!(asks(&at_kept), before, "an open through this device's own relay went to the address kept");
+    }
+
+    /// **An open begun while the stands try the list's other addresses waits for that to end,
+    /// and is made only where it ended.**
+    #[tokio::test]
+    async fn an_open_begun_mid_walk_dials_only_the_address_the_walk_ends_at() {
+        let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
+        let rt = device_at(standing_at(&kept, &key_of(11), &[&kept, &other]));
+        let (walking, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let walk = {
+            let (reach, kept, other) = (Arc::clone(&rt.reachability), kept.clone(), other.clone());
+            let (walking, release) = (Arc::clone(&walking), Arc::clone(&release));
+            tokio::spawn(async move {
+                walk_at(&reach, &kept, |u| {
+                    let ends_here = kotton_schemas::membership::same_relay_address(&u, &other);
+                    let (walking, release) = (Arc::clone(&walking), Arc::clone(&release));
+                    async move {
+                        if !ends_here {
+                            return Err(silent());
+                        }
+                        walking.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    }
+                })
+                .await
+            })
+        };
+        walking.notified().await;
+        let node = naming(&kept);
+        let dial = open(&rt, &node);
+        tokio::pin!(dial);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut dial).await.is_err(),
+            "the open did not wait for the walk"
+        );
+        assert_eq!((asks(&at_kept), asks(&at_other)), (0, 0), "an open was made while the stands walked");
+        release.notify_one();
+        walk.await.unwrap();
+        assert!(dial.await.is_err());
+        assert!(asks(&at_other) > 0, "the open was not made where the walk ended");
+        assert_eq!(asks(&at_kept), 0, "an open was made at the address the walk left");
+    }
+
+    /// **Two opens through one relay do not wait on one another.** The address the stands are
+    /// at takes each connection and never answers: both opens are there at once.
+    #[tokio::test]
+    async fn two_opens_through_one_relay_do_not_wait_on_one_another() {
+        let silent_relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = format!("http://{}", silent_relay.local_addr().unwrap());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (taken, held) = (Arc::clone(&taken), Arc::clone(&held));
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = silent_relay.accept().await {
+                    taken.fetch_add(1, Ordering::SeqCst);
+                    held.lock().unwrap().push(tcp);
+                }
+            });
+        }
+        let (kept, _) = relay_under(11).await;
+        let rt = device_at(standing_at(&kept, &key_of(11), &[&kept, &other]));
+        move_stands(&rt.reachability, &kept, &other).await;
+        let (one, two) = (naming(&kept), naming(&kept));
+        let both = async { tokio::join!(open(&rt, &one), open(&rt, &two)) };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(1), both).await;
+        assert!(waited.is_err(), "the opens ended at an address that never answers");
+        assert_eq!(asks(&taken), 2, "one open waited on the other");
+    }
+
+    /// **A machine at the address the stands are at, under another key than the relay's, reads
+    /// no ask:** the open's channel there is held to the relay's key on record, and closed when
+    /// it completes under another.
+    #[tokio::test]
+    async fn a_machine_under_another_key_where_the_stands_are_reads_no_ask() {
+        let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(12).await);
+        let rt = device_at(standing_at(&kept, &key_of(11), &[&kept, &other]));
+        move_stands(&rt.reachability, &kept, &other).await;
+        assert!(open(&rt, &naming(&kept)).await.is_err(), "an open was made under another key");
+        assert_eq!(asks(&at_other), 0, "a machine under another key read an ask");
+        assert_eq!(asks(&at_kept), 0);
+    }
+
+    /// **An address outside the relay's list is dialled as named, holding nothing:** a relay a
+    /// node named that this device does not stand at reads the open under its own key.
+    #[tokio::test]
+    async fn an_address_outside_the_relays_list_is_dialled_as_named_holding_nothing() {
+        let ((kept, at_kept), (elsewhere, at_elsewhere)) = (relay_under(11).await, relay_under(12).await);
+        let rt = device_at(standing_at(&kept, &key_of(11), &[&kept]));
+        assert!(open(&rt, &naming(&elsewhere)).await.is_err());
+        assert!(asks(&at_elsewhere) > 0, "the address named was not dialled, or not holding nothing");
+        assert_eq!(asks(&at_kept), 0);
+    }
+
+    /// **An open through the relay being left goes where its stands are, holding its key,**
+    /// while the forwarding window is open.
+    #[tokio::test]
+    async fn an_open_through_the_relay_being_left_goes_where_its_stands_are() {
+        let (now, _) = relay_under(11).await;
+        let ((left, at_left), (other, at_other)) = (relay_under(13).await, relay_under(13).await);
+        let nat = crate::nat::NatNetworkConfig {
+            relay_url_previous: left.clone(),
+            relay_url_previous_until: i64::MAX,
+            relay_key_previous: Some(hex::encode(key_of(13))),
+            relay_addresses_previous: crate::reachability::tests::listed(&[&left, &other]),
+            ..standing_at(&now, &key_of(11), &[&now])
+        };
+        let rt = device_at(nat);
+        move_stands(&rt.reachability, &left, &other).await;
+        assert!(open(&rt, &naming(&left)).await.is_err());
+        assert!(asks(&at_other) > 0, "the open was not made where the stands at the relay being left are");
+        assert_eq!(asks(&at_left), 0);
+    }
+
+
+    /// A listener at a loopback address that takes each connection, and how many it took.
+    async fn counting() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (url, taken)
+    }
+
+    /// **No open to a paired node is made through a relay this device stands at whose key on
+    /// record is no key,** either way it fails to be a key: the open fails saying so, and no
+    /// connection is made at either address of the relay's list.
+    #[tokio::test]
+    async fn no_open_to_a_paired_node_is_made_through_a_relay_whose_key_on_record_is_no_key() {
+        let mut point_less = [0u8; 32];
+        point_less[0] = 2;
+        for text in ["not a key".to_string(), hex::encode(point_less)] {
+            let ((kept, at_kept), (other, at_other)) = (counting().await, counting().await);
+            let nat = crate::nat::NatNetworkConfig {
+                relay_key: Some(text.clone()),
+                ..standing_at(&kept, &key_of(11), &[&kept, &other])
+            };
+            let rt = device_at(nat);
+            let mut failures = Vec::new();
+            for named in [&kept, &other] {
+                failures.push(open(&rt, &naming(named)).await.err());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!((asks(&at_kept), asks(&at_other)), (0, 0), "{text}: a connection was made");
+            for failed in failures {
+                let failed = failed.expect("no error").to_string();
+                assert!(failed.contains("is no key") && failed.contains("add the relay again"), "{failed}");
+            }
+        }
     }
 }
 

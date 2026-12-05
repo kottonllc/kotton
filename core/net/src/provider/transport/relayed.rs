@@ -804,14 +804,15 @@ impl RelayClient {
     /// [`Reservation::serve`] ends — which is what lets a holder say *held* as a fact rather
     /// than *attempted*. A stand not held says where it ended: short of a channel completed
     /// under the relay's key, within [`relay_channel::PROVE_WAIT`], or inside one, where what was
-    /// read is the relay's answer ([`relay_channel::NotStood`]).
+    /// read is the relay's answer ([`relay_channel::NotStood`]). Where the key held is no key, it
+    /// dials nothing ([`relay_channel::NotStood::NoKey`]).
     pub async fn reserve(&self) -> Result<Reservation, relay_channel::NotStood> {
         let held = self
             .relay
             .as_ref()
             .map(relay_channel::held_key)
             .transpose()
-            .map_err(relay_channel::NotStood::NoChannel)?;
+            .map_err(relay_channel::NotStood::NoKey)?;
         let standing = relay_channel::stand_at_address(
             &self.ws_base,
             held.as_ref(),
@@ -1782,5 +1783,28 @@ mod tests {
         for (server, _c_io) in stalled {
             assert!(server.await.unwrap().is_err(), "each stalled circuit expires");
         }
+    }
+
+    /// **A relay key held that is no key dials nothing.** 32 bytes that are no Ed25519 point (y = 2
+    /// has no x) are held for the relay at an address that counts the connections made to it: the
+    /// stand is `NoKey`, not short of a channel, and no connection was made.
+    #[tokio::test]
+    async fn a_stand_holding_a_key_that_is_no_key_dials_nothing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&made);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut no_key = [0u8; 32];
+        no_key[0] = 2;
+        assert!(relay_channel::held_key(&no_key).is_err(), "the bytes are a key");
+        let stood = RelayClient::new(&format!("http://{addr}"), key(1)).holding(Some(no_key)).reserve().await;
+        assert!(matches!(stood, Err(relay_channel::NotStood::NoKey(_))), "{:?}", stood.err());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 0, "a connection was made");
     }
 }
