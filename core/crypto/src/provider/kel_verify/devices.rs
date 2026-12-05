@@ -143,10 +143,13 @@ pub fn device_root(salt: &[u8; 32], change: Change, values: &[[u8; 32]]) -> [u8;
 }
 
 /// The whole copy `event` carries, where its salt and values make the root its digest covers;
-/// otherwise nothing, and no device is read from the event.
+/// otherwise nothing, and no device is read from the event. A copy that names no value makes no
+/// root, so it is not whole.
 pub fn whole(event: &DeviceKelEvent) -> Option<&WholeCopy> {
     match (&event.devices, event.covered.device_root) {
-        (DeviceCopy::Whole(w), Some(root)) if device_root(&w.salt, w.change, &w.values) == root => Some(w),
+        (DeviceCopy::Whole(w), Some(root)) if !w.values.is_empty() && device_root(&w.salt, w.change, &w.values) == root => {
+            Some(w)
+        }
         _ => None,
     }
 }
@@ -532,7 +535,7 @@ pub fn build_inception(identity: &SigningKey, authorities: &[[u8; 32]], device: 
     Ok(build_inception_salted(identity, authorities, device, fresh_salt()?))
 }
 
-pub(crate) fn build_inception_salted(identity: &SigningKey, authorities: &[[u8; 32]], device: &[u8; 32], salt: [u8; 32]) -> DeviceKelEvent {
+fn build_inception_salted(identity: &SigningKey, authorities: &[[u8; 32]], device: &[u8; 32], salt: [u8; 32]) -> DeviceKelEvent {
     let carried = ascending(authorities);
     let (root, copy) = whole_copy(salt, Change::Admitted, &[*device]);
     let covered = Covered {
@@ -575,7 +578,7 @@ pub fn build_device_event(prev: &DeviceKelEvent, current: &SigningKey, change: C
     Ok(build_device_event_salted(prev, current, change, device, fresh_salt()?))
 }
 
-pub(crate) fn build_device_event_salted(prev: &DeviceKelEvent, current: &SigningKey, change: Change, device: &[u8; 32], salt: [u8; 32]) -> DeviceKelEvent {
+fn build_device_event_salted(prev: &DeviceKelEvent, current: &SigningKey, change: Change, device: &[u8; 32], salt: [u8; 32]) -> DeviceKelEvent {
     let (root, copy) = whole_copy(salt, change, &[*device]);
     let mut covered = following(prev, DeviceKelKind::Device);
     covered.device_root = Some(root);
@@ -600,13 +603,32 @@ pub struct Rotation<'a> {
     pub window: u64,
 }
 
-/// A recovery rotation over `prev`.
+/// A recovery rotation over `prev`. Refused, before any salt is drawn, where `r` is not a
+/// guardian or phrase rotation, names no device or more than a whole copy's count can hold, or
+/// its authority is not one of `r.prior_set`.
 pub fn build_recovery_rotation(prev: &DeviceKelEvent, r: &Rotation<'_>) -> Result<DeviceKelEvent, String> {
-    Ok(build_recovery_rotation_salted(prev, r, fresh_salt()?))
+    rotation_refusal(r)?;
+    build_recovery_rotation_salted(prev, r, fresh_salt()?)
 }
 
-pub(crate) fn build_recovery_rotation_salted(prev: &DeviceKelEvent, r: &Rotation<'_>, salt: [u8; 32]) -> DeviceKelEvent {
-    assert!(r.kind.is_recovery(), "a recovery rotation is kind 3 or 4");
+/// Why `r` is no recovery rotation a holder would stand on, if it is not.
+fn rotation_refusal(r: &Rotation<'_>) -> Result<Vec<[u8; 32]>, String> {
+    if !r.kind.is_recovery() {
+        return Err(format!("a recovery rotation is a guardian or phrase rotation, not {:?}", r.kind));
+    }
+    let named = ascending(r.devices).len();
+    if named == 0 {
+        return Err("a recovery rotation names every device that stands after it, and names none".into());
+    }
+    if named > usize::from(u8::MAX) {
+        return Err(format!("a whole copy names at most {} values, and this names {named}", u8::MAX));
+    }
+    recovery_proof(r.prior_set, &r.authority.verifying_key().to_bytes())
+        .ok_or_else(|| "the authority is not one of the set its predecessor commits".to_string())
+}
+
+fn build_recovery_rotation_salted(prev: &DeviceKelEvent, r: &Rotation<'_>, salt: [u8; 32]) -> Result<DeviceKelEvent, String> {
+    let path = rotation_refusal(r)?;
     let authority = r.authority.verifying_key().to_bytes();
     let carried = ascending(r.next_set);
     let (root, copy) = whole_copy(salt, Change::Admitted, r.devices);
@@ -616,8 +638,7 @@ pub(crate) fn build_recovery_rotation_salted(prev: &DeviceKelEvent, r: &Rotation
     covered.contest_window = Some(r.window);
     covered.device_root = Some(root);
     covered.authority = Some(authority);
-    let path = recovery_proof(r.prior_set, &authority).unwrap_or_default();
-    signed(covered, path, carried, copy, r.authority)
+    Ok(signed(covered, path, carried, copy, r.authority))
 }
 
 #[cfg(test)]
@@ -683,6 +704,7 @@ mod tests {
             },
             SALT,
         )
+        .expect("a rotation the test means to stand")
     }
 
     fn admitted(chain: &[DeviceKelEvent]) -> Vec<[u8; 32]> {
@@ -1068,6 +1090,110 @@ mod tests {
         assert_eq!(settle(&other, &person), Ok(Settled::Keep));
         // Another identity's chain is not settled against.
         assert!(settle(&person, &[inception(2, &[pk(20)], &pk(30))]).is_err());
+    }
+
+    /// Three chains of which two are of the same standing and the third under both: shown them in
+    /// any order, no holder ends on a chain another of the three stands over. A pair whose
+    /// rotations both count over a chain with none, and a pair whose rotations both do not count
+    /// over a chain with none.
+    #[test]
+    fn no_holder_ends_on_a_chain_another_stands_over_where_two_are_of_one_standing() {
+        let p0 = inception(1, &[pk(20)], &pk(30));
+        let none = vec![p0.clone(), build_interaction(&p0, &sk(1))];
+        let both_count = vec![
+            vec![p0.clone(), rotation(&p0, DeviceKelKind::PhraseRecovery, 20, &[pk(20)], 2, &[pk(21)], &[pk(31)])],
+            vec![p0.clone(), rotation(&p0, DeviceKelKind::GuardianRecovery, 20, &[pk(20)], 3, &[pk(22)], &[pk(32)])],
+            none.clone(),
+        ];
+        let neither_counts = {
+            let added = build_add_recovery(&p0, &sk(1), &[pk(20), pk(27)]);
+            let added2 = build_add_recovery(&p0, &sk(1), &[pk(20), pk(28)]);
+            vec![
+                vec![p0.clone(), added.clone(), rotation(&added, DeviceKelKind::PhraseRecovery, 27, &[pk(20), pk(27)], 4, &[pk(23)], &[pk(33)])],
+                vec![p0.clone(), added2.clone(), rotation(&added2, DeviceKelKind::PhraseRecovery, 28, &[pk(20), pk(28)], 5, &[pk(24)], &[pk(34)])],
+                none,
+            ]
+        };
+        let mut stood_over = Vec::new();
+        for (name, chains) in [("both count", both_count), ("neither counts", neither_counts)] {
+            for c in &chains {
+                verify_chain(c).unwrap_or_else(|why| panic!("{name}: {why}"));
+            }
+            for order in ORDERS {
+                let end = holder_ends_on(&chains, &order);
+                for other in 0..3 {
+                    if settle(&chains[end], &chains[other]) == Ok(Settled::Replace) {
+                        stood_over.push(format!("{name}, shown {order:?}: ends on {end}, which {other} stands over"));
+                    }
+                }
+            }
+        }
+        assert!(stood_over.is_empty(), "{stood_over:#?}");
+    }
+
+    /// An addition of recovery authorities that drops a member its predecessor committed is
+    /// refused, though it carries the set it commits and is signed by the predecessor's key.
+    #[test]
+    fn an_addition_that_drops_a_member_of_its_predecessors_set_is_refused() {
+        let p0 = inception(1, &[pk(20), pk(21)], &pk(30));
+        let keeps = build_add_recovery(&p0, &sk(1), &[pk(20), pk(21), pk(22)]);
+        verify_chain(&[p0.clone(), keeps]).expect("an addition that keeps every member stands");
+        let drops = build_add_recovery(&p0, &sk(1), &[pk(20), pk(22)]);
+        assert!(committed_authorities(&drops).is_some(), "it carries the set it commits");
+        let why = verify_chain(&[p0, drops]).expect_err("an addition that drops a member was accepted");
+        assert!(why.contains("drops one its predecessor committed"), "{why}");
+    }
+
+    /// A whole copy that names no value makes no root and is not whole; nothing panics.
+    #[test]
+    fn a_whole_copy_naming_no_value_is_not_whole() {
+        let mut event = inception(1, &[pk(20)], &pk(30));
+        let DeviceCopy::Whole(w) = &mut event.devices else { panic!("the inception is whole") };
+        w.values.clear();
+        assert!(whole(&event).is_none());
+    }
+
+    /// The recovery-rotation builder refuses, and does not panic or build an event the check would
+    /// refuse, where the rotation names no device, more values than a whole copy's count holds, an
+    /// authority its predecessor's set does not hold, or a kind that is no recovery rotation; and
+    /// it builds one that names as many as a count holds.
+    #[test]
+    fn a_recovery_rotation_the_builder_cannot_make_is_refused() {
+        let p0 = inception(1, &[pk(20), pk(21)], &pk(30));
+        let many: Vec<[u8; 32]> = (0..=255u16).map(|i| {
+            let mut v = [0u8; 32];
+            v[..2].copy_from_slice(&i.to_be_bytes());
+            v
+        }).collect();
+        let (s20, s29) = (sk(20), sk(29));
+        let (prior, next) = ([pk(20), pk(21)], [pk(22)]);
+        let rotation_of = |kind, authority, devices| Rotation {
+            kind,
+            authority,
+            prior_set: &prior,
+            identity: pk(2),
+            next_set: &next,
+            devices,
+            window: 86_400,
+        };
+        let one = [pk(31)];
+        let cases = [
+            ("no device", rotation_of(DeviceKelKind::PhraseRecovery, &s20, &[][..]), "names none"),
+            ("256 values", rotation_of(DeviceKelKind::PhraseRecovery, &s20, &many[..]), "at most 255"),
+            ("an authority not in the prior set", rotation_of(DeviceKelKind::GuardianRecovery, &s29, &one[..]), "not one of the set"),
+            ("a cooperative rotation", rotation_of(DeviceKelKind::Cooperative, &s20, &one[..]), "guardian or phrase"),
+        ];
+        let mut wrong = Vec::new();
+        for (what, r, says) in &cases {
+            match build_recovery_rotation(&p0, r) {
+                Err(why) if why.contains(says) => {}
+                other => wrong.push(format!("{what}: {:?}", other.map(|e| e.covered.kind))),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let r = rotation_of(DeviceKelKind::PhraseRecovery, &s20, &many[..255]);
+        let full = build_recovery_rotation(&p0, &r).expect("255 values fit a count");
+        verify_chain(&[p0, full]).expect("and the rotation stands");
     }
 
     // ── The vectors ──────────────────────────────────────────────────────────────

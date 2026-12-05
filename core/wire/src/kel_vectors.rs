@@ -163,6 +163,35 @@ fn bytes_that_are_not_the_form_are_refused() {
             b
         }, FormError::Values),
         ("a whole copy naming none", { let mut b = inc[..inc.len() - 33].to_vec(); b.push(0); b }, FormError::Values),
+        ("a path of 9 on a recovery rotation", {
+            let at = COVERED_LEN + SIGNATURE_LEN;
+            let n = usize::from(phrase[at]);
+            let mut b = phrase[..at].to_vec();
+            b.push(9);
+            for i in 0..9u8 {
+                b.extend_from_slice(&[i + 1; 32]);
+            }
+            b.extend_from_slice(&phrase[at + 1 + 32 * n..]);
+            b
+        }, FormError::Path),
+        ("an authority on a cooperative rotation", { let mut b = set(&coop, 183, 1); b[184..216].fill(7); b }, FormError::PresenceForKind),
+        ("a window on a cooperative rotation", { let mut b = set(&coop, 141, 1); b[142..150].fill(1); b }, FormError::PresenceForKind),
+        ("an authority on an inception", { let mut b = set(&inc, 183, 1); b[184..216].fill(7); b }, FormError::PresenceForKind),
+        ("a window on a device event", { let mut b = set(&admit, 141, 1); b[142..150].fill(1); b }, FormError::PresenceForKind),
+        ("an authority carried twice", {
+            let at = tail(&inc);
+            let mut b = inc.clone();
+            let first = b[at + 1..at + 33].to_vec();
+            b[at + 33..at + 65].copy_from_slice(&first);
+            b
+        }, FormError::Order),
+        ("a value named twice", {
+            let mut b = phrase.clone();
+            let n = b.len();
+            let last = b[n - 32..].to_vec();
+            b[n - 64..n - 32].copy_from_slice(&last);
+            b
+        }, FormError::Order),
         ("values out of order", {
             let mut b = phrase.clone();
             let n = b.len();
@@ -180,4 +209,37 @@ fn bytes_that_are_not_the_form_are_refused() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every prefix of every committed event, short of the whole, is refused as ending before the
+/// form does.
+#[test]
+fn every_truncated_event_is_refused() {
+    let mut wrong = Vec::new();
+    for (name, bytes) in vectors().into_iter().filter(|(k, _)| k.ends_with("_event") || k.ends_with("_event_root_alone")) {
+        for len in 0..bytes.len() {
+            let got = DeviceKelEvent::decode(&bytes[..len]);
+            if got.as_ref().err() != Some(&FormError::Short) {
+                wrong.push(format!("{name} cut to {len}: {:?}", got.map(|_| "read")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The debug form of an event, and of its whole copy, holds neither the salt nor any value it
+/// names, as hex or as bytes.
+#[test]
+fn the_debug_form_of_a_whole_copy_holds_no_salt_and_no_value() {
+    for (name, _) in NAMES.iter().filter(|(_, k)| k.names_devices()) {
+        let event = DeviceKelEvent::decode(&vector(&format!("{name}_event"))).unwrap();
+        let DeviceCopy::Whole(w) = &event.devices else { panic!("{name}: the committed event is whole") };
+        for shown in [format!("{w:?}"), format!("{w:#?}"), format!("{event:?}"), format!("{event:#?}")] {
+            for secret in std::iter::once(&w.salt).chain(&w.values) {
+                for form in [hex::encode(secret), format!("{secret:?}"), format!("{secret:#?}")] {
+                    assert!(!shown.contains(&form), "{name}: the debug form holds {form}: {shown}");
+                }
+            }
+        }
+    }
 }

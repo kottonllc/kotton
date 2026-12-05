@@ -450,7 +450,11 @@ pub enum DeviceCopy {
 }
 
 /// What a whole copy carries beside the root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its debug form shows the change and how many values, and neither the salt nor a value: the
+/// salt goes only where the keys go (kotton-protocol's *One handshake admits a device, by the
+/// identity's log*), and a debug form goes wherever a log does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct WholeCopy {
     pub salt: [u8; 32],
     pub change: Change,
@@ -459,7 +463,11 @@ pub struct WholeCopy {
 }
 
 /// An event of the log that names devices: what its digest covers, and what travels beside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its debug form shows the covered bytes and the copy's shape through [`WholeCopy`]'s, so it
+/// holds no salt and no device key. The path shows as a count, and the carried authorities not
+/// at all, since they are read only through their one reader.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceKelEvent {
     pub covered: Covered,
     pub signature: [u8; SIGNATURE_LEN],
@@ -472,6 +480,25 @@ pub struct DeviceKelEvent {
     /// by this type's own form checks.
     pub carried_authorities: Vec<[u8; 32]>,
     pub devices: DeviceCopy,
+}
+
+impl std::fmt::Debug for WholeCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WholeCopy")
+            .field("change", &self.change)
+            .field("values", &self.values.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for DeviceKelEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceKelEvent")
+            .field("covered", &self.covered)
+            .field("path", &self.path.len())
+            .field("devices", &self.devices)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why bytes, or a value, are not the form of a [`DeviceKelEvent`].
