@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `recovery-set-check`: an event's carried recovery set is read through one function.
+//! `recovery-set-check`: an event's carried recovery set is read through one function, in
+//! each of the log's two forms.
 //!
 //! ## Why this exists
 //!
@@ -12,18 +13,26 @@
 //! itself; this check is what makes the function the only reader rather than one reader among
 //! any number.
 //!
+//! The log that names devices (`DeviceKelEvent::carried_authorities`, also in `core/wire`) is
+//! held the same way: `kotton_crypto::kel_verify::devices::committed_authorities` is its one
+//! reader, and the form's own byte checks in `core/wire/src/kel.rs` (`well_formed`, `encode`)
+//! read it as bytes, never as authorities.
+//!
 //! ## What it checks
 //!
 //! Over every `.rs` file under the workspace root (but `target/`, `out/`, `node_modules/` and
 //! `.git/`), outside files under a `tests` or `benches` directory and outside `#[cfg(test)] mod`
 //! blocks, with comments and string contents blanked first:
 //!
-//! 1. **Every read of the field is inside [`READER`].** A read is `.recovery_set` that is not
-//!    the left side of a plain `=`. An assignment is a write, which may be anywhere an event is
-//!    built; so is a field written in a struct literal (`recovery_set: …`), which has no `.`.
+//! For each field in [`RULES`]:
+//!
+//! 1. **Every read of the field is inside its reader**, or, in [`DEFINED_IN`], inside one of the
+//!    functions that read it as bytes. A read is `.recovery_set` that is not the left side of a
+//!    plain `=`. An assignment is a write, which may be anywhere an event is built; so is a field
+//!    written in a struct literal (`recovery_set: …`), which has no `.`.
 //! 2. **The field is defined in [`DEFINED_IN`] and nowhere else.** A definition is
 //!    `pub recovery_set:` or `pub(…) recovery_set:`.
-//! 3. **[`READER`] exists and reads the field**, so a check that finds the function gone or
+//! 3. **The reader exists and reads the field**, so a check that finds the function gone or
 //!    moved fails rather than passing over nothing.
 //!
 //! ## What a text check cannot see
@@ -40,13 +49,31 @@ use crate::docs_present_check::test_modules;
 use crate::relay_address_check::{blank, functions};
 use crate::user_database_check::{rel, walk};
 
-/// The field.
-const FIELD: &str = "recovery_set";
+/// A field held to its readers.
+pub(crate) struct Rule {
+    /// The field.
+    pub field: &'static str,
+    /// The one reader that checks it against the commitment: (file, function).
+    pub reader: (&'static str, &'static str),
+    /// Functions that read it as bytes in the defining file, for the form's own checks.
+    pub as_bytes: &'static [&'static str],
+}
 
-/// The one reader of the field: (file, function).
-const READER: (&str, &str) = ("core/crypto/src/provider/kel_verify.rs", "committed_set");
+/// Every field held.
+pub(crate) const RULES: &[Rule] = &[
+    Rule {
+        field: "recovery_set",
+        reader: ("core/crypto/src/provider/kel_verify.rs", "carried_set"),
+        as_bytes: &[],
+    },
+    Rule {
+        field: "carried_authorities",
+        reader: ("core/crypto/src/provider/kel_verify/devices.rs", "committed_authorities"),
+        as_bytes: &["well_formed", "encode"],
+    },
+];
 
-/// The file that defines the field.
+/// The file that defines each field.
 const DEFINED_IN: &str = "core/wire/src/kel.rs";
 
 pub fn run(root: &Path) {
@@ -70,13 +97,17 @@ pub fn run(root: &Path) {
     }
     let found = findings(&files);
     if found.is_empty() {
-        println!(
-            "recovery-set-check: OK: {} file(s), and `{FIELD}` is read in `{}` ({}) alone, \
-             outside tests.",
-            files.len(),
-            READER.1,
-            READER.0
-        );
+        for rule in RULES {
+            println!(
+                "recovery-set-check: OK: {} file(s), and `{}` is read in `{}` ({}) alone, outside \
+                 tests{}.",
+                files.len(),
+                rule.field,
+                rule.reader.1,
+                rule.reader.0,
+                if rule.as_bytes.is_empty() { String::new() } else { format!(" and the form's byte checks in {DEFINED_IN}") }
+            );
+        }
         return;
     }
     for f in &found {
@@ -84,9 +115,11 @@ pub fn run(root: &Path) {
     }
     eprintln!(
         "\nAn event's carried recovery set is its authorities only where it makes the event's \
-         commitment, and `kotton_crypto::kel_verify::committed_set` is that rule. Read the set \
-         through it: `committed_set(event)` returns the set where it makes the commitment and \
-         nothing otherwise."
+         commitment, and `kotton_crypto::kel_verify::carried_set` (today's form) and \
+         `kotton_crypto::kel_verify::devices::committed_authorities` (the log that names devices) \
+         are that rule. Read the set through them: `committed_set(event)` and \
+         `committed_authorities(event)` return the set where it makes the commitment and nothing \
+         otherwise."
     );
     std::process::exit(1);
 }
@@ -98,6 +131,13 @@ pub(crate) fn is_test_file(path: &str) -> bool {
 
 /// Every finding over `files`, as (repo-relative path, contents), already worded.
 fn findings(files: &[(String, String)]) -> Vec<String> {
+    RULES.iter().flat_map(|rule| findings_for(rule, files)).collect()
+}
+
+/// Every finding for one field.
+fn findings_for(rule: &Rule, files: &[(String, String)]) -> Vec<String> {
+    let field = rule.field;
+    let reader = rule.reader;
     let mut out = Vec::new();
     let mut reader_reads = 0usize;
     for (path, src) in files {
@@ -117,8 +157,8 @@ fn findings(files: &[(String, String)]) -> Vec<String> {
         };
         let text_of = |line: usize| src.lines().nth(line - 1).unwrap_or("").trim().to_string();
         let mut from = 0;
-        while let Some(at) = word(b, FIELD.as_bytes(), from) {
-            from = at + FIELD.len();
+        while let Some(at) = word(b, field.as_bytes(), from) {
+            from = at + field.len();
             let line = line_of(at);
             if tests.iter().any(|&(a, z)| (a..=z).contains(&line)) {
                 continue;
@@ -132,14 +172,17 @@ fn findings(files: &[(String, String)]) -> Vec<String> {
                     continue;
                 }
                 let func = enclosing(at);
-                if (path.as_str(), func) == (READER.0, Some(READER.1)) {
+                if (path.as_str(), func) == (reader.0, Some(reader.1)) {
                     reader_reads += 1;
                     continue;
                 }
+                if path == DEFINED_IN && func.is_some_and(|f| rule.as_bytes.contains(&f)) {
+                    continue;
+                }
                 out.push(format!(
-                    "{path}:{line} in `{}` reads `{FIELD}` outside `{}`: {}",
+                    "{path}:{line} in `{}` reads `{field}` outside `{}`: {}",
                     func.unwrap_or("<item>"),
-                    READER.1,
+                    reader.1,
                     text_of(line)
                 ));
                 continue;
@@ -147,7 +190,7 @@ fn findings(files: &[(String, String)]) -> Vec<String> {
             let is_field_type = after.is_some_and(|k| next(k) == Some(b':') && next(k + 1) != Some(b':'));
             if is_field_type && path != DEFINED_IN && visibility_before(b, at) {
                 out.push(format!(
-                    "{path}:{line} defines a `{FIELD}` field outside {DEFINED_IN}: {}",
+                    "{path}:{line} defines a `{field}` field outside {DEFINED_IN}: {}",
                     text_of(line)
                 ));
             }
@@ -155,10 +198,10 @@ fn findings(files: &[(String, String)]) -> Vec<String> {
     }
     if reader_reads == 0 {
         out.push(format!(
-            "found no read of `{FIELD}` in `{}` in {}: the reader moved or is gone, and a check \
-             that finds no reader holds nothing. Point READER in xtask/src/recovery_set_check.rs \
+            "found no read of `{field}` in `{}` in {}: the reader moved or is gone, and a check \
+             that finds no reader holds nothing. Point RULES in xtask/src/recovery_set_check.rs \
              at it.",
-            READER.1, READER.0
+            reader.1, reader.0
         ));
     }
     out
@@ -199,15 +242,26 @@ fn visibility_before(b: &[u8], at: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{findings, READER};
+    use super::{findings, RULES};
+
+    /// Today's form's reader.
+    const READER: (&str, &str) = RULES[0].reader;
 
     /// The reader, as it is in the tree, so every fixture below has one.
-    const THE_READER: &str = "pub fn committed_set(event: &KelEvent) -> Option<&[[u8; 32]]> {\n    \
+    const THE_READER: &str = "pub fn carried_set(event: &KelEvent) -> Carried<'_> {\n    \
         let set = event.recovery_set.as_slice();\n    \
-        (!set.is_empty() && recovery_root(set) == event.recovery_commitment).then_some(set)\n}\n";
+        if set.is_empty() { Carried::Nothing } else { Carried::DoesNotMake }\n}\n";
+
+    /// The log that names devices' reader, as it is in the tree.
+    const THE_DEVICES_READER: &str = "pub fn committed_authorities(event: &DeviceKelEvent) -> Option<&[[u8; 32]]> {\n    \
+        let set = event.carried_authorities.as_slice();\n    \
+        (recovery_root(set) == event.covered.recovery_commitment).then_some(set)\n}\n";
 
     fn tree(extra: &[(&str, &str)]) -> Vec<(String, String)> {
-        let mut files = vec![(READER.0.to_string(), THE_READER.to_string())];
+        let mut files = vec![
+            (READER.0.to_string(), THE_READER.to_string()),
+            (RULES[1].reader.0.to_string(), THE_DEVICES_READER.to_string()),
+        ];
         files.extend(extra.iter().map(|(p, s)| (p.to_string(), s.to_string())));
         files
     }
@@ -299,8 +353,41 @@ mod tests {
     /// A tree whose reader is gone fails rather than passing over nothing.
     #[test]
     fn a_tree_with_no_reader_fails() {
-        let found = findings(&[(READER.0.to_string(), "fn committed_set() {}\n".to_string())]);
+        let mut files = tree(&[]);
+        files[0].1 = "fn carried_set() {}\n".to_string();
+        let found = findings(&files);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("the reader moved or is gone"), "{found:?}");
+        let mut files = tree(&[]);
+        files[1].1 = "fn committed_authorities() {}\n".to_string();
+        let found = findings(&files);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`carried_authorities` in `committed_authorities`"), "{found:?}");
+    }
+
+    /// The log that names devices: its carried authorities are read in its reader, and as bytes
+    /// by the form's own checks in the defining file; a read anywhere else, a read in another
+    /// function of the defining file, and a definition elsewhere are refused.
+    #[test]
+    fn the_device_logs_carried_authorities_are_held_the_same_way() {
+        let form = "impl DeviceKelEvent {\n    pub fn encode(&self) { put(&self.carried_authorities); }\n    \
+                    pub fn well_formed(&self) { let c = &self.carried_authorities; }\n}\n";
+        assert!(findings(&tree(&[("core/wire/src/kel.rs", form)])).is_empty());
+        let shapes = [
+            ("core/net/src/provider/transport/admits.rs", "fn by_events(e: &DeviceKelEvent) {\n    for m in &e.carried_authorities {}\n}\n"),
+            ("core/wire/src/kel.rs", "fn authorities(e: &DeviceKelEvent) -> &[[u8; 32]] {\n    &e.carried_authorities\n}\n"),
+            (RULES[1].reader.0, "fn settle(e: &DeviceKelEvent) {\n    let s = e.carried_authorities.len();\n}\n"),
+            ("core/peer/src/x.rs", "pub struct Other {\n    pub carried_authorities: Vec<[u8; 32]>,\n}\n"),
+        ];
+        for (path, src) in shapes {
+            let mut files = tree(&[]);
+            if path == RULES[1].reader.0 {
+                files[1].1.push_str(src);
+            } else {
+                files.push((path.to_string(), src.to_string()));
+            }
+            let found = findings(&files);
+            assert_eq!(found.len(), 1, "{path}: {src}: {found:?}");
+        }
     }
 }
