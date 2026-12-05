@@ -38,6 +38,19 @@ pub(crate) struct RunningVault {
     creator: ed25519_dalek::SigningKey,
 }
 
+impl RunningVault {
+    /// Stop this vault: its daemon ends and its endpoint closes, so from here
+    /// on it answers no device. Its disk is removed when `stop` returns.
+    pub(crate) async fn stop(self) {
+        let RunningVault { task, vault, _base, .. } = self;
+        task.abort();
+        let _ = task.await;
+        vault.shutdown().await;
+        drop(vault);
+        drop(_base);
+    }
+}
+
 pub(crate) async fn spawn_vault(label: &str) -> RunningVault {
     spawn_vault_on(label, kvaultd::shelf::local()).await
 }

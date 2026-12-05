@@ -95,6 +95,17 @@
 //! before ([`sync_drive_with_outcome`] marks it), or syncs neither; `status`
 //! says which (`kotton_device::users::pins`).
 //!
+//! **A pass that did not read every listing does not say it followed.** A copy
+//! recorded at a vault whose listing this pass did not read is not synced: the
+//! drive may have moved away from it. And where some vault's listing was not
+//! read and no copy of `personal` is recorded, the drive may live at that
+//! vault. Either way the pass has not learned where the drive lives, so it
+//! syncs nothing and its job ends Failed with [`not_followed`], which names no
+//! vault, rather than Complete with nothing synced ([`Chosen`]). This holds of
+//! a pass that reads listings: one that reads none, because the person's store
+//! is not open or the drive record does not read, counts no vault as unread
+//! and chooses from the record as it stands.
+//!
 //! # Tier note
 //! This module lives in `06_daemon` for the `device_sync` sprint. The sync
 //! logic belongs in `05_runtime`; migration is tracked in
@@ -402,7 +413,11 @@ impl SyncEngine {
     /// been read ([`Self::follow_every_vault`]), with this device's rules from
     /// the person's own database. A record or a rule that cannot be read is a
     /// pass that syncs nothing, not a crash.
-    async fn drive_targets(&self, user_id: &str, background: bool) -> Vec<DriveTarget> {
+    ///
+    /// Where a vault's listing was not read this pass, the drive's location is
+    /// not learned (module doc): no copy is chosen, and [`Chosen::not_followed`]
+    /// says so.
+    async fn drive_targets(&self, user_id: &str, background: bool) -> Chosen {
         let rules = match self.user_pool(user_id).await {
             Some(pool) => kotton_peer::daemon::drive_rules::rules(&pool, user_id).await.unwrap_or_else(|e| {
                 tracing::warn!(user_id, error = %e, "sync_engine: failed to load sync rules");
@@ -412,36 +427,47 @@ impl SyncEngine {
         };
         // A background pass with nothing to watch dials nothing.
         if background && !rules.iter().any(|r| r.watch) {
-            return Vec::new();
+            return Chosen::default();
         }
-        self.follow_every_vault(user_id).await;
+        let unread = self.follow_every_vault(user_id).await;
         let first = match kotton_peer::daemon::drives::first(&self.db, user_id).await {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(user_id, error = %e, "sync_engine: the drive record does not read");
-                return Vec::new();
+                return Chosen::default();
             }
         };
-        targets(first.as_slice(), &rules, background)
+        let learned = match &first {
+            Some(drive) => !unread.contains(&drive.vault_key),
+            None => unread.is_empty(),
+        };
+        if !learned {
+            tracing::debug!(user_id, "sync_engine: where the first drive lives was not learned; no copy of it is synced");
+            return Chosen { targets: Vec::new(), not_followed: true };
+        }
+        Chosen { targets: targets(first.as_slice(), &rules, background), not_followed: false }
     }
 
     /// Read what every vault `user_id` keeps drives on lists of their drives
     /// there (`kotton_device::users::drive_verbs::follow`), so a drive another
     /// device moved — the first drive among them — is followed before a pass
-    /// chooses where to sync. Best-effort: a vault that does not answer, or a
-    /// person whose store is not open, leaves the record as it was.
-    async fn follow_every_vault(&self, user_id: &str) {
-        let Some(store) = self.resources.user_store(user_id) else { return };
+    /// chooses where to sync. A vault that does not answer, or a person whose
+    /// store is not open, leaves the record as it was. Returns the keys of the
+    /// vaults whose listing was not read: not reached within [`FOLLOW_WITHIN`],
+    /// or not followed once reached.
+    async fn follow_every_vault(&self, user_id: &str) -> Vec<[u8; 32]> {
+        let mut unread = Vec::new();
+        let Some(store) = self.resources.user_store(user_id) else { return unread };
         let vaults = match kotton_peer::daemon::drives::list(&self.db, user_id).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(user_id, error = %e, "sync_engine: the drive record does not read");
-                return;
+                return unread;
             }
         };
         for vault in vaults {
             let reached = tokio::time::timeout(
-                FETCH_WITHIN,
+                FOLLOW_WITHIN,
                 self.resources.open_peer_client(vault.node.clone(), user_id, Some(store.as_ref())),
             )
             .await;
@@ -449,17 +475,21 @@ impl SyncEngine {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
                     tracing::debug!(user_id, drive = %vault.node.id, error = %e, "sync_engine: a vault was not reached to follow");
+                    unread.push(vault.vault_key);
                     continue;
                 }
                 Err(_) => {
                     tracing::debug!(user_id, drive = %vault.node.id, "sync_engine: a vault did not answer in time to follow");
+                    unread.push(vault.vault_key);
                     continue;
                 }
             };
             if let Err(e) = kotton_device::users::drive_verbs::follow(&store, &self.db, user_id, &vault.vault_key, &client).await {
                 tracing::debug!(user_id, drive = %vault.node.id, error = %e, "sync_engine: the vault's drives were not followed");
+                unread.push(vault.vault_key);
             }
         }
+        unread
     }
 
     /// Sync `user_id`'s drives now — every drive this device has, each in the
@@ -468,13 +498,12 @@ impl SyncEngine {
     /// spawned. A drive already being synced is skipped (coalescing).
     pub async fn enqueue(self: &Arc<Self>, user_id: &str) -> (String, u32) {
         // 1. The drives, keyed for the running set.
-        let targets: Vec<(SyncTarget, DriveTarget)> = self
-            .drive_targets(user_id, false)
-            .await
-            .into_iter()
-            .map(|t| (target_key(user_id, &t), t))
-            .collect();
-        let target_count = targets.len() as u32;
+        let chosen = self.drive_targets(user_id, false).await;
+        let targets: Vec<(SyncTarget, DriveTarget)> =
+            chosen.targets.into_iter().map(|t| (target_key(user_id, &t), t)).collect();
+        // A drive whose location was not learned is still a drive this pass
+        // was for: counted, and its job ends Failed below.
+        let target_count = targets.len() as u32 + u32::from(chosen.not_followed);
         let job_id = Uuid::new_v4().to_string();
 
         // 2. Create a job entry so callers can await it immediately.
@@ -486,6 +515,13 @@ impl SyncEngine {
                 created_at: Instant::now(),
             },
         );
+
+        if chosen.not_followed {
+            // Where the drive lives was not learned (module doc): nothing is
+            // synced, and the pass does not say it followed.
+            let _ = tx.send(JobState::Failed(not_followed()));
+            return (job_id, target_count);
+        }
 
         if targets.is_empty() {
             // No drives — complete immediately with zero counts.
@@ -921,7 +957,7 @@ impl SyncEngine {
         // it off says "sync only when asked", which `sync` still does.
         let mut work: Vec<(SyncTarget, DriveTarget)> = Vec::new();
         for user_id in self.resources.user_ids() {
-            for target in self.drive_targets(&user_id, true).await {
+            for target in self.drive_targets(&user_id, true).await.targets {
                 work.push((target_key(&user_id, &target), target));
             }
         }
@@ -979,6 +1015,31 @@ impl HandOverSignal {
 // ---------------------------------------------------------------------------
 // Core sync logic (used by both paths)
 // ---------------------------------------------------------------------------
+
+/// What [`SyncEngine::drive_targets`] chose for one pass: the drives to sync,
+/// and whether where the first drive lives was not learned, because a vault's
+/// listing was not read (module doc). When it was not, `targets` is empty.
+///
+/// The record names no copy (`first` is `None`) when no listing read names
+/// one, and also when two copies are listed and this device synced with
+/// neither, which is the person's to resolve. With a vault unread too, the
+/// pass is not learned either way: the vault that did not answer is reason
+/// enough to say so, though not always the whole reason.
+#[derive(Default)]
+struct Chosen {
+    targets: Vec<DriveTarget>,
+    not_followed: bool,
+}
+
+/// What a pass that did not learn where the first drive lives ends with
+/// (module doc): said to the person, so it names the drive by the name they
+/// know it by, and no vault, and points to the verb that shows where each
+/// drive is kept.
+fn not_followed() -> String {
+    format!(
+        "the pass did not follow where '{FIRST_DRIVE_NAME}' lives: a vault did not answer, so nothing was synced with it; `drive list` shows where each drive is kept"
+    )
+}
 
 /// One drive a pass syncs, and the direction this device's rule chooses for
 /// it (`None` both ways).
@@ -1373,8 +1434,12 @@ pub struct DrivePacks {
     resources: Arc<dyn crate::SyncHost>,
 }
 
-/// How long one drive is given to hand over one pack.
+/// How long one drive is given to hand over one pack when something reads it.
 const FETCH_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long a pass gives one vault to be reached before it reads that vault's
+/// listing ([`SyncEngine::follow_every_vault`]).
+const FOLLOW_WITHIN: Duration = Duration::from_secs(30);
 
 #[async_trait::async_trait]
 impl kotton_store::fetch::PackSource for DrivePacks {
