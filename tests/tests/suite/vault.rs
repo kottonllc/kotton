@@ -103,6 +103,14 @@ pub(crate) struct RunningDevice {
     _task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
+impl RunningDevice {
+    /// This device's own database, `system/agent.db`, where its drive record
+    /// is kept: for a case that makes what the daemon reads there not read.
+    pub(crate) fn machine_db_path(&self) -> std::path::PathBuf {
+        self._base.path().join("system").join("agent.db")
+    }
+}
+
 pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
     let base = tempfile::tempdir().expect("device base");
     let ipc = unique_ipc();

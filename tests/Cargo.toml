@@ -37,6 +37,9 @@ tokio-tungstenite = "0.21"
 kotton-pair = { path = "../core/pair" }
 kotton-secret = { path = "../core/secret", features = ["test-utils"] }
 kotton-record = { path = "../core/record" }
+# A drive record that does not read, written into a device's own database by
+# `drive_sync`'s case, as no verb of the daemon's writes one.
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 # The record-file converter and its schema, and the membership check a grant is held to
 # (`project_records`, RFC-0088).
 kotton-record-file = { path = "../client/record-file" }

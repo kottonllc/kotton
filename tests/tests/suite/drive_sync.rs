@@ -937,6 +937,44 @@ async fn a_pass_that_could_not_read_where_personal_moved_is_not_complete() {
     drop(vault_a);
 }
 
+/// **A pass whose drive record does not read is not Complete** (*a drive is
+/// where things live*: a pass that could not follow says so).
+///
+/// Alice's device syncs with `personal` at her vault. Then a row of her drive
+/// record stops reading: its vault's key is not a key. Her next pass reads no
+/// vault's listing, so it has not learned where `personal` lives: it is for
+/// `personal`, syncs nothing, and ends Failed saying the record does not read,
+/// naming no vault. It does not end Complete with nothing synced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_whose_drive_record_does_not_read_is_not_complete() {
+    const DOES_NOT_READ: &str = "the pass did not follow where 'personal' lives: this device's record of alice's drives does not read, so no vault's listing was read and nothing was synced; this device's log says what did not read";
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, at) = a_person_with_a_drive(&vault).await;
+    client_a.write_file(USER, "before.txt", b"written while the record reads").await.expect("write on A");
+    synced(&mut client_a, "A").await;
+
+    // A row of alice's record whose vault's key is three bytes, not a key.
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", a.machine_db_path().display())).await.expect("A's database");
+    sqlx::query(
+        "INSERT INTO drives (user_id, vault_key, tenancy, tree, name, node_id, recorded_at) VALUES (?, ?, ?, 'local', 'personal', 'vault', 0)",
+    )
+    .bind(USER)
+    .bind(vec![1u8, 2, 3])
+    .bind(USER)
+    .execute(&db)
+    .await
+    .expect("a row that does not read");
+    db.close().await;
+    assert!(a.daemon.drives(USER).await.is_err(), "A's drive record still reads");
+
+    let (job, drives) = client_a.sync_drives(USER).await.expect("A's sync");
+    assert_eq!(drives, 1, "A's pass is not for personal");
+    let said = client_a.sync_await(USER, job, 120).await.expect_err("A's pass says it followed personal").to_string();
+    assert_eq!(said, DOES_NOT_READ, "A's pass did not say it did not follow");
+    assert!(!said.contains(at.pubkey_hex.as_str()), "A's pass names a vault: {said}");
+}
+
 /// **A fresh install's first enrolment makes `personal`, and a vault enrolled
 /// after it receives nothing** (RFC 0002; kotton #124, done-when 1, 3 and 5).
 ///
