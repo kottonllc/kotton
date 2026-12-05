@@ -87,7 +87,8 @@ impl Default for NatConfig {
 /// question from the code that acts on it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatNetworkConfig {
-    /// The relay this device stands at, by the address it dials. Empty where there is none.
+    /// The relay this device stands at, by the address it keeps for it: where its stands there
+    /// begin and where its opens through it are made. Empty where there is none.
     #[serde(default)]
     pub relay_url: String,
 
@@ -116,7 +117,10 @@ pub struct NatNetworkConfig {
     /// The relay's list of addresses as the code that stood this device there wrote it,
     /// hexadecimal (kotton-protocol, "An address says its kind, and a key may have more than one");
     /// empty where the relay was named by a URL a person typed, whose one address is its list
-    /// ([`NatNetworkConfig::relay_list`]). `relay_url` is the address of it this device dials.
+    /// ([`NatNetworkConfig::relay_list`]). `relay_url` is the address of it this device keeps:
+    /// its stands begin there and its opens are made there. Where a stand finds no channel there
+    /// under the relay's key, the device tries the list's other addresses, and the one its stands
+    /// go to then is held in memory and written nowhere; `status` prints the address kept.
     #[serde(default)]
     pub relay_addresses: String,
 

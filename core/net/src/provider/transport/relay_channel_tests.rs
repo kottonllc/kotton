@@ -228,3 +228,43 @@ async fn an_open_is_sealed_to_the_relay_of_its_channel_and_its_labels_are_in_no_
     .is_ok());
     assert_eq!(tag, admission.open_tag(&hash, &caller_label, &door_label));
 }
+
+/// **A stand not held says where it ended.** Not admitted and full are read inside a channel
+/// completed under the relay's key, and are the relay's answer there; a machine that completes its
+/// channel under another key, and one that does not answer, are short of one.
+#[tokio::test]
+async fn a_stand_not_held_says_whether_its_channel_completed_under_the_relays_key() {
+    let (_, x, public) = relay_key(0x22);
+    let (_, other, _) = relay_key(0x23);
+    let label = SigningKey::from_bytes(&[0x66; 32]);
+    let stand = |behaviour: Behaviour| {
+        let label = label.clone();
+        async move {
+            let (connect, _) = connections(behaviour);
+            stand_with(connect, Some(&public), &label, None, PLACES, Strangers::No).await
+        }
+    };
+    assert!(stand(speaking(x.clone(), Answer::Stands)).await.is_ok());
+    for answer in [Answer::NotAdmitted, Answer::Full] {
+        let not = stand(speaking(x.clone(), answer)).await.err().expect("not held");
+        assert!(matches!(not, NotStood::InChannel(_)), "{answer:?} was read as no answer: {not}");
+    }
+    let not = stand(speaking(other, Answer::Stands)).await.err().expect("another key");
+    assert!(matches!(not, NotStood::NoChannel(TransportError::AnotherKey(_))), "{not}");
+    let not = stand(answers(vec![0])).await.err().expect("no answer");
+    assert!(matches!(not, NotStood::NoChannel(_)), "{not}");
+}
+
+/// **A stand waits a known time for its channel.** Where the connection itself is never made,
+/// the stand ends short of a channel at [`PROVE_WAIT`], however long the system would wait.
+#[tokio::test(start_paused = true)]
+async fn a_stand_whose_connection_is_never_made_ends_at_the_wait_to_prove_a_relay() {
+    let label = SigningKey::from_bytes(&[0x66; 32]);
+    let began = tokio::time::Instant::now();
+    let never = || std::future::pending::<Result<DuplexStream, TransportError>>();
+    let stood = tokio::time::timeout(2 * PROVE_WAIT, stand_with(never, None, &label, None, PLACES, Strangers::No))
+        .await
+        .expect("the stand waited past the wait to prove a relay");
+    assert!(matches!(stood, Err(NotStood::NoChannel(_))), "{:?}", stood.err());
+    assert_eq!(began.elapsed(), PROVE_WAIT);
+}
