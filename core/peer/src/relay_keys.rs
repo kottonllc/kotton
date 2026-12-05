@@ -354,15 +354,15 @@ struct Handed {
 }
 
 /// A key to stand under once more at a relay that refused the key held there:
-/// whose it is, the key it would take the place of, the key, and the key to
-/// pass on handed with it ([`RelayKeyring::to_try_at`]). Its `Debug` names no
-/// key.
+/// the key it would take the place of, the key, and each person on this
+/// machine who holds the key refused there and was handed this key, with the
+/// key to pass on handed to them with it ([`RelayKeyring::to_try_at`]). Its
+/// `Debug` names no key.
 #[derive(Clone)]
 pub struct Trial {
-    user: String,
     refused: AdmissionKey,
     key: AdmissionKey,
-    offer: Option<AdmissionKey>,
+    whose: Vec<(String, Option<AdmissionKey>)>,
 }
 
 impl Trial {
@@ -678,9 +678,12 @@ impl RelayKeyring {
     /// there is `refused`, newest handed first, each distinct from `refused`
     /// and from each other — and for no one else, so one person's refusal
     /// never stands another's keys. Where more than one person on this
-    /// machine holds `refused` there, each one's pairs, person by person. None
-    /// where `refused` is *mine* this device keeps for the relay it operates,
-    /// which is never replaced so, and none where nothing was presented.
+    /// machine holds `refused` there, each one's pairs, person by person, and
+    /// a key handed to several of them is one trial, for each of them: one
+    /// stand under it, and the admission is theirs alike ([`Self::admitted`]).
+    /// None where `refused` is *mine* this device keeps for the relay it
+    /// operates, which is never replaced so, and none where nothing was
+    /// presented.
     pub fn to_try_at(&self, relay: &RelayId, refused: Option<&AdmissionKey>) -> Vec<Trial> {
         let Some(refused) = refused else { return Vec::new() };
         let held = self.held.read().unwrap();
@@ -694,39 +697,48 @@ impl RelayKeyring {
         let to_try = self.to_try.read().unwrap();
         let mut trials: Vec<Trial> = Vec::new();
         for user in whose {
-            for p in to_try.get(&slot(user, relay)).into_iter().flatten() {
-                if p.key != *refused && !trials.iter().any(|t| t.key == p.key) {
-                    trials.push(Trial { user: user.clone(), refused: refused.clone(), key: p.key.clone(), offer: p.offer.clone() });
+            for p in to_try.get(&slot(user, relay)).into_iter().flatten().filter(|p| p.key != *refused) {
+                let mine = (user.clone(), p.offer.clone());
+                match trials.iter_mut().find(|t| t.key == p.key) {
+                    Some(t) => t.whose.push(mine),
+                    None => trials.push(Trial { refused: refused.clone(), key: p.key.clone(), whose: vec![mine] }),
                 }
             }
         }
         trials
     }
 
-    /// The relay admitted `trial` to a stand after refusing the key its
-    /// person held there. Where that person's slot still holds the refused key
-    /// — compared, and then replaced, under one hold of the keyring — the
-    /// keeper seals the pair in that key's place ([`Self::seal_admitted_with`]),
-    /// and the person holds it in place of that key, with the key to pass on
-    /// handed beside it, at the tier the refused key held. Answers whether it
-    /// did. Where the slot holds anything else — an invite stood since the
-    /// refusal, a pair admitted by another stand, nothing — nothing is
-    /// replaced or sealed. The pair stays among the keys to try, where it is
+    /// The relay admitted `trial` to a stand after refusing the key held
+    /// there. For each person the trial is theirs — each who held the refused
+    /// key and was handed this one — where that person's slot still holds the
+    /// refused key — compared, and then replaced, under one hold of the
+    /// keyring — the keeper seals the pair in that key's place
+    /// ([`Self::seal_admitted_with`]), and the person holds it in place of that
+    /// key, with the key to pass on handed to them beside it, at the tier the
+    /// refused key held. Answers whether it did for anyone. Where a slot holds
+    /// anything else — an invite stood since the refusal, a pair admitted by
+    /// another stand, nothing — nothing of that person's is replaced or
+    /// sealed. A person who holds the refused key and was not handed this one
+    /// keeps what they hold. The pair stays among the keys to try, where it is
     /// never tried while it is the key held. *Mine* kept is never replaced.
     pub fn admitted(&self, relay: &RelayId, trial: &Trial) -> bool {
         let seal = self.seal.read().unwrap().clone();
         let mut held = self.held.write().unwrap();
-        let Some(entry) = held.get_mut(&slot(&trial.user, relay)) else { return false };
-        let tier = match &entry.present {
-            Some((key, t)) if *key == trial.refused && *t > Tier::Opens && *t != Tier::KeptMine => *t,
-            _ => return false,
-        };
-        if let Some(seal) = seal {
-            seal(&trial.user, relay, &trial.refused, &trial.key, trial.offer.as_ref());
+        let mut any = false;
+        for (user, offer) in &trial.whose {
+            let Some(entry) = held.get_mut(&slot(user, relay)) else { continue };
+            let tier = match &entry.present {
+                Some((key, t)) if *key == trial.refused && *t > Tier::Opens && *t != Tier::KeptMine => *t,
+                _ => continue,
+            };
+            if let Some(seal) = &seal {
+                seal(user, relay, &trial.refused, &trial.key, offer.as_ref());
+            }
+            entry.present = Some((trial.key.clone(), tier));
+            entry.offer = offer.clone();
+            any = true;
         }
-        entry.present = Some((trial.key.clone(), tier));
-        entry.offer = trial.offer.clone();
-        true
+        any
     }
 
     /// Who keeps a pair the relay admitted in place of a key held: `kuserd`,
@@ -1465,7 +1477,7 @@ pub(crate) mod tests {
             let sealed = Arc::clone(&sealed);
             Arc::new(move |_, _, _, _, _| *sealed.lock().unwrap() += 1)
         });
-        assert!(!ring.admitted(&R, &Trial { user: "lee".into(), refused: k(1), key: k(3), offer: Some(k(4)) }));
+        assert!(!ring.admitted(&R, &Trial { refused: k(1), key: k(3), whose: vec![("lee".into(), Some(k(4)))] }));
         assert_eq!(ring.at("lee", &R).present, Some((k(1), Tier::KeptMine)), "mine kept was replaced");
         assert_eq!(ring.offer_for("lee", &R), Some(k(2)));
         assert_eq!(*sealed.lock().unwrap(), 0, "a pair was sealed in place of mine");
@@ -1577,7 +1589,7 @@ pub(crate) mod tests {
         assert_eq!(keys(1), vec![k(5)], "another person's key was listed for a refusal of sam's");
         assert_eq!(keys(11), vec![k(15)]);
         assert!(keys(20).is_empty(), "a key no one holds lists keys to try");
-        assert!(!ring.admitted(&R, &Trial { user: "jo".into(), refused: k(1), key: k(15), offer: Some(k(16)) }));
+        assert!(!ring.admitted(&R, &Trial { refused: k(1), key: k(15), whose: vec![("jo".into(), Some(k(16)))] }));
         assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Invited)), "jo's key was replaced on sam's refusal");
         assert!(seen.lock().unwrap().is_empty(), "jo's record was sealed on sam's refusal");
     }

@@ -847,7 +847,8 @@ pub(crate) fn keep_invited(
 
 /// **One change to a person's invites at a time.** Held across each read, change and write
 /// of [`INVITED`] ([`keep_invited`], [`keep_admitted`]), so an invite stood and a pair a relay
-/// admitted never write over one another. One lock per person's store on this device, kept
+/// admitted never write over one another, and across the read [`present_kept_keys`] holds
+/// from. One lock per person's store on this device, kept
 /// for as long as kuserd runs. Never held while the keyring is asked for anything.
 fn invites_of(store: &UserStore) -> Arc<std::sync::Mutex<()>> {
     use std::collections::HashMap;
@@ -925,7 +926,17 @@ pub(crate) fn present_kept_keys(runtime: &DeviceRuntime, store: &UserStore) {
         }
         Err(e) => tracing::warn!(error = %e, "the relay keys kept here do not open"),
     }
-    match kept_invited(store) {
+    // Read under the invite record's lock, as every change to it is made, and held once the
+    // lock is let go: the keyring's keeper takes that lock under the keyring's own
+    // ([`seal_what_relays_admit`]), so it is never held while the keyring is asked for anything.
+    let invited = {
+        let lock = invites_of(store);
+        let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+        kept_invited(store)
+    };
+    #[cfg(test)]
+    tests::the_invite_lock_is_let_go(store);
+    match invited {
         Ok(all) => {
             for k in all {
                 if let (Some(r), Some(i)) = (relay_id(Some(&k.key)), AdmissionKey::parse(&k.invited)) {
@@ -7133,6 +7144,50 @@ mod tests {
         assert_eq!(message, relay_showed_no_key_for_a_rotation("old"));
         assert!(message.contains("`mint relay <a new name>`"), "{message}");
         assert!(fake.said().is_empty(), "a refused rotation said something: {:?}", fake.said());
+    }
+
+    /// Whether the invite record's lock was let go each time [`present_kept_keys`] was about
+    /// to hold what it read, by the store's directory.
+    static LET_GO: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    /// The seam [`present_kept_keys`] passes between reading the invite record and holding
+    /// what it read: records whether the record's lock is let go by then. Asked without
+    /// waiting, so a guard still held is recorded, not waited on.
+    pub(super) fn the_invite_lock_is_let_go(store: &UserStore) {
+        let free = !matches!(invites_of(store).try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        LET_GO.lock().unwrap_or_else(|e| e.into_inner()).push((store.base_dir().to_path_buf(), free));
+    }
+
+    /// **The invites kept are read under their record's lock, and held once it is let go.**
+    /// While the lock is held, as an invite stood or a pair admitted holds it, a start's
+    /// reading of the record waits and holds nothing; let go, it reads and holds the invite,
+    /// and the seam it passes before holding finds the lock let go.
+    #[tokio::test]
+    async fn the_invites_kept_are_read_under_their_lock_and_held_once_it_is_let_go() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = a_store(&temp);
+        let runtime = a_runtime(&temp).await;
+        let gate = [5u8; 32];
+        let key = |b: u8| AdmissionKey::from_bytes([b; 32]);
+        keep_invited(&runtime, &store, &gate, key(30), key(31)).unwrap();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let restarted = a_runtime(&elsewhere).await;
+        let ring = restarted.reachability().relay_keys();
+        let lock = invites_of(&store);
+        let one = lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| present_kept_keys(&restarted, &store));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(ring.present_for("lee", &gate), None, "the record was read while its lock was held");
+            drop(one);
+            reading.join().expect("the start's reading of the record");
+        });
+        assert_eq!(ring.present_for("lee", &gate), Some(key(30)));
+        assert_eq!(ring.offer_for("lee", &gate), Some(key(31)));
+        let let_go: Vec<bool> =
+            LET_GO.lock().unwrap().iter().filter(|(at, _)| at.as_path() == store.base_dir()).map(|(_, free)| *free).collect();
+        assert_eq!(let_go, [true], "the keyring was asked while the invite record's lock was held");
     }
 
     thread_local! {
