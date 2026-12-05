@@ -34,8 +34,9 @@ use kotton_wire::ipc::{ContactRequest, ContactResponse};
 ///
 /// Where `relay_url` is an address of a relay this device stands at, the open is
 /// made where its stands are, in a channel held to that relay's key
-/// ([`Reachability::open_at`]); the key presented is still the one chosen for
-/// `relay_url`.
+/// ([`Reachability::open_at`]), and where that relay's key on record is no key,
+/// none is made and the error says so; the key presented is still the one
+/// chosen for `relay_url`.
 ///
 /// Tries the current epoch's mailbox, then the previous one — a recipient whose
 /// clock sits either side of the boundary still answers. An error here means
@@ -108,7 +109,13 @@ async fn deliver_at(
         // Read at each attempt, so an open waits out a walk of the stands and goes where it
         // ended.
         let open = match reachability {
-            Some(r) => r.open_at(relay_url).await,
+            Some(r) => match r.open_at(relay_url).await {
+                Ok(open) => open,
+                Err(no_key) => {
+                    last = Some(anyhow!("{no_key}"));
+                    continue;
+                }
+            },
             None => OpenAt { address: relay_url.to_string(), holding: None },
         };
         let client = RelayClient::new(&open.address, attempt.auth_key)
@@ -283,5 +290,47 @@ mod tests {
         assert!(began.elapsed() < deadline + std::time::Duration::from_millis(200), "the delivery outlived its deadline");
         assert_eq!((asks(&at_kept), asks(&at_other)), (0, 0));
         walk.abort();
+    }
+
+    /// **No delivery is made through a relay this device stands at whose key on record is no
+    /// key,** either way it fails to be a key: it fails saying so, and no connection is made at
+    /// either address of the relay's list.
+    #[tokio::test]
+    async fn no_delivery_is_made_through_a_relay_whose_key_on_record_is_no_key() {
+        let mut point_less = [0u8; 32];
+        point_less[0] = 2;
+        for text in ["not a key".to_string(), hex::encode(point_less)] {
+            let mut at = Vec::new();
+            for _ in 0..2 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let taken = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&taken);
+                tokio::spawn(async move {
+                    while listener.accept().await.is_ok() {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                at.push((url, taken));
+            }
+            let (kept, other) = (at[0].0.clone(), at[1].0.clone());
+            let nat = crate::nat::NatNetworkConfig {
+                relay_key: Some(text.clone()),
+                ..standing_at(&kept, &key_of(11), &[&kept, &other])
+            };
+            let reach = Reachability::new(nat, SigningKey::from_bytes(&[1; 32]));
+            holding_its_relays(&reach);
+            let (me, them) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes());
+            let mut failures = Vec::new();
+            for named in [&kept, &other] {
+                failures.push(deliver(&reach, named, &me, &them, &a_message(), None).await.err());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!((asks(&at[0].1), asks(&at[1].1)), (0, 0), "{text}: a connection was made");
+            for failed in failures {
+                let failed = failed.expect("no error").to_string();
+                assert!(failed.contains("is no key") && failed.contains("add the relay again"), "{failed}");
+            }
+        }
     }
 }
