@@ -90,7 +90,7 @@ pub trait Outbox: MemberStore {
             .context("keep that a message was signed for")
     }
 
-    /// Every message of `user_id`'s signed for.
+    /// Every message `user_id` sent that was signed for.
     async fn all_signed_for(&self, user_id: &str) -> Result<Vec<SignedFor>> {
         Ok(read_all(self, user_id, SIGNED_FOR_PREFIX).await?.0)
     }
@@ -240,6 +240,26 @@ mod tests {
         assert_eq!(store.outbox_entry(id).await.unwrap(), None);
     }
 
+    /// **An entry the outbox holds and cannot read is an error when read
+    /// alone, and stays held**: one whose read fails at the store, and one
+    /// whose bytes no build reads. Neither is answered as not held, which
+    /// would read as taken out.
+    ///
+    /// Red when either is answered `None`, or is no longer held after it is
+    /// asked for.
+    #[tokio::test]
+    async fn an_entry_held_that_does_not_read_is_an_error_read_alone_and_stays() {
+        let store = Kept::default();
+        let (unread, undecoded) = ("ab/c+d==", "ef/g+h==");
+        store.keep_outbox_entry(&entry(unread)).await.unwrap();
+        store.member_write(&format!("{OUTBOX_PREFIX}{}", segment(undecoded)), b"not an entry").await.unwrap();
+        store.1.lock().unwrap().push(format!("{OUTBOX_PREFIX}{}", segment(unread)));
+        for id in [unread, undecoded] {
+            assert!(store.outbox_entry(id).await.is_err(), "{id}, held and not read, was answered as an entry or as none");
+            assert!(store.outbox_holds(id).await.unwrap(), "{id} is no longer held after it was read alone");
+        }
+    }
+
     /// Each event logged on this thread while it is the default subscriber:
     /// its level, and each field's name and debug text, `message` among them.
     #[derive(Clone, Default)]
@@ -289,15 +309,16 @@ mod tests {
         assert_eq!(listing.entries, vec![entry(held)], "the entry that reads is listed");
         assert_eq!(listing.skipped, 2, "an entry that could not be read was not counted");
 
+        let line = "an outbox object could not be read; it is skipped";
         let said: Vec<_> = logged
             .0
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, f)| f.get("message").is_some_and(|m| m == "an outbox object could not be read; it is skipped"))
+            .filter(|(_, f)| f.get("message").is_some_and(|m| m == line))
             .cloned()
             .collect();
-        assert_eq!(said.len(), 2, "each skipped entry is said once: {said:?}");
+        assert_eq!(said.len(), 2, "each skipped entry is said once, as \"{line}\": {said:?}");
         for (level, fields) in &said {
             assert_eq!(*level, tracing::Level::WARN);
             assert_eq!(

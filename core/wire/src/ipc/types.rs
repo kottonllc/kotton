@@ -1230,7 +1230,7 @@ pub struct DriveHeld {
 }
 
 /// What `status` answers: when this device last synced, what it keeps of each
-/// drive, and the notices.
+/// drive, the notices, and how many entries of the outbox it could not read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStatus {
     /// Unix seconds of the last completed pass since the daemon started.
@@ -1238,6 +1238,12 @@ pub struct DeviceStatus {
     pub default: PinValue,
     pub drives: Vec<DriveHeld>,
     pub notices: Vec<PinNotice>,
+    /// How many entries of the person's outbox this device could not read when
+    /// asked: a number, and nothing of any entry. `None` when the outbox was
+    /// not read: a daemon that does not count, or an outbox that could not be
+    /// listed. An answer without it has not said none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_skipped: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1295,6 +1301,32 @@ mod pin_tests {
         assert!(short.said().contains("`pin personal:/photos on-demand` keeps less"), "{}", short.said());
         let back: PinNotice = serde_json::from_str(&serde_json::to_string(&short).unwrap()).unwrap();
         assert_eq!(back, short);
+    }
+}
+
+#[cfg(test)]
+mod device_status_tests {
+    use super::*;
+
+    /// **How many outbox entries did not read is said or not said, never
+    /// assumed.** An answer from a daemon that does not count reads as not
+    /// said, not as none; an answer that does not say it serialises as before;
+    /// none and some are said, and read back apart from not said.
+    ///
+    /// Red when an absent count reads as zero, or `None` is written out.
+    #[test]
+    fn an_outbox_count_absent_is_not_said_and_zero_is_said() {
+        let old: DeviceStatus =
+            serde_json::from_str(r#"{"last_sync_at":null,"default":"whole","drives":[],"notices":[]}"#).unwrap();
+        assert_eq!(old.outbox_skipped, None, "an answer without the count read as one");
+        let plain = serde_json::to_string(&old).unwrap();
+        assert_eq!(plain, r#"{"last_sync_at":null,"default":"whole","drives":[],"notices":[]}"#, "a status that does not say it serialises as before");
+        for said in [Some(0), Some(2)] {
+            let status = DeviceStatus { outbox_skipped: said, ..old.clone() };
+            let back: DeviceStatus = serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+            assert_eq!(back.outbox_skipped, said);
+            assert_ne!(back, old, "a count said read back as not said");
+        }
     }
 }
 

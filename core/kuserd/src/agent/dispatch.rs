@@ -1601,7 +1601,12 @@ async fn answer_request(
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
             let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.operational_key()).await?;
-            let status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
+            let mut status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
+            // How many outbox entries this device could not read, counted as
+            // the outbox is listed now; not said when it cannot be listed, and
+            // `status` answers either way.
+            status.outbox_skipped =
+                kotton_msg::daemon::outbox::skipped(&msg_host(runtime, users, record_stores), &user_id).await;
             Ok(UserResponse::Status { status })
         }
         UserRequest::SyncDrives { user_id } => {
