@@ -998,7 +998,7 @@ where
 /// device holds there ([`RelayKeyring::present_at`], read at every attempt, so a key held or
 /// rotated while the loop waited is the one presented). Where the relay answers that stand not
 /// admitted — inside its channel, and no other failure — once more under each other key a
-/// person who held the key refused was handed for that relay ([`RelayKeyring::to_try_at`]),
+/// device last handed a person who held the key refused, for that relay ([`RelayKeyring::to_try_at`]),
 /// newest handed first, one stand for each key however many were handed it, stopping at the
 /// first it admits, which is then held in place of the key refused by each person who was
 /// handed it and still holds that key ([`RelayKeyring::admitted`]). A stand
@@ -1448,6 +1448,76 @@ pub(crate) mod tests {
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "an earlier pair the device handed was stood under");
         assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
         assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+    }
+
+    /// **A device that hands the key held hands its last pair.** One of Sam's devices hands a
+    /// pair, and then the pair whose key is the invite Sam holds; the relay reads only the
+    /// first. The refusal of the invite stands under it alone: the first pair is no longer the
+    /// last that device handed, and the pair it handed last is the key refused.
+    #[tokio::test]
+    async fn a_device_that_hands_the_key_held_is_stood_under_for_no_earlier_pair() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 3, 4);
+        handed(&ring, 3, &R, 1, 2);
+        let relay = ARelay::reading(&[k(3)]);
+        let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        assert_eq!(relay.stands(), vec![Some(k(1))], "a pair the device handed before the key held was stood under");
+        assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
+        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+    }
+
+    /// **Two devices that handed one key each keep it as the last they handed.** Two of Sam's
+    /// devices hand one pair; the second then hands another key. The relay reads only the
+    /// first key. The refusal of Sam's invite stands under the second device's last key and
+    /// then under the first device's, which the relay admits.
+    #[tokio::test]
+    async fn two_devices_that_handed_one_key_each_keep_it_as_their_last() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 5, 6);
+        handed(&ring, 4, &R, 5, 6);
+        handed(&ring, 4, &R, 7, 8);
+        let relay = ARelay::reading(&[k(5)]);
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key the first device last handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(7)), Some(k(5))], "the key the first device last handed was not stood under");
+        assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
+    }
+
+    /// **One key two devices handed with different keys to pass on is one stand, and the pair
+    /// handed last of the two is admitted.** Two of Sam's devices hand one key to stand with,
+    /// each with its own key to pass on. The refusal of Sam's invite stands under that key
+    /// once, and Sam holds it with the key to pass on of the pair handed last.
+    #[tokio::test]
+    async fn one_key_two_devices_handed_is_one_stand_and_takes_the_last_pairs_key_to_pass_on() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed(&ring, 3, &R, 5, 6);
+        handed(&ring, 4, &R, 5, 7);
+        let relay = ARelay::reading(&[k(5)]);
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the key two devices handed");
+        assert_eq!(
+            (ring.at("sam", &R).present, ring.offer_for("sam", &R)),
+            (Some((k(5), Tier::Invited)), Some(k(7))),
+            "the key to pass on admitted is not the one in the pair handed last"
+        );
+    }
+
+    /// **The first pair a device was handed is still the last its device handed once an invite
+    /// is stood in its place.** Sam's device holds no key; one of Sam's devices hands it a
+    /// pair, which it holds; Sam then stands an invite here. The relay refuses the invite and
+    /// reads the first pair: it is stood under, admitted, and held with its key to pass on.
+    #[tokio::test]
+    async fn the_first_pair_held_is_stood_under_once_an_invite_takes_its_place() {
+        let ring = RelayKeyring::default();
+        handed(&ring, 3, &R, 5, 6);
+        assert_eq!(ring.at("sam", &R).present, Some((k(5), Tier::Learned)));
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        let relay = ARelay::reading(&[k(5)]);
+        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the first pair handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "the first pair handed was not stood under");
+        assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
     }
 
     /// **A trial that fails short of the relay's answer ends the trials for that refusal.**
