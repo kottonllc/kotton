@@ -25,7 +25,7 @@ pub mod connection;
 pub mod introduced;
 pub mod knocked;
 
-pub use connection::{QuicChannel, QuicDoorListener, QuicStream};
+pub use connection::{Doors, QuicChannel, QuicDoorListener, QuicStream};
 
 use async_trait::async_trait;
 use connection::QuicConnection;

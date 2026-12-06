@@ -34,8 +34,8 @@ fn held(keys: &[&SigningKey]) -> Arc<RwLock<HashSet<VerifyingKey>>> {
 
 /// A peer listener at loopback under `door_key`, admitting `keys`.
 fn listening(door_key: &SigningKey, keys: &[&SigningKey]) -> QuicDoorListener {
-    let door = Door::new(std::slice::from_ref(door_key), Arc::new(HeldKeys::only(held(keys)))).unwrap();
-    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap()
+    let door = Door::one(door_key, Arc::new(HeldKeys::only(held(keys))));
+    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), connection::fixed(door)).unwrap()
 }
 
 /// A plain QUIC server at loopback under `config`, completing every connection and holding
@@ -548,4 +548,63 @@ async fn a_dial_that_offered_nothing_and_was_asked_ends_in_the_typed_refusal() {
         "a close after an offer: {:?}",
         after_an_offer.err()
     );
+}
+
+/// **A listener asks for its door at each connection.** A listener handed a source of doors
+/// asks it once for each connection it is handed: a door that changes between two connections
+/// is the door the second is answered at, with no new bind. A key the door no longer answers
+/// under is unanswered there.
+#[tokio::test]
+async fn a_listener_asks_for_its_door_at_each_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (first, second, dialer) = (key(80), key(81), key(82));
+    let door_of = |k: &SigningKey| Arc::new(Door::one(k, Arc::new(HeldKeys::only(held(&[&dialer])))));
+    let current = Arc::new(Mutex::new(door_of(&first)));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let doors: connection::Doors = {
+        let (current, asked) = (Arc::clone(&current), Arc::clone(&asked));
+        Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Arc::clone(&current.lock().unwrap())
+        })
+    };
+    let listener = Arc::new(QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), doors).unwrap());
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the door is asked for at a connection, not at the bind");
+    let addr = listener.local_addr();
+    let accepting = {
+        let listener = Arc::clone(&listener);
+        tokio::spawn(async move {
+            let mut answered = Vec::new();
+            while let Some(conn) = listener.accept().await {
+                answered.push(conn.answered_under());
+            }
+            answered
+        })
+    };
+    let dial = |towards: &SigningKey| {
+        let (dialer, towards) = (dialer.clone(), towards.verifying_key().to_bytes());
+        async move {
+            connection::dial(addr, &dialer, &towards, &CircuitOffer::default(), None, Duration::from_secs(5))
+                .await
+                .map(|c| c.answered_under())
+        }
+    };
+
+    assert_eq!(dial(&first).await.expect("admitted at the first door"), first.verifying_key().to_bytes());
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once for the first connection");
+
+    *current.lock().unwrap() = door_of(&second);
+    assert_eq!(
+        dial(&second).await.expect("admitted at the door asked for at this connection"),
+        second.verifying_key().to_bytes()
+    );
+    assert!(
+        matches!(dial(&first).await, Err(DialEnded::Unanswered(_))),
+        "a key the door no longer answers under is unanswered"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "asked once for each connection");
+
+    listener.close();
+    let answered = accepting.await.unwrap();
+    assert_eq!(answered, vec![first.verifying_key().to_bytes(), second.verifying_key().to_bytes()]);
 }

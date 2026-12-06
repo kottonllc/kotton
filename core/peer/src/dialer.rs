@@ -595,7 +595,7 @@ mod tests {
     fn dialer(k: &ed25519_dalek::SigningKey) -> Dialer {
         Dialer::new(
             k.clone(),
-            Arc::new(crate::Reachability::new(Default::default(), k.clone())),
+            Arc::new(crate::reachability::tests::standing(Default::default(), k.clone())),
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
         )
     }
@@ -771,13 +771,12 @@ mod tests {
         let (relay_right, far) = tokio::io::duplex(64 * 1024);
         let seen = tapping_relay(relay_left, relay_right);
 
-        let far_door = kotton_net::transport::Door::new(
-            &[key(1)],
+        let far_door = kotton_net::transport::Door::one(
+            &key(1),
             Arc::new(kotton_net::transport::HeldKeys::only(Arc::new(RwLock::new(
                 HashSet::from([VerifyingKey::from_bytes(&key(2).verifying_key().to_bytes()).unwrap()]),
             )))),
-        )
-        .unwrap();
+        );
         tokio::spawn(async move {
             let opening = kotton_net::transport::relayed::Openings::default().admit().unwrap();
             let conn = RelayedConnection::accept(far, &far_door, opening)
@@ -984,7 +983,7 @@ mod tests {
 
     /// A device standing as `nat` says, with its relays held as the reservation loop holds them.
     fn device_at(nat: crate::nat::NatNetworkConfig) -> Dialer {
-        let reach = Arc::new(crate::Reachability::new(nat, key(1)));
+        let reach = Arc::new(crate::reachability::tests::standing(nat, key(1)));
         holding_its_relays(&reach);
         Dialer::new(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
     }
@@ -1199,11 +1198,7 @@ mod tests {
         use kotton_net::transport::relayed::WsByteStream;
         use kotton_net::transport::{Door, HeldKeys, Openings};
         let admitted = VerifyingKey::from_bytes(&client.verifying_key().to_bytes()).unwrap();
-        let door = Door::new(
-            std::slice::from_ref(server),
-            Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([admitted]))))),
-        )
-        .unwrap();
+        let door = Door::one(server, Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([admitted]))))));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

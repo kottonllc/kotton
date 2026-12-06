@@ -247,10 +247,6 @@ pub(super) struct AgentContext {
     pub(super) browser_channels: browser_channel::BrowserChannels,
     /// A carrier's links to the peer listener's door, by name (`carrier_link`).
     pub(super) carrier_links: carrier_link::CarrierLinks,
-    /// What serves an admitted link's requests: the peer listener's handler,
-    /// built from the agent. `None` in a context built for one verb's work, which
-    /// answers no link.
-    pub(super) link_handler: Option<kotton_peer::PeerHandler>,
     /// Contact ceremonies in flight, and what a running one needs to reach the
     /// shell. Held here because a ceremony outlives the
     /// host call that starts it — see `agent::ceremony`.
@@ -1351,13 +1347,18 @@ impl DeviceDaemon {
         // anybody can reach. The relay reservations are not: they are the
         // inbound path for exactly those machines, and a contact's mailbox
         // is one of them, so they start either way.
+        //
+        // The device's one standing, under its key, is served by one handler:
+        // whatever is admitted under it, at the peer listener, a reservation, the
+        // local-network door or a carrier's link, is served by it.
+        this.runtime.serve_standing(this.build_peer_handler());
         if let Some(port) = this.runtime.config().peer_listen_port {
-            this.start_peer_listener_background(port)
+            this.runtime
+                .start_peer_listener(port)
                 .await
                 .map_err(io::Error::other)?;
         } else {
-            this.runtime
-                .start_relay_reservations(this.build_peer_handler());
+            this.runtime.start_relay_reservations();
         }
 
         // ── The local-network door ─────────────────────────────────────────
@@ -1365,7 +1366,7 @@ impl DeviceDaemon {
         // row says *10 minutes*, or this is the network *Always* is kept for:
         // the local network is a door opened on purpose, for ten minutes.
         handlers::device_config::restore_local_door(&this.runtime, &this.device_db).await?;
-        this.runtime.spawn_local_door_keeper(this.build_peer_handler());
+        this.runtime.spawn_local_door_keeper();
         // ── Introductions ──────────────────────────────────────────────────
         // Nothing is bound until one of the person's devices, reached through a
         // relay both are on, asks; then one listener, for that device, for one
@@ -1640,10 +1641,10 @@ impl DeviceDaemon {
         }
         println!("System daemon listening on {:?}", this.endpoint);
 
-        // The socket's context answers a carrier's links, with the peer
-        // listener's handler.
-        let mut ctx = this.agent_context();
-        ctx.link_handler = Some(this.build_peer_handler());
+        // The socket's context answers a carrier's links, at the peer listener's
+        // door: an admitted link is served by the handler of the device's standing,
+        // given above.
+        let ctx = this.agent_context();
         // Still bound separately: these are used by the connection closure
         // itself rather than by request handling.
         let sessions = Arc::clone(&this.sessions);
@@ -1844,7 +1845,6 @@ impl DeviceDaemon {
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
             carrier_links: Arc::clone(&this.carrier_links),
-            link_handler: None,
             ceremonies: this.ceremonies.clone(),
             web_shell_setting: this.web_shell_setting.clone(),
         }
@@ -2045,13 +2045,17 @@ impl DeviceDaemon {
     ///
     /// The allowlist is the runtime's own — `self.paired_keys` is a handle to
     /// the same set, seeded from the DB at startup and kept live as nodes are
-    /// added and revoked.  Builds the peer door ([`Self::build_peer_handler`]) over the
-    /// [`PeerContext`] (and, for a gateway's frames, the agent) and delegates to
+    /// added and revoked.  Where the device's standing has no handler yet, gives it the peer
+    /// door ([`Self::build_peer_handler`]) over the [`PeerContext`] (and, for a gateway's
+    /// frames, the agent); a handler already given is kept, so the listener, the reservations
+    /// and every other door of the standing are served by one. Then delegates to
     /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
     /// the runtime crate stays free of a direct SQLite dep.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        let handler = self.build_peer_handler();
-        self.runtime.start_peer_listener(port, handler).await
+        if !self.runtime.standing_is_served() {
+            self.runtime.serve_standing(self.build_peer_handler());
+        }
+        self.runtime.start_peer_listener(port).await
     }
 }
 

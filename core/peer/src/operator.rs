@@ -657,7 +657,7 @@ mod tests {
     fn the_operators_dialler_carries_no_question() {
         let key = SigningKey::from_bytes(&[5u8; 32]);
         let c = OperatorCredential::parse(&vault_text(&key)).expect("reads");
-        let reach = std::sync::Arc::new(crate::Reachability::new(Default::default(), key.clone()));
+        let reach = std::sync::Arc::new(crate::reachability::tests::standing(Default::default(), key.clone()));
         let dialer = c.dialer(reach, std::sync::Arc::new(kotton_diag::EventBus::with_default_capacity()));
         assert!(!dialer.asks(), "the operator's dialler asks what a key is to a person");
     }

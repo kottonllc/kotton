@@ -23,6 +23,7 @@
 //! keeper task ([`DeviceRuntime::spawn_local_door_keeper`]) is a loop that calls it
 //! with the real ones.
 
+use crate::runtime::network::accept::Serving;
 use crate::runtime::DeviceRuntime;
 use kotton_peer::local_door::{
     lan_ip_here, network_here, DoorAnswer, DoorRefusal, LocalDoor, NetworkHere, RouterKey,
@@ -269,14 +270,13 @@ impl DeviceRuntime {
     /// for an *Always* door, when the day has turned — which reopens it at once on a
     /// fresh port under the new day's names.
     ///
-    /// `handler` serves what an admitted device asks through the door — the same
-    /// handler the peer listener serves.
+    /// What an admitted device asks through the door is served by the handler of the
+    /// standing that answered it, as at the peer listener.
     pub async fn reconcile_local_door(
         self: &Arc<Self>,
         now: Instant,
         day: u64,
         here: NetworkHere,
-        handler: PeerHandler,
     ) -> DoorReading {
         let state = self.local_door.door.lock().unwrap().state(now, here.router);
         let should_open = state.is_open();
@@ -293,7 +293,7 @@ impl DeviceRuntime {
                 close(open.take().expect("checked is_some")).await;
             }
             if should_open && open.is_none() {
-                match self.open_local_door(here, day, handler).await {
+                match self.open_local_door(here, day).await {
                     Ok(door) => {
                         *self.local_door.opening.lock().unwrap() =
                             Some(Opening { router: door.router, shut: door.standing.subscribe() });
@@ -317,7 +317,7 @@ impl DeviceRuntime {
     /// The device's address is asked for ([`lan_ip_here`], which binds a socket for the
     /// length of the call) only when the door is open and will announce — a closed
     /// door's look binds nothing, and neither does a `KOTTON_PAIR_LOCAL_ONLY` run's.
-    pub fn spawn_local_door_keeper(self: &Arc<Self>, handler: PeerHandler) {
+    pub fn spawn_local_door_keeper(self: &Arc<Self>) {
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
             loop {
@@ -332,7 +332,7 @@ impl DeviceRuntime {
                     here.lan_ip = lan_ip_here();
                 }
                 let day = kotton_crypto::door_day(kotton_peer::rendezvous::unix_now());
-                this.reconcile_local_door(now, day, here, handler.clone()).await;
+                this.reconcile_local_door(now, day, here).await;
                 let wait = this
                     .local_door
                     .door
@@ -370,11 +370,10 @@ impl DeviceRuntime {
         self: &Arc<Self>,
         here: NetworkHere,
         day: u64,
-        handler: PeerHandler,
     ) -> anyhow::Result<OpenDoor> {
         let listener = Arc::new(self.reachability.bind_door_listener().await?);
         let addr = listener.local_addr();
-        let accept = self.spawn_door_accept_loop(Arc::clone(&listener), handler);
+        let accept = self.spawn_door_accept_loop(Arc::clone(&listener), Serving::ByStanding);
         Ok(OpenDoor {
             listener,
             accept,
@@ -504,7 +503,7 @@ impl DeviceRuntime {
             match front.front.open_door(knock, &responder_key, admit) {
                 Ok(pair_door) => {
                     let pair_door = Arc::new(pair_door);
-                    let accept = self.spawn_door_accept_loop(Arc::clone(&pair_door), handler);
+                    let accept = self.spawn_door_accept_loop(Arc::clone(&pair_door), Serving::Handler(handler));
                     front.doors.insert(knock, (pair_door, accept));
                 }
                 Err(e) => tracing::warn!(error = %e, "a contact's door could not open"),
@@ -607,7 +606,7 @@ mod tests {
     use crate::config::RuntimeConfig;
 
     async fn runtime(temp: &tempfile::TempDir) -> Arc<DeviceRuntime> {
-        Arc::new(
+        let rt = Arc::new(
             DeviceRuntime::new_with_secrets(
                 temp.path().to_path_buf(),
                 RuntimeConfig::default(),
@@ -615,7 +614,10 @@ mod tests {
             )
             .await
             .unwrap(),
-        )
+        );
+        // The device's standing is served, as a daemon serves it before opening a door.
+        rt.serve_standing(handler());
+        rt
     }
 
     /// A day, as `door_day` counts them.
@@ -660,7 +662,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let rt = runtime(&temp).await;
         for here in [at(1), at(2), NetworkHere::default()] {
-            let r = rt.reconcile_local_door(Instant::now(), DAY, here, handler()).await;
+            let r = rt.reconcile_local_door(Instant::now(), DAY, here).await;
             assert_eq!(r.answer, DoorAnswer::Closed);
             assert_eq!(r.listening, None, "no socket on a fresh device");
             assert_eq!(r.announced, 0);
@@ -677,17 +679,17 @@ mod tests {
 
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let t0 = Instant::now();
-        let open = rt.reconcile_local_door(t0, DAY, cafe, handler()).await;
+        let open = rt.reconcile_local_door(t0, DAY, cafe).await;
         assert_eq!(open.answer, DoorAnswer::TenMinutes);
         let addr = open.listening.expect("the door is open for ten minutes");
         assert!(open.remaining.is_some_and(|r| r <= Duration::from_secs(600)));
         assert!(held(addr), "the door holds its port while open");
 
-        let nine = rt.reconcile_local_door(t0 + Duration::from_secs(9 * 60), DAY, cafe, handler()).await;
+        let nine = rt.reconcile_local_door(t0 + Duration::from_secs(9 * 60), DAY, cafe).await;
         assert_eq!(nine.listening, Some(addr), "still the same door at nine minutes");
 
         let eleven =
-            rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe, handler()).await;
+            rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe).await;
         assert_eq!(eleven.answer, DoorAnswer::Closed);
         assert_eq!(eleven.listening, None);
         assert!(released(addr).await, "the door's port is free at eleven minutes");
@@ -703,17 +705,17 @@ mod tests {
 
         rt.choose_local_door(DoorAnswer::Always, home).unwrap();
         let now = Instant::now();
-        let at_home = rt.reconcile_local_door(now, DAY, home, handler()).await;
+        let at_home = rt.reconcile_local_door(now, DAY, home).await;
         let addr = at_home.listening.expect("open at home");
         assert_eq!(at_home.answer, DoorAnswer::Always);
         assert_eq!(rt.local_door_always_router(), home.router);
 
-        let at_cafe = rt.reconcile_local_door(now, DAY, cafe, handler()).await;
+        let at_cafe = rt.reconcile_local_door(now, DAY, cafe).await;
         assert_eq!(at_cafe.answer, DoorAnswer::Closed);
         assert_eq!(at_cafe.listening, None);
         assert!(released(addr).await);
 
-        assert!(rt.reconcile_local_door(now, DAY, home, handler()).await.listening.is_some());
+        assert!(rt.reconcile_local_door(now, DAY, home).await.listening.is_some());
     }
 
     /// *Always* on a network this device cannot name is refused, and nothing opens.
@@ -726,7 +728,7 @@ mod tests {
             rt.choose_local_door(DoorAnswer::Always, nowhere),
             Err(DoorRefusal::NoRouterHere)
         );
-        let r = rt.reconcile_local_door(Instant::now(), DAY, nowhere, handler()).await;
+        let r = rt.reconcile_local_door(Instant::now(), DAY, nowhere).await;
         assert_eq!((r.listening, r.network_known), (None, false));
     }
 
@@ -740,11 +742,11 @@ mod tests {
         let home = at(1);
         rt.choose_local_door(DoorAnswer::Always, home).unwrap();
         let now = Instant::now();
-        let monday = rt.reconcile_local_door(now, DAY, home, handler()).await;
+        let monday = rt.reconcile_local_door(now, DAY, home).await;
         let a = monday.listening.expect("open on monday");
-        let again = rt.reconcile_local_door(now, DAY, home, handler()).await;
+        let again = rt.reconcile_local_door(now, DAY, home).await;
         assert_eq!(again.listening, Some(a), "the same day keeps the same door");
-        let tuesday = rt.reconcile_local_door(now, DAY + 1, home, handler()).await;
+        let tuesday = rt.reconcile_local_door(now, DAY + 1, home).await;
         let b = tuesday.listening.expect("open on tuesday");
         assert_eq!(tuesday.answer, DoorAnswer::Always);
         assert_ne!(a.port(), b.port(), "a new day is a new port");
@@ -759,9 +761,9 @@ mod tests {
         rt.start().await.unwrap();
         let cafe = at(9);
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
-        rt.spawn_local_door_keeper(handler());
+        rt.spawn_local_door_keeper();
         let addr = rt
-            .reconcile_local_door(Instant::now(), DAY, cafe, handler())
+            .reconcile_local_door(Instant::now(), DAY, cafe)
             .await
             .listening
             .expect("open");
@@ -789,9 +791,10 @@ mod tests {
             |peer, _| async move { peer.did().unwrap_or("no key").to_owned() },
             |e| e,
         );
+        rt.serve_standing(naming);
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let addr = rt
-            .reconcile_local_door(Instant::now(), DAY, cafe, naming)
+            .reconcile_local_door(Instant::now(), DAY, cafe)
             .await
             .listening
             .expect("the door is open");
@@ -841,8 +844,8 @@ mod tests {
         let rt = runtime(&temp).await;
         rt.restore_local_door(stored.as_deref().and_then(RouterKey::from_hex));
         let now = Instant::now();
-        assert!(rt.reconcile_local_door(now, DAY, home, handler()).await.listening.is_some());
-        let r = rt.reconcile_local_door(now, DAY, cafe, handler()).await;
+        assert!(rt.reconcile_local_door(now, DAY, home).await.listening.is_some());
+        let r = rt.reconcile_local_door(now, DAY, cafe).await;
         assert_eq!((r.answer, r.listening), (DoorAnswer::Closed, None), "the timer is not restored");
     }
 
@@ -908,13 +911,13 @@ mod tests {
         let rt = alice_in(&room, &temp).await;
         let cafe = room_at(9);
 
-        let closed = rt.reconcile_local_door(Instant::now(), DAY, cafe, handler()).await;
+        let closed = rt.reconcile_local_door(Instant::now(), DAY, cafe).await;
         assert_eq!((closed.contact_doors, room.heard().len()), (0, 0), "closed: no door, no beacon");
         assert!(bob_sends(&room, cafe, "early").await.is_err(), "a closed door answered");
 
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let t0 = Instant::now();
-        let open = rt.reconcile_local_door(t0, DAY, cafe, handler()).await;
+        let open = rt.reconcile_local_door(t0, DAY, cafe).await;
         assert_eq!(open.contact_doors, 2, "Bob's pair door for this hour and the last");
         let heard = room.heard();
         assert_eq!(heard.len(), 1, "one beacon, whatever the number of contacts");
@@ -924,7 +927,7 @@ mod tests {
             "{answer:?}"
         );
 
-        let eleven = rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe, handler()).await;
+        let eleven = rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe).await;
         assert_eq!(eleven.contact_doors, 0);
         assert!(room.heard().is_empty(), "the beacon is withdrawn with the door");
         assert!(released(heard[0].addr).await, "the contacts' socket is released");
@@ -952,7 +955,7 @@ mod tests {
         let rt = alice_in(&room, &temp).await;
         let cafe = room_at(9);
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
-        rt.reconcile_local_door(Instant::now(), DAY, cafe, handler()).await;
+        rt.reconcile_local_door(Instant::now(), DAY, cafe).await;
 
         let request = kotton_wire::ipc::ContactRequest::DeliverMessage {
             sealed: kotton_wire::ipc::SealedDm { ephemeral_pub: String::new(), nonce: String::new(), body: "x".into() },
@@ -980,7 +983,7 @@ mod tests {
         let rt = alice_in(&room, &temp).await;
         let cafe = room_at(9);
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
-        rt.reconcile_local_door(Instant::now(), DAY, cafe, handler()).await;
+        rt.reconcile_local_door(Instant::now(), DAY, cafe).await;
 
         for body in ["hello", "again"] {
             let answer = bob_sends(&room, cafe, body).await;
@@ -1011,7 +1014,7 @@ mod tests {
 
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         assert!(rt.local_way_at(now, cafe, false, lo).is_none(), "a way before the door stands");
-        rt.reconcile_local_door(now, DAY, cafe, handler()).await;
+        rt.reconcile_local_door(now, DAY, cafe).await;
         let way = rt.local_way_at(now, cafe, false, lo).expect("an open door looks");
         assert_eq!(way.network, *cafe.router.unwrap().as_bytes());
         assert_eq!(format!("{way:?}"), "LocalWay(..)", "a way's Debug names no network");
@@ -1048,19 +1051,19 @@ mod tests {
         let (a_temp, b_temp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let alice = alice_in(&room, &a_temp).await;
         alice.choose_local_door(DoorAnswer::Always, cafe).unwrap();
-        alice.reconcile_local_door(Instant::now(), DAY, cafe, handler()).await;
+        alice.reconcile_local_door(Instant::now(), DAY, cafe).await;
 
         let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let bob = runtime(&b_temp).await;
         bob.use_local_network(Arc::new(Counted(room.clone(), Arc::clone(&looks))));
         bob.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let t0 = Instant::now();
-        bob.reconcile_local_door(t0, DAY, cafe, handler()).await;
+        bob.reconcile_local_door(t0, DAY, cafe).await;
         let lo = || Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let made_open = bob.local_way_at(t0, cafe, false, lo).expect("bob's door is open");
         assert!(!made_open.has_shut());
 
-        bob.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe, handler()).await;
+        bob.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe).await;
         assert!(made_open.has_shut(), "the way outlived bob's door");
         let send = |body: &str| kotton_wire::ipc::ContactRequest::DeliverMessage {
             sealed: kotton_wire::ipc::SealedDm { ephemeral_pub: String::new(), nonce: String::new(), body: body.into() },
@@ -1073,7 +1076,7 @@ mod tests {
 
         bob.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let t1 = Instant::now();
-        bob.reconcile_local_door(t1, DAY, cafe, handler()).await;
+        bob.reconcile_local_door(t1, DAY, cafe).await;
         assert!(made_open.has_shut(), "a new opening revived an old way");
         let reopened = bob.local_way_at(t1, cafe, false, lo).expect("bob's door is open again");
         let answer = reopened
@@ -1098,11 +1101,11 @@ mod tests {
         let home = room_at(1);
         rt.choose_local_door(DoorAnswer::Always, home).unwrap();
         let now = Instant::now();
-        rt.reconcile_local_door(now, DAY, home, handler()).await;
+        rt.reconcile_local_door(now, DAY, home).await;
         let monday = room.heard();
-        rt.reconcile_local_door(now, DAY, home, handler()).await;
+        rt.reconcile_local_door(now, DAY, home).await;
         assert_eq!(room.heard(), monday, "the same day keeps the same beacon");
-        rt.reconcile_local_door(now, DAY + 1, home, handler()).await;
+        rt.reconcile_local_door(now, DAY + 1, home).await;
         let tuesday = room.heard();
         assert_eq!((monday.len(), tuesday.len()), (1, 1), "one beacon at a time");
         assert_ne!(monday[0].name, tuesday[0].name, "a new day is a new name");
@@ -1131,12 +1134,12 @@ mod tests {
         for _ in 0..2 {
             rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
             let t0 = Instant::now();
-            let open = rt.reconcile_local_door(t0, DAY, cafe, handler()).await;
+            let open = rt.reconcile_local_door(t0, DAY, cafe).await;
             assert_eq!(open.contact_doors, 8, "four contacts, two hours each");
             let heard = room.heard();
             assert_eq!(heard.len(), 1, "one beacon for four contacts");
             recordings.push(heard[0].clone());
-            rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe, handler()).await;
+            rt.reconcile_local_door(t0 + Duration::from_secs(11 * 60), DAY, cafe).await;
             assert!(room.heard().is_empty());
         }
         let (a, b) = (&recordings[0], &recordings[1]);
@@ -1156,8 +1159,8 @@ mod tests {
         let cafe = at(9);
         rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
         let now = Instant::now();
-        let before = rt.reconcile_local_door(now, DAY, cafe, handler()).await.listening;
-        let after = rt.reconcile_local_door(now, DAY + 1, cafe, handler()).await.listening;
+        let before = rt.reconcile_local_door(now, DAY, cafe).await.listening;
+        let after = rt.reconcile_local_door(now, DAY + 1, cafe).await.listening;
         assert!(before.is_some());
         assert_eq!(before, after);
     }

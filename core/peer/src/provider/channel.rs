@@ -256,8 +256,8 @@ pub(crate) mod redial_tests {
         let mut transport = beneath::listener_transport();
         transport.max_idle_timeout(Some(idle.try_into().unwrap()));
         let config = beneath::listener_config_with(beneath::listener_tls().unwrap(), transport).unwrap();
-        let door = Door::new(std::slice::from_ref(server), Arc::new(HeldKeys::only(allowed))).unwrap();
-        let listener = QuicDoorListener::bind_with(config, "127.0.0.1:0".parse().unwrap(), door).unwrap();
+        let door = Door::one(server, Arc::new(HeldKeys::only(allowed)));
+        let listener = QuicDoorListener::bind_with(config, "127.0.0.1:0".parse().unwrap(), kotton_net::transport::quic::connection::fixed(door)).unwrap();
         let addr = listener.local_addr();
         tokio::spawn(async move {
             while let Some(conn) = listener.accept().await {

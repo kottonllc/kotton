@@ -199,7 +199,9 @@ impl Connection for QuicConnection {
 // A peer listener and the dial to it carry the handshake on one bidirectional stream, under
 // TLS that carries no identity ([`super::beneath`]). The handshake is driven by
 // [`RelayedConnection`], as on a relay's circuit: the stream is one more byte stream. Who is
-// admitted is the [`Door`]'s answer, as at each reservation's door.
+// admitted is the [`Door`]'s answer, as at each reservation's door: the door a listener's
+// source of doors ([`Doors`]) gives for that connection, asked once for each connection given a
+// place, so a standing added or removed is seen at the next connection without a new bind.
 //
 // **One close.** Every close either side makes on this path once TLS is complete is QUIC's
 // application close with code 0 and an empty reason; one made before that is carried by QUIC
@@ -218,7 +220,8 @@ impl Connection for QuicConnection {
 //
 // **What is written.** Nothing on a refusal: no line, no key, no address. An admitted
 // connection carries the handshake's [`Peer`]: the admitted key, or a recovery claim's
-// standing, which names no key.
+// standing, which names no key; and the Ed25519 key of the door's static that answered
+// ([`QuicChannel::answered_under`]).
 
 /// The one close on this path once TLS is complete: QUIC's application close, code 0, no
 /// reason.
@@ -301,6 +304,13 @@ impl QuicChannel {
     /// admitted, or the standing of the recovery claim it admitted on, which names no key.
     pub fn peer(&self) -> &Peer {
         self.inner.peer()
+    }
+
+    /// The Ed25519 key of the static that answered: on the listener's side the key of the
+    /// standing the first message opened under, on the dialer's the key it dialled
+    /// ([`RelayedConnection::answered_under`]).
+    pub fn answered_under(&self) -> [u8; 32] {
+        self.inner.answered_under()
     }
 
     /// The address the far side is reached at.
@@ -428,9 +438,20 @@ async fn dial_over(
     Ok(QuicChannel { conn, inner })
 }
 
-/// A peer listener: QUIC under TLS that carries no identity, answering the handshake at its
-/// [`Door`] on each connection's one stream. Admitted connections are handed out by
-/// [`Self::accept`]; nothing is handed out, and nothing written, for any other.
+/// Where a listener finds its door: asked once for each connection it is handed, so a
+/// standing added or removed is seen at the next connection without a new bind.
+pub type Doors = Arc<dyn Fn() -> Arc<Door> + Send + Sync>;
+
+/// A source of doors that answers with `door` each time: a door that does not change.
+pub fn fixed(door: Door) -> Doors {
+    let door = Arc::new(door);
+    Arc::new(move || Arc::clone(&door))
+}
+
+/// A peer listener: QUIC under TLS that carries no identity, answering the handshake on each
+/// connection's one stream at the [`Door`] its source of doors ([`Doors`]) gives for that
+/// connection. Admitted connections are handed out by [`Self::accept`]; nothing is handed out,
+/// and nothing written, for any other.
 ///
 /// Every door in the tree is one: the peer listener's ([`Self::bind`]), the door for a
 /// person's own devices on the local network (the same, on a port made for each opening), and,
@@ -444,30 +465,32 @@ pub struct QuicDoorListener {
 }
 
 impl QuicDoorListener {
-    /// Bind at `addr`, answering at `door` under [`super::beneath::listener_config`], holding a
-    /// listener's places ([`Openings::for_listener`]).
-    pub fn bind(addr: SocketAddr, door: Door) -> Result<Self, TransportError> {
-        Self::bind_with(super::beneath::listener_config()?, addr, door)
+    /// Bind at `addr`, answering at the door `doors` gives for each connection, under
+    /// [`super::beneath::listener_config`], holding a listener's places
+    /// ([`Openings::for_listener`]).
+    pub fn bind(addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
+        Self::bind_with(super::beneath::listener_config()?, addr, doors)
     }
 
     /// [`Self::bind`] under `config`.
-    pub fn bind_with(config: quinn::ServerConfig, addr: SocketAddr, door: Door) -> Result<Self, TransportError> {
+    pub fn bind_with(config: quinn::ServerConfig, addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         let endpoint = Endpoint::server(config, addr).map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        Self::start(endpoint, door, Openings::for_listener(), None)
+        Self::start(endpoint, doors, Openings::for_listener(), None)
     }
 
-    /// Answer at `door` on `socket`, a socket that puts sixteen bytes on the front of every
-    /// datagram, under [`super::beneath::prefixed_listener_config`], holding `openings`' places.
-    pub fn on_socket(socket: Arc<dyn AsyncUdpSocket>, door: Door, openings: Openings) -> Result<Self, TransportError> {
-        Self::start(Self::endpoint_on(socket)?, door, openings, None)
+    /// Answer at the door `doors` gives for each connection on `socket`, a socket that puts
+    /// sixteen bytes on the front of every datagram, under
+    /// [`super::beneath::prefixed_listener_config`], holding `openings`' places.
+    pub fn on_socket(socket: Arc<dyn AsyncUdpSocket>, doors: Doors, openings: Openings) -> Result<Self, TransportError> {
+        Self::start(Self::endpoint_on(socket)?, doors, openings, None)
     }
 
     /// [`Self::on_socket`], for one session: the first connection admitted is the session. A
     /// connection refused does not spend it. Once it is open, every connection that arrives is
     /// ignored and sent no packet, and one still in its handshake is closed on.
-    pub fn for_one_session(socket: Arc<dyn AsyncUdpSocket>, door: Door, openings: Openings) -> Result<Self, TransportError> {
+    pub fn for_one_session(socket: Arc<dyn AsyncUdpSocket>, doors: Doors, openings: Openings) -> Result<Self, TransportError> {
         let (session, _) = tokio::sync::watch::channel(false);
-        Self::start(Self::endpoint_on(socket)?, door, openings, Some(Arc::new(session)))
+        Self::start(Self::endpoint_on(socket)?, doors, openings, Some(Arc::new(session)))
     }
 
     fn endpoint_on(socket: Arc<dyn AsyncUdpSocket>) -> Result<Endpoint, TransportError> {
@@ -480,12 +503,12 @@ impl QuicDoorListener {
         .map_err(|e| TransportError::ConnectionFailed(e.to_string()))
     }
 
-    fn start(endpoint: Endpoint, door: Door, openings: Openings, session: Option<Session>) -> Result<Self, TransportError> {
+    fn start(endpoint: Endpoint, doors: Doors, openings: Openings, session: Option<Session>) -> Result<Self, TransportError> {
         let local_addr = endpoint
             .local_addr()
             .map_err(|e| TransportError::ConnectionFailed(format!("the listener's address: {e}")))?;
         let (out, admitted) = tokio::sync::mpsc::channel(16);
-        let driver = tokio::spawn(drive(endpoint.clone(), Arc::new(door), openings, session, out));
+        let driver = tokio::spawn(drive(endpoint.clone(), doors, openings, session, out));
         Ok(Self {
             endpoint,
             local_addr,
@@ -527,11 +550,11 @@ impl Drop for QuicDoorListener {
 type Session = Arc<tokio::sync::watch::Sender<bool>>;
 
 /// Hand each incoming connection a place, or nothing; answer each that has one on a task of
-/// its own, so one that sends nothing holds no other up. Once a listener for one session has
-/// its session, every connection that arrives is ignored.
+/// its own, at the door `doors` gives for it, so one that sends nothing holds no other up.
+/// Once a listener for one session has its session, every connection that arrives is ignored.
 async fn drive(
     endpoint: Endpoint,
-    door: Arc<Door>,
+    doors: Doors,
     openings: Openings,
     session: Option<Session>,
     out: tokio::sync::mpsc::Sender<QuicChannel>,
@@ -554,7 +577,8 @@ async fn drive(
             incoming.ignore();
             continue;
         };
-        tokio::spawn(answer(incoming, Arc::clone(&door), place, session.clone(), out.clone()));
+        // The door is asked for once for each connection given a place.
+        tokio::spawn(answer(incoming, doors(), place, session.clone(), out.clone()));
     }
 }
 

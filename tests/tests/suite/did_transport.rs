@@ -178,7 +178,14 @@ fn plain(listener: QuicDoorListener) -> Opens {
 /// The door for a person's own devices, as a device opens it on the local network: under
 /// `door_key`, admitting `admitted` from its live set.
 async fn own_devices_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
-    let reachability = kotton_peer::Reachability::new(Default::default(), door_key.clone());
+    let reachability = kotton_peer::Reachability::new(Default::default());
+    reachability.stand(door_key.clone()).expect("the door's standing");
+    // A door holds a standing once it is served. Nothing is asked of this door's handler: every
+    // case here is answered or refused at the handshake.
+    reachability.serve_standing(
+        &door_key.verifying_key().to_bytes(),
+        kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()),
+    );
     reachability
         .paired_keys()
         .write()
@@ -227,8 +234,8 @@ fn introduced_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
 
 /// A listener at loopback answering under `door_key`, admitting the live set `keys`.
 fn listening(door_key: &SigningKey, keys: Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>>) -> QuicDoorListener {
-    let door = Door::new(std::slice::from_ref(door_key), Arc::new(HeldKeys::only(keys))).unwrap();
-    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap()
+    let door = Door::one(door_key, Arc::new(HeldKeys::only(keys)));
+    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), kotton_net::transport::quic::connection::fixed(door)).unwrap()
 }
 
 fn held(keys: &[&SigningKey]) -> Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>> {

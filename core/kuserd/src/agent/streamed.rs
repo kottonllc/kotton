@@ -402,7 +402,7 @@ fn opening<'a>(
         UserRequest::GatewayOpen => Box::pin(async move {
             let carrier = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
             let Some(carrier) = carrier else { return Ok(mpsc::channel(1).1) };
-            carrier_link::open(&ctx.carrier_links, Arc::clone(ctx.runtime.reachability()), ctx.link_handler.clone(), carrier).await
+            carrier_link::open(&ctx.carrier_links, Arc::clone(ctx.runtime.reachability()), carrier).await
         }),
         UserRequest::BrowserOutbound { channel } => return Some(Opening::AsUser(Box::new(move |user_id| Box::pin(async move {
             let key = browser_channel::local_key(&user_id, Some(channel));
@@ -1241,8 +1241,8 @@ mod tests {
     async fn a_quiet_link_ends_when_its_carriers_client_closes() {
         let dir = a_dir();
         let daemon = Arc::new(a_daemon(dir.path()).await);
-        let mut ctx = daemon.agent_context();
-        ctx.link_handler = Some(daemon.build_peer_handler());
+        let ctx = daemon.agent_context();
+        daemon.runtime.serve_standing(daemon.build_peer_handler());
         sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
         let links = Arc::clone(&ctx.carrier_links);
         let endpoint = an_endpoint(dir.path(), "door.sock");

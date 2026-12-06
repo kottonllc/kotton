@@ -62,7 +62,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use kotton_net::transport::relayed::{MAX_CARRIED, MAX_MESSAGE};
-use kotton_peer::PeerHandler;
 use kotton_wire::ipc::UserResponse;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -112,20 +111,21 @@ struct Handoff {
 }
 
 /// Open a link for the carrier session `carrier`: the stream `GatewayOpen` is
-/// answered with. `handler` serves what an admitted link asks, as the peer
-/// listener's handler does; with none, or with no place, the stream ends with
-/// no frame.
+/// answered with. An admitted link is served by the handler of the standing that
+/// answered it, as the peer listener's connections are; with no standing served,
+/// or with no place, the stream ends with no frame.
 pub(super) async fn open(
     links: &CarrierLinks,
     reach: Arc<kotton_peer::Reachability>,
-    handler: Option<PeerHandler>,
     carrier: String,
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     // One frame queued on the link's outbound stream: a write to the link waits
     // on the frame before it being taken, as a write to a QUIC stream waits on
     // its window.
     let (out, frames) = mpsc::channel::<UserResponse>(1);
-    let Some(handler) = handler else { return Ok(frames) };
+    if !reach.serves() {
+        return Ok(frames);
+    }
     let (name, link, received, place) = {
         let mut open = links.lock().unwrap();
         if open.values().filter(|l| l.carrier == carrier).count() >= MAX_CARRIER_LINKS {
@@ -162,7 +162,7 @@ pub(super) async fn open(
     };
     let links = Arc::clone(links);
     tokio::spawn(async move {
-        let answering = reach.answer_link(stream, place, handler);
+        let answering = reach.answer_link(stream, place);
         tokio::pin!(answering);
         tokio::select! {
             () = &mut answering => {}
@@ -298,14 +298,21 @@ impl AsyncWrite for LinkStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotton_peer::PeerHandler;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
+    /// A node of one standing, served by `handler`.
+    fn a_reach_serving(key: ed25519_dalek::SigningKey, handler: PeerHandler) -> Arc<kotton_peer::Reachability> {
+        let reach = kotton_peer::Reachability::new(kotton_peer::nat::NatNetworkConfig::default());
+        let door = key.verifying_key().to_bytes();
+        reach.stand(key).unwrap();
+        reach.serve_standing(&door, handler);
+        Arc::new(reach)
+    }
+
     fn a_reach() -> Arc<kotton_peer::Reachability> {
-        Arc::new(kotton_peer::Reachability::new(
-            kotton_peer::nat::NatNetworkConfig::default(),
-            ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng),
-        ))
+        a_reach_serving(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng), a_handler())
     }
 
     fn a_handler() -> PeerHandler {
@@ -427,10 +434,10 @@ mod tests {
         let links = links();
         let reach = a_reach();
         let held: Vec<_> = (0..MAX_CARRIER_LINKS).map(|_| a_link(&links, "c")).collect();
-        let mut past = open(&links, Arc::clone(&reach), Some(a_handler()), "c".into()).await.unwrap();
+        let mut past = open(&links, Arc::clone(&reach), "c".into()).await.unwrap();
         assert!(within("the stream ended", past.recv()).await.is_none(), "the link past the bound was sent a frame");
         assert_eq!(links.lock().unwrap().len(), MAX_CARRIER_LINKS);
-        let mut other = open(&links, reach, Some(a_handler()), "d".into()).await.unwrap();
+        let mut other = open(&links, reach, "d".into()).await.unwrap();
         assert!(matches!(within("opened", other.recv()).await, Some(UserResponse::GatewayOpened { .. })));
         drop(held);
     }
@@ -445,7 +452,7 @@ mod tests {
         // Every place but one held, so the link's place is the last.
         let mut held: Vec<_> = std::iter::from_fn(|| reach.link_place()).collect();
         held.pop();
-        let mut frames = open(&links, Arc::clone(&reach), Some(a_handler()), "c".into()).await.unwrap();
+        let mut frames = open(&links, Arc::clone(&reach), "c".into()).await.unwrap();
         let Some(UserResponse::GatewayOpened { link }) = within("opened", frames.recv()).await else {
             panic!("no GatewayOpened");
         };
@@ -529,9 +536,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
         let door = key.verifying_key().to_bytes();
-        let reach = Arc::new(kotton_peer::Reachability::new(kotton_peer::nat::NatNetworkConfig::default(), key));
         let admitted = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        reach.paired_keys().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -552,8 +557,10 @@ mod tests {
             )
         };
 
+        let reach = a_reach_serving(key, handler);
+        reach.paired_keys().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
         let links = links();
-        let mut frames = open(&links, Arc::clone(&reach), Some(handler), "c".into()).await.unwrap();
+        let mut frames = open(&links, Arc::clone(&reach), "c".into()).await.unwrap();
         let Some(UserResponse::GatewayOpened { link: name }) = within("opened", frames.recv()).await else {
             panic!("no GatewayOpened");
         };
@@ -578,7 +585,7 @@ mod tests {
         assert!(links.lock().unwrap().contains_key(&name), "the entry was let go while a request was being served");
         assert!(matches!(within("answered", hand_in(&links, "c", &name, vec![1])).await, UserResponse::GatewayEnded));
         let others: Vec<_> = (1..MAX_CARRIER_LINKS).map(|_| a_link(&links, "c")).collect();
-        let mut past = open(&links, Arc::clone(&reach), Some(a_handler()), "c".into()).await.unwrap();
+        let mut past = open(&links, Arc::clone(&reach), "c".into()).await.unwrap();
         assert!(within("the stream ended", past.recv()).await.is_none(), "the link past the bound was given a place");
         drop(others);
 
