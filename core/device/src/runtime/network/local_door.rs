@@ -8,6 +8,16 @@
 //! is (`peer_listener.rs` says why), and a door that closed its state but kept its
 //! socket would be the failure this exists to prevent.
 //!
+//! The door for the person's own devices is the peer listener's own door on a port
+//! made for each opening ([`kotton_peer::Reachability::bind_door_listener`]): the one
+//! handshake under TLS that carries no identity, under this device's key, admitting
+//! what the peer listener's door admits, built by the one function that builds it.
+//! Anyone on the network can reach it, so each opening holds a listener's places of
+//! its own. A contact's door sits behind the knock front on the same opening
+//! (`kotton_net::transport::quic::knocked`). Every request at either is served as the
+//! peer the handshake named; a door's lines say that it opened, where it bound and
+//! that it closed, and name no peer.
+//!
 //! [`DeviceRuntime::reconcile_local_door`] takes the clock and the network as
 //! arguments, so *closed at eleven minutes* is a test that calls it twice, and the
 //! keeper task ([`DeviceRuntime::spawn_local_door_keeper`]) is a loop that calls it

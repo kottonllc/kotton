@@ -522,11 +522,12 @@ pub async fn handle_device_add(
     // first `sync` has drives to reach (`drives_to_hand`).
     let Handout { handed: handed_drives, not_handed } = drives_to_hand(&db, &user_id).await;
 
-    // Fresh offer id + bootstrap listener (its cert presents the operational key).
+    // Fresh offer id + pairing's socket, which this side listens on as the issuer. The
+    // operational key crosses inside the ceremony's channel, not at the socket.
     let mut sid = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sid);
-    let (_unused_legacy_code, listen_addr, expires_at, endpoint) =
-        open_pair_listener(&op_key, port, ttl_seconds)
+    let (listen_addr, expires_at, endpoint) =
+        open_pair_listener(kotton_peer::pairing::Ceremony::IssuerListens, port, ttl_seconds)
             .await
             .map_err(|e| io::Error::other(format!("open device-add listener: {e}")))?;
     let code = encode_connection_code(&sid, listen_addr);
@@ -575,6 +576,7 @@ pub async fn handle_device_add(
         // `StreamingConfirmer::unless_abandoned`.
         let Some(result) = confirmer.unless_abandoned(run_enroll_issuer_committed(
             &identity_key,
+            &op_key,
             sid,
             data_keys,
             posture,
@@ -3971,7 +3973,10 @@ mod refused_before_handing_tests {
         refusing(&issuer, &op_key(8)).await;
         let issuer_rows = rows(&issuer).await;
         let vault_op = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
-        let (_, listen_addr, _, listener) = kotton_peer::pairing::open_pair_listener(&vault_op, 0, 60).await.unwrap();
+        let (listen_addr, _, listener) =
+            kotton_peer::pairing::open_pair_listener(kotton_peer::pairing::Ceremony::JoinerListens, 0, 60)
+                .await
+                .unwrap();
         let dial = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listen_addr.port());
         let sid = [3u8; 16];
 
@@ -3984,7 +3989,8 @@ mod refused_before_handing_tests {
         }
         let warm = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
         let vault_side = async {
-            kotton_peer::pairing::run_enroll_join_listening(&warm, sid, listener, 60, "vault", None, &Yes).await
+            kotton_peer::pairing::run_enroll_join_listening(&vault_op, &warm, sid, listener, 60, "vault", None, &Yes)
+                .await
         };
         let admit = handle_device_admit(
             Arc::clone(&issuer.runtime),

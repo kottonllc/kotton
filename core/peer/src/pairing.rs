@@ -38,17 +38,33 @@
 //! payload's frame holds differs. The issuer returns [`RefusedBeforeHanding`],
 //! the joiner [`NotHanded`].
 //!
+//! **Pairing's socket shows no key.** It shows a certificate made for the
+//! connection and checked by nobody; the listener asks for no certificate and the
+//! dialer holds none ([`kotton_net::transport::quic::beneath`]). Each side learns
+//! the other's operational key inside the ceremony's sealed channel, by the record
+//! a ceremony on a relay's circuit exchanges too ([`OpKeyRecord`]): each side's
+//! key, signed over the channel's transcript, the joiner's first, after the
+//! channel's confirmation, which the comparison or a pinned root answers. A key
+//! this side pins is held to there. The socket gives the address the peer was
+//! reached at; the record names no relay on it, so a node's relay is learned at
+//! its next connection. The joiner opens the ceremony's one stream whichever side
+//! dialled, so the listener allows one bidirectional stream where the issuer
+//! listens, and the dialer one where the joiner listens ([`Ceremony`]); the other
+//! side allows none, and neither a unidirectional one. The socket exists while a
+//! ceremony a person started waits, takes one connection, and closes with code 0
+//! and no reason. The frames `pair_channel` runs, their order and its version are
+//! unchanged by the socket; the code is no password on it.
+//!
 //! This module also holds:
-//! * `open_pair_listener` — bind the bootstrap QUIC listener.
+//! * `open_pair_listener` — open pairing's socket for one ceremony.
 //! * `encode/parse_connection_code` (sid + addr, base32) — the hand-carried fallback
 //!   for pairing off-LAN or when mDNS discovery is blocked.
-//! * `generate/parse_pairing_code` — the address/pubkey codec `open_pair_listener`
-//!   uses internally.
 
 use crate::contact_pairing::{generate_code, normalize_code, rendezvous_in, RendezvousDomain};
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
-use kotton_net::extract_ed25519_pubkey_from_cert;
+pub use kotton_net::transport::quic::beneath::Ceremony;
+use kotton_net::transport::quic::beneath;
 use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
 use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
@@ -60,68 +76,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-
-// ---------------------------------------------------------------------------
-// Pairing code — encodes ephemeral pubkey + expiry as a hex string
-// ---------------------------------------------------------------------------
-
-/// Encode a pairing code from an Ed25519 public key, the listener's socket
-/// address (host + port), and a Unix expiry timestamp.
-///
-/// Format (all hex): `{pubkey_hex}-{addr_ip_hex}{addr_port_hex}-{expiry_hex}`
-///
-/// IPv4: `pubkey(64)` + `-` + `ip4(8)` + `port(4)` + `-` + `expiry(16)` = 95 chars
-/// IPv6: `pubkey(64)` + `-` + `ip6(32)` + `port(4)` + `-` + `expiry(16)` = 119 chars
-pub fn generate_pairing_code(pubkey: [u8; 32], listen_addr: SocketAddr, expires_at: u64) -> String {
-    let exp_bytes = expires_at.to_be_bytes();
-    let hex_key = hex::encode(pubkey);
-    let hex_exp = hex::encode(exp_bytes);
-    let hex_addr = encode_addr(listen_addr);
-    format!("{hex_key}-{hex_addr}-{hex_exp}")
-}
-
-/// Parse and validate a pairing code produced by [`generate_pairing_code`].
-///
-/// Returns `(pubkey, listen_addr, expires_at)`.
-/// Returns an error if the code is malformed or the TTL has expired.
-pub fn parse_pairing_code(code: &str, now: u64) -> Result<([u8; 32], SocketAddr, u64)> {
-    // Expected segments: pubkey-addr-expiry
-    let parts: Vec<&str> = code.splitn(3, '-').collect();
-    if parts.len() != 3 {
-        return Err(anyhow!(
-            "malformed pairing code: expected 3 dash-separated segments"
-        ));
-    }
-    let (key_hex, addr_hex, exp_hex) = (parts[0], parts[1], parts[2]);
-
-    // Decode pubkey
-    let key_bytes_raw =
-        hex::decode(key_hex).context("malformed pairing code: invalid pubkey hex")?;
-    if key_bytes_raw.len() != 32 {
-        return Err(anyhow!("malformed pairing code: pubkey must be 32 bytes"));
-    }
-    let mut pubkey = [0u8; 32];
-    pubkey.copy_from_slice(&key_bytes_raw);
-
-    // Decode address
-    let listen_addr =
-        decode_addr(addr_hex).context("malformed pairing code: invalid address encoding")?;
-
-    // Decode expiry
-    let exp_bytes = hex::decode(exp_hex).context("malformed pairing code: invalid expiry hex")?;
-    if exp_bytes.len() != 8 {
-        return Err(anyhow!("malformed pairing code: expiry must be 8 bytes"));
-    }
-    let expires_at = u64::from_be_bytes(exp_bytes.try_into().unwrap());
-
-    if now > expires_at {
-        return Err(anyhow!(
-            "pairing code expired (expired at {expires_at}, now is {now})"
-        ));
-    }
-
-    Ok((pubkey, listen_addr, expires_at))
-}
 
 // ---------------------------------------------------------------------------
 // Interim connection code (address + session id, no key material)
@@ -186,16 +140,6 @@ fn addr_from_bytes(bytes: &[u8]) -> Result<SocketAddr> {
         }
         n => Err(anyhow!("unexpected address byte length {n}")),
     }
-}
-
-// Hex form of `addr_to_bytes`, for the contact pairing code.
-fn encode_addr(addr: SocketAddr) -> String {
-    hex::encode(addr_to_bytes(addr))
-}
-
-// Decode an addr from the hex format produced by `encode_addr`.
-fn decode_addr(hex_str: &str) -> Result<SocketAddr> {
-    addr_from_bytes(&hex::decode(hex_str).context("invalid address hex")?)
 }
 
 // Crockford base32 alphabet (lowercase): the digits and letters with the
@@ -504,24 +448,28 @@ impl PairListener {
     }
 }
 
-/// Open a bootstrap QUIC listener for an enrollment ceremony.
+/// Open pairing's socket for one ceremony: `ceremony` says which side listens, and so which
+/// side may open the ceremony's one stream (the joiner, whichever side dialled).
 ///
-/// Returns `(listen_addr_code, listen_addr, expires_at, endpoint)`. The caller
-/// binds the listener here, then passes `endpoint` to the issuer ceremony
-/// (`run_enroll_issuer_committed`). The returned code string is the legacy
-/// address/pubkey encoding; the committed ceremony ignores it and builds its own
-/// connection/pinned-offer code from `listen_addr`.
+/// Returns `(listen_addr, expires_at, listener)`. The caller passes `listener` to the
+/// ceremony that listens ([`run_enroll_issuer_committed`] or
+/// [`run_enroll_join_listening`]) and builds the code it shows from `listen_addr`.
+///
+/// The socket shows a certificate made for the connection and checked by nobody
+/// ([`kotton_net::transport::quic::beneath`]); it asks for no certificate. It is handed no
+/// key: each side's key crosses inside the ceremony's sealed channel, after its
+/// confirmation ([`OpKeyRecord`]).
 ///
 /// # Arguments
-/// * `device_key`  — This device's Ed25519 identity signing key.
+/// * `ceremony` — which side listens.
 /// * `port` — UDP port to bind on (`0` = OS-assigned).
-/// * `ttl_seconds` — ceremony TTL; encoded in the code as `expires_at`.
+/// * `ttl_seconds` — how long the ceremony waits; `expires_at` is now plus this.
 pub async fn open_pair_listener(
-    device_key: &SigningKey,
+    ceremony: Ceremony,
     port: u16,
     ttl_seconds: u64,
-) -> Result<(String, SocketAddr, u64, PairListener)> {
-    let sc = build_bootstrap_server_config_quinn(device_key)?;
+) -> Result<(SocketAddr, u64, PairListener)> {
+    let sc = beneath::ceremony_listener_config(ceremony).map_err(|e| anyhow!("pairing's socket: {e}"))?;
     // A quinn endpoint owns one socket, so one endpoint per bound family.
     let (endpoints, bind_addr) = if crate::scope::local_only() {
         // Same-machine dev/CI: IPv4 loopback only — no LAN, no firewall prompt.
@@ -571,19 +519,17 @@ pub async fn open_pair_listener(
     // (zero-config same-WiFi join), or `KOTTON_ADVERTISE_IP` when set.
     let listen_addr = advertised_addr(bind_addr);
 
-    let my_pubkey = device_key.verifying_key().to_bytes();
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
         + ttl_seconds;
 
-    let code = generate_pairing_code(my_pubkey, listen_addr, expires_at);
     let listener = PairListener {
         endpoints,
         advertised: listen_addr,
     };
-    Ok((code, listen_addr, expires_at, listener))
+    Ok((listen_addr, expires_at, listener))
 }
 
 // ---------------------------------------------------------------------------
@@ -627,15 +573,6 @@ pub struct JoinedNode {
     pub drives: Vec<kotton_wire::peer::DriveHandout>,
 }
 
-/// Issuer (E) side of FROST node enrollment. Waits for the new device N to
-/// connect on `endpoint`, reads N's warm pubkey, builds + seals a `FrostShare`
-/// around N's keys, and writes it back. Returns the issuer's retained 2-of-2
-/// share (the caller stores it and discards its former 1-of-1 key), the preserved
-/// root DID, and E's `PairedNode` view of N.
-///
-/// `device_key` is E's identity key (its QUIC cert + the ECDH seal); it is also
-/// the 1-of-1 root that `issuer_identity_seed` derives, so `device_key ==
-/// SigningKey::from_bytes(issuer_identity_seed)`.
 /// Issuer-side outcome of an enrollment ceremony.
 ///
 /// `issuer_share` is `Some` only for a `Full` enrollment (the issuer retains its
@@ -941,9 +878,10 @@ impl JoinAnswer {
 /// over the forward-secret channel, and returns once the joiner answers that it
 /// kept them ([`JoinNotKept`] otherwise; see the module's header).
 ///
-/// The issuer's transport (operational) key is baked into `endpoint`'s TLS cert
-/// by the caller (`open_pair_listener`); it is what the joiner records as the
-/// dialable `PairedNode`. `issuer_identity_key` is the root that the FROST split
+/// `issuer_op_key` is this device's operational key: it crosses inside the channel, signed
+/// over its transcript after the confirmation ([`OpKeyRecord`]), and is what the joiner
+/// records as the dialable `PairedNode`. `listener` is pairing's socket, opened for
+/// [`Ceremony::IssuerListens`]. `issuer_identity_key` is the root that the FROST split
 /// preserves *and* that signs the attestation.
 /// `issuer_name` is **this device's own** name: it is announced to
 /// the joiner over the encrypted channel (so the joiner's screen names the device
@@ -954,6 +892,7 @@ impl JoinAnswer {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_enroll_issuer_committed(
     issuer_identity_key: &SigningKey,
+    issuer_op_key: &SigningKey,
     sid: [u8; 16],
     data_keys: Option<DataKeys>,
     posture: kotton_schemas::membership::Posture,
@@ -981,10 +920,10 @@ pub async fn run_enroll_issuer_committed(
         .accept_bi()
         .await
         .map_err(|e| anyhow!("accept stream from joiner: {e}"))?;
-    let transport = Transport::over_quic(&connection, send, recv)?;
+    let transport = Transport::over_quic(&connection, send, recv);
     let enrolled = issuer_over(
         transport,
-        None,
+        SelfAnnounce { op_key: issuer_op_key, relay_url: String::new() },
         issuer_identity_key,
         sid,
         data_keys,
@@ -1032,15 +971,7 @@ pub async fn run_enroll_issuer_dialing(
     confirmer: &dyn crate::pair_channel::SasConfirmer,
     rows: &dyn JoinerRow,
 ) -> Result<EnrolledNode> {
-    let client_config = {
-        use kotton_net::build_bootstrap_client_config;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let device_cert = kotton_net::Ed25519DeviceCert::from_signing_key(issuer_op_key)
-            .map_err(|e| anyhow!("build device cert: {e}"))?;
-        build_bootstrap_client_config(&device_cert, provider)
-            .map_err(|e| anyhow!("build bootstrap client config: {e}"))?
-    };
-    let connection = dial_pairing_listener(&client_config, &[peer_addr]).await?;
+    let connection = dial_pairing_listener(Ceremony::JoinerListens, &[peer_addr]).await?;
     // The joiner speaks first (its hello), so the joiner opens the stream even
     // when it did not dial: a QUIC stream exists for the other side only once
     // bytes flow on it, and an issuer waiting to receive would wait forever.
@@ -1048,10 +979,10 @@ pub async fn run_enroll_issuer_dialing(
         .accept_bi()
         .await
         .map_err(|e| anyhow!("accept stream from the listening node: {e}"))?;
-    let transport = Transport::over_quic(&connection, send, recv)?;
+    let transport = Transport::over_quic(&connection, send, recv);
     let enrolled = issuer_over(
         transport,
-        None,
+        SelfAnnounce { op_key: issuer_op_key, relay_url: String::new() },
         issuer_identity_key,
         sid,
         None,
@@ -1192,13 +1123,13 @@ impl std::fmt::Display for NotTheInvitedRelay {
 impl std::error::Error for NotTheInvitedRelay {}
 
 /// A node's operational key and relay, sent inside the authenticated channel
-/// and signed over its transcript — what a TLS certificate proves on the QUIC
-/// transports, proven here by the channel instead, because a relayed circuit
-/// carries no certificate.
+/// and signed over its transcript, on every transport: pairing's socket shows a
+/// certificate made for the connection and a relayed circuit shows none, so the
+/// channel is where a key is proven.
 ///
 /// Why sign at all, when a node that lies about its key only hurts itself
 /// (every later dial to it fails the handshake): because the key is what the
-/// other side *admits* — `paired_nodes.public_key` is the mTLS allowlist —
+/// other side *admits* — `paired_nodes.public_key` is the live set a door admits —
 /// and an entry that nobody proved they hold is a row that admits nobody
 /// today and whoever finds the private half tomorrow. Signing over the
 /// transcript also pins the record to this ceremony, as the contact ceremony does.
@@ -1246,30 +1177,27 @@ fn verify_op_key(transcript: &[u8], record: &OpKeyRecord) -> Result<([u8; 32], O
     Ok((record.pubkey, relay))
 }
 
-/// What this side says about itself when the transport did not say it for
-/// it — the relayed transport only. `None` over QUIC, where the certificate
-/// has already presented the key and the record is not sent.
+/// What this side says about itself inside the channel, on every transport.
 pub struct SelfAnnounce<'a> {
-    /// This node's operational key: the one its TLS certificate will present
-    /// on every later dial, and the one the other side admits.
+    /// This node's operational key: the one its handshake proves on every later
+    /// dial, and the one the other side admits.
     pub op_key: &'a SigningKey,
-    /// The relay this node reserves at; empty if none.
+    /// The relay this node reserves at; empty if none, and empty on pairing's
+    /// socket, where a node's relay is learned at its next connection.
     pub relay_url: String,
 }
 
-/// The bootstrap under a ceremony: a byte stream, and whatever the transport
-/// already established about the other end before the channel ran.
+/// The bootstrap under a ceremony: a byte stream, and where the other end was
+/// reached, when the transport has an address.
 ///
-/// Over QUIC the peer's operational key is in its certificate and its address
-/// is on the socket. Over a relayed circuit neither exists — the relay bridges
-/// bytes between two one-time labels — so the channel proves the key
-/// ([`OpKeyRecord`]) and the address is whatever the peer announces, which for
-/// a vault behind a NAT is nothing, and its relay is how it is reached.
+/// The channel proves each side's key on every transport ([`OpKeyRecord`]). On
+/// pairing's socket the peer's address is on the socket. Over a relayed circuit
+/// there is none — the relay bridges bytes between two one-time labels — and the
+/// address is whatever the peer announces, which for a vault behind a NAT is
+/// nothing, and its relay is how it is reached.
 pub struct Transport<W, R> {
     send: W,
     recv: R,
-    /// The peer's operational key as the certificate presented it.
-    presented_key: Option<[u8; 32]>,
     /// Where the peer was reached, when the transport has an address.
     observed: Option<SocketAddr>,
     /// The spoken code as a PAKE password, on the relayed transport.
@@ -1317,22 +1245,15 @@ fn held_to_pin(pinned: Option<[u8; 32]>, answered: [u8; 32]) -> Result<()> {
 }
 
 impl Transport<quinn::SendStream, quinn::RecvStream> {
-    /// The QUIC bootstrap: the certificate presents the key, the socket the address.
-    fn over_quic(
-        connection: &quinn::Connection,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-    ) -> Result<Self> {
-        let key = extract_peer_pubkey_from_conn(connection)
-            .ok_or_else(|| anyhow!("peer did not present a valid Ed25519 TLS certificate"))?;
-        Ok(Self {
+    /// Pairing's socket: the socket gives the address the peer was reached at.
+    fn over_quic(connection: &quinn::Connection, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self {
             send,
             recv,
-            presented_key: Some(key),
             observed: Some(connection.remote_address()),
             pake: None,
             pinned: None,
-        })
+        }
     }
 }
 
@@ -1341,12 +1262,11 @@ where
     W: AsyncWrite + Unpin + Send,
     R: AsyncRead + Unpin + Send,
 {
-    /// A relayed circuit: nothing presented, the code as the PAKE password.
+    /// A relayed circuit: no address, the code as the PAKE password.
     pub fn relayed(send: W, recv: R, code: &str) -> Self {
         Self {
             send,
             recv,
-            presented_key: None,
             observed: None,
             pake: Some(code.as_bytes().to_vec()),
             pinned: None,
@@ -1459,10 +1379,10 @@ pub async fn run_enroll_issuer_relayed(
     let (read, write) = tokio::io::split(stream);
     issuer_over(
         Transport::relayed(write, read, &invite.code).pinned_to(pinned),
-        Some(SelfAnnounce {
+        SelfAnnounce {
             op_key: issuer_op_key,
             relay_url: own_relay_url.to_string(),
-        }),
+        },
         issuer_identity_key,
         rv.sid,
         None,
@@ -1561,10 +1481,10 @@ pub async fn run_enroll_join_relayed(
     let (read, write) = tokio::io::split(stream);
     let (joined, channel) = joiner_over(
         Transport::relayed(write, read, &invite.code),
-        Some(SelfAnnounce {
+        SelfAnnounce {
             op_key: node_key,
             relay_url: invite.relay_url.clone(),
-        }),
+        },
         warm_key,
         rv.sid,
         joiner_name,
@@ -1597,7 +1517,7 @@ pub async fn run_enroll_join_relayed(
 ///
 /// It is a **hint, not a credential**, exactly as the device name announced
 /// beside it is. Nothing is admitted by it: the peer's operational key is
-/// pinned from the ceremony's TLS certificate, so an announced address that is
+/// the one its record proved inside the channel, so an announced address that is
 /// wrong or someone else's produces a dial that fails the handshake.
 fn announce_bytes(addr: Option<SocketAddr>) -> Vec<u8> {
     addr.map(|a| a.to_string()).unwrap_or_default().into_bytes()
@@ -1668,7 +1588,7 @@ fn dialable_addr(announced: Option<SocketAddr>, observed: Option<SocketAddr>) ->
 #[allow(clippy::too_many_arguments)]
 async fn issuer_over<W, R>(
     transport: Transport<W, R>,
-    me: Option<SelfAnnounce<'_>>,
+    me: SelfAnnounce<'_>,
     issuer_identity_key: &SigningKey,
     sid: [u8; 16],
     data_keys: Option<DataKeys>,
@@ -1690,7 +1610,7 @@ where
 {
     use kotton_schemas::membership::Posture;
 
-    let Transport { send, recv, presented_key, observed, pake, pinned } = transport;
+    let Transport { send, recv, observed, pake, pinned } = transport;
 
     // The committed handshake + human SAS confirmation. Aborts (and transfers
     // nothing) on mismatch/cancel/bad-MAC. Keyed by the code as well where the
@@ -1706,30 +1626,22 @@ where
     .await
     .map_err(|e| anyhow!("pairing handshake failed: {e}"))?;
 
-    // Who the joiner is: presented by its certificate, or proven inside the
-    // channel where there is none. The record exchange runs only where it is
-    // needed, so the QUIC transports' frame order is exactly what it was.
+    // Who the joiner is: proven inside the channel, after its confirmation, by
+    // its record signed over the transcript; the joiner's comes first.
     //
     // A pinned key is held to here, where the key is proven and before this
     // side has sent anything of its own inside the channel.
-    let (joiner_node_pubkey, joiner_relay) = match presented_key {
-        Some(key) => {
-            held_to_pin(pinned, key)?;
-            (key, None)
-        }
-        None => {
-            let me = me.ok_or_else(|| anyhow!("a relayed ceremony must announce its own key"))?;
-            let theirs: OpKeyRecord = serde_json::from_slice(&channel.recv_encrypted().await?)
-                .context("joiner operational-key record")?;
-            let transcript = channel.transcript().to_bytes();
-            let verified = verify_op_key(&transcript, &theirs)?;
-            held_to_pin(pinned, verified.0)?;
-            let mine = sign_op_key(&transcript, &me);
-            channel
-                .send_encrypted(&serde_json::to_vec(&mine).context("serialize op-key record")?)
-                .await?;
-            verified
-        }
+    let (joiner_node_pubkey, joiner_relay) = {
+        let theirs: OpKeyRecord = serde_json::from_slice(&channel.recv_encrypted().await?)
+            .context("joiner operational-key record")?;
+        let transcript = channel.transcript().to_bytes();
+        let verified = verify_op_key(&transcript, &theirs)?;
+        held_to_pin(pinned, verified.0)?;
+        let mine = sign_op_key(&transcript, &me);
+        channel
+            .send_encrypted(&serde_json::to_vec(&mine).context("serialize op-key record")?)
+            .await?;
+        verified
     };
 
     // The joiner sends its fresh warm pubkey over the encrypted channel; the
@@ -1936,13 +1848,11 @@ const PAIR_DIAL_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// for a loopback candidate. Candidates should arrive already ranked
 /// (`rank_dial_candidates`); this walks them and returns the first live connection,
 /// or the last dial error if none answer.
-async fn dial_pairing_listener(
-    client_config: &quinn::ClientConfig,
-    peer_addrs: &[SocketAddr],
-) -> Result<quinn::Connection> {
+async fn dial_pairing_listener(ceremony: Ceremony, peer_addrs: &[SocketAddr]) -> Result<quinn::Connection> {
     if peer_addrs.is_empty() {
         return Err(anyhow!("no pairing address to dial"));
     }
+    let client_config = beneath::ceremony_dial_config(ceremony).map_err(|e| anyhow!("pairing's dial: {e}"))?;
     tracing::info!(candidates = ?peer_addrs, "pairing: dialing discovered addresses in order");
     // One line per attempt, folded into the final error so a failed join names
     // every address it tried and why each dropped — the difference between "no
@@ -1957,7 +1867,7 @@ async fn dial_pairing_listener(
                 continue;
             }
         };
-        match endpoint.connect_with(client_config.clone(), addr, "kotton-pairing") {
+        match endpoint.connect_with(client_config.clone(), addr, beneath::UNSENT_NAME) {
             // Bound each attempt: on a LAN a live handshake finishes in
             // milliseconds, so an address advertised-but-dead (a ULA the router
             // won't route) should fall through to the next family in seconds, not
@@ -2016,23 +1926,15 @@ pub async fn run_enroll_join_committed(
     confirmer: &dyn crate::pair_channel::SasConfirmer,
     pinned_issuer_root: Option<[u8; 32]>,
 ) -> Result<(JoinedNode, JoinAnswer)> {
-    let client_config = {
-        use kotton_net::build_bootstrap_client_config;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let device_cert = kotton_net::Ed25519DeviceCert::from_signing_key(node_key)
-            .map_err(|e| anyhow!("build device cert: {e}"))?;
-        build_bootstrap_client_config(&device_cert, provider)
-            .map_err(|e| anyhow!("build bootstrap client config: {e}"))?
-    };
-    let connection = dial_pairing_listener(&client_config, peer_addrs).await?;
+    let connection = dial_pairing_listener(Ceremony::IssuerListens, peer_addrs).await?;
     let (send, recv) = connection
         .open_bi()
         .await
         .map_err(|e| anyhow!("open QUIC stream: {e}"))?;
-    let transport = Transport::over_quic(&connection, send, recv)?;
+    let transport = Transport::over_quic(&connection, send, recv);
     let (joined, channel) = joiner_over(
         transport,
-        None,
+        SelfAnnounce { op_key: node_key, relay_url: String::new() },
         warm_key,
         sid,
         joiner_name,
@@ -2047,7 +1949,11 @@ pub async fn run_enroll_join_committed(
 /// The joiner half with the transport reversed: **this side listens** and the
 /// issuer dials in (see [`run_enroll_issuer_dialing`]). A gateway on a public
 /// host joins this way; the six digits it shows are the six the node types.
+/// `listener` is pairing's socket, opened for [`Ceremony::JoinerListens`]; `node_key`
+/// is this device's operational key, proven inside the channel.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_enroll_join_listening(
+    node_key: &SigningKey,
     warm_key: &SigningKey,
     sid: [u8; 16],
     listener: PairListener,
@@ -2069,10 +1975,10 @@ pub async fn run_enroll_join_listening(
         .open_bi()
         .await
         .map_err(|e| anyhow!("open QUIC stream to the node: {e}"))?;
-    let transport = Transport::over_quic(&connection, send, recv)?;
+    let transport = Transport::over_quic(&connection, send, recv);
     let (joined, channel) = joiner_over(
         transport,
-        None,
+        SelfAnnounce { op_key: node_key, relay_url: String::new() },
         warm_key,
         sid,
         joiner_name,
@@ -2092,7 +1998,7 @@ pub async fn run_enroll_join_listening(
 #[allow(clippy::too_many_arguments)]
 async fn joiner_over<W, R>(
     transport: Transport<W, R>,
-    me: Option<SelfAnnounce<'_>>,
+    me: SelfAnnounce<'_>,
     warm_key: &SigningKey,
     sid: [u8; 16],
     joiner_name: &str,
@@ -2104,7 +2010,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let Transport { send, recv, presented_key, observed, pake, pinned: _ } = transport;
+    let Transport { send, recv, observed, pake, pinned: _ } = transport;
     // Boxed here, so the channel the caller answers over is one type whatever
     // carried it.
     let send: Box<dyn AsyncWrite + Unpin + Send> = Box::new(send);
@@ -2116,21 +2022,17 @@ where
             .await
             .map_err(|e| anyhow!("pairing handshake failed: {e}"))?;
 
-    // Who the issuer is: its certificate, or its record inside the channel.
+    // Who the issuer is: its record inside the channel, after the confirmation.
     // The joiner speaks first here as everywhere else in this protocol.
-    let (issuer_op_pubkey, issuer_relay) = match presented_key {
-        Some(key) => (key, None),
-        None => {
-            let me = me.ok_or_else(|| anyhow!("a relayed ceremony must announce its own key"))?;
-            let transcript = channel.transcript().to_bytes();
-            let mine = sign_op_key(&transcript, &me);
-            channel
-                .send_encrypted(&serde_json::to_vec(&mine).context("serialize op-key record")?)
-                .await?;
-            let theirs: OpKeyRecord = serde_json::from_slice(&channel.recv_encrypted().await?)
-                .context("issuer operational-key record")?;
-            verify_op_key(&transcript, &theirs)?
-        }
+    let (issuer_op_pubkey, issuer_relay) = {
+        let transcript = channel.transcript().to_bytes();
+        let mine = sign_op_key(&transcript, &me);
+        channel
+            .send_encrypted(&serde_json::to_vec(&mine).context("serialize op-key record")?)
+            .await?;
+        let theirs: OpKeyRecord = serde_json::from_slice(&channel.recv_encrypted().await?)
+            .context("issuer operational-key record")?;
+        verify_op_key(&transcript, &theirs)?
     };
 
     // Send our warm pubkey, then announce our own device name (the issuer records
@@ -2319,23 +2221,13 @@ where
     Ok((joined?, channel))
 }
 
-// Build a quinn ServerConfig using the bootstrap (accept-any) TLS profile.
-fn build_bootstrap_server_config_quinn(device_key: &SigningKey) -> Result<quinn::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let device_cert = kotton_net::Ed25519DeviceCert::from_signing_key(device_key)
-        .map_err(|e| anyhow!("build device cert: {e}"))?;
-    let sc = kotton_net::build_bootstrap_server_config(&device_cert, provider)
-        .map_err(|e| anyhow!("build bootstrap server config: {e}"))?;
-    Ok(sc)
-}
-
 /// Extract the remote device's Ed25519 public key from a QUIC connection's
 /// peer TLS certificate chain.
 pub fn extract_peer_pubkey_from_conn(connection: &quinn::Connection) -> Option<[u8; 32]> {
     let identity = connection.peer_identity()?;
     let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let first = certs.first()?;
-    extract_ed25519_pubkey_from_cert(first).map(|key| *key.as_bytes())
+    kotton_net::extract_ed25519_pubkey_from_cert(first).map(|key| *key.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -2380,10 +2272,6 @@ pub trait SealedLocalRead: Send + Sync {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    fn loopback_addr() -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000)
-    }
 
     // -- committed-handshake enrollment ---------------------------------------
 
@@ -2572,12 +2460,13 @@ mod tests {
         let sid = [9u8; 16];
         let store = RefusesEvery::new("this person pairs 'attic' under did:key:zJ beside another key");
 
-        let (_code, listen_addr, _expires, endpoint) = open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _expires, endpoint) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port())];
 
         let issuer = async {
             run_enroll_issuer_committed(
                 &issuer_identity,
+                &op_key,
                 sid,
                 Some(full_keys([3u8; 32])),
                 kotton_schemas::membership::Posture::Full,
@@ -2679,14 +2568,16 @@ mod tests {
         let cek = [3u8; 32];
         let sid = [9u8; 16];
 
-        let (_code, listen_addr, _expires, endpoint) =
-            open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _expires, endpoint) =
+            open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
 
         let issuer_identity_task = issuer_identity.clone();
+        let op_task = op_key.clone();
         let e = tokio::spawn(async move {
             run_enroll_issuer_committed(
                 &issuer_identity_task,
+                &op_task,
                 sid,
                 Some(full_keys(cek)),
                 kotton_schemas::membership::Posture::Full,
@@ -2759,12 +2650,14 @@ mod tests {
         let issuer_pub = issuer_identity.verifying_key().to_bytes();
 
         // Correct pin → join succeeds with no human comparison.
-        let (_c, listen_addr, _e, endpoint) = open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _e, endpoint) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
         let issuer_task = issuer_identity.clone();
+        let op_task = op_key.clone();
         let e = tokio::spawn(async move {
             run_enroll_issuer_committed(
                 &issuer_task,
+                &op_task,
                 sid,
                 Some(full_keys([3u8; 32])),
                 kotton_schemas::membership::Posture::Full,
@@ -2803,12 +2696,13 @@ mod tests {
 
         // Wrong pin → the attested identity does not match; join is rejected even
         // though the human "confirmed" (auto-confirm true).
-        let (_c2, listen_addr2, _e2, endpoint2) = open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr2, _e2, endpoint2) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr2.port());
         let issuer_task2 = issuer_identity.clone();
         let e2 = tokio::spawn(async move {
             run_enroll_issuer_committed(
                 &issuer_task2,
+                &op_key,
                 sid,
                 Some(full_keys([3u8; 32])),
                 kotton_schemas::membership::Posture::Full,
@@ -2864,11 +2758,12 @@ mod tests {
         let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
 
-        let (_code, listen_addr, _expires, endpoint) = open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _expires, endpoint) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
         let e = tokio::spawn(async move {
             run_enroll_issuer_committed(
                 &issuer_identity,
+                &op_key,
                 sid,
                 Some(full_keys([3u8; 32])),
                 kotton_schemas::membership::Posture::Full,
@@ -2912,15 +2807,15 @@ mod tests {
         let sid = [9u8; 16];
         let bound = Duration::from_millis(300);
 
-        let (_code, listen_addr, _expires, listener) = open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _expires, listener) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
         let e = tokio::spawn(async move {
             let connection = listener.accept().await.expect("a joiner dials").await.expect("handshake");
             let (send, recv) = connection.accept_bi().await.expect("the joiner's stream");
-            let transport = Transport::over_quic(&connection, send, recv).expect("a presented key");
+            let transport = Transport::over_quic(&connection, send, recv);
             let enrolled = issuer_over(
                 transport,
-                None,
+                SelfAnnounce { op_key: &op_key, relay_url: String::new() },
                 &issuer_identity,
                 sid,
                 Some(full_keys([3u8; 32])),
@@ -2969,14 +2864,15 @@ mod tests {
         let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
 
-        let (_code, listen_addr, _expires, endpoint) =
-            open_pair_listener(&op_key, 0, 30).await.unwrap();
+        let (listen_addr, _expires, endpoint) =
+            open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
 
         let issuer_identity_task = issuer_identity.clone();
         let e = tokio::spawn(async move {
             run_enroll_issuer_committed(
                 &issuer_identity_task,
+                &op_key,
                 sid,
                 Some(full_keys([3u8; 32])),
                 kotton_schemas::membership::Posture::Full,
@@ -3005,19 +2901,6 @@ mod tests {
         );
     }
 
-    // -- pairing code ---------------------------------------------------------
-
-    #[test]
-    fn pairing_code_round_trip() {
-        let pubkey = [7u8; 32];
-        let addr = loopback_addr();
-        let expires_at: u64 = 1_999_999_999;
-        let code = generate_pairing_code(pubkey, addr, expires_at);
-        let (pk2, addr2, exp2) = parse_pairing_code(&code, 1_000_000_000).unwrap();
-        assert_eq!(pk2, pubkey);
-        assert_eq!(addr2, addr);
-        assert_eq!(exp2, expires_at);
-    }
 
     #[test]
     fn connection_code_round_trips() {
@@ -3150,15 +3033,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn expired_pairing_code_rejected() {
-        let pubkey = [1u8; 32];
-        let addr = loopback_addr();
-        let expires_at: u64 = 1_000_000_000;
-        let code = generate_pairing_code(pubkey, addr, expires_at);
-        let result = parse_pairing_code(&code, 1_999_999_999); // now > expires_at
-        assert!(result.is_err(), "expired code should be rejected");
-    }
 
     /// **The DID a join records for any key is one plain word** (kottonllc/kotton#597,
     /// 52C): the shell's completion line puts the joined vault's DID in `drive create
@@ -3175,6 +3049,199 @@ mod tests {
             assert!(did.starts_with("did:key:z"), "{did}");
             assert!(kotton_wire::note::one_plain_word(&did), "the DID a join records is not one plain word: {did}");
         }
+    }
+
+    // -- pairing's socket -----------------------------------------------------
+
+    /// The joiner's and the issuer's ceremony over pairing's socket, `ceremony` saying which side
+    /// listens: each side's key and what it ended holding of the other's.
+    async fn over_the_socket(ceremony: Ceremony) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
+        let issuer_op = SigningKey::from_bytes(&[42u8; 32]);
+        let joiner_op = SigningKey::from_bytes(&[20u8; 32]);
+        let joiner_warm = SigningKey::from_bytes(&[2u8; 32]);
+        let sid = [9u8; 16];
+        let (listen_addr, _, listener) = open_pair_listener(ceremony, 0, 30).await.unwrap();
+        let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
+        let (enrolled, (joined, answer)) = match ceremony {
+            Ceremony::IssuerListens => {
+                let issuer = run_enroll_issuer_committed(
+                    &issuer_identity,
+                    &issuer_op,
+                    sid,
+                    Some(full_keys([3u8; 32])),
+                    kotton_schemas::membership::Posture::Full,
+                    "laptop",
+                    None,
+                    listener,
+                    30,
+                    9_999_999_999,
+                    vec![],
+                    None,
+                    Vec::new(),
+                    &AutoConfirm,
+                    &RecordsAny,
+                );
+                let joiner = async {
+                    let (joined, answer) =
+                        run_enroll_join_committed(&joiner_op, &joiner_warm, sid, &[dial], "phone", None, &AutoConfirm, None)
+                            .await
+                            .expect("the joiner is handed the payload");
+                    answer.kept().await.expect("the issuer hears the join kept");
+                    (joined, ())
+                };
+                let (e, j) = tokio::join!(issuer, joiner);
+                (e.expect("the issuer enrolls"), j)
+            }
+            Ceremony::JoinerListens => {
+                let issuer = run_enroll_issuer_dialing(
+                    &issuer_identity,
+                    &issuer_op,
+                    sid,
+                    dial,
+                    "laptop",
+                    None,
+                    kotton_schemas::membership::Posture::BlindStorage,
+                    vec![],
+                    None,
+                    Vec::new(),
+                    None,
+                    &AutoConfirm,
+                    &RecordsAny,
+                );
+                let joiner = async {
+                    let (joined, answer) =
+                        run_enroll_join_listening(&joiner_op, &joiner_warm, sid, listener, 30, "vault", None, &AutoConfirm)
+                            .await
+                            .expect("the joiner is handed the payload");
+                    answer.kept().await.expect("the issuer hears the join kept");
+                    (joined, ())
+                };
+                let (e, j) = tokio::join!(issuer, joiner);
+                (e.expect("the issuer enrolls"), j)
+            }
+        };
+        let () = answer;
+        (
+            issuer_op.verifying_key().to_bytes(),
+            enrolled.node.public_key,
+            joiner_op.verifying_key().to_bytes(),
+            joined.peer.public_key,
+        )
+    }
+
+    /// **A ceremony over pairing's socket ends with each side holding the key the other proved
+    /// inside the channel, on each side of the two ceremonies.** The socket is handed no key and
+    /// shows none: the issuer records the joiner's operational key and the joiner the issuer's,
+    /// each as its record proved it, whichever side listened.
+    #[tokio::test]
+    async fn a_ceremony_over_the_socket_ends_with_each_side_holding_the_key_proven_in_the_channel() {
+        for ceremony in [Ceremony::IssuerListens, Ceremony::JoinerListens] {
+            let (issuer_op, issuer_holds, joiner_op, joiner_holds) = over_the_socket(ceremony).await;
+            assert_eq!(issuer_holds, joiner_op, "{ceremony:?}: the issuer holds the joiner's proven key");
+            assert_eq!(joiner_holds, issuer_op, "{ceremony:?}: the joiner holds the issuer's proven key");
+        }
+    }
+
+    /// **A record whose signature does not verify ends the ceremony with nothing handed.** Over
+    /// pairing's socket a joiner runs the channel to its confirmation and sends its key's record
+    /// signed over another transcript. The issuer ends there: its store is never asked of the
+    /// joiner's row, it sends no record of its own and no payload, and the joiner reads nothing
+    /// more on the channel.
+    #[tokio::test]
+    async fn a_record_whose_signature_does_not_verify_ends_the_ceremony_with_nothing_handed() {
+        let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
+        let issuer_op = SigningKey::from_bytes(&[42u8; 32]);
+        let joiner_op = SigningKey::from_bytes(&[20u8; 32]);
+        let sid = [9u8; 16];
+        let store = RefusesEvery::new("never asked");
+        let (listen_addr, _, listener) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
+        let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
+
+        let issuer = run_enroll_issuer_committed(
+            &issuer_identity,
+            &issuer_op,
+            sid,
+            Some(full_keys([3u8; 32])),
+            kotton_schemas::membership::Posture::Full,
+            "laptop",
+            None,
+            listener,
+            30,
+            9_999_999_999,
+            vec![],
+            None,
+            Vec::new(),
+            &AutoConfirm,
+            &store,
+        );
+        let joiner = async {
+            let connection = dial_pairing_listener(Ceremony::IssuerListens, &[dial]).await.expect("the socket answers");
+            let (send, recv) = connection.open_bi().await.unwrap();
+            let mut channel = crate::pair_channel::joiner_establish_with(
+                send,
+                recv,
+                sid,
+                &AutoConfirm,
+                crate::pair_channel::PeerName::Shown(clean_device_name),
+                None,
+            )
+            .await
+            .expect("the channel is established and confirmed");
+            let me = SelfAnnounce { op_key: &joiner_op, relay_url: String::new() };
+            let forged = sign_op_key(b"another ceremony's transcript", &me);
+            channel.send_encrypted(&serde_json::to_vec(&forged).unwrap()).await.unwrap();
+            let after = tokio::time::timeout(Duration::from_secs(5), channel.recv_encrypted()).await;
+            drop(connection);
+            after
+        };
+        let (enrolled, after) = tokio::join!(issuer, joiner);
+        let err = enrolled.err().expect("the issuer enrolled a key nobody proved");
+        assert!(format!("{err:#}").contains("did not prove"), "{err:#}");
+        assert_eq!(store.asked(), None, "the store was asked of a key nobody proved");
+        assert!(matches!(after, Ok(Err(_))), "the joiner was sent something after its record: {after:?}");
+    }
+
+    /// **A listening joiner shows a certificate made for the connection.** Pairing's socket,
+    /// opened for the ceremony where the joiner listens, shows a dialler a certificate under the
+    /// fixed subject that holds neither of the joiner's keys, and another opening shows another.
+    #[tokio::test]
+    async fn a_listening_joiner_shows_a_certificate_made_for_the_connection() {
+        use kotton_net::transport::quic::beneath;
+        let joiner_op = SigningKey::from_bytes(&[20u8; 32]);
+        let joiner_warm = SigningKey::from_bytes(&[2u8; 32]);
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let (listen_addr, _, listener) = open_pair_listener(Ceremony::JoinerListens, 0, 30).await.unwrap();
+            let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
+            let joiner = tokio::spawn({
+                let (op, warm) = (joiner_op.clone(), joiner_warm.clone());
+                async move {
+                    let _ = run_enroll_join_listening(&op, &warm, [9u8; 16], listener, 5, "vault", None, &AutoConfirm).await;
+                }
+            });
+            let connection = dial_pairing_listener(Ceremony::JoinerListens, &[dial]).await.expect("the socket answers");
+            let certs = connection
+                .peer_identity()
+                .expect("a certificate")
+                .downcast::<Vec<CertificateDer<'static>>>()
+                .expect("a chain");
+            assert_eq!(certs.len(), 1, "one certificate");
+            let cert = certs[0].to_vec();
+            assert!(contains(&cert, beneath::CERTIFICATE_SUBJECT.as_bytes()), "the fixed subject");
+            for (what, key) in [("operational", joiner_op.verifying_key()), ("warm", joiner_warm.verifying_key())] {
+                assert!(!contains(&cert, &key.to_bytes()), "the certificate holds the joiner's {what} key");
+                assert!(!contains(&cert, &key.to_montgomery().to_bytes()), "the certificate holds the joiner's {what} key");
+            }
+            shown.push(cert);
+            connection.close(0u32.into(), b"");
+            joiner.abort();
+        }
+        assert_ne!(shown[0], shown[1], "two openings showed one certificate");
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
     }
 }
 
@@ -3310,7 +3377,7 @@ mod relayed_tests {
             let (read, write) = tokio::io::split(a);
             issuer_over(
                 Transport::relayed(write, read, code_issuer).pinned_to(pinned),
-                Some(SelfAnnounce { op_key: &issuer_op, relay_url: "http://laptop-relay:7700".into() }),
+                SelfAnnounce { op_key: &issuer_op, relay_url: "http://laptop-relay:7700".into() },
                 &issuer_identity,
                 rv_i.sid,
                 None,
@@ -3332,7 +3399,7 @@ mod relayed_tests {
             let (read, write) = tokio::io::split(b);
             let joined = joiner_over(
                 Transport::relayed(write, read, code_joiner),
-                Some(SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() }),
+                SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() },
                 &warm,
                 rv_j.sid,
                 "vault",
@@ -3758,7 +3825,7 @@ mod relayed_tests {
             let (read, write) = tokio::io::split(b);
             joiner_over(
                 Transport::relayed(write, read, &code),
-                Some(SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() }),
+                SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() },
                 &warm,
                 rv.sid,
                 "vault",
