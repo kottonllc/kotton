@@ -444,7 +444,7 @@ impl DeviceCommand {
     }
 
     /// `device revoke <id>` — remove a device from the identity (drops it from the
-    /// mTLS allowlist on the next handshake). `<id>` is a row's label or DID as
+    /// allowlist the next handshake reads). `<id>` is a row's label or DID as
     /// stored, or the DID as stored of a member of the set with no row, taken
     /// whole, through the daemon's one resolver (`kotton_peer::daemon::nodes::node_named`).
     ///

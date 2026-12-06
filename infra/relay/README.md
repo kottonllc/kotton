@@ -115,7 +115,8 @@ nobody**: no reservation, no circuit, no address kept. `curl http://<host>:7700/
 
 - The relay learns **which handle stands or opens** and **from which IP address**, and
   nothing else. Handles are per-contact and per-epoch, so they name no one durably.
-- Circuit frames are mTLS ciphertext between the two devices; the relay cannot read them.
+- Circuit frames are the sealed channel of the two ends' handshake; the relay cannot open
+  them.
 - Every ask is made inside the relay's channel, under its key; no route reads a label, a
   signature or a tag from a header. What its operator says, to read or set the rule, is an ask
   in the channel too, and the relay reads no clock.

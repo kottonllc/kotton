@@ -418,7 +418,7 @@ mod enrollment_tests {
     ///
     /// **And a contact is not on the allowlist.** A contact has their own door —
     /// a per-pair mailbox whose verifier admits one key and whose vocabulary is
-    /// one verb — so the device allowlist, which gates peer mTLS, is this
+    /// one verb — so the device allowlist, which gates the peer handshake, is this
     /// device's fleet and nobody else (`Member::in_paired_key_allowlist`).
     ///
     /// That contacts still reach doors is measured rather than argued:

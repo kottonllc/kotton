@@ -43,7 +43,7 @@ pub struct SealedDm {
 pub struct HeldDoor {
     pub epoch: u64,
     /// The handle's Ed25519 seed, base64. Reserves the label at the relay and
-    /// is the certificate inside a served circuit. Opens nothing.
+    /// is the key a served circuit's handshake answers under. Opens nothing.
     pub seed: String,
     /// The Ed25519 public key the door admits, base64.
     pub admit: String,
