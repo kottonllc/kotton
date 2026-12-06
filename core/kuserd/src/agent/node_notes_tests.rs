@@ -3,8 +3,8 @@
 //! 22A), and a note of a member with no row, and its revoke, stay at the machine
 //! (kottonllc/kotton#610).
 //!
-//! `NodeList` and `NodeRevoke` are in `RemoteRequest`: a paired node of the person's, through
-//! `kquicd`, and a browser the person admitted ask them beside the terminal. A note of a row
+//! `NodeList` and `NodeRevoke` are in `RemoteRequest`: a browser the person admitted asks them
+//! beside the terminal, as `khttpd` decodes them. A note of a row
 //! says only what a row of the same answer already says, so it is the same to each asker. A
 //! member of the set with no row is in no row: it is noted, and resolved by `device revoke`,
 //! for the person at their own device only.
@@ -28,8 +28,8 @@ fn connection(principal: Principal) -> Arc<Mutex<Option<ConnSessionData>>> {
 
 /// **A remote `NodeList` answer carries the same notes of rows as the local one**: a row under
 /// bytes the Ed25519 rule refuses and a row under another spelling of its key's `did:key`,
-/// asked at `Local`, by a paired node at `Remote` (the request decoded as the gateway
-/// decodes it), and by a browser at `Paired`.
+/// asked at `Local` and by a browser at `Paired` (the request decoded as the gateway decodes
+/// it).
 #[tokio::test]
 async fn a_remote_node_listing_carries_the_same_notes_as_the_local_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -59,10 +59,6 @@ async fn a_remote_node_listing_carries_the_same_notes_as_the_local_one() {
     let local = notes_of(ask(Principal::LocalOperator, UserRequest::NodeList { user_id: "alice".into() }).await);
     assert_eq!(local.len(), 2, "{local:?}");
     let remote_request: UserRequest = kotton_wire::RemoteRequest::NodeList { user_id: "alice".into() }.into();
-    let remote = notes_of(
-        ask(Principal::RemoteClient { did: "did:key:z6MkpairedNodeOfAlice".to_string() }, remote_request.clone()).await,
-    );
-    assert_eq!(remote, local, "a remote asker was answered other notes");
     let paired = notes_of(ask(Principal::Browser { credential_id: "alices-phone".to_string() }, remote_request).await);
     assert_eq!(paired, local, "a browser was answered other notes");
 }
@@ -70,8 +66,8 @@ async fn a_remote_node_listing_carries_the_same_notes_as_the_local_one() {
 /// **A member of the set with no row is noted and revoked for a local asker only**
 /// (kottonllc/kotton#610), asked as the gateway decodes a request: for every key vector the
 /// Ed25519 rule refuses, an own-device member under that vector with no row is noted in the
-/// answer at the machine and in no remote one; `NodeRevoke` by its DID as stored, from a paired
-/// node at `Remote` and a browser at `Paired`, is not found and leaves it; the revoke by the
+/// answer at the machine and in no remote one; `NodeRevoke` by its DID as stored, from a
+/// browser at `Paired`, is not found and leaves it; the revoke by the
 /// local note's name, as `device revoke` types it, removes it, and the listing notes it no more.
 #[tokio::test]
 async fn a_member_with_no_row_is_noted_and_revoked_at_the_machine_only() {
@@ -90,10 +86,7 @@ async fn a_member_with_no_row_is_noted_and_revoked_at_the_machine_only() {
         UserResponse::NodeList { notes, .. } => notes,
         other => panic!("the listing answered {other:?}"),
     };
-    let remotely = [
-        Principal::RemoteClient { did: "did:key:z6MkpairedNodeOfAlice".to_string() },
-        Principal::Browser { credential_id: "alices-phone".to_string() },
-    ];
+    let remotely = [Principal::Browser { credential_id: "alices-phone".to_string() }];
     for (name, bytes) in kotton_crypto::ed25519::refused_keys() {
         let did = kotton_crypto::DidKeyMethod::spelled_over(&bytes).to_string();
         let member = kotton_schemas::membership::Member {

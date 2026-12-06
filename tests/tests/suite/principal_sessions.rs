@@ -2,18 +2,16 @@
 //! Integration tests — per-principal gateway sessions (RFC-0043).
 //!
 //! Covers the invariant that does the work:
-//! 1. P1 — a gateway bootstrap token may mint, and nothing else.
-//! 2. Minting is gated on evidence kuserd validates, not on the gateway's claim.
-//! 3. A browser admitted by the sealed channel acts under a session floored
+//! 1. P1 — a gateway bootstrap token is answered the verbs on its own list, and
+//!    nothing else.
+//! 2. A browser admitted by the sealed channel acts under a session floored
 //!    *beneath* `Local`: the channel is its session (DEC-0053), and the floor
 //!    holds there. Since DEC-0057 that floor is `Paired` rather than `Remote` —
 //!    a step that lets the browser run contact pairing and nothing else new — so
 //!    both halves are pinned here: a `Local` verb is still refused, and the three
 //!    `Paired` verbs are no longer refused by the floor.
 //!
-//! Until 2026-09-04 this file also minted browser sessions from bearer
-//! credentials (`PrincipalEvidence::BrowserCredential`). That door is retired:
-//! a browser is paired like a device, its session is minted by the channel when
+//! A browser is paired like a device: its session is minted by the channel when
 //! the ceremony establishes (`browser_channel.rs` proves it can act and that two
 //! browsers are two channels), and nothing a gateway says names a browser.
 
@@ -23,7 +21,6 @@ use ed25519_dalek::SigningKey;
 use kotton_ipc::IpcClient;
 use kotton_pair::browser::JoinerStep;
 use kotton_sys::ipc::IpcEndpoint;
-use kotton_wire::ipc::PrincipalEvidence;
 use kotton_wire::{UserRequest, UserResponse};
 use rand::rngs::OsRng;
 
@@ -50,7 +47,7 @@ async fn connect_as(endpoint: &IpcEndpoint, token: &str) -> IpcClient<UserReques
 }
 
 #[tokio::test]
-async fn p1_a_gateway_token_may_only_mint() {
+async fn p1_a_gateway_token_is_answered_its_list_alone() {
     let mut env = TestEnv::spawn().await;
     env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
 
@@ -81,30 +78,6 @@ async fn p1_a_gateway_token_may_only_mint() {
     );
 }
 
-#[tokio::test]
-async fn minting_rejects_an_unauthorised_peer_key() {
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
-
-    let gw_token = env.gateway_token.clone();
-    let mut gw = connect_as(&env.endpoint, &gw_token).await;
-
-    let resp = gw
-        .send(&UserRequest::MintPrincipalSession {
-            user_id: USER.to_string(),
-            evidence: PrincipalEvidence::VerifiedPeerKey {
-                pubkey_hex: hex::encode([7u8; 32]),
-            },
-        })
-        .await
-        .expect("MintPrincipalSession send");
-
-    assert!(
-        matches!(resp, UserResponse::NotAllowed),
-        "a key that is not an authorised client must mint nothing; got {resp:?}"
-    );
-}
-
 /// The channel's session is a browser's, and it sits beneath `Local`: a
 /// `Local`-tier verb is refused inside it exactly as it was refused to a
 /// bearer-minted session.
@@ -132,7 +105,7 @@ async fn a_channel_admitted_browser_is_floored_beneath_local() {
     let _ = desk.await;
 
     // A verb the floor forbids from anywhere but this machine.
-    let req = format!(r#"{{"GetDeviceCert":{{"user_id":"{BROWSER_USER}"}}}}"#);
+    let req = format!(r#"{{"DriveList":{{"user_id":"{BROWSER_USER}"}}}}"#);
     let resp = call(&mut gw, &mut j, 1, &req).await;
     assert!(
         resp.get("NotAllowed").is_some() || resp == serde_json::json!("NotAllowed"),
@@ -164,7 +137,7 @@ async fn a_channel_admitted_browser_is_floored_beneath_local() {
 /// first, so a browser demoted below `Paired` is answered `NotAllowed` and never
 /// reaches the outbound check at all.
 ///
-/// The control is `GetDeviceCert` in the same channel: still `Local`, still
+/// The control is `DriveList` in the same channel: still `Local`, still
 /// refused. Without it this test would pass just as well against a floor that had
 /// stopped running at all, which is the failure mode the tier is supposed to make
 /// visible.
@@ -210,93 +183,20 @@ async fn a_paired_browser_is_not_floored_out_of_contact_pairing() {
 
     // The control: a Local verb in the same channel is still refused, so the
     // assertion above is the tier's doing and not a floor that stopped running.
-    let cert = format!(r#"{{"GetDeviceCert":{{"user_id":"{BROWSER_USER}"}}}}"#);
-    let resp = call(&mut gw, &mut j, 2, &cert).await;
+    let drives = format!(r#"{{"DriveList":{{"user_id":"{BROWSER_USER}"}}}}"#);
+    let resp = call(&mut gw, &mut j, 2, &drives).await;
     assert!(
         resp.get("NotAllowed").is_some() || resp == serde_json::json!("NotAllowed"),
-        "GetDeviceCert is Local-tier and must still be refused: {resp}"
-    );
-}
-
-/// The floor holds on the streaming path too (`DEC-0057`;
-/// `TASK-the-streamed-ceremony-verbs-never-meet-the-trust-floor`).
-///
-/// Nine verbs return `HandlerOutput::Stream` and are intercepted in the
-/// acceptor closure before `handle_request` runs, so they never met the floor
-/// that lives inside it. Each carried a session check instead — and a gateway
-/// holds a real session, minted by `MintPrincipalSession` and spoken on this
-/// same socket, so those checks were satisfied and `DeviceAdd` was reachable
-/// from a `Remote` origin with nothing on the path reading the tier.
-///
-/// The session here is live and owns the user, so `NoActiveSession` would mean
-/// the old check answered. `NotAllowed` is the floor, and only the floor.
-#[tokio::test]
-async fn a_gateway_minted_session_is_floored_out_of_device_add() {
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
-
-    // A key the node has authorised, so the mint below succeeds on evidence
-    // rather than on the gateway's word.
-    let client_key = SigningKey::generate(&mut OsRng);
-    let pubkey = client_key.verifying_key().to_bytes();
-    let did = kotton_crypto::did::DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(&client_key))
-        .to_string();
-    env.client
-        .peer_add(
-            USER,
-            "a-remote-client",
-            &did,
-            &hex::encode(pubkey),
-            "127.0.0.1:1".parse().unwrap(),
-        )
-        .await
-        .expect("authorise the client key");
-
-    let gw_token = env.gateway_token.clone();
-    let mut gw = connect_as(&env.endpoint, &gw_token).await;
-    let token = match gw
-        .send(&UserRequest::MintPrincipalSession {
-            user_id: USER.to_string(),
-            evidence: PrincipalEvidence::VerifiedPeerKey {
-                pubkey_hex: hex::encode(pubkey),
-            },
-        })
-        .await
-        .expect("MintPrincipalSession send")
-    {
-        UserResponse::PrincipalSession { token } => token,
-        other => panic!("expected a minted session, got {other:?}"),
-    };
-
-    let remote = connect_as(&env.endpoint, token.expose()).await;
-    let mut frames = remote
-        .send_streaming(&UserRequest::DeviceAdd {
-            user_id: USER.to_string(),
-            as_name: None,
-            ttl_seconds: 30,
-            port: 0,
-            posture: kotton_schemas::membership::Posture::Full,
-        })
-        .await
-        .expect("send_streaming DeviceAdd");
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(30), frames.recv())
-        .await
-        .expect("timeout waiting for the answer to DeviceAdd")
-        .expect("channel closed unexpectedly");
-
-    assert!(
-        matches!(frame, UserResponse::NotAllowed),
-        "DeviceAdd is Local-tier and this session is Remote-origin, so the floor must \
-         refuse it; got {frame:?}"
+        "DriveList is Local-tier and must still be refused: {resp}"
     );
 }
 
 /// P1 holds on the streaming path too (RFC-0043).
 ///
-/// A gateway's own bootstrap token is **mint-only**: it may exchange evidence
-/// about a third party for a session minted for that party, and do nothing
-/// else. `handle_request` enforces that against a list of five permitted
-/// variants — and the nine streamed verbs never reach `handle_request`.
+/// A gateway's own bootstrap token is **held to its list**: it may carry a
+/// browser's sealed channel, and do nothing else. `handle_request` enforces
+/// that against the list — and the streamed verbs never reach
+/// `handle_request`.
 ///
 /// `SubscribeEvents` is `Remote`-tier, so the trust floor passes it, and a
 /// bootstrap token is a live session, so the session guard passes it too. Only
@@ -323,6 +223,6 @@ async fn a_gateway_bootstrap_token_may_not_subscribe_to_events() {
 
     assert!(
         matches!(frame, UserResponse::NotAllowed),
-        "a bootstrap token is mint-only, so the event bus must be refused; got {frame:?}"
+        "a bootstrap token is held to its list, so the event bus must be refused; got {frame:?}"
     );
 }

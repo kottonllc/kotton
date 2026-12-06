@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 
 mod app_host;
 mod browser_channel;
+mod carrier_link;
 mod ceremony;
 mod joining;
 mod compositor;
@@ -244,6 +245,12 @@ pub(super) struct AgentContext {
     pub(super) pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
     pub(super) browser_desks: browser_channel::BrowserDesks,
     pub(super) browser_channels: browser_channel::BrowserChannels,
+    /// A carrier's links to the peer listener's door, by name (`carrier_link`).
+    pub(super) carrier_links: carrier_link::CarrierLinks,
+    /// What serves an admitted link's requests: the peer listener's handler,
+    /// built from the agent. `None` in a context built for one verb's work, which
+    /// answers no link.
+    pub(super) link_handler: Option<kotton_peer::PeerHandler>,
     /// Contact ceremonies in flight, and what a running one needs to reach the
     /// shell. Held here because a ceremony outlives the
     /// host call that starts it — see `agent::ceremony`.
@@ -370,6 +377,8 @@ pub struct DeviceDaemon {
     /// Browser channels reached through a gateway device over the relay,
     /// keyed by gateway and channel name.
     browser_channels: browser_channel::BrowserChannels,
+    /// A carrier's links to the peer listener's door (`carrier_link`).
+    carrier_links: carrier_link::CarrierLinks,
     /// Reassembly buffers for chunked local `WriteFile`s — a large
     /// file arrives from the client as a run of chunks accumulated here until
     /// complete. Content-hash-keyed like the peer sealed-write buffers.
@@ -847,6 +856,7 @@ impl DeviceDaemon {
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
+            carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
             sync_resources,
@@ -1164,6 +1174,7 @@ impl DeviceDaemon {
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
+            carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
             sync_resources,
@@ -1460,7 +1471,7 @@ impl DeviceDaemon {
 
             if let Some(user_id) = first_user {
                 let token =
-                    sidecar_token::SidecarToken::new(Arc::clone(&this.sessions), None, user_id);
+                    sidecar_token::SidecarToken::new(Arc::clone(&this.sessions), Arc::clone(&this.ipc_sessions), None, user_id);
                 let endpoint = this.endpoint.clone();
                 tokio::spawn(supervise_ksyncd(
                     token,
@@ -1485,16 +1496,18 @@ impl DeviceDaemon {
                 let first_user = this.sidecar_user();
 
                 if let Some(user_id) = first_user {
-                    // kquicd is a gateway → its sessions are Remote.
+                    // kquicd is a carrier: its session is `Principal::Carrier`.
                     let token = sidecar_token::SidecarToken::new(
                         Arc::clone(&this.sessions),
-                        Some(Arc::clone(&this.gateway_tokens)),
+                        Arc::clone(&this.ipc_sessions),
+                        Some(sidecar_token::Listed::Carrier(Arc::clone(&this.principal_sessions))),
                         user_id,
                     );
                     let endpoint = this.endpoint.clone();
                     tokio::spawn(supervise_kquicd(
                         token,
                         endpoint,
+                        Arc::clone(&this.device_db),
                         Arc::clone(&this.sidecar_states),
                     ));
                 }
@@ -1627,7 +1640,10 @@ impl DeviceDaemon {
         }
         println!("System daemon listening on {:?}", this.endpoint);
 
-        let ctx = this.agent_context();
+        // The socket's context answers a carrier's links, with the peer
+        // listener's handler.
+        let mut ctx = this.agent_context();
+        ctx.link_handler = Some(this.build_peer_handler());
         // Still bound separately: these are used by the connection closure
         // itself rather than by request handling.
         let sessions = Arc::clone(&this.sessions);
@@ -1695,6 +1711,15 @@ impl DeviceDaemon {
                         dispatch::stream_entry(&sessions, &conn_session, &request)
                     {
                         return Ok(HandlerOutput::Single(*refusal));
+                    }
+                    // A link's bytes, from the carrier session that opened it.
+                    if let UserRequest::GatewayBytes { link, bytes } = request {
+                        let carrier = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
+                        let resp = match carrier {
+                            Some(carrier) => carrier_link::hand_in(&ctx.carrier_links, &carrier, &link, bytes).await,
+                            None => UserResponse::GatewayEnded,
+                        };
+                        return Ok(HandlerOutput::Single(resp));
                     }
                     // One relayed frame of a browser's sealed channel.
                     if let UserRequest::BrowserFrame { bytes, channel, user_id } = request {
@@ -1783,19 +1808,6 @@ impl DeviceDaemon {
         self.runtime.operational_did()
     }
 
-    /// Mint a **gateway bootstrap token** for `user_id`, exactly as sidecar spawn
-    /// does.
-    ///
-    /// The resulting token authenticates as `Principal::Gateway`: it may mint a
-    /// session for a third party and nothing else (mint-only). Intended for integration
-    /// tests that need to exercise the gateway credential without running a real
-    /// sidecar process.
-    /// The environment `kuserd` would hand `khttpd` at spawn, read from the
-    /// device configuration exactly as `supervise_khttpd` reads it.
-    ///
-    /// For integration tests that start the real `khttpd` binary themselves and
-    /// want to prove the stored configuration reaches its socket — the same
-    /// hand-over, not a test-only shortcut.
     /// The request-handling context: every shared handle a verb may need, bound
     /// once. Built for the IPC loop and for the peer path alike, so a verb that
     /// arrives over a relayed circuit is dispatched with the same state.
@@ -1831,11 +1843,19 @@ impl DeviceDaemon {
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
+            carrier_links: Arc::clone(&this.carrier_links),
+            link_handler: None,
             ceremonies: this.ceremonies.clone(),
             web_shell_setting: this.web_shell_setting.clone(),
         }
     }
 
+    /// The environment `kuserd` would hand `khttpd` at spawn, read from the
+    /// device configuration exactly as `supervise_khttpd` reads it.
+    ///
+    /// For integration tests that start the real `khttpd` binary themselves and
+    /// want to prove the stored configuration reaches its socket — the same
+    /// hand-over, not a test-only shortcut.
     pub async fn khttpd_spawn_env(&self) -> io::Result<Vec<(&'static str, String)>> {
         Ok(
             kotton_device::config::ops::web_shell(self.device_db.as_ref())
@@ -1844,12 +1864,34 @@ impl DeviceDaemon {
         )
     }
 
+    /// Mint a token for `user_id` as `khttpd`'s spawn does.
+    ///
+    /// It authenticates as `Principal::Gateway`, which is answered the verbs on
+    /// a gateway's list (`dispatch::GATEWAY_VERBS`) and refused every other. For
+    /// integration tests that exercise the browser gateway's credential without
+    /// running `khttpd`.
     pub fn mint_gateway_bootstrap_token(&self, user_id: &str) -> String {
         let token = uuid::Uuid::new_v4().to_string();
         // Process-scoped for the same reason a real sidecar's token is: this
         // stands in for one.
         sessions::insert_process_scoped(&self.sessions, token.clone(), user_id.to_string());
         self.gateway_tokens.write().unwrap().insert(token.clone());
+        token
+    }
+
+    /// Mint a token for `user_id` as `kquicd`'s spawn does.
+    ///
+    /// It authenticates as `Principal::Carrier`, which is answered the verbs on
+    /// a carrier's list (`dispatch::CARRIER_VERBS`): `Authenticate`,
+    /// `CallerInfo`, `GatewayOpen` and `GatewayBytes`, and refused every other. For integration tests that carry a peer's link as the
+    /// QUIC gateway does, or run `kquicd` against this daemon.
+    pub fn mint_carrier_token(&self, user_id: &str) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        sessions::insert_process_scoped(&self.sessions, token.clone(), user_id.to_string());
+        self.principal_sessions
+            .write()
+            .unwrap()
+            .insert(token.clone(), kotton_wire::ipc::Principal::Carrier);
         token
     }
 
@@ -3224,7 +3266,10 @@ async fn supervise_ksyncd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("ksyncd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
@@ -3259,6 +3304,8 @@ async fn supervise_ksyncd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("ksyncd", &sidecar_states, reason);
             return;
         }
@@ -3275,6 +3322,7 @@ async fn supervise_ksyncd(
 async fn supervise_kquicd(
     token: Arc<sidecar_token::SidecarToken>,
     endpoint: IpcEndpoint,
+    device_db: Arc<SqlitePool>,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
 ) {
     let kquicd_bin = sidecar_bin("kquicd");
@@ -3316,13 +3364,11 @@ async fn supervise_kquicd(
             entry.started_at = Some(now);
         }
 
+        let gateway = kotton_device::config::ops::quic_gateway(device_db.as_ref()).await;
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
-        let result = tokio::process::Command::new(&kquicd_bin)
-            .env("KQUICD_BOOTSTRAP_TOKEN", &bootstrap_token)
-            .env(ipc_var, &ipc_value)
-            .spawn();
+        let result = kquicd_command(&kquicd_bin, &bootstrap_token, ipc_var, &ipc_value, gateway.as_ref().ok()).spawn();
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.
         let result = match result {
@@ -3330,7 +3376,10 @@ async fn supervise_kquicd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("kquicd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
@@ -3365,12 +3414,41 @@ async fn supervise_kquicd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("kquicd", &sidecar_states, reason);
             return;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
     }
+}
+
+/// The command that starts `kquicd`: its token, the daemon's socket, and where it listens and
+/// whom it admits, read at this start and handed over here and from nowhere else. The three
+/// are removed from what it would inherit before `gateway`'s are set, so where the device
+/// configuration was not read it is handed no port and no bind, and does not start.
+fn kquicd_command(
+    bin: &std::path::Path,
+    bootstrap_token: &str,
+    ipc_var: &str,
+    ipc_value: &str,
+    gateway: Option<&kotton_device::config::ops::QuicGateway>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(bin);
+    command
+        .env("KQUICD_BOOTSTRAP_TOKEN", bootstrap_token)
+        .env(ipc_var, ipc_value)
+        .env_remove("KQUICD_PORT")
+        .env_remove("KQUICD_BIND")
+        .env_remove("KQUICD_ALLOW");
+    if let Some(g) = gateway {
+        command.env("KQUICD_PORT", g.port.to_string()).env("KQUICD_BIND", &g.bind);
+        if let Some(allow) = &g.allow {
+            command.env("KQUICD_ALLOW", allow);
+        }
+    }
+    command
 }
 
 /// Supervise the `khttpd` HTTP/WebSocket gateway sidecar.
@@ -3438,7 +3516,8 @@ pub(super) async fn ensure_khttpd(ctx: &AgentContext, for_user: Option<&str>) ->
     }
     let token = sidecar_token::SidecarToken::new(
         Arc::clone(&ctx.sessions),
-        Some(Arc::clone(&ctx.gateway_tokens)),
+        Arc::clone(&ctx.ipc_sessions),
+        Some(sidecar_token::Listed::Gateway(Arc::clone(&ctx.gateway_tokens))),
         user_id.clone(),
     );
     // khttpd is a gateway → its sessions are Remote.
@@ -3612,7 +3691,10 @@ async fn supervise_khttpd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("khttpd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
@@ -3648,6 +3730,8 @@ async fn supervise_khttpd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("khttpd", &sidecar_states, reason);
             release_khttpd(&sidecar_states);
             return;
@@ -4322,5 +4406,53 @@ mod runner_resolution {
             None,
         );
         assert_eq!(got, named);
+    }
+}
+
+#[cfg(test)]
+mod kquicd_spawn {
+    use super::kquicd_command;
+    use kotton_device::config::ops::QuicGateway;
+
+    /// What the command sets each of the gateway's three variables to: `None` where it is
+    /// removed from what the child inherits.
+    fn handed(command: &tokio::process::Command) -> Vec<(String, Option<String>)> {
+        let mut handed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("KQUICD_") && k != "KQUICD_BOOTSTRAP_TOKEN"))
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        handed.sort();
+        handed
+    }
+
+    /// **Where the gateway listens and whom it admits are handed at spawn and from nowhere
+    /// else.** With the device configuration read, the port and bind it holds are set and an
+    /// allow value it does not hold is removed; with none read, all three are removed from
+    /// what the child would inherit, so the gateway does not start.
+    #[test]
+    fn port_bind_and_allow_are_handed_at_spawn_and_from_nowhere_else() {
+        let unread = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", None);
+        assert_eq!(
+            handed(&unread),
+            [("KQUICD_ALLOW".into(), None), ("KQUICD_BIND".into(), None), ("KQUICD_PORT".into(), None)],
+            "with no configuration read, one of the three could be inherited"
+        );
+
+        let gateway = QuicGateway { enabled: true, port: 4433, bind: "loopback".into(), allow: None };
+        let read = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", Some(&gateway));
+        assert_eq!(
+            handed(&read),
+            [
+                ("KQUICD_ALLOW".into(), None),
+                ("KQUICD_BIND".into(), Some("loopback".into())),
+                ("KQUICD_PORT".into(), Some("4433".into())),
+            ]
+        );
+
+        let gateway = QuicGateway { allow: Some("10.0.0.0/8".into()), ..gateway };
+        let read = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", Some(&gateway));
+        assert!(handed(&read).contains(&("KQUICD_ALLOW".into(), Some("10.0.0.0/8".into()))));
     }
 }

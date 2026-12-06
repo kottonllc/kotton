@@ -12,17 +12,12 @@
 //! configuring the machine is not the fleet's authority.
 
 use crate::agent::handlers::UserResponse;
-use hex;
 use kotton_device::config::db as device_config_db;
 use kotton_peer::daemon::db as network_db;
-use kotton_session::service::tokens as sessions;
-use kotton_sys::secret::SecretsStore;
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, RwLock};
-use kotton_crypto::ed25519::VerifyingKey;
-use uuid::Uuid;
 
 /// `device_config` key holding this machine's human name.
 const DEVICE_NAME_KEY: &str = "device-name";
@@ -257,37 +252,6 @@ pub(crate) async fn quic_gateway_status(device_db: &Arc<SqlitePool>) -> io::Resu
     })
 }
 
-/// Return DID strings and raw Ed25519 public-key hex for every device paired
-/// to `user_id`.  Used by `kquicd` to build its mTLS allow-list.
-pub(crate) async fn get_authorized_clients(
-    db: &Arc<SqlitePool>,
-    user_id: String,
-) -> io::Result<UserResponse> {
-    // `list_paired_nodes`, not a hand-written SELECT: `paired_nodes` is peer's
-    // table, and peer exposes an accessor for it.
-    let nodes = network_db::list_paired_nodes(db, &user_id).await?;
-    let mut dids = Vec::with_capacity(nodes.len());
-    let mut pubkey_hexes = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        dids.push(node.device_did.to_string());
-        pubkey_hexes.push(hex::encode(node.public_key));
-    }
-    Ok(UserResponse::AuthorizedClients { dids, pubkey_hexes })
-}
-
-/// Return the 32-byte Ed25519 signing key seed for `user_id`.
-///
-/// `kquicd` uses these bytes to reconstruct `Ed25519DeviceCert` for the QUIC
-/// mTLS server configuration.  This handler is `Local`-tier; it is
-/// never reachable from a remote gateway connection.
-pub(crate) async fn get_device_cert(
-    user_id: &str,
-    secrets: &dyn SecretsStore,
-) -> io::Result<UserResponse> {
-    let signing_key_bytes = kotton_device::config::ops::device_signing_key(user_id, secrets)?;
-    Ok(UserResponse::DeviceCert { signing_key_bytes: kotton_wire::ipc::SecretBytes::new(signing_key_bytes) })
-}
-
 /// Enable or reconfigure `khttpd` (HTTP/WebSocket gateway sidecar).
 ///
 /// Fields set to `None` leave the stored value unchanged.
@@ -325,62 +289,6 @@ pub(crate) async fn web_shell_status(device_db: &Arc<SqlitePool>) -> io::Result<
         static_dir: w.static_dir,
         running: w.enabled,
     })
-}
-
-/// Exchange a gateway's evidence about a third party for a session minted **for
-/// that party**.
-///
-/// The gateway does not name the principal; it hands over what it received and
-/// kuserd decides. That inversion is the whole mechanism: a gateway that could
-/// name a principal could name any of them.
-///
-/// Only reachable from a connection whose principal is `Gateway` — enforced by
-/// the caller, which is also where the mint-only rule refuses everything else a bootstrap token
-/// might try.
-pub(crate) async fn mint_principal_session(
-    sessions: &sessions::SessionMap,
-    principal_sessions: &Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>>,
-    paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
-    user_id: String,
-    evidence: kotton_wire::ipc::PrincipalEvidence,
-) -> io::Result<UserResponse> {
-    use kotton_wire::ipc::{Principal, PrincipalEvidence};
-
-    let principal = match evidence {
-        // kquicd asserts that *this key* completed the handshake — kuserd did not
-        // observe it and cannot re-derive it (a named trust boundary).
-        // What kuserd can do is check the key against the authorised set and
-        // derive the DID itself, so the gateway never gets to name an identity its
-        // peer's certificate does not carry.
-        PrincipalEvidence::VerifiedPeerKey { pubkey_hex } => {
-            let Some(pubkey) = hex::decode(&pubkey_hex)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .and_then(|b| VerifyingKey::from_bytes(&b).ok())
-            else {
-                return Ok(UserResponse::NotAllowed);
-            };
-            if !paired_keys.read().unwrap().contains(&pubkey) {
-                tracing::warn!(
-                    %pubkey_hex,
-                    "MintPrincipalSession: gateway named a key that is not an authorised client"
-                );
-                return Ok(UserResponse::NotAllowed);
-            }
-            Principal::RemoteClient {
-                did: kotton_crypto::did::DidKeyMethod::from_public_key(&pubkey).to_string(),
-            }
-        }
-    };
-
-    let token = Uuid::new_v4().to_string();
-    sessions::insert(sessions, token.clone(), user_id.clone());
-    principal_sessions
-        .write()
-        .unwrap()
-        .insert(token.clone(), principal);
-
-    Ok(UserResponse::PrincipalSession { token: kotton_wire::ipc::SecretText::new(token) })
 }
 
 /// Return a snapshot of all sidecar processes managed by this kuserd instance.

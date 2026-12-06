@@ -62,6 +62,15 @@ fn main() {
 
     println!("cargo:rustc-env=KUSERD_BIN={}", kuserd.display());
 
+    // And `kquicd`, the QUIC gateway: `did_transport` runs it against the suite's
+    // daemon as a second door, and it fails the same way when it is absent.
+    #[cfg(windows)]
+    let kquicd = target_dir.join(&profile).join("kquicd.exe");
+    #[cfg(not(windows))]
+    let kquicd = target_dir.join(&profile).join("kquicd");
+
+    println!("cargo:rustc-env=KQUICD_BIN={}", kquicd.display());
+
     // And the `kotton` CLI itself, so a test can run a subcommand the way a
     // person does: as its own process, with its own connection, discovering the
     // daemon through the environment.

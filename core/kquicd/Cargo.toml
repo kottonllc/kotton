@@ -10,15 +10,9 @@ kotton-sys = { path = "../sys" }
 kotton-wire = { path = "../wire" }
 kotton-ipc = { path = "../ipc" }
 kotton-net = { path = "../net" }
-# The allowlist's element: a key that passed the Ed25519 rule.
-kotton-ed25519 = { path = "../ed25519" }
 kotton-common = { path = "../common" }
 
-ed25519-dalek = { workspace = true }
 quinn = "0.11"
-rustls = { version = "0.23", features = ["ring"] }
-serde_json = "1.0"
-hex = "0.4"
 tokio = { version = "1.41", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { workspace = true }
@@ -32,5 +26,6 @@ winresource = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
-# The keys the rule refuses, which the allowlist's tests hold the fetch to.
-kotton-ed25519 = { path = "../ed25519", features = ["test-utils"] }
+# The tests dial the gateway as a peer does, and count what its TLS hands them.
+rustls = { version = "0.23", features = ["ring"] }
+tempfile = "3.8"

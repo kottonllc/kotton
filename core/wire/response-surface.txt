@@ -58,9 +58,6 @@ AppVerifyResult
     stored_hash: String
     computed_hash: String
     matches: bool
-AuthorizedClients
-    dids: Vec<String>
-    pubkey_hexes: Vec<String>
 BrowserDeviceRevoked
     channels_closed: u32
 BrowserDevices
@@ -109,8 +106,6 @@ Deliveries
     items: Vec<crate::ipc::PendingDelivery>
 DeviceBound
     backend: String
-DeviceCert
-    signing_key_bytes: crate::ipc::SecretBytes
 DeviceNameInfo
     name: String
 DoorsHeld
@@ -162,6 +157,12 @@ FrameCarried
     room: u32
 FrostSignReply
     payload: String
+GatewayBytes
+    #[serde(with = "crate::base64_bytes")]
+    bytes: Vec<u8>
+GatewayEnded
+GatewayOpened
+    link: String
 GrantImported
     envelope_id: String
 GrantRevoked
@@ -344,8 +345,6 @@ PairingComplete
     not_handed: Vec<crate::note::RowNote>
 Pins
     pins: crate::ipc::PinReadout
-PrincipalSession
-    token: crate::ipc::SecretText
 QuicGatewayStatusResult
     enabled: bool
     port: u16

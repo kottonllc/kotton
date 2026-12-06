@@ -260,17 +260,38 @@ fn the_one_close() -> Ended {
 /// the stream's reading ends in the connection lost under the one close, the application
 /// close with code 0 and no reason, and not in the stream finished or reset; and no byte
 /// follows the last handshake frame. Nothing of timing is asserted.
+///
+/// The gateway's door reads the same: `kquicd`, run against the suite's daemon on a carrier's
+/// token, carries each dial to the peer listener's door, and each refusal there is read as it
+/// is read at a listener of the device's own.
 #[tokio::test]
 async fn every_refusal_reads_the_same() {
     let door_key = SigningKey::generate(&mut OsRng);
     let (admitted, stranger) = (SigningKey::generate(&mut OsRng), SigningKey::generate(&mut OsRng));
     let listener = listening(&door_key, held(&[&admitted]));
-    let addr = listener.local_addr();
-    let door_pub = door_key.verifying_key().to_bytes();
+    reads_the_same(listener.local_addr(), door_key.verifying_key().to_bytes(), &admitted, &stranger).await;
 
+    let mut env = crate::common::TestEnv::spawn().await;
+    env.client.create_user("owner", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let door = kotton_peer::daemon::nodes::load_device_operational_key(&*env.secrets).expect("the device's key");
+    env.daemon
+        .insert_paired_node(
+            "owner",
+            kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap(),
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .await
+        .expect("the admitted key, paired");
+    let gateway = crate::common::a_gateway(&env).await;
+    reads_the_same(gateway.addr, door.verifying_key().to_bytes(), &admitted, &stranger).await;
+}
+
+/// Each refusal of [`every_refusal_reads_the_same`], at the door reached at `addr` that answers
+/// under `door_pub` and admits `admitted` and not `stranger`.
+async fn reads_the_same(addr: std::net::SocketAddr, door_pub: [u8; 32], admitted: &SigningKey, stranger: &SigningKey) {
     // The control: the held key is written the second message and the admitting frame.
     let (_e, _c, stream, record) = recorded(addr).await;
-    RelayedConnection::dial(stream, &admitted, &door_pub, &CircuitOffer::default())
+    RelayedConnection::dial(stream, admitted, &door_pub, &CircuitOffer::default())
         .await
         .expect("the held key is admitted");
     let admitting = frames(&record.lock().unwrap().read);
@@ -279,7 +300,7 @@ async fn every_refusal_reads_the_same() {
     // Another responder key: one frame read, nothing written.
     let other = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
     let (_e, conn, stream, record) = recorded(addr).await;
-    let dialled = RelayedConnection::dial(stream, &admitted, &other, &CircuitOffer::default()).await;
+    let dialled = RelayedConnection::dial(stream, admitted, &other, &CircuitOffer::default()).await;
     assert!(matches!(dialled, Err(DialEnded::Unanswered(_))), "{:?}", dialled.err());
     conn.closed().await;
     {
@@ -291,7 +312,7 @@ async fn every_refusal_reads_the_same() {
     // A version the listener does not speak: the opening, with its version byte changed, sent
     // on a recorded stream and read to its end.
     let (_, mut opening) = kotton_handshake::Initiator::open(
-        &kotton_crypto::x25519::ed25519_priv_to_x25519(&admitted),
+        &kotton_crypto::x25519::ed25519_priv_to_x25519(admitted),
         &kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&door_pub).unwrap()),
         None,
         None,
@@ -305,7 +326,7 @@ async fn every_refusal_reads_the_same() {
     // A key the listener does not hold, offering nothing: the second message and the ask,
     // the ask the admitting frame's length, then the close.
     let (_e, conn, stream, record) = recorded(addr).await;
-    let dialled = RelayedConnection::dial(stream, &stranger, &door_pub, &CircuitOffer::default()).await;
+    let dialled = RelayedConnection::dial(stream, stranger, &door_pub, &CircuitOffer::default()).await;
     match dialled {
         Err(DialEnded::Answered(kotton_sys::net::TransportError::NotAdmitted)) => {}
         other => panic!("a key not held, offering nothing: {:?}", other.err()),

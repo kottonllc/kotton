@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A schema kept from apps answers only the person's own terminal (#449).
 //!
-//! `secret` is refused to an app by the grant check, but the record verbs are open to the
-//! `Remote` tier and to a browser at `Paired`, and neither names an app. Naming none is what
-//! the terminal does; it is not evidence of being the terminal. So the door hands each record
-//! verb the origin `Authenticate` bound, and a kept schema is answered only at `Local`.
+//! `secret` is refused to an app by the grant check, but the record verbs are open to a
+//! browser at `Paired`, which names no app. Naming none is what the terminal does; it is not
+//! evidence of being the terminal. So the door hands each record verb the origin
+//! `Authenticate` bound, and a kept schema is answered only at `Local`. No session of origin
+//! `Remote` reaches a record verb's handler: a gateway and a carrier are each answered their
+//! own list.
 //!
 //! Each test boots a daemon holding alice and bob, and asks from a connection holding alice's
-//! session under one principal: a local operator (`Local`), a paired node `kquicd` minted a
-//! session for (`Remote`), and a browser admitted by ceremony (`Paired`).
+//! session under one principal: a local operator (`Local`), or a browser admitted by ceremony
+//! (`Paired`).
 
 use super::session_read_tests::alice_and_bob;
 use super::*;
@@ -28,10 +30,6 @@ fn connection(principal: Principal) -> Arc<Mutex<Option<ConnSessionData>>> {
         principal,
         browser_key: None,
     })))
-}
-
-fn remote() -> Principal {
-    Principal::RemoteClient { did: "did:key:z6MkpairedNodeOfAlice".to_string() }
 }
 
 fn paired() -> Principal {
@@ -111,14 +109,14 @@ fn shape(resp: &UserResponse) -> &'static str {
     }
 }
 
-/// **At `Remote` and at `Paired`, a record insert, query, delete and open on `secret` naming
-/// no app is refused; at `Local` each works.**
+/// **At `Paired`, a record insert, query, delete and open on `secret` naming no app is
+/// refused; at `Local` each works.**
 ///
 /// The record is put by the person at `Local` first, so the refused query and open are
 /// refusals of a row that is there, and the refused delete leaves it there. Then the person
 /// queries, opens and deletes it at `Local`.
 #[tokio::test]
-async fn a_kept_schema_answers_the_terminal_and_no_remote_or_paired_session() {
+async fn a_kept_schema_answers_the_terminal_and_no_paired_session() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = alice_and_bob(dir.path()).await;
     let ctx = daemon.agent_context();
@@ -129,7 +127,7 @@ async fn a_kept_schema_answers_the_terminal_and_no_remote_or_paired_session() {
         panic!("the person's insert at Local");
     };
 
-    for (tier, principal) in [("Remote", remote as fn() -> Principal), ("Paired", paired)] {
+    for (tier, principal) in [("Paired", paired as fn() -> Principal)] {
         assert_ne!(principal().trust_origin(), kotton_wire::ConnTrustOrigin::Local, "{tier}");
         refused_as_the_terminals(tier, "insert", &ask(&ctx, principal(), insert()).await);
         refused_as_the_terminals(tier, "query", &ask(&ctx, principal(), query()).await);
@@ -153,16 +151,16 @@ async fn a_kept_schema_answers_the_terminal_and_no_remote_or_paired_session() {
     assert!(matches!(gone, UserResponse::RecordDeleted), "the person's delete: {}", shape(&gone));
 }
 
-/// **The rule is the kept schema's, not the tier's**: at `Remote` and at `Paired` a record
-/// verb on a schema not kept from apps is answered as before.
+/// **The rule is the kept schema's, not the tier's**: at `Paired` a record verb on a schema
+/// not kept from apps is answered as before.
 #[tokio::test]
-async fn a_remote_or_paired_session_still_reaches_a_schema_not_kept() {
+async fn a_paired_session_still_reaches_a_schema_not_kept() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = alice_and_bob(dir.path()).await;
     let ctx = daemon.agent_context();
     sessions::insert(&ctx.sessions, ALICE_SESSION.to_string(), "alice".to_string());
 
-    for (tier, principal) in [("Remote", remote as fn() -> Principal), ("Paired", paired)] {
+    for (tier, principal) in [("Paired", paired as fn() -> Principal)] {
         let resp = ask(
             &ctx,
             principal(),
@@ -185,11 +183,11 @@ async fn a_remote_or_paired_session_still_reaches_a_schema_not_kept() {
 }
 
 /// **`access-log` answers the terminal alone, as `secret` does** (kotton #450): the person's
-/// insert at `Local` is kept, and at `Remote` an insert and a query of it naming no app are
+/// insert at `Local` is kept, and at `Paired` an insert and a query of it naming no app are
 /// refused as the terminal's, before any row is read. One assertion each: the door is the one
 /// `secret` passes through.
 #[tokio::test]
-async fn the_access_log_answers_the_terminal_and_no_remote_session() {
+async fn the_access_log_answers_the_terminal_and_no_paired_session() {
     const LOG: &str = kotton_common::namespace::NSID_ACCESS_LOG;
     const WHAT: &str = "access-log-what-7c2e";
     let dir = tempfile::tempdir().unwrap();
@@ -215,9 +213,9 @@ async fn the_access_log_answers_the_terminal_and_no_remote_session() {
     };
     let kept = ask(&ctx, Principal::LocalOperator, insert()).await;
     assert!(matches!(kept, UserResponse::RecordInserted { .. }), "the person's insert: {}", shape(&kept));
-    for (verb, resp) in [("insert", ask(&ctx, remote(), insert()).await), ("query", ask(&ctx, remote(), query()).await)] {
+    for (verb, resp) in [("insert", ask(&ctx, paired(), insert()).await), ("query", ask(&ctx, paired(), query()).await)] {
         let UserResponse::Error { message } = &resp else {
-            panic!("{verb} on {LOG} at Remote was answered: {}", shape(&resp));
+            panic!("{verb} on {LOG} at Paired was answered: {}", shape(&resp));
         };
         assert!(message.contains(LOG) && message.contains("the person's own terminal's"), "{verb}: {message}");
         assert!(!message.contains(WHAT), "{verb}: the refusal carries what the record says");
@@ -230,10 +228,10 @@ async fn the_access_log_answers_the_terminal_and_no_remote_session() {
 
 /// **`petname` answers the terminal alone, as `secret` does** (kotton #471): a grant prompt
 /// trusts what a petname says, so nothing but the person's own terminal writes one. The
-/// person's insert at `Local` is kept; at `Remote` and at `Paired` an insert and a query naming
-/// no app are refused as the terminal's, before any row is read or written.
+/// person's insert at `Local` is kept; at `Paired` an insert and a query naming no app are
+/// refused as the terminal's, before any row is read or written.
 #[tokio::test]
-async fn a_petname_answers_the_terminal_and_no_remote_or_paired_session() {
+async fn a_petname_answers_the_terminal_and_no_paired_session() {
     const PETNAME: &str = kotton_common::namespace::NSID_PETNAME;
     const NAME: &str = "petname-name-4b8d";
     let dir = tempfile::tempdir().unwrap();
@@ -259,7 +257,7 @@ async fn a_petname_answers_the_terminal_and_no_remote_or_paired_session() {
         root: Some(PERSONAL_ROOT.into()),
         app_id: None,
     };
-    for (tier, principal) in [("Remote", remote as fn() -> Principal), ("Paired", paired)] {
+    for (tier, principal) in [("Paired", paired as fn() -> Principal)] {
         for (verb, resp) in
             [("insert", ask(&ctx, principal(), insert()).await), ("query", ask(&ctx, principal(), query()).await)]
         {

@@ -37,7 +37,7 @@ use ed25519_dalek::SigningKey;
 use kotton_net::transport::quic::tls::Admission;
 use kotton_net::transport::relay_channel::NotStood;
 use kotton_net::transport::quic::QuicDoorListener;
-use kotton_net::transport::{Door, HeldKeys, RelayClient, RelayedInbound};
+use kotton_net::transport::{Door, HeldKeys, Openings, Place, RelayClient, RelayedConnection, RelayedInbound};
 use kotton_net::QuicTransport;
 use kotton_sys::net::{Address, Listener, Transport, TransportError};
 use kotton_net::rendezvous::AdmissionKey;
@@ -180,6 +180,11 @@ pub struct Reachability {
     /// ([`open_at`](Self::open_at)), so a device's stands and opens at a relay go to one address.
     /// In memory only, and emptied when the relay changes.
     stands_at: RwLock<Vec<StandsAt>>,
+
+    /// The places a link a carrier hands in is held in before it is admitted
+    /// ([`answer_link`](Self::answer_link)): of the peer listener's size, and kept for links
+    /// alone, so links and the listener's own connections hold no place of the other's.
+    link_openings: Openings,
 }
 
 /// One relay this device stands at: the address it keeps for it, the key on record for it, and
@@ -236,6 +241,7 @@ impl Reachability {
             admission: Admission::default(),
             relay_keys: crate::relay_keys::RelayKeyring::default(),
             stands_at: RwLock::new(Vec::new()),
+            link_openings: Openings::for_listener(),
         }
     }
 
@@ -481,6 +487,43 @@ impl Reachability {
         *self.peer_listen_addr.write().unwrap() = Some(listener.local_addr());
         tracing::info!(%bind, "QUIC peer listener bound");
         Ok(listener)
+    }
+
+    /// A place for one more link at the peer listener's door, or `None` where every place kept
+    /// for links is held: a link with no place is answered nothing.
+    pub fn link_place(&self) -> Option<Place> {
+        self.link_openings.admit()
+    }
+
+    /// Answer a link a carrier hands in, on `stream`, at the peer listener's door: the same keys,
+    /// the same admission, read at this link as at each of the listener's connections. `place`
+    /// is the link's place ([`link_place`](Self::link_place)); the first frame has
+    /// [`FIRST_FRAME_WAIT`](kotton_net::transport::relayed::FIRST_FRAME_WAIT) and the whole
+    /// handshake [`ADMIT_WAIT`](kotton_net::transport::relayed::ADMIT_WAIT), both from now.
+    /// Admitted, its requests are served by `handler` as the peer the handshake named, until the
+    /// stream ends; refused, expired or ended, the stream is dropped. Nothing is written down
+    /// either way: a link is bytes, and the carrier is no one.
+    pub async fn answer_link<S>(&self, stream: S, place: Place, handler: PeerHandler)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let Ok(door) = Door::new(
+            std::slice::from_ref(&self.signing_key),
+            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
+        ) else {
+            return;
+        };
+        let Ok(link) = RelayedConnection::accept(stream, &door, place).await else {
+            return;
+        };
+        let peer = link.peer().clone();
+        loop {
+            let (h, p) = (handler.clone(), peer.clone());
+            match link.serve_one_request(move |req| async move { h.serve(p, req).await }).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return,
+            }
+        }
     }
 
     /// Hold a reservation on the relay and serve the circuits that arrive on it
@@ -1966,5 +2009,79 @@ pub(crate) mod tests {
         }
         let none = NatNetworkConfig { relay_key: None, ..standing_at(A, &key_of(1), &[A, B]) };
         assert_eq!(held_relays(&none, 0)[0].1, KeyOnRecord::None);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// A handler that answers each request with its own bytes, as JSON.
+    fn echoing() -> PeerHandler {
+        crate::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+            |_, request| async move { request },
+            serde_json::Value::String,
+        )
+    }
+
+    /// **A link handed in is answered at the peer listener's door.** A key the door holds is
+    /// admitted on it and its request is served; a key the door does not hold, offering
+    /// nothing, is asked and refused, as at the listener.
+    #[tokio::test]
+    async fn a_link_handed_in_is_answered_at_the_peer_listeners_door() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        let device = Arc::new(Reachability::new(NatNetworkConfig::default(), SigningKey::generate(&mut rand::rngs::OsRng)));
+        let door = device.signing_key.verifying_key().to_bytes();
+        let admitted = SigningKey::generate(&mut rand::rngs::OsRng);
+        device
+            .paired_keys()
+            .write()
+            .unwrap()
+            .insert(VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
+
+        let (theirs, ours) = tokio::io::duplex(1 << 18);
+        let place = device.link_place().expect("a place");
+        let answering = tokio::spawn({
+            let device = Arc::clone(&device);
+            async move { device.answer_link(ours, place, echoing()).await }
+        });
+        let link = RelayedConnection::dial(theirs, &admitted, &door, &CircuitOffer::default())
+            .await
+            .map_err(DialEnded::into_error)
+            .expect("the held key is admitted on the link");
+        let answer = link.request(br#"{"asked":1}"#).await.expect("an answer");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap(), serde_json::json!({"asked": 1}));
+        drop(link);
+        tokio::time::timeout(Duration::from_secs(5), answering)
+            .await
+            .expect("the link's end ends its answering")
+            .unwrap();
+
+        let stranger = SigningKey::generate(&mut rand::rngs::OsRng);
+        let (theirs, ours) = tokio::io::duplex(1 << 18);
+        let place = device.link_place().expect("a place");
+        let answering = tokio::spawn({
+            let device = Arc::clone(&device);
+            async move { device.answer_link(ours, place, echoing()).await }
+        });
+        let refused = RelayedConnection::dial(theirs, &stranger, &door, &CircuitOffer::default()).await;
+        assert!(
+            matches!(refused, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+            "a key the door does not hold: {:?}",
+            refused.err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), answering).await.expect("refused, the answering ends").unwrap();
+    }
+
+    /// **The places kept for links are the listener's number, and a link past them has none.**
+    #[test]
+    fn the_places_kept_for_links_are_the_listeners_number() {
+        let device = Reachability::new(NatNetworkConfig::default(), SigningKey::generate(&mut rand::rngs::OsRng));
+        let held: Vec<_> = (0..kotton_net::transport::relayed::MAX_LISTENER_OPENING)
+            .map(|_| device.link_place().expect("a place"))
+            .collect();
+        assert!(device.link_place().is_none(), "a link past the bound was given a place");
+        drop(held);
+        assert!(device.link_place().is_some(), "a place given back is given again");
     }
 }

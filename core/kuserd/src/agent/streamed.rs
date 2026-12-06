@@ -19,13 +19,11 @@
 //! error frame and then the end. There is no reader-side timeout and no list of
 //! frames a client must recognise as last, because neither side has to guess.
 //!
-//! **One gate, before any verb's own work.** Every verb here once carried its
-//! own session check, and they were not the same rule — a gateway's
-//! `MintPrincipalSession` session satisfied them, so a `Remote` origin could
-//! reach `Local`-tier `DeviceAdd`. The rule now lives in
-//! [`dispatch::stream_entry`], the same functions `handle_request`
-//! reads (both end in one session guard, `dispatch::session_entry`), and it is
-//! read here once, before the verb's opening runs. The opening
+//! **One gate, before any verb's own work.** No verb here carries a session
+//! check of its own. The rule lives in [`dispatch::stream_entry`], the same
+//! functions `handle_request` reads (both end in one session guard,
+//! `dispatch::session_entry`), and it is read here once, before the verb's
+//! opening runs. The opening
 //! is a future that has not been polled when the gate reads the request, so a
 //! refused verb does nothing at all: no desk is registered, no relay is read,
 //! no ceremony reserves a code.
@@ -48,7 +46,7 @@
 //! A session-less verb (bootstrap) was passed no session and has none to
 //! outlive.
 
-use super::{browser_channel, dispatch, AgentContext, ConnSessionData};
+use super::{browser_channel, carrier_link, dispatch, AgentContext, ConnSessionData};
 use kotton_ipc::HandlerOutput;
 use kotton_wire::ipc::{UserRequest, UserResponse};
 use std::future::Future;
@@ -90,7 +88,7 @@ pub(super) async fn answer(
     vfs: VfsWatchSource<'_>,
 ) -> Option<io::Result<mpsc::Receiver<UserResponse>>> {
     use dispatch::Entry;
-    let opening = opening(ctx, request, vfs)?;
+    let opening = opening(ctx, request, conn_session, vfs)?;
     let (session, run) = match (dispatch::stream_entry(&ctx.sessions, conn_session, request), opening) {
         // Dropped unpolled: the verb's opening never ran.
         (Entry::Refused(refusal), _) => return Some(Ok(one_frame(*refusal))),
@@ -190,6 +188,7 @@ fn one_frame(frame: UserResponse) -> mpsc::Receiver<UserResponse> {
 fn opening<'a>(
     ctx: &'a AgentContext,
     request: &'a UserRequest,
+    conn_session: &'a ConnSession,
     vfs: VfsWatchSource<'a>,
 ) -> Option<Opening<'a>> {
     use kotton_device::users::residency::Residency;
@@ -397,6 +396,14 @@ fn opening<'a>(
         // carries frames no call is waiting on, and holds it for as long as
         // `khttpd` holds the browser's socket. When it ends, so does the
         // channel.
+        // A carrier's link to the peer listener's door (`carrier_link`), held
+        // under the carrier session the gate passed, the only one it is found
+        // under. Only a carrier's session is passed (`dispatch::list_refusal`).
+        UserRequest::GatewayOpen => Box::pin(async move {
+            let carrier = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
+            let Some(carrier) = carrier else { return Ok(mpsc::channel(1).1) };
+            carrier_link::open(&ctx.carrier_links, Arc::clone(ctx.runtime.reachability()), ctx.link_handler.clone(), carrier).await
+        }),
         UserRequest::BrowserOutbound { channel } => return Some(Opening::AsUser(Box::new(move |user_id| Box::pin(async move {
             let key = browser_channel::local_key(&user_id, Some(channel));
             let (tx, rx) = mpsc::channel::<UserResponse>(256);
@@ -478,10 +485,9 @@ mod tests {
         ]
     }
 
-    /// A gateway acting as itself: its token is mint-only, so the gate refuses
-    /// it every verb here but `BrowserOutbound`, which is on the mint-only list
-    /// and which the gate's session guard then refuses, for want of a live
-    /// session.
+    /// A gateway acting as itself: it is held to its list, so the gate refuses
+    /// it every verb here but `BrowserOutbound`, which is on its list and which
+    /// the gate's session guard then refuses, for want of a live session.
     fn a_gateway() -> ConnSessionData {
         let principal = Principal::Gateway;
         ConnSessionData {
@@ -495,7 +501,7 @@ mod tests {
     }
 
     /// What the door says to [`a_gateway`] for `request`: the gate's refusal.
-    /// `BrowserOutbound` is on the mint-only list, so the gate's next guard
+    /// `BrowserOutbound` is on a gateway's list, so the gate's next guard
     /// answers it, for want of a live session; the arm answers nothing of its own.
     fn refusal_to_a_gateway(request: &UserRequest) -> UserResponse {
         match request {
@@ -605,7 +611,7 @@ mod tests {
     /// **A refused streaming request is its refusal, and then the end (#120).**
     ///
     /// Each verb a client reads with `send_streaming` is sent over a real
-    /// socket by a mint-only gateway, which the gate refuses, and `recv`
+    /// socket by a gateway held to its list, which the gate refuses, and `recv`
     /// returns the refusal and then `None`. Before this, the refusal was a
     /// `Single` and the door waited on the connection for a next request: the
     /// client had the refusal and no end.
@@ -631,7 +637,7 @@ mod tests {
     /// makes a refused verb do nothing. The compiler does not hold it: an arm
     /// whose argument expressions did the verb's work would build, and its
     /// stream would still end after the refusal, so the test above would stay
-    /// green. This holds it. Each verb is refused for a mint-only gateway, as
+    /// green. This holds it. Each verb is refused for a gateway held to its list, as
     /// above, and the two tables a verb that ran would have written are empty
     /// after it: the open web-shell desks, and the ceremonies waiting on a
     /// confirmation.
@@ -822,6 +828,48 @@ mod tests {
         let invite = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
         let passed = dispatch::stream_entry(&ctx.sessions, &Mutex::new(None), &invite);
         assert!(matches!(passed, dispatch::Entry::Sessionless), "a session-less verb hands nothing on");
+    }
+
+    /// **The trust floor refuses a streamed verb above the connection's origin.** A browser's
+    /// session is `Paired`, and `DeviceAdd` is `Local`: its streamed entry is `NotAllowed`,
+    /// whatever the session. The control: the same live session at `Local` is passed with its
+    /// user handed on.
+    #[tokio::test]
+    async fn the_trust_floor_refuses_a_streamed_verb_above_the_origin() {
+        let dir = a_dir();
+        let daemon = a_daemon(dir.path()).await;
+        let ctx = daemon.agent_context();
+        sessions::insert(&ctx.sessions, "alice-session".to_string(), "alice".to_string());
+        let session = |principal: Principal| -> Mutex<Option<ConnSessionData>> {
+            Mutex::new(Some(ConnSessionData {
+                origin: principal.trust_origin(),
+                token: "alice-session".to_string(),
+                scope: None,
+                cek_available: true,
+                principal,
+                browser_key: None,
+            }))
+        };
+        let add = UserRequest::DeviceAdd {
+            user_id: "alice".into(),
+            as_name: None,
+            ttl_seconds: 60,
+            port: 0,
+            posture: Default::default(),
+        };
+        let browser = Principal::Browser { credential_id: "b".into() };
+        assert_eq!(browser.trust_origin(), kotton_wire::ConnTrustOrigin::Paired);
+        let refused = dispatch::stream_entry(&ctx.sessions, &session(browser), &add);
+        assert!(
+            matches!(refused, dispatch::Entry::Refused(r) if matches!(*r, UserResponse::NotAllowed)),
+            "a browser's DeviceAdd was not refused at the floor"
+        );
+        let local = Principal::LocalOperator;
+        assert_eq!(local.trust_origin(), kotton_wire::ConnTrustOrigin::Local);
+        match dispatch::stream_entry(&ctx.sessions, &session(local), &add) {
+            dispatch::Entry::Session(user) => assert_eq!(user.as_str(), "alice"),
+            _ => panic!("the control: a Local session's DeviceAdd was not passed"),
+        }
     }
 
     /// Alice's connection, holding her live session: the token the gate reads.
@@ -1170,6 +1218,55 @@ mod tests {
                 .expect("the door watches every stream");
             assert_eq!(ended, Ended::ByTheClient, "{verb}: the verb ended its own stream, after {carried:?}");
         }
+        door.abort();
+    }
+
+    fn a_carrier() -> ConnSessionData {
+        let principal = Principal::Carrier;
+        ConnSessionData {
+            origin: principal.trust_origin(),
+            token: "carrier-session".to_string(),
+            scope: None,
+            cek_available: false,
+            principal,
+            browser_key: None,
+        }
+    }
+
+    /// **A carrier's link ends when its client closes, with nothing passing.** A carrier's
+    /// session opens a link at a real door and is named it; its client then closes with no
+    /// byte passing, and within five seconds the link is gone from the registry, and its
+    /// bytes are answered `GatewayEnded`.
+    #[tokio::test]
+    async fn a_quiet_link_ends_when_its_carriers_client_closes() {
+        let dir = a_dir();
+        let daemon = Arc::new(a_daemon(dir.path()).await);
+        let mut ctx = daemon.agent_context();
+        ctx.link_handler = Some(daemon.build_peer_handler());
+        sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
+        let links = Arc::clone(&ctx.carrier_links);
+        let endpoint = an_endpoint(dir.path(), "door.sock");
+        let door = tokio::spawn(a_door(ctx, endpoint.clone(), || Some(a_carrier())));
+
+        let mut rx = a_client(&endpoint).await.send_streaming(&UserRequest::GatewayOpen).await.expect("sent");
+        let opened = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a first frame");
+        let Some(UserResponse::GatewayOpened { link }) = opened else {
+            panic!("the link was not opened: {opened:?}");
+        };
+        assert!(links.lock().unwrap().contains_key(&link), "the opened link is not registered");
+
+        drop(rx);
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while links.lock().unwrap().contains_key(&link) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the carrier's client closed, and the link stayed open");
+        assert!(matches!(
+            carrier_link::hand_in(&links, "carrier-session", &link, vec![1]).await,
+            UserResponse::GatewayEnded
+        ));
         door.abort();
     }
 

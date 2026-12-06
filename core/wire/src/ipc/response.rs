@@ -374,11 +374,6 @@ pub enum UserResponse {
         conflicts: Vec<(String, Vec<String>)>,
     },
 
-    /// A session minted for a third party (RFC-0043). The gateway authenticates
-    /// with this token when acting for that principal, and never with its own.
-    PrincipalSession {
-        token: crate::ipc::SecretText,
-    },
     /// Answer to `WebShellPair`: the desk is open and waiting for a browser
     /// (RFC-0078). The first frame of that stream, so the operator's screen can say "ready" and a
     /// caller knows the desk is registered before a browser could reach it.
@@ -401,6 +396,22 @@ pub enum UserResponse {
         #[serde(with = "crate::base64_bytes")]
         bytes: Vec<u8>,
     },
+    /// Answer to `GatewayOpen`, its stream's first frame: the link is opened, and is named by
+    /// `link`, 16 bytes from the daemon's random source in hex, made for this link alone and
+    /// written to no line.
+    GatewayOpened {
+        link: String,
+    },
+    /// A frame of a link's stream after the first (see `GatewayOpen`): bytes the daemon wrote
+    /// to the link, to be written to its QUIC stream as they come.
+    GatewayBytes {
+        /// The bytes, base64 on the wire.
+        #[serde(with = "crate::base64_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Answer to `GatewayBytes` for a link that has ended or was never opened, the same for
+    /// both.
+    GatewayEnded,
 
     // -- Sealed replication (RFC-0041) -----------------------------------------
     /// Answer to `ReadSealed`: an object as it rests, tagged with the key domain
@@ -919,20 +930,6 @@ pub enum UserResponse {
         allow: Option<String>,
         /// Whether `kquicd` is expected to be running based on the enabled flag.
         running: bool,
-    },
-    /// List of authorised-client public keys (hex) for a node. Answer to
-    /// `GetAuthorizedClients`.
-    AuthorizedClients {
-        /// Paired DID strings (for logging / display).
-        dids: Vec<String>,
-        /// Raw 32-byte Ed25519 public key bytes, hex-encoded, one per DID.
-        pubkey_hexes: Vec<String>,
-    },
-    /// Ed25519 signing key material for `kquicd`'s QUIC mTLS listener.
-    /// Answer to `GetDeviceCert`. `Local`-tier.
-    DeviceCert {
-        /// Raw 32-byte Ed25519 signing key bytes (little-endian scalar).
-        signing_key_bytes: crate::ipc::SecretBytes,
     },
 
     /// This daemon's stable device DID and ephemeral signing public key.
@@ -1594,8 +1591,9 @@ variant_names!(UserResponse {
     CallerInfoResponse, SessionLocked, CustodyLocked, NotInScope, NotAllowed, UnlockOk,
     UnlockFailed, UnlockRateLimited, UnlockMethods, UnlockState, DeviceBound, ContactAdded,
     ContactPaired, ContactListing, LockPolicy, LockPolicySet, MnemonicConfirmed, RecoveryStatus,
-    KeyHealthInfo, FileData, FileList, ModelInstalled, ModelList, ConflictList, PrincipalSession,
-    WebShellPairReady, BrowserDevices, BrowserDeviceRevoked, BrowserFrame, SealedObject,
+    KeyHealthInfo, FileData, FileList, ModelInstalled, ModelList, ConflictList,
+    WebShellPairReady, BrowserDevices, BrowserDeviceRevoked, BrowserFrame, GatewayOpened, GatewayBytes,
+    GatewayEnded, SealedObject,
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
     OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
@@ -1605,8 +1603,8 @@ variant_names!(UserResponse {
     PairShowCode, PairAwaitingPeer, PairTransferring, PairFailed, PairConfirmAck, DeviceNameInfo,
     SyncStarted, SyncOutcomeMsg, SyncJobFailed, SyncJobTimeout, SyncConfigured, SyncRuleList,
     SyncRuleRemoved, Mounted, MountList, MountEvicted, SessionList, SessionEnded, RendezvousSet,
-    RendezvousStatus, LocalDoorResult, QuicGatewayStatusResult, AuthorizedClients,
-    DeviceCert, NodeIdentity, WebShellStatusResult, ConfigStatus, RecordInserted, RecordQueryResult,
+    RendezvousStatus, LocalDoorResult, QuicGatewayStatusResult,
+    NodeIdentity, WebShellStatusResult, ConfigStatus, RecordInserted, RecordQueryResult,
     RecordDeleted, RecordOpenResult, RecordOpenNotFound, Imported, SchemaList, SchemaRegistered,
     SchemaGetResult, SchemaNotFound, SchemaGrantListResult, SchemaGrantUpdated, SchemaGrantRevoked,
     SchemaQuotaUpdated, HandlerRegistered, HandlerUnregistered, HandlerInfo, HandlerNotFound,
@@ -1816,11 +1814,11 @@ mod secret_debug_tests {
     //! **No secret an answer hands back prints through `Debug`**: the
     //! recovery phrase `AddRecoveryPhrase` returns, the FROST key shares and
     //! signature share the org ceremony returns, every session token and the
-    //! ceremony token are `SecretText`, and the device's signing seed is
-    //! `SecretBytes` — what it was on the wire, `<redacted>` in a `{:?}`.
+    //! ceremony token are `SecretText` — what it was on the wire, `<redacted>` in
+    //! a `{:?}`.
 
     use super::UserResponse;
-    use crate::ipc::{SecretBytes, SecretText};
+    use crate::ipc::SecretText;
     use crate::peer::PairedNode;
     use crate::did::Did;
 
@@ -1876,7 +1874,6 @@ mod secret_debug_tests {
             &[token],
         );
         hides(&UserResponse::UnlockOk { session_token: t(), repaired: None }, &[token]);
-        hides(&UserResponse::PrincipalSession { token: t() }, &[token]);
         hides(&UserResponse::PairShowCode { token: t(), sas: 123_456, peer_label: None }, &[token]);
         let node = PairedNode {
             id: "laptop".into(),
@@ -1888,20 +1885,6 @@ mod secret_debug_tests {
             posture: None,
         };
         hides(&UserResponse::PairingComplete { node, session_token: Some(t()), relay_offer: None, not_handed: vec![] }, &[token]);
-    }
-
-    /// The seed `GetDeviceCert` returns prints `<redacted>`, and crosses as the
-    /// JSON array of bytes it was.
-    #[test]
-    fn a_device_signing_seed_is_redacted_in_debug_and_plain_on_the_wire() {
-        let seed: Vec<u8> = (0xa0..0xc0).collect();
-        let cert = UserResponse::DeviceCert { signing_key_bytes: SecretBytes::new(seed.clone()) };
-        let printed = format!("{cert:?}");
-        assert!(!printed.contains("160") && printed.contains("<redacted>"), "{printed}");
-        let wire = serde_json::to_value(&cert).unwrap();
-        assert_eq!(wire["DeviceCert"]["signing_key_bytes"], serde_json::json!(seed));
-        let back: UserResponse = serde_json::from_value(wire).unwrap();
-        assert!(matches!(back, UserResponse::DeviceCert { ref signing_key_bytes } if signing_key_bytes.expose() == seed));
     }
 }
 

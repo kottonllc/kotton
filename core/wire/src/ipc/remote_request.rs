@@ -5,25 +5,24 @@
 //! [`UserRequest::required_trust`]. Do not edit: change the trust match, then
 //! regenerate. `remote-request-check` in `just lint` holds the two together.
 //!
-//! `khttpd` and `kquicd` decode network bytes into this type rather than into
-//! `UserRequest`, so a `Local`-tier operation is not something a browser or a
-//! peer can name. It used to be something they could name and be refused.
+//! `khttpd` decodes what it is handed into this type rather than into
+//! `UserRequest`, so a `Local`-tier operation is not something a browser can
+//! name.
 //!
 //! ## Authentication — who may speak on these channels
 //!
-//! Two channels share this vocabulary and authenticate differently, so each
-//! says how:
+//! Two gateways carry to the user channel, and neither speaks for anyone:
 //!
-//! - **browser → `khttpd`**: a session cookie, issued after `POST /auth`
-//!   validated it, and marked
-//!   `HttpOnly; Secure; SameSite=Strict`.
-//! - **peer → `kquicd`**: QUIC mTLS. The peer's certificate is the identity;
-//!   there is no separate token.
+//! - **`khttpd`** carries a browser's sealed frames (`BrowserFrame`,
+//!   `BrowserOutbound`). The channel's keys are the browser's and the
+//!   daemon's, and a browser's session is made by the daemon when the
+//!   channel's ceremony establishes.
+//! - **`kquicd`** carries a peer's handshake and channel (`GatewayOpen`,
+//!   `GatewayBytes`). The handshake is answered by the daemon at the peer
+//!   listener's door, which reads who the peer is from it.
 //!
-//! Both gateways then authenticate to `kuserd` on the caller's behalf, which
-//! makes them deputies. `MintPrincipalSession` is what keeps them *disarmed*
-//! ones: a gateway's own bootstrap token may mint a session for a third party
-//! it has evidence about, and do nothing else.
+//! Each authenticates to `kuserd` with the token the daemon minted for that
+//! start of it, and is answered the verbs of its own list and no other.
 
 #![allow(unused_imports)]
 
@@ -92,10 +91,13 @@ pub enum RemoteRequest {
         user_id: String,
         payload: String,
     },
-    GetActiveSession,
-    GetAuthorizedClients {
-        user_id: String,
+    GatewayBytes {
+        link: String,
+        #[serde(with = "crate::base64_bytes")]
+        bytes: Vec<u8>,
     },
+    GatewayOpen,
+    GetActiveSession,
     GetHandlerFor {
         nsid: String,
     },
@@ -194,10 +196,6 @@ pub enum RemoteRequest {
         recipient_did: String,
         body: String,
         thread_id: Option<String>,
-    },
-    MintPrincipalSession {
-        user_id: String,
-        evidence: PrincipalEvidence,
     },
     MountEvict {
         user_id: String,
@@ -559,8 +557,9 @@ impl From<RemoteRequest> for UserRequest {
             RemoteRequest::DaemonStatus => UserRequest::DaemonStatus,
             RemoteRequest::DeleteFile { user_id, path } => UserRequest::DeleteFile { user_id, path },
             RemoteRequest::FrostSignRound { user_id, payload } => UserRequest::FrostSignRound { user_id, payload },
+            RemoteRequest::GatewayBytes { link, bytes } => UserRequest::GatewayBytes { link, bytes },
+            RemoteRequest::GatewayOpen => UserRequest::GatewayOpen,
             RemoteRequest::GetActiveSession => UserRequest::GetActiveSession,
-            RemoteRequest::GetAuthorizedClients { user_id } => UserRequest::GetAuthorizedClients { user_id },
             RemoteRequest::GetHandlerFor { nsid } => UserRequest::GetHandlerFor { nsid },
             RemoteRequest::GetKeyHealth { user_id } => UserRequest::GetKeyHealth { user_id },
             RemoteRequest::GetLockPolicy { user_id } => UserRequest::GetLockPolicy { user_id },
@@ -587,7 +586,6 @@ impl From<RemoteRequest> for UserRequest {
             RemoteRequest::MessageDeliveries { user_id, peer_did } => UserRequest::MessageDeliveries { user_id, peer_did },
             RemoteRequest::MessagePollInbox { user_id } => UserRequest::MessagePollInbox { user_id },
             RemoteRequest::MessageSend { user_id, recipient_did, body, thread_id } => UserRequest::MessageSend { user_id, recipient_did, body, thread_id },
-            RemoteRequest::MintPrincipalSession { user_id, evidence } => UserRequest::MintPrincipalSession { user_id, evidence },
             RemoteRequest::MountEvict { user_id, node_id, local_path } => UserRequest::MountEvict { user_id, node_id, local_path },
             RemoteRequest::MountList { user_id } => UserRequest::MountList { user_id },
             RemoteRequest::MountPath { user_id, node_id, remote_path, local_path, cache_budget_bytes, pins } => UserRequest::MountPath { user_id, node_id, remote_path, local_path, cache_budget_bytes, pins },

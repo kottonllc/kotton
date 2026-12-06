@@ -63,7 +63,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "CallerInfo",
             "GetActiveSession",
             "LockSession",
-            "MintPrincipalSession",
             "SessionList",
             "SessionEnd",
             "SetLockPolicy",
@@ -190,14 +189,12 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "ConfigStatus",
             "QuicGatewaySet",
             "QuicGatewayStatus",
-            "GetAuthorizedClients",
             // Whether this machine runs a model is the machine's configuration,
             // like a gateway's (RFC-0085).
             "InferenceSet",
             // Whether this machine listens on the network it is on is the
             // machine's configuration too.
             "LocalDoor",
-            "GetDeviceCert",
             "WebShellSet",
             "WebShellStatus",
             // The browser is paired like a device (DEC-0053): the door and the
@@ -215,6 +212,9 @@ const DOMAINS: &[(&str, &[&str])] = &[
             // the gateway carries what the node hands it, sealed to the
             // browser's key, for as long as it holds the socket.
             "BrowserOutbound",
+            // A carrier's link to the peer listener's door: bytes, both ways.
+            "GatewayOpen",
+            "GatewayBytes",
         ],
     ),
     ("net", &["NetworkStatus", "ReachStatus"]),

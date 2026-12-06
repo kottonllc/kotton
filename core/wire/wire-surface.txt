@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 202
+# variants: 201
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -156,15 +156,16 @@ ExtensionRemove
 FrostSignRound
     user_id: String
     payload: String
+GatewayBytes
+    link: String
+    #[serde(with = "crate::base64_bytes")]
+    bytes: Vec<u8>
 GatewayEnroll
     user_id: String
     code: crate::ipc::SecretText
     ttl_seconds: u64
+GatewayOpen
 GetActiveSession
-GetAuthorizedClients
-    user_id: String
-GetDeviceCert
-    user_id: String
 GetHandlerFor
     nsid: String
 GetKeyHealth
@@ -277,9 +278,6 @@ MessageSend
     thread_id: Option<String>
 MessageUnreadCount
     user_id: String
-MintPrincipalSession
-    user_id: String
-    evidence: PrincipalEvidence
 ModelAdd
     user_id: String
     manifest: kotton_schemas::ModelManifest

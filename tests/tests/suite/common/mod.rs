@@ -324,13 +324,23 @@ pub struct TestEnv {
     /// Base directory for the daemon's storage.
     /// Use this to write raw fixture files into user storage.
     pub base_dir: std::path::PathBuf,
-    /// A **gateway bootstrap token** for user `"owner"` (RFC-0043).
+    /// A **gateway bootstrap token** for user `"owner"` (RFC-0043), as `khttpd`
+    /// is handed at its start.
     ///
     /// Minted at spawn, before the daemon moves into its task. Authenticating
-    /// with it yields `Principal::Gateway`: it may mint a session for a third
-    /// party and nothing else (P1). Lets tests exercise the gateway credential
-    /// without running a real sidecar process.
+    /// with it yields `Principal::Gateway`, answered the verbs on a gateway's list
+    /// and refused every other. Lets tests exercise the browser gateway's
+    /// credential without running a real sidecar process.
     pub gateway_token: String,
+    /// A **carrier's token** for user `"owner"`, as `kquicd` is handed at its
+    /// start.
+    ///
+    /// Minted at spawn beside [`Self::gateway_token`]. Authenticating with it
+    /// yields `Principal::Carrier`, answered `Authenticate`, `CallerInfo`,
+    /// `GatewayOpen` and `GatewayBytes` and refused every other verb. Lets tests
+    /// carry a peer's link as the QUIC gateway does, or run `kquicd` against
+    /// this daemon.
+    pub carrier_token: String,
     /// The daemon's runtime, for reaching state the IPC surface deliberately
     /// does not expose — notably store-addressed access (RFC-0058).
     pub runtime: std::sync::Arc<kotton_device::DeviceRuntime>,
@@ -544,6 +554,7 @@ impl TestEnv {
         let daemon: Arc<DeviceDaemon> = ready_rx.await.expect("daemon constructed");
 
         let gateway_token = daemon.mint_gateway_bootstrap_token("owner");
+        let carrier_token = daemon.mint_carrier_token("owner");
         let runtime = daemon.runtime();
         let users = daemon.users();
 
@@ -572,6 +583,7 @@ impl TestEnv {
             secrets,
             base_dir: base.path().to_owned(),
             gateway_token,
+            carrier_token,
             runtime,
             users,
             daemon,
@@ -1367,6 +1379,56 @@ pub fn mock_runner_bin() -> &'static str {
 /// The same, for `kuserd`, which `two_node_transfer` spawns.
 pub fn kuserd_bin() -> &'static str {
     bins::require(bins::Bin::Kuserd).to_str().expect("build.rs emits a UTF-8 path")
+}
+
+/// The same, for `kquicd`, which [`a_gateway`] runs.
+pub fn kquicd_bin() -> &'static str {
+    bins::require(bins::Bin::Kquicd).to_str().expect("build.rs emits a UTF-8 path")
+}
+
+/// The real QUIC gateway, running against `env`'s daemon on its carrier's token, as the
+/// daemon's supervisor starts it: where it listens is handed in its environment, beside the
+/// daemon's socket. Ends when dropped.
+pub struct Gateway {
+    /// Where it listens, at loopback.
+    pub addr: std::net::SocketAddr,
+    _child: tokio::process::Child,
+}
+
+/// Start [`Gateway`] for `env`, and wait for the line that says where it listens.
+pub async fn a_gateway(env: &TestEnv) -> Gateway {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut command = tokio::process::Command::new(kquicd_bin());
+    command
+        .env("KQUICD_BOOTSTRAP_TOKEN", &env.carrier_token)
+        .env("KQUICD_PORT", "0")
+        .env("KQUICD_BIND", "loopback")
+        .env_remove("KQUICD_ALLOW")
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match &env.endpoint {
+        #[cfg(unix)]
+        IpcEndpoint::UnixSocket(path) => command.env("KUSERD_IPC_SOCKET", path),
+        #[cfg(windows)]
+        IpcEndpoint::NamedPipe(name) => command.env("KUSERD_IPC_NAME", name),
+    };
+    let mut child = command.spawn().expect("kquicd starts");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
+    let addr = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = lines.next_line().await.expect("kquicd's output") {
+            if let Some(at) = line.split("local_addr=").nth(1) {
+                let at = at.split_whitespace().next().expect("an address");
+                return at.parse::<std::net::SocketAddr>().expect("a socket address");
+            }
+        }
+        panic!("kquicd ended before it listened");
+    })
+    .await
+    .expect("kquicd said where it listens");
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    Gateway { addr, _child: child }
 }
 
 #[cfg(test)]

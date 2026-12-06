@@ -250,21 +250,20 @@ fn render(license: &str, variants: &[&crate::wire_check::Variant]) -> String {
     o.push_str(
         "//! regenerate. `remote-request-check` in `just lint` holds the two together.\n//!\n",
     );
-    o.push_str("//! `khttpd` and `kquicd` decode network bytes into this type rather than into\n");
-    o.push_str("//! `UserRequest`, so a `Local`-tier operation is not something a browser or a\n");
-    o.push_str("//! peer can name. It used to be something they could name and be refused.\n//!\n");
+    o.push_str("//! `khttpd` decodes what it is handed into this type rather than into\n");
+    o.push_str("//! `UserRequest`, so a `Local`-tier operation is not something a browser can\n");
+    o.push_str("//! name.\n//!\n");
     o.push_str("//! ## Authentication — who may speak on these channels\n//!\n");
-    o.push_str("//! Two channels share this vocabulary and authenticate differently, so each\n");
-    o.push_str("//! says how:\n//!\n");
-    o.push_str("//! - **browser → `khttpd`**: a session cookie, issued after `POST /auth`\n");
-    o.push_str("//!   validated it, and marked\n");
-    o.push_str("//!   `HttpOnly; Secure; SameSite=Strict`.\n");
-    o.push_str("//! - **peer → `kquicd`**: QUIC mTLS. The peer's certificate is the identity;\n");
-    o.push_str("//!   there is no separate token.\n//!\n");
-    o.push_str("//! Both gateways then authenticate to `kuserd` on the caller's behalf, which\n");
-    o.push_str("//! makes them deputies. `MintPrincipalSession` is what keeps them *disarmed*\n");
-    o.push_str("//! ones: a gateway's own bootstrap token may mint a session for a third party\n");
-    o.push_str("//! it has evidence about, and do nothing else.\n\n");
+    o.push_str("//! Two gateways carry to the user channel, and neither speaks for anyone:\n//!\n");
+    o.push_str("//! - **`khttpd`** carries a browser's sealed frames (`BrowserFrame`,\n");
+    o.push_str("//!   `BrowserOutbound`). The channel's keys are the browser's and the\n");
+    o.push_str("//!   daemon's, and a browser's session is made by the daemon when the\n");
+    o.push_str("//!   channel's ceremony establishes.\n");
+    o.push_str("//! - **`kquicd`** carries a peer's handshake and channel (`GatewayOpen`,\n");
+    o.push_str("//!   `GatewayBytes`). The handshake is answered by the daemon at the peer\n");
+    o.push_str("//!   listener's door, which reads who the peer is from it.\n//!\n");
+    o.push_str("//! Each authenticates to `kuserd` with the token the daemon minted for that\n");
+    o.push_str("//! start of it, and is answered the verbs of its own list and no other.\n\n");
     // A glob over the module the variants are copied from, rather than a hand-kept
     // list: a new variant naming a new type would otherwise fail to compile here
     // and the generator would need editing for a change that is purely mechanical.

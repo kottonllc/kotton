@@ -549,15 +549,6 @@ pub async fn revoke_browser_device(
 }
 
 
-/// This machine's signing key bytes for `user_id`, as presented in its device cert.
-pub fn device_signing_key(
-    user_id: &str,
-    secrets: &dyn kotton_sys::secret::SecretsStore,
-) -> io::Result<Vec<u8>> {
-    let signing_key = kotton_peer::daemon::nodes::load_signing_key(user_id, secrets)?;
-    Ok(signing_key.to_bytes().to_vec())
-}
-
 /// This device's human name — the label it announces to peers when pairing.
 ///
 /// Returns the stored value, else the OS hostname, which is persisted on first read

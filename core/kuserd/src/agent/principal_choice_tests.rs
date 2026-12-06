@@ -103,6 +103,38 @@ async fn web_shell_set_from_bobs_session_acts_for_bob_and_a_second_users_is_refu
     );
 }
 
+/// **A supervisor that gives up leaves no token behind.** No `khttpd` sits
+/// beside a unit test's binary, so each spawn fails; the token minted for a
+/// start lives through the backoff before the next, and once the supervisor
+/// gives up, about three seconds in, the last one is ended with no start to
+/// follow it.
+#[tokio::test]
+async fn a_supervisor_that_gives_up_leaves_no_token_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = alice_and_bob(dir.path()).await;
+    let ctx = daemon.agent_context();
+    sessions::insert(&ctx.sessions, BOB_SESSION.to_string(), "bob".to_string());
+    let resp = from(&ctx, BOB_SESSION, switch_the_web_shell_on(None)).await;
+    assert!(matches!(resp, UserResponse::Ok), "bob switches the web shell on: {resp:?}");
+    let acts_for = gateway_acts_for(&ctx, std::time::Duration::from_secs(10)).await;
+    assert_eq!(acts_for.as_deref(), Some("bob"), "a start's token lives while its supervisor goes on");
+
+    let live = || {
+        ctx.gateway_tokens
+            .read()
+            .unwrap()
+            .iter()
+            .any(|token| sessions::live_user(&ctx.sessions, token).is_some())
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while live() && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!live(), "the supervisor gave up, and a start's token stayed live");
+    let failed = ctx.sidecar_states.read().unwrap().get("khttpd").and_then(|s| s.failed.clone());
+    assert!(failed.is_some(), "the token ended before the supervisor gave up");
+}
+
 /// **At boot, with two users loaded and no session to name one, the web-shell
 /// gateway starts for nobody.**
 ///

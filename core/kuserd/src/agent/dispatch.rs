@@ -3,8 +3,8 @@
 //!
 //! **The gate.** Every request passes one gate before its verb runs. On the
 //! one-frame path [`handle_request`] reads [`request_entry`] (the scope
-//! allow-list, the mint-only rule, the trust floor and the CEK guard); on the
-//! streaming path `super::streamed` reads [`stream_entry`] (the mint-only rule
+//! allow-list, the list rule, the trust floor and the CEK guard); on the
+//! streaming path `super::streamed` reads [`stream_entry`] (the list rule
 //! and the trust floor). [`stream_entry`] has two other readers: the
 //! connection closure in `agent/mod.rs`, for a verb answered in one frame,
 //! before it reaches `BrowserFrame` or [`handle_request`]; and
@@ -457,43 +457,50 @@ fn origin_refusal(
     (origin < request.required_trust()).then_some(UserResponse::NotAllowed)
 }
 
-/// A gateway's own bootstrap token is **mint-only**.
+/// The verbs a gateway acting as itself is answered (`khttpd`): to authenticate and
+/// say who it is, and to carry a browser's sealed channel both ways. Every frame on it is
+/// sealed under a key the gateway never had, so carrying more of them is not authority.
+pub(super) const GATEWAY_VERBS: &[&str] = &[
+    "Authenticate",
+    "CallerInfo",
+    "GetActiveSession",
+    "BrowserFrame",
+    "BrowserOutbound",
+];
+
+/// The verbs a carrier acting as itself is answered (`kquicd`): to authenticate and say who
+/// it is, and to carry a link's bytes to the peer listener's door.
+pub(super) const CARRIER_VERBS: &[&str] = &["Authenticate", "CallerInfo", "GatewayOpen", "GatewayBytes"];
+
+/// The verbs only a carrier is answered: every other principal is refused them.
+const CARRIED_VERBS: &[&str] = &["GatewayOpen", "GatewayBytes"];
+
+/// Whether [`list_refusal`] passes the verb named `variant` for `principal`.
+pub(super) fn answered_by_list(principal: Option<&kotton_wire::ipc::Principal>, variant: &str) -> bool {
+    use kotton_wire::ipc::Principal;
+    match principal {
+        Some(Principal::Gateway) => GATEWAY_VERBS.contains(&variant),
+        Some(Principal::Carrier) => CARRIER_VERBS.contains(&variant),
+        _ => !CARRIED_VERBS.contains(&variant),
+    }
+}
+
+/// A gateway and a carrier acting as themselves are each answered the verbs of their own list
+/// and no other, and the link verbs are a carrier's alone.
 ///
-/// It may exchange evidence about a third party for a session minted for that
-/// party, and do nothing else. This is what turns an *informed* deputy into a
-/// *disarmed* one: binding a principal without it would leave blanket authority
-/// sitting there for any handler that forgot to consult it — a convention, not
-/// a guarantee.
-fn mint_only_refusal(
+/// Binding a principal without this would leave authority sitting there for any handler that
+/// forgot to consult it, a convention and not a guarantee; with it there is none to forget.
+fn list_refusal(
     principal: Option<&kotton_wire::ipc::Principal>,
     request: &UserRequest,
 ) -> Option<UserResponse> {
-    if !principal?.is_mint_only() {
-        return None;
-    }
     let variant = request.variant_name();
-    // `BrowserOutbound` sits beside `BrowserFrame` and for the same reason: it
-    // is the *other direction* of the one channel a gateway carries, and every
-    // frame on it is sealed under a key the gateway never had. Mint-only
-    // disarms a gateway of authority over the user's data; carrying more
-    // ciphertext is not authority. The ceremony test is refused here without
-    // it, which is what the list is for.
-    let permitted = matches!(
-        variant,
-        "MintPrincipalSession"
-            | "BrowserFrame"
-            | "BrowserOutbound"
-            | "Authenticate"
-            | "CallerInfo"
-            | "GetActiveSession"
-    );
-    if permitted {
+    if answered_by_list(principal, variant) {
         return None;
     }
-    tracing::warn!(
-        variant,
-        "P1: gateway bootstrap token attempted a non-mint operation"
-    );
+    if principal.is_some_and(|p| p.is_held_to_its_list()) {
+        tracing::warn!(variant, "a gateway's or a carrier's token asked a verb outside its list");
+    }
     Some(UserResponse::NotAllowed)
 }
 
@@ -519,21 +526,20 @@ fn session_refusal(session_user: Option<&str>, request: &UserRequest) -> Option<
 /// before `handle_request` runs, so they never met its floor.
 /// Each carried instead a hand-written approximation, and they were not the
 /// same rule: most compared the session's user to the request's, which is a
-/// session check with no origin in it. A gateway is handed a session by
-/// `MintPrincipalSession` and speaks it on this socket; that session satisfied
-/// those checks, so `DeviceAdd` — `Local`-tier, identity-splitting — was
-/// reachable from a `Remote` origin with nothing on the path reading the tier.
+/// session check with no origin in it, and a `Remote`-origin session satisfies
+/// it, so a `Local`-tier verb would be reachable from a `Remote` origin with
+/// nothing on the path reading the tier.
 ///
 /// The fix is not a tenth check. It is that both paths read the same three
 /// functions, in the same order, so there is no second rule left to drift from
 /// the first.
 ///
-/// The mint-only rule is here for the same reason: a bootstrap token
+/// The list rule is here for the same reason: a gateway's or a carrier's token
 /// is `Remote`-origin and a live session, so the floor and the session guard
-/// both pass it, and `SubscribeEvents` is `Remote`-tier — a gateway acting as
+/// both pass it, and `SubscribeEvents` is `Remote`-tier — a sidecar acting as
 /// itself could sit on the node's event bus, which is a description of what the
-/// person is doing, held by the sidecar the rule exists to disarm. The gate
-/// gives the rule one home on this path.
+/// person is doing. The gate gives the rule one home on this path, and the link
+/// verbs, streamed here, are a carrier's alone.
 pub(super) fn stream_entry(
     sessions: &sessions::SessionMap,
     conn_session: &Mutex<Option<ConnSessionData>>,
@@ -550,7 +556,7 @@ pub(super) fn stream_entry(
             None => (None, None, None),
         }
     };
-    if let Some(refusal) = mint_only_refusal(principal.as_ref(), request) {
+    if let Some(refusal) = list_refusal(principal.as_ref(), request) {
         return Entry::Refused(Box::new(refusal));
     }
     if let Some(refusal) = origin_refusal(origin, request) {
@@ -709,15 +715,11 @@ fn request_entry(
             }
         };
 
-        // A gateway's own bootstrap token is **mint-only**. It may
-        // exchange evidence about a third party for a session minted for that
-        // party, and do nothing else.
-        //
-        // This is what turns an *informed* deputy into a *disarmed* one. Binding a
-        // principal without the mint-only rule would leave the blanket authority sitting there for
-        // any handler that forgot to consult it — a convention, not a guarantee.
-        // With it there is no ambient authority left to forget about.
-        if let Some(refusal) = mint_only_refusal(principal.as_ref(), request) {
+        // A gateway's and a carrier's own tokens are answered the verbs of
+        // their own lists and no other, and the link verbs are a carrier's
+        // alone ([`list_refusal`]). With the rule here there is no ambient
+        // authority left for a handler to forget about.
+        if let Some(refusal) = list_refusal(principal.as_ref(), request) {
             return Entry::Refused(Box::new(refusal));
         }
 
@@ -875,6 +877,8 @@ async fn answer_request(
         pending_confirms,
         browser_desks: _,
         browser_channels: _,
+        carrier_links: _,
+        link_handler: _,
         ceremonies,
         web_shell_setting,
     } = ctx;
@@ -1069,9 +1073,9 @@ async fn answer_request(
                     // request — a caller-assertable principal would let anything
                     // holding a token name any principal it liked.
                     //
-                    // A minted session names the third party it was minted for; a
-                    // gateway's own bootstrap token names no one, which is exactly
-                    // what the mint-only rule refuses to act on.
+                    // A carrier's token is listed under `Principal::Carrier` when
+                    // it is minted, and a browser's session under its browser; a
+                    // gateway's own token names no one, and is held to its list.
                     let is_gateway = gateway_tokens.read().unwrap().contains(&token);
                     let principal = principal_sessions
                         .read()
@@ -1079,20 +1083,18 @@ async fn answer_request(
                         .get(&token)
                         .cloned()
                         .unwrap_or(if is_gateway {
-                            // A gateway acting as itself: authority to mint, and
-                            // nothing else.
+                            // A gateway acting as itself: its list, and nothing
+                            // else.
                             kotton_wire::ipc::Principal::Gateway
                         } else {
                             kotton_wire::ipc::Principal::LocalOperator
                         });
-                    // Origin derives from the principal — a gateway acting as
-                    // itself and an mTLS peer are Remote, a browser the
+                    // Origin derives from the principal — a gateway and a
+                    // carrier, each acting as itself, are Remote, a browser the
                     // sealed-channel ceremony admitted is Paired, and only a
-                    // direct local client is Local. Keyed on `gateway_tokens`
-                    // membership instead, which holds only *bootstrap* tokens, a
-                    // gateway-*minted* session would arrive Local and the floor
-                    // would be a no-op for exactly the network-facing traffic it
-                    // exists to floor.
+                    // direct local client is Local. A session's floor is a
+                    // property of who its credential says is calling, not of
+                    // which map its token is in.
                     let origin = principal.trust_origin();
                     *conn_session.lock().unwrap() = Some(ConnSessionData {
                         token,
@@ -1225,21 +1227,6 @@ async fn answer_request(
                 &file_host(runtime, &**sync_resources),
                 user_id,
                 path,
-            )
-            .await
-        }
-
-        // -- Per-principal sessions -------------------------------------------
-        UserRequest::MintPrincipalSession { user_id, evidence } => {
-            // Resolving the store is the residency check: a name nobody here
-            // holds mints nothing, and the error says so.
-            let _resident = session_db().await?;
-            handlers::device_config::mint_principal_session(
-                sessions,
-                principal_sessions,
-                paired_keys,
-                user_id,
-                evidence,
             )
             .await
         }
@@ -1803,12 +1790,6 @@ async fn answer_request(
         } => handlers::device_config::quic_gateway_set(device_db, enabled, port, bind, allow).await,
         UserRequest::QuicGatewayStatus => {
             handlers::device_config::quic_gateway_status(device_db).await
-        }
-        UserRequest::GetAuthorizedClients { user_id } => {
-            handlers::device_config::get_authorized_clients(db, user_id).await
-        }
-        UserRequest::GetDeviceCert { user_id } => {
-            handlers::device_config::get_device_cert(&user_id, runtime.secrets()).await
         }
 
         // -- HTTP gateway -----------------------------------------------------
@@ -3376,6 +3357,9 @@ async fn answer_request(
         UserRequest::BrowserOutbound { .. } => Ok(UserResponse::Error {
             message: "BrowserOutbound must be sent on a dedicated streaming connection".to_string(),
         }),
+        // A carrier's link verbs are answered in the acceptor closure: the one
+        // read as a stream, the other where it can wait on its bytes being read.
+        UserRequest::GatewayOpen | UserRequest::GatewayBytes { .. } => Ok(UserResponse::GatewayEnded),
         // A relay's introduction is asked by one of the person's devices over a
         // peer connection, never here.
         UserRequest::Introduce { .. } => Ok(UserResponse::Error {
