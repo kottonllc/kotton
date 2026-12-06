@@ -215,6 +215,9 @@ const DOMAINS: &[(&str, &[&str])] = &[
             // the gateway carries what the node hands it, sealed to the
             // browser's key, for as long as it holds the socket.
             "BrowserOutbound",
+            // A carrier's link to the peer listener's door: bytes, both ways.
+            "GatewayOpen",
+            "GatewayBytes",
         ],
     ),
     ("net", &["NetworkStatus", "ReachStatus"]),

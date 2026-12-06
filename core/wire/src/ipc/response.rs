@@ -401,6 +401,22 @@ pub enum UserResponse {
         #[serde(with = "crate::base64_bytes")]
         bytes: Vec<u8>,
     },
+    /// Answer to `GatewayOpen`, its stream's first frame: the link is opened, and is named by
+    /// `link`, 16 bytes from the daemon's random source in hex, made for this link alone and
+    /// written to no line.
+    GatewayOpened {
+        link: String,
+    },
+    /// A frame of a link's stream after the first (see `GatewayOpen`): bytes the daemon wrote
+    /// to the link, to be written to its QUIC stream as they come.
+    GatewayBytes {
+        /// The bytes, base64 on the wire.
+        #[serde(with = "crate::base64_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Answer to `GatewayBytes` for a link that has ended or was never opened, the same for
+    /// both.
+    GatewayEnded,
 
     // -- Sealed replication (RFC-0041) -----------------------------------------
     /// Answer to `ReadSealed`: an object as it rests, tagged with the key domain
@@ -1595,7 +1611,8 @@ variant_names!(UserResponse {
     UnlockFailed, UnlockRateLimited, UnlockMethods, UnlockState, DeviceBound, ContactAdded,
     ContactPaired, ContactListing, LockPolicy, LockPolicySet, MnemonicConfirmed, RecoveryStatus,
     KeyHealthInfo, FileData, FileList, ModelInstalled, ModelList, ConflictList, PrincipalSession,
-    WebShellPairReady, BrowserDevices, BrowserDeviceRevoked, BrowserFrame, SealedObject,
+    WebShellPairReady, BrowserDevices, BrowserDeviceRevoked, BrowserFrame, GatewayOpened, GatewayBytes,
+    GatewayEnded, SealedObject,
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
     OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,

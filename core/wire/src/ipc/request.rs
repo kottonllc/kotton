@@ -580,6 +580,31 @@ pub enum UserRequest {
     BrowserOutbound {
         channel: String,
     },
+    /// Open a link from a carrier to the peer listener's door: what one QUIC stream carries
+    /// to the gateway's port, handed to the daemon as bytes. The carrier is `kquicd`, and its
+    /// session is the only one that may ask this.
+    ///
+    /// Answered with `GatewayOpened`, the first frame of a stream that names the link; each
+    /// frame after is bytes to be written to the QUIC stream as they come. The stream's end is
+    /// the link's end. A link
+    /// the daemon has no place for is sent no frame: its stream ends with none. It names no
+    /// person and tells the daemon nothing of the far side: a link is bytes.
+    GatewayOpen,
+    /// Hand the daemon what a link's QUIC stream gave: one to [`crate::handshake::MAX_FRAME_LEN`]
+    /// plus two bytes, the length of one channel frame, at a time. Only the carrier session
+    /// that opened the link may ask it.
+    ///
+    /// Answered with `Ok` once the daemon has read all of `bytes`, so the carrier reads no
+    /// further from QUIC than the daemon has taken; answered with `GatewayEnded` for a link that
+    /// has ended or was never opened, the same for both. Bytes of no length or past the bound,
+    /// or a second while one is not yet taken, end the link.
+    GatewayBytes {
+        /// The link, as `GatewayOpened` named it.
+        link: String,
+        /// The bytes, base64 on the wire.
+        #[serde(with = "crate::base64_bytes")]
+        bytes: Vec<u8>,
+    },
     /// Hand this vault the doors to hold for `user_id` (`DEC-0056`): the pair
     /// handle for each contact and each epoch of a window ahead, so the vault
     /// can reserve them and take delivery while every device is asleep.
@@ -2840,6 +2865,7 @@ impl UserRequest {
             Self::RecoveryFetch { user_id } => Some(user_id),
             Self::RecoveryStore { user_id, .. } => Some(user_id),
             Self::BrowserOutbound { .. } => None,
+            Self::GatewayOpen | Self::GatewayBytes { .. } => None,
             Self::HoldDoors { user_id, .. } => Some(user_id),
             Self::CarryFrame { user_id, .. } => Some(user_id),
             Self::TenantDevice { user_id, .. } => Some(user_id),
@@ -3142,6 +3168,8 @@ impl UserRequest {
             Self::RecoveryFetch { .. } => "RecoveryFetch",
             Self::RecoveryStore { .. } => "RecoveryStore",
             Self::BrowserOutbound { .. } => "BrowserOutbound",
+            Self::GatewayOpen => "GatewayOpen",
+            Self::GatewayBytes { .. } => "GatewayBytes",
             Self::HoldDoors { .. } => "HoldDoors",
             Self::CarryFrame { .. } => "CarryFrame",
             Self::TenantDevice { .. } => "TenantDevice",
@@ -3374,6 +3402,8 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "DaemonStatus",
     "DeleteFile",
     "FrostSignRound",
+    "GatewayBytes",
+    "GatewayOpen",
     "GetActiveSession",
     "GetAuthorizedClients",
     "GetHandlerFor",
@@ -3540,6 +3570,16 @@ pub enum Principal {
     /// carry: a handler asking "who is calling?" gets an answer that is checkable,
     /// not a `None` that every call site must remember to interpret.
     Gateway,
+    /// A carrier acting as itself: `kquicd`, holding the token the daemon minted for one start
+    /// of it and no other.
+    ///
+    /// It carries the bytes of a peer's handshake and channel from the gateway's port to the
+    /// peer listener's door, and asks for nothing else: `Authenticate`, `CallerInfo`,
+    /// `GatewayOpen` and `GatewayBytes`, and every other verb is refused it; the two link verbs
+    /// are refused every other principal. It holds no key of Kotton's and reads no frame it
+    /// carries, so who a peer is is read by the daemon from the handshake it answers, never
+    /// from a carrier's word.
+    Carrier,
     /// A browser session, identified by the browser *device* the sealed channel
     /// admitted (DEC-0053): the row `add_browser_device` wrote, keyed by the key
     /// the browser proved in the ceremony. kuserd minted it; no gateway's claim
@@ -3571,14 +3611,14 @@ impl Principal {
     pub fn own_device_did(&self) -> Option<&str> {
         match self {
             Self::RemoteClient { did } => Some(did),
-            Self::LocalOperator | Self::Gateway | Self::Browser { .. } => None,
+            Self::LocalOperator | Self::Gateway | Self::Carrier | Self::Browser { .. } => None,
         }
     }
 
-    /// Whether this principal may do nothing but mint a session for someone else
-    /// (RFC-0043 P1).
-    pub fn is_mint_only(&self) -> bool {
-        matches!(self, Self::Gateway)
+    /// Whether this principal is answered the verbs of its own list and no other: a gateway's
+    /// and a carrier's, each acting as itself, which hold no authority over the person's data.
+    pub fn is_held_to_its_list(&self) -> bool {
+        matches!(self, Self::Gateway | Self::Carrier)
     }
 
     /// The RFC-0035 trust origin a session for this principal is bound to.
@@ -3597,7 +3637,7 @@ impl Principal {
         match self {
             Self::LocalOperator => ConnTrustOrigin::Local,
             Self::Browser { .. } => ConnTrustOrigin::Paired,
-            Self::Gateway | Self::RemoteClient { .. } => ConnTrustOrigin::Remote,
+            Self::Gateway | Self::Carrier | Self::RemoteClient { .. } => ConnTrustOrigin::Remote,
         }
     }
 }
@@ -3998,6 +4038,8 @@ impl UserRequest {
             | Self::MintPrincipalSession { .. }
             | Self::BrowserFrame { .. }
             | Self::BrowserOutbound { .. }
+            | Self::GatewayOpen
+            | Self::GatewayBytes { .. }
             | Self::ReadSealed { .. }
             | Self::ListSealed { .. }
             | Self::WriteSealed { .. }

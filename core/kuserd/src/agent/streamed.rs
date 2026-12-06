@@ -48,7 +48,7 @@
 //! A session-less verb (bootstrap) was passed no session and has none to
 //! outlive.
 
-use super::{browser_channel, dispatch, AgentContext, ConnSessionData};
+use super::{browser_channel, carrier_link, dispatch, AgentContext, ConnSessionData};
 use kotton_ipc::HandlerOutput;
 use kotton_wire::ipc::{UserRequest, UserResponse};
 use std::future::Future;
@@ -90,7 +90,7 @@ pub(super) async fn answer(
     vfs: VfsWatchSource<'_>,
 ) -> Option<io::Result<mpsc::Receiver<UserResponse>>> {
     use dispatch::Entry;
-    let opening = opening(ctx, request, vfs)?;
+    let opening = opening(ctx, request, conn_session, vfs)?;
     let (session, run) = match (dispatch::stream_entry(&ctx.sessions, conn_session, request), opening) {
         // Dropped unpolled: the verb's opening never ran.
         (Entry::Refused(refusal), _) => return Some(Ok(one_frame(*refusal))),
@@ -190,6 +190,7 @@ fn one_frame(frame: UserResponse) -> mpsc::Receiver<UserResponse> {
 fn opening<'a>(
     ctx: &'a AgentContext,
     request: &'a UserRequest,
+    conn_session: &'a ConnSession,
     vfs: VfsWatchSource<'a>,
 ) -> Option<Opening<'a>> {
     use kotton_device::users::residency::Residency;
@@ -397,6 +398,14 @@ fn opening<'a>(
         // carries frames no call is waiting on, and holds it for as long as
         // `khttpd` holds the browser's socket. When it ends, so does the
         // channel.
+        // A carrier's link to the peer listener's door (`carrier_link`), held
+        // under the carrier session the gate passed, the only one it is found
+        // under. Only a carrier's session is passed (`dispatch::list_refusal`).
+        UserRequest::GatewayOpen => Box::pin(async move {
+            let carrier = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
+            let Some(carrier) = carrier else { return Ok(mpsc::channel(1).1) };
+            carrier_link::open(&ctx.carrier_links, Arc::clone(ctx.runtime.reachability()), ctx.link_handler.clone(), carrier).await
+        }),
         UserRequest::BrowserOutbound { channel } => return Some(Opening::AsUser(Box::new(move |user_id| Box::pin(async move {
             let key = browser_channel::local_key(&user_id, Some(channel));
             let (tx, rx) = mpsc::channel::<UserResponse>(256);
@@ -495,7 +504,7 @@ mod tests {
     }
 
     /// What the door says to [`a_gateway`] for `request`: the gate's refusal.
-    /// `BrowserOutbound` is on the mint-only list, so the gate's next guard
+    /// `BrowserOutbound` is on a gateway's list, so the gate's next guard
     /// answers it, for want of a live session; the arm answers nothing of its own.
     fn refusal_to_a_gateway(request: &UserRequest) -> UserResponse {
         match request {
@@ -1170,6 +1179,55 @@ mod tests {
                 .expect("the door watches every stream");
             assert_eq!(ended, Ended::ByTheClient, "{verb}: the verb ended its own stream, after {carried:?}");
         }
+        door.abort();
+    }
+
+    fn a_carrier() -> ConnSessionData {
+        let principal = Principal::Carrier;
+        ConnSessionData {
+            origin: principal.trust_origin(),
+            token: "carrier-session".to_string(),
+            scope: None,
+            cek_available: false,
+            principal,
+            browser_key: None,
+        }
+    }
+
+    /// **A carrier's link ends when its client closes, with nothing passing.** A carrier's
+    /// session opens a link at a real door and is named it; its client then closes with no
+    /// byte passing, and within five seconds the link is gone from the registry, and its
+    /// bytes are answered `GatewayEnded`.
+    #[tokio::test]
+    async fn a_quiet_link_ends_when_its_carriers_client_closes() {
+        let dir = a_dir();
+        let daemon = Arc::new(a_daemon(dir.path()).await);
+        let mut ctx = daemon.agent_context();
+        ctx.link_handler = Some(daemon.build_peer_handler());
+        sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
+        let links = Arc::clone(&ctx.carrier_links);
+        let endpoint = an_endpoint(dir.path(), "door.sock");
+        let door = tokio::spawn(a_door(ctx, endpoint.clone(), || Some(a_carrier())));
+
+        let mut rx = a_client(&endpoint).await.send_streaming(&UserRequest::GatewayOpen).await.expect("sent");
+        let opened = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a first frame");
+        let Some(UserResponse::GatewayOpened { link }) = opened else {
+            panic!("the link was not opened: {opened:?}");
+        };
+        assert!(links.lock().unwrap().contains_key(&link), "the opened link is not registered");
+
+        drop(rx);
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while links.lock().unwrap().contains_key(&link) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the carrier's client closed, and the link stayed open");
+        assert!(matches!(
+            carrier_link::hand_in(&links, "carrier-session", &link, vec![1]).await,
+            UserResponse::GatewayEnded
+        ));
         door.abort();
     }
 

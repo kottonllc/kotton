@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 
 mod app_host;
 mod browser_channel;
+mod carrier_link;
 mod ceremony;
 mod joining;
 mod compositor;
@@ -244,6 +245,12 @@ pub(super) struct AgentContext {
     pub(super) pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
     pub(super) browser_desks: browser_channel::BrowserDesks,
     pub(super) browser_channels: browser_channel::BrowserChannels,
+    /// A carrier's links to the peer listener's door, by name (`carrier_link`).
+    pub(super) carrier_links: carrier_link::CarrierLinks,
+    /// What serves an admitted link's requests: the peer listener's handler,
+    /// built from the agent. `None` in a context built for one verb's work, which
+    /// answers no link.
+    pub(super) link_handler: Option<kotton_peer::PeerHandler>,
     /// Contact ceremonies in flight, and what a running one needs to reach the
     /// shell. Held here because a ceremony outlives the
     /// host call that starts it — see `agent::ceremony`.
@@ -370,6 +377,8 @@ pub struct DeviceDaemon {
     /// Browser channels reached through a gateway device over the relay,
     /// keyed by gateway and channel name.
     browser_channels: browser_channel::BrowserChannels,
+    /// A carrier's links to the peer listener's door (`carrier_link`).
+    carrier_links: carrier_link::CarrierLinks,
     /// Reassembly buffers for chunked local `WriteFile`s — a large
     /// file arrives from the client as a run of chunks accumulated here until
     /// complete. Content-hash-keyed like the peer sealed-write buffers.
@@ -847,6 +856,7 @@ impl DeviceDaemon {
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
+            carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
             sync_resources,
@@ -1164,6 +1174,7 @@ impl DeviceDaemon {
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
+            carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
             sync_resources,
@@ -1485,10 +1496,10 @@ impl DeviceDaemon {
                 let first_user = this.sidecar_user();
 
                 if let Some(user_id) = first_user {
-                    // kquicd is a gateway → its sessions are Remote.
+                    // kquicd is a carrier: its session is `Principal::Carrier`.
                     let token = sidecar_token::SidecarToken::new(
                         Arc::clone(&this.sessions),
-                        Some(Arc::clone(&this.gateway_tokens)),
+                        Some(sidecar_token::Listed::Carrier(Arc::clone(&this.principal_sessions))),
                         user_id,
                     );
                     let endpoint = this.endpoint.clone();
@@ -1627,7 +1638,10 @@ impl DeviceDaemon {
         }
         println!("System daemon listening on {:?}", this.endpoint);
 
-        let ctx = this.agent_context();
+        // The socket's context answers a carrier's links, with the peer
+        // listener's handler.
+        let mut ctx = this.agent_context();
+        ctx.link_handler = Some(this.build_peer_handler());
         // Still bound separately: these are used by the connection closure
         // itself rather than by request handling.
         let sessions = Arc::clone(&this.sessions);
@@ -1695,6 +1709,15 @@ impl DeviceDaemon {
                         dispatch::stream_entry(&sessions, &conn_session, &request)
                     {
                         return Ok(HandlerOutput::Single(*refusal));
+                    }
+                    // A link's bytes, from the carrier session that opened it.
+                    if let UserRequest::GatewayBytes { link, bytes } = request {
+                        let carrier = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
+                        let resp = match carrier {
+                            Some(carrier) => carrier_link::hand_in(&ctx.carrier_links, &carrier, &link, bytes).await,
+                            None => UserResponse::GatewayEnded,
+                        };
+                        return Ok(HandlerOutput::Single(resp));
                     }
                     // One relayed frame of a browser's sealed channel.
                     if let UserRequest::BrowserFrame { bytes, channel, user_id } = request {
@@ -1831,6 +1854,8 @@ impl DeviceDaemon {
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
+            carrier_links: Arc::clone(&this.carrier_links),
+            link_handler: None,
             ceremonies: this.ceremonies.clone(),
             web_shell_setting: this.web_shell_setting.clone(),
         }
@@ -3224,7 +3249,10 @@ async fn supervise_ksyncd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("ksyncd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
@@ -3330,7 +3358,10 @@ async fn supervise_kquicd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("kquicd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
@@ -3438,7 +3469,7 @@ pub(super) async fn ensure_khttpd(ctx: &AgentContext, for_user: Option<&str>) ->
     }
     let token = sidecar_token::SidecarToken::new(
         Arc::clone(&ctx.sessions),
-        Some(Arc::clone(&ctx.gateway_tokens)),
+        Some(sidecar_token::Listed::Gateway(Arc::clone(&ctx.gateway_tokens))),
         user_id.clone(),
     );
     // khttpd is a gateway → its sessions are Remote.
@@ -3612,7 +3643,10 @@ async fn supervise_khttpd(
                 if let Some(state) = sidecar_states.write().unwrap().get_mut("khttpd") {
                     state.pid = child.id();
                 }
-                child.wait().await
+                let reaped = child.wait().await;
+                // Reaped: the start's token ends with it.
+                token.reaped();
+                reaped
             }
             Err(e) => Err(e),
         };
