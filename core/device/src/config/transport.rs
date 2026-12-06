@@ -20,7 +20,7 @@ pub enum TransportConfig {
     /// TCP transport
     Tcp { listen_addr: SocketAddr },
 
-    /// QUIC transport (UDP-based, multiplexed, built-in TLS 1.3)
+    /// QUIC transport (UDP-based, built-in TLS 1.3)
     Quic { listen_addr: SocketAddr },
 
     /// WebSocket transport (HTTP/HTTPS upgrade)
