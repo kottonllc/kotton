@@ -307,7 +307,7 @@ impl DeviceRuntime {
         // under today, with a live set and an admission of its own.
         let reachability = Arc::new(Reachability::new(config.nat.clone()));
         reachability
-            .stand("this device", device_signing_key.clone())
+            .stand(device_signing_key.clone())
             .map_err(|e| anyhow::anyhow!("the device's standing: {e}"))?;
 
         let introductions = Arc::new(network::introduction::Introductions::new(

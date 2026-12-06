@@ -99,6 +99,65 @@ mod tests {
         assert!(rt.reachability.handler_for(&key).is_some());
     }
 
+    /// **Each connection is served by the handler of the standing that answered it**, through
+    /// the accept loop that serves by standing: of two standings, each with a handler of its
+    /// own, a request made under each key is answered by that key's handler.
+    #[tokio::test]
+    async fn the_accept_loop_serves_each_connection_by_the_standing_that_answered() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            DeviceRuntime::new_with_secrets(
+                temp.path().to_path_buf(),
+                RuntimeConfig::default(),
+                Arc::new(kotton_secret::MemorySecrets::new()),
+            )
+            .await
+            .unwrap(),
+        );
+        let tagged = |tag: &'static str| {
+            kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+                move |_, _| async move { serde_json::Value::String(tag.into()) },
+                serde_json::Value::String,
+            )
+        };
+        let device = rt.device_signing_key().clone();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[120; 32]);
+        let dialer = ed25519_dalek::SigningKey::from_bytes(&[121; 32]);
+        rt.reachability.stand(other.clone()).unwrap();
+        for (key, tag) in [(&device, "device"), (&other, "other")] {
+            let public = key.verifying_key().to_bytes();
+            assert!(rt.reachability.serve_standing(&public, tagged(tag)));
+            rt.reachability
+                .set_of(&public)
+                .unwrap()
+                .write()
+                .unwrap()
+                .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&dialer.verifying_key().to_bytes()).unwrap());
+        }
+        let listener = Arc::new(rt.reachability.bind_peer_listener(0).await.unwrap());
+        let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+        let accept = rt.spawn_door_accept_loop(Arc::clone(&listener), Serving::ByStanding);
+        for (key, tag) in [(&other, "other"), (&device, "device"), (&other, "other")] {
+            let responder = key.verifying_key().to_bytes();
+            let conn = kotton_net::transport::quic::connection::dial(
+                at,
+                &dialer,
+                &responder,
+                &CircuitOffer::default(),
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .map_err(DialEnded::into_error)
+            .expect("admitted under its standing");
+            let answer = conn.request(b"null").await.expect("an answer");
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap(), serde_json::json!(tag));
+        }
+        listener.close();
+        accept.abort();
+    }
+
     /// The loop's lifetime is its listener's and its handle's, not the runtime's:
     /// on a runtime nobody started, a closed listener ends it.
     #[tokio::test]

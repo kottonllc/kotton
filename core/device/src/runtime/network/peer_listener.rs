@@ -62,6 +62,11 @@ impl DeviceRuntime {
         self.reachability.serve_standing(&self.device_signing_key.verifying_key().to_bytes(), handler);
     }
 
+    /// Whether the device's standing has been given a handler ([`serve_standing`](Self::serve_standing)).
+    pub fn standing_is_served(&self) -> bool {
+        self.reachability.handler_for(&self.device_signing_key.verifying_key().to_bytes()).is_some()
+    }
+
     /// Where this device's peer listener bound, once it has — the address a
     /// peer must dial to reach this node's protocol.
     ///

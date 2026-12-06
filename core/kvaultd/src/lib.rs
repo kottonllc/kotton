@@ -317,9 +317,13 @@ impl Vault {
     }
 
     /// Start the authenticated peer listener on `port`, and the relay-side
-    /// listener beside it, both serving the vault's verbs and nothing else.
+    /// listener beside it, both serving the vault's verbs and nothing else. Where the vault's
+    /// standing has no handler yet it is given one; a handler already given is kept, so the
+    /// listener and the reservations are served by one.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        self.peer.runtime.serve_standing(self.peer_handler());
+        if !self.peer.runtime.standing_is_served() {
+            self.peer.runtime.serve_standing(self.peer_handler());
+        }
         self.peer.runtime.start_peer_listener(port).await
     }
 

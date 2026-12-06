@@ -2045,12 +2045,16 @@ impl DeviceDaemon {
     ///
     /// The allowlist is the runtime's own — `self.paired_keys` is a handle to
     /// the same set, seeded from the DB at startup and kept live as nodes are
-    /// added and revoked.  Builds the peer door ([`Self::build_peer_handler`]) over the
-    /// [`PeerContext`] (and, for a gateway's frames, the agent) and delegates to
+    /// added and revoked.  Where the device's standing has no handler yet, gives it the peer
+    /// door ([`Self::build_peer_handler`]) over the [`PeerContext`] (and, for a gateway's
+    /// frames, the agent); a handler already given is kept, so the listener, the reservations
+    /// and every other door of the standing are served by one. Then delegates to
     /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
     /// the runtime crate stays free of a direct SQLite dep.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        self.runtime.serve_standing(self.build_peer_handler());
+        if !self.runtime.standing_is_served() {
+            self.runtime.serve_standing(self.build_peer_handler());
+        }
         self.runtime.start_peer_listener(port).await
     }
 }

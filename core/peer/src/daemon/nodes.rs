@@ -2858,8 +2858,8 @@ mod allowlist_rebuild {
         let key = |n: u8| VerifyingKey::from_bytes(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()).unwrap();
         let (first, second) = (SigningKey::from_bytes(&[101; 32]), SigningKey::from_bytes(&[102; 32]));
         let reach = crate::Reachability::new(Default::default());
-        reach.stand("first", first.clone()).unwrap();
-        reach.stand("second", second.clone()).unwrap();
+        reach.stand(first.clone()).unwrap();
+        reach.stand(second.clone()).unwrap();
         let first_set = reach.set_of(&first.verifying_key().to_bytes()).unwrap();
         let second_set = reach.set_of(&second.verifying_key().to_bytes()).unwrap();
         first_set.write().unwrap().insert(key(103));

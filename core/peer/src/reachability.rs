@@ -27,8 +27,10 @@
 //! admission and the handler that serves it. The peer listener and the door for this person's
 //! own devices are handed a source of doors built from the table at each connection, a link a
 //! carrier hands in is answered at the same door, and a connection is served by the handler of
-//! the standing that answered it. Each reservation is made for one standing. A device holds one
-//! standing today, under its operational key.
+//! the standing that answered it. Each reservation is made for one standing. A standing is in a
+//! door, is announced and holds reservations only once it is served: until then a caller under
+//! its key reads what a caller under a key no door holds reads. A device holds one standing
+//! today, under its operational key.
 //!
 //! # What a relay learns
 //!
@@ -115,9 +117,6 @@ pub struct DmDoor {
 /// ([`Reachability::stand`], [`Reachability::withdraw`]).
 #[derive(Clone)]
 struct Standing {
-    /// Who the standing is for: text this crate does not read.
-    #[allow(dead_code)]
-    name: String,
     /// The Ed25519 key whose Montgomery form a door answers under, on a circuit, at the peer
     /// listener and at the door for this person's own devices alike.
     key: SigningKey,
@@ -389,8 +388,8 @@ impl Reachability {
     /// The admission of the one standing registered ([`Standing`]'s field). Cloning shares.
     ///
     /// Answers for the one standing a node holds today. With none or more than one it panics
-    /// in a debug build and answers for the first in a release build; no path in the tree
-    /// calls it then.
+    /// in a debug build, and in a release build answers with an admission of its own, shared
+    /// with no standing, which admits nobody; no path in the tree calls it then.
     pub fn admission(&self) -> Admission {
         self.sole(|s| s.admission.clone())
     }
@@ -399,18 +398,18 @@ impl Reachability {
     fn sole<T: Default>(&self, read: impl FnOnce(&Standing) -> T) -> T {
         let standings = self.standings.read().unwrap();
         debug_assert_eq!(standings.len(), 1, "asked for the one standing of a node that holds {}", standings.len());
-        standings.first().map(read).unwrap_or_default()
+        the_one(&standings, read)
     }
 
-    /// Register a standing for `name`, text this crate does not read: the doors answer under
-    /// the Montgomery form of `key`, admitting from a live set of its own, empty until it is
+    /// Register a standing: the doors answer under the Montgomery form of `key`, admitting from a live set of its own, empty until it is
     /// seeded ([`set_of`](Self::set_of)), and an admission of its own. An empty set admits
     /// nobody, which is the safe direction to be wrong in. Nothing serves a connection
-    /// admitted under it until a handler is given ([`serve_standing`](Self::serve_standing)).
+    /// admitted under it, and no door answers under it, until a handler is given
+    /// ([`serve_standing`](Self::serve_standing)).
     ///
     /// Refused where the node holds [`MAX_DOOR_KEYS`] standings already, or one whose key has
     /// the same Montgomery form: a door answers under no two such.
-    pub fn stand(&self, name: impl Into<String>, key: SigningKey) -> Result<(), TransportError> {
+    pub fn stand(&self, key: SigningKey) -> Result<(), TransportError> {
         let form = |k: &SigningKey| kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::verifying_key(k));
         let mut standings = self.standings.write().unwrap();
         if standings.len() >= MAX_DOOR_KEYS {
@@ -421,7 +420,7 @@ impl Reachability {
         }
         let (set, admission) = (Arc::new(RwLock::new(HashSet::new())), Admission::default());
         let admits = Arc::new(HeldKeys::new(Arc::clone(&set), admission.clone()));
-        standings.push(Standing { name: name.into(), key, set, admission, admits, handler: None });
+        standings.push(Standing { key, set, admission, admits, handler: None });
         Ok(())
     }
 
@@ -439,7 +438,9 @@ impl Reachability {
         }
     }
 
-    /// Remove the standing under `key`: a door built after this answers under it no more.
+    /// Remove the standing under `key`: a door built after this answers under it no more, and a
+    /// connection admitted under it is served by no handler. A reservation made for it stands
+    /// until the reservation loop's next reconcile, serving with the handler it was made with.
     /// `false` where none was.
     pub fn withdraw(&self, key: &[u8; 32]) -> bool {
         let mut standings = self.standings.write().unwrap();
@@ -548,8 +549,8 @@ impl Reachability {
 
     /// The door for this person's own devices, wherever one of them reaches this device: the
     /// peer listener, the local-network door and a link a carrier hands in. It is the
-    /// standings registered now, each answering under its key and admitting whom its own set
-    /// and admission admit, read at each connection.
+    /// standings registered and served now, each answering under its key and admitting whom its
+    /// own set and admission admit, read at each connection.
     fn peer_door(&self) -> Door {
         door_of(&self.standings.read().unwrap())
     }
@@ -565,11 +566,13 @@ impl Reachability {
     /// The names this device announces its open door under on the network keyed
     /// `router`, on `day`: one per paired device, each recognisable by that device
     /// alone (`kotton_crypto::door_announce_name`). A pair whose key is not a curve
-    /// point is skipped rather than announced under something guessable.
+    /// point is skipped rather than announced under something guessable. Only a standing that
+    /// is served announces, as only it is in the door.
     pub fn door_names(&self, router: &[u8; 32], day: u64) -> Vec<String> {
         let standings = self.standings.read().unwrap().clone();
         standings
             .iter()
+            .filter(|standing| standing.handler.is_some())
             .flat_map(|standing| {
                 let peers: Vec<[u8; 32]> = standing.set.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
                 peers
@@ -971,12 +974,24 @@ async fn hold_reservation(
     }
 }
 
-/// A door of `standings`: each answering under its key, admitting whom its own set and
-/// admission admit. The table holds what a door may ([`Reachability::stand`]); were it ever not
-/// to, the door is one of no standing, which admits nobody.
+/// `read` of the one standing in `standings`; with none or more than one, the default: for a
+/// set or an admission, one of its own, shared with no standing, which admits nobody.
+fn the_one<T: Default>(standings: &[Standing], read: impl FnOnce(&Standing) -> T) -> T {
+    match standings {
+        [one] => read(one),
+        _ => T::default(),
+    }
+}
+
+/// A door of the standings of `standings` that are served: each answering under its key,
+/// admitting whom its own set and admission admit. A standing with no handler is in no door, so
+/// a caller under its key reads what a caller under a key the door does not hold reads. The
+/// table holds what a door may ([`Reachability::stand`]); were it ever not to, the door is one
+/// of no standing, which admits nobody.
 fn door_of(standings: &[Standing]) -> Door {
     let standings = standings
         .iter()
+        .filter(|s| s.handler.is_some())
         .map(|s| {
             let admits: Arc<dyn kotton_net::transport::Admits> = s.admits.clone();
             DoorStanding::new(&s.key, admits)
@@ -1252,7 +1267,7 @@ pub(crate) mod tests {
     /// A node holding one standing, under `key`.
     pub(crate) fn standing(nat: NatNetworkConfig, key: SigningKey) -> Reachability {
         let reach = Reachability::new(nat);
-        reach.stand("this device", key).expect("the first standing");
+        reach.stand(key).expect("the first standing");
         reach
     }
 
@@ -2318,7 +2333,7 @@ mod link_tests {
             "a standing not yet registered is unanswered"
         );
 
-        device.stand("a second", second.clone()).expect("a second standing");
+        device.stand(second.clone()).expect("a second standing");
         device.serve_standing(&second.verifying_key().to_bytes(), tagged("second"));
         device.set_of(&second.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
         assert!(ask_at_listener(addr, &dialer, &second).await.is_ok(), "added: seen at the listener's next connection");
@@ -2345,7 +2360,7 @@ mod link_tests {
         let (first, second, dialer) = (SigningKey::from_bytes(&[93; 32]), SigningKey::from_bytes(&[94; 32]), SigningKey::from_bytes(&[95; 32]));
         let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
         for (key, tag) in [(&first, "first"), (&second, "second")] {
-            device.stand(tag, key.clone()).expect("a standing");
+            device.stand(key.clone()).expect("a standing");
             device.serve_standing(&key.verifying_key().to_bytes(), tagged(tag));
             device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
         }
@@ -2361,18 +2376,89 @@ mod link_tests {
         listener.close();
     }
 
+    /// **A standing stood and not served is unanswered**, at the listener and on a link: a
+    /// caller under its key reads what a caller under a key the door does not hold reads, and it
+    /// is answered once a handler is given.
+    #[tokio::test]
+    async fn a_standing_stood_and_not_served_is_unanswered_until_it_is_served() {
+        use kotton_net::transport::DialEnded;
+        let (key, dialer) = (SigningKey::from_bytes(&[97; 32]), SigningKey::from_bytes(&[98; 32]));
+        let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
+        device.stand(key.clone()).unwrap();
+        device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
+        let listener = Arc::new(device.bind_peer_listener(0).await.expect("the listener binds"));
+        let addr = listener.local_addr();
+        let _serving = serving(Arc::clone(&device), Arc::clone(&listener));
+
+        assert!(
+            matches!(ask_at_listener(addr, &dialer, &key).await, Err(DialEnded::Unanswered(_))),
+            "not served: unanswered at the listener"
+        );
+        assert!(
+            matches!(ask_on_a_link(&device, &dialer, &key).await, Err(DialEnded::Unanswered(_))),
+            "not served: unanswered on a link"
+        );
+        assert!(device.door_names(&[7; 32], 1).is_empty(), "not served: announced under no name");
+
+        device.serve_standing(&key.verifying_key().to_bytes(), tagged("served"));
+        assert_eq!(ask_at_listener(addr, &dialer, &key).await.expect("served: answered")["served_by"], "served");
+        assert_eq!(ask_on_a_link(&device, &dialer, &key).await.expect("served: answered")["served_by"], "served");
+        assert!(!device.door_names(&[7; 32], 1).is_empty(), "served: announced");
+        listener.close();
+    }
+
+    /// **The one standing's set and admission are answered only where there is one**: with
+    /// none, or with two, the answer is a set and an admission of their own, shared with no
+    /// standing, which admit nobody. (`the_one` is the release answer the debug assertion in
+    /// `paired_keys` and `admission` wraps.)
+    #[test]
+    fn with_no_standing_or_two_the_one_standings_reads_answer_a_set_of_their_own() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        let set = |standings: &[Standing]| the_one(standings, |s| Arc::clone(&s.set));
+        let admission = |standings: &[Standing]| the_one(standings, |s| s.admission.clone());
+
+        let none = device.standings.read().unwrap().clone();
+        assert!(set(&none).read().unwrap().is_empty(), "none: an empty set");
+
+        let (first, second) = (SigningKey::from_bytes(&[110; 32]), SigningKey::from_bytes(&[111; 32]));
+        device.stand(first.clone()).unwrap();
+        let one = device.standings.read().unwrap().clone();
+        assert!(Arc::ptr_eq(&set(&one), &device.set_of(&first.verifying_key().to_bytes()).unwrap()), "one: its set");
+
+        device.stand(second.clone()).unwrap();
+        for key in [&first, &second] {
+            device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&SigningKey::from_bytes(&[112; 32])));
+        }
+        let two = device.standings.read().unwrap().clone();
+        let detached = set(&two);
+        assert!(detached.read().unwrap().is_empty(), "two: an empty set");
+        for key in [&first, &second] {
+            assert!(!Arc::ptr_eq(&detached, &device.set_of(&key.verifying_key().to_bytes()).unwrap()), "two: shared with no standing");
+        }
+        detached.write().unwrap().insert(the(&SigningKey::from_bytes(&[113; 32])));
+        for key in [&first, &second] {
+            let held = device.set_of(&key.verifying_key().to_bytes()).unwrap();
+            assert_eq!(held.read().unwrap().len(), 1, "a write to the detached set reaches no standing");
+        }
+        let detached = admission(&two);
+        detached.tips.write().unwrap().insert("an identity".into(), kotton_crypto::kel_verify::build_inception(&first, &[]));
+        for key in [&first, &second] {
+            assert!(device.admission_of(&key.verifying_key().to_bytes()).unwrap().tips.read().unwrap().is_empty(), "two: an admission shared with no standing");
+        }
+    }
+
     /// **A node holds no two standings of one Montgomery form, and no more than a door's
     /// bound**; its one-standing reads answer for the one it holds.
     #[test]
     fn a_node_is_refused_a_standing_a_door_would_refuse() {
         let device = Reachability::new(NatNetworkConfig::default());
         let key = SigningKey::from_bytes(&[96; 32]);
-        device.stand("one", key.clone()).unwrap();
-        assert!(device.stand("again", key.clone()).is_err(), "two standings of one form");
+        device.stand(key.clone()).unwrap();
+        assert!(device.stand(key.clone()).is_err(), "two standings of one form");
         for n in 1..MAX_DOOR_KEYS as u8 {
-            device.stand("more", SigningKey::from_bytes(&[96 + n; 32])).unwrap();
+            device.stand(SigningKey::from_bytes(&[96 + n; 32])).unwrap();
         }
-        assert!(device.stand("past the bound", SigningKey::from_bytes(&[200; 32])).is_err());
+        assert!(device.stand(SigningKey::from_bytes(&[200; 32])).is_err());
         assert_eq!(device.standing_keys().len(), MAX_DOOR_KEYS);
         assert!(device.withdraw(&key.verifying_key().to_bytes()));
         assert!(!device.withdraw(&key.verifying_key().to_bytes()), "withdrawn once");

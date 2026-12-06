@@ -306,7 +306,7 @@ mod tests {
     fn a_reach_serving(key: ed25519_dalek::SigningKey, handler: PeerHandler) -> Arc<kotton_peer::Reachability> {
         let reach = kotton_peer::Reachability::new(kotton_peer::nat::NatNetworkConfig::default());
         let door = key.verifying_key().to_bytes();
-        reach.stand("this device", key).unwrap();
+        reach.stand(key).unwrap();
         reach.serve_standing(&door, handler);
         Arc::new(reach)
     }
