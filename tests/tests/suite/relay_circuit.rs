@@ -89,7 +89,7 @@ async fn hold_door(
     let label_key = random_key();
     let label = did_of(&pub_of(&label_key));
     let client = RelayClient::new(relay_url, label_key);
-    let door = Door::new(std::slice::from_ref(door_key), Arc::new(admits)).unwrap();
+    let door = Door::one(door_key, Arc::new(admits));
     let served = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&served);
     let task = tokio::spawn(async move {

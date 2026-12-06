@@ -20,13 +20,21 @@
 //! **Each door's static.** A door answers under the Montgomery form of the Ed25519 key it
 //! presents: a device's reservation under the device's key, a contact's door under the
 //! pair's key for the hour. The dialer holds that key before it begins and the pattern
-//! never sends it. A door holds at most [`MAX_DOOR_KEYS`] keys, since every first frame of
-//! the right length costs one trial for each.
+//! never sends it.
 //!
-//! **Who is admitted** is [`Admits`]'s answer, asked with the key the handshake delivered.
+//! **A door is a list of standings** ([`Door`]), none to [`MAX_DOOR_KEYS`], since every first
+//! frame of the right length costs one trial for each. A standing is a static and whom it
+//! admits ([`DoorStanding`]); no two of a door's statics have one Montgomery form. A door of
+//! no standing reads the version byte and the first frame, or waits them out, and closes,
+//! having written nothing, as a responder that holds no key the message opens under does. An
+//! admitted connection names the Ed25519 key of the static that answered
+//! ([`RelayedConnection::answered_under`]), and no person.
+//!
+//! **Who is admitted** is the [`Admits`] of the standing whose static the first message
+//! opened under, and of no other, asked with the key the handshake delivered.
 //! A door that does not admit the initiator by the key asks, in one form whatever the
 //! reason, for its events; the frame that answers carries the events a recovered device
-//! offers, or a recovery claim, and is put to [`Admits`] again. A refusal is the circuit
+//! offers, or a recovery claim, and is put to that standing's [`Admits`] again. A refusal is the circuit
 //! closing: no frame says why, and nothing here writes the initiator's key or identity down.
 //!
 //! **A claimant has no name** (#511). A device admitted on a recovery claim is known on its
@@ -151,29 +159,76 @@ impl DialEnded {
     }
 }
 
-/// The keys a door answers under, and who it admits.
-pub struct Door {
-    keys: Vec<StaticSecret>,
+/// One key a door answers under, and whom it admits there: a static, the Ed25519 key it is
+/// the Montgomery form of, and its own [`Admits`].
+#[derive(Clone)]
+pub struct DoorStanding {
+    secret: StaticSecret,
+    key: [u8; 32],
     admits: Arc<dyn Admits>,
 }
 
+impl DoorStanding {
+    /// A standing answering under the Montgomery form of `key`, admitting whom `admits` admits.
+    pub fn new(key: &SigningKey, admits: Arc<dyn Admits>) -> Self {
+        Self {
+            secret: kotton_crypto::x25519::ed25519_priv_to_x25519(key),
+            key: key.verifying_key().to_bytes(),
+            admits,
+        }
+    }
+
+    /// The Ed25519 key this standing answers under.
+    pub fn key(&self) -> [u8; 32] {
+        self.key
+    }
+}
+
+/// A door: a list of standings, none to [`MAX_DOOR_KEYS`]. Who is admitted is asked of the
+/// standing whose static the first message opened under, and of no other.
+pub struct Door {
+    statics: Vec<StaticSecret>,
+    standings: Vec<DoorStanding>,
+}
+
 impl Door {
-    /// A door answering under the Montgomery form of each of `keys`, at least one and at most
-    /// [`MAX_DOOR_KEYS`], admitting whom `admits` admits.
-    pub fn new(keys: &[SigningKey], admits: Arc<dyn Admits>) -> Result<Self, TransportError> {
-        if keys.is_empty() || keys.len() > MAX_DOOR_KEYS {
+    /// A door of `standings`, at most [`MAX_DOOR_KEYS`], no two of whose statics have one
+    /// Montgomery form. A door of none reads the version byte and the first frame, or waits
+    /// them out, and closes, having written nothing.
+    pub fn new(standings: Vec<DoorStanding>) -> Result<Self, TransportError> {
+        if standings.len() > MAX_DOOR_KEYS {
             return Err(TransportError::ConfigError(format!(
-                "a door answers under one to {MAX_DOOR_KEYS} keys, not {}",
-                keys.len()
+                "a door answers under none to {MAX_DOOR_KEYS} keys, not {}",
+                standings.len()
             )));
         }
+        let mut forms = std::collections::HashSet::with_capacity(standings.len());
+        for standing in &standings {
+            if !forms.insert(x25519_dalek::PublicKey::from(&standing.secret).to_bytes()) {
+                return Err(TransportError::ConfigError(
+                    "a door answers under no two keys of one Montgomery form".into(),
+                ));
+            }
+        }
         Ok(Self {
-            keys: keys
-                .iter()
-                .map(kotton_crypto::x25519::ed25519_priv_to_x25519)
-                .collect(),
-            admits,
+            statics: standings.iter().map(|s| s.secret.clone()).collect(),
+            standings,
         })
+    }
+
+    /// A door of one standing: under the Montgomery form of `key`, admitting whom `admits`
+    /// admits.
+    pub fn one(key: &SigningKey, admits: Arc<dyn Admits>) -> Self {
+        let standing = DoorStanding::new(key, admits);
+        Self {
+            statics: vec![standing.secret.clone()],
+            standings: vec![standing],
+        }
+    }
+
+    /// The Ed25519 key of each standing, in the door's order.
+    pub fn keys(&self) -> Vec<[u8; 32]> {
+        self.standings.iter().map(DoorStanding::key).collect()
     }
 }
 
@@ -279,6 +334,7 @@ impl Place {
 pub struct RelayedConnection<S> {
     inner: Mutex<Carried<S>>,
     peer: Peer,
+    answered: [u8; 32],
     broken: AtomicBool,
 }
 
@@ -316,6 +372,12 @@ impl<S> RelayedConnection<S> {
     /// The `did:key` of the peer's Ed25519 key, where the peer is a key; a claimant has none.
     pub fn peer_did(&self) -> Option<&str> {
         self.peer.did()
+    }
+
+    /// The Ed25519 key of the static that answered: on the door's side the key of the
+    /// standing the first message opened under, on the dialer's the key it dialled.
+    pub fn answered_under(&self) -> [u8; 32] {
+        self.answered
     }
 
     /// Whether the link has ended because a request on it ended before its whole answer was
@@ -473,6 +535,7 @@ where
             inner: Mutex::new(Carried { stream: Some(stream), channel }),
             broken: AtomicBool::new(false),
             peer: Peer::Key(DidKeyMethod::from_public_key(&responder).to_string()),
+            answered: *responder.as_bytes(),
         })
     }
 
@@ -517,13 +580,16 @@ where
             return Err(closed());
         };
         let (responder, second) =
-            Responder::answer_opening(&door.keys, version, first).map_err(|_| closed())?;
+            Responder::answer_opening(&door.statics, version, first).map_err(|_| closed())?;
+        // Who is admitted is asked of the standing the first message opened under alone.
+        let standing = door.standings.get(responder.key_index()).ok_or_else(closed)?;
+        let admits = &standing.admits;
         send(&mut stream, &second).await?;
         let third = read_body(&mut stream).await?.ok_or_else(closed)?;
         let admitting = responder.read_third(&third).map_err(|_| closed())?;
         let initiator = admitting.initiator().to_bytes();
 
-        let (peer, channel) = match door.admits.by_key(&initiator) {
+        let (peer, channel) = match admits.by_key(&initiator) {
             Some(key) => {
                 let (first, channel) = admitting
                     .answer(Answer::Admitted { latest: None })
@@ -537,8 +603,7 @@ where
                 let mut asked = asked.map_err(|_| closed())?;
                 let body = read_body(&mut stream).await?.ok_or_else(closed)?;
                 let peer = match asked.read_reply(&body).map_err(|_| closed())? {
-                    AskReply::Events(events) => door
-                        .admits
+                    AskReply::Events(events) => admits
                         .by_events(&initiator, &events)
                         .map(|key| did_of(&key).map(Peer::Key))
                         .transpose()?,
@@ -551,7 +616,7 @@ where
                             .and_then(|authority| asked.expected_claim_tag(&authority, claim.key()))
                             .is_some_and(|expected| claim.tag_matches(&expected));
                         if tagged {
-                            door.admits.by_claim(claim.key()).map(|aid| Peer::Claim { aid })
+                            admits.by_claim(claim.key()).map(|aid| Peer::Claim { aid })
                         } else {
                             None
                         }
@@ -567,6 +632,7 @@ where
             inner: Mutex::new(Carried { stream: Some(stream), channel }),
             broken: AtomicBool::new(false),
             peer,
+            answered: standing.key,
         })
     }
 
@@ -1150,7 +1216,7 @@ mod tests {
             )),
             admission,
         );
-        Door::new(std::slice::from_ref(own), Arc::new(held)).unwrap()
+        Door::one(own, Arc::new(held))
     }
 
     fn place() -> Place {
@@ -1894,7 +1960,7 @@ mod tests {
             ("a claim whose named key is no point", misnamed(not_a_point), false, 0),
             ("a claim by the authority the identity commits", claiming(authority.clone()), true, 1),
         ] {
-            let door = Door::new(std::slice::from_ref(&door_key), counting.clone()).unwrap();
+            let door = Door::one(&door_key, counting.clone());
             let (s_io, c_io) = tokio::io::duplex(64 * 1024);
             let server = tokio::spawn(async move { RelayedConnection::accept(s_io, &door, place()).await.map(drop) });
             let dialled = RelayedConnection::connect(c_io, &claimant, &pub_of(&door_key), &offer).await;
@@ -1972,14 +2038,215 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A door holds one to [`MAX_DOOR_KEYS`] keys, and is not made with more.
+    /// A door holds none to [`MAX_DOOR_KEYS`] standings, and is not made with more, nor with
+    /// two whose statics have one Montgomery form.
     #[test]
-    fn a_door_holds_at_most_its_bound_of_keys() {
+    fn a_door_is_refused_two_standings_of_one_montgomery_form() {
         let admits: Arc<dyn Admits> = Arc::new(HeldKeys::only(Arc::default()));
+        let standing = |k: &SigningKey| DoorStanding::new(k, Arc::clone(&admits));
         let keys: Vec<SigningKey> = (0..=MAX_DOOR_KEYS as u8).map(|n| key(100 + n)).collect();
-        assert!(Door::new(&keys[..MAX_DOOR_KEYS], Arc::clone(&admits)).is_ok());
-        assert!(Door::new(&keys, Arc::clone(&admits)).is_err());
-        assert!(Door::new(&[], admits).is_err());
+        let standings: Vec<DoorStanding> = keys.iter().map(standing).collect();
+        assert!(Door::new(Vec::new()).is_ok(), "a door of no standing is made");
+        assert!(Door::new(standings[..MAX_DOOR_KEYS].to_vec()).is_ok(), "a door of its bound is made");
+        assert!(Door::new(standings.clone()).is_err(), "one more than the bound");
+        let twice = vec![standing(&keys[0]), standing(&keys[1]), standing(&keys[0])];
+        assert!(Door::new(twice).is_err(), "two standings of one Montgomery form");
+        // Two standings of one form, each with a set of its own: still refused.
+        let other: Arc<dyn Admits> = Arc::new(HeldKeys::only(Arc::default()));
+        let apart = vec![standing(&keys[2]), DoorStanding::new(&keys[2], other)];
+        assert!(Door::new(apart).is_err(), "two standings of one form, each with its own set");
+    }
+
+    /// A door of two standings, each a static and a set of its own: `(key, admitted by key,
+    /// admission)` for each.
+    fn door_of(standings: &[(&SigningKey, &[[u8; 32]], &Admission)]) -> Arc<Door> {
+        let standings = standings
+            .iter()
+            .map(|(k, admitted, admission)| {
+                let set = admitted.iter().map(|a| VerifyingKey::from_bytes(a).unwrap()).collect::<HashSet<_>>();
+                DoorStanding::new(k, Arc::new(HeldKeys::new(Arc::new(RwLock::new(set)), (*admission).clone())))
+            })
+            .collect();
+        Arc::new(Door::new(standings).unwrap())
+    }
+
+    /// One dial of `dialer` to `door` under `towards`, offering `offer`: the dialer's reading
+    /// and the door's, each the key that answered where admitted.
+    async fn answered(
+        door: &Arc<Door>,
+        dialer: &SigningKey,
+        towards: &SigningKey,
+        offer: &CircuitOffer,
+    ) -> (Result<[u8; 32], TransportError>, Result<([u8; 32], Peer), TransportError>) {
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let door = Arc::clone(door);
+        let server = tokio::spawn(async move {
+            RelayedConnection::accept(s_io, &door, place())
+                .await
+                .map(|c| (c.answered_under(), c.peer().clone()))
+        });
+        let dialled = RelayedConnection::connect(c_io, dialer, &pub_of(towards), offer)
+            .await
+            .map(|c| c.answered_under());
+        (dialled, server.await.unwrap())
+    }
+
+    /// **A door admits each set under its own key and no other**: by key, by events and by a
+    /// claim. Of a door's two standings, each is asked whom it admits only for a first message
+    /// that opened under its own static: a key, a recovered device's events and a recovery
+    /// claim each admitted under one are refused under the other, and what the events admit is
+    /// written to the admission of the standing that admitted them alone.
+    #[tokio::test]
+    async fn a_door_admits_each_set_under_its_own_key_and_no_other() {
+        use kotton_crypto::kel_verify::{build_inception, build_mnemonic_rotation, kel_recovery_pubkey};
+        let (first, second) = (key(50), key(51));
+        let (held_first, held_second) = (key(52), key(53));
+
+        // By events: the first standing hosts a tip, and a rotation of it names `recovered`.
+        let seed = [42u8; 32];
+        let rung = |i| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, i));
+        let tip = build_inception(&key(30), &[rung(0)]);
+        let recovered = key(31);
+        let rotation = build_mnemonic_rotation(&tip, &seed, 0, &recovered, 0, &[rung(0)]);
+        let hosting_tip = Admission::default();
+        hosting_tip.tips.write().unwrap().insert(tip.aid.to_string(), tip.clone());
+        // By a claim: the second standing hosts an identity whose inception commits `authority`.
+        let (claimant, authority) = (key(2), key(11));
+        let hosting_authority = Admission::default();
+        let held = build_inception(&key(10), &[pub_of(&authority)]);
+        hosting_authority.learn_chain(std::slice::from_ref(&held));
+
+        let door = door_of(&[
+            (&first, &[pub_of(&held_first)], &hosting_tip),
+            (&second, &[pub_of(&held_second)], &hosting_authority),
+        ]);
+        let none = CircuitOffer::default();
+        let events = CircuitOffer { events: vec![rotation.clone()], claim: None };
+        let claim = claiming(authority.clone());
+
+        // By key.
+        for (dialer, towards, admitted) in [
+            (&held_first, &first, true),
+            (&held_first, &second, false),
+            (&held_second, &second, true),
+            (&held_second, &first, false),
+        ] {
+            let (dialled, door_side) = answered(&door, dialer, towards, &none).await;
+            if admitted {
+                assert_eq!(dialled.unwrap(), pub_of(towards));
+                let (under, peer) = door_side.expect("admitted under its own standing");
+                assert_eq!(under, pub_of(towards), "answered under the standing dialled");
+                assert_eq!(peer, Peer::Key(did_of(&pub_of(dialer)).unwrap()));
+            } else {
+                assert!(
+                    matches!(dialled, Err(TransportError::NotAdmitted)),
+                    "a key one standing admits, dialled under the other: {dialled:?}"
+                );
+                assert!(door_side.is_err());
+            }
+        }
+
+        // By events: admitted under the standing that hosts the tip, and written to its
+        // admission alone.
+        let (dialled, door_side) = answered(&door, &recovered, &second, &events).await;
+        assert!(dialled.is_err() && door_side.is_err(), "events the other standing's tip admits");
+        assert!(hosting_tip.admitted(&pub_of(&recovered)).is_none(), "nothing written for a refusal");
+        assert!(hosting_authority.admitted(&pub_of(&recovered)).is_none());
+        let (dialled, door_side) = answered(&door, &recovered, &first, &events).await;
+        assert_eq!(dialled.unwrap(), pub_of(&first));
+        assert_eq!(door_side.expect("admitted by its events").0, pub_of(&first));
+        assert!(hosting_tip.admitted(&pub_of(&recovered)).is_some(), "written to the standing that admitted");
+        assert!(hosting_authority.admitted(&pub_of(&recovered)).is_none(), "and to no other");
+
+        // By a claim: admitted under the standing that hosts the authority alone.
+        let (dialled, door_side) = answered(&door, &claimant, &first, &claim).await;
+        assert!(dialled.is_err() && door_side.is_err(), "a claim the other standing's identity commits");
+        let (dialled, door_side) = answered(&door, &claimant, &second, &claim).await;
+        assert_eq!(dialled.unwrap(), pub_of(&second));
+        let (under, peer) = door_side.expect("admitted by its claim");
+        assert_eq!(under, pub_of(&second));
+        assert_eq!(peer, Peer::Claim { aid: held.aid.to_string() });
+    }
+
+    /// **An admitted connection names the key that answered**: at a door of two standings, on
+    /// a stream and at a QUIC listener, the door's side names the Ed25519 key of the standing
+    /// the first message opened under, and the dialer's the key it dialled.
+    #[tokio::test]
+    async fn an_admitted_connection_names_the_key_that_answered() {
+        use crate::transport::quic::connection::{dial, QuicDoorListener};
+        let (first, second, dialer) = (key(60), key(61), key(62));
+        let admission = Admission::default();
+        let door = door_of(&[(&first, &[pub_of(&dialer)], &admission), (&second, &[pub_of(&dialer)], &admission)]);
+        for towards in [&first, &second] {
+            let (dialled, door_side) = answered(&door, &dialer, towards, &CircuitOffer::default()).await;
+            assert_eq!(dialled.unwrap(), pub_of(towards), "the dialer names the key it dialled");
+            assert_eq!(door_side.unwrap().0, pub_of(towards), "the door names the standing that answered");
+        }
+
+        let listener = QuicDoorListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::into_inner(door).expect("the one handle to the door"),
+        )
+        .unwrap();
+        let addr = listener.local_addr();
+        for towards in [&second, &first] {
+            let (offer, responder) = (CircuitOffer::default(), pub_of(towards));
+            let (dialled, accepted) = tokio::join!(
+                dial(addr, &dialer, &responder, &offer, None, std::time::Duration::from_secs(5)),
+                listener.accept(),
+            );
+            assert_eq!(dialled.map_err(DialEnded::into_error).unwrap().answered_under(), pub_of(towards));
+            assert_eq!(accepted.expect("admitted at the listener").answered_under(), pub_of(towards));
+        }
+    }
+
+    /// **A door with no standing reads one frame and writes nothing**, on a stream and at a
+    /// QUIC listener: it reads the version byte and the first frame whole, or waits them out,
+    /// and closes, having written nothing, as a responder that holds no key the message opens
+    /// under does.
+    #[tokio::test]
+    async fn a_door_with_no_standing_reads_one_frame_and_writes_nothing() {
+        use std::time::Duration;
+        let (door_key, dialer) = (key(70), key(71));
+        let (_, opening) = Initiator::open(
+            &kotton_crypto::x25519::ed25519_priv_to_x25519(&dialer),
+            &kotton_crypto::x25519::ed25519_pub_to_x25519(&kotton_crypto::ed25519::verifying_key(&door_key)),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // On a stream: the door waits until the first frame is whole, then closes.
+        let (s_io, mut c_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let door = Door::new(Vec::new()).unwrap();
+            RelayedConnection::accept(s_io, &door, place()).await.map(drop)
+        });
+        c_io.write_all(&opening[..opening.len() / 2]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!server.is_finished(), "the door closed before the first frame was whole");
+        c_io.write_all(&opening[opening.len() / 2..]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), server).await.expect("the door closes").unwrap();
+        assert!(ended.is_err(), "a door of no standing admits nobody");
+        let mut written = Vec::new();
+        c_io.read_to_end(&mut written).await.unwrap();
+        assert!(written.is_empty(), "the door wrote {} bytes", written.len());
+
+        // On a stream, waited out: half a frame, then nothing, until the first frame's wait.
+        let (s_io, mut c_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let door = Door::new(Vec::new()).unwrap();
+            let now = tokio::time::Instant::now();
+            RelayedConnection::accept_by(s_io, &door, place(), now + Duration::from_millis(300), now + ADMIT_WAIT)
+                .await
+                .map(drop)
+        });
+        c_io.write_all(&opening[..opening.len() / 2]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), server).await.expect("the wait ends it").unwrap();
+        assert!(ended.is_err());
+        let mut written = Vec::new();
+        c_io.read_to_end(&mut written).await.unwrap();
+        assert!(written.is_empty(), "the door wrote {} bytes", written.len());
     }
 
     /// A reservation holds at most [`MAX_OPENING`] circuits in their opening; a place frees

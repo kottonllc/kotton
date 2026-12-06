@@ -34,7 +34,7 @@ fn held(keys: &[&SigningKey]) -> Arc<RwLock<HashSet<VerifyingKey>>> {
 
 /// A peer listener at loopback under `door_key`, admitting `keys`.
 fn listening(door_key: &SigningKey, keys: &[&SigningKey]) -> QuicDoorListener {
-    let door = Door::new(std::slice::from_ref(door_key), Arc::new(HeldKeys::only(held(keys)))).unwrap();
+    let door = Door::one(door_key, Arc::new(HeldKeys::only(held(keys))));
     QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap()
 }
 

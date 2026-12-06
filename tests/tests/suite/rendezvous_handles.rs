@@ -43,11 +43,7 @@ async fn a_relayed_circuit_connects_under_pair_handles() {
         .next()
         .expect("a current-epoch reservation handle derives");
     let a_client = RelayClient::new(&url, handle.signing_key);
-    let door = Door::new(
-        std::slice::from_ref(&a),
-        Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap()]))))),
-    )
-    .unwrap();
+    let door = Door::one(&a, Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap()]))))));
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let reservation = tokio::spawn(async move {
         let _ = a_client.run_reservation(door, tx).await;

@@ -241,7 +241,7 @@ pub fn listen_introduced(
     bind: SocketAddr,
     expect: IntroducedPeer,
 ) -> TransportResult<(QuicDoorListener, Arc<FilterCounts>)> {
-    let door = Door::new(std::slice::from_ref(device_key), admitting_one(peer_key))?;
+    let door = Door::one(device_key, admitting_one(peer_key));
     let std_socket = std::net::UdpSocket::bind(bind)
         .map_err(|e| TransportError::ConnectionFailed(format!("bind {bind}: {e}")))?;
     let socket = IntroducedSocket::new(std_socket, expect)

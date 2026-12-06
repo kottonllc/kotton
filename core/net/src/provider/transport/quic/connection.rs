@@ -303,6 +303,13 @@ impl QuicChannel {
         self.inner.peer()
     }
 
+    /// The Ed25519 key of the static that answered: on the listener's side the key of the
+    /// standing the first message opened under, on the dialer's the key it dialled
+    /// ([`RelayedConnection::answered_under`]).
+    pub fn answered_under(&self) -> [u8; 32] {
+        self.inner.answered_under()
+    }
+
     /// The address the far side is reached at.
     pub fn remote_address(&self) -> SocketAddr {
         self.conn.remote_address()

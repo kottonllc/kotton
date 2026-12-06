@@ -134,7 +134,7 @@ impl KnockFront {
         if self.doors.read().unwrap().contains_key(&knock) {
             return Err(TransportError::ConnectionFailed("a door is already open for this knock".into()));
         }
-        let door = Door::new(std::slice::from_ref(responder), admitting_one(admit))?;
+        let door = Door::one(responder, admitting_one(admit));
         let (tx, rx) = mpsc::channel(DOOR_QUEUE);
         let socket = DoorSocket {
             socket: Arc::clone(&self.socket),

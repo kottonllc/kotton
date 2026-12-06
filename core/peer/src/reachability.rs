@@ -439,10 +439,7 @@ impl Reachability {
     /// this device's key and admits whom [`paired_keys`](Self::paired_keys) and
     /// [`admission`](Self::admission) admit, read at each connection.
     fn peer_door(&self) -> Result<Door, TransportError> {
-        Door::new(
-            std::slice::from_ref(&self.signing_key),
-            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
-        )
+        Ok(Door::one(&self.signing_key, Arc::new(HeldKeys::new(self.paired_keys(), self.admission()))))
     }
 
     /// The names this device announces its open door under on the network keyed
@@ -798,16 +795,7 @@ async fn hold_reservation(
         }
     });
 
-    let door = match Door::new(
-        std::slice::from_ref(&device_key),
-        Arc::new(HeldKeys::new(paired_keys, admission)),
-    ) {
-        Ok(door) => Arc::new(door),
-        Err(e) => {
-            tracing::error!(error = %e, "reservation: no door to answer at; giving up");
-            return;
-        }
-    };
+    let door = Arc::new(Door::one(&device_key, Arc::new(HeldKeys::new(paired_keys, admission))));
     loop {
         // Each stand in a channel of its own at this relay, held to its key: the relay's key
         // from its line, so a channel that delivers another is closed. A door at a relay whose
