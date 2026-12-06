@@ -184,8 +184,12 @@ pub async fn deliver_here(
             )?;
             let socket = std::net::UdpSocket::bind((bind_ip, 0))?;
             let (auth_key, target_pub, front) = (attempt.auth_key.clone(), attempt.target_pub, beacon.addr);
+            // The whole dial, QUIC's connection and the handshake together, is held to
+            // KNOCK_WITHIN: a front that completes QUIC under the knock and answers no frame
+            // is passed over at the bound, as one that never answers is.
             dials.spawn(async move {
-                dial_knocked(&auth_key, target_pub, socket, front, knock, KNOCK_WITHIN).await
+                tokio::time::timeout(KNOCK_WITHIN, dial_knocked(&auth_key, target_pub, socket, front, knock, KNOCK_WITHIN))
+                    .await
             });
         }
     }
@@ -193,7 +197,7 @@ pub async fn deliver_here(
         return Err(anyhow!("no open door is heard on this network"));
     }
     while let Some(dialled) = dials.join_next().await {
-        let Ok(Ok(conn)) = dialled else { continue };
+        let Ok(Ok(Ok(conn))) = dialled else { continue };
         dials.abort_all();
         let answer = conn
             .request(&body)
@@ -330,4 +334,91 @@ mod tests {
             }
         }
     }
+
+    /// **A front that completes QUIC under the knock and answers no frame is passed over within
+    /// `KNOCK_WITHIN`.** Behind the beacon's address stands a front that takes the knock off
+    /// each datagram and puts it back on each answer, in front of a QUIC listener that accepts
+    /// every connection and its stream and never writes a frame. Every dial completes QUIC
+    /// there, and the delivery ends as no door being theirs, inside the bound.
+    #[tokio::test]
+    async fn a_front_that_completes_quic_and_answers_no_frame_is_passed_over_within_the_bound() {
+        use std::collections::HashMap;
+        use tokio::net::UdpSocket;
+        const KNOCK: usize = 16;
+        let config = kotton_net::transport::quic::beneath::prefixed_listener_config().unwrap();
+        let listener = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let inner = listener.local_addr().unwrap();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let silent_listener = tokio::spawn({
+            let completed = Arc::clone(&completed);
+            async move {
+                let mut held = Vec::new();
+                while let Some(incoming) = listener.accept().await {
+                    let Ok(conn) = incoming.await else { continue };
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    held.push(conn.clone());
+                    tokio::spawn(async move {
+                        let stream = conn.accept_bi().await;
+                        std::future::pending::<()>().await;
+                        drop(stream);
+                    });
+                }
+            }
+        });
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let front_at = front.local_addr().unwrap();
+        let forwarding = tokio::spawn({
+            let front = Arc::clone(&front);
+            async move {
+                let mut legs: HashMap<std::net::SocketAddr, Arc<UdpSocket>> = HashMap::new();
+                let mut buf = vec![0u8; 65_535];
+                loop {
+                    let Ok((n, from)) = front.recv_from(&mut buf).await else { continue };
+                    if n <= KNOCK {
+                        continue;
+                    }
+                    let knock: [u8; KNOCK] = buf[..KNOCK].try_into().unwrap();
+                    let leg = match legs.get(&from) {
+                        Some(leg) => Arc::clone(leg),
+                        None => {
+                            let leg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                            let (back, front) = (Arc::clone(&leg), Arc::clone(&front));
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 65_535];
+                                while let Ok((n, _)) = back.recv_from(&mut buf).await {
+                                    let _ = front.send_to(&[knock.as_slice(), &buf[..n]].concat(), from).await;
+                                }
+                            });
+                            legs.insert(from, Arc::clone(&leg));
+                            leg
+                        }
+                    };
+                    let _ = leg.send_to(&buf[KNOCK..n], inner).await;
+                }
+            }
+        });
+
+        let beacon = crate::local_network::Beacon { name: hex::encode([7u8; 16]), addr: front_at };
+        let started = tokio::time::Instant::now();
+        let delivered = tokio::time::timeout(
+            KNOCK_WITHIN * 5,
+            deliver_here(
+                &[beacon],
+                &[9u8; 32],
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                &SigningKey::from_bytes(&[1u8; 32]),
+                &SigningKey::from_bytes(&[2u8; 32]).verifying_key().to_bytes(),
+                &a_message(),
+            ),
+        )
+        .await
+        .expect("the delivery was held past every bound by a front that answers no frame");
+        let took = started.elapsed();
+        assert!(delivered.is_err(), "a silent front was taken for a door: {delivered:?}");
+        assert!(completed.load(Ordering::SeqCst) > 0, "no dial completed QUIC at the front");
+        assert!(took < KNOCK_WITHIN + std::time::Duration::from_millis(500), "passed over after {took:?}");
+        forwarding.abort();
+        silent_listener.abort();
+    }
+
 }
