@@ -123,7 +123,7 @@ pub trait DeviceUsers {
     /// The `node` record must already be resolved from the paired-nodes DB by the
     /// caller (the daemon IPC handler).
     ///
-    /// Internally calls [`direct_dial`] → [`QuicPeerChannel`] → [`KottonPeerObjectStorage`].
+    /// Internally calls [`direct_dial`] → [`kotton_peer::DirectChannel`] → [`KottonPeerObjectStorage`].
     async fn open_peer_storage(
         &self,
         node: kotton_wire::peer::PairedNode,
@@ -449,7 +449,7 @@ impl DeviceUsers for DeviceRuntime {
     /// The `node` record must already be resolved from the paired-nodes DB by the
     /// caller (the daemon IPC handler).
     ///
-    /// Internally calls [`direct_dial`] → [`QuicPeerChannel`] → [`KottonPeerObjectStorage`].
+    /// Internally calls [`direct_dial`] → [`kotton_peer::DirectChannel`] → [`KottonPeerObjectStorage`].
     async fn open_peer_storage(
         &self,
         node: kotton_wire::peer::PairedNode,

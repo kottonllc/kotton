@@ -2,12 +2,10 @@
 //! Peer communication channel abstraction.
 //!
 //! [`PeerChannel`] is the single I/O primitive used by [`KottonPeerObjectStorage`].
-//! [`QuicPeerChannel`] wraps a live `quinn::Connection` — one bi-directional QUIC
-//! stream is opened per request, matching the same 4-byte-BE-length-prefix framing
-//! used by the local IPC channel (see `crates/03_providers/ipc/src/client.rs`).
+//! [`DirectChannel`] carries it on the handshake's channel over a QUIC connection's one
+//! stream; [`RedialingChannel`] holds a link that outlives the connection under it.
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---------------------------------------------------------------------------
 // PeerChannel trait
@@ -36,62 +34,17 @@ pub trait PeerChannel: Send + Sync {
     fn is_closed(&self) -> bool {
         false
     }
-
-    /// The peer's refusal of this side's key at the handshake, when that is
-    /// how this link ended ([`RefusedAtHandshake`]). `None` for a link that is
-    /// alive, or that ended any other way.
-    fn refused(&self) -> Option<RefusedAtHandshake> {
-        None
-    }
-}
-
-/// **The peer refused this side's key at the handshake.** The pinned peer
-/// closed the connection with a TLS alert after this side's certificate
-/// reached it — the one way a peer says *your key is not one I admit*, since
-/// a key it does not admit never gets past the handshake to be answered a
-/// request. The close arrives under the handshake's keys, which only the peer
-/// that proved its pinned key holds, so a relay or a forwarder between the two
-/// cannot send it; a connection dropped, reset or timed out is never one.
-///
-/// A request on a link that ended this way fails with this as its error,
-/// found with [`refused_at_handshake`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the peer refused this key at the handshake (TLS alert {alert})")]
-pub struct RefusedAtHandshake {
-    /// The TLS alert the peer closed with.
-    pub alert: u8,
-}
-
-/// The peer's refusal of this side's key at the handshake, if `error` is one —
-/// a request's error, wherever in its chain the refusal was set.
-pub fn refused_at_handshake(error: &anyhow::Error) -> Option<RefusedAtHandshake> {
-    error.chain().find_map(|e| e.downcast_ref::<RefusedAtHandshake>().copied())
 }
 
 /// Whether `error`, wherever in its chain, is the peer's own word that this side's key is not
-/// admitted there as things stand: on the handshake's path, its ask for events when the dial
-/// had none to offer ([`kotton_sys::net::TransportError::NotAdmitted`]); on a path whose TLS
-/// still carries identity, its alert ([`RefusedAtHandshake`]). Each is said under keys only
-/// the peer holds, so nothing between the two can say it. A close with no ask before it, or
-/// after an offer was made, is neither.
+/// admitted there as things stand: its ask for events when the dial had none to offer
+/// ([`kotton_sys::net::TransportError::NotAdmitted`]). It is said under the handshake's keys,
+/// which only the peer holds, so nothing between the two can say it. A close with no ask
+/// before it, or after an offer was made, is not one.
 pub fn refused_this_key(error: &anyhow::Error) -> bool {
     error.chain().any(|e| {
         matches!(e.downcast_ref::<kotton_sys::net::TransportError>(), Some(kotton_sys::net::TransportError::NotAdmitted))
-            || e.downcast_ref::<RefusedAtHandshake>().is_some()
     })
-}
-
-/// The refusal a QUIC connection's close is, if it is one: the peer closed it
-/// with a crypto error, which carries a TLS alert (RFC 9001 §4.8). A close by
-/// this side, an application's close, a reset or a timeout is not.
-fn refusal_of(reason: &quinn::ConnectionError) -> Option<RefusedAtHandshake> {
-    match reason {
-        quinn::ConnectionError::ConnectionClosed(close) => {
-            let code = u64::from(close.error_code);
-            (0x100..=0x1ff).contains(&code).then_some(RefusedAtHandshake { alert: (code & 0xff) as u8 })
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,17 +84,15 @@ pub type Redial = Box<
 /// is not sent again: it fails to its caller, and whether it took effect at the peer is not
 /// known.
 ///
-/// **A new dial is a new handshake.** It runs the whole mTLS exchange against
-/// the peer's pinned key, and the peer checks this device against its allowlist
-/// as it stands *now*: a device unpaired or a tenant dropped since the first
-/// dial is refused at the handshake, exactly as a first dial would be. That
-/// holds **by construction**, and it is load-bearing: every rung of the dial
-/// builds a fresh client config (and the relay rung a fresh client), so there is
-/// no TLS session ticket to resume — and a resumed TLS 1.3 session would not
-/// run the peer's client-certificate check again. A redial that reused a config
-/// would carry a stale admission. `a_device_unpaired_since_the_first_dial_is_refused_on_the_redial`
-/// shows the peer re-asks its allowlist on a fresh handshake; that `open_channel`
-/// never reuses a config is the by-construction half, and no test holds it.
+/// **A new dial is a new handshake.** It runs the whole handshake against the
+/// peer's pinned key, and the peer checks this device against its allowlist as
+/// it stands *now*: a device unpaired or a tenant dropped since the first dial
+/// is asked for its events and, with none offered, refused, exactly as a first
+/// dial would be. Nothing of the first handshake is resumed — the transport
+/// beneath carries no identity and no session ticket stands for an admission —
+/// so a redial cannot carry a stale one.
+/// `a_device_unpaired_since_the_first_dial_is_refused_on_the_redial` shows the
+/// peer re-asks its allowlist on a fresh handshake.
 pub struct RedialingChannel {
     link: tokio::sync::Mutex<std::sync::Arc<dyn PeerChannel>>,
     redial: Redial,
@@ -210,103 +161,6 @@ impl PeerChannel for DirectChannel {
 }
 
 // ---------------------------------------------------------------------------
-// QuicPeerChannel
-// ---------------------------------------------------------------------------
-
-/// A [`PeerChannel`] backed by a live `quinn::Connection`.
-///
-/// Each [`request`] call opens a single bidirectional QUIC stream, writes the
-/// request (4-byte BE length prefix + payload) on the send half, reads the
-/// response (4-byte BE length prefix + payload) from the recv half, then closes
-/// the send half. The quinn connection is kept alive across multiple calls.
-///
-/// Concurrency: all operations are safe to call concurrently — quinn multiplexes
-/// streams over the same connection in parallel.
-#[derive(Clone)]
-pub struct QuicPeerChannel {
-    conn: std::sync::Arc<quinn::Connection>,
-}
-
-impl QuicPeerChannel {
-    /// Wrap an established [`quinn::Connection`].
-    pub fn new(conn: quinn::Connection) -> Self {
-        Self {
-            conn: std::sync::Arc::new(conn),
-        }
-    }
-
-    /// The maximum response size the channel will read (10 MB).
-    ///
-    /// Responses larger than this are rejected to prevent memory exhaustion by
-    /// a misbehaving peer.
-    pub const MAX_RESPONSE_BYTES: u32 = 10 * 1024 * 1024;
-}
-
-#[async_trait]
-impl PeerChannel for QuicPeerChannel {
-    /// One exchange ([`Self::exchange`]); when it fails because the peer
-    /// refused this key at the handshake, that refusal is its error.
-    async fn request(&self, req_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.exchange(req_bytes).await.map_err(|e| match self.refused() {
-            Some(refused) => anyhow::Error::new(refused).context(format!("{e:#}")),
-            None => e,
-        })
-    }
-
-    fn is_closed(&self) -> bool {
-        self.conn.close_reason().is_some()
-    }
-
-    fn refused(&self) -> Option<RefusedAtHandshake> {
-        self.conn.close_reason().as_ref().and_then(refusal_of)
-    }
-}
-
-impl QuicPeerChannel {
-    /// Open a stream, write the framed request, and read the framed answer.
-    async fn exchange(&self, req_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        // Open a bidirectional stream for this single request/response exchange.
-        let (mut send, mut recv) = self
-            .conn
-            .open_bi()
-            .await
-            .map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
-
-        // Write 4-byte BE length + payload
-        let len = req_bytes.len() as u32;
-        send.write_u32(len)
-            .await
-            .map_err(|e| anyhow::anyhow!("write length failed: {e}"))?;
-        send.write_all(req_bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("write payload failed: {e}"))?;
-        send.finish()
-            .map_err(|e| anyhow::anyhow!("finish send failed: {e}"))?;
-
-        // Read 4-byte BE length + response payload
-        let resp_len = recv
-            .read_u32()
-            .await
-            .map_err(|e| anyhow::anyhow!("read response length failed: {e}"))?;
-
-        if resp_len > Self::MAX_RESPONSE_BYTES {
-            anyhow::bail!(
-                "peer response too large: {} bytes (max {})",
-                resp_len,
-                Self::MAX_RESPONSE_BYTES
-            );
-        }
-
-        let mut buf = vec![0u8; resp_len as usize];
-        recv.read_exact(&mut buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("read response payload failed: {e}"))?;
-
-        Ok(buf)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -351,14 +205,17 @@ pub(crate) mod mock {
     }
 }
 
-/// A link that outlives its connection, against a real QUIC peer on loopback
-/// whose idle timeout is short enough to pass inside a test.
+/// A link that outlives its connection, against a real peer listener on loopback whose idle
+/// timeout is short enough to pass inside a test: the handshake's channel on QUIC's one stream.
 #[cfg(test)]
 pub(crate) mod redial_tests {
     use super::*;
-    use kotton_net::transport::quic::tls::{self, Ed25519DeviceCert, PairedDeviceVerifier};
-    use std::collections::HashSet;
     use kotton_crypto::ed25519::VerifyingKey;
+    use kotton_net::transport::quic::beneath;
+    use kotton_net::transport::quic::connection;
+    use kotton_net::transport::quic::QuicDoorListener;
+    use kotton_net::transport::{CircuitOffer, Door, HeldKeys};
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
     use std::time::Duration;
@@ -368,11 +225,8 @@ pub(crate) mod redial_tests {
     /// smaller of the two ends' values, so the peer's alone decides it here.
     const IDLE: Duration = Duration::from_millis(300);
 
-    fn allowing(key: &ed25519_dalek::SigningKey) -> Arc<PairedDeviceVerifier> {
-        let mut keys = HashSet::new();
-        keys.insert(VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap());
-        PairedDeviceVerifier::new(Arc::new(RwLock::new(keys)))
-    }
+    /// How long a dial in these cases may take to be answered.
+    const WITHIN: Duration = Duration::from_secs(5);
 
     /// A paired peer on loopback that answers every request with its own
     /// bytes, and times a connection out after `idle` with nothing received.
@@ -386,42 +240,42 @@ pub(crate) mod redial_tests {
         echo_peer_admitting(server, Arc::new(RwLock::new(keys)), idle)
     }
 
-    /// [`echo_peer`], admitting whoever `allowed` holds *at each handshake* —
-    /// the live allowlist a real peer keeps, so a test can unpair a device.
+    /// A peer listener under `server`'s key with QUIC's idle timeout at `idle`, admitting
+    /// whoever `allowed` holds *at each connection* — the live set a real peer keeps, so a
+    /// test can unpair a device — and serving each admitted connection with `serve`.
+    fn peer_listening<F, Fut>(
+        server: &ed25519_dalek::SigningKey,
+        allowed: Arc<RwLock<HashSet<VerifyingKey>>>,
+        idle: Duration,
+        serve: F,
+    ) -> std::net::SocketAddr
+    where
+        F: Fn(kotton_net::transport::quic::QuicChannel) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut transport = beneath::listener_transport();
+        transport.max_idle_timeout(Some(idle.try_into().unwrap()));
+        let config = beneath::listener_config_with(beneath::listener_tls().unwrap(), transport).unwrap();
+        let door = Door::new(std::slice::from_ref(server), Arc::new(HeldKeys::only(allowed))).unwrap();
+        let listener = QuicDoorListener::bind_with(config, "127.0.0.1:0".parse().unwrap(), door).unwrap();
+        let addr = listener.local_addr();
+        tokio::spawn(async move {
+            while let Some(conn) = listener.accept().await {
+                tokio::spawn(serve(conn));
+            }
+        });
+        addr
+    }
+
+    /// [`echo_peer`], admitting whoever `allowed` holds at each connection.
     fn echo_peer_admitting(
         server: &ed25519_dalek::SigningKey,
         allowed: Arc<RwLock<HashSet<VerifyingKey>>>,
         idle: Duration,
     ) -> std::net::SocketAddr {
-        let cert = Ed25519DeviceCert::from_signing_key(server).unwrap();
-        let mut config = tls::build_peer_server_config(
-            &cert,
-            PairedDeviceVerifier::new(allowed),
-            Arc::new(rustls::crypto::ring::default_provider()),
-            None,
-        )
-        .unwrap();
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_idle_timeout(Some(idle.try_into().unwrap()));
-        config.transport_config(Arc::new(transport));
-        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = endpoint.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else { return };
-                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                        let len = recv.read_u32().await.unwrap();
-                        let mut buf = vec![0u8; len as usize];
-                        recv.read_exact(&mut buf).await.unwrap();
-                        send.write_u32(len).await.unwrap();
-                        send.write_all(&buf).await.unwrap();
-                        send.finish().unwrap();
-                    }
-                });
-            }
-        });
-        addr
+        peer_listening(server, allowed, idle, |conn| async move {
+            while let Ok(true) = conn.serve_one_request(|req| async move { req }).await {}
+        })
     }
 
     async fn dial(
@@ -429,16 +283,11 @@ pub(crate) mod redial_tests {
         server: &ed25519_dalek::SigningKey,
         addr: std::net::SocketAddr,
     ) -> anyhow::Result<Arc<dyn PeerChannel>> {
-        let cert = Ed25519DeviceCert::from_signing_key(client)?;
-        let config = tls::build_peer_client_config(
-            &cert,
-            allowing(server),
-            Arc::new(rustls::crypto::ring::default_provider()),
-            None,
-        )?;
-        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-        let conn = endpoint.connect_with(config, addr, "kotton-peer")?.await?;
-        Ok(Arc::new(QuicPeerChannel::new(conn)))
+        let responder = server.verifying_key().to_bytes();
+        let conn = connection::dial(addr, client, &responder, &CircuitOffer::default(), None, WITHIN)
+            .await
+            .map_err(|e| anyhow::Error::new(e.into_error()))?;
+        Ok(Arc::new(DirectChannel::new(conn)))
     }
 
     pub(crate) fn keys() -> (ed25519_dalek::SigningKey, ed25519_dalek::SigningKey) {
@@ -448,9 +297,8 @@ pub(crate) mod redial_tests {
         )
     }
 
-    /// The defect, stated on the bare connection: one left quiet past the idle
-    /// timeout is dead, says so, and fails the next request with the error the
-    /// landlord-drop tests saw.
+    /// The defect, stated on the bare channel: one left quiet past the idle
+    /// timeout is dead, says so, and fails the next request.
     #[tokio::test]
     async fn a_connection_left_quiet_past_its_idle_timeout_is_dead_and_says_so() {
         let (server, client) = keys();
@@ -462,8 +310,7 @@ pub(crate) mod redial_tests {
         tokio::time::sleep(IDLE * 4).await;
 
         assert!(link.is_closed(), "an idle connection past its timeout is closed");
-        let err = link.request(b"again").await.unwrap_err().to_string();
-        assert!(err.contains("open_bi failed: timed out"), "{err}");
+        assert!(link.request(b"again").await.is_err(), "a dead connection answered");
     }
 
     fn counting_redial(
@@ -517,11 +364,10 @@ pub(crate) mod redial_tests {
         assert_eq!(dials.load(Ordering::SeqCst), 0);
     }
 
-    /// A redial is a first dial, so the peer's allowlist is asked again: a
-    /// device unpaired since the first connection is refused on the second,
-    /// and the request fails rather than reaching the peer. The dial builds a
-    /// fresh client config each time — as every rung of `open_channel` does —
-    /// so there is no TLS session to resume and no admission carried over.
+    /// A redial is a first dial, so the peer's live set is asked again: a device
+    /// unpaired since the first connection is asked on the second and is not
+    /// admitted, and the request fails rather than reaching the peer, said as the
+    /// door's refusal. Nothing of the first connection is carried over.
     #[tokio::test]
     async fn a_device_unpaired_since_the_first_dial_is_refused_on_the_redial() {
         let (server, client) = keys();
@@ -541,57 +387,43 @@ pub(crate) mod redial_tests {
 
         let refused = link.request(b"again").await;
         assert!(refused.is_err(), "an unpaired device was answered on the redial: {refused:?}");
-        assert!(refused.as_ref().is_err_and(|e| refused_at_handshake(e).is_some()), "not said as a refusal: {refused:?}");
+        assert!(refused.as_ref().is_err_and(refused_this_key), "not said as a refusal: {refused:?}");
         assert_eq!(dials.load(Ordering::SeqCst), 1, "the refusal came from a new handshake");
     }
 
-    /// **A key the peer does not admit is said as its refusal.** The peer's
-    /// allowlist holds nobody: the dial's own half of the handshake completes,
-    /// the peer closes with a TLS alert once it reads this key, and the request
-    /// fails with [`RefusedAtHandshake`]. A [`RedialingChannel`] dials again —
-    /// an allowlist changes, and a key admitted a moment after its first
-    /// handshake is answered on the next — and a peer that still refuses it
-    /// says so again.
+    /// **A key the peer does not admit is said as its refusal.** The peer's live set
+    /// holds nobody: the handshake completes, the door asks for what admits this key,
+    /// the dial offers nothing, and the dial ends in the door's typed refusal. A dial
+    /// made again — a live set changes, and a key admitted a moment after its first
+    /// handshake is answered on the next — is asked again and says so again.
     #[tokio::test]
     async fn a_key_the_peer_does_not_admit_is_said_as_its_refusal() {
         let (server, client) = keys();
         let addr = echo_peer_admitting(&server, Arc::new(RwLock::new(HashSet::new())), Duration::from_secs(5));
         let dials = Arc::new(AtomicUsize::new(0));
-        let link = RedialingChannel::new(
-            dial(&client, &server, addr).await.expect("this side's half of the handshake completes"),
-            counting_redial(client.clone(), server.clone(), addr, Arc::clone(&dials)),
-        );
-        let err = link.request(b"hello").await.expect_err("an unadmitted key was answered");
-        assert!(refused_at_handshake(&err).is_some(), "not said as a refusal: {err:#}");
-        let again = link.request(b"again").await.expect_err("an unadmitted key was answered");
-        assert!(refused_at_handshake(&again).is_some(), "{again:#}");
-        assert_eq!(dials.load(Ordering::SeqCst), 1, "the second request was a new handshake");
+        let redial = counting_redial(client.clone(), server.clone(), addr, Arc::clone(&dials));
+        let err = redial().await.err().expect("an unadmitted key was admitted");
+        assert!(refused_this_key(&err), "not said as a refusal: {err:#}");
+        let again = redial().await.err().expect("an unadmitted key was admitted");
+        assert!(refused_this_key(&again), "{again:#}");
+        assert_eq!(dials.load(Ordering::SeqCst), 2, "each refusal was a new handshake");
     }
 
-    /// **A connection cut after the handshake is no refusal.** A stand-in that
-    /// admits this key, takes the connection and closes it — what a forwarder
-    /// dropping the wire, or a peer going away, looks like from here — fails
-    /// the request without [`RefusedAtHandshake`]: nothing said the key is not
-    /// admitted.
+    /// **A connection cut after the handshake is no refusal.** A peer that admits
+    /// this key, takes the connection and lets it go — what a forwarder dropping the
+    /// wire, or a peer going away, looks like from here — fails the request without
+    /// the door's refusal: nothing said the key is not admitted.
     #[tokio::test]
     async fn a_connection_cut_after_the_handshake_is_no_refusal() {
         let (server, client) = keys();
-        let cert = Ed25519DeviceCert::from_signing_key(&server).unwrap();
-        let config = tls::build_peer_server_config(&cert, allowing(&client), Arc::new(rustls::crypto::ring::default_provider()), None)
-            .unwrap();
-        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = endpoint.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                if let Ok(conn) = incoming.await {
-                    conn.close(0u32.into(), b"gone");
-                }
-            }
+        let mut keys = HashSet::new();
+        keys.insert(VerifyingKey::from_bytes(&client.verifying_key().to_bytes()).unwrap());
+        let addr = peer_listening(&server, Arc::new(RwLock::new(keys)), Duration::from_secs(5), |conn| async move {
+            drop(conn);
         });
         let link = dial(&client, &server, addr).await.expect("the handshake completes");
         let err = link.request(b"hello").await.expect_err("a closed connection answered");
-        assert!(refused_at_handshake(&err).is_none(), "a cut wire was said as a refusal: {err:#}");
-        assert!(link.refused().is_none());
+        assert!(!refused_this_key(&err), "a cut wire was said as a refusal: {err:#}");
     }
 
     /// A dial that fails is the request's error, not a silent success: a peer

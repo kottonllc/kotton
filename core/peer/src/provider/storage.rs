@@ -33,8 +33,8 @@ use std::sync::Arc;
 /// Operations are forwarded over the [`PeerChannel`] as `DeviceRequest`
 /// messages; responses are deserialized from `DeviceResponse`.
 ///
-/// The peer authenticates via mutual TLS (Ed25519 identity keys) before any
-/// request is processed. The `PeerChannel` is established post-mTLS.
+/// The two ends prove their Ed25519 keys in the handshake before any request
+/// is processed; the `PeerChannel` carries requests only after it.
 ///
 /// # Mount identification
 ///

@@ -9,25 +9,8 @@ use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::SigningKey;
 use kotton_sys::net::Discovery;
-use kotton_net::Ed25519DeviceCert;
 use kotton_schemas::AppManifest;
 use rand::rngs::OsRng;
-
-// ---------------------------------------------------------------------------
-// Task 1 — Ed25519DeviceCert pubkey invariant
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cert_pubkey_matches_signing_key() {
-    let key = SigningKey::generate(&mut OsRng);
-    let cert =
-        Ed25519DeviceCert::from_signing_key(&key).expect("Ed25519DeviceCert::from_signing_key");
-    assert_eq!(
-        cert.public_key_bytes,
-        key.verifying_key().to_bytes(),
-        "cert.public_key_bytes must equal key.verifying_key().to_bytes()"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // The peer listener's QUIC path: the handshake on one stream, beneath it TLS
@@ -35,6 +18,8 @@ fn cert_pubkey_matches_signing_key() {
 // by the identity's log*).
 // ---------------------------------------------------------------------------
 
+use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedPeer, IntroducedSocket};
+use kotton_net::transport::quic::knocked::KnockFront;
 use kotton_net::transport::quic::{beneath, QuicDoorListener};
 use kotton_net::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Peer, RelayedConnection};
 use std::pin::Pin;
@@ -136,11 +121,108 @@ async fn raw_open(addr: std::net::SocketAddr) -> (quinn::Endpoint, quinn::Connec
     (endpoint, conn, send, recv)
 }
 
-/// A recorded stream to the listener at `addr`, and its record.
-async fn recorded(addr: std::net::SocketAddr) -> (quinn::Endpoint, quinn::Connection, Recorded, Arc<std::sync::Mutex<Record>>) {
-    let (endpoint, conn, send, recv) = raw_open(addr).await;
+/// [`raw_open`] from `socket`, behind the sixteen bytes `at` names, as an introduced dial and a
+/// dial to a contact's door go out (the dial's configuration for such a socket).
+async fn raw_open_behind(
+    socket: std::net::UdpSocket,
+    at: IntroducedPeer,
+) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    let socket = IntroducedSocket::new(socket, at).unwrap();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        Arc::new(socket),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap();
+    let conn = endpoint
+        .connect_with(beneath::prefixed_dial_config().unwrap(), at.addr, beneath::UNSENT_NAME)
+        .unwrap()
+        .await
+        .expect("the door completes QUIC with anyone behind its sixteen bytes");
+    let (send, recv) = conn.open_bi().await.unwrap();
+    (endpoint, conn, send, recv)
+}
+
+/// A recorded stream to a door, the connection it is on, and the listener it landed on.
+struct Opened {
+    _endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    stream: Recorded,
+    record: Arc<std::sync::Mutex<Record>>,
+    listener: Arc<QuicDoorListener>,
+}
+
+fn opened(
+    (endpoint, conn, send, recv): (quinn::Endpoint, quinn::Connection, quinn::SendStream, quinn::RecvStream),
+    listener: Arc<QuicDoorListener>,
+) -> Opened {
     let record = Arc::new(std::sync::Mutex::new(Record::default()));
-    (endpoint, conn, Recorded { send, recv, record: Arc::clone(&record) }, record)
+    Opened { _endpoint: endpoint, conn, stream: Recorded { send, recv, record: Arc::clone(&record) }, record, listener }
+}
+
+/// How a door the cases read is reached: each call opens a connection of its own and a
+/// recorded stream on it.
+type Opens = Box<dyn Fn() -> Pin<Box<dyn std::future::Future<Output = Opened> + Send>> + Send + Sync>;
+
+/// A door reached at its address, with nothing in front of a datagram.
+fn plain(listener: QuicDoorListener) -> Opens {
+    let listener = Arc::new(listener);
+    let addr = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+    Box::new(move || {
+        let listener = Arc::clone(&listener);
+        Box::pin(async move { opened(raw_open(addr).await, listener) })
+    })
+}
+
+/// The door for a person's own devices, as a device opens it on the local network: under
+/// `door_key`, admitting `admitted` from its live set.
+async fn own_devices_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
+    let reachability = kotton_peer::Reachability::new(Default::default(), door_key.clone());
+    reachability
+        .paired_keys()
+        .write()
+        .unwrap()
+        .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
+    plain(reachability.bind_door_listener().await.expect("the door opens"))
+}
+
+/// A contact's door behind a knock front: answering under `door_key` and admitting
+/// `admitted`, the pair's two keys, reached behind the pair's knock.
+fn contacts_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
+    let front = Arc::new(KnockFront::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+    let knock = rand::random::<[u8; 16]>();
+    let listener = Arc::new(front.open_door(knock, door_key, admitted.verifying_key().to_bytes()).unwrap());
+    let at = IntroducedPeer { addr: front.local_addr(), token: knock };
+    Box::new(move || {
+        let (front, listener) = (Arc::clone(&front), Arc::clone(&listener));
+        Box::pin(async move {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let reached = raw_open_behind(socket, at).await;
+            drop(front);
+            opened(reached, listener)
+        })
+    })
+}
+
+/// An introduced listener under `door_key`, admitting `admitted`: one for each connection,
+/// since an introduction is one session, each hearing only the socket that dials it.
+fn introduced_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
+    let (door_key, peer) = (door_key.clone(), admitted.verifying_key().to_bytes());
+    let kept: Arc<std::sync::Mutex<Vec<Arc<QuicDoorListener>>>> = Arc::default();
+    Box::new(move || {
+        let (door_key, kept) = (door_key.clone(), Arc::clone(&kept));
+        Box::pin(async move {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let token = rand::random::<[u8; 16]>();
+            let expect = IntroducedPeer { addr: socket.local_addr().unwrap(), token };
+            let (listener, _) = listen_introduced(&door_key, peer, "127.0.0.1:0".parse().unwrap(), expect).unwrap();
+            let listener = Arc::new(listener);
+            kept.lock().unwrap().push(Arc::clone(&listener));
+            let at = IntroducedPeer { addr: listener.local_addr(), token };
+            opened(raw_open_behind(socket, at).await, listener)
+        })
+    })
 }
 
 /// A listener at loopback answering under `door_key`, admitting the live set `keys`.
@@ -177,9 +259,10 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// **The first flights on the QUIC path hold no durable key.** The listener's certificate is
-/// neither the listener's key nor the dialer's, in either form, and two connections to one
-/// listener are shown two different certificates. The dialer presents no certificate: the
+/// **The first flights on the QUIC path hold no durable key**, at the peer listener, the door
+/// for a person's own devices, a contact's door and an introduced listener. Each listener's
+/// certificate is neither the listener's key nor the dialer's, in either form, and two
+/// connections are shown two different certificates. The dialer presents no certificate: the
 /// listener's side of the admitted connection has no peer identity from TLS. And every byte
 /// the handshake wrote and read on the stream, the first three frames and what follows, holds
 /// neither side's static in either form. The connection is admitted all the same, as the
@@ -188,46 +271,56 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
 async fn the_first_flights_on_quic_hold_no_durable_key() {
     let door_key = SigningKey::generate(&mut OsRng);
     let dialer = SigningKey::generate(&mut OsRng);
-    let listener = listening(&door_key, held(&[&dialer]));
-    let addr = listener.local_addr();
-    let door_pub = door_key.verifying_key().to_bytes();
+    let doors: [(&str, Opens); 4] = [
+        ("the peer listener", plain(listening(&door_key, held(&[&dialer])))),
+        ("the own-devices door", own_devices_door(&door_key, &dialer).await),
+        ("a contact's door", contacts_door(&door_key, &dialer)),
+        ("an introduced listener", introduced_listener(&door_key, &dialer)),
+    ];
+    for (which, opens) in &doors {
+        first_flights_at(which, opens, &door_key, &dialer).await;
+    }
+}
 
+/// [`the_first_flights_on_quic_hold_no_durable_key`] at the door `opens` reaches.
+async fn first_flights_at(which: &str, opens: &Opens, door_key: &SigningKey, dialer: &SigningKey) {
+    let door_pub = door_key.verifying_key().to_bytes();
     let mut certificates = Vec::new();
     for _ in 0..2 {
-        let (_endpoint, conn, stream, record) = recorded(addr).await;
+        let Opened { conn, stream, record, listener, .. } = opens().await;
         certificates.push(shown(&conn));
-        let dialled = RelayedConnection::dial(stream, &dialer, &door_pub, &CircuitOffer::default()).await;
-        assert!(dialled.is_ok(), "the held key is admitted: {:?}", dialled.err());
+        let dialled = RelayedConnection::dial(stream, dialer, &door_pub, &CircuitOffer::default()).await;
+        assert!(dialled.is_ok(), "{which}: the held key is admitted: {:?}", dialled.err());
         let admitted = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("the listener hands out the admitted connection")
             .expect("the listener is open");
         assert!(
             admitted.connection().peer_identity().is_none(),
-            "the dialer presented a certificate"
+            "{which}: the dialer presented a certificate"
         );
         assert_eq!(
             admitted.peer(),
             &Peer::Key(kotton_crypto::DidKeyMethod::from_public_key_bytes(&dialer.verifying_key().to_bytes()).unwrap().to_string()),
-            "the handshake names the dialer by its key"
+            "{which}: the handshake names the dialer by its key"
         );
         let record = record.lock().unwrap();
-        assert!(record.written.len() > 3 && !record.read.is_empty(), "the handshake crossed the stream");
-        for key in [&door_key, &dialer] {
+        assert!(record.written.len() > 3 && !record.read.is_empty(), "{which}: the handshake crossed the stream");
+        for key in [door_key, dialer] {
             for form in forms_of(key) {
-                assert!(!holds(&record.written, &form), "a static crossed in the dialer's frames");
-                assert!(!holds(&record.read, &form), "a static crossed in the listener's frames");
+                assert!(!holds(&record.written, &form), "{which}: a static crossed in the dialer's frames");
+                assert!(!holds(&record.read, &form), "{which}: a static crossed in the listener's frames");
             }
         }
     }
     for certificate in &certificates {
-        for key in [&door_key, &dialer] {
+        for key in [door_key, dialer] {
             for form in forms_of(key) {
-                assert!(!holds(certificate, &form), "the listener's certificate holds a durable key");
+                assert!(!holds(certificate, &form), "{which}: the listener's certificate holds a durable key");
             }
         }
     }
-    assert_ne!(certificates[0], certificates[1], "two connections were shown one certificate");
+    assert_ne!(certificates[0], certificates[1], "{which}: two connections were shown one certificate");
 }
 
 /// The frames a stream read, each as its two length bytes say.
@@ -251,7 +344,9 @@ fn the_one_close() -> Ended {
     }))
 }
 
-/// **Every refusal on the QUIC path reads the same.** A dial under another responder key and
+/// **Every refusal on the QUIC path reads the same**, at the peer listener, the door for a
+/// person's own devices, a contact's door and an introduced listener. A dial under another
+/// responder key and
 /// an opening in a version the listener does not speak are read one frame and written
 /// nothing. A key the listener does not hold, offering nothing, has completed the handshake,
 /// so it is written the second message and the ask, as anyone who holds the listener's key
@@ -268,8 +363,16 @@ fn the_one_close() -> Ended {
 async fn every_refusal_reads_the_same() {
     let door_key = SigningKey::generate(&mut OsRng);
     let (admitted, stranger) = (SigningKey::generate(&mut OsRng), SigningKey::generate(&mut OsRng));
-    let listener = listening(&door_key, held(&[&admitted]));
-    reads_the_same(listener.local_addr(), door_key.verifying_key().to_bytes(), &admitted, &stranger).await;
+    let door_pub = door_key.verifying_key().to_bytes();
+    let doors: [(&str, Opens); 4] = [
+        ("the peer listener", plain(listening(&door_key, held(&[&admitted])))),
+        ("the own-devices door", own_devices_door(&door_key, &admitted).await),
+        ("a contact's door", contacts_door(&door_key, &admitted)),
+        ("an introduced listener", introduced_listener(&door_key, &admitted)),
+    ];
+    for (which, opens) in &doors {
+        reads_the_same(which, opens, door_pub, &admitted, &stranger).await;
+    }
 
     let mut env = crate::common::TestEnv::spawn().await;
     env.client.create_user("owner", crate::common::TEST_PASSPHRASE).await.expect("create_user");
@@ -283,30 +386,40 @@ async fn every_refusal_reads_the_same() {
         .await
         .expect("the admitted key, paired");
     let gateway = crate::common::a_gateway(&env).await;
-    reads_the_same(gateway.addr, door.verifying_key().to_bytes(), &admitted, &stranger).await;
+    let at_the_gateway = plain_at(gateway.addr);
+    reads_the_same("the gateway's door", &at_the_gateway, door.verifying_key().to_bytes(), &admitted, &stranger).await;
 }
 
-/// Each refusal of [`every_refusal_reads_the_same`], at the door reached at `addr` that answers
+/// A door reached at `addr` whose listener is not this process's: only the stream is read.
+fn plain_at(addr: std::net::SocketAddr) -> Opens {
+    let nobody = Arc::new(listening(&SigningKey::generate(&mut OsRng), held(&[])));
+    Box::new(move || {
+        let nobody = Arc::clone(&nobody);
+        Box::pin(async move { opened(raw_open(addr).await, nobody) })
+    })
+}
+
+/// Each refusal of [`every_refusal_reads_the_same`], at the door `opens` reaches, which answers
 /// under `door_pub` and admits `admitted` and not `stranger`.
-async fn reads_the_same(addr: std::net::SocketAddr, door_pub: [u8; 32], admitted: &SigningKey, stranger: &SigningKey) {
+async fn reads_the_same(which: &str, opens: &Opens, door_pub: [u8; 32], admitted: &SigningKey, stranger: &SigningKey) {
     // The control: the held key is written the second message and the admitting frame.
-    let (_e, _c, stream, record) = recorded(addr).await;
+    let Opened { stream, record, .. } = opens().await;
     RelayedConnection::dial(stream, admitted, &door_pub, &CircuitOffer::default())
         .await
-        .expect("the held key is admitted");
+        .unwrap_or_else(|e| panic!("{which}: the held key is admitted: {e:?}"));
     let admitting = frames(&record.lock().unwrap().read);
-    assert_eq!(admitting.len(), 2, "the second message and the admitting frame: {admitting:?}");
+    assert_eq!(admitting.len(), 2, "{which}: the second message and the admitting frame: {admitting:?}");
 
     // Another responder key: one frame read, nothing written.
     let other = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
-    let (_e, conn, stream, record) = recorded(addr).await;
+    let Opened { conn, stream, record, .. } = opens().await;
     let dialled = RelayedConnection::dial(stream, admitted, &other, &CircuitOffer::default()).await;
-    assert!(matches!(dialled, Err(DialEnded::Unanswered(_))), "{:?}", dialled.err());
+    assert!(matches!(dialled, Err(DialEnded::Unanswered(_))), "{which}: {:?}", dialled.err());
     conn.closed().await;
     {
         let record = record.lock().unwrap();
-        assert!(record.read.is_empty(), "another key's dial was written {} bytes", record.read.len());
-        assert_eq!(record.ended, Some(the_one_close()), "another key: the close");
+        assert!(record.read.is_empty(), "{which}: another key's dial was written {} bytes", record.read.len());
+        assert_eq!(record.ended, Some(the_one_close()), "{which}: another key: the close");
     }
 
     // A version the listener does not speak: the opening, with its version byte changed, sent
@@ -319,39 +432,39 @@ async fn reads_the_same(addr: std::net::SocketAddr, door_pub: [u8; 32], admitted
     )
     .unwrap();
     opening[0] = opening[0].wrapping_add(0x70);
-    let record = sent_and_read_to_the_end(addr, &opening).await;
-    assert!(record.read.is_empty(), "an unspoken version was written {} bytes", record.read.len());
-    assert_eq!(record.ended, Some(the_one_close()), "an unspoken version: the close");
+    let record = sent_and_read_to_the_end(opens, &opening).await;
+    assert!(record.read.is_empty(), "{which}: an unspoken version was written {} bytes", record.read.len());
+    assert_eq!(record.ended, Some(the_one_close()), "{which}: an unspoken version: the close");
 
     // A key the listener does not hold, offering nothing: the second message and the ask,
     // the ask the admitting frame's length, then the close.
-    let (_e, conn, stream, record) = recorded(addr).await;
+    let Opened { conn, stream, record, .. } = opens().await;
     let dialled = RelayedConnection::dial(stream, stranger, &door_pub, &CircuitOffer::default()).await;
     match dialled {
         Err(DialEnded::Answered(kotton_sys::net::TransportError::NotAdmitted)) => {}
-        other => panic!("a key not held, offering nothing: {:?}", other.err()),
+        other => panic!("{which}: a key not held, offering nothing: {:?}", other.err()),
     }
     conn.closed().await;
     {
         let record = record.lock().unwrap();
         let asked = frames(&record.read);
-        assert_eq!(asked.len(), 2, "the second message and the ask: {asked:?}");
-        assert_eq!(asked[0].len(), admitting[0].len(), "the second message is the second message");
-        assert_eq!(asked[1].len(), admitting[1].len(), "the ask is not the admitting frame's length");
-        assert_eq!(record.ended, Some(the_one_close()), "a key not held: the close");
+        assert_eq!(asked.len(), 2, "{which}: the second message and the ask: {asked:?}");
+        assert_eq!(asked[0].len(), admitting[0].len(), "{which}: the second message is the second message");
+        assert_eq!(asked[1].len(), admitting[1].len(), "{which}: the ask is not the admitting frame's length");
+        assert_eq!(record.ended, Some(the_one_close()), "{which}: a key not held: the close");
     }
 
     // A stream stopped in its first frame: closed at the wait, having been written nothing.
-    let record = sent_and_read_to_the_end(addr, &opening[..2]).await;
-    assert!(record.read.is_empty(), "a stopped first frame was written {} bytes", record.read.len());
-    assert_eq!(record.ended, Some(the_one_close()), "a wait run out: the close");
+    let record = sent_and_read_to_the_end(opens, &opening[..2]).await;
+    assert!(record.read.is_empty(), "{which}: a stopped first frame was written {} bytes", record.read.len());
+    assert_eq!(record.ended, Some(the_one_close()), "{which}: a wait run out: the close");
 }
 
-/// `bytes` written on a recorded stream to the listener at `addr`, then the stream read until
+/// `bytes` written on a recorded stream to the door `opens` reaches, then the stream read until
 /// it ends: what was read, and how the reading ended.
-async fn sent_and_read_to_the_end(addr: std::net::SocketAddr, bytes: &[u8]) -> Record {
+async fn sent_and_read_to_the_end(opens: &Opens, bytes: &[u8]) -> Record {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (_endpoint, conn, mut stream, record) = recorded(addr).await;
+    let Opened { conn, mut stream, record, .. } = opens().await;
     stream.write_all(bytes).await.unwrap();
     stream.flush().await.unwrap();
     let mut rest = Vec::new();

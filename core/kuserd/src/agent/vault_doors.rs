@@ -47,9 +47,9 @@ use std::time::Duration;
 pub const WINDOW_EPOCHS: u64 = 24 * 7;
 
 /// How many bytes of carried messages one `CarryFrame` request hands, past
-/// its first: the request travels as one frame, and the peer frame is 10 MiB in
-/// both directions (`QuicPeerChannel::MAX_RESPONSE_BYTES` for an answer, the
-/// transport's `MAX_MESSAGE_SIZE` for a request the vault reads).
+/// its first: the request travels as one message, and the handshake's channel
+/// carries a message of at most 10 MiB in both directions
+/// (`kotton_wire::handshake::MAX_MESSAGE_LEN`).
 ///
 /// The first entry of a frame goes whatever its size, as
 /// `kvaultd::doors::take`'s first delivery does, so nothing in the outbox is

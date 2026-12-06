@@ -8,6 +8,16 @@
 //! is (`peer_listener.rs` says why), and a door that closed its state but kept its
 //! socket would be the failure this exists to prevent.
 //!
+//! The door for the person's own devices is the peer listener's own door on a port
+//! made for each opening ([`kotton_peer::Reachability::bind_door_listener`]): the one
+//! handshake under TLS that carries no identity, under this device's key, admitting
+//! what the peer listener's door admits, built by the one function that builds it.
+//! Anyone on the network can reach it, so each opening holds a listener's places of
+//! its own. A contact's door sits behind the knock front on the same opening
+//! (`kotton_net::transport::quic::knocked`). Every request at either is served as the
+//! peer the handshake named; a door's lines say that it opened, where it bound and
+//! that it closed, and name no peer.
+//!
 //! [`DeviceRuntime::reconcile_local_door`] takes the clock and the network as
 //! arguments, so *closed at eleven minutes* is a test that calls it twice, and the
 //! keeper task ([`DeviceRuntime::spawn_local_door_keeper`]) is a loop that calls it
@@ -17,10 +27,10 @@ use crate::runtime::DeviceRuntime;
 use kotton_peer::local_door::{
     lan_ip_here, network_here, DoorAnswer, DoorRefusal, LocalDoor, NetworkHere, RouterKey,
 };
-use kotton_net::transport::quic::knocked::{Knock, KnockFront, KnockedDoor};
+use kotton_net::transport::quic::knocked::{Knock, KnockFront};
+use kotton_net::transport::quic::QuicDoorListener;
 use kotton_peer::local_network::{self, Announced, Beacon, LocalNetwork};
 use kotton_peer::PeerHandler;
-use kotton_sys::net::{Address, Listener};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -36,7 +46,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// The door's live parts. Dropping the announcement withdraws it; closing the listener
 /// and aborting its loop releases the port.
 struct OpenDoor {
-    listener: Arc<dyn Listener>,
+    listener: Arc<QuicDoorListener>,
     accept: tokio::task::JoinHandle<()>,
     addr: SocketAddr,
     /// The network it was opened on; a different one closes it.
@@ -65,7 +75,7 @@ struct Opening {
 }
 
 /// The door as a person's contacts reach it, while it is open: one socket that drops every datagram whose knock it does not hold, the pair door
-/// of each contact behind it — its one-key verifier and its one verb, as a relay
+/// of each contact behind it — admitting one key and serving one verb, as a relay
 /// serves it — and one beacon naming the socket by a nonce drawn when it opened.
 ///
 /// A contact is never checked here. Their knock reaches their pair's door and
@@ -76,7 +86,7 @@ struct ContactFront {
     nonce: [u8; 16],
     /// The network the knocks are bound to; another one opens a new front.
     network: [u8; 32],
-    doors: HashMap<Knock, (Arc<KnockedDoor>, tokio::task::JoinHandle<()>)>,
+    doors: HashMap<Knock, (Arc<QuicDoorListener>, tokio::task::JoinHandle<()>)>,
     /// Dropped with the front, which withdraws the beacon.
     _beacon: Announced,
 }
@@ -362,17 +372,9 @@ impl DeviceRuntime {
         day: u64,
         handler: PeerHandler,
     ) -> anyhow::Result<OpenDoor> {
-        let listener: Arc<dyn Listener> =
-            Arc::from(self.reachability.bind_door_listener().await?);
-        let addr = match listener.local_addr() {
-            Address::Quic(a) => *a,
-            other => anyhow::bail!("the door bound something that is not QUIC: {other:?}"),
-        };
-        let accept = self.spawn_accept_loop(
-            Arc::clone(&listener),
-            format!("local door ({addr})"),
-            handler,
-        );
+        let listener = Arc::new(self.reachability.bind_door_listener().await?);
+        let addr = listener.local_addr();
+        let accept = self.spawn_door_accept_loop(Arc::clone(&listener), handler);
         Ok(OpenDoor {
             listener,
             accept,
@@ -495,18 +497,14 @@ impl DeviceRuntime {
                 shut_pair_door(pair_door, accept).await;
             }
         }
-        for (knock, (cert_key, admit, handler)) in wanted {
+        for (knock, (responder_key, admit, handler)) in wanted {
             if front.doors.contains_key(&knock) {
                 continue;
             }
-            match front.front.open_door(knock, &cert_key, admit) {
+            match front.front.open_door(knock, &responder_key, admit) {
                 Ok(pair_door) => {
                     let pair_door = Arc::new(pair_door);
-                    let accept = self.spawn_accept_loop(
-                        Arc::clone(&pair_door) as Arc<dyn Listener>,
-                        "a contact's door on the local network".to_owned(),
-                        handler,
-                    );
+                    let accept = self.spawn_door_accept_loop(Arc::clone(&pair_door), handler);
                     front.doors.insert(knock, (pair_door, accept));
                 }
                 Err(e) => tracing::warn!(error = %e, "a contact's door could not open"),
@@ -580,7 +578,7 @@ async fn close(door: OpenDoor) {
     }
     accept.abort();
     let _ = accept.await;
-    let _ = listener.close().await;
+    listener.close_and_wait().await;
     drop(listener);
     tracing::info!(%addr, "local-network door closed");
 }
@@ -597,10 +595,10 @@ async fn shut_contact_front(front: ContactFront) {
     drop(front);
 }
 
-async fn shut_pair_door(pair_door: Arc<KnockedDoor>, accept: tokio::task::JoinHandle<()>) {
+async fn shut_pair_door(pair_door: Arc<QuicDoorListener>, accept: tokio::task::JoinHandle<()>) {
     accept.abort();
     let _ = accept.await;
-    let _ = pair_door.close().await;
+    pair_door.close_and_wait().await;
 }
 
 #[cfg(test)]
@@ -771,6 +769,59 @@ mod tests {
         assert_eq!(rt.local_door_reading(Instant::now(), cafe).await.listening, None);
         assert!(released(addr).await, "the door's port is free after shutdown");
         assert!(rt.local_door.task.lock().unwrap().is_none(), "the keeper is stopped");
+    }
+
+    /// **A paired device's dial to the own-devices door is admitted and served, and an unheld
+    /// key is asked and closed on.** The door answers under this device's key; a dial with a
+    /// key the device holds is served as the peer the handshake named, and a dial with a key
+    /// it does not hold completes the handshake, is asked, and ends in the typed refusal.
+    #[tokio::test]
+    async fn a_paired_devices_dial_to_the_door_is_served_and_an_unheld_key_is_asked() {
+        use kotton_net::transport::relayed::{CircuitOffer, DialEnded};
+        use kotton_sys::net::TransportError;
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        let cafe = at(9);
+        let paired = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
+        rt.reachability.paired_keys().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&paired.verifying_key().to_bytes()).unwrap());
+        let naming = kotton_peer::door::PeerDoor::<String, String>::serving(
+            |peer, _| async move { peer.did().unwrap_or("no key").to_owned() },
+            |e| e,
+        );
+        rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
+        let addr = rt
+            .reconcile_local_door(Instant::now(), DAY, cafe, naming)
+            .await
+            .listening
+            .expect("the door is open");
+        let responder = rt.device_signing_key().verifying_key().to_bytes();
+        let within = Duration::from_secs(5);
+
+        let conn = kotton_net::transport::quic::connection::dial(
+            addr, &paired, &responder, &CircuitOffer::default(), None, within,
+        )
+        .await
+        .expect("a paired device is admitted");
+        let named = kotton_crypto::DidKeyMethod::from_public_key_bytes(&paired.verifying_key().to_bytes())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            conn.request(br#""who""#).await.expect("served"),
+            serde_json::to_vec(&named).unwrap(),
+            "served as the peer the handshake named"
+        );
+
+        let asked = kotton_net::transport::quic::connection::dial(
+            addr, &stranger, &responder, &CircuitOffer::default(), None, within,
+        )
+        .await;
+        assert!(
+            matches!(asked, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+            "an unheld key at the door: {:?}",
+            asked.err()
+        );
+        rt.close_local_door().await;
     }
 
     /// *Always* survives a restart: what the daemon persists

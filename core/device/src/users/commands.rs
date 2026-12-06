@@ -972,7 +972,7 @@ pub async fn rotate_identity_via_mnemonic(
 ///
 /// Two callers, one rule. `rotate_identity_via_mnemonic` passes a random key;
 /// `recover` passes **this device's own** key, because a node admits a recovered
-/// device by comparing its TLS key to the chain's group key
+/// device by comparing the key its handshake proved to the chain's group key
 /// (`admits_device`) — the rotation is what turns the device into the identity's
 /// signer. Returns the event, which is what the recovering device then offers.
 pub async fn rotate_identity_to_key(
@@ -1514,7 +1514,7 @@ mod tests {
         };
 
         // Offered by a peer, past the stored tip: the chain does not replay and is not kept.
-        let admission = kotton_net::transport::quic::tls::Admission::default();
+        let admission = kotton_net::transport::Admission::default();
         let before = stored(rt.base_dir());
         assert!(
             crate::users::admission::Chains::new(rt.base_dir().clone(), admission.clone())
@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(admission.authority(&x), None, "the carried set taught the index nothing");
         // And the stored chain, read again at the next start, teaches it none either.
         kotton_identity::kel_store::save_chain(rt.base_dir(), "alice", &[chain.clone(), vec![cooperative(vec![x])]].concat()).unwrap();
-        let restarted = kotton_net::transport::quic::tls::Admission::default();
+        let restarted = kotton_net::transport::Admission::default();
         crate::users::admission::reproject(rt.base_dir(), &["alice".to_string()], &restarted);
         assert_eq!(restarted.authority(&x), None, "the stored chain taught the index nothing");
         assert!(restarted.authority(&committed[0]).is_some());

@@ -22,10 +22,9 @@ use crate::nat::{direct_dial, DirectDial, NatConfig};
 use kotton_wire::peer::PairedNode;
 use kotton_wire::ipc::SealedVerb;
 use kotton_wire::{UserRequest, UserResponse};
-use kotton_net::transport::quic::tls;
 use kotton_net::transport::{CircuitOffer, MakesClaim, RelayClient, RelayedDial};
 use crate::channel::PeerChannel;
-use crate::{KottonPeerObjectStorage, QuicPeerChannel};
+use crate::KottonPeerObjectStorage;
 use std::sync::Arc;
 
 /// What a key is to a person, by that person's rows: whether an `offer` is
@@ -76,14 +75,12 @@ pub struct Dialer {
     signing_key: ed25519_dalek::SigningKey,
     reachability: Arc<crate::Reachability>,
     events: Arc<kotton_diag::EventBus>,
-    /// What this dial's certificate carries beyond the device key. Empty — and
-    /// byte-identical to carrying nothing — unless the caller is recovering,
-    /// which is the only dial that has something to offer.
-    offer: tls::CertOffer,
-    /// What makes a circuit's recovery claim, for a dial whose offer is one: answered by the
-    /// caller that holds the authority, which is never handed here. A circuit asks it for one
-    /// claim, inside the handshake's channel, for that one connection; the certificate carries
-    /// the signed claim in `offer`.
+    /// The key events this dial offers a door that asks: empty unless the caller is
+    /// recovering, which is the only dial that has something to offer.
+    offered: Vec<kotton_wire::kel::KelEvent>,
+    /// What makes a recovery claim, for a dial whose offer is one: answered by the caller
+    /// that holds the authority, which is never handed here. A door that asks is answered
+    /// with one claim, inside the handshake's channel, for that one connection.
     claim: Option<Arc<dyn MakesClaim>>,
     /// What a key is to the person a connect names, asked once a peer's answer
     /// names where it reserves. `None` reads as no row: no `offer` is learned
@@ -105,7 +102,7 @@ impl Dialer {
             signing_key,
             reachability,
             events,
-            offer: tls::CertOffer::default(),
+            offered: Vec::new(),
             claim: None,
             what_key_is: None,
         }
@@ -127,31 +124,29 @@ impl Dialer {
         self.what_key_is.is_some()
     }
 
-    /// Carry `offer` in this dialer's certificate — the events since the peer's
-    /// tip, or a recovery claim. Every path the dial can take presents it.
+    /// Offer `events` — the events since the peer's tip — to a door that asks, on every
+    /// path the dial can take.
     #[must_use]
-    pub fn with_offer(mut self, offer: tls::CertOffer) -> Self {
-        self.offer = offer;
+    pub fn with_offer(mut self, events: Vec<kotton_wire::kel::KelEvent>) -> Self {
+        self.offered = events;
         self
     }
 
-    /// Claim a recovery authority, in place of events, on every path the dial can take: in
-    /// the certificate as `signed`, the claim the authority's holder signed over this device's
-    /// key, and on a circuit as the claim `maker` makes for that connection. The authority's
-    /// key stays with its holder; neither form carries it.
+    /// Claim a recovery authority, in place of events, on every path the dial can take: a
+    /// door that asks is answered with the claim `maker` makes for that connection, inside
+    /// the handshake's channel. The authority's key stays with its holder.
     #[must_use]
-    pub fn with_recovery_claim(mut self, signed: tls::RecoveryClaim, maker: Arc<dyn MakesClaim>) -> Self {
-        self.offer = tls::CertOffer::claim(signed);
+    pub fn with_recovery_claim(mut self, maker: Arc<dyn MakesClaim>) -> Self {
+        self.offered = Vec::new();
         self.claim = Some(maker);
         self
     }
 
     /// What a dial offers a door that asks, on the direct rung and on a circuit alike: the
-    /// same events the certificate carries, or the claim. The signed claim a certificate
-    /// carries is not sent to a peer listener.
+    /// events, or the claim.
     fn circuit_offer(&self) -> CircuitOffer {
         CircuitOffer {
-            events: self.offer.admission.clone(),
+            events: self.offered.clone(),
             claim: self.claim.clone(),
         }
     }
@@ -371,7 +366,7 @@ async fn open_channel(
                                 peer = %node.device_did,
                                 "introduced by the relay; the pair is direct",
                             );
-                            Arc::new(QuicPeerChannel::new(conn))
+                            Arc::new(crate::DirectChannel::new(conn))
                                 as Arc<dyn crate::channel::PeerChannel>
                         }
                         Err(e) => {
@@ -421,7 +416,8 @@ fn introduced_at(answer: &[u8]) -> anyhow::Result<std::net::SocketAddr> {
 /// Binds this end's socket first, on this device's own address on the local network
 /// ([`introduced_bind_ip`](crate::introduction::introduced_bind_ip)), because that
 /// address is what the far listener will hear and nothing else. The ask and its
-/// answer travel inside the TLS the relay bridges. The whole of it — ask, answer,
+/// answer travel inside the handshake's sealed channel, which the relay carries and
+/// cannot open. The whole of it — ask, answer,
 /// handshake — gets [`DIRECT_WITHIN`](crate::introduction::DIRECT_WITHIN); a pair
 /// on two networks never answers, and the relayed connection stands.
 async fn introduced(
@@ -429,7 +425,7 @@ async fn introduced(
     relayed: &Arc<dyn crate::channel::PeerChannel>,
     peer_key: [u8; 32],
     user_id: &str,
-) -> anyhow::Result<quinn::Connection> {
+) -> anyhow::Result<kotton_net::transport::quic::QuicChannel> {
     use kotton_net::transport::quic::introduced::{dial_introduced, IntroducedPeer};
     // The network this device is on, which the far device must share. One that cannot
     // be named is no introduction, and nothing is bound or sent.
@@ -451,14 +447,17 @@ async fn introduced(
     let attempt = async {
         let answer = relayed.request(&serde_json::to_vec(&ask)?).await?;
         let there = introduced_at(&answer)?;
+        // The introduced dial offers nothing: the far listener admits one key, the key of
+        // the relayed connection the introduction was asked over, which is this device's.
         let (conn, _) = dial_introduced(
             &rt.signing_key,
-            &rt.offer,
             peer_key,
             socket,
             IntroducedPeer { addr: there, token },
+            crate::introduction::DIRECT_WITHIN,
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::Error::new(e.into_error()).context("the introduced dial ended"))?;
         Ok(conn)
     };
     tokio::time::timeout(crate::introduction::DIRECT_WITHIN, attempt)
@@ -585,7 +584,6 @@ mod tests {
     use std::sync::RwLock;
     use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedPeer};
     use kotton_net::transport::relayed::RelayedConnection;
-    use kotton_sys::net::Listener;
     use std::collections::HashSet;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -791,6 +789,8 @@ mod tests {
                     serde_json::to_vec(&answer(req)).unwrap()
                 })
                 .await;
+            // The session stands after the ask: anything more is echoed back.
+            while let Ok(true) = conn.serve_one_request(|bytes| async move { bytes }).await {}
             // Held open, as a relayed session is, until the test ends.
             std::future::pending::<()>().await;
         });
@@ -844,11 +844,11 @@ mod tests {
                 expect,
             )
             .unwrap();
-            let at = listener.socket_addr().unwrap();
+            let at = listener.local_addr();
             *keep.lock().unwrap() = Some((from, token.expose().to_owned(), at));
             tokio::spawn(async move {
                 let conn = listener.accept().await.expect("the introduced dial");
-                let _ = conn.serve_one_request(Box::new(|_| Box::pin(async { Vec::new() }))).await;
+                let _ = conn.serve_one_request(|_| async { Vec::new() }).await;
             });
             UserResponse::Introduced { addr: at.to_string() }
         }))
@@ -896,6 +896,46 @@ mod tests {
             }
             assert!(!contains(&saw, &needle), "the relay saw {what}");
         }
+    }
+
+    /// **An introduced dial that is asked ends in the typed refusal, and the relayed
+    /// connection stands.** The far listener answers under the key the dial expects but holds
+    /// another key than this device's: the handshake completes, this device is asked, and the
+    /// error reads as the door's word that this key is not admitted. The relayed connection
+    /// the introduction rode on still answers.
+    #[tokio::test]
+    async fn an_introduced_dial_that_is_asked_ends_in_the_typed_refusal_and_the_relay_stands() {
+        let (channel, _) = relayed_to(Box::new(move |req| {
+            let UserRequest::Introduce { addr, token, .. } = req else {
+                return UserResponse::Error { message: "not an introduction".into() };
+            };
+            let from: std::net::SocketAddr = addr.parse().unwrap();
+            let expect = IntroducedPeer {
+                addr: from,
+                token: crate::introduction::parse_token(token.expose()).unwrap(),
+            };
+            let (listener, _) = listen_introduced(
+                &key(1),
+                key(3).verifying_key().to_bytes(),
+                std::net::SocketAddr::new(from.ip(), 0),
+                expect,
+            )
+            .unwrap();
+            let at = listener.local_addr();
+            tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+            UserResponse::Introduced { addr: at.to_string() }
+        }))
+        .await;
+        let asked = introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice")
+            .await
+            .expect_err("a listener that holds another key admitted this one");
+        assert!(crate::refused_this_key(&asked), "the refusal is not typed: {asked:#}");
+        assert_eq!(
+            channel.request(b"still there").await.expect("the relayed connection stands"),
+            b"still there"
+        );
     }
 
     /// A far device that refuses the introduction — a vault, an older device — leaves

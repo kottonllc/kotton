@@ -287,9 +287,9 @@ mod tests {
     #[test]
     fn a_read_added_in_core_net_is_refused() {
         let src = "pub fn learn(chain: &[KelEvent]) {\n    for e in chain {\n        for m in &e.recovery_set {\n            index(m);\n        }\n    }\n}\n";
-        let found = findings(&tree(&[("core/net/src/provider/transport/quic/tls.rs", src)]));
+        let found = findings(&tree(&[("core/net/src/provider/transport/admits.rs", src)]));
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with("core/net/src/provider/transport/quic/tls.rs:3 in `learn`"), "{found:?}");
+        assert!(found[0].starts_with("core/net/src/provider/transport/admits.rs:3 in `learn`"), "{found:?}");
     }
 
     /// Each shape a reader would take to read the field itself again is refused: an index
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn each_reader_reading_the_field_again_is_refused() {
         let shapes = [
-            ("core/net/src/provider/transport/quic/tls.rs", "fn learn_chain(&self) {\n    for member in &e.recovery_set {}\n}\n"),
+            ("core/net/src/provider/transport/admits.rs", "fn learn_chain(&self) {\n    for member in &e.recovery_set {}\n}\n"),
             (READER.0, "fn check(prev: &KelEvent) {\n    if !prev.recovery_set.iter().all(|m| n.contains(m)) {}\n}\n"),
             (READER.0, "fn tip_commits_recovery_key(chain: &[KelEvent]) {\n    let s = chain.iter().rev().map(|e| &e.recovery_set).find(|s| !s.is_empty());\n}\n"),
             ("core/device/src/users/commands.rs", "async fn add_recovery_phrase() {\n    let mut set = prev.recovery_set.clone();\n}\n"),

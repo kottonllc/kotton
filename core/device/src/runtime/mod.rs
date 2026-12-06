@@ -68,8 +68,8 @@ pub struct DeviceRuntime {
 
     /// The device's operational Ed25519 signing key.
     ///
-    /// Used to derive the TLS certificate for the QUIC peer-listener (and for
-    /// outbound dialing). Loaded from — or
+    /// The key this device's handshake answers under at the peer listener and
+    /// at its doors, and proves on every dial. Loaded from — or
     /// created and persisted to — the secrets store on startup
     /// ([`load_or_create_device_signing_key`]), so the operational identity is
     /// **stable across restarts**. Binding it to the user's root via a
@@ -217,7 +217,7 @@ pub fn make_device_signing_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Re
 /// Stored as a lowercase-hex 32-byte Ed25519 seed under
 /// `kdf_labels::device_operational_key`. This makes the device's operational
 /// identity stable across restarts (a per-process random key would break the
-/// mTLS allowlist and every paired node's record of it on every restart).
+/// allowlist and every paired node's record of it on every restart).
 ///
 /// A key is made only when the store answered that it holds none. One it could
 /// not read, or one that does not decode, stops the start
@@ -466,7 +466,7 @@ impl DeviceRuntime {
     /// The live admission state the peer listener verifies against — identity
     /// tips, committed recovery authorities, and handshake verdicts awaiting
     /// persistence. Shared with the listener; cloning shares.
-    pub fn admission(&self) -> kotton_net::transport::quic::tls::Admission {
+    pub fn admission(&self) -> kotton_net::transport::Admission {
         self.reachability.admission()
     }
 
@@ -575,7 +575,7 @@ impl DeviceRuntime {
     /// Bytes of the device's ephemeral Ed25519 verifying key.
     ///
     /// This is the public key the remote peer must store in `PairedNode.public_key`
-    /// so that our mTLS TLS certificate can be verified during QUIC handshakes.
+    /// so that it admits this device at the handshake.
     pub fn device_signing_pubkey_bytes(&self) -> [u8; 32] {
         self.device_signing_key.verifying_key().to_bytes()
     }
@@ -596,8 +596,8 @@ impl DeviceRuntime {
     }
 
     /// The DID of the key this node presents: `did:key:` over the operational
-    /// signing key, the same string a peer derives from this node's TLS
-    /// certificate on connect. This is what `GetNodeIdentity` answers, what
+    /// signing key, the same string a peer derives from the key this node
+    /// proves in the handshake. This is what `GetNodeIdentity` answers, what
     /// the pairing ceremony records, and what a person writes down.
     pub fn operational_did(&self) -> String {
         kotton_crypto::DidKeyMethod::from_public_key(&self.operational_key()).to_string()

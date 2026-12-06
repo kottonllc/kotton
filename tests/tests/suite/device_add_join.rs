@@ -464,3 +464,165 @@ fn a_refusal_is_found_wherever_the_terminal_put_it() {
     let twice = Said { out: String::new(), err: format!("{refusal}\n{refusal}\n") };
     assert_eq!(twice.refusals().len(), 2, "{twice}");
 }
+
+/// What a stranger at pairing's socket read: every byte off the stream, as it arrived.
+struct ReadOff {
+    recv: quinn::RecvStream,
+    read: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl tokio::io::AsyncRead for ReadOff {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Arc::clone(&self.read);
+        let polled = std::pin::Pin::new(&mut self.recv).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &polled {
+            read.lock().unwrap().extend_from_slice(&buf.filled()[before..]);
+        }
+        polled
+    }
+}
+
+/// A stranger who reaches the comparison and does not confirm, holding what it opened: the
+/// label the channel showed it.
+#[derive(Default)]
+struct DoesNotConfirm(std::sync::Mutex<Option<String>>);
+
+#[async_trait::async_trait]
+impl kotton_peer::pair_channel::SasConfirmer for DoesNotConfirm {
+    async fn confirm(&self, _sas: u32, peer_label: Option<&str>) -> bool {
+        *self.0.lock().unwrap() = Some(peer_label.unwrap_or_default().to_owned());
+        false
+    }
+}
+
+/// What a stranger learned at one ceremony's socket: the certificate it was shown, every byte
+/// it read, and what it opened under the keys it derived.
+struct Learned {
+    certificate: Vec<u8>,
+    read: Vec<u8>,
+    opened: Vec<u8>,
+}
+
+/// One stranger at the socket `device add` opened, holding `sid` as its offer's id, with
+/// `confirmer` at the comparison.
+async fn a_stranger_at(addr: std::net::SocketAddr, sid: [u8; 16], confirmer: &DoesNotConfirm) -> Learned {
+    use kotton_net::transport::quic::beneath::{self, Ceremony};
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint
+        .connect_with(beneath::ceremony_dial_config(Ceremony::IssuerListens).unwrap(), addr, beneath::UNSENT_NAME)
+        .unwrap()
+        .await
+        .expect("the stranger completes TLS");
+    let certificate = conn
+        .peer_identity()
+        .expect("a certificate")
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .expect("a chain")[0]
+        .to_vec();
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recv = ReadOff { recv, read: Arc::clone(&read) };
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        kotton_peer::pair_channel::joiner_establish(
+            send,
+            recv,
+            sid,
+            confirmer,
+            kotton_peer::pair_channel::PeerName::Shown(|s| s.to_owned()),
+        ),
+    )
+    .await
+    .expect("the stranger's ceremony ends");
+    assert!(ended.is_err(), "a stranger established a channel");
+    conn.close(0u32.into(), b"");
+    let read = read.lock().unwrap().clone();
+    let opened = confirmer.0.lock().unwrap().clone().unwrap_or_default().into_bytes();
+    Learned { certificate, read, opened }
+}
+
+/// **A stranger who reaches the pairing socket learns no key.** Two strangers, at the sockets
+/// two `device add` ceremonies open, since each socket takes one connection. One completes
+/// TLS and sends a hello for another offer: it is written nothing on the stream. One holds the
+/// offer's id, runs the ceremony to the comparison and does not confirm. For each, the
+/// certificate shown is neither the device's key nor the identity's, in either form, and the
+/// two ceremonies show two certificates; and nothing the stranger read, as bytes and as it
+/// opened under the keys it derived, holds either key in either form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_who_reaches_the_pairing_socket_learns_no_key() {
+    init_crypto();
+    let mut env = crate::common::TestEnv::spawn().await;
+    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let device = kotton_peer::daemon::nodes::load_device_operational_key(&*env.secrets).expect("the device's key");
+    let chain = kotton_identity::kel_store::load_chain(&env.base_dir, "alice").expect("the identity's chain");
+    let identity = chain.last().expect("an inception").key_state.group_key;
+    let forms = |key: [u8; 32]| {
+        let public = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
+        [key, kotton_crypto::x25519::ed25519_pub_to_x25519(&public).to_bytes()]
+    };
+    let keys: Vec<(&str, [u8; 32])> = forms(device.verifying_key().to_bytes())
+        .into_iter()
+        .map(|f| ("the device's key", f))
+        .chain(forms(identity).into_iter().map(|f| ("the identity's key", f)))
+        .collect();
+    let holds = |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+
+    let mut certificates = Vec::new();
+    for (stranger, offer_known) in [("the stranger with another offer", false), ("the stranger who does not confirm", true)] {
+        let mut rx = env
+            .client
+            .device_add_stream("alice", Some("device-e"), 30, 0, Posture::Full)
+            .await
+            .expect("device_add_stream");
+        let code = loop {
+            match rx.recv().await.expect("the ceremony advertises") {
+                UserResponse::PairAdvertising { code, .. } => break code.expose().to_owned(),
+                UserResponse::PairFailed { reason } => panic!("device add failed: {reason}"),
+                _ => {}
+            }
+        };
+        let (sid, addr) = kotton_peer::pairing::parse_connection_code(&code).expect("a connection code");
+        let addr = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port());
+        let held = if offer_known { sid } else { rand::random::<[u8; 16]>() };
+        let confirmer = Arc::new(DoesNotConfirm::default());
+        let at_the_socket = tokio::spawn({
+            let confirmer = Arc::clone(&confirmer);
+            async move { a_stranger_at(addr, held, &confirmer).await }
+        });
+        // This side's person, too, declines the digits a stranger reached.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    UserResponse::PairShowCode { token, .. } => {
+                        let _ = env.client.pair_confirm_code("alice", token.expose(), false).await;
+                    }
+                    UserResponse::PairFailed { .. } => return,
+                    UserResponse::PairingComplete { .. } => panic!("{stranger}: the ceremony completed"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "{stranger}: the ceremony did not end");
+        let learned = at_the_socket.await.unwrap();
+
+        if !offer_known {
+            assert!(learned.read.is_empty(), "{stranger} was written {} bytes", learned.read.len());
+        } else {
+            assert!(!learned.read.is_empty() && !learned.opened.is_empty(), "{stranger} reached the comparison");
+        }
+        for (what, form) in &keys {
+            assert!(!holds(&learned.certificate, form), "{stranger} was shown {what} in the certificate");
+            assert!(!holds(&learned.read, form), "{stranger} read {what}");
+            assert!(!holds(&learned.opened, form), "{stranger} opened {what}");
+            assert!(!holds(&learned.opened, hex::encode(form).as_bytes()), "{stranger} opened {what}, as text");
+        }
+        certificates.push(learned.certificate);
+    }
+    assert_ne!(certificates[0], certificates[1], "two ceremonies showed one certificate");
+}

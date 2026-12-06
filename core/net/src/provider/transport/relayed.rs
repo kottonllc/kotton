@@ -564,8 +564,10 @@ where
     /// link, ends the link: it is reported to its caller as failed, and whether it took effect
     /// at the peer is not known. A request that is dropped while it waits for the link leaves
     /// the link as it was. A request on an ended link is refused with
-    /// [`TransportError::LinkEnded`], and nothing is written.
+    /// [`TransportError::LinkEnded`], and nothing is written. A request too large to send is
+    /// refused before it holds the link: nothing is written, and the link stands.
     pub async fn request(&self, req: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let parts = parts_of(req)?;
         let mut carried = self.inner.lock().await;
         if self.is_broken() || carried.stream.is_none() {
             return Err(TransportError::LinkEnded);
@@ -575,7 +577,7 @@ where
             broken: &self.broken,
             answered: false,
         };
-        in_flight.carried.send_message(req).await?;
+        in_flight.carried.send_parts(parts).await?;
         let answer = in_flight
             .carried
             .read_message()
@@ -600,9 +602,16 @@ where
             return Ok(false);
         };
         let resp = handler(req).await;
-        carried.send_message(&resp).await?;
+        carried.send_parts(parts_of(&resp)?).await?;
         Ok(true)
     }
+}
+
+/// `message` cut as the channel carries it ([`split_message`]); refused where it is too large
+/// to send.
+fn parts_of(message: &[u8]) -> Result<Vec<Vec<u8>>, TransportError> {
+    split_message(message)
+        .map_err(|_| TransportError::ConfigError(format!("message too large: {} bytes", message.len())))
 }
 
 impl<S> Carried<S>
@@ -614,10 +623,8 @@ where
         self.stream.as_mut().ok_or(TransportError::LinkEnded)
     }
 
-    async fn send_message(&mut self, message: &[u8]) -> Result<(), TransportError> {
-        let plaintexts = split_message(message).map_err(|_| {
-            TransportError::ConfigError(format!("message too large: {} bytes", message.len()))
-        })?;
+    /// Send one message, cut by [`parts_of`].
+    async fn send_parts(&mut self, plaintexts: Vec<Vec<u8>>) -> Result<(), TransportError> {
         for plaintext in plaintexts {
             let frame = self.channel.seal(&plaintext).map_err(|_| closed())?;
             self.stream()?.write_all(&frame).await.map_err(io_err)?;
@@ -1088,7 +1095,7 @@ mod tests {
 
     use super::*;
     use crate::provider::transport::admits::HeldKeys;
-    use crate::provider::transport::quic::tls::{Admission, Admitted};
+    use crate::provider::transport::admits::{Admission, Admitted};
     use std::collections::HashSet;
     use std::sync::RwLock;
     use kotton_crypto::ed25519::VerifyingKey;
@@ -1287,6 +1294,22 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1, "nothing was written on the ended link");
     }
 
+    /// A request too large to send is refused before it holds the link: nothing is written,
+    /// the link is not ended, and the next request is answered.
+    #[tokio::test]
+    async fn a_request_too_large_to_send_is_refused_and_the_link_stands() {
+        let (door_io, dial_io) = tokio::io::duplex(64 * 1024);
+        let (door, conn) = joined(door_io, dial_io).await;
+        let (asked, _served) = serving(door, std::time::Duration::ZERO);
+
+        let too_large = vec![0u8; kotton_wire::handshake::MAX_MESSAGE_LEN + 1];
+        let refused = conn.request(&too_large).await;
+        assert!(matches!(refused, Err(TransportError::ConfigError(_))), "{refused:?}");
+        assert!(!conn.is_broken(), "a message too large to send ended the link");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "a message too large to send was written");
+        assert!(conn.request(b"next").await.is_ok(), "the link stands");
+    }
+
     /// A request given up on while it waits for the link, before it writes anything, leaves
     /// the link as it was: the request holding the link is answered its own answer, and so is
     /// the next.
@@ -1444,7 +1467,7 @@ mod tests {
     async fn a_claim_by_a_key_no_event_commits_is_closed_on_as_any_refusal_is() {
         use kotton_crypto::kel_verify::committed_set;
         let seed = [42u8; 32];
-        let honest = crate::provider::transport::quic::tls::a_hosted_chain_of_every_kind(&seed);
+        let honest = crate::provider::transport::admits::a_hosted_chain_of_every_kind(&seed);
         let (door_key, claimant, outside) = (key(9), key(2), key(33));
         let phrase = SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
         for at in 0..honest.len() {
@@ -1586,7 +1609,7 @@ mod tests {
             .unwrap();
 
         // A hosted chain whose inception carries `outside` beyond what it commits.
-        let mut chain = crate::provider::transport::quic::tls::a_hosted_chain_of_every_kind(&seed);
+        let mut chain = crate::provider::transport::admits::a_hosted_chain_of_every_kind(&seed);
         let outside = key(33);
         let mut carried = committed_set(&chain[0]).unwrap_or_default().to_vec();
         carried.push(pub_of(&outside));

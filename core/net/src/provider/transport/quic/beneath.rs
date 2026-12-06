@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The TLS a peer listener's QUIC path runs beneath the handshake, which carries no identity
+//! The TLS every QUIC path in the tree runs beneath, which carries no identity
 //! (kotton-protocol's *One handshake admits a device, by the identity's log*: "on the QUIC path
 //! the frames are one stream, and TLS still runs beneath, as QUIC requires, with a certificate
 //! made for the connection and checked by nobody, no protocol name and no ticket").
 //!
-//! Nothing rests on this layer: who carries it holds what a relay holds on a circuit, the
-//! handshake's frames and no more.
+//! Every QUIC configuration is built here: the peer listener and the direct dial, the doors on
+//! the local network and the introduced connection, which sit on a socket that puts sixteen
+//! bytes on the front of every datagram ([`prefixed_listener_config`],
+//! [`prefixed_dial_config`]), and pairing's socket ([`ceremony_listener_config`],
+//! [`ceremony_dial_config`]). Nothing rests on this layer: who carries it holds what a relay
+//! holds on a circuit, the handshake's frames and no more, and on pairing's socket the
+//! ceremony's sealed frames.
 //!
 //! Who a peer is, and whether it is admitted, is the handshake's ([`super::connection`],
-//! [`crate::transport::relayed`]). What TLS presents beneath it proves nothing and is made to
-//! join nothing:
+//! [`crate::transport::relayed`]), and at pairing's socket the ceremony's. What TLS presents
+//! beneath it proves nothing and is made to join nothing:
 //!
 //! - **TLS 1.3 only.** The listener asks for no client certificate and the dialer holds none.
 //!   Neither side keeps a session, sends a ticket or takes early data.
@@ -33,8 +38,12 @@
 //!   connection and shown in the next is a join key, so the listener sends none, and the
 //!   dialer keeps no store of them.
 //! - **One stream.** The listener's limit is one bidirectional stream and no unidirectional
-//!   one; the dialer's is none of either. Neither side takes datagrams. The dial's keep-alive,
-//!   which is QUIC's own and holds the path open, stays.
+//!   one; the dialer's is none of either. At pairing's socket the joiner opens the stream
+//!   whichever side dialled, so the limit of one is the issuer's side's. Neither side takes
+//!   datagrams. The direct dial's keep-alive, which is QUIC's own and holds the path open,
+//!   stays; a dial from a prefixed socket and a ceremony's dial carry none.
+//! - **What differs on a prefixed socket.** QUIC probes no path for a larger packet; nothing
+//!   else differs from the peer listener's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +58,9 @@ use rustls::sign::CertifiedKey;
 /// The name a dial hands QUIC, which asks for one it can parse. It is never sent: the dial's
 /// TLS writes no server name into its hello.
 pub const UNSENT_NAME: &str = "kotton-peer";
+
+/// The one signature scheme a dial's TLS lists for the certificate it checks nobody's.
+pub(crate) const HANDSHAKE_SCHEMES: [rustls::SignatureScheme; 1] = [rustls::SignatureScheme::ED25519];
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -144,7 +156,7 @@ impl rustls::client::danger::ServerCertVerifier for CheckedByNobody {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        super::tls::HANDSHAKE_SCHEMES.to_vec()
+        HANDSHAKE_SCHEMES.to_vec()
     }
 }
 
@@ -177,24 +189,36 @@ pub fn dial_tls() -> Result<rustls::ClientConfig, TransportError> {
     Ok(config)
 }
 
-/// What QUIC is told at the listener: one bidirectional stream, no unidirectional one, no
-/// datagrams.
-pub fn listener_transport() -> TransportConfig {
+/// What QUIC is told on either side: one bidirectional stream the far side may open, where
+/// `takes_one`, and none otherwise; no unidirectional stream; no datagrams. Every limit on
+/// streams in the tree is set here.
+fn streams(takes_one: bool) -> TransportConfig {
     let mut transport = TransportConfig::default();
-    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_bidi_streams(u32::from(takes_one).into());
     transport.max_concurrent_uni_streams(0u32.into());
     transport.datagram_receive_buffer_size(None);
     transport
 }
 
+/// What QUIC is told at the listener: one bidirectional stream, no unidirectional one, no
+/// datagrams.
+pub fn listener_transport() -> TransportConfig {
+    streams(true)
+}
+
 /// What QUIC is told on the dial: no stream of either kind opened by the listener, no
 /// datagrams, and the dial's keep-alive.
 pub fn dial_transport(keepalive: Option<Duration>) -> TransportConfig {
-    let mut transport = TransportConfig::default();
-    transport.max_concurrent_bidi_streams(0u32.into());
-    transport.max_concurrent_uni_streams(0u32.into());
-    transport.datagram_receive_buffer_size(None);
+    let mut transport = streams(false);
     transport.keep_alive_interval(keepalive);
+    transport
+}
+
+/// `transport` on a socket that puts sixteen bytes on the front of every datagram: no path is
+/// probed for a larger packet, since every datagram is sixteen bytes longer than QUIC counts
+/// it and a probe sized to the path would not fit.
+fn prefixed(mut transport: TransportConfig) -> TransportConfig {
+    transport.mtu_discovery_config(None);
     transport
 }
 
@@ -230,4 +254,50 @@ pub fn dial_config_with(tls: rustls::ClientConfig, transport: TransportConfig) -
     config.transport_config(Arc::new(transport));
     config.token_store(Arc::new(quinn::NoneTokenStore));
     Ok(config)
+}
+
+/// A listener's QUIC configuration on a socket that puts sixteen bytes on the front of every
+/// datagram (an introduced listener's, a contact's door's): [`listener_config`], with no path
+/// probed for a larger packet.
+pub fn prefixed_listener_config() -> Result<ServerConfig, TransportError> {
+    listener_config_with(listener_tls()?, prefixed(listener_transport()))
+}
+
+/// A dial's QUIC configuration from a socket that puts sixteen bytes on the front of every
+/// datagram (an introduced dial, a dial to a contact's door): [`dial_config`] with no
+/// keep-alive, and no path probed for a larger packet. A session that falls quiet ends at
+/// QUIC's own idle wait, and its keeper dials again.
+pub fn prefixed_dial_config() -> Result<ClientConfig, TransportError> {
+    dial_config_with(dial_tls()?, prefixed(dial_transport(None)))
+}
+
+/// Which side of a pairing ceremony listens on its socket. The joiner opens the ceremony's one
+/// stream whichever side dialled, so the side that is not the joiner takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ceremony {
+    /// The issuer listens and the joiner dials (`device add`).
+    IssuerListens,
+    /// The joiner listens and the issuer dials (a node that is reached by address).
+    JoinerListens,
+}
+
+impl Ceremony {
+    /// Whether the side that listens takes the ceremony's one stream: where the joiner dials.
+    fn listener_takes_the_stream(self) -> bool {
+        self == Self::IssuerListens
+    }
+}
+
+/// The QUIC configuration a pairing ceremony's socket listens under: [`listener_tls`], one
+/// bidirectional stream where the issuer listens and none where the joiner does, handing out no
+/// token. No key is handed to it, and the certificate it shows is made for each hello.
+pub fn ceremony_listener_config(ceremony: Ceremony) -> Result<ServerConfig, TransportError> {
+    listener_config_with(listener_tls()?, streams(ceremony.listener_takes_the_stream()))
+}
+
+/// The QUIC configuration a pairing ceremony dials under: [`dial_tls`], holding no certificate,
+/// one bidirectional stream where the joiner listens and none where the issuer does, no
+/// keep-alive, and keeping no token.
+pub fn ceremony_dial_config(ceremony: Ceremony) -> Result<ClientConfig, TransportError> {
+    dial_config_with(dial_tls()?, streams(!ceremony.listener_takes_the_stream()))
 }

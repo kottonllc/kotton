@@ -14,13 +14,15 @@
 //! whose knock the front does not hold is dropped before quinn sees a byte of it,
 //! with no reply.
 //!
-//! Behind the knock is the pair door exactly as a relay serves it: the person's
-//! handle for the pair and the hour as the certificate, a verifier that admits one
-//! key — the contact's handle for the same pair and hour — and whatever handler the
-//! caller hands it, which is the one-verb contact door. One quinn endpoint per pair
-//! door, each fed only its own knock's datagrams: nothing on one pair's endpoint can
-//! be reached with another pair's knock, so there is no check here of *which*
-//! contact arrived — the knock already chose the only door they can reach.
+//! Behind the knock is the pair door exactly as a relay serves it: the one handshake,
+//! answered under the key the pair derives for the responder this hour, admitting the one
+//! key the pair derives for the initiator and nothing else, with no identity in its
+//! payload; and whatever handler the caller hands it, which is the one-verb contact door.
+//! Neither end shows the other a device's key. One door listener per pair
+//! ([`QuicDoorListener`]), each fed only its own knock's datagrams: nothing on one pair's
+//! door can be reached with another pair's knock, so there is no check here of *which*
+//! contact arrived — the knock already chose the only door they can reach. Each holds a
+//! reservation's places ([`Openings::default`]).
 //!
 //! What the knock is not: a secret against someone on the path. It travels in the
 //! clear on every datagram of the session, as an introduction's token does; a
@@ -28,13 +30,12 @@
 //! handshake still holds. It is also not a name: the door's nonce is new each time
 //! the door opens, so a knock heard in one session is noise in the next.
 
-use super::introduced::{introduced_transport, one_key, FilterCounts, IntroducedPeer, Writable};
-use super::tls::{self, CertOffer, Ed25519DeviceCert};
-use kotton_crypto::DidKeyMethod;
-use kotton_sys::net::{Address, Connection, Listener, TransportError, TransportResult};
+use super::connection::{QuicChannel, QuicDoorListener};
+use super::introduced::{admitting_one, FilterCounts, IntroducedPeer, Writable};
+use crate::transport::{DialEnded, Door, Openings};
+use kotton_sys::net::{TransportError, TransportResult};
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
-use rustls::pki_types::CertificateDer;
+use quinn::{AsyncUdpSocket, UdpPoller};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
@@ -43,7 +44,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -120,43 +121,29 @@ impl KnockFront {
         self.doors.read().unwrap().keys().copied().collect()
     }
 
-    /// Open one pair's door behind the front: datagrams carrying `knock` reach an
-    /// endpoint that presents `cert_key` and completes a handshake with `admit`
-    /// alone. A knock already open is refused rather than replaced: the endpoint
-    /// behind it would go deaf and stay open, which is a leak, not a door.
+    /// Open one pair's door behind the front: datagrams carrying `knock` reach a door that
+    /// answers the handshake under `responder` and admits `admit` alone. A knock already open
+    /// is refused rather than replaced: the door behind it would go deaf and stay open, which
+    /// is a leak, not a door.
     pub fn open_door(
         &self,
         knock: Knock,
-        cert_key: &ed25519_dalek::SigningKey,
+        responder: &ed25519_dalek::SigningKey,
         admit: [u8; 32],
-    ) -> TransportResult<KnockedDoor> {
+    ) -> TransportResult<QuicDoorListener> {
         if self.doors.read().unwrap().contains_key(&knock) {
             return Err(TransportError::ConnectionFailed("a door is already open for this knock".into()));
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cert = Ed25519DeviceCert::from_signing_key(cert_key)?;
-        let mut server =
-            tls::build_peer_server_config(&cert, one_key(admit), provider, None)?;
-        server.transport_config(introduced_transport());
-
+        let door = Door::new(std::slice::from_ref(responder), admitting_one(admit))?;
         let (tx, rx) = mpsc::channel(DOOR_QUEUE);
         let socket = DoorSocket {
             socket: Arc::clone(&self.socket),
             knock,
             rx: std::sync::Mutex::new(rx),
         };
-        let endpoint = Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server),
-            Arc::new(socket),
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
+        let listener = QuicDoorListener::on_socket(Arc::new(socket), door, Openings::default())?;
         self.doors.write().unwrap().insert(knock, tx);
-        Ok(KnockedDoor {
-            endpoint,
-            local_addr: Address::Quic(self.local),
-        })
+        Ok(listener)
     }
 
     /// Shut the door behind `knock`: its datagrams are dropped from now on.
@@ -264,105 +251,39 @@ impl AsyncUdpSocket for DoorSocket {
     }
 }
 
-/// One pair's door behind a [`KnockFront`]: accepts the contact's connections, each
-/// admitted by the one key the door was opened for.
-pub struct KnockedDoor {
-    endpoint: Endpoint,
-    local_addr: Address,
-}
-
-#[async_trait::async_trait]
-impl Listener for KnockedDoor {
-    async fn accept(&self) -> TransportResult<Box<dyn Connection>> {
-        // A handshake the verifier refuses does not end the door; the next one is
-        // waited for.
-        let connection = loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(TransportError::ListenerClosed)?;
-            match incoming.await {
-                Ok(connection) => break connection,
-                Err(e) => tracing::debug!(error = %e, "a knocked handshake failed"),
-            }
-        };
-        let peer_id = connection
-            .peer_identity()
-            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .and_then(|certs| certs.into_iter().next())
-            .and_then(|cert| tls::extract_ed25519_pubkey_from_cert(&cert))
-            .map(|pubkey| DidKeyMethod::from_public_key(&pubkey).to_string())
-            .ok_or_else(|| {
-                TransportError::ConnectionFailed("a knocked peer presented no key".into())
-            })?;
-        Ok(Box::new(super::connection::QuicConnection::new(
-            connection, peer_id,
-        )))
-    }
-
-    fn local_addr(&self) -> &Address {
-        &self.local_addr
-    }
-
-    async fn close(&self) -> TransportResult<()> {
-        self.endpoint.close(0u32.into(), b"door shut");
-        self.endpoint.wait_idle().await;
-        Ok(())
-    }
-}
-
-/// Dial a contact's door at `front` with `knock` on every datagram, from `socket`,
-/// presenting `auth_key` and admitting only `target_pub` — the pair's two handles
-/// for the hour, as a relayed dial presents them.
+/// Dial a contact's door at `front` with `knock` on every datagram, from `socket`, as
+/// `auth_key`, to the door that answers under `target_pub` — the pair's two keys for the hour,
+/// as a relayed dial holds them — offering nothing: the QUIC connection within `within`, then
+/// the handshake.
 pub async fn dial_knocked(
     auth_key: &ed25519_dalek::SigningKey,
     target_pub: [u8; 32],
     socket: std::net::UdpSocket,
     front: SocketAddr,
     knock: Knock,
-) -> TransportResult<quinn::Connection> {
+    within: Duration,
+) -> Result<QuicChannel, DialEnded> {
     // The introduced dial is this dial: a socket that hears one address and puts
-    // sixteen bytes on the front of everything, and a one-key handshake.
-    super::introduced::dial_introduced(
-        auth_key,
-        &CertOffer::default(),
-        target_pub,
-        socket,
-        IntroducedPeer { addr: front, token: knock },
-    )
-    .await
-    .map(|(conn, _)| conn)
-}
-
-/// Send one request on `conn` and read its answer, in the peer framing every door
-/// serves: a four-byte big-endian length, then the bytes, each way.
-pub async fn request_once(conn: &quinn::Connection, body: &[u8]) -> TransportResult<Vec<u8>> {
-    let io = |e: &dyn fmt::Display| TransportError::ConnectionFailed(e.to_string());
-    let len = u32::try_from(body.len()).map_err(|e| io(&e))?;
-    if len > super::connection::MAX_MESSAGE_SIZE {
-        return Err(TransportError::ConnectionFailed("request too large".into()));
-    }
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| io(&e))?;
-    send.write_u32(len).await.map_err(|e| io(&e))?;
-    send.write_all(body).await.map_err(|e| io(&e))?;
-    send.finish().map_err(|e| io(&e))?;
-    let n = recv.read_u32().await.map_err(|e| io(&e))?;
-    if n > super::connection::MAX_MESSAGE_SIZE {
-        return Err(TransportError::ConnectionFailed("answer too large".into()));
-    }
-    let mut answer = vec![0u8; n as usize];
-    recv.read_exact(&mut answer).await.map_err(|e| io(&e))?;
-    Ok(answer)
+    // sixteen bytes on the front of everything, and the one handshake.
+    super::introduced::dial_introduced(auth_key, target_pub, socket, IntroducedPeer { addr: front, token: knock }, within)
+        .await
+        .map(|(conn, _)| conn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::transport::relayed::MAX_OPENING;
+    use kotton_crypto::DidKeyMethod;
+
+    const WITHIN: Duration = Duration::from_secs(2);
 
     fn key(n: u8) -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+    }
+
+    fn pub_of(n: u8) -> [u8; 32] {
+        key(n).verifying_key().to_bytes()
     }
 
     fn loopback() -> std::net::UdpSocket {
@@ -373,20 +294,28 @@ mod tests {
         KnockFront::bind("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
-    /// Serve `door` with an echo until it closes.
-    fn echo(door: KnockedDoor) -> tokio::task::JoinHandle<()> {
+    /// Serve `door` with an echo until it closes, each request answered with the admitted
+    /// key's `did:key`, then `:`, then the request.
+    fn echo(door: QuicDoorListener) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            while let Ok(conn) = door.accept().await {
+            while let Some(conn) = door.accept().await {
                 tokio::spawn(async move {
+                    let named = conn.peer().did().unwrap_or_default().to_owned();
                     while let Ok(true) = conn
-                        .serve_one_request(Box::new(|req: Vec<u8>| {
-                            Box::pin(async move { [b"echo:".as_slice(), &req].concat() })
-                        }))
+                        .serve_one_request(|req: Vec<u8>| {
+                            let named = named.clone();
+                            async move { [named.as_bytes(), b":", &req].concat() }
+                        })
                         .await
                     {}
                 });
             }
         })
+    }
+
+    fn answer(n: u8, said: &[u8]) -> Vec<u8> {
+        let did = DidKeyMethod::from_public_key_bytes(&pub_of(n)).unwrap().to_string();
+        [did.as_bytes(), b":", said].concat()
     }
 
     /// Nothing comes back to `socket` within half a second.
@@ -397,15 +326,15 @@ mod tests {
     }
 
     /// A stranger on the network gets no reply and no parse: no knock, a knock the
-    /// front does not hold, a knock alone with nothing after it, and a full
-    /// handshake under a wrong knock carrying the contact's own key — not one of
-    /// their datagrams reaches quinn.
+    /// front does not hold, a knock alone with nothing after it, and a whole dial
+    /// under a wrong knock carrying the contact's own key — not one of their
+    /// datagrams reaches quinn.
     #[tokio::test]
     async fn a_strangers_packet_to_a_contacts_door_gets_no_reply_and_no_parse() {
         let front = front();
         let at = front.local_addr();
         let knock = [7u8; KNOCK_LEN];
-        let door = front.open_door(knock, &key(1), key(2).verifying_key().to_bytes()).unwrap();
+        let door = front.open_door(knock, &key(1), pub_of(2)).unwrap();
         let _serve = echo(door);
         let counts = front.counts();
 
@@ -417,54 +346,46 @@ mod tests {
         stranger.send_to(&knock, at).unwrap();
         assert!(hears_nothing(&stranger), "a stranger was answered");
 
-        let contact = key(2);
-        let wrong_knock = dial_knocked(
-            &contact,
-            key(1).verifying_key().to_bytes(),
-            loopback(),
-            at,
-            [9u8; KNOCK_LEN],
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), wrong_knock).await.is_err(),
-            "a handshake under a knock the front does not hold completed"
-        );
+        let two = key(2);
+        let wrong_knock = dial_knocked(&two, pub_of(1), loopback(), at, [9u8; KNOCK_LEN], WITHIN);
+        let wrong_knock = tokio::time::timeout(WITHIN + Duration::from_secs(1), wrong_knock).await;
+        assert!(!matches!(wrong_knock, Ok(Ok(_))), "a dial under a knock the front does not hold was admitted");
         assert_eq!(counts.admitted(), 0, "a stranger's datagram reached quinn");
         assert!(counts.dropped() >= 4, "dropped {}", counts.dropped());
     }
 
-    /// The contact, with the pair's knock and key, is admitted and a request
-    /// round-trips; two pairs behind one front each reach their own door and only
-    /// it.
+    /// **Two contacts' doors behind one front each admit their own pair's key and not the
+    /// other's.** Each contact, with the pair's knock and key, is admitted, named by that
+    /// key, and a request round-trips. Carol's key at Bob's door, under Bob's knock and to
+    /// the key Bob's door answers under, completes the handshake and is asked: it ends in the
+    /// typed refusal. Carol's knock with Bob's door's key reaches her door, which answers
+    /// under its own key, so her dial is not answered.
     #[tokio::test]
-    async fn each_contact_reaches_their_own_door_behind_one_front() {
+    async fn two_contacts_doors_behind_one_front_each_admit_their_own_pairs_key() {
         let front = front();
         let at = front.local_addr();
         let (k_bob, k_carol) = ([2u8; KNOCK_LEN], [3u8; KNOCK_LEN]);
-        let bob_door = front.open_door(k_bob, &key(10), key(2).verifying_key().to_bytes()).unwrap();
-        let carol_door =
-            front.open_door(k_carol, &key(11), key(3).verifying_key().to_bytes()).unwrap();
-        let _a = echo(bob_door);
-        let _b = echo(carol_door);
+        let _a = echo(front.open_door(k_bob, &key(10), pub_of(2)).unwrap());
+        let _b = echo(front.open_door(k_carol, &key(11), pub_of(3)).unwrap());
 
-        let conn = dial_knocked(&key(2), key(10).verifying_key().to_bytes(), loopback(), at, k_bob)
+        let bob = dial_knocked(&key(2), pub_of(10), loopback(), at, k_bob, WITHIN)
             .await
             .expect("bob reaches his door");
-        assert_eq!(request_once(&conn, b"hi").await.unwrap(), b"echo:hi");
+        assert_eq!(bob.request(b"hi").await.unwrap(), answer(2, b"hi"));
 
-        // Carol's knock with Bob's door's key: her knock routes to her door, which
-        // presents its own key, and her dial — expecting Bob's door — refuses it.
-        let crossed = tokio::time::timeout(
-            Duration::from_secs(2),
-            dial_knocked(&key(3), key(10).verifying_key().to_bytes(), loopback(), at, k_carol),
-        )
-        .await;
-        assert!(!matches!(crossed, Ok(Ok(_))), "a knock reached another pair's door");
+        let carol_at_bobs = dial_knocked(&key(3), pub_of(10), loopback(), at, k_bob, WITHIN).await;
+        assert!(
+            matches!(carol_at_bobs, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+            "carol's key at bob's door: {:?}",
+            carol_at_bobs.err()
+        );
+        let crossed = dial_knocked(&key(3), pub_of(10), loopback(), at, k_carol, WITHIN).await;
+        assert!(matches!(crossed, Err(DialEnded::Unanswered(_))), "a knock reached another pair's door: {:?}", crossed.err());
 
-        let carol = dial_knocked(&key(3), key(11).verifying_key().to_bytes(), loopback(), at, k_carol)
+        let carol = dial_knocked(&key(3), pub_of(11), loopback(), at, k_carol, WITHIN)
             .await
             .expect("carol reaches hers");
-        assert_eq!(request_once(&carol, b"yo").await.unwrap(), b"echo:yo");
+        assert_eq!(carol.request(b"yo").await.unwrap(), answer(3, b"yo"));
     }
 
     /// A door shut behind the front hears nothing more, and a dropped front
@@ -474,19 +395,20 @@ mod tests {
         let front = front();
         let at = front.local_addr();
         let knock = [4u8; KNOCK_LEN];
-        let door = front.open_door(knock, &key(1), key(2).verifying_key().to_bytes()).unwrap();
+        let door = front.open_door(knock, &key(1), pub_of(2)).unwrap();
         assert!(
-            front.open_door(knock, &key(1), key(2).verifying_key().to_bytes()).is_err(),
+            front.open_door(knock, &key(1), pub_of(2)).is_err(),
             "a second door for one knock replaced the first"
         );
         front.shut_door(&knock);
         assert!(front.knocks().is_empty());
-        let contact = key(2);
-        let dial = dial_knocked(&contact, key(1).verifying_key().to_bytes(), loopback(), at, knock);
-        assert!(tokio::time::timeout(Duration::from_secs(2), dial).await.is_err());
+        let two = key(2);
+        let dial = dial_knocked(&two, pub_of(1), loopback(), at, knock, WITHIN);
+        let dial = tokio::time::timeout(WITHIN + Duration::from_secs(1), dial).await;
+        assert!(!matches!(dial, Ok(Ok(_))), "a shut door admitted a dial");
         // The door's endpoint shares the front's socket, so the port goes when both
         // have: the door closed, then the front dropped.
-        door.close().await.unwrap();
+        door.close_and_wait().await;
         drop(door);
         drop(front);
         let mut freed = false;
@@ -498,5 +420,69 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(freed, "the front's port is released");
+    }
+
+    /// What the front sends back within a second to `datagram`, sent from a socket of its own.
+    async fn sent_back_for(front: SocketAddr, datagram: &[u8]) -> Vec<Vec<u8>> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.send_to(datagram, front).await.unwrap();
+        let mut back = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+            back.push(buf[..n].to_vec());
+        }
+        back
+    }
+
+    /// **A connection past a door's bound is sent nothing.** With every opening place of a
+    /// contact's door held by a connection that completed QUIC under the knock and has sent no
+    /// first frame, one more connection's first packet, under the knock, is answered with no
+    /// packet at all. The control, the same packet while a place is free, is answered with a
+    /// Retry behind the knock.
+    #[tokio::test]
+    async fn a_connection_past_a_doors_bound_is_sent_nothing() {
+        let front = front();
+        let at = front.local_addr();
+        let knock = [5u8; KNOCK_LEN];
+        let _door = front.open_door(knock, &key(1), pub_of(2)).unwrap();
+
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = silent.local_addr().unwrap();
+        let dialling = tokio::spawn(async move {
+            let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let config = super::super::beneath::prefixed_dial_config().unwrap();
+            let _ = endpoint.connect_with(config, to, super::super::beneath::UNSENT_NAME).unwrap().await;
+        });
+        let mut buf = vec![0u8; 65536];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf)).await.unwrap().unwrap();
+        dialling.abort();
+        let opening = [knock.as_slice(), &buf[..n]].concat();
+
+        let control = sent_back_for(at, &opening).await;
+        assert_eq!(control.len(), 1, "the control: one packet back");
+        assert_eq!(control[0][..KNOCK_LEN], knock, "the control: behind the knock");
+        assert_eq!(control[0][KNOCK_LEN] & 0xb0, 0xb0, "the control: a Retry");
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_OPENING {
+            let socket = super::super::introduced::IntroducedSocket::new(loopback(), IntroducedPeer { addr: at, token: knock }).unwrap();
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(socket),
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let conn = endpoint
+                .connect_with(super::super::beneath::prefixed_dial_config().unwrap(), at, super::super::beneath::UNSENT_NAME)
+                .unwrap()
+                .await
+                .expect("a place is free");
+            held.push((endpoint, conn));
+        }
+        let past = sent_back_for(at, &opening).await;
+        assert!(past.is_empty(), "a connection past the bound was sent {} packets", past.len());
+        drop(held);
     }
 }

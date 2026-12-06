@@ -12,9 +12,9 @@
 //! A relay introduces your devices.
 
 use crate::runtime::DeviceRuntime;
-use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedListener, IntroducedPeer};
+use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedPeer};
+use kotton_net::transport::quic::{QuicChannel, QuicDoorListener};
 use kotton_peer::PeerHandler;
-use kotton_sys::net::{Connection, Listener};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ pub const MAX_OPEN: usize = 8;
 /// One listener an introduction opened, while it is open.
 struct Open {
     addr: SocketAddr,
-    listener: Arc<IntroducedListener>,
+    listener: Arc<QuicDoorListener>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -103,9 +103,7 @@ impl Introductions {
         )
         .map_err(|e| anyhow::anyhow!("the introduced listener could not open: {e}"))?;
         let listener = Arc::new(listener);
-        let addr = listener
-            .socket_addr()
-            .ok_or_else(|| anyhow::anyhow!("the introduced listener is not on a socket"))?;
+        let addr = listener.local_addr();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
 
         let this = Arc::clone(self);
@@ -114,16 +112,16 @@ impl Introductions {
         // the map's lock, which is held across the insert.
         let task = tokio::spawn(async move {
             match tokio::time::timeout(token_lifetime, held.accept()).await {
-                Ok(Ok(conn)) => {
+                Ok(Some(conn)) => {
                     this.sessions.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(%addr, "introduced session open");
                     serve(conn, handler, &this.requests).await;
                     tracing::info!(%addr, "introduced session ended");
                 }
-                Ok(Err(e)) => tracing::debug!(%addr, error = %e, "introduction not taken"),
+                Ok(None) => tracing::debug!(%addr, "introduction not taken"),
                 Err(_) => tracing::debug!(%addr, "introduction token expired unused"),
             }
-            let _ = held.close().await;
+            held.close_and_wait().await;
             this.open.lock().unwrap().remove(&id);
         });
         open.insert(id, Open { addr, listener, task });
@@ -240,27 +238,18 @@ impl DeviceRuntime {
         for o in open {
             o.task.abort();
             let _ = o.task.await;
-            let _ = o.listener.close().await;
+            o.listener.close_and_wait().await;
         }
     }
 }
 
-/// What `Connection::serve_one_request` is handed: one request's bytes to the
-/// response's.
-type OneRequest = Box<
-    dyn FnOnce(Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'static>>
-        + Send
-        + 'static,
->;
-
-/// Serve requests on the one session until the peer closes it.
-async fn serve(conn: Box<dyn Connection>, handler: PeerHandler, served: &AtomicU64) {
-    let peer = conn.peer_id().to_owned();
+/// Serve requests on the one session until the peer closes it, each as from the peer the
+/// handshake named.
+async fn serve(conn: QuicChannel, handler: PeerHandler, served: &AtomicU64) {
+    let peer = conn.peer().clone();
     loop {
-        let h = handler.clone();
-        let pf = peer.clone();
-        let one: OneRequest = Box::new(move |req: Vec<u8>| Box::pin(async move { h.serve(kotton_peer::door::Peer::Key(pf), req).await }));
-        match conn.serve_one_request(one).await {
+        let (h, who) = (handler.clone(), peer.clone());
+        match conn.serve_one_request(move |req: Vec<u8>| async move { h.serve(who, req).await }).await {
             Ok(true) => {
                 served.fetch_add(1, Ordering::Relaxed);
             }
@@ -271,7 +260,6 @@ async fn serve(conn: Box<dyn Connection>, handler: PeerHandler, served: &AtomicU
             }
         }
     }
-    let _ = conn.close().await;
 }
 
 #[cfg(test)]
@@ -279,7 +267,6 @@ mod tests {
     use super::*;
     use crate::config::RuntimeConfig;
     use kotton_net::transport::quic::introduced::dial_introduced;
-    use kotton_net::transport::quic::tls::CertOffer;
 
     async fn runtime(temp: &tempfile::TempDir) -> Arc<DeviceRuntime> {
         Arc::new(
@@ -297,6 +284,14 @@ mod tests {
     fn echo() -> PeerHandler {
         kotton_peer::door::PeerDoor::<String, String>::serving(
             |_, said| async move { format!("echo:{said}") },
+            |e| e,
+        )
+    }
+
+    /// A door that answers with the `did:key` of the peer it is served as.
+    fn naming() -> PeerHandler {
+        kotton_peer::door::PeerDoor::<String, String>::serving(
+            |peer, _| async move { peer.did().unwrap_or("no key").to_owned() },
             |e| e,
         )
     }
@@ -372,13 +367,15 @@ mod tests {
         assert_eq!(rt.introduced_sessions(), 0);
     }
 
-    /// The introduced device's session is served with the daemon's handler, and when
-    /// it ends the listener is gone and its port free.
+    /// **An introduced session is served as the peer the handshake named, and its listener
+    /// is gone when it ends.** The daemon's handler is handed the `did:key` of the key the
+    /// dial proved, and when the dialler drops its channel the listener is gone and its
+    /// port free.
     #[tokio::test]
     async fn an_introduced_session_is_served_and_its_listener_closes_when_it_ends() {
         let temp = tempfile::tempdir().unwrap();
         let rt = runtime(&temp).await;
-        rt.serve_introductions(echo());
+        rt.serve_introductions(naming());
         let (socket, expect) = dialler();
         let at = rt
             .open_introduction(device_key().verifying_key().to_bytes(), expect, None, Duration::from_secs(10))
@@ -387,26 +384,25 @@ mod tests {
 
         let (conn, _) = dial_introduced(
             &device_key(),
-            &CertOffer::default(),
             rt.device_signing_key().verifying_key().to_bytes(),
             socket,
             IntroducedPeer { addr: at, token: expect.token },
+            Duration::from_secs(5),
         )
         .await
         .expect("the introduced device dials the listener");
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        // A door decodes what it is sent, so the request is the string `"hi"`
-        // as JSON and the answer is `"echo:hi"` the same way.
-        send.write_all(&4u32.to_be_bytes()).await.unwrap();
-        send.write_all(br#""hi""#).await.unwrap();
-        send.finish().unwrap();
-        let reply = recv.read_to_end(1024).await.unwrap();
-        assert_eq!(&reply[4..], br#""echo:hi""#);
+        // A door decodes what it is sent, so the request is a JSON string and the answer
+        // is the `did:key` the session was served as, the same way.
+        let reply = conn.request(br#""who""#).await.unwrap();
+        let named = kotton_crypto::DidKeyMethod::from_public_key_bytes(&device_key().verifying_key().to_bytes())
+            .unwrap()
+            .to_string();
+        assert_eq!(reply, serde_json::to_vec(&named).unwrap(), "served as the peer the handshake named");
         assert_eq!(rt.introduced_sessions(), 1);
         assert_eq!(rt.introduced_requests(), 1);
         assert_eq!(rt.introductions_open(), vec![at], "open while the session is");
 
-        conn.close(0u32.into(), b"done");
+        drop(conn);
         assert!(none_open(&rt).await, "the listener outlived its session");
         assert!(released(at).await, "the port is still held after the session ended");
     }

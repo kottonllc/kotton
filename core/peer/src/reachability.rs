@@ -34,12 +34,10 @@ use crate::rendezvous;
 use crate::relay_keys::{relay_id, RelayId, RelayKeyring};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
-use kotton_net::transport::quic::tls::Admission;
 use kotton_net::transport::relay_channel::NotStood;
 use kotton_net::transport::quic::QuicDoorListener;
-use kotton_net::transport::{Door, HeldKeys, Openings, Place, RelayClient, RelayedConnection, RelayedInbound};
-use kotton_net::QuicTransport;
-use kotton_sys::net::{Address, Listener, Transport, TransportError};
+use kotton_net::transport::{Admission, Door, HeldKeys, Openings, Place, RelayClient, RelayedConnection, RelayedInbound};
+use kotton_sys::net::TransportError;
 use kotton_net::rendezvous::AdmissionKey;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -102,8 +100,8 @@ pub struct DmDoor {
 
 pub struct Reachability {
     /// The device's operational Ed25519 key. Its Montgomery form is the static a circuit's
-    /// handshake answers under, on a circuit and at the peer listener alike, and it
-    /// authenticates the local door's TLS.
+    /// handshake answers under, on a circuit, at the peer listener and at the door for
+    /// this person's own devices alike.
     signing_key: SigningKey,
 
     /// The live reachability config — the source of truth both the dial side and
@@ -137,7 +135,7 @@ pub struct Reachability {
     relay_wanted: std::sync::atomic::AtomicUsize,
 
     /// The live allowlist of paired device keys — raw Ed25519 public keys,
-    /// consulted at every handshake, the local door's TLS or a door's, so removing one
+    /// consulted at every handshake, at the peer listener or a door, so removing one
     /// revokes access without a restart.
     ///
     /// It lives here because it answers two questions that must not diverge: who
@@ -166,7 +164,7 @@ pub struct Reachability {
     /// tips it hosts, the recovery authorities they committed, and the verdicts
     /// the handshake has handed the request handler to persist.
     ///
-    /// One handle, shared with every verifier this reachability builds, for the
+    /// One handle, shared with every door this reachability builds, for the
     /// same reason `paired_keys` is: a copy would drift.
     admission: Admission,
 
@@ -427,20 +425,24 @@ impl Reachability {
     /// *Always* door at each day's turn — so two recordings of the door on two days share
     /// no port. Under [`crate::scope::local_only`] it binds loopback, as every inbound
     /// socket does.
-    pub async fn bind_door_listener(&self) -> Result<Box<dyn Listener>> {
-        let transport = QuicTransport::new_peer_with_admission(
-            &self.signing_key,
-            self.paired_keys(),
-            self.admission(),
-        )
-        .map_err(|e| anyhow::anyhow!("failed to create door QUIC transport: {e}"))?;
+    pub async fn bind_door_listener(&self) -> Result<QuicDoorListener> {
+        let door = self.peer_door().map_err(|e| anyhow::anyhow!("no door for the local-network door: {e}"))?;
         let bind = SocketAddr::from((crate::scope::inbound_bind_ip(), 0));
-        let listener = transport
-            .listen(&Address::Quic(bind))
-            .await
+        let listener = QuicDoorListener::bind(bind, door)
             .map_err(|e| anyhow::anyhow!("failed to bind the local door on {bind}: {e}"))?;
         tracing::info!(%bind, "local-network door open");
         Ok(listener)
+    }
+
+    /// The door for this person's own devices, wherever one of them reaches this device: the
+    /// peer listener, the local-network door and a link a carrier hands in. It answers under
+    /// this device's key and admits whom [`paired_keys`](Self::paired_keys) and
+    /// [`admission`](Self::admission) admit, read at each connection.
+    fn peer_door(&self) -> Result<Door, TransportError> {
+        Door::new(
+            std::slice::from_ref(&self.signing_key),
+            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
+        )
     }
 
     /// The names this device announces its open door under on the network keyed
@@ -468,11 +470,7 @@ impl Reachability {
     /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1`: the run has
     /// declared that nothing off this machine will dial it.
     pub async fn bind_peer_listener(&self, port: u16) -> Result<QuicDoorListener> {
-        let door = Door::new(
-            std::slice::from_ref(&self.signing_key),
-            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
-        )
-        .map_err(|e| anyhow::anyhow!("no door for the peer listener: {e}"))?;
+        let door = self.peer_door().map_err(|e| anyhow::anyhow!("no door for the peer listener: {e}"))?;
 
         // A same-machine run binds loopback: peers on this host dial 127.0.0.1, so
         // the wide bind reaches nobody it needs to and costs a firewall dialog.
@@ -507,10 +505,7 @@ impl Reachability {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let Ok(door) = Door::new(
-            std::slice::from_ref(&self.signing_key),
-            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
-        ) else {
+        let Ok(door) = self.peer_door() else {
             return;
         };
         let Ok(link) = RelayedConnection::accept(stream, &door, place).await else {
@@ -614,7 +609,7 @@ impl Reachability {
                             relay_key: *relay_key,
                         addresses: Arc::clone(addresses),
                             reservation_key: handle.signing_key,
-                            cert_key: self.signing_key.clone(),
+                            responder_key: self.signing_key.clone(),
                             admit: Arc::clone(&self.paired_keys),
                             admission: self.admission(),
                             handler: handler.clone(),
@@ -624,7 +619,7 @@ impl Reachability {
             }
 
             // The mailboxes, on the same epochs and the same relays. Each is its
-            // own door: its own address, a verifier holding one key, and a
+            // own door: its own address, admitting one key, and a
             // handler that can serve one verb. Both ends of a
             // served circuit prove the pair's key for the epoch, never an
             // identity — so a vault handed the same keys answers identically,
@@ -688,7 +683,7 @@ impl Reachability {
                         // not the identity's: the contact knows the pair and
                         // nothing about the machine answering for it. The door
                         // is known by this key, and admits the one key below.
-                        cert_key: handle.signing_key.clone(),
+                        responder_key: handle.signing_key.clone(),
                         admit: Arc::new(RwLock::new(admit)),
                         // No admission-by-proof at a mailbox: the one key
                         // above is the whole of who may arrive.
@@ -724,7 +719,7 @@ impl Reachability {
                     w.relay_key,
                     w.addresses,
                     w.reservation_key,
-                    w.cert_key,
+                    w.responder_key,
                     w.admit,
                     w.admission,
                     w.handler,
@@ -767,7 +762,7 @@ struct Wanted {
     /// Proves the label to the relay.
     reservation_key: SigningKey,
     /// The key a served circuit's handshake answers under.
-    cert_key: SigningKey,
+    responder_key: SigningKey,
     /// Whose keys the door admits there.
     admit: Arc<RwLock<HashSet<VerifyingKey>>>,
     admission: Admission,

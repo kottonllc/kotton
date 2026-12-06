@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Tests for the pairing channel.
 //!
-//! They drive a real QUIC loopback through `open_pair_listener`, in this
-//! crate's `pairing` module, and test the channel's API from outside it. They
-//! follow `pairing`, not the channel.
+//! They drive a real QUIC loopback on pairing's socket (`open_pair_listener`, in this
+//! crate's `pairing` module, and `beneath`'s dial for the same ceremony), and test the
+//! channel's API from outside it. They follow `pairing`, not the channel.
 
 use crate::pair_channel::*;
 use async_trait::async_trait;
-use crate::pairing::open_pair_listener;
-use ed25519_dalek::SigningKey;
+use crate::pairing::{open_pair_listener, Ceremony};
+use kotton_net::transport::quic::beneath;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -51,24 +51,16 @@ struct Loopback {
 }
 
 async fn loopback_conns() -> Loopback {
-    let issuer_key = SigningKey::from_bytes(&[42u8; 32]);
-    let joiner_key = SigningKey::from_bytes(&[24u8; 32]);
-    let (_code, listen_addr, _expires, endpoint) =
-        open_pair_listener(&issuer_key, 0, 30).await.unwrap();
+    let (listen_addr, _expires, endpoint) =
+        open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
     let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
 
-    let client_config = {
-        use kotton_net::build_bootstrap_client_config;
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let cert =
-            kotton_net::Ed25519DeviceCert::from_signing_key(&joiner_key).unwrap();
-        build_bootstrap_client_config(&cert, provider).unwrap()
-    };
+    let client_config = beneath::ceremony_dial_config(Ceremony::IssuerListens).unwrap();
     // Loopback: the dial target is 127.0.0.1, and a wildcard client socket
     // buys nothing here but a firewall dialog on every run.
     let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let connecting = client
-        .connect_with(client_config, dial, "kotton-pairing")
+        .connect_with(client_config, dial, beneath::UNSENT_NAME)
         .unwrap();
 
     // Accept and connect concurrently. The server handshake only progresses

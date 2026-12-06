@@ -1487,7 +1487,7 @@ fn relay_said(said: Option<Result<OperatorAnswer, kotton_net::rendezvous::Rendez
 /// within the bound. The read answered is the key standing. The vault refusing
 /// the key at the handshake, under keys only it holds
 /// ([`kotton_peer::refused_this_key`]: its ask for events, sealed in the
-/// handshake's channel, when the dial had none to offer, or a TLS alert), is the
+/// handshake's channel, when the dial had none to offer), is the
 /// key not standing there: a vault admits no key it does not hold past its
 /// handshake, so that refusal is its whole answer. A wire that dropped, a
 /// connection cut by whatever stands between, an answer of any other kind or
@@ -4392,18 +4392,15 @@ mod tests {
         let read = UserResponse::VaultTenants { tenants: Vec::new() };
         assert!(held_by_the_vaults_answer(&credential, &line, Some(Ok(read))).is_ok());
 
-        let refused = anyhow::Error::new(kotton_peer::RefusedAtHandshake { alert: 42 }).context("read response length failed: aborted by peer");
-        let not = held_by_the_vaults_answer(&credential, &line, Some(Err(refused))).unwrap_err();
-        assert_eq!((not.reached, not.matched_not), (Some(true), true), "{not:?}");
         let not_admitted = anyhow::Error::new(kotton_sys::net::TransportError::NotAdmitted).context("relay dial");
         let not_here = held_by_the_vaults_answer(&credential, &line, Some(Err(not_admitted))).unwrap_err();
         assert_eq!((not_here.reached, not_here.matched_not), (Some(true), true), "{not_here:?}");
         assert!(
-            not.why.contains("the vault at 203.0.113.7:7444 proved the key its line names and refused the key minted for the vault 'home'"),
+            not_here.why.contains("the vault at 203.0.113.7:7444 proved the key its line names and refused the key minted for the vault 'home'"),
             "{}",
-            not.why
+            not_here.why
         );
-        assert!(not.why.contains("it was not created for that key") && not.why.contains("nothing is kept"), "{}", not.why);
+        assert!(not_here.why.contains("it was not created for that key") && not_here.why.contains("nothing is kept"), "{}", not_here.why);
 
         let unsaid: [(&str, Option<anyhow::Result<UserResponse>>); 4] = [
             ("a cut wire", Some(Err(anyhow::anyhow!("read response length failed: closed by peer: 0")))),
@@ -5809,8 +5806,6 @@ mod tests {
     #[test]
     fn a_vaults_answer_is_the_key_standing_revoked_or_unsaid() {
         assert_eq!(vault_said(Some(Ok(UserResponse::VaultTenants { tenants: Vec::new() }))), Asked::Stands);
-        let refused = anyhow::Error::new(kotton_peer::RefusedAtHandshake { alert: 42 }).context("read response length failed: aborted by peer");
-        assert_eq!(vault_said(Some(Err(refused))), Asked::Answered);
         // On the handshake's path the refusal is the vault's ask, under its key, when the
         // dial had nothing to offer; it reads the same however the dialer wraps it.
         let not_admitted = anyhow::Error::new(kotton_sys::net::TransportError::NotAdmitted)

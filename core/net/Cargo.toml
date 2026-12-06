@@ -26,10 +26,6 @@ base64 = "0.21"
 url = "2.5"
 rand = "0.8"
 rcgen = "0.13"
-# X.509 parsing for structural extraction of a cert's SubjectPublicKeyInfo — the
-# same key material rustls verifies the handshake signature against. Prevents the
-# parser-differential where a byte-scan matches a key planted elsewhere in the DER.
-x509-parser = "0.16"
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 hmac = "0.12"
@@ -59,6 +55,10 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 tokio = { version = "1.48", features = ["full"] }
 anyhow = "1.0"
 curve25519-dalek = { workspace = true }
+# Test-only: `quic/beneath_tests.rs` parses the certificates `beneath` makes, to hold that
+# two differ in their key and what follows from it, and carry no extension, no alternative
+# name and the fixed subject and validity. Nothing outside the tests reads a certificate.
+x509-parser = "0.16"
 
 
 [lints]

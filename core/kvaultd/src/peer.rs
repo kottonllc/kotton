@@ -889,7 +889,7 @@ mod tests {
         assert_ne!(claimant[31] & 0x80, 0, "the claimant's key has its sign bit set");
         let db = a_vault_with_sams_device(claimant).await;
         let base = tempfile::tempdir().expect("a base directory");
-        let admission = kotton_net::transport::quic::tls::Admission::default();
+        let admission = kotton_net::transport::Admission::default();
         let chains = Chains::new(base.path().to_path_buf(), admission.clone());
         let paired = Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([kotton_crypto::ed25519::VerifyingKey::from_bytes(&claimant).unwrap()])));
         let from = Peer::Claim { aid: "did:kel:sams".into() };

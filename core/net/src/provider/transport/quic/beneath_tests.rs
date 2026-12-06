@@ -14,7 +14,7 @@ use kotton_crypto::ed25519::VerifyingKey;
 use kotton_sys::net::{Address, Transport, TransportError};
 use tokio::net::UdpSocket;
 
-use super::beneath::{self, UNSENT_NAME};
+use super::beneath::{self, Ceremony, UNSENT_NAME};
 use super::connection::{self, QuicDoorListener};
 use super::QuicTransport;
 use crate::transport::relayed::{FIRST_FRAME_WAIT, MAX_LISTENER_OPENING};
@@ -187,9 +187,31 @@ fn raw_dial(config: quinn::ClientConfig) -> impl FnOnce(SocketAddr) -> tokio::ta
     }
 }
 
-/// **The client's hello holds no server name and no protocol name**, on the direct rung's
-/// dial and on every `QuicTransport`'s connect. The control is the dial's own TLS with the
-/// server name and a protocol name turned on, read the same way: both extensions are found.
+/// Every dial configuration `beneath` builds, by name.
+fn every_dial_config() -> Vec<(&'static str, quinn::ClientConfig)> {
+    vec![
+        ("dial_config", beneath::dial_config(None).unwrap()),
+        ("dial_config with a keep-alive", beneath::dial_config(Some(Duration::from_secs(5))).unwrap()),
+        ("prefixed_dial_config", beneath::prefixed_dial_config().unwrap()),
+        ("ceremony_dial_config, the issuer listening", beneath::ceremony_dial_config(Ceremony::IssuerListens).unwrap()),
+        ("ceremony_dial_config, the joiner listening", beneath::ceremony_dial_config(Ceremony::JoinerListens).unwrap()),
+    ]
+}
+
+/// Every listener configuration `beneath` builds, by name.
+fn every_listener_config() -> Vec<(&'static str, quinn::ServerConfig)> {
+    vec![
+        ("listener_config", beneath::listener_config().unwrap()),
+        ("prefixed_listener_config", beneath::prefixed_listener_config().unwrap()),
+        ("ceremony_listener_config, the issuer listening", beneath::ceremony_listener_config(Ceremony::IssuerListens).unwrap()),
+        ("ceremony_listener_config, the joiner listening", beneath::ceremony_listener_config(Ceremony::JoinerListens).unwrap()),
+    ]
+}
+
+/// **The client's hello holds no server name and no protocol name**, under every dial
+/// configuration `beneath` builds, on the direct rung's dial and on every `QuicTransport`'s
+/// connect. The control is the dial's own TLS with the server name and a protocol name turned
+/// on, read the same way: both extensions are found.
 #[tokio::test]
 async fn a_hello_holds_no_server_name_and_no_protocol_name() {
     // The process's default provider, as every binary installs it at its start.
@@ -208,12 +230,11 @@ async fn a_hello_holds_no_server_name_and_no_protocol_name() {
         })
     })
     .await;
-    let transports: [(&str, QuicTransport); 3] = [
-        ("new", QuicTransport::new().unwrap()),
-        ("new_peer", QuicTransport::new_peer(&key(3), held(&[&key(4)])).unwrap()),
-        ("new_bootstrap", QuicTransport::new_bootstrap(&key(5)).unwrap()),
-    ];
+    let transports: [(&str, QuicTransport); 1] = [("new", QuicTransport::new().unwrap())];
     let mut read = vec![("the direct dial", direct)];
+    for (name, config) in every_dial_config() {
+        read.push((name, hello_of(raw_dial(config)).await));
+    }
     for (name, transport) in transports {
         let extensions = hello_of(|addr| {
             tokio::spawn(async move {
@@ -317,9 +338,10 @@ async fn token_shown_at_the_next_connection(config: quinn::ClientConfig, server:
 }
 
 /// **The listener hands out no token, and the dial shows none.** A dialer that keeps tokens
-/// shows nothing at its next connection to the peer listener; the control, a listener that
-/// hands them, has it show one. The dial's own configuration, to that listener that hands
-/// tokens, shows nothing at its next connection.
+/// shows nothing at its next connection to the peer listener, nor to a listener under any
+/// listener configuration `beneath` builds; the control, a listener that hands them, has it
+/// show one. Every dial configuration `beneath` builds, to that listener that hands tokens,
+/// shows nothing at its next connection.
 #[tokio::test]
 async fn no_token_is_handed_for_a_next_connection_or_shown_at_one() {
     let keeping = || {
@@ -332,6 +354,12 @@ async fn no_token_is_handed_for_a_next_connection_or_shown_at_one() {
     let listener = listening(&key(1), &[]);
     let shown = token_shown_at_the_next_connection(keeping(), listener.local_addr()).await;
     assert!(shown.is_empty(), "the peer listener handed a token: {} bytes shown", shown.len());
+    for (name, config) in every_listener_config() {
+        let (server, task) = serving(config);
+        let shown = token_shown_at_the_next_connection(keeping(), server.local_addr().unwrap()).await;
+        task.abort();
+        assert!(shown.is_empty(), "{name}: a token was handed, {} bytes shown", shown.len());
+    }
 
     let mut handing = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(beneath::listener_tls().unwrap()).unwrap(),
@@ -341,8 +369,10 @@ async fn no_token_is_handed_for_a_next_connection_or_shown_at_one() {
     let control = token_shown_at_the_next_connection(keeping(), server.local_addr().unwrap()).await;
     assert!(!control.is_empty(), "the control: a listener that hands tokens has one shown");
 
-    let shown = token_shown_at_the_next_connection(beneath::dial_config(None).unwrap(), server.local_addr().unwrap()).await;
-    assert!(shown.is_empty(), "the dial showed a token: {} bytes", shown.len());
+    for (name, config) in every_dial_config() {
+        let shown = token_shown_at_the_next_connection(config, server.local_addr().unwrap()).await;
+        assert!(shown.is_empty(), "{name}: the dial showed a token, {} bytes", shown.len());
+    }
 }
 
 /// A session store that counts the tickets it is handed.
@@ -382,12 +412,19 @@ async fn tickets_handed(server: SocketAddr) -> usize {
 }
 
 /// **A dial is handed no ticket.** A dial whose session store counts what it is handed is
-/// handed nothing by the peer listener; the control, a server under the same TLS that keeps
-/// sessions and sends tickets, hands it some.
+/// handed nothing by the peer listener, nor by a listener under any listener configuration
+/// `beneath` builds; the control, a server under the same TLS that keeps sessions and sends
+/// tickets, hands it some.
 #[tokio::test]
 async fn a_dial_is_handed_no_ticket() {
     let listener = listening(&key(1), &[]);
     assert_eq!(tickets_handed(listener.local_addr()).await, 0, "the peer listener handed a ticket");
+    for (name, config) in every_listener_config() {
+        let (server, task) = serving(config);
+        let handed = tickets_handed(server.local_addr().unwrap()).await;
+        task.abort();
+        assert_eq!(handed, 0, "{name}: a ticket was handed");
+    }
 
     let mut tls = beneath::listener_tls().unwrap();
     tls.session_storage = rustls::server::ServerSessionMemoryCache::new(16);

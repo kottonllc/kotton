@@ -61,7 +61,8 @@ rusty-s3 = "0.10"
 # The list reply is read here rather than by rusty-s3's typed parser, which
 # demands fields (ETag) some servers omit from a listing.
 roxmltree = "0.20"
-time = { workspace = true }
+# `parsing`: the S3 provider reads RFC 2822 and RFC 3339 dates off a bucket's answers.
+time = { workspace = true, features = ["parsing"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
