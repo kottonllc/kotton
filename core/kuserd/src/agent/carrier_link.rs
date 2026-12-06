@@ -40,12 +40,12 @@
 //! carrier can hold is a count of quiet links, and the count is bounded: a
 //! carrier's session holds at most [`MAX_CARRIER_LINKS`] at once, opening,
 //! admitting and admitted together, and a link whose answering is still
-//! finishing is counted until it returns. The number is kept in `core/net`
-//! (`MAX_CARRIED`), and the gateway holds at most as many connections, so the
-//! daemon's count and the gateway's are one number. Each link holds one stream
-//! and one handoff of bytes not yet read; a write to it waits while one frame is
-//! queued, so at most three of its frames are in flight: the one queued, the one
-//! on its way to the carrier and the one the carrier is writing to QUIC.
+//! finishing is counted until it returns. The most the daemon counts and the
+//! most the gateway carries are one number, kept in `core/net` (`MAX_CARRIED`);
+//! each keeps its own count. Each link holds one stream and one handoff of bytes
+//! not yet read; a write to it waits while one frame is queued, so at most three
+//! of its frames are in flight: the one queued, the one on its way to the
+//! carrier and the one the carrier is writing to QUIC.
 //!
 //! **The bounds on what a carrier hands in.** Bytes of no length, or past one
 //! channel frame's length ([`MAX_MESSAGE`]), end the link; so does a second

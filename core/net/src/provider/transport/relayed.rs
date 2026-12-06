@@ -104,8 +104,8 @@ pub const MAX_LISTENER_ADMITTING: usize = 64;
 
 /// The most connections a QUIC gateway carries at once, each from the place it is given at
 /// arrival to its one close, whatever its link is doing; and the most links one carrier's
-/// session holds at the daemon. One number, so the two cannot differ. One that arrives past it
-/// is sent nothing.
+/// session holds at the daemon. One number, so the two cannot differ. A connection that
+/// arrives at the gateway past it is sent nothing.
 pub const MAX_CARRIED: usize = 256;
 
 /// How long a door waits for the relay to answer the dial-back of a circuit's data leg.

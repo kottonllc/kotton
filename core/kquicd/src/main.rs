@@ -43,9 +43,13 @@
 //! and `GatewayOpened` have `FIRST_FRAME_WAIT` from when the gateway is handed the connection.
 //! The opening place is given back when `GatewayOpened` is read, and the carried place when the
 //! connection's task ends, which is when its one close is made. The daemon holds the link under
-//! its own waits and its count of a carrier session's links, and that count and the gateway's
-//! are one number, kept in `core/net`. The link's stream ending closes the QUIC connection, and the
-//! QUIC connection ending, whatever ended it, ends the link: the gateway drops the stream's
+//! its own waits and its count of a carrier session's links: the most the daemon counts and the
+//! most the gateway carries are one number, kept in `core/net`; each keeps its own count. A
+//! connection holds its place for as long as it stays; the daemon's waits end a link that is not
+//! admitted, and there is no wait under an admitted one; so what the far side can hold is a count
+//! of connections, the count is bounded, and with every place held an arrival is sent nothing
+//! until one closes. The link's stream ending closes the QUIC connection, and the QUIC
+//! connection ending, whatever ended it, ends the link: the gateway drops the stream's
 //! reader, which closes the connection that reads it. There is no verb that ends a link and no
 //! wait under one.
 //!

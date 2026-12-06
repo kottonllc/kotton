@@ -39,6 +39,9 @@ mod daemon {
         WritingThenEnding,
         /// Opens the link and never takes what is handed in: no `GatewayBytes` is answered.
         NeverTaking,
+        /// Opens the link and writes back each byte handed in, as [`Answers::Echoing`], except
+        /// that bytes that begin with a zero are never taken, as [`Answers::NeverTaking`].
+        TakingAllButZero,
     }
 
     /// What the stood-in daemon saw.
@@ -82,7 +85,7 @@ mod daemon {
                                             let _ = tx.send(UserResponse::GatewayBytes { bytes: vec![1; 4096] }).await;
                                         });
                                     }
-                                    Answers::Echoing | Answers::NeverTaking => {
+                                    Answers::Echoing | Answers::NeverTaking | Answers::TakingAllButZero => {
                                         let _ = tx.send(UserResponse::GatewayOpened { link: "l".into() }).await;
                                         let watching = tx.clone();
                                         let seen = seen.clone();
@@ -97,7 +100,9 @@ mod daemon {
                             }
                             UserRequest::GatewayBytes { bytes, .. } => {
                                 let _ = seen.send(Seen::Handed(bytes.clone()));
-                                if answers == Answers::NeverTaking {
+                                if answers == Answers::NeverTaking
+                                    || (answers == Answers::TakingAllButZero && bytes.first() == Some(&0))
+                                {
                                     std::future::pending::<()>().await;
                                 }
                                 let out = link.lock().unwrap().clone();
@@ -568,21 +573,23 @@ async fn a_carried(endpoint: &quinn::Endpoint, addr: SocketAddr) -> (quinn::Conn
 }
 
 /// A connection the gateway carries whose bytes the daemon has not taken: dialled, its one
-/// stream opened, one byte written, and the byte seen handed in to a daemon that never answers
+/// stream opened, a zero written, and the zero seen handed in to a daemon that does not take
 /// it. Handed in, the link was opened, so the opening place is back.
 async fn a_waiting(endpoint: &quinn::Endpoint, gateway: &mut Gateway) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
     let conn = a_dial_from(endpoint, gateway.addr).await;
     let (mut send, recv) = conn.open_bi().await.unwrap();
-    send.write_all(&[7]).await.unwrap();
+    send.write_all(&[0]).await.unwrap();
     let handed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(Seen::Handed(_)) = gateway.saw.recv().await {
-                return;
+            if let Some(Seen::Handed(bytes)) = gateway.saw.recv().await {
+                if bytes == [0] {
+                    return;
+                }
             }
         }
     })
     .await;
-    assert!(handed.is_ok(), "the byte was not handed in");
+    assert!(handed.is_ok(), "the zero was not handed in");
     (conn, send, recv)
 }
 
@@ -632,30 +639,27 @@ async fn a_place_is_given_back_at_a_connections_close() {
     assert!(answered, "a carried connection closed, and its place was not given back");
 }
 
-/// **A connection keeps its place whatever its link is doing.** The carried bound is met by
-/// connections whose links are open and passing bytes, and, at a second gateway, by
-/// connections whose bytes the daemon has not taken; at each the next dial is sent no packet.
+/// **A connection keeps its place whatever its link is doing.** The carried bound is met at
+/// one gateway by connections whose links are open and passing bytes and by connections whose
+/// bytes the daemon has not taken, together, about half of each; every one is still open, and
+/// the next dial is sent no packet.
 #[tokio::test]
 async fn a_connection_keeps_its_place_whatever_its_link_is_doing() {
     let _filling = FILLING.lock().await;
     let client = a_client();
-
-    let passing = a_gateway(Answers::Echoing, None).await;
-    let mut held = Vec::new();
-    for _ in 0..MAX_CARRIED {
-        held.push(a_carried(&client, passing.addr).await);
+    let mut gateway = a_gateway(Answers::TakingAllButZero, None).await;
+    let (mut passing, mut waiting) = (Vec::new(), Vec::new());
+    for i in 0..MAX_CARRIED {
+        if i % 2 == 0 {
+            passing.push(a_carried(&client, gateway.addr).await);
+        } else {
+            waiting.push(a_waiting(&client, &mut gateway).await);
+        }
     }
-    assert_eq!(sent_anything(passing.addr).await, 0, "links passing bytes: a dial past the carried bound was sent a packet");
-    for (conn, _, _) in &held {
-        conn.close(0u32.into(), b"");
+    assert_eq!(passing.len() + waiting.len(), MAX_CARRIED);
+    assert!(!passing.is_empty() && !waiting.is_empty(), "the bound was not met by both kinds");
+    for (conn, _, _) in passing.iter().chain(&waiting) {
+        assert!(conn.close_reason().is_none(), "a carried connection was closed: {:?}", conn.close_reason());
     }
-    drop(held);
-    drop(passing);
-
-    let mut waiting = a_gateway(Answers::NeverTaking, None).await;
-    let mut held = Vec::new();
-    for _ in 0..MAX_CARRIED {
-        held.push(a_waiting(&client, &mut waiting).await);
-    }
-    assert_eq!(sent_anything(waiting.addr).await, 0, "bytes not taken: a dial past the carried bound was sent a packet");
+    assert_eq!(sent_anything(gateway.addr).await, 0, "a dial past the carried bound was sent a packet");
 }
