@@ -336,6 +336,16 @@ mod tests {
         client: &ed25519_dalek::SigningKey,
         idle: Duration,
     ) -> SocketAddr {
+        listener_answering_late(server, client, idle, Duration::ZERO)
+    }
+
+    /// [`echo_listener`], answering the request `slow` only after `late`.
+    fn listener_answering_late(
+        server: &ed25519_dalek::SigningKey,
+        client: &ed25519_dalek::SigningKey,
+        idle: Duration,
+        late: Duration,
+    ) -> SocketAddr {
         use kotton_net::transport::quic::beneath;
         use kotton_net::transport::{Door, HeldKeys};
         let mut transport = beneath::listener_transport();
@@ -351,7 +361,15 @@ mod tests {
         let addr = listener.local_addr();
         tokio::spawn(async move {
             while let Some(conn) = listener.accept().await {
-                tokio::spawn(async move { while let Ok(true) = conn.serve_one_request(|req| async move { req }).await {} });
+                tokio::spawn(async move {
+                    let answer = |req: Vec<u8>| async move {
+                        if req == b"slow" {
+                            tokio::time::sleep(late).await;
+                        }
+                        req
+                    };
+                    while let Ok(true) = conn.serve_one_request(answer).await {}
+                });
             }
         });
         addr
@@ -380,6 +398,48 @@ mod tests {
         assert!(!conn.is_closed(), "kept alive: {:?}", conn.connection().close_reason());
         let link = crate::DirectChannel::new(conn);
         assert_eq!(link.request(b"still here").await.unwrap(), b"still here");
+    }
+
+    /// Over the direct rung, through the keeper: a request given up on before its answer is
+    /// read ends its link, and the keeper's next request is answered over a new dial with its
+    /// own answer. The request given up on is not sent again.
+    #[tokio::test]
+    async fn after_a_request_given_up_on_the_keeper_dials_again_and_is_answered_its_own_answer() {
+        use crate::channel::{PeerChannel, Redial, RedialingChannel};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (server, client) = (ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]), ed25519_dalek::SigningKey::from_bytes(&[2u8; 32]));
+        let addr = listener_answering_late(&server, &client, Duration::from_secs(10), Duration::from_millis(300));
+        let to = server.verifying_key().to_bytes();
+        let config = NatConfig::default();
+        let first = try_direct_quic(&client, &CircuitOffer::default(), to, addr, &config)
+            .await
+            .expect("a direct dial on loopback");
+        let first_conn = first.connection().clone();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let redial: Redial = {
+            let (client, dials) = (client.clone(), Arc::clone(&dials));
+            Box::new(move || {
+                let (client, dials, config) = (client.clone(), Arc::clone(&dials), NatConfig::default());
+                Box::pin(async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    let conn = try_direct_quic(&client, &CircuitOffer::default(), to, addr, &config)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    Ok(Arc::new(crate::DirectChannel::new(conn)) as Arc<dyn PeerChannel>)
+                })
+            })
+        };
+        let link = RedialingChannel::new(Arc::new(crate::DirectChannel::new(first)), redial);
+
+        let given_up = tokio::time::timeout(Duration::from_millis(50), link.request(b"slow")).await;
+        assert!(given_up.is_err(), "the answer comes late: {given_up:?}");
+
+        assert_eq!(link.request(b"next").await.unwrap(), b"next");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "one new dial, for the ended link");
+        assert!(first_conn.close_reason().is_some(), "the ended link's connection is closed");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(link.request(b"after").await.unwrap(), b"after");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "the new link is kept");
     }
 
     #[test]

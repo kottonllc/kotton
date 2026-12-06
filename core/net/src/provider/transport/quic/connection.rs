@@ -363,8 +363,15 @@ impl QuicChannel {
         self.conn.remote_address()
     }
 
-    /// Whether the connection has closed, by either side or by its idle timeout.
+    /// Whether the connection has closed, by either side or by its idle timeout, or the link
+    /// on it has ended because a request ended before its whole answer was read
+    /// ([`RelayedConnection::is_broken`]). An ended link's connection is closed with the one
+    /// close, so whoever keeps it dials again.
     pub fn is_closed(&self) -> bool {
+        if self.inner.is_broken() {
+            close(&self.conn);
+            return true;
+        }
         self.conn.close_reason().is_some()
     }
 
@@ -373,7 +380,10 @@ impl QuicChannel {
         &self.conn
     }
 
-    /// Send one request and read its answer (the dialer's side).
+    /// Send one request and read its answer (the dialer's side): this request's answer and no
+    /// other's. A request that ends before its whole answer is read ends the link and closes
+    /// the connection ([`RelayedConnection::request`]); whether it took effect at the peer is
+    /// not known.
     pub async fn request(&self, req: &[u8]) -> Result<Vec<u8>, TransportError> {
         self.inner.request(req).await
     }

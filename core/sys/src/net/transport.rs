@@ -189,6 +189,12 @@ pub enum TransportError {
     #[error("the peer answered under its key that this key is not admitted there")]
     NotAdmitted,
 
+    /// A request on this link ended before its whole answer was read, so the link is ended:
+    /// an answer is read by the request that asked for it and by no other. Nothing is written
+    /// on an ended link; whoever keeps it dials again.
+    #[error("the link ended: a request on it ended before its whole answer was read")]
+    LinkEnded,
+
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigError(String),

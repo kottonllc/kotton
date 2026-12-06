@@ -19,9 +19,10 @@
 //!   from it, and the signature), is a constant of the build: one subject
 //!   ([`CERTIFICATE_SUBJECT`]), no alternative name, one fixed validity
 //!   ([`CERTIFICATE_NOT_BEFORE`], [`CERTIFICATE_NOT_AFTER`]), no extension. It carries no
-//!   clock reading and nothing of the machine. Two connections to one listener are shown two certificates that share no key,
-//!   and the constants every Kotton listener shows. The certificate is signed by its own key,
-//!   which signs nothing else: the handshake signs nothing.
+//!   clock reading and nothing of the machine. Two connections to one listener are shown two
+//!   certificates that share no key, and the constants every Kotton listener shows. The
+//!   certificate is signed by its own key, which signs nothing else: the handshake signs
+//!   nothing.
 //! - **Checked by nobody.** The dialer's verifier answers yes to any certificate and to its
 //!   signature, and parses neither. The schemes it lists are the one the tree's TLS lists.
 //! - **No name.** No protocol name is configured on either side, and the dialer writes no

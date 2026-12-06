@@ -125,6 +125,12 @@ pub type Redial = Box<
 /// from this side, which is why the keep-alive, and not this, is what keeps an
 /// idle remote alive.
 ///
+/// An answer is read by the request that asked for it and by no other. A request that ends
+/// before its whole answer is read — by an error, or by its caller giving up on it — ends its
+/// link, which then reads as closed, and the next request dials again. The request that ended
+/// is not sent again: it fails to its caller, and whether it took effect at the peer is not
+/// known.
+///
 /// **A new dial is a new handshake.** It runs the whole mTLS exchange against
 /// the peer's pinned key, and the peer checks this device against its allowlist
 /// as it stands *now*: a device unpaired or a tenant dropped since the first

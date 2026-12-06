@@ -567,6 +567,12 @@ impl PeerChannel for RelayedPeerChannel {
             .await
             .map_err(|e| anyhow::anyhow!("relayed request failed: {e}"))
     }
+
+    /// An ended link reads as closed: a request on it ended before its whole answer was read,
+    /// and its circuit stream was dropped then, which closed it. The keeper dials again.
+    fn is_closed(&self) -> bool {
+        self.conn.is_broken()
+    }
 }
 
 #[cfg(test)]
@@ -1140,6 +1146,95 @@ mod tests {
                 assert!(failed.contains("is no key") && failed.contains("add the relay again"), "{failed}");
             }
         }
+    }
+
+    /// A door on loopback answering over a WebSocket stream, as a circuit's far end does, with
+    /// no relay between: under `server`'s key, admitting `client`'s, answering each request
+    /// with its own bytes and the request `slow` only after `late`.
+    async fn door_over_a_websocket(
+        server: &ed25519_dalek::SigningKey,
+        client: &ed25519_dalek::SigningKey,
+        late: Duration,
+    ) -> std::net::SocketAddr {
+        use kotton_net::transport::relayed::WsByteStream;
+        use kotton_net::transport::{Door, HeldKeys, Openings};
+        let admitted = VerifyingKey::from_bytes(&client.verifying_key().to_bytes()).unwrap();
+        let door = Door::new(
+            std::slice::from_ref(server),
+            Arc::new(HeldKeys::only(Arc::new(RwLock::new(HashSet::from([admitted]))))),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let place = Openings::default().admit().unwrap();
+                let conn = RelayedConnection::accept(WsByteStream::new(ws), &door, place).await.unwrap();
+                tokio::spawn(async move {
+                    let answer = |req: Vec<u8>| async move {
+                        if req == b"slow" {
+                            tokio::time::sleep(late).await;
+                        }
+                        req
+                    };
+                    while let Ok(true) = conn.serve_one_request(answer).await {}
+                });
+            }
+        });
+        addr
+    }
+
+    async fn dial_over_a_websocket(
+        client: &ed25519_dalek::SigningKey,
+        server: [u8; 32],
+        addr: std::net::SocketAddr,
+    ) -> Arc<dyn crate::channel::PeerChannel> {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let conn = RelayedConnection::connect(
+            kotton_net::transport::relayed::WsByteStream::new(ws),
+            client,
+            &server,
+            &CircuitOffer::default(),
+        )
+        .await
+        .unwrap();
+        Arc::new(RelayedPeerChannel::new(conn))
+    }
+
+    /// Over a circuit's channel, through the keeper: a request given up on before its answer
+    /// is read ends its link, which reads as closed, and the keeper's next request is answered
+    /// over a new dial with its own answer. The request given up on is not sent again.
+    #[tokio::test]
+    async fn after_a_request_given_up_on_a_circuit_the_keeper_dials_again_and_is_answered_its_own_answer() {
+        use crate::channel::{PeerChannel, Redial, RedialingChannel};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (server, client) = (key(41), key(42));
+        let addr = door_over_a_websocket(&server, &client, Duration::from_millis(300)).await;
+        let to = server.verifying_key().to_bytes();
+        let first = dial_over_a_websocket(&client, to, addr).await;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let redial: Redial = {
+            let (client, dials) = (client.clone(), Arc::clone(&dials));
+            Box::new(move || {
+                let (client, dials) = (client.clone(), Arc::clone(&dials));
+                Box::pin(async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    Ok(dial_over_a_websocket(&client, to, addr).await)
+                })
+            })
+        };
+        let link = RedialingChannel::new(Arc::clone(&first), redial);
+
+        let given_up = tokio::time::timeout(Duration::from_millis(50), link.request(b"slow")).await;
+        assert!(given_up.is_err(), "the answer comes late: {given_up:?}");
+        assert!(first.is_closed(), "the ended link reads as closed");
+
+        assert_eq!(link.request(b"next").await.unwrap(), b"next");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "one new dial, for the ended link");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(link.request(b"after").await.unwrap(), b"after");
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "the new link is kept");
     }
 }
 

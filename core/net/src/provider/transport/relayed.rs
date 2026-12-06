@@ -51,6 +51,7 @@
 //!   frame to being admitted.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -253,18 +254,43 @@ impl Place {
     }
 }
 
-/// A channel to a peer over a relay-bridged byte stream, the handshake done.
+/// A channel to a peer over a byte stream (a relay's circuit, or a QUIC stream), the
+/// handshake done.
 ///
 /// The stream and the channel are behind one mutex so `request` and `serve_one_request`
-/// carry one message at a time.
+/// carry one message at a time. An answer is read by the request that asked for it and by no
+/// other: a request that ends before its whole answer is read, by an error or by being
+/// dropped, ends the link ([`Self::is_broken`]). Its stream is dropped then, which closes it,
+/// and every later request is refused with [`TransportError::LinkEnded`], writing nothing;
+/// whoever keeps the link dials again.
 pub struct RelayedConnection<S> {
     inner: Mutex<Carried<S>>,
     peer: Peer,
+    broken: AtomicBool,
 }
 
 struct Carried<S> {
-    stream: S,
+    /// `None` once the link has ended: the stream was dropped, which closed it.
+    stream: Option<S>,
     channel: Channel,
+}
+
+/// A request in flight on a link: from just before its first byte is written until its whole
+/// answer has been read and opened. Dropped before then, by an error or by the request being
+/// dropped at any await point, it ends the link.
+struct InFlight<'a, S> {
+    carried: &'a mut Carried<S>,
+    broken: &'a AtomicBool,
+    answered: bool,
+}
+
+impl<S> Drop for InFlight<'_, S> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.broken.store(true, Ordering::SeqCst);
+            self.carried.stream = None;
+        }
+    }
 }
 
 impl<S> RelayedConnection<S> {
@@ -277,6 +303,12 @@ impl<S> RelayedConnection<S> {
     /// The `did:key` of the peer's Ed25519 key, where the peer is a key; a claimant has none.
     pub fn peer_did(&self) -> Option<&str> {
         self.peer.did()
+    }
+
+    /// Whether the link has ended because a request on it ended before its whole answer was
+    /// read. An ended link refuses every request and reads as closed to whoever keeps it.
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
     }
 }
 
@@ -425,7 +457,8 @@ where
             admitted.map_err(|e| if offered_nothing { TransportError::NotAdmitted } else { e })?;
         }
         Ok(Self {
-            inner: Mutex::new(Carried { stream, channel }),
+            inner: Mutex::new(Carried { stream: Some(stream), channel }),
+            broken: AtomicBool::new(false),
             peer: Peer::Key(DidKeyMethod::from_public_key(&responder).to_string()),
         })
     }
@@ -518,19 +551,38 @@ where
             }
         };
         Ok(Self {
-            inner: Mutex::new(Carried { stream, channel }),
+            inner: Mutex::new(Carried { stream: Some(stream), channel }),
+            broken: AtomicBool::new(false),
             peer,
         })
     }
 
     /// Send one request and read its answer (the dialer's side).
+    ///
+    /// The answer returned is this request's and no other's. A request that ends before its
+    /// whole answer is read, by an error or by its future being dropped once it holds the
+    /// link, ends the link: it is reported to its caller as failed, and whether it took effect
+    /// at the peer is not known. A request that is dropped while it waits for the link leaves
+    /// the link as it was. A request on an ended link is refused with
+    /// [`TransportError::LinkEnded`], and nothing is written.
     pub async fn request(&self, req: &[u8]) -> Result<Vec<u8>, TransportError> {
         let mut carried = self.inner.lock().await;
-        carried.send_message(req).await?;
-        carried
+        if self.is_broken() || carried.stream.is_none() {
+            return Err(TransportError::LinkEnded);
+        }
+        let mut in_flight = InFlight {
+            carried: &mut carried,
+            broken: &self.broken,
+            answered: false,
+        };
+        in_flight.carried.send_message(req).await?;
+        let answer = in_flight
+            .carried
             .read_message()
             .await?
-            .ok_or_else(|| TransportError::ConnectionFailed("peer closed mid-response".into()))
+            .ok_or_else(|| TransportError::ConnectionFailed("peer closed mid-response".into()))?;
+        in_flight.answered = true;
+        Ok(answer)
     }
 
     /// Read one request, invoke `handler`, and send its answer. Returns `Ok(false)` when the
@@ -541,6 +593,9 @@ where
         Fut: std::future::Future<Output = Vec<u8>>,
     {
         let mut carried = self.inner.lock().await;
+        if carried.stream.is_none() {
+            return Ok(false);
+        }
         let Some(req) = carried.read_message().await? else {
             return Ok(false);
         };
@@ -554,15 +609,20 @@ impl<S> Carried<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    /// The stream, while the link has not ended.
+    fn stream(&mut self) -> Result<&mut S, TransportError> {
+        self.stream.as_mut().ok_or(TransportError::LinkEnded)
+    }
+
     async fn send_message(&mut self, message: &[u8]) -> Result<(), TransportError> {
         let plaintexts = split_message(message).map_err(|_| {
             TransportError::ConfigError(format!("message too large: {} bytes", message.len()))
         })?;
         for plaintext in plaintexts {
             let frame = self.channel.seal(&plaintext).map_err(|_| closed())?;
-            self.stream.write_all(&frame).await.map_err(io_err)?;
+            self.stream()?.write_all(&frame).await.map_err(io_err)?;
         }
-        self.stream.flush().await.map_err(io_err)
+        self.stream()?.flush().await.map_err(io_err)
     }
 
     /// One whole message, or `None` where the peer closed before it began.
@@ -570,7 +630,7 @@ where
         let mut reader = MessageReader::new();
         let mut begun = false;
         loop {
-            let Some(body) = read_body(&mut self.stream).await? else {
+            let Some(body) = read_body(self.stream()?).await? else {
                 return if begun {
                     Err(TransportError::ConnectionFailed("peer closed mid-message".into()))
                 } else {
@@ -1152,6 +1212,148 @@ mod tests {
         assert_eq!(&resp[..5], b"echo:");
         assert_eq!(&resp[5..], &long[..]);
         server.await.unwrap();
+    }
+
+    /// A door and a dialer, the handshake done between them over `door_io` and `dial_io`.
+    async fn joined<A, B>(door_io: A, dial_io: B) -> (RelayedConnection<A>, RelayedConnection<B>)
+    where
+        A: AsyncRead + AsyncWrite + Unpin + Send,
+        B: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let (door_key, dialer_key) = (key(1), key(2));
+        let door = door_admitting(&door_key, &[pub_of(&dialer_key)], Admission::default());
+        let (responder, offer) = (pub_of(&door_key), CircuitOffer::default());
+        let (door_side, dial_side) = tokio::join!(
+            RelayedConnection::accept(door_io, &door, place()),
+            RelayedConnection::connect(dial_io, &dialer_key, &responder, &offer),
+        );
+        (door_side.expect("the door admits"), dial_side.expect("the dial completes"))
+    }
+
+    /// The door serving until its link ends: `slow` is answered after `late`, every other
+    /// request at once, and each answer names its request. Counts the requests it read.
+    fn serving<A>(
+        door: RelayedConnection<A>,
+        late: std::time::Duration,
+    ) -> (Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>)
+    where
+        A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let task = tokio::spawn(async move {
+            loop {
+                let counted = Arc::clone(&counted);
+                let served = door
+                    .serve_one_request(|req| async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        if req == b"slow" {
+                            tokio::time::sleep(late).await;
+                        }
+                        [b"answer to ".as_slice(), &req].concat()
+                    })
+                    .await;
+                if !matches!(served, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        (asked, task)
+    }
+
+    /// A request given up on after its write, its answer still to come, ends the link: the
+    /// next request is refused by type and writes nothing, and the late answer is returned to
+    /// no one.
+    #[tokio::test]
+    async fn a_request_given_up_on_after_its_write_ends_the_link_and_its_answer_reaches_no_one() {
+        let (door_io, dial_io) = tokio::io::duplex(64 * 1024);
+        let (door, conn) = joined(door_io, dial_io).await;
+        let (asked, served) = serving(door, std::time::Duration::from_millis(200));
+
+        let given_up = tokio::time::timeout(std::time::Duration::from_millis(50), conn.request(b"slow")).await;
+        assert!(given_up.is_err(), "the answer comes late: {given_up:?}");
+        assert!(conn.is_broken());
+
+        let next = conn.request(b"next").await;
+        assert!(matches!(next, Err(TransportError::LinkEnded)), "{next:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let later = conn.request(b"later").await;
+        assert!(matches!(later, Err(TransportError::LinkEnded)), "{later:?}");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), served)
+            .await
+            .expect("the ended link's stream is closed, so the door's serving ends")
+            .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "nothing was written on the ended link");
+    }
+
+    /// A request given up on while it waits for the link, before it writes anything, leaves
+    /// the link as it was: the request holding the link is answered its own answer, and so is
+    /// the next.
+    #[tokio::test]
+    async fn a_request_given_up_on_while_it_waits_for_the_link_leaves_the_link_as_it_was() {
+        let (door_io, dial_io) = tokio::io::duplex(64 * 1024);
+        let (door, conn) = joined(door_io, dial_io).await;
+        let conn = Arc::new(conn);
+        let (asked, _served) = serving(door, std::time::Duration::from_millis(200));
+
+        let holding = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move { conn.request(b"slow").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), conn.request(b"waiting")).await;
+        assert!(waited.is_err(), "the link is held: {waited:?}");
+
+        assert_eq!(holding.await.unwrap().unwrap(), b"answer to slow");
+        assert!(!conn.is_broken());
+        assert_eq!(conn.request(b"after").await.unwrap(), b"answer to after");
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the request given up on as it waited wrote nothing");
+    }
+
+    /// An answer that fails as it is read ends the link: the request fails, and the next is
+    /// refused by type and writes nothing.
+    #[tokio::test]
+    async fn an_answer_that_fails_as_it_is_read_ends_the_link() {
+        let (door_io, mid_door) = tokio::io::duplex(64 * 1024);
+        let (mid_dial, dial_io) = tokio::io::duplex(64 * 1024);
+        let spoil = Arc::new(AtomicBool::new(false));
+        let (mut from_door, mut to_door) = tokio::io::split(mid_door);
+        let (mut from_dial, mut to_dial) = tokio::io::split(mid_dial);
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut from_dial, &mut to_door).await;
+        });
+        let spoiling = Arc::clone(&spoil);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = match from_door.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                // One byte of the frame's sealed body, past its length.
+                if n > 2 && spoiling.swap(false, Ordering::SeqCst) {
+                    buf[2] ^= 0xff;
+                }
+                if to_dial.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (door, conn) = joined(door_io, dial_io).await;
+        let (asked, _served) = serving(door, std::time::Duration::ZERO);
+        assert_eq!(conn.request(b"first").await.unwrap(), b"answer to first");
+
+        spoil.store(true, Ordering::SeqCst);
+        let spoiled = conn.request(b"spoiled").await;
+        assert!(
+            matches!(spoiled, Err(ref e) if !matches!(e, TransportError::LinkEnded)),
+            "{spoiled:?}"
+        );
+        assert!(conn.is_broken());
+        let next = conn.request(b"next").await;
+        assert!(matches!(next, Err(TransportError::LinkEnded)), "{next:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "nothing was written on the ended link");
     }
 
     /// A key the door does not hold is asked for its events, offers none, and is closed on:
