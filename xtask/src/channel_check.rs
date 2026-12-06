@@ -95,9 +95,12 @@
 //! - **A `#[cfg(test)]` item outside a module**, and a `#[cfg(test)]` module
 //!   whose closing brace is not at its own indent, are read as code. Files
 //!   under the suite directory at the repository root, `tests/`, are
-//!   integration tests, in no binary that serves anyone, and a request type
-//!   decoded by name there is not refused. A `tests/` directory anywhere else
-//!   (`core/kuserd/src/tests/`) is code like any other.
+//!   integration tests, in no binary that serves anyone: a request type
+//!   decoded by name there is not refused, and a `PeerDoor` site there is not
+//!   surveyed, so it is neither counted as an acceptor nor refused for the
+//!   type it names. A `tests/` directory anywhere else
+//!   (`core/kuserd/src/tests/`) is code like any other, and a `PeerDoor` in a
+//!   crate's source is surveyed and refused as everywhere.
 //! - **One crate, one transport, one acceptor.** Two sites of the same form
 //!   in one crate on one type are counted as one acceptor, so two doors of the
 //!   same transport inside one daemon are not told apart.
@@ -312,7 +315,8 @@ fn survey_file(path: &Path, src: &str, survey: &mut Survey) {
             .or_else(|| parse_split(t))
             .map(|(req, _)| (req, Ipc));
         let mut decoded: Vec<(String, Transport)> = ipc.into_iter().collect();
-        for door in peer_doors(&lines[n..]) {
+        // A door in the integration suite serves no one: its sites are not surveyed.
+        for door in peer_doors(&lines[n..]).into_iter().filter(|_| !integration) {
             match door {
                 Door::Named(req) => decoded.push((req, Peer)),
                 Door::Unreadable(why) => survey.unreadable.push((at.clone(), why)),
@@ -1231,6 +1235,26 @@ mod tests {
         let files = with(as_it_stands(), "tests/tests/suite/kx.rs", src);
         let (_dir, survey) = tree(&files);
         assert_eq!(judge(&survey, CHANNELS), Vec::<String>::new());
+    }
+
+    /// A door the integration suite builds serves no one: a `PeerDoor` on a
+    /// type that is not one named type is passed over there, and the same site
+    /// in a crate's source is refused.
+    #[test]
+    fn a_door_under_tests_is_not_surveyed_and_the_same_door_in_a_crate_is() {
+        let src = format!("fn door() -> {HANDLER} {{\n    {DOOR}::<(), ()>::serving(serve, refuse)\n}}\n");
+        let files = with(as_it_stands(), "tests/tests/suite/kx.rs", src.clone());
+        let (_dir, survey) = tree(&files);
+        assert!(survey.unreadable.is_empty(), "{:?}", survey.unreadable);
+        assert_eq!(judge(&survey, CHANNELS), Vec::<String>::new());
+
+        let files = with(as_it_stands(), "core/kx/src/lib.rs", src);
+        let (_dir, survey) = tree(&files);
+        let problems = judge(&survey, CHANNELS);
+        assert!(
+            problems.iter().any(|p| p.contains("core/kx/src/lib.rs:2 builds a peer door")),
+            "{problems:#?}"
+        );
     }
 
     /// A `tests/` directory inside a crate's `src/` is code in the crate, not
