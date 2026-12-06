@@ -35,13 +35,21 @@
 //! made for each hello, no client certificate, no session, no ticket, no token for a next
 //! connection, one bidirectional stream, no datagrams.
 //!
-//! **Waits and bounds.** The gateway holds at most `MAX_LISTENER_OPENING` connections that have
-//! no link yet. One whose address QUIC has not validated is sent a Retry; one past the bound is
-//! ignored and sent no packet; so is a source outside the allowed set. TLS, the one stream and
-//! `GatewayOpened` have `FIRST_FRAME_WAIT` from when the gateway is handed the connection, and
-//! the connection keeps its place until `GatewayOpened` is read. The daemon then holds the link
-//! under its own waits and bounds. The link's stream ending closes the QUIC connection, and the
-//! QUIC connection ending, whatever ended it, ends the link: the gateway drops the stream's
+//! **Waits and bounds.** The gateway carries at most `MAX_CARRIED` connections at once, each
+//! from a place given at arrival to its one close, whatever its link is doing: opening, open or
+//! ended. Of those it holds at most `MAX_LISTENER_OPENING` that have no link yet. One past
+//! either bound is ignored and sent no packet, before any Retry; so is a source outside the
+//! allowed set. One whose address QUIC has not validated is sent a Retry. TLS, the one stream
+//! and `GatewayOpened` have `FIRST_FRAME_WAIT` from when the gateway is handed the connection.
+//! The opening place is given back when `GatewayOpened` is read, and the carried place when the
+//! connection's task ends, which is when its one close is made. The daemon holds the link under
+//! its own waits and its count of a carrier session's links: the most the daemon counts and the
+//! most the gateway carries are one number, kept in `core/net`; each keeps its own count. A
+//! connection holds its place for as long as it stays; the daemon's waits end a link that is not
+//! admitted, and there is no wait under an admitted one; so what the far side can hold is a count
+//! of connections, the count is bounded, and with every place held an arrival is sent nothing
+//! until one closes. The link's stream ending closes the QUIC connection, and the QUIC
+//! connection ending, whatever ended it, ends the link: the gateway drops the stream's
 //! reader, which closes the connection that reads it. There is no verb that ends a link and no
 //! wait under one.
 //!
@@ -58,13 +66,13 @@ use kotton_common::listen::{Exposure, SourceAllowList};
 use kotton_common::kuserd_ipc_name;
 use kotton_ipc::IpcClient;
 use kotton_net::transport::quic::beneath;
-use kotton_net::transport::relayed::{Openings, Place, FIRST_FRAME_WAIT, MAX_MESSAGE};
+use kotton_net::transport::relayed::{Openings, Place, FIRST_FRAME_WAIT, MAX_CARRIED, MAX_MESSAGE};
 use kotton_sys::ipc::IpcEndpoint;
 use kotton_wire::{UserRequest, UserResponse};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 /// The verbs the gateway's session asks: carrying, and nothing else.
 const SCOPE: [&str; 2] = ["GatewayOpen", "GatewayBytes"];
@@ -173,12 +181,17 @@ impl Daemon {
     }
 }
 
-/// Hand each incoming connection a place, or nothing; carry each that has one on a task of its
-/// own, so one that sends nothing holds no other up.
+/// Hand each incoming connection two places, or nothing: an opening place, held until its link
+/// is opened, and a carried place, held until its one close. Carry each that has both on a task
+/// of its own, so one that sends nothing holds no other up.
 async fn serve(endpoint: quinn::Endpoint, daemon: Daemon, allow: SourceAllowList) {
     let openings = Openings::for_listener();
+    let carried = Arc::new(Semaphore::new(MAX_CARRIED));
     while let Some(incoming) = endpoint.accept().await {
-        if !allow.permits(incoming.remote_address().ip()) || !openings.has_room() {
+        if !allow.permits(incoming.remote_address().ip())
+            || !openings.has_room()
+            || carried.available_permits() == 0
+        {
             incoming.ignore();
             continue;
         }
@@ -188,11 +201,11 @@ async fn serve(endpoint: quinn::Endpoint, daemon: Daemon, allow: SourceAllowList
             }
             continue;
         }
-        let Some(place) = openings.admit() else {
+        let (Some(place), Ok(held)) = (openings.admit(), Arc::clone(&carried).try_acquire_owned()) else {
             incoming.ignore();
             continue;
         };
-        tokio::spawn(carry(incoming, daemon.clone(), place));
+        tokio::spawn(carry(incoming, daemon.clone(), place, held));
     }
 }
 
@@ -217,8 +230,10 @@ impl Drop for Carried {
 
 /// Carry one connection, holding `place` until its link is opened: TLS, its one stream and
 /// `GatewayOpened` within [`FIRST_FRAME_WAIT`] from now; then its bytes both ways until either
-/// side ends, and the one close.
-async fn carry(incoming: quinn::Incoming, daemon: Daemon, place: Place) {
+/// side ends, and the one close. `carried` is held to the end of this task, whichever way it
+/// ends, so the connection keeps its carried place until its one close is made.
+async fn carry(incoming: quinn::Incoming, daemon: Daemon, place: Place, carried: OwnedSemaphorePermit) {
+    let _carried = carried;
     let first_by = tokio::time::Instant::now() + FIRST_FRAME_WAIT;
     let Ok(connecting) = incoming.accept() else { return };
     // Before TLS completes, a connection let go is closed by QUIC in its own form.

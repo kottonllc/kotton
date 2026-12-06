@@ -102,6 +102,19 @@ pub const MAX_LISTENER_OPENING: usize = 64;
 /// they are admitted or refused; one past the bound is closed on, having been written nothing.
 pub const MAX_LISTENER_ADMITTING: usize = 64;
 
+/// The most connections a QUIC gateway carries at once, each from the place it is given at
+/// arrival to its one close, whatever its link is doing; and the most links one carrier's
+/// session holds at the daemon. One number, so the two cannot differ. A connection that
+/// arrives at the gateway past it is sent nothing.
+pub const MAX_CARRIED: usize = 256;
+
+/// The places a carried connection can hold before its link is admitted, together, are fewer
+/// than [`MAX_CARRIED`]: the gateway's opening places ([`MAX_LISTENER_OPENING`]) and the places
+/// the peer listener's door keeps for links ([`MAX_LISTENER_OPENING`] and
+/// [`MAX_LISTENER_ADMITTING`]). So the bound on what is carried stays above the bounds on what
+/// is not yet admitted, whichever of them changes.
+const _: () = assert!(2 * MAX_LISTENER_OPENING + MAX_LISTENER_ADMITTING < MAX_CARRIED);
+
 /// How long a door waits for the relay to answer the dial-back of a circuit's data leg.
 pub const DIAL_BACK_WAIT: Duration = FIRST_FRAME_WAIT;
 

@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use kotton_net::transport::quic::beneath;
-use kotton_net::transport::relayed::{FIRST_FRAME_WAIT, MAX_LISTENER_OPENING};
+use kotton_net::transport::relayed::{FIRST_FRAME_WAIT, MAX_CARRIED, MAX_LISTENER_OPENING};
 use kotton_sys::ipc::IpcEndpoint;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,9 @@ mod daemon {
         WritingThenEnding,
         /// Opens the link and never takes what is handed in: no `GatewayBytes` is answered.
         NeverTaking,
+        /// Opens the link and writes back each byte handed in, as [`Answers::Echoing`], except
+        /// that bytes that begin with a zero are never taken, as [`Answers::NeverTaking`].
+        TakingAllButZero,
     }
 
     /// What the stood-in daemon saw.
@@ -82,7 +85,7 @@ mod daemon {
                                             let _ = tx.send(UserResponse::GatewayBytes { bytes: vec![1; 4096] }).await;
                                         });
                                     }
-                                    Answers::Echoing | Answers::NeverTaking => {
+                                    Answers::Echoing | Answers::NeverTaking | Answers::TakingAllButZero => {
                                         let _ = tx.send(UserResponse::GatewayOpened { link: "l".into() }).await;
                                         let watching = tx.clone();
                                         let seen = seen.clone();
@@ -97,7 +100,9 @@ mod daemon {
                             }
                             UserRequest::GatewayBytes { bytes, .. } => {
                                 let _ = seen.send(Seen::Handed(bytes.clone()));
-                                if answers == Answers::NeverTaking {
+                                if answers == Answers::NeverTaking
+                                    || (answers == Answers::TakingAllButZero && bytes.first() == Some(&0))
+                                {
                                     std::future::pending::<()>().await;
                                 }
                                 let out = link.lock().unwrap().clone();
@@ -526,4 +531,135 @@ async fn past_the_bound_and_outside_the_allowed_set_nothing_is_sent() {
 
     let outside = a_gateway(Answers::Echoing, Some("10.0.0.0/8")).await;
     assert_eq!(sent_anything(outside.addr).await, 0, "a source outside the allowed set was sent a packet");
+}
+
+/// Held by each case that fills the carried bound, so one fills at a time: a fill holds about
+/// two descriptors a connection in this process, for the stood-in daemon's side of each link,
+/// and two at once would pass a limit of 1024.
+static FILLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One client endpoint for many dials, so filling the carried bound costs the test one socket.
+fn a_client() -> quinn::Endpoint {
+    quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
+/// A dial from `endpoint` that completes TLS, with a keep-alive so it outlasts the fill. A dial
+/// the gateway ignores is tried again a few times: a place given back a moment ago may not be
+/// free yet.
+async fn a_dial_from(endpoint: &quinn::Endpoint, addr: SocketAddr) -> quinn::Connection {
+    for _ in 0..5 {
+        let connecting = endpoint
+            .connect_with(beneath::dial_config(Some(Duration::from_secs(5))).unwrap(), addr, beneath::UNSENT_NAME)
+            .unwrap();
+        if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), connecting).await {
+            return conn;
+        }
+    }
+    panic!("the gateway answered no dial");
+}
+
+/// A connection the gateway carries, its link open and passing bytes: dialled, its one stream
+/// opened, and one byte written and read back from an echoing daemon. The echo is written only
+/// once `GatewayOpened` was read, so the connection's opening place is back and only its
+/// carried place is held.
+async fn a_carried(endpoint: &quinn::Endpoint, addr: SocketAddr) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    let conn = a_dial_from(endpoint, addr).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[7]).await.unwrap();
+    let mut read = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut read)).await.expect("echoed").unwrap();
+    assert_eq!(read, [7], "the byte came back changed");
+    (conn, send, recv)
+}
+
+/// A connection the gateway carries whose bytes the daemon has not taken: dialled, its one
+/// stream opened, a zero written, and the zero seen handed in to a daemon that does not take
+/// it. Handed in, the link was opened, so the opening place is back.
+async fn a_waiting(endpoint: &quinn::Endpoint, gateway: &mut Gateway) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    let conn = a_dial_from(endpoint, gateway.addr).await;
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[0]).await.unwrap();
+    let handed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(Seen::Handed(bytes)) = gateway.saw.recv().await {
+                if bytes == [0] {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(handed.is_ok(), "the zero was not handed in");
+    (conn, send, recv)
+}
+
+/// **A connection past the carried bound is sent nothing.** With one place short of
+/// `MAX_CARRIED` held by connections whose links are open, a dial is answered; with every place
+/// held, each held connection still open, the next dial is sent no packet. No carried
+/// connection holds an opening place, so only the carried bound is met.
+#[tokio::test]
+async fn a_connection_past_the_carried_bound_is_sent_nothing() {
+    let _filling = FILLING.lock().await;
+    let gateway = a_gateway(Answers::Echoing, None).await;
+    let client = a_client();
+    let mut held = Vec::new();
+    for _ in 0..MAX_CARRIED - 1 {
+        held.push(a_carried(&client, gateway.addr).await);
+    }
+    assert!(sent_anything(gateway.addr).await > 0, "with a carried place free, a dial was sent nothing");
+    held.push(a_carried(&client, gateway.addr).await);
+    for (conn, _, _) in &held {
+        assert!(conn.close_reason().is_none(), "a carried connection was closed: {:?}", conn.close_reason());
+    }
+    assert_eq!(sent_anything(gateway.addr).await, 0, "a dial past the carried bound was sent a packet");
+}
+
+/// **A place is given back at a connection's close.** From the carried bound, one carried
+/// connection closes, and a dial is then answered.
+#[tokio::test]
+async fn a_place_is_given_back_at_a_connections_close() {
+    let _filling = FILLING.lock().await;
+    let gateway = a_gateway(Answers::Echoing, None).await;
+    let client = a_client();
+    let mut held = Vec::new();
+    for _ in 0..MAX_CARRIED {
+        held.push(a_carried(&client, gateway.addr).await);
+    }
+    assert_eq!(sent_anything(gateway.addr).await, 0, "the precondition: at the carried bound, a dial was sent a packet");
+    let (conn, _, _) = held.pop().unwrap();
+    conn.close(0u32.into(), b"");
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut answered = false;
+    while tokio::time::Instant::now() < by {
+        if sent_anything(gateway.addr).await > 0 {
+            answered = true;
+            break;
+        }
+    }
+    assert!(answered, "a carried connection closed, and its place was not given back");
+}
+
+/// **A connection keeps its place whatever its link is doing.** The carried bound is met at
+/// one gateway by connections whose links are open and passing bytes and by connections whose
+/// bytes the daemon has not taken, together, about half of each; every one is still open, and
+/// the next dial is sent no packet.
+#[tokio::test]
+async fn a_connection_keeps_its_place_whatever_its_link_is_doing() {
+    let _filling = FILLING.lock().await;
+    let client = a_client();
+    let mut gateway = a_gateway(Answers::TakingAllButZero, None).await;
+    let (mut passing, mut waiting) = (Vec::new(), Vec::new());
+    for i in 0..MAX_CARRIED {
+        if i % 2 == 0 {
+            passing.push(a_carried(&client, gateway.addr).await);
+        } else {
+            waiting.push(a_waiting(&client, &mut gateway).await);
+        }
+    }
+    assert_eq!(passing.len() + waiting.len(), MAX_CARRIED);
+    assert!(!passing.is_empty() && !waiting.is_empty(), "the bound was not met by both kinds");
+    for (conn, _, _) in passing.iter().chain(&waiting) {
+        assert!(conn.close_reason().is_none(), "a carried connection was closed: {:?}", conn.close_reason());
+    }
+    assert_eq!(sent_anything(gateway.addr).await, 0, "a dial past the carried bound was sent a packet");
 }

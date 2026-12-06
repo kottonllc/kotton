@@ -40,10 +40,12 @@
 //! carrier can hold is a count of quiet links, and the count is bounded: a
 //! carrier's session holds at most [`MAX_CARRIER_LINKS`] at once, opening,
 //! admitting and admitted together, and a link whose answering is still
-//! finishing is counted until it returns. Each link holds one stream and one
-//! handoff of bytes not yet read; a write to it waits while one frame is queued,
-//! so at most three of its frames are in flight: the one queued, the one on its
-//! way to the carrier and the one the carrier is writing to QUIC.
+//! finishing is counted until it returns. The most the daemon counts and the
+//! most the gateway carries are one number, kept in `core/net` (`MAX_CARRIED`);
+//! each keeps its own count. Each link holds one stream and one handoff of bytes
+//! not yet read; a write to it waits while one frame is queued, so at most three
+//! of its frames are in flight: the one queued, the one on its way to the
+//! carrier and the one the carrier is writing to QUIC.
 //!
 //! **The bounds on what a carrier hands in.** Bytes of no length, or past one
 //! channel frame's length ([`MAX_MESSAGE`]), end the link; so does a second
@@ -59,15 +61,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use kotton_net::transport::relayed::MAX_MESSAGE;
+use kotton_net::transport::relayed::{MAX_CARRIED, MAX_MESSAGE};
 use kotton_peer::PeerHandler;
 use kotton_wire::ipc::UserResponse;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// The most links one carrier's session holds at once, opening, admitting and
-/// admitted together. One past it has no place.
-pub(crate) const MAX_CARRIER_LINKS: usize = 256;
+/// admitted together. One past it has no place. The number is kept in `core/net`
+/// ([`MAX_CARRIED`]), and the gateway carries at most as many connections.
+pub(crate) const MAX_CARRIER_LINKS: usize = MAX_CARRIED;
 
 /// Every link open now, by its name.
 pub(crate) type CarrierLinks = Arc<Mutex<HashMap<String, Arc<Link>>>>;
