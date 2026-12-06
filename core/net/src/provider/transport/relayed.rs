@@ -564,8 +564,10 @@ where
     /// link, ends the link: it is reported to its caller as failed, and whether it took effect
     /// at the peer is not known. A request that is dropped while it waits for the link leaves
     /// the link as it was. A request on an ended link is refused with
-    /// [`TransportError::LinkEnded`], and nothing is written.
+    /// [`TransportError::LinkEnded`], and nothing is written. A request too large to send is
+    /// refused before it holds the link: nothing is written, and the link stands.
     pub async fn request(&self, req: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let parts = parts_of(req)?;
         let mut carried = self.inner.lock().await;
         if self.is_broken() || carried.stream.is_none() {
             return Err(TransportError::LinkEnded);
@@ -575,7 +577,7 @@ where
             broken: &self.broken,
             answered: false,
         };
-        in_flight.carried.send_message(req).await?;
+        in_flight.carried.send_parts(parts).await?;
         let answer = in_flight
             .carried
             .read_message()
@@ -600,9 +602,16 @@ where
             return Ok(false);
         };
         let resp = handler(req).await;
-        carried.send_message(&resp).await?;
+        carried.send_parts(parts_of(&resp)?).await?;
         Ok(true)
     }
+}
+
+/// `message` cut as the channel carries it ([`split_message`]); refused where it is too large
+/// to send.
+fn parts_of(message: &[u8]) -> Result<Vec<Vec<u8>>, TransportError> {
+    split_message(message)
+        .map_err(|_| TransportError::ConfigError(format!("message too large: {} bytes", message.len())))
 }
 
 impl<S> Carried<S>
@@ -614,10 +623,8 @@ where
         self.stream.as_mut().ok_or(TransportError::LinkEnded)
     }
 
-    async fn send_message(&mut self, message: &[u8]) -> Result<(), TransportError> {
-        let plaintexts = split_message(message).map_err(|_| {
-            TransportError::ConfigError(format!("message too large: {} bytes", message.len()))
-        })?;
+    /// Send one message, cut by [`parts_of`].
+    async fn send_parts(&mut self, plaintexts: Vec<Vec<u8>>) -> Result<(), TransportError> {
         for plaintext in plaintexts {
             let frame = self.channel.seal(&plaintext).map_err(|_| closed())?;
             self.stream()?.write_all(&frame).await.map_err(io_err)?;
@@ -1285,6 +1292,22 @@ mod tests {
             .expect("the ended link's stream is closed, so the door's serving ends")
             .unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 1, "nothing was written on the ended link");
+    }
+
+    /// A request too large to send is refused before it holds the link: nothing is written,
+    /// the link is not ended, and the next request is answered.
+    #[tokio::test]
+    async fn a_request_too_large_to_send_is_refused_and_the_link_stands() {
+        let (door_io, dial_io) = tokio::io::duplex(64 * 1024);
+        let (door, conn) = joined(door_io, dial_io).await;
+        let (asked, _served) = serving(door, std::time::Duration::ZERO);
+
+        let too_large = vec![0u8; kotton_wire::handshake::MAX_MESSAGE_LEN + 1];
+        let refused = conn.request(&too_large).await;
+        assert!(matches!(refused, Err(TransportError::ConfigError(_))), "{refused:?}");
+        assert!(!conn.is_broken(), "a message too large to send ended the link");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "a message too large to send was written");
+        assert!(conn.request(b"next").await.is_ok(), "the link stands");
     }
 
     /// A request given up on while it waits for the link, before it writes anything, leaves
