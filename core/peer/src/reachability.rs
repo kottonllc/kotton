@@ -609,7 +609,7 @@ impl Reachability {
                             relay_key: *relay_key,
                         addresses: Arc::clone(addresses),
                             reservation_key: handle.signing_key,
-                            cert_key: self.signing_key.clone(),
+                            responder_key: self.signing_key.clone(),
                             admit: Arc::clone(&self.paired_keys),
                             admission: self.admission(),
                             handler: handler.clone(),
@@ -683,7 +683,7 @@ impl Reachability {
                         // not the identity's: the contact knows the pair and
                         // nothing about the machine answering for it. The door
                         // is known by this key, and admits the one key below.
-                        cert_key: handle.signing_key.clone(),
+                        responder_key: handle.signing_key.clone(),
                         admit: Arc::new(RwLock::new(admit)),
                         // No admission-by-proof at a mailbox: the one key
                         // above is the whole of who may arrive.
@@ -719,7 +719,7 @@ impl Reachability {
                     w.relay_key,
                     w.addresses,
                     w.reservation_key,
-                    w.cert_key,
+                    w.responder_key,
                     w.admit,
                     w.admission,
                     w.handler,
@@ -762,7 +762,7 @@ struct Wanted {
     /// Proves the label to the relay.
     reservation_key: SigningKey,
     /// The key a served circuit's handshake answers under.
-    cert_key: SigningKey,
+    responder_key: SigningKey,
     /// Whose keys the door admits there.
     admit: Arc<RwLock<HashSet<VerifyingKey>>>,
     admission: Admission,

@@ -14,7 +14,8 @@ use kotton_peer::PeerHandler;
 use std::sync::Arc;
 
 impl DeviceRuntime {
-    /// Spawn the accept loop for the peer listener's handshake path.
+    /// Spawn the accept loop for a door listener: the peer listener, the door for a
+    /// person's own devices on the local network, or a contact's door behind its front.
     ///
     /// Each admitted connection is served on its own task, request by request, as the
     /// peer the handshake named, until it closes or a request fails. The loop ends when
@@ -25,7 +26,7 @@ impl DeviceRuntime {
         handler: PeerHandler,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            tracing::info!("peer listener accept loop started");
+            tracing::info!("door accept loop started");
             while let Some(conn) = listener.accept().await {
                 let handler = handler.clone();
                 tokio::spawn(async move {
@@ -39,14 +40,14 @@ impl DeviceRuntime {
                             Ok(true) => {}
                             Ok(false) => break,
                             Err(e) => {
-                                tracing::debug!(error = %e, "peer listener connection ended");
+                                tracing::debug!(error = %e, "door connection ended");
                                 break;
                             }
                         }
                     }
                 });
             }
-            tracing::info!("peer listener accept loop stopped");
+            tracing::info!("door accept loop stopped");
         })
     }
 }

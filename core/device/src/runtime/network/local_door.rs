@@ -497,11 +497,11 @@ impl DeviceRuntime {
                 shut_pair_door(pair_door, accept).await;
             }
         }
-        for (knock, (cert_key, admit, handler)) in wanted {
+        for (knock, (responder_key, admit, handler)) in wanted {
             if front.doors.contains_key(&knock) {
                 continue;
             }
-            match front.front.open_door(knock, &cert_key, admit) {
+            match front.front.open_door(knock, &responder_key, admit) {
                 Ok(pair_door) => {
                     let pair_door = Arc::new(pair_door);
                     let accept = self.spawn_door_accept_loop(Arc::clone(&pair_door), handler);
