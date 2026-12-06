@@ -17,6 +17,13 @@
 //! the prefix is the whole framing: sixteen bytes on the front of every datagram,
 //! stripped on the way in.
 //!
+//! Behind the filter is the one handshake, as at the peer listener: TLS that carries no
+//! identity ([`super::beneath`]), one stream, and the frames. The listener answers under the
+//! key the peer listener answers under, and admits one key, the key of the connection the
+//! introduction was asked over, by nothing else: no events, no claim. The dial holds the
+//! node's key and offers nothing. The listener holds one session: the first connection
+//! admitted is it, and once it is open every connection that arrives is ignored.
+//!
 //! What the token is not: a secret against someone on the path. It crosses the
 //! network in the clear on every datagram, so a machine that can see the pair's
 //! traffic can copy it and forge the source address. That reaches quinn's parse
@@ -26,23 +33,21 @@
 //!
 //! `TASK-a-relay-introduces-your-devices`.
 
-use super::tls::{self, CertOffer, Ed25519DeviceCert, PairedDeviceVerifier};
-use kotton_crypto::DidKeyMethod;
+use super::connection::{self, QuicChannel, QuicDoorListener};
+use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Openings};
 use kotton_crypto::ed25519::VerifyingKey;
-use kotton_sys::net::{
-    Address, Connection, Listener, TransportError, TransportResult,
-};
+use kotton_sys::net::{TransportError, TransportResult};
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
-use rustls::pki_types::CertificateDer;
+use quinn::{AsyncUdpSocket, UdpPoller};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 
@@ -216,26 +221,18 @@ impl AsyncUdpSocket for IntroducedSocket {
     }
 }
 
-/// The transport settings every introduced endpoint uses: the peer defaults, and no
-/// path-MTU probing, since every datagram is sixteen bytes longer than quinn thinks
-/// it is and a probe sized to the link would not fit.
-pub(super) fn introduced_transport() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(100u32.into());
-    transport.max_concurrent_uni_streams(100u32.into());
-    transport.mtu_discovery_config(None);
-    Arc::new(transport)
+/// Who a door that admits one key admits: `key`, and nobody by events or a claim. Bytes the
+/// Ed25519 rule refuses are no key, and admit nothing.
+pub(super) fn admitting_one(key: [u8; 32]) -> Arc<HeldKeys> {
+    let keys: HashSet<_> = VerifyingKey::from_bytes(&key).into_iter().collect();
+    Arc::new(HeldKeys::only(Arc::new(RwLock::new(keys))))
 }
 
-/// A verifier that admits one key: the device the introduction named. Bytes the Ed25519 rule
-/// refuses are no key, and admit nothing.
-pub(super) fn one_key(peer_key: [u8; 32]) -> Arc<PairedDeviceVerifier> {
-    let keys: HashSet<_> = VerifyingKey::from_bytes(&peer_key).into_iter().collect();
-    PairedDeviceVerifier::new(Arc::new(RwLock::new(keys)))
-}
-
-/// Open the listener an introduction asked for: on `bind`, hearing only `expect`,
-/// completing a handshake only with `peer_key`, and accepting **one** connection.
+/// Open the listener an introduction asked for: on `bind`, hearing only `expect`, answering
+/// the handshake under `device_key`, the key the peer listener answers under, admitting
+/// `peer_key` alone, and holding **one** session ([`QuicDoorListener::for_one_session`]). It
+/// holds a reservation's places ([`Openings::default`]): it is reached only by a datagram that
+/// carries its sixteen bytes.
 ///
 /// Returns the listener and its filter's counters.
 pub fn listen_introduced(
@@ -243,151 +240,54 @@ pub fn listen_introduced(
     peer_key: [u8; 32],
     bind: SocketAddr,
     expect: IntroducedPeer,
-) -> TransportResult<(IntroducedListener, Arc<FilterCounts>)> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert = Ed25519DeviceCert::from_signing_key(device_key)?;
-    let mut server =
-        tls::build_peer_server_config(&cert, one_key(peer_key), provider, None)?;
-    server.transport_config(introduced_transport());
-
+) -> TransportResult<(QuicDoorListener, Arc<FilterCounts>)> {
+    let door = Door::new(std::slice::from_ref(device_key), admitting_one(peer_key))?;
     let std_socket = std::net::UdpSocket::bind(bind)
         .map_err(|e| TransportError::ConnectionFailed(format!("bind {bind}: {e}")))?;
     let socket = IntroducedSocket::new(std_socket, expect)
         .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
     let counts = socket.counts();
-    let local = socket
-        .local_addr()
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-    let endpoint = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server),
-        Arc::new(socket),
-        Arc::new(quinn::TokioRuntime),
-    )
-    .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-    Ok((
-        IntroducedListener {
-            endpoint,
-            local_addr: Address::Quic(local),
-            taken: AtomicBool::new(false),
-        },
-        counts,
-    ))
+    let listener = QuicDoorListener::for_one_session(Arc::new(socket), door, Openings::default())?;
+    Ok((listener, counts))
 }
 
-/// Dial the other end of an introduction from `socket` — the socket whose address
-/// this device handed over, so the far filter hears it — admitting only
-/// `peer_key`.
+/// Dial the other end of an introduction from `socket` — the socket whose address this device
+/// handed over, so the far filter hears it — as `own`, to the listener that answers under
+/// `peer_key`, offering nothing: the QUIC connection within `within`, then the handshake
+/// ([`connection::dial_on`]).
 ///
-/// Returns the connection and this end's filter counters. The endpoint lives as
-/// long as the connection does.
+/// Returns the handshake's channel and this end's filter counters. The endpoint lives as long
+/// as the connection does.
 pub async fn dial_introduced(
-    device_key: &ed25519_dalek::SigningKey,
-    offer: &CertOffer,
+    own: &ed25519_dalek::SigningKey,
     peer_key: [u8; 32],
     socket: std::net::UdpSocket,
     expect: IntroducedPeer,
-) -> TransportResult<(quinn::Connection, Arc<FilterCounts>)> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert = Ed25519DeviceCert::from_signing_key_with_offer(device_key, offer)?;
-    let mut client =
-        tls::build_peer_client_config(&cert, one_key(peer_key), provider, None)?;
-    client.transport_config(introduced_transport());
-
+    within: Duration,
+) -> Result<(QuicChannel, Arc<FilterCounts>), DialEnded> {
     let socket = IntroducedSocket::new(socket, expect)
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
+        .map_err(|e| DialEnded::Unanswered(TransportError::ConnectionFailed(e.to_string())))?;
     let counts = socket.counts();
-    let endpoint = Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        None,
-        Arc::new(socket),
-        Arc::new(quinn::TokioRuntime),
-    )
-    .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-    let conn = endpoint
-        .connect_with(client, expect.addr, "kotton-peer")
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?
-        .await
-        .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-    Ok((conn, counts))
-}
-
-/// The introduced listener: one connection, then no more.
-pub struct IntroducedListener {
-    endpoint: Endpoint,
-    local_addr: Address,
-    taken: AtomicBool,
-}
-
-impl IntroducedListener {
-    /// Where it is bound — the address handed back over the sealed channel.
-    pub fn socket_addr(&self) -> Option<SocketAddr> {
-        match self.local_addr {
-            Address::Quic(addr) => Some(addr),
-            _ => None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Listener for IntroducedListener {
-    /// The one connection. A second call is refused: the introduction named one
-    /// session, and once it is open the endpoint takes no new handshake from
-    /// anyone, the introduced device included.
-    async fn accept(&self) -> TransportResult<Box<dyn Connection>> {
-        if self.taken.swap(true, Ordering::SeqCst) {
-            return Err(TransportError::ListenerClosed);
-        }
-        // A handshake that fails — a key the verifier refuses — does not spend the
-        // introduction; the token's lifetime, which the caller holds, is what ends
-        // the wait. The first that completes is the session.
-        let connection = loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(TransportError::ListenerClosed)?;
-            match incoming.await {
-                Ok(connection) => break connection,
-                Err(e) => tracing::debug!(error = %e, "an introduced handshake failed"),
-            }
-        };
-        self.endpoint.set_server_config(None);
-        // The verifier admitted one key, so the certificate names it.
-        let peer_id = connection
-            .peer_identity()
-            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .and_then(|certs| certs.into_iter().next())
-            .and_then(|cert| tls::extract_ed25519_pubkey_from_cert(&cert))
-            .map(|pubkey| DidKeyMethod::from_public_key(&pubkey).to_string())
-            .ok_or_else(|| {
-                TransportError::ConnectionFailed("introduced peer presented no device key".into())
-            })?;
-        Ok(Box::new(super::connection::QuicConnection::new(
-            connection, peer_id,
-        )))
-    }
-
-    fn local_addr(&self) -> &Address {
-        &self.local_addr
-    }
-
-    async fn close(&self) -> TransportResult<()> {
-        self.endpoint.close(0u32.into(), b"introduction over");
-        self.endpoint.wait_idle().await;
-        Ok(())
-    }
+    let channel =
+        connection::dial_on(Arc::new(socket), expect.addr, own, &peer_key, &CircuitOffer::default(), within).await?;
+    Ok((channel, counts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use kotton_crypto::DidKeyMethod;
+    use std::sync::Mutex;
 
     const TOKEN: [u8; INTRODUCTION_TOKEN_LEN] = [7; INTRODUCTION_TOKEN_LEN];
+    const WITHIN: Duration = Duration::from_secs(2);
 
     fn key(n: u8) -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+    }
+
+    fn did(n: u8) -> String {
+        DidKeyMethod::from_public_key_bytes(&key(n).verifying_key().to_bytes()).unwrap().to_string()
     }
 
     fn loopback() -> std::net::UdpSocket {
@@ -403,8 +303,8 @@ mod tests {
         socket.recv_from(&mut buf).is_err()
     }
 
-    /// A listener opened for device 2 at `dialer`'s address, on loopback.
-    fn open_for(dialer: SocketAddr) -> (IntroducedListener, Arc<FilterCounts>, SocketAddr) {
+    /// A listener under key 1, opened for key 2 at `dialer`'s address, on loopback.
+    fn open_for(dialer: SocketAddr) -> (QuicDoorListener, Arc<FilterCounts>, SocketAddr) {
         let (listener, counts) = listen_introduced(
             &key(1),
             key(2).verifying_key().to_bytes(),
@@ -415,16 +315,108 @@ mod tests {
             },
         )
         .unwrap();
-        let at = listener.socket_addr().unwrap();
+        let at = listener.local_addr();
         (listener, counts, at)
+    }
+
+    /// Serve every request on `conn` with `echo:` and the request.
+    fn echo(conn: QuicChannel) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(true) = conn
+                .serve_one_request(|req: Vec<u8>| async move { [b"echo:".as_slice(), &req].concat() })
+                .await
+            {}
+        })
+    }
+
+    /// A socket the listener hears, standing between it and each dialer: what a dialer sends
+    /// it goes on to the listener, from the address the introduction named, and what the
+    /// listener sends back goes to the dialer that last sent, and is kept. A dialer is
+    /// introduced to the forwarder's address, so each dial it makes is heard, and the
+    /// forwarder can send the listener a datagram of its own from that address.
+    struct Forwarder {
+        socket: Arc<UdpSocket>,
+        back: Arc<Mutex<Vec<Vec<u8>>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Forwarder {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// The forwarder's socket, bound before the listener it stands in front of.
+    async fn forwarder_socket() -> Arc<UdpSocket> {
+        Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    fn forwarding(socket: Arc<UdpSocket>, listener: SocketAddr) -> Forwarder {
+        let back = Arc::new(Mutex::new(Vec::new()));
+        let (s, kept) = (Arc::clone(&socket), Arc::clone(&back));
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            let mut dialer = None;
+            while let Ok((n, from)) = s.recv_from(&mut buf).await {
+                if from == listener {
+                    kept.lock().unwrap().push(buf[..n].to_vec());
+                    if let Some(to) = dialer {
+                        let _ = s.send_to(&buf[..n], to).await;
+                    }
+                } else {
+                    dialer = Some(from);
+                    let _ = s.send_to(&buf[..n], listener).await;
+                }
+            }
+        });
+        Forwarder { socket, back, task }
+    }
+
+    /// A listener under key 1 for key 2, heard through a forwarder.
+    async fn behind_a_forwarder() -> (QuicDoorListener, Forwarder) {
+        let socket = forwarder_socket().await;
+        let (listener, _counts, at) = open_for(socket.local_addr().unwrap());
+        (listener, forwarding(socket, at))
+    }
+
+    /// Dial through `forwarder` as `own`, to the listener under key 1.
+    async fn dial_through(forwarder: &Forwarder, own: &ed25519_dalek::SigningKey) -> Result<QuicChannel, DialEnded> {
+        let via = IntroducedPeer { addr: forwarder.socket.local_addr().unwrap(), token: TOKEN };
+        dial_introduced(own, key(1).verifying_key().to_bytes(), loopback(), via, WITHIN)
+            .await
+            .map(|(conn, _)| conn)
+    }
+
+    /// The first datagram of a dial under the introduced dial's configuration, the token in
+    /// front of it, as the introduced address would send it.
+    async fn an_opening_datagram() -> Vec<u8> {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = silent.local_addr().unwrap();
+        let dialling = tokio::spawn(async move {
+            let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let config = super::super::beneath::prefixed_dial_config().unwrap();
+            let _ = endpoint.connect_with(config, to, super::super::beneath::UNSENT_NAME).unwrap().await;
+        });
+        let mut buf = vec![0u8; 65536];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf)).await.unwrap().unwrap();
+        dialling.abort();
+        [TOKEN.as_slice(), &buf[..n]].concat()
+    }
+
+    /// What the listener sends back within a second to `datagram`, sent from the forwarder.
+    async fn sent_back_for(forwarder: &Forwarder, listener: SocketAddr, datagram: &[u8]) -> Vec<Vec<u8>> {
+        let before = forwarder.back.lock().unwrap().len();
+        forwarder.socket.send_to(datagram, listener).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        forwarder.back.lock().unwrap()[before..].to_vec()
     }
 
     /// The Done-when's own test: a stranger's packet to an introduced listener is
     /// dropped with no reply and no parse. Four strangers, each missing one thing —
     /// no token, the right token from the wrong address, junk from the right
-    /// address, and a whole QUIC handshake carrying the right token *and* the
-    /// introduced device's own key from the wrong address — and not one datagram of
-    /// theirs reaches quinn.
+    /// address, and a whole dial carrying the right token *and* the introduced
+    /// device's own key from the wrong address — and not one datagram of theirs
+    /// reaches quinn.
     #[tokio::test]
     async fn a_strangers_packet_to_an_introduced_listener_gets_no_reply_and_no_parse() {
         let dialer = loopback();
@@ -444,107 +436,71 @@ mod tests {
         assert!(hears_nothing(&stranger), "a stranger was answered");
         assert!(hears_nothing(&dialer), "a tokenless datagram was answered");
 
-        // A full handshake from elsewhere, with the token and the introduced key.
-        let (introduced_key, offer) = (key(2), CertOffer::default());
+        // A whole dial from elsewhere, with the token and the introduced key.
+        let two = key(2);
         let elsewhere = dial_introduced(
-            &introduced_key,
-            &offer,
+            &two,
             key(1).verifying_key().to_bytes(),
             loopback(),
             IntroducedPeer { addr: at, token: TOKEN },
+            WITHIN,
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), elsewhere).await.is_err(),
-            "a handshake from an address the introduction did not name completed"
-        );
+        let elsewhere = tokio::time::timeout(WITHIN + Duration::from_secs(1), elsewhere).await;
+        assert!(!matches!(elsewhere, Ok(Ok(_))), "a dial from an address the introduction did not name was admitted");
 
         assert_eq!(counts.admitted(), 0, "a stranger's datagram reached quinn");
         assert!(counts.dropped() >= 5, "dropped {}", counts.dropped());
         drop(listener);
     }
 
-    /// The introduced device, from the address it gave and with the token, is
-    /// admitted, and a request round-trips; the listener then takes no second
-    /// connection.
+    /// **An introduced listener admits its one key and no other.** A dial under another key,
+    /// from the introduced address with the token, completes the handshake and is asked, so
+    /// it ends in the typed refusal, and the listener hands nothing out and closes on it. The
+    /// refusal does not spend the introduction: the introduced key, after it, is admitted,
+    /// named by its key, and served.
     #[tokio::test]
-    async fn the_introduced_device_is_admitted_once() {
-        let dialer = loopback();
-        let dialer_at = dialer.local_addr().unwrap();
-        let (listener, counts, at) = open_for(dialer_at);
+    async fn an_introduced_listener_admits_its_one_key_and_asks_any_other() {
+        let (listener, forwarder) = behind_a_forwarder().await;
+        let asked = dial_through(&forwarder, &key(3)).await;
+        assert!(
+            matches!(asked, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+            "another key: {:?}",
+            asked.err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err(),
+            "the listener handed out a key the introduction did not name"
+        );
 
-        let serve = tokio::spawn(async move {
-            let conn = listener.accept().await.expect("accept the introduced device");
-            assert_eq!(
-                conn.peer_id(),
-                DidKeyMethod::from_public_key_bytes(&key(2).verifying_key().to_bytes())
-                    .unwrap()
-                    .to_string()
-            );
-            let served = conn
-                .serve_one_request(Box::new(|req: Vec<u8>| {
-                    Box::pin(async move { [b"echo:".as_slice(), &req].concat() })
-                }))
-                .await
-                .unwrap();
-            assert!(served);
-            assert!(matches!(
-                listener.accept().await,
-                Err(TransportError::ListenerClosed)
-            ));
-            // Held until the dialler closes it, which is the session ending.
-            assert!(!conn.serve_one_request(Box::new(|_| Box::pin(async { Vec::new() }))).await.unwrap());
-        });
-
-        let (conn, dial_counts) = dial_introduced(
-            &key(2),
-            &CertOffer::default(),
-            key(1).verifying_key().to_bytes(),
-            dialer,
-            IntroducedPeer { addr: at, token: TOKEN },
-        )
-        .await
-        .expect("dial the introduced listener");
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        send.write_all(&3u32.to_be_bytes()).await.unwrap();
-        send.write_all(b"hey").await.unwrap();
-        send.finish().unwrap();
-        let reply = recv.read_to_end(1024).await.unwrap();
-        assert_eq!(&reply[4..], b"echo:hey");
-        conn.close(0u32.into(), b"done");
-        serve.await.unwrap();
-        assert!(counts.admitted() > 0 && dial_counts.admitted() > 0);
-        assert_eq!(counts.dropped(), 0);
+        let conn = dial_through(&forwarder, &key(2)).await.expect("the introduced key is admitted");
+        let served = listener.accept().await.expect("the listener hands out its session");
+        assert_eq!(served.peer(), &crate::transport::Peer::Key(did(2)), "named by the key the handshake proved");
+        let _serving = echo(served);
+        assert_eq!(conn.request(b"hey").await.unwrap(), b"echo:hey");
     }
 
-    /// A handshake from the introduced address with the token, by a device whose key
-    /// the introduction did not name, does not complete: the filter is not the only
-    /// door, and the one-key verifier behind it still holds.
+    /// **After its one session, a connection that arrives is sent nothing.** The same first
+    /// packet, with the token, from the introduced address: before the session it is
+    /// answered (a Retry, which validates the address); once the session is open it is
+    /// answered with no packet at all, and a second dial by the introduced key is not
+    /// admitted.
     #[tokio::test]
-    async fn the_right_address_and_token_with_another_key_is_refused() {
-        let dialer = loopback();
-        let (listener, _counts, at) = open_for(dialer.local_addr().unwrap());
-        let serve = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(3), listener.accept())
-                .await
-                .is_ok()
-        });
-        let (other_key, offer) = (key(3), CertOffer::default());
-        // In TLS 1.3 the client finishes before the server has judged its
-        // certificate, so the dial may resolve; the listener is what must refuse.
-        let _dialled = tokio::time::timeout(
-            Duration::from_secs(3),
-            dial_introduced(
-                &other_key,
-                &offer,
-                key(1).verifying_key().to_bytes(),
-                dialer,
-                IntroducedPeer { addr: at, token: TOKEN },
-            ),
-        )
-        .await;
-        assert!(
-            !serve.await.unwrap(),
-            "the listener opened a session for a key the introduction did not name"
-        );
+    async fn after_its_one_session_a_connection_that_arrives_is_sent_nothing() {
+        let (listener, forwarder) = behind_a_forwarder().await;
+        let opening = an_opening_datagram().await;
+        let control = sent_back_for(&forwarder, listener.local_addr(), &opening).await;
+        assert_eq!(control.len(), 1, "the control: one packet back");
+        assert_eq!(control[0][INTRODUCTION_TOKEN_LEN] & 0xb0, 0xb0, "the control: a Retry");
+
+        let conn = dial_through(&forwarder, &key(2)).await.expect("the session");
+        let _serving = echo(listener.accept().await.expect("the session is handed out"));
+        assert_eq!(conn.request(b"hey").await.unwrap(), b"echo:hey");
+        // The session's own packets settle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let after = sent_back_for(&forwarder, listener.local_addr(), &opening).await;
+        assert!(after.is_empty(), "a connection after the session was sent {} packets", after.len());
+        let again = tokio::time::timeout(WITHIN + Duration::from_secs(1), dial_through(&forwarder, &key(2))).await;
+        assert!(!matches!(again, Ok(Ok(_))), "a second session was admitted");
     }
 }

@@ -166,7 +166,7 @@ pub async fn deliver_here(
     contact_pub: &[u8; 32],
     request: &ContactRequest,
 ) -> Result<ContactResponse> {
-    use kotton_net::transport::quic::knocked::{dial_knocked, request_once};
+    use kotton_net::transport::quic::knocked::dial_knocked;
     let body = serde_json::to_vec(request)?;
     let attempts = rendezvous::dm_delivery_attempts(own_identity, contact_pub, rendezvous::unix_now())?;
     let mut dials = tokio::task::JoinSet::new();
@@ -185,11 +185,7 @@ pub async fn deliver_here(
             let socket = std::net::UdpSocket::bind((bind_ip, 0))?;
             let (auth_key, target_pub, front) = (attempt.auth_key.clone(), attempt.target_pub, beacon.addr);
             dials.spawn(async move {
-                tokio::time::timeout(
-                    KNOCK_WITHIN,
-                    dial_knocked(&auth_key, target_pub, socket, front, knock),
-                )
-                .await
+                dial_knocked(&auth_key, target_pub, socket, front, knock, KNOCK_WITHIN).await
             });
         }
     }
@@ -197,12 +193,13 @@ pub async fn deliver_here(
         return Err(anyhow!("no open door is heard on this network"));
     }
     while let Some(dialled) = dials.join_next().await {
-        let Ok(Ok(Ok(conn))) = dialled else { continue };
+        let Ok(Ok(conn)) = dialled else { continue };
         dials.abort_all();
-        let answer = request_once(&conn, &body)
+        let answer = conn
+            .request(&body)
             .await
             .map_err(|e| anyhow!("handing the message over failed: {e}"));
-        conn.close(0u32.into(), b"delivered");
+        drop(conn);
         return serde_json::from_slice(&answer?)
             .map_err(|e| anyhow!("the recipient answered something unreadable: {e}"));
     }

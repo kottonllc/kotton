@@ -25,7 +25,7 @@ use kotton_wire::{UserRequest, UserResponse};
 use kotton_net::transport::quic::tls;
 use kotton_net::transport::{CircuitOffer, MakesClaim, RelayClient, RelayedDial};
 use crate::channel::PeerChannel;
-use crate::{KottonPeerObjectStorage, QuicPeerChannel};
+use crate::KottonPeerObjectStorage;
 use std::sync::Arc;
 
 /// What a key is to a person, by that person's rows: whether an `offer` is
@@ -371,7 +371,7 @@ async fn open_channel(
                                 peer = %node.device_did,
                                 "introduced by the relay; the pair is direct",
                             );
-                            Arc::new(QuicPeerChannel::new(conn))
+                            Arc::new(crate::DirectChannel::new(conn))
                                 as Arc<dyn crate::channel::PeerChannel>
                         }
                         Err(e) => {
@@ -429,7 +429,7 @@ async fn introduced(
     relayed: &Arc<dyn crate::channel::PeerChannel>,
     peer_key: [u8; 32],
     user_id: &str,
-) -> anyhow::Result<quinn::Connection> {
+) -> anyhow::Result<kotton_net::transport::quic::QuicChannel> {
     use kotton_net::transport::quic::introduced::{dial_introduced, IntroducedPeer};
     // The network this device is on, which the far device must share. One that cannot
     // be named is no introduction, and nothing is bound or sent.
@@ -451,14 +451,17 @@ async fn introduced(
     let attempt = async {
         let answer = relayed.request(&serde_json::to_vec(&ask)?).await?;
         let there = introduced_at(&answer)?;
+        // The introduced dial offers nothing: the far device already holds this key in
+        // its live set, and the relayed connection this rides on was admitted the same way.
         let (conn, _) = dial_introduced(
             &rt.signing_key,
-            &rt.offer,
             peer_key,
             socket,
             IntroducedPeer { addr: there, token },
+            crate::introduction::DIRECT_WITHIN,
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::Error::new(e.into_error()).context("the introduced dial ended"))?;
         Ok(conn)
     };
     tokio::time::timeout(crate::introduction::DIRECT_WITHIN, attempt)
@@ -585,7 +588,6 @@ mod tests {
     use std::sync::RwLock;
     use kotton_net::transport::quic::introduced::{listen_introduced, IntroducedPeer};
     use kotton_net::transport::relayed::RelayedConnection;
-    use kotton_sys::net::Listener;
     use std::collections::HashSet;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -791,6 +793,8 @@ mod tests {
                     serde_json::to_vec(&answer(req)).unwrap()
                 })
                 .await;
+            // The session stands after the ask: anything more is echoed back.
+            while let Ok(true) = conn.serve_one_request(|bytes| async move { bytes }).await {}
             // Held open, as a relayed session is, until the test ends.
             std::future::pending::<()>().await;
         });
@@ -844,11 +848,11 @@ mod tests {
                 expect,
             )
             .unwrap();
-            let at = listener.socket_addr().unwrap();
+            let at = listener.local_addr();
             *keep.lock().unwrap() = Some((from, token.expose().to_owned(), at));
             tokio::spawn(async move {
                 let conn = listener.accept().await.expect("the introduced dial");
-                let _ = conn.serve_one_request(Box::new(|_| Box::pin(async { Vec::new() }))).await;
+                let _ = conn.serve_one_request(|_| async { Vec::new() }).await;
             });
             UserResponse::Introduced { addr: at.to_string() }
         }))
@@ -896,6 +900,46 @@ mod tests {
             }
             assert!(!contains(&saw, &needle), "the relay saw {what}");
         }
+    }
+
+    /// **An introduced dial that is asked ends in the typed refusal, and the relayed
+    /// connection stands.** The far listener answers under the key the dial expects but holds
+    /// another key than this device's: the handshake completes, this device is asked, and the
+    /// error reads as the door's word that this key is not admitted. The relayed connection
+    /// the introduction rode on still answers.
+    #[tokio::test]
+    async fn an_introduced_dial_that_is_asked_ends_in_the_typed_refusal_and_the_relay_stands() {
+        let (channel, _) = relayed_to(Box::new(move |req| {
+            let UserRequest::Introduce { addr, token, .. } = req else {
+                return UserResponse::Error { message: "not an introduction".into() };
+            };
+            let from: std::net::SocketAddr = addr.parse().unwrap();
+            let expect = IntroducedPeer {
+                addr: from,
+                token: crate::introduction::parse_token(token.expose()).unwrap(),
+            };
+            let (listener, _) = listen_introduced(
+                &key(1),
+                key(3).verifying_key().to_bytes(),
+                std::net::SocketAddr::new(from.ip(), 0),
+                expect,
+            )
+            .unwrap();
+            let at = listener.local_addr();
+            tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+            UserResponse::Introduced { addr: at.to_string() }
+        }))
+        .await;
+        let asked = introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice")
+            .await
+            .expect_err("a listener that holds another key admitted this one");
+        assert!(crate::refused_this_key(&asked), "the refusal is not typed: {asked:#}");
+        assert_eq!(
+            channel.request(b"still there").await.expect("the relayed connection stands"),
+            b"still there"
+        );
     }
 
     /// A far device that refuses the introduction — a vault, an older device — leaves

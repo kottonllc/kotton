@@ -17,7 +17,8 @@ use crate::runtime::DeviceRuntime;
 use kotton_peer::local_door::{
     lan_ip_here, network_here, DoorAnswer, DoorRefusal, LocalDoor, NetworkHere, RouterKey,
 };
-use kotton_net::transport::quic::knocked::{Knock, KnockFront, KnockedDoor};
+use kotton_net::transport::quic::knocked::{Knock, KnockFront};
+use kotton_net::transport::quic::QuicDoorListener;
 use kotton_peer::local_network::{self, Announced, Beacon, LocalNetwork};
 use kotton_peer::PeerHandler;
 use kotton_sys::net::{Address, Listener};
@@ -76,7 +77,7 @@ struct ContactFront {
     nonce: [u8; 16],
     /// The network the knocks are bound to; another one opens a new front.
     network: [u8; 32],
-    doors: HashMap<Knock, (Arc<KnockedDoor>, tokio::task::JoinHandle<()>)>,
+    doors: HashMap<Knock, (Arc<QuicDoorListener>, tokio::task::JoinHandle<()>)>,
     /// Dropped with the front, which withdraws the beacon.
     _beacon: Announced,
 }
@@ -502,11 +503,7 @@ impl DeviceRuntime {
             match front.front.open_door(knock, &cert_key, admit) {
                 Ok(pair_door) => {
                     let pair_door = Arc::new(pair_door);
-                    let accept = self.spawn_accept_loop(
-                        Arc::clone(&pair_door) as Arc<dyn Listener>,
-                        "a contact's door on the local network".to_owned(),
-                        handler,
-                    );
+                    let accept = self.spawn_door_accept_loop(Arc::clone(&pair_door), handler);
                     front.doors.insert(knock, (pair_door, accept));
                 }
                 Err(e) => tracing::warn!(error = %e, "a contact's door could not open"),
@@ -597,10 +594,10 @@ async fn shut_contact_front(front: ContactFront) {
     drop(front);
 }
 
-async fn shut_pair_door(pair_door: Arc<KnockedDoor>, accept: tokio::task::JoinHandle<()>) {
+async fn shut_pair_door(pair_door: Arc<QuicDoorListener>, accept: tokio::task::JoinHandle<()>) {
     accept.abort();
     let _ = accept.await;
-    let _ = pair_door.close().await;
+    pair_door.close_and_wait().await;
 }
 
 #[cfg(test)]
