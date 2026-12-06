@@ -22,7 +22,6 @@ use crate::nat::{direct_dial, DirectDial, NatConfig};
 use kotton_wire::peer::PairedNode;
 use kotton_wire::ipc::SealedVerb;
 use kotton_wire::{UserRequest, UserResponse};
-use kotton_net::transport::quic::tls;
 use kotton_net::transport::{CircuitOffer, MakesClaim, RelayClient, RelayedDial};
 use crate::channel::PeerChannel;
 use crate::KottonPeerObjectStorage;
@@ -76,14 +75,12 @@ pub struct Dialer {
     signing_key: ed25519_dalek::SigningKey,
     reachability: Arc<crate::Reachability>,
     events: Arc<kotton_diag::EventBus>,
-    /// What this dial's certificate carries beyond the device key. Empty — and
-    /// byte-identical to carrying nothing — unless the caller is recovering,
-    /// which is the only dial that has something to offer.
-    offer: tls::CertOffer,
-    /// What makes a circuit's recovery claim, for a dial whose offer is one: answered by the
-    /// caller that holds the authority, which is never handed here. A circuit asks it for one
-    /// claim, inside the handshake's channel, for that one connection; the certificate carries
-    /// the signed claim in `offer`.
+    /// The key events this dial offers a door that asks: empty unless the caller is
+    /// recovering, which is the only dial that has something to offer.
+    offered: Vec<kotton_wire::kel::KelEvent>,
+    /// What makes a recovery claim, for a dial whose offer is one: answered by the caller
+    /// that holds the authority, which is never handed here. A door that asks is answered
+    /// with one claim, inside the handshake's channel, for that one connection.
     claim: Option<Arc<dyn MakesClaim>>,
     /// What a key is to the person a connect names, asked once a peer's answer
     /// names where it reserves. `None` reads as no row: no `offer` is learned
@@ -105,7 +102,7 @@ impl Dialer {
             signing_key,
             reachability,
             events,
-            offer: tls::CertOffer::default(),
+            offered: Vec::new(),
             claim: None,
             what_key_is: None,
         }
@@ -127,31 +124,29 @@ impl Dialer {
         self.what_key_is.is_some()
     }
 
-    /// Carry `offer` in this dialer's certificate — the events since the peer's
-    /// tip, or a recovery claim. Every path the dial can take presents it.
+    /// Offer `events` — the events since the peer's tip — to a door that asks, on every
+    /// path the dial can take.
     #[must_use]
-    pub fn with_offer(mut self, offer: tls::CertOffer) -> Self {
-        self.offer = offer;
+    pub fn with_offer(mut self, events: Vec<kotton_wire::kel::KelEvent>) -> Self {
+        self.offered = events;
         self
     }
 
-    /// Claim a recovery authority, in place of events, on every path the dial can take: in
-    /// the certificate as `signed`, the claim the authority's holder signed over this device's
-    /// key, and on a circuit as the claim `maker` makes for that connection. The authority's
-    /// key stays with its holder; neither form carries it.
+    /// Claim a recovery authority, in place of events, on every path the dial can take: a
+    /// door that asks is answered with the claim `maker` makes for that connection, inside
+    /// the handshake's channel. The authority's key stays with its holder.
     #[must_use]
-    pub fn with_recovery_claim(mut self, signed: tls::RecoveryClaim, maker: Arc<dyn MakesClaim>) -> Self {
-        self.offer = tls::CertOffer::claim(signed);
+    pub fn with_recovery_claim(mut self, maker: Arc<dyn MakesClaim>) -> Self {
+        self.offered = Vec::new();
         self.claim = Some(maker);
         self
     }
 
     /// What a dial offers a door that asks, on the direct rung and on a circuit alike: the
-    /// same events the certificate carries, or the claim. The signed claim a certificate
-    /// carries is not sent to a peer listener.
+    /// events, or the claim.
     fn circuit_offer(&self) -> CircuitOffer {
         CircuitOffer {
-            events: self.offer.admission.clone(),
+            events: self.offered.clone(),
             claim: self.claim.clone(),
         }
     }

@@ -8,27 +8,23 @@
 //!
 //! 1. Ask the user's paired nodes for the identity's public chain and phrase-sealed
 //!    recovery copy. A node serves those only to a device that proved, at the
-//!    handshake, that it holds a recovery authority the chain committed: by a signed
-//!    claim in its certificate on the QUIC path
-//!    ([`kotton_net::transport::quic::tls::RecoveryClaim`]), and inside the
-//!    channel on a relay's circuit — so a guessed phrase learns nothing, not even
-//!    whether the node hosts the name it asked for. The authority's key stays
-//!    here: the circuit is handed `AuthorityClaim`, which makes one claim for
-//!    the connection it is asked about. The signed form is an interim, and ends
-//!    with the certificate that carries it: at step 4 of #496, when QUIC carries
-//!    the handshake, and step 6, when the certificate extensions are deleted.
+//!    handshake, that it holds a recovery authority the chain committed: inside the
+//!    handshake's channel, on every path the dial takes — so a guessed phrase learns
+//!    nothing, not even whether the node hosts the name it asked for. The
+//!    authority's key stays here: the dial is handed `AuthorityClaim`, which makes
+//!    one claim for the connection it is asked about.
 //! 2. Replay the chain and check the phrase against its committed recovery set.
 //!    Whatever handed the chain over cannot lie: the check is against the commitment.
 //! 3. Open the recovery copy with the phrase; install the data roots.
 //! 4. Rotate the identity onto **this device's own key**. The rotation
 //!    event is the proof every node admits the device on, so it must name the key
-//!    the device will present — the TLS key, not a fresh random one. A copy of the
+//!    the device's handshake proves — its operational key, not a fresh random one. A copy of the
 //!    identity key this device kept sealed under the person's old passphrase seals
 //!    the key just replaced, so it is removed ([`Recovered::sealed_copy_removed`])
 //!    with that passphrase's record, and the roots are sealed under the passphrase
 //!    the person chose for this device before the recovery began, with the lock
 //!    policy set to it. A recovered device is never held without a sealed copy.
-//! 5. Dial each node offering that one event. The node's verifier admits by proof
+//! 5. Dial each node offering that one event. The node's door admits by proof
 //!    and its handler persists membership, after which the device is an ordinary
 //!    paired device there and the next sync pulls everything back.
 //!
@@ -93,7 +89,6 @@ use kotton_identity::provisioning::{
     read_recovery_bundle, store_operational_roots, write_recovery_bundle,
     write_recovery_bundle_raw,
 };
-use kotton_net::transport::quic::tls::{CertOffer, RecoveryClaim};
 use kotton_net::transport::{AwaitingAnswer, MakesClaim};
 use kotton_wire::ipc::{SealedVerb, UserResponse};
 use kotton_wire::kel::KelEvent;
@@ -472,11 +467,7 @@ async fn fetch_material(
             let reserve = ed25519_dalek::SigningKey::from_bytes(
                 &kotton_crypto::kdf::derive_kel_recovery_key(seed32, rung),
             );
-            let device = runtime.device_signing_key().verifying_key().to_bytes();
-            let signed = RecoveryClaim::sign(&reserve, &device);
-            let dialer = runtime
-                .dialer()
-                .with_recovery_claim(signed, Arc::new(AuthorityClaim(reserve)));
+            let dialer = runtime.dialer().with_recovery_claim(Arc::new(AuthorityClaim(reserve)));
             let client = match dialer.connect(node.clone(), user_id).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -523,9 +514,7 @@ async fn admit_at(
     user_id: &str,
     rotation: &KelEvent,
 ) -> Result<()> {
-    let dialer = runtime
-        .dialer()
-        .with_offer(CertOffer::events(vec![rotation.clone()]));
+    let dialer = runtime.dialer().with_offer(vec![rotation.clone()]);
     let client = dialer.connect(node, user_id).await?;
     let req = SealedVerb::RecoveryFetch {
         user_id: user_id.to_string(),
