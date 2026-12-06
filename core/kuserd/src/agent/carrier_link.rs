@@ -28,9 +28,10 @@
 //! fail, so the handshake or the channel on it ends at its next read or write,
 //! as it does when a QUIC stream of the daemon's own ends; a request being
 //! served runs to its end first. A later `GatewayBytes` for it is answered
-//! `GatewayEnded` at once, and the link keeps its entry and its place until its
-//! answering returns. The carrier's session ending ends it too: the stream is
-//! driven through `streamed::while_live`.
+//! `GatewayEnded` at once, and the link keeps its entry until its answering
+//! returns, and its place only while it is still opening (an admitted link's
+//! place was given back at admission). The carrier's session ending ends it
+//! too: the stream is driven through `streamed::while_live`.
 //!
 //! **The daemon takes no carrier's word for it.** Before admission a link is
 //! held for the first frame's wait and the admitting wait whatever the carrier
@@ -87,8 +88,9 @@ pub(crate) struct Link {
 
 impl Link {
     /// Tell the link it has ended: its inbox is closed, so its reader reads the end of the
-    /// stream, and its writes fail. Its entry and its place are kept until its answering
-    /// returns.
+    /// stream, and its writes fail. Its entry is kept until its answering returns, and its
+    /// place only while it is still opening (an admitted link's place was given back at
+    /// admission).
     fn end(&self) {
         self.inbox.lock().unwrap().take();
         self.ended.send_replace(true);
