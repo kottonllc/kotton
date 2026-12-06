@@ -88,11 +88,15 @@ impl Desk {
 /// The outbound stream ends when the connection that reads it closes, whether
 /// or not a frame is passing: a door answering a stream reads its client while
 /// it does, and drops the stream when the client goes
-/// (`kotton_ipc::ChannelAcceptor::accept_with_session_streaming`). So a channel
-/// closes with the gateway's connection that holds its outbound side, as one
-/// held on `ConnSessionData` would close with its own. [`CHANNEL_IDLE`] is the
-/// floor for a channel whose outbound connection stays open with nothing
-/// passing on it.
+/// (`kotton_ipc::ChannelAcceptor::accept_with_session_streaming`). The
+/// `BrowserOutbound` pump (`super::streamed`) waits on that end beside the next
+/// frame, and closes the channel ([`close_channel`]) on either: the connection
+/// that reads it closing, or every sender of its frames being dropped. So a
+/// channel is taken out of this registry when the gateway's connection that
+/// holds its outbound side closes, with or without a frame passing, as one held
+/// on `ConnSessionData` would close with its own.
+/// [`CHANNEL_IDLE`] is the floor for a channel whose outbound connection stays
+/// open with nothing passing on it.
 pub type BrowserChannels = Arc<tokio::sync::Mutex<HashMap<String, ChannelEntry>>>;
 
 pub struct ChannelEntry {

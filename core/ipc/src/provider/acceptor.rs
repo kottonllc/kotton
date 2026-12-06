@@ -748,6 +748,36 @@ mod tests {
         serving.abort();
     }
 
+    /// **A read that fails mid-stream ends the stream, with no frame written.**
+    /// The connection is shut down, so its read reports an error rather than
+    /// EOF; the drain is run on a thread of its own, so a drain that read on
+    /// past the error would leave this test waiting, not hang it.
+    #[test]
+    fn a_failed_read_ends_the_stream_with_no_frame_written() {
+        let conn = crate::MemoryConnection::new();
+        let mut draining = conn.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(draining.shutdown())
+            .expect("shut down");
+        let (tx, rx) = mpsc::channel::<Resp>(1);
+        let (ended, ends) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime")
+                .block_on(drain(&mut draining, rx));
+            let _ = ended.send(());
+        });
+        assert!(
+            ends.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the read failed, and the stream did not end"
+        );
+        assert!(tx.is_closed(), "the stream ended, and its receiver was kept");
+        assert!(conn.written_frames().is_empty(), "a frame was written after the read failed");
+    }
+
     /// A uid that is not this process's: the peer a test with one uid stands in.
     fn another_uid() -> u32 {
         crate::own_uid().wrapping_add(1)

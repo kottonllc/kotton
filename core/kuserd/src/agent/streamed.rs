@@ -408,16 +408,26 @@ fn opening<'a>(
             // replies. `khttpd` waits for this.
             let _ = tx.send(UserResponse::Ok).await;
             browser_channel::attach_outbound(ctx, key.clone(), tx).await;
-            // Watch the stream rather than the socket: the receiver is dropped
-            // when the caller goes away, which closes the sender, which is the
-            // signal the browser is gone.
+            // Watch the stream rather than the socket: the door drops the
+            // receiver when the caller goes away, which closes the sender, which
+            // is the signal the browser is gone. The pump waits on that beside
+            // the next frame, so the channel closes then, whether or not a
+            // frame is passing.
             let ctx_for_close = ctx.clone();
             let (out_tx, out_rx) = mpsc::channel::<UserResponse>(256);
             tokio::spawn(async move {
                 let mut rx = rx;
-                while let Some(frame) = rx.recv().await {
-                    if out_tx.send(frame).await.is_err() {
-                        break;
+                loop {
+                    tokio::select! {
+                        frame = rx.recv() => match frame {
+                            Some(frame) => {
+                                if out_tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        () = out_tx.closed() => break,
                     }
                 }
                 browser_channel::close_channel(&ctx_for_close, &key).await;
@@ -1159,6 +1169,43 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{verb}: the client closed, and the stream had not ended 5 s on"))
                 .expect("the door watches every stream");
             assert_eq!(ended, Ended::ByTheClient, "{verb}: the verb ended its own stream, after {carried:?}");
+        }
+        door.abort();
+    }
+
+    /// **A browser's channel closes with the connection that reads its
+    /// outbound side, with nothing passing.** Alice's `BrowserOutbound` is
+    /// answered `Ok` and its channel is registered; no frame passes on it; its
+    /// client drops its reader, which closes its connection; and the channel is
+    /// gone from the registry within five seconds.
+    #[tokio::test]
+    async fn a_quiet_browser_channel_closes_with_its_outbound_connection() {
+        let dir = a_dir();
+        let daemon = a_daemon(dir.path()).await;
+        let ctx = daemon.agent_context();
+        let endpoint = an_endpoint(dir.path(), "door.sock");
+        let (ended, _how) = mpsc::unbounded_channel();
+        let door = tokio::spawn(a_watched_door(ctx.clone(), endpoint.clone(), ended));
+
+        let channel = "quiet".to_string();
+        let key = browser_channel::local_key("alice", Some(&channel));
+        let mut rx = a_client(&endpoint)
+            .await
+            .send_streaming(&UserRequest::BrowserOutbound { channel })
+            .await
+            .expect("sent");
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a first frame");
+        assert!(matches!(first, Some(UserResponse::Ok)), "{first:?}");
+        assert!(ctx.browser_channels.lock().await.contains_key(&key), "the channel is registered");
+
+        drop(rx);
+        let closed = std::time::Instant::now();
+        while ctx.browser_channels.lock().await.contains_key(&key) {
+            assert!(
+                closed.elapsed() < Duration::from_secs(5),
+                "the outbound connection closed, and the channel stayed registered"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         door.abort();
     }
