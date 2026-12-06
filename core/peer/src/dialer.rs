@@ -543,8 +543,8 @@ async fn relayed_dial(
 /// the direct path failed. Defined here, in `peer`, because it bridges two tier-03 providers (the `PeerChannel` trait from peer-storage and the
 /// `RelayedDial` transport from network) that may not depend on one another.
 ///
-/// The relayed channel is one handshake's channel (not multiplexed like QUIC), so its
-/// requests serialise on the connection's internal mutex; the blind relay only
+/// The relayed channel is one handshake's channel over one byte stream, as a direct QUIC
+/// channel is over its one stream, so its requests serialise on the connection's internal mutex; the blind relay only
 /// forwards sealed frames.
 struct RelayedPeerChannel {
     conn: Arc<RelayedDial>,

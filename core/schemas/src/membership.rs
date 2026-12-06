@@ -625,7 +625,7 @@ mod tests {
         assert!(sample(Role::OwnDevice, Some(Posture::Full)).in_paired_key_allowlist());
         assert!(
             !sample(Role::Contact, None).in_paired_key_allowlist(),
-            "a contact has their own door; the device allowlist is peer mTLS"
+            "a contact has their own door; the device allowlist gates the peer handshake"
         );
         assert!(!sample(Role::Relay, None).in_paired_key_allowlist());
         // device list = own-device only.

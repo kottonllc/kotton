@@ -30,7 +30,9 @@ pub(super) const MAX_MESSAGE_SIZE: u32 = 10 * 1024 * 1024;
 // QuicConnection
 // ---------------------------------------------------------------------------
 
-/// QUIC connection wrapper — supports multiple bidirectional streams per connection.
+/// A dialled QUIC connection as a [`Connection`]: each send opens a bidirectional stream of its
+/// own, and each receive waits for one the far side opens. [`super::beneath`] lets a listener
+/// take one bidirectional stream at a time, and a dialler none.
 pub(super) struct QuicConnection {
     connection: Arc<quinn::Connection>,
     peer_id: String,

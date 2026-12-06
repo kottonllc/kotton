@@ -488,7 +488,7 @@ mod enrollment_tests {
 
         assert!(
             !paired_keys.read().unwrap().contains(&VerifyingKey::from_bytes(&bob_key).unwrap()),
-            "a contact must not be in the device allowlist: it gates peer mTLS, and their \
+            "a contact must not be in the device allowlist: it gates the peer handshake, and their \
              messages arrive through their own per-pair door instead"
         );
         assert!(
