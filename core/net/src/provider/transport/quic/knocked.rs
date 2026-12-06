@@ -45,7 +45,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -269,27 +268,6 @@ pub async fn dial_knocked(
     super::introduced::dial_introduced(auth_key, target_pub, socket, IntroducedPeer { addr: front, token: knock }, within)
         .await
         .map(|(conn, _)| conn)
-}
-
-/// Send one request on `conn` and read its answer, in the peer framing every door
-/// serves: a four-byte big-endian length, then the bytes, each way.
-pub async fn request_once(conn: &quinn::Connection, body: &[u8]) -> TransportResult<Vec<u8>> {
-    let io = |e: &dyn fmt::Display| TransportError::ConnectionFailed(e.to_string());
-    let len = u32::try_from(body.len()).map_err(|e| io(&e))?;
-    if len > super::connection::MAX_MESSAGE_SIZE {
-        return Err(TransportError::ConnectionFailed("request too large".into()));
-    }
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| io(&e))?;
-    send.write_u32(len).await.map_err(|e| io(&e))?;
-    send.write_all(body).await.map_err(|e| io(&e))?;
-    send.finish().map_err(|e| io(&e))?;
-    let n = recv.read_u32().await.map_err(|e| io(&e))?;
-    if n > super::connection::MAX_MESSAGE_SIZE {
-        return Err(TransportError::ConnectionFailed("answer too large".into()));
-    }
-    let mut answer = vec![0u8; n as usize];
-    recv.read_exact(&mut answer).await.map_err(|e| io(&e))?;
-    Ok(answer)
 }
 
 #[cfg(test)]

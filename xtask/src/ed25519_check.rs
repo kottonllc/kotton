@@ -3,10 +3,9 @@
 //! is called in one file in the tree, the relay's workspace included: `kotton-ed25519`'s, whose
 //! `VerifyingKey::verify` every other check goes through.
 //!
-//! The handshake signature on a peer connection (`core/net`'s TLS verifiers) and the signature
-//! the threshold-signing provider's `aggregate` returns are checked through the same type. The
-//! threshold library (`frost-ed25519`, over `frost-core`) is a dependency of `kotton-crypto`
-//! alone, whose provider (`core/crypto/src/provider/frost.rs`) hands every group key and
+//! The signature the threshold-signing provider's `aggregate` returns is checked through the
+//! same type. The threshold library (`frost-ed25519`, over `frost-core`) is a dependency of
+//! `kotton-crypto` alone, whose provider (`core/crypto/src/provider/frost.rs`) hands every group key and
 //! signature to that type, and the library's own signature checks are refused like the
 //! unstrict one. The threshold library is `frost-core` and every package the lockfiles record
 //! as depending on it, directly or through another such package, `kotton-crypto` alone left

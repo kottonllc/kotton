@@ -8,11 +8,11 @@
 //!
 //! # Crate layout
 //!
-//! - [`channel`]  — [`PeerChannel`] trait + [`QuicPeerChannel`] implementation
+//! - [`channel`]  — [`PeerChannel`] trait + [`DirectChannel`] over the handshake's channel
 //! - [`storage`]  — [`KottonPeerObjectStorage`] top-level export
 
 pub mod channel;
 pub mod storage;
 
-pub use channel::{refused_at_handshake, refused_this_key, DirectChannel, PeerChannel, QuicPeerChannel, RefusedAtHandshake};
+pub use channel::{refused_this_key, DirectChannel, PeerChannel};
 pub use storage::KottonPeerObjectStorage;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a node does with a device its handshake admitted on proof.
 //!
-//! Admission is *decided* in the TLS handshake, by `PairedDeviceVerifier`, against
-//! the identity tips and recovery authorities this node holds. It is *written down*
-//! here, on the first request that device makes, because a verifier has no database
-//! and rule 4 says membership is the truth the allowlist projects from — never the
-//! other way round. The two meet in `Admission::admitted`, keyed by the TLS key the
+//! Admission is *decided* in the handshake, by the door's `Admits`, against the
+//! identity tips and recovery authorities this node holds. It is *written down*
+//! here, on the first request that device makes, because a door has no database
+//! and rule 4 says membership is the truth the live set projects from — never the
+//! other way round. The two meet in `Admission::admitted`, keyed by the key the
 //! handshake proved.
 
 use crate::DeviceRuntime;
@@ -250,10 +250,7 @@ pub const NOT_PAIRED_WITH: &str = "is not paired with user";
 /// that claim to a user, and is asked about no key, since it has none, so no
 /// key check — paired, operator or proof — can give it another standing. A key
 /// is the raw key behind its `did:key`; one whose DID does not parse is a
-/// stranger, never an error. (The QUIC path still names a claimant by its
-/// certificate's key, and its claim is read from the admission table under that
-/// key, until step 12 of #496.) A proof-admitted
-/// peer is persisted here, on its first request, so it is an ordinary paired
+/// stranger, never an error. A proof-admitted peer is persisted here, on its first request, so it is an ordinary paired
 /// device from then on; a claim is not persisted, because a claim proves less.
 ///
 /// `user_id` is the pool the request is addressed to, and `None` for a request
@@ -323,7 +320,6 @@ pub async fn peer_standing_in(
                 }
             }
         }
-        Some(Admitted::ByClaim { aid }) => Ok(PeerStanding::Claim { aid }),
         None => Ok(PeerStanding::Stranger),
     }
 }

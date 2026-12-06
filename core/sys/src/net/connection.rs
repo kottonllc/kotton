@@ -67,8 +67,8 @@ pub trait Connection: Send + Sync {
     /// Server-side request-response: accept one inbound bidi-stream, read the
     /// request bytes, invoke `handler`, and write the response bytes.
     ///
-    /// The framing is 4-byte-BE length prefix + payload — the same as
-    /// `QuicPeerChannel::request()` on the client side.
+    /// The framing is 4-byte-BE length prefix + payload, as the dialling
+    /// side writes it.
     ///
     /// Returns `Ok(true)` on success, `Ok(false)` when the peer has closed the
     /// connection cleanly (no more streams to accept), `Err(_)` on framing or

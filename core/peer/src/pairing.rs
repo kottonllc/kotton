@@ -70,7 +70,6 @@ use kotton_wire::peer::{
     DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
 };
 use rand::RngCore;
-use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -112,8 +111,7 @@ pub fn parse_connection_code(code: &str) -> Result<([u8; 16], SocketAddr)> {
 }
 
 /// Raw wire bytes for an address — `[ip octets][2-byte big-endian port]`, so 6 bytes
-/// for IPv4 and 18 for IPv6. One address encoding, shared by the hex pairing code and
-/// the base32 connection code.
+/// for IPv4 and 18 for IPv6, as the base32 connection code carries it.
 fn addr_to_bytes(addr: SocketAddr) -> Vec<u8> {
     let mut buf = match addr {
         SocketAddr::V4(a) => a.ip().octets().to_vec(),
@@ -2221,14 +2219,6 @@ where
     Ok((joined?, channel))
 }
 
-/// Extract the remote device's Ed25519 public key from a QUIC connection's
-/// peer TLS certificate chain.
-pub fn extract_peer_pubkey_from_conn(connection: &quinn::Connection) -> Option<[u8; 32]> {
-    let identity = connection.peer_identity()?;
-    let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    let first = certs.first()?;
-    kotton_net::extract_ed25519_pubkey_from_cert(first).map(|key| *key.as_bytes())
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3224,7 +3214,7 @@ mod tests {
             let certs = connection
                 .peer_identity()
                 .expect("a certificate")
-                .downcast::<Vec<CertificateDer<'static>>>()
+                .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
                 .expect("a chain");
             assert_eq!(certs.len(), 1, "one certificate");
             let cert = certs[0].to_vec();

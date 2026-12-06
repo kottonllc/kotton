@@ -16,9 +16,9 @@
 //!
 //! 1. **The declarations** ([`DECLARATIONS`]): the field each holder of the live set keeps it
 //!    in is declared as `RwLock<HashSet<E>>` with `E` the key type, in every place the file
-//!    spells that name with that type, and at least once. The three holders are the device's
-//!    reachability state, which makes the set and hands it out, the TLS verifier, and the
-//!    door; every set a handshake reads is one of these fields, and every handle to it is
+//!    spells that name with that type, and at least once. The two holders are the device's
+//!    reachability state, which makes the set and hands it out, and the door, which reads it
+//!    at the handshake; every set a handshake reads is one of these fields, and every handle to it is
 //!    tied to their type by the compiler. A declaration that moved or was renamed is a
 //!    finding too, so the list says what the tree holds.
 //! 2. **No live set of byte arrays**: no `RwLock<HashSet<[u8; N]>>` is declared anywhere
@@ -42,8 +42,6 @@ use crate::user_database_check::{rel, walk};
 pub(crate) const DECLARATIONS: &[(&str, &str)] = &[
     // Where the set is made and every handle to it handed out.
     ("core/peer/src/reachability.rs", "paired_keys"),
-    // What the TLS verifier reads at every handshake.
-    ("core/net/src/provider/transport/quic/tls.rs", "allowed_keys"),
     // What a door reads at every connection.
     ("core/net/src/provider/transport/admits.rs", "keys"),
 ];

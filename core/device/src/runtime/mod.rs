@@ -217,7 +217,7 @@ pub fn make_device_signing_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Re
 /// Stored as a lowercase-hex 32-byte Ed25519 seed under
 /// `kdf_labels::device_operational_key`. This makes the device's operational
 /// identity stable across restarts (a per-process random key would break the
-/// mTLS allowlist and every paired node's record of it on every restart).
+/// allowlist and every paired node's record of it on every restart).
 ///
 /// A key is made only when the store answered that it holds none. One it could
 /// not read, or one that does not decode, stops the start
@@ -575,7 +575,7 @@ impl DeviceRuntime {
     /// Bytes of the device's ephemeral Ed25519 verifying key.
     ///
     /// This is the public key the remote peer must store in `PairedNode.public_key`
-    /// so that our mTLS TLS certificate can be verified during QUIC handshakes.
+    /// so that it admits this device at the handshake.
     pub fn device_signing_pubkey_bytes(&self) -> [u8; 32] {
         self.device_signing_key.verifying_key().to_bytes()
     }

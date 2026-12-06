@@ -9,25 +9,8 @@ use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::SigningKey;
 use kotton_sys::net::Discovery;
-use kotton_net::Ed25519DeviceCert;
 use kotton_schemas::AppManifest;
 use rand::rngs::OsRng;
-
-// ---------------------------------------------------------------------------
-// Task 1 — Ed25519DeviceCert pubkey invariant
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cert_pubkey_matches_signing_key() {
-    let key = SigningKey::generate(&mut OsRng);
-    let cert =
-        Ed25519DeviceCert::from_signing_key(&key).expect("Ed25519DeviceCert::from_signing_key");
-    assert_eq!(
-        cert.public_key_bytes,
-        key.verifying_key().to_bytes(),
-        "cert.public_key_bytes must equal key.verifying_key().to_bytes()"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // The peer listener's QUIC path: the handshake on one stream, beneath it TLS

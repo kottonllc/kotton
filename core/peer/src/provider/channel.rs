@@ -2,12 +2,10 @@
 //! Peer communication channel abstraction.
 //!
 //! [`PeerChannel`] is the single I/O primitive used by [`KottonPeerObjectStorage`].
-//! [`QuicPeerChannel`] wraps a live `quinn::Connection` — one bi-directional QUIC
-//! stream is opened per request, matching the same 4-byte-BE-length-prefix framing
-//! used by the local IPC channel (see `crates/03_providers/ipc/src/client.rs`).
+//! [`DirectChannel`] carries it on the handshake's channel over a QUIC connection's one
+//! stream; [`RedialingChannel`] holds a link that outlives the connection under it.
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---------------------------------------------------------------------------
 // PeerChannel trait
@@ -36,62 +34,17 @@ pub trait PeerChannel: Send + Sync {
     fn is_closed(&self) -> bool {
         false
     }
-
-    /// The peer's refusal of this side's key at the handshake, when that is
-    /// how this link ended ([`RefusedAtHandshake`]). `None` for a link that is
-    /// alive, or that ended any other way.
-    fn refused(&self) -> Option<RefusedAtHandshake> {
-        None
-    }
-}
-
-/// **The peer refused this side's key at the handshake.** The pinned peer
-/// closed the connection with a TLS alert after this side's certificate
-/// reached it — the one way a peer says *your key is not one I admit*, since
-/// a key it does not admit never gets past the handshake to be answered a
-/// request. The close arrives under the handshake's keys, which only the peer
-/// that proved its pinned key holds, so a relay or a forwarder between the two
-/// cannot send it; a connection dropped, reset or timed out is never one.
-///
-/// A request on a link that ended this way fails with this as its error,
-/// found with [`refused_at_handshake`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the peer refused this key at the handshake (TLS alert {alert})")]
-pub struct RefusedAtHandshake {
-    /// The TLS alert the peer closed with.
-    pub alert: u8,
-}
-
-/// The peer's refusal of this side's key at the handshake, if `error` is one —
-/// a request's error, wherever in its chain the refusal was set.
-pub fn refused_at_handshake(error: &anyhow::Error) -> Option<RefusedAtHandshake> {
-    error.chain().find_map(|e| e.downcast_ref::<RefusedAtHandshake>().copied())
 }
 
 /// Whether `error`, wherever in its chain, is the peer's own word that this side's key is not
-/// admitted there as things stand: on the handshake's path, its ask for events when the dial
-/// had none to offer ([`kotton_sys::net::TransportError::NotAdmitted`]); on a path whose TLS
-/// still carries identity, its alert ([`RefusedAtHandshake`]). Each is said under keys only
-/// the peer holds, so nothing between the two can say it. A close with no ask before it, or
-/// after an offer was made, is neither.
+/// admitted there as things stand: its ask for events when the dial had none to offer
+/// ([`kotton_sys::net::TransportError::NotAdmitted`]). It is said under the handshake's keys,
+/// which only the peer holds, so nothing between the two can say it. A close with no ask
+/// before it, or after an offer was made, is not one.
 pub fn refused_this_key(error: &anyhow::Error) -> bool {
     error.chain().any(|e| {
         matches!(e.downcast_ref::<kotton_sys::net::TransportError>(), Some(kotton_sys::net::TransportError::NotAdmitted))
-            || e.downcast_ref::<RefusedAtHandshake>().is_some()
     })
-}
-
-/// The refusal a QUIC connection's close is, if it is one: the peer closed it
-/// with a crypto error, which carries a TLS alert (RFC 9001 §4.8). A close by
-/// this side, an application's close, a reset or a timeout is not.
-fn refusal_of(reason: &quinn::ConnectionError) -> Option<RefusedAtHandshake> {
-    match reason {
-        quinn::ConnectionError::ConnectionClosed(close) => {
-            let code = u64::from(close.error_code);
-            (0x100..=0x1ff).contains(&code).then_some(RefusedAtHandshake { alert: (code & 0xff) as u8 })
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,17 +84,15 @@ pub type Redial = Box<
 /// is not sent again: it fails to its caller, and whether it took effect at the peer is not
 /// known.
 ///
-/// **A new dial is a new handshake.** It runs the whole mTLS exchange against
-/// the peer's pinned key, and the peer checks this device against its allowlist
-/// as it stands *now*: a device unpaired or a tenant dropped since the first
-/// dial is refused at the handshake, exactly as a first dial would be. That
-/// holds **by construction**, and it is load-bearing: every rung of the dial
-/// builds a fresh client config (and the relay rung a fresh client), so there is
-/// no TLS session ticket to resume — and a resumed TLS 1.3 session would not
-/// run the peer's client-certificate check again. A redial that reused a config
-/// would carry a stale admission. `a_device_unpaired_since_the_first_dial_is_refused_on_the_redial`
-/// shows the peer re-asks its allowlist on a fresh handshake; that `open_channel`
-/// never reuses a config is the by-construction half, and no test holds it.
+/// **A new dial is a new handshake.** It runs the whole handshake against the
+/// peer's pinned key, and the peer checks this device against its allowlist as
+/// it stands *now*: a device unpaired or a tenant dropped since the first dial
+/// is asked for its events and, with none offered, refused, exactly as a first
+/// dial would be. Nothing of the first handshake is resumed — the transport
+/// beneath carries no identity and no session ticket stands for an admission —
+/// so a redial cannot carry a stale one.
+/// `a_device_unpaired_since_the_first_dial_is_refused_on_the_redial` shows the
+/// peer re-asks its allowlist on a fresh handshake.
 pub struct RedialingChannel {
     link: tokio::sync::Mutex<std::sync::Arc<dyn PeerChannel>>,
     redial: Redial,
@@ -206,103 +157,6 @@ impl PeerChannel for DirectChannel {
 
     fn is_closed(&self) -> bool {
         self.conn.is_closed()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// QuicPeerChannel
-// ---------------------------------------------------------------------------
-
-/// A [`PeerChannel`] backed by a live `quinn::Connection`.
-///
-/// Each [`request`] call opens a single bidirectional QUIC stream, writes the
-/// request (4-byte BE length prefix + payload) on the send half, reads the
-/// response (4-byte BE length prefix + payload) from the recv half, then closes
-/// the send half. The quinn connection is kept alive across multiple calls.
-///
-/// Concurrency: all operations are safe to call concurrently — quinn multiplexes
-/// streams over the same connection in parallel.
-#[derive(Clone)]
-pub struct QuicPeerChannel {
-    conn: std::sync::Arc<quinn::Connection>,
-}
-
-impl QuicPeerChannel {
-    /// Wrap an established [`quinn::Connection`].
-    pub fn new(conn: quinn::Connection) -> Self {
-        Self {
-            conn: std::sync::Arc::new(conn),
-        }
-    }
-
-    /// The maximum response size the channel will read (10 MB).
-    ///
-    /// Responses larger than this are rejected to prevent memory exhaustion by
-    /// a misbehaving peer.
-    pub const MAX_RESPONSE_BYTES: u32 = 10 * 1024 * 1024;
-}
-
-#[async_trait]
-impl PeerChannel for QuicPeerChannel {
-    /// One exchange ([`Self::exchange`]); when it fails because the peer
-    /// refused this key at the handshake, that refusal is its error.
-    async fn request(&self, req_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.exchange(req_bytes).await.map_err(|e| match self.refused() {
-            Some(refused) => anyhow::Error::new(refused).context(format!("{e:#}")),
-            None => e,
-        })
-    }
-
-    fn is_closed(&self) -> bool {
-        self.conn.close_reason().is_some()
-    }
-
-    fn refused(&self) -> Option<RefusedAtHandshake> {
-        self.conn.close_reason().as_ref().and_then(refusal_of)
-    }
-}
-
-impl QuicPeerChannel {
-    /// Open a stream, write the framed request, and read the framed answer.
-    async fn exchange(&self, req_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        // Open a bidirectional stream for this single request/response exchange.
-        let (mut send, mut recv) = self
-            .conn
-            .open_bi()
-            .await
-            .map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
-
-        // Write 4-byte BE length + payload
-        let len = req_bytes.len() as u32;
-        send.write_u32(len)
-            .await
-            .map_err(|e| anyhow::anyhow!("write length failed: {e}"))?;
-        send.write_all(req_bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("write payload failed: {e}"))?;
-        send.finish()
-            .map_err(|e| anyhow::anyhow!("finish send failed: {e}"))?;
-
-        // Read 4-byte BE length + response payload
-        let resp_len = recv
-            .read_u32()
-            .await
-            .map_err(|e| anyhow::anyhow!("read response length failed: {e}"))?;
-
-        if resp_len > Self::MAX_RESPONSE_BYTES {
-            anyhow::bail!(
-                "peer response too large: {} bytes (max {})",
-                resp_len,
-                Self::MAX_RESPONSE_BYTES
-            );
-        }
-
-        let mut buf = vec![0u8; resp_len as usize];
-        recv.read_exact(&mut buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("read response payload failed: {e}"))?;
-
-        Ok(buf)
     }
 }
 

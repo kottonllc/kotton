@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! QUIC connection and listener wrappers.
 //!
-//! `QuicConnection` implements the `Connection` trait over a `quinn::Connection`.
-//! `QuicListenerImpl` implements the `Listener` trait over a `quinn::Endpoint`; the local doors
-//! listen with it.
+//! `QuicConnection` implements the `Connection` trait over a `quinn::Connection`, for
+//! [`super::QuicTransport`]'s client.
 //!
-//! The peer listener and the direct dial to one ([`QuicDoorListener`], [`dial`]) carry the
-//! handshake on one stream instead; what holds of that path is said below, beside them.
+//! Every door and every dial to one ([`QuicDoorListener`], [`dial`], [`dial_on`]) carry the
+//! handshake on one stream; what holds of that path is said below, beside them.
 
 use async_trait::async_trait;
 use kotton_sys::net::{
-    Address, AddressType, Connection, ConnectionError, ConnectionQuality, ConnectionResult,
-    Listener, RequestHandler, TransportError, TransportResult,
+    AddressType, Connection, ConnectionError, ConnectionQuality, ConnectionResult, RequestHandler,
+    TransportError,
 };
-use kotton_crypto::DidKeyMethod;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
-use rustls::pki_types::CertificateDer;
 use crate::transport::admits::Peer;
 use crate::transport::relayed::{CircuitOffer, DialEnded, Door, Openings, Place, RelayedConnection, ADMIT_WAIT};
 use kotton_handshake::FIRST_FRAME_WAIT;
@@ -133,7 +130,7 @@ impl Connection for QuicConnection {
     }
 
     async fn close(&self) -> ConnectionResult<()> {
-        self.connection.close(0u32.into(), b"connection closed");
+        self.connection.close(0u32.into(), b"");
         Ok(())
     }
 
@@ -159,7 +156,7 @@ impl Connection for QuicConnection {
             Err(_) => return Ok(false),
         };
 
-        // Read 4-byte BE length + payload (mirrors QuicPeerChannel::request).
+        // Read 4-byte BE length + payload.
         let len = recv
             .read_u32()
             .await
@@ -192,58 +189,6 @@ impl Connection for QuicConnection {
             .map_err(|e| ConnectionError::Io(std::io::Error::other(e)))?;
 
         Ok(true)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// QuicListenerImpl
-// ---------------------------------------------------------------------------
-
-/// QUIC listener wrapper — accepts incoming connections from a bound endpoint.
-pub(super) struct QuicListenerImpl {
-    pub(super) endpoint: Endpoint,
-    pub(super) local_addr: Address,
-}
-
-#[async_trait]
-impl Listener for QuicListenerImpl {
-    async fn accept(&self) -> TransportResult<Box<dyn Connection>> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or(TransportError::ListenerClosed)?;
-
-        let connection = incoming
-            .await
-            .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-
-        let remote_addr = connection.remote_address();
-
-        // Try to derive the peer's did:key DID from their TLS certificate.
-        // Falls back to the remote socket address string if the cert is absent
-        // or not an Ed25519 certificate (e.g. non-peer QUIC connections).
-        let peer_id = connection
-            .peer_identity()
-            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .and_then(|certs| certs.into_iter().next())
-            .and_then(|cert| super::tls::extract_ed25519_pubkey_from_cert(&cert))
-            .map(|pubkey| DidKeyMethod::from_public_key(&pubkey).to_string())
-            .unwrap_or_else(|| remote_addr.to_string());
-
-        let quic_conn = QuicConnection::new(connection, peer_id);
-
-        Ok(Box::new(quic_conn))
-    }
-
-    fn local_addr(&self) -> &Address {
-        &self.local_addr
-    }
-
-    async fn close(&self) -> TransportResult<()> {
-        self.endpoint.close(0u32.into(), b"listener closed");
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        Ok(())
     }
 }
 

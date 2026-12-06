@@ -30,8 +30,7 @@ use kotton_crypto::ed25519::VerifyingKey;
 /// It is what a peer transport hands the handler for every request on the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Peer {
-    /// A key the connection admitted, as the transport names it: its `did:key`. (A QUIC
-    /// connection that proved no key names its socket address here, and stands as a stranger.)
+    /// A key the connection admitted, as the transport names it: its `did:key`.
     Key(String),
     /// A device admitted on a recovery claim for the identity `aid`: it has proved that it holds
     /// a recovery authority `aid` committed, and nothing else about it is known.
@@ -186,12 +185,14 @@ impl Admits for HeldKeys {
     }
 }
 
-/// How a device that was not on the allowlist got in — recorded by the verifier at the
+/// How a device that was not in the live set got in — recorded by the door at the
 /// handshake, read by the request handler, which is the side that can persist it.
 ///
-/// The handshake is where admission is *decided* (`RFC-0081`: the trust boundary does not
-/// move); the handler is where it is *written down*, because a verifier has no database.
-/// This map is the one place the two meet, keyed by the TLS key the handshake proved.
+/// The handshake is where admission is *decided* (the trust boundary does not
+/// move); the handler is where it is *written down*, because a door has no database.
+/// This map is the one place the two meet, keyed by the key the handshake proved. A
+/// claimant is not here: it is named by no key, and its standing travels with its
+/// connection ([`Peer::Claim`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admitted {
     /// The events offered continued the tip this node held and named the device key.
@@ -200,17 +201,14 @@ pub enum Admitted {
         aid: String,
         events: Vec<kotton_wire::kel::KelEvent>,
     },
-    /// The device proved a recovery authority of `aid`. It may fetch that identity's
-    /// public chain and phrase-sealed recovery copy, and nothing else.
-    ByClaim { aid: String },
 }
 
 /// Everything a node knows that lets it admit a device it was never told about.
 ///
-/// Three live maps behind one handle, shared between the listener's verifier and the
-/// daemon that keeps them current: the identity tips (`RFC-0081`'s tip model), the
-/// recovery authorities each hosted chain has committed, and the admissions the
-/// verifier has granted and the handler has not yet persisted. Cloning shares.
+/// Three live maps behind one handle, shared between the doors and the daemon that keeps
+/// them current: the identity tips (one event per identity), the recovery authorities each
+/// hosted chain has committed, and the admissions a door has granted and the handler has
+/// not yet persisted. Cloning shares.
 #[derive(Debug, Clone, Default)]
 pub struct Admission {
     /// AID → the latest key event this node holds for that identity.
@@ -221,7 +219,7 @@ pub struct Admission {
     /// `committed_set` is what reads one. Written by [`Self::learn_chain`] and
     /// [`Self::forget`] alone, and read through [`Self::authority`].
     pub(crate) authorities: Arc<RwLock<std::collections::HashMap<[u8; 32], String>>>,
-    /// Device TLS key → how it was admitted, pending persistence.
+    /// Device key → how it was admitted, pending persistence.
     pub admitted: Arc<RwLock<std::collections::HashMap<[u8; 32], Admitted>>>,
 }
 
@@ -263,7 +261,7 @@ impl Admission {
         self.tips.write().unwrap().remove(aid);
         self.authorities.write().unwrap().retain(|_, owner| owner != aid);
         self.admitted.write().unwrap().retain(|_, how| match how {
-            Admitted::ByProof { aid: a, .. } | Admitted::ByClaim { aid: a } => a != aid,
+            Admitted::ByProof { aid: a, .. } => a != aid,
         });
     }
 
@@ -273,7 +271,7 @@ impl Admission {
         self.authorities.read().unwrap().get(reserve_pub).cloned()
     }
 
-    /// Take the pending admission for `device_pub`, if the verifier granted one.
+    /// Take the pending admission for `device_pub`, if a door granted one.
     pub fn take_admitted(&self, device_pub: &[u8; 32]) -> Option<Admitted> {
         self.admitted.write().unwrap().remove(device_pub)
     }
@@ -343,7 +341,7 @@ pub(crate) fn a_hosted_chain_of_every_kind(seed: &[u8; 32]) -> Vec<kotton_wire::
 /// AID → the latest key event this node holds for that identity.
 ///
 /// A **tip**, not a log: `validate` reads only the immediately preceding event, so a verifier
-/// kept current needs one event per identity and nothing before it (`RFC-0081`).
+/// kept current needs one event per identity and nothing before it.
 pub type KnownTips = Arc<RwLock<std::collections::HashMap<String, kotton_wire::kel::KelEvent>>>;
 
 #[cfg(test)]

@@ -230,11 +230,7 @@ async fn a_hello_holds_no_server_name_and_no_protocol_name() {
         })
     })
     .await;
-    let transports: [(&str, QuicTransport); 3] = [
-        ("new", QuicTransport::new().unwrap()),
-        ("new_peer", QuicTransport::new_peer(&key(3), held(&[&key(4)])).unwrap()),
-        ("new_bootstrap", QuicTransport::new_bootstrap(&key(5)).unwrap()),
-    ];
+    let transports: [(&str, QuicTransport); 1] = [("new", QuicTransport::new().unwrap())];
     let mut read = vec![("the direct dial", direct)];
     for (name, config) in every_dial_config() {
         read.push((name, hello_of(raw_dial(config)).await));

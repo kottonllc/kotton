@@ -17,9 +17,8 @@ no rung that publishes an address or looks one up.
   `UserRequest` and sends it to the peer; the peer's daemon handles it and
   returns a `UserResponse`. The wire format is identical to the local IPC
   channel so the same daemon dispatch code handles both paths.
-- `QuicPeerChannel` — the QUIC connection wrapper that implements `PeerChannel`.
-  A new QUIC stream is opened per request; no persistent stream is held between
-  calls.
+- `DirectChannel` — implements `PeerChannel` on the handshake's channel over a
+  QUIC connection's one stream; one request crosses at a time.
 - `PeerChannel` — the transport abstraction trait (allows test doubles).
 
 **Relationship to `kotton-store`:**
