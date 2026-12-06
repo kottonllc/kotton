@@ -1148,8 +1148,8 @@ impl OccupantHost for DaemonOccupantHost<'_> {
 
         // The same call the `NodeRevoke` IPC arm makes, as a remote asker's,
         // so the surface and the CLI cannot drift about what revoking means: the
-        // membership record goes and the live TLS allowlist entry goes with it.
-        // The membership record goes, the live TLS allowlist entry with it, and
+        // membership record goes and the live allowlist entry goes with it.
+        // The membership record goes, the live allowlist entry with it, and
         // the person's drives are told to admit the device no longer.
         // The answer is read, not discarded: a revoke a drive did not take, or
         // one refused on a device without the identity, is an error to the

@@ -587,7 +587,7 @@ impl KottonClient {
 
     /// Add a peer node by explicit DID, public key (hex), and address.
     ///
-    /// Inserts the peer directly into the `paired_nodes` table and live mTLS
+    /// Inserts the peer directly into the `paired_nodes` table and the live
     /// allowlist without running the pairing ceremony.  Used by the demo recipe
     /// and integration tests that exchange identity out-of-band.
     ///
@@ -637,7 +637,7 @@ impl KottonClient {
     /// Return this daemon's stable device DID and ephemeral signing public key (hex).
     ///
     /// The `signing_pubkey_hex` value is what a remote peer must pass to `peer_add`
-    /// to allow mTLS connections from this node.
+    /// so that the handshake admits this node.
     pub async fn get_node_identity(&mut self) -> io::Result<(String, String)> {
         match self.client.send(&UserRequest::GetNodeIdentity).await? {
             UserResponse::NodeIdentity {

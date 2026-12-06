@@ -68,7 +68,7 @@ pub fn json_err(e: serde_json::Error) -> io::Error {
 /// where the person already has a row for the key, that row is rewritten with
 /// this label and address under its DID as stored, and no second row is added.
 /// The key is inserted into both the `paired_nodes` DB table and the live
-/// `paired_keys` mTLS allowlist, so the peer can connect immediately.
+/// `paired_keys` allowlist, so the peer's next handshake is admitted.
 ///
 /// **It records a row, never a drive.** An address and a key say nothing of
 /// what a node keeps, so a node added here is no drive until something that
@@ -123,7 +123,7 @@ pub async fn peer_add(
     // 30A). A posture an earlier pairing projected is kept.
     let node = super::db::insert_paired_node(db, &id, &user_id, &key, &addresses_json, now, None).await?;
 
-    // Update live mTLS allowlist.
+    // Update the live allowlist.
     paired_keys.write().unwrap().insert(key);
     Ok(UserResponse::NodePaired { node })
 }
@@ -1277,7 +1277,7 @@ pub async fn record_own_device_member(
     })
 }
 
-/// Project the user's membership set into the live mTLS allowlist
+/// Project the user's membership set into the live allowlist
 /// (`paired_keys`) and the `paired_nodes` cache — **additively**.
 ///
 /// Membership is the source of truth; the paired-key allowlist and `paired_nodes`
@@ -1325,9 +1325,9 @@ pub async fn project_membership_into_allowlist(
     //
     // Not `filter(|m| m.in_paired_key_allowlist())`: that predicate means
     // own-device — a contact has their own door, and the device allowlist gates
-    // peer mTLS — so filtering the loop by it would keep contacts out of the
-    // repair below. The filter belongs on the allowlist insert, which is the one
-    // thing it is about.
+    // the peer handshake — so filtering the loop by it would keep contacts out of
+    // the repair below. The filter belongs on the allowlist insert, which is the
+    // one thing it is about.
     for m in members {
         // A member is recorded here as a key or not at all: for bytes the Ed25519
         // rule refuses, nothing is written below — no allowlist entry, no
@@ -1407,7 +1407,7 @@ pub async fn project_membership_into_allowlist(
 /// contributing daemon runs. Each loaded user contributes their own
 /// `paired_nodes` keys plus whatever their membership set projects; a user who is
 /// not loaded contributes nothing, so a peer paired only with a locked user fails
-/// the TLS handshake exactly as a never-paired device does.
+/// the handshake exactly as a never-paired device does.
 ///
 /// **Why this may clear and rebuild when `project_membership_into_allowlist` may
 /// not.** That function's no-removal rule guards the completeness hazard:
@@ -1471,7 +1471,7 @@ pub async fn reproject_allowlist(
     }
 }
 
-/// Project a freshly-enrolled own-device node into the user's live mTLS allowlist
+/// Project a freshly-enrolled own-device node into the user's live allowlist
 /// (additive) so the two devices can reach each other.
 ///
 /// It does **not** register a data-sync rule. Enrollment is not "copy everything

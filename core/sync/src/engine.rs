@@ -281,9 +281,10 @@ pub struct SyncEngine {
     running: Arc<Mutex<HashSet<SyncTarget>>>,
     /// Wakes the background loop (from non-async contexts such as the VFS watcher).
     notify: Arc<Notify>,
-    /// Live mTLS allowlist — reprojected from membership after each sync pass, so a
-    /// member admitted on another of the user's nodes (pulled in by the pass) is
-    /// admitted here without a restart (RFC-0024 computed view).
+    /// Live allowlist, read at every handshake — reprojected from membership
+    /// after each sync pass, so a member admitted on another of the user's nodes
+    /// (pulled in by the pass) is admitted here without a restart (RFC-0024
+    /// computed view).
     paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     /// When each user's mount was last maintained (monotonic, for the due test).
     last_maintenance: Arc<Mutex<HashMap<String, Instant>>>,

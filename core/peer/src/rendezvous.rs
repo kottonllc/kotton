@@ -156,9 +156,9 @@ pub fn dm_delivery_attempts(
 }
 
 /// One try at handing a message over: the sender's own handle for the pair and
-/// epoch, which labels the dial *and* is the certificate inside the circuit,
-/// and the recipient's handle, which the dial names and the circuit's far end
-/// must prove. Nothing durable travels on either side.
+/// epoch, which labels the dial *and* is the key its handshake proves inside
+/// the circuit, and the recipient's handle, which the dial names and the
+/// circuit's far end must prove. Nothing durable travels on either side.
 pub struct DeliveryAttempt {
     /// The hour both handles are for — which a knock on the local network is
     /// bound to as well.

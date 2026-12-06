@@ -454,8 +454,8 @@ pub mod kdf_labels {
     }
 
     /// OS keychain entry name for this **device's** operational signing key
-    /// (lowercase-hex 32-byte Ed25519 seed) — the key that authenticates the
-    /// device's operational peer connections (mTLS) and dialing.
+    /// (lowercase-hex 32-byte Ed25519 seed) — the key the device's handshake
+    /// answers under and proves, on its peer connections and its dials.
     ///
     /// Device-level (not per-user): one persistent operational identity per
     /// machine, loaded at daemon startup. Replaces the former per-process

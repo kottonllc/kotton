@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 pub mod devices;
 
 /// Resolves a `did:kel` AID to its current authoritative key by replaying its KEL
-/// (RFC-0038 Phase 3). The verification surfaces (grant checks, mTLS, peer auth)
+/// (RFC-0038 Phase 3). The verification surfaces (grant checks, peer auth)
 /// dispatch a `did:kel` issuer through this instead of decoding a `did:key`. For
 /// **own** identity the KEL is local (see `kotton_identity::kel_store`); other
 /// issuers' KELs arrive via the identity-core packet (RFC-0034). Returns `None`
@@ -736,7 +736,7 @@ impl RecoveryArbiter for LocalArbiter {
 
 /// Replay a full KEL from inception and return the **current authoritative group
 /// key** — what "speaks for" the AID right now. This is the primitive the
-/// verification surfaces (grant checks, mTLS, peer/IPC auth) call instead of the
+/// verification surfaces (grant checks, peer/IPC auth) call instead of the
 /// one-line `did:key` decode (RFC-0038 Phase 3).
 ///
 /// Validates the inception and every transition. A recovery event advances the

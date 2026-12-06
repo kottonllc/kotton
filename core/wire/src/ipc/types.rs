@@ -716,7 +716,7 @@ pub struct TenantDeviceChange {
     pub act: TenantDeviceAct,
     /// The device's `did:key`, which names [`Self::public_key`].
     pub device_did: String,
-    /// The device's operational key, the one its TLS handshake presents.
+    /// The device's operational key, the one its handshake proves.
     pub public_key: [u8; 32],
     /// Unix milliseconds when the identity said it.
     pub said_at_ms: u64,

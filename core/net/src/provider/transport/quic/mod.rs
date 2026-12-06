@@ -100,7 +100,7 @@ impl Transport for QuicTransport {
             Ok(_) => TransportCapability::available()
                 .with_metadata("protocol", "QUIC")
                 .with_metadata("tls", "1.3 (mandatory)")
-                .with_metadata("streams", "multiplexed"),
+                .with_metadata("streams", "one per connection"),
             Err(e) => {
                 TransportCapability::unavailable(format!("Cannot bind UDP socket for QUIC: {}", e))
             }

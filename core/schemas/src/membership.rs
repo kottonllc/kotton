@@ -484,7 +484,7 @@ impl Member {
     }
 
     /// Whether this member belongs in the **paired-key allowlist** that gates
-    /// RFC-0004 peer mTLS: this device's fleet, and nobody else.
+    /// the RFC-0004 peer handshake: this device's fleet, and nobody else.
     ///
     /// A contact was here once, so that a message from them could reach a door.
     /// They have their own door now — a per-pair mailbox whose verifier admits
@@ -610,7 +610,7 @@ mod tests {
     /// updated for. A contact was in it so that a message from them could reach
     /// a door; they have their own door now — a per-pair mailbox whose verifier
     /// admits one key and whose vocabulary is one verb (`DEC-0055`) — and the
-    /// device allowlist gates RFC-0004 peer mTLS, which serves `ReadFile`,
+    /// device allowlist gates the RFC-0004 peer handshake, which serves `ReadFile`,
     /// `ReadSealed`, `ListSealed` and `RecoveryFetch`.
     /// Admitting a contact there to deliver a message hands them all of that and
     /// leaves a runtime check as the only thing in the way.

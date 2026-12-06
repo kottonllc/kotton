@@ -4,8 +4,8 @@
 //! Two separate `kuserd` processes, each with its own base directory and IPC
 //! socket, each with its own "alice" and a real vault enrolled as her drive;
 //! B attempts to pull, from a drive made to serve A's packs, over a real QUIC
-//! mTLS connection. A device syncs only with a drive, never with another
-//! device, so the two processes never dial each other.
+//! connection that the handshake answers. A device syncs only with a drive,
+//! never with another device, so the two processes never dial each other.
 //!
 //! **What this asserts changed with RFC-0041.** Each daemon runs its own
 //! `create_user("alice")`, so the two "alices" are unrelated identities with

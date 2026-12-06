@@ -28,7 +28,7 @@ pub struct PairedNode {
     /// `did:key` of the paired device.
     pub device_did: Did,
     /// Raw 32-byte Ed25519 public key — redundant with `device_did` but avoids
-    /// a DID parse on every mTLS allowlist lookup.
+    /// a DID parse on every allowlist lookup a handshake makes.
     #[cfg_attr(feature = "ts-types", ts(skip))]
     pub public_key: [u8; 32],
     /// Unix timestamp (seconds) when the pairing was completed.
