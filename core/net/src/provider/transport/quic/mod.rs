@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! QUIC transport implementation
 //!
-//! Implements the Transport trait for QUIC connections with mandatory TLS 1.3.
-//! QUIC provides:
-//! - Built-in TLS 1.3 (RFC 9000 mandated, not swappable)
-//! - 0-RTT and 1-RTT connection establishment
-//! - Multiple bidirectional streams per connection
+//! Implements the Transport trait for QUIC connections. QUIC provides:
+//! - TLS 1.3 beneath (RFC 9001), which here carries no identity ([`beneath`])
+//! - 1-RTT connection establishment, with no early data
+//! - One bidirectional stream per connection, as [`beneath`] sets it
 //! - Built-in congestion control
 //!
 //! # The doors and the dials

@@ -68,8 +68,8 @@ pub struct DeviceRuntime {
 
     /// The device's operational Ed25519 signing key.
     ///
-    /// Used to derive the TLS certificate for the QUIC peer-listener (and for
-    /// outbound dialing). Loaded from — or
+    /// The key this device's handshake answers under at the peer listener and
+    /// at its doors, and proves on every dial. Loaded from — or
     /// created and persisted to — the secrets store on startup
     /// ([`load_or_create_device_signing_key`]), so the operational identity is
     /// **stable across restarts**. Binding it to the user's root via a
@@ -596,8 +596,8 @@ impl DeviceRuntime {
     }
 
     /// The DID of the key this node presents: `did:key:` over the operational
-    /// signing key, the same string a peer derives from this node's TLS
-    /// certificate on connect. This is what `GetNodeIdentity` answers, what
+    /// signing key, the same string a peer derives from the key this node
+    /// proves in the handshake. This is what `GetNodeIdentity` answers, what
     /// the pairing ceremony records, and what a person writes down.
     pub fn operational_did(&self) -> String {
         kotton_crypto::DidKeyMethod::from_public_key(&self.operational_key()).to_string()

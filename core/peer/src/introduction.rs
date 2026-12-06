@@ -16,7 +16,8 @@
 //!   because the accept loop that serves what arrives is.
 //!
 //! What the relay sees: the `Introduce` request and its answer travel inside the
-//! end-to-end TLS the relay bridges and cannot open, on a circuit named by the
+//! handshake's sealed channel, end to end, which the relay carries and cannot open,
+//! on a circuit named by the
 //! pair's rotating handles. It learns that the circuit carried a few
 //! hundred bytes, which it knew about every circuit already, and no address.
 

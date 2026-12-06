@@ -6,8 +6,8 @@
 //! other its local address and a token over the sealed channel the relay carries
 //! but cannot read — and the pair then dials direct. The listener that dial lands
 //! on is on a network the person does not control, so what it must not do is
-//! parse a stranger's packet: QUIC's admission is the TLS handshake, and a
-//! handshake is a parse. [`IntroducedSocket`] sits under quinn and drops every
+//! parse a stranger's packet: QUIC parses a connection's first packets before any
+//! handshake answers, and that is a parse. [`IntroducedSocket`] sits under quinn and drops every
 //! datagram that is not **from the introduced address** and **prefixed with the
 //! token** before quinn sees a byte of it. A dropped datagram gets no reply,
 //! because nothing that could reply ever learned it arrived.

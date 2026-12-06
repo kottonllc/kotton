@@ -100,8 +100,8 @@ pub struct DmDoor {
 
 pub struct Reachability {
     /// The device's operational Ed25519 key. Its Montgomery form is the static a circuit's
-    /// handshake answers under, on a circuit and at the peer listener alike, and it
-    /// authenticates the local door's TLS.
+    /// handshake answers under, on a circuit, at the peer listener and at the door for
+    /// this person's own devices alike.
     signing_key: SigningKey,
 
     /// The live reachability config — the source of truth both the dial side and
@@ -135,7 +135,7 @@ pub struct Reachability {
     relay_wanted: std::sync::atomic::AtomicUsize,
 
     /// The live allowlist of paired device keys — raw Ed25519 public keys,
-    /// consulted at every handshake, the local door's TLS or a door's, so removing one
+    /// consulted at every handshake, at the peer listener or a door, so removing one
     /// revokes access without a restart.
     ///
     /// It lives here because it answers two questions that must not diverge: who
@@ -164,7 +164,7 @@ pub struct Reachability {
     /// tips it hosts, the recovery authorities they committed, and the verdicts
     /// the handshake has handed the request handler to persist.
     ///
-    /// One handle, shared with every verifier this reachability builds, for the
+    /// One handle, shared with every door this reachability builds, for the
     /// same reason `paired_keys` is: a copy would drift.
     admission: Admission,
 
@@ -619,7 +619,7 @@ impl Reachability {
             }
 
             // The mailboxes, on the same epochs and the same relays. Each is its
-            // own door: its own address, a verifier holding one key, and a
+            // own door: its own address, admitting one key, and a
             // handler that can serve one verb. Both ends of a
             // served circuit prove the pair's key for the epoch, never an
             // identity — so a vault handed the same keys answers identically,

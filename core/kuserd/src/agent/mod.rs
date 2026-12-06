@@ -93,8 +93,8 @@ struct ConnSessionData {
     /// checking whether `seed32` is present in the OS keychain.
     cek_available: bool,
     /// The connection's trust origin, bound here at `Authenticate` from the credential
-    /// kuserd issued, by way of `Principal::trust_origin` — a gateway or an mTLS
-    /// peer is `Remote`, a browser admitted by ceremony is `Paired`,
+    /// kuserd issued, by way of `Principal::trust_origin` — a gateway or a device the
+    /// handshake admitted is `Remote`, a browser admitted by ceremony is `Paired`,
     /// a direct local client is `Local`.
     /// The dispatch floor enforces `origin >= required_trust(req)`.
     origin: kotton_wire::ConnTrustOrigin,
@@ -354,11 +354,11 @@ pub struct DeviceDaemon {
     /// a compromised gateway inherits the principals currently connected rather
     /// than the whole account.
     principal_sessions: Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>>,
-    /// Live TLS allowlist â€” raw Ed25519 verifying-key bytes for every paired peer.
+    /// Live allowlist â€” raw Ed25519 verifying-key bytes for every paired peer.
     ///
     /// Seeded from `paired_nodes` at startup; updated in-place when a node is
     /// inserted (`insert_paired_node`) or revoked (`NodeRevoke`).  Passed to the
-    /// QUIC transport so the TLS handshake can check the peer's certificate.
+    /// doors, which read it at every handshake.
     paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     /// Parked SAS confirmations for the streamed pairing ceremony.
     ///
@@ -728,7 +728,7 @@ impl DeviceDaemon {
         // Any error loading keys is non-fatal: worst case is an empty allowlist
         // (no peers can connect until the daemon restarts with a fresh DB).
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set the reservations stand for, and a
+        // handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the
@@ -1052,7 +1052,7 @@ impl DeviceDaemon {
             ));
 
         // One allowlist, owned by the runtime's reachability handle: the set the
-        // TLS handshake admits from is the set the reservations stand for, and a
+        // handshake admits from is the set the reservations stand for, and a
         // second copy would drift the day one was updated and the other was not.
         //
         // Built per loaded user, never across all of them: the allowlist is the
@@ -1794,7 +1794,7 @@ impl DeviceDaemon {
     /// Raw bytes of the device's operational Ed25519 verifying key.
     ///
     /// The remote peer must store this value as `PairedNode.public_key` so that
-    /// the mTLS handshake can verify our TLS certificate. The key is persisted
+    /// it admits this device at the handshake. The key is persisted
     /// and stable across restarts (`load_or_create_device_signing_key` in
     /// `kotton_device`).
     pub fn device_signing_pubkey_bytes(&self) -> [u8; 32] {
@@ -1931,7 +1931,7 @@ impl DeviceDaemon {
         let id = uuid::Uuid::new_v4().to_string();
         let addresses_json = serde_json::to_string(&[addr]).map_err(io::Error::other)?;
         kotton_peer::daemon::db::insert_paired_node(&self.db, &id, user_id, &key, &addresses_json, now, None).await?;
-        // Update the live TLS allowlist so the peer can connect immediately.
+        // Update the live allowlist so the peer can connect immediately.
         self.paired_keys.write().unwrap().insert(key);
         // A new node may be a vault that should hold this user's doors;
         // the same wake the contact registry listens for.
@@ -2043,7 +2043,7 @@ impl DeviceDaemon {
 
     /// Start the QUIC peer listener on `port`.
     ///
-    /// The TLS allowlist is the runtime's own — `self.paired_keys` is a handle to
+    /// The allowlist is the runtime's own — `self.paired_keys` is a handle to
     /// the same set, seeded from the DB at startup and kept live as nodes are
     /// added and revoked.  Builds the peer door ([`Self::build_peer_handler`]) over the
     /// [`PeerContext`] (and, for a gateway's frames, the agent) and delegates to
@@ -2408,11 +2408,11 @@ impl kotton_peer::dialer::WhatKeyIs for MachineRows {
 }
 
 /// Serve one request a peer asks on its own standing, for `user_id`, from a key
-/// the TLS handshake verified and [`peer_ask`] found is not that person's
+/// the handshake proved and [`peer_ask`] found is not that person's
 /// gateway.
 ///
-/// `peer_did` is the connecting device's `did:key:…` string, extracted from its
-/// TLS certificate.  Before serving any request we verify that `peer_did` is
+/// `peer_did` is the connecting device's `did:key:…` string, of the key its
+/// handshake proved.  Before serving any request we verify that `peer_did` is
 /// either permanently paired with the `user_id` named in the request, or holds
 /// an active (non-revoked, non-expired) `EphemeralSession` scoped to that user.
 /// For ephemeral sessions, path-level grant enforcement is also applied.

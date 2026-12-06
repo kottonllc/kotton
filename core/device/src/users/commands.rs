@@ -972,7 +972,7 @@ pub async fn rotate_identity_via_mnemonic(
 ///
 /// Two callers, one rule. `rotate_identity_via_mnemonic` passes a random key;
 /// `recover` passes **this device's own** key, because a node admits a recovered
-/// device by comparing its TLS key to the chain's group key
+/// device by comparing the key its handshake proved to the chain's group key
 /// (`admits_device`) — the rotation is what turns the device into the identity's
 /// signer. Returns the event, which is what the recovering device then offers.
 pub async fn rotate_identity_to_key(

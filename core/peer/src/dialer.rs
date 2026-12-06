@@ -416,7 +416,8 @@ fn introduced_at(answer: &[u8]) -> anyhow::Result<std::net::SocketAddr> {
 /// Binds this end's socket first, on this device's own address on the local network
 /// ([`introduced_bind_ip`](crate::introduction::introduced_bind_ip)), because that
 /// address is what the far listener will hear and nothing else. The ask and its
-/// answer travel inside the TLS the relay bridges. The whole of it — ask, answer,
+/// answer travel inside the handshake's sealed channel, which the relay carries and
+/// cannot open. The whole of it — ask, answer,
 /// handshake — gets [`DIRECT_WITHIN`](crate::introduction::DIRECT_WITHIN); a pair
 /// on two networks never answers, and the relayed connection stands.
 async fn introduced(
@@ -446,8 +447,8 @@ async fn introduced(
     let attempt = async {
         let answer = relayed.request(&serde_json::to_vec(&ask)?).await?;
         let there = introduced_at(&answer)?;
-        // The introduced dial offers nothing: the far device already holds this key in
-        // its live set, and the relayed connection this rides on was admitted the same way.
+        // The introduced dial offers nothing: the far listener admits one key, the key of
+        // the relayed connection the introduction was asked over, which is this device's.
         let (conn, _) = dial_introduced(
             &rt.signing_key,
             peer_key,

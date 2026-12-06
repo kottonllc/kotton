@@ -75,7 +75,7 @@ struct Opening {
 }
 
 /// The door as a person's contacts reach it, while it is open: one socket that drops every datagram whose knock it does not hold, the pair door
-/// of each contact behind it — its one-key verifier and its one verb, as a relay
+/// of each contact behind it — admitting one key and serving one verb, as a relay
 /// serves it — and one beacon naming the socket by a nonce drawn when it opened.
 ///
 /// A contact is never checked here. Their knock reaches their pair's door and
