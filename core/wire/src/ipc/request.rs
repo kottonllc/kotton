@@ -2422,7 +2422,7 @@ pub enum UserRequest {
     /// six digits are confirmed by `PairConfirmCode`. Needs a session and a
     /// screen of the person's own — `Paired`, so this machine or a browser it
     /// admitted by ceremony, and not a gateway or a device the handshake admitted
-    /// (DEC-0057).
+    /// (the trust floor's `Paired` step).
     /// Answered with `PairAdvertising`, the first of those frames.
     ContactPairStart {
         user_id: String,
@@ -3688,8 +3688,8 @@ impl UserRequest {
             // reason this is not.
             Self::PurgeFile { .. } => Local,
 
-            // PeerAdd puts a node's key on the allowlist every handshake reads;
-            // only callable locally.
+            // PeerAdd puts a node's key on the allowlist the peer listener's
+            // handshake reads; only callable locally.
             Self::PeerAdd { .. } => Local,
 
             // A root an org owns, and who is in it (RFC-0088). Creating one and admitting a

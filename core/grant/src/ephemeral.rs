@@ -8,8 +8,8 @@
 //!
 //! 1. The host calls [`issue_session`] to create a session record and derive a
 //!    per-session symmetric key (`SessionKey`).
-//! 2. The `SessionKey` is transmitted to the guest over the peer connection, inside
-//!    the handshake's sealed channel.
+//! 2. The `SessionKey` is to be carried to the guest; no path carries it yet,
+//!    and nothing outside this module calls [`issue_session`].
 //! 3. Inbound requests from the guest are validated with [`validate_session`].
 //! 4. The host can revoke the session early with [`revoke_session`].
 //!    Revoked sessions are rejected immediately even if they haven't expired.

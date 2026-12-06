@@ -37,8 +37,9 @@
 //!
 //! Either device in a pair can derive the other's handle **and its signing key**,
 //! since the shared secret is symmetric. That is not a gap: they are each other's
-//! paired peers, and the key each one's handshake proves, read against the
-//! allowlist — not this label — decides who may actually connect.
+//! paired peers, and the key each one's handshake proves, admitted by the
+//! allowlist or the identity's log — not this label — decides who may actually
+//! connect.
 //! [`lookup_handle`] returns only the [`Did`] regardless, because a caller
 //! looking someone up has no use for a signing capability.
 
