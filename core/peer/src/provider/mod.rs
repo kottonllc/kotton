@@ -14,5 +14,5 @@
 pub mod channel;
 pub mod storage;
 
-pub use channel::{refused_at_handshake, PeerChannel, QuicPeerChannel, RefusedAtHandshake};
+pub use channel::{refused_at_handshake, refused_this_key, DirectChannel, PeerChannel, QuicPeerChannel, RefusedAtHandshake};
 pub use storage::KottonPeerObjectStorage;

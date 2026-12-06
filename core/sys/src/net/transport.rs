@@ -182,6 +182,19 @@ pub enum TransportError {
     #[error("Another key: {0}")]
     AnotherKey(String),
 
+    /// The door answered under the key held for it that this key is not admitted there as
+    /// things stand: it asked for events, and the dialer had none to offer. The ask is sealed
+    /// in the handshake's channel, so only the holder of the door's key could have made it;
+    /// nothing between the two can say this.
+    #[error("the peer answered under its key that this key is not admitted there")]
+    NotAdmitted,
+
+    /// A request on this link ended before its whole answer was read, so the link is ended:
+    /// an answer is read by the request that asked for it and by no other. Nothing is written
+    /// on an ended link; whoever keeps it dials again.
+    #[error("the link ended: a request on it ended before its whole answer was read")]
+    LinkEnded,
+
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigError(String),

@@ -697,8 +697,10 @@ async fn ending_tap(relay_addr: &str, ending: Ending) -> String {
 /// Every refusal a dialer can meet at a relayed door's admit stage, over a real relay, reads
 /// the circuit closing and nothing else, whether its leg ends as the relay ends it, in a
 /// close or in a reset (kotton-protocol's *One handshake admits a device, by the identity's
-/// log*: a refusal is the circuit closing, and no frame says why). Each is set beside a dial
-/// the same door admits, and each is met when the door refuses, well before any wait runs out.
+/// log*: a refusal is the circuit closing, and no frame says why), but for one: a key the door
+/// does not hold, offering nothing, was asked for its events under the door's key, and reads
+/// that ask as the door's word that it is not admitted. Each is set beside a dial the same door
+/// admits, and each is met when the door refuses, well before any wait runs out.
 #[tokio::test]
 async fn every_refusal_at_the_door_reads_the_circuit_closing_however_the_leg_ends() {
     use kotton_crypto::kel_verify::{build_inception, build_mnemonic_rotation, kel_recovery_pubkey};
@@ -738,29 +740,42 @@ async fn every_refusal_at_the_door_reads_the_circuit_closing_however_the_leg_end
     let by_events = (&recovered, &door_key, offering(vec![rotation.clone()]));
     let by_claim = (&claimant, &door_key, claiming(&authority));
     // What is refused: the dial the door refuses (as whom, towards which key, offering what),
-    // and the one it admits.
+    // the one it admits, and whether the refused dial was asked having offered nothing.
     type Dial<'a> = (&'a SigningKey, &'a SigningKey, CircuitOffer);
-    let cases: [(&str, Dial, &Dial); 8] = [
-        ("a door dialled under another key", (&held, &wrong_door, CircuitOffer::default()), &by_key),
-        ("a key the door does not hold, offering nothing", (&stranger, &door_key, CircuitOffer::default()), &by_key),
+    let cases: [(&str, Dial, &Dial, bool); 8] = [
+        ("a door dialled under another key", (&held, &wrong_door, CircuitOffer::default()), &by_key, false),
+        (
+            "a key the door does not hold, offering nothing",
+            (&stranger, &door_key, CircuitOffer::default()),
+            &by_key,
+            true,
+        ),
         (
             "events for an identity the door does not host",
             (&stranger, &door_key, offering(vec![unhosted])),
             &by_events,
+            false,
         ),
-        ("events that name another key", (&stranger, &door_key, offering(vec![rotation.clone()])), &by_events),
+        ("events that name another key", (&stranger, &door_key, offering(vec![rotation.clone()])), &by_events, false),
         (
             "events naming the dialer that the hosted tip does not admit",
             (&stranger, &door_key, offering(vec![unadmitted])),
             &by_events,
+            false,
         ),
-        ("a claim by an authority no hosted identity holds", (&claimant, &door_key, claiming(&random_key())), &by_claim),
+        (
+            "a claim by an authority no hosted identity holds",
+            (&claimant, &door_key, claiming(&random_key())),
+            &by_claim,
+            false,
+        ),
         (
             "a claim whose tag the authority it names did not make",
             (&claimant, &door_key, misnamed(pub_of(&authority))),
             &by_claim,
+            false,
         ),
-        ("a claim whose named key is no point", (&claimant, &door_key, misnamed(not_a_point)), &by_claim),
+        ("a claim whose named key is no point", (&claimant, &door_key, misnamed(not_a_point)), &by_claim, false),
     ];
 
     let mut taps = Vec::new();
@@ -768,8 +783,10 @@ async fn every_refusal_at_the_door_reads_the_circuit_closing_however_the_leg_end
         taps.push((ending, format!("http://{}", ending_tap(&relay_addr, ending).await)));
     }
     let one = format!("{:?}", kotton_sys::net::TransportError::ConnectionFailed("the circuit closed".into()));
+    let not_admitted = format!("{:?}", kotton_sys::net::TransportError::NotAdmitted);
     let mut admitted = 0;
-    for (what, (own, towards, offer), (a_own, a_towards, a_offer)) in &cases {
+    for (what, (own, towards, offer), (a_own, a_towards, a_offer), asked_with_nothing) in &cases {
+        let reads = if *asked_with_nothing { &not_admitted } else { &one };
         for (ending, tap_url) in &taps {
             let conn = dial(tap_url, &label, a_own, a_towards, a_offer)
                 .await
@@ -780,7 +797,7 @@ async fn every_refusal_at_the_door_reads_the_circuit_closing_however_the_leg_end
 
             let started = std::time::Instant::now();
             let reading = dial(tap_url, &label, own, towards, offer).await.err().map(|e| format!("{e:?}"));
-            assert_eq!(reading.as_ref(), Some(&one), "{what}, {ending:?}: refusals must read as one");
+            assert_eq!(reading.as_ref(), Some(reads), "{what}, {ending:?}: the dialer reads one refusal as another");
             assert!(
                 started.elapsed() < FIRST_FRAME_WAIT,
                 "{what}, {ending:?}: met when the door refused, not when a wait ran out"

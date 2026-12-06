@@ -785,9 +785,9 @@ async fn files_the_engine_syncs_rest_at_the_vault_only_in_packs() {
 #[tokio::test]
 async fn a_vault_answers_its_verbs_and_nothing_else() {
     use ed25519_dalek::SigningKey;
-    use kotton_net::transport::quic::tls::CertOffer;
+    use kotton_net::transport::CircuitOffer;
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
 
     init_crypto();
     let vault = spawn_vault("vault").await;
@@ -818,10 +818,7 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
         .unwrap()
         .try_into()
         .unwrap();
-    let offer = CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = CircuitOffer::default();
     let conn = match direct_dial(
         &key,
         &offer,
@@ -832,10 +829,10 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
     )
     .await
     {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens the vault directly: {other:?}"),
     };
-    let channel = QuicPeerChannel::new(conn);
+    let channel = DirectChannel::new(conn);
     let ask = |bytes: Vec<u8>| {
         let channel = &channel;
         async move {
@@ -1059,18 +1056,13 @@ pub(crate) async fn try_ask_the_vault_as(
     vault: &VaultIdentity,
     request: Vec<u8>,
 ) -> Result<UserResponse, String> {
-    use kotton_net::transport::quic::tls::CertOffer;
     let key = kotton_peer::daemon::nodes::load_device_operational_key(&*device.secrets).expect("device key");
-    let offer = CertOffer {
-        admission: vec![],
-        claim: None,
-    };
-    try_ask_the_vault_with(&key, &offer, vault, request).await
+    try_ask_the_vault_with(&key, &kotton_net::transport::CircuitOffer::default(), vault, request).await
 }
 
 /// What [`try_ask_the_vault_with`] puts first on an error that is the vault's
 /// refusal of the key at the handshake: found by its type
-/// ([`kotton_peer::refused_at_handshake`]), never by the error's words.
+/// ([`kotton_peer::refused_this_key`]), never by the error's words.
 const REFUSED_AT_THE_HANDSHAKE: &str = "refused at the handshake";
 
 /// Whether an exchange ended in the vault's refusal of the key at the
@@ -1079,31 +1071,44 @@ pub(crate) fn refused_at_the_handshake(asked: &Result<UserResponse, String>) -> 
     matches!(asked, Err(e) if e.starts_with(REFUSED_AT_THE_HANDSHAKE))
 }
 
-/// Dial the vault under `key`, offering `offer` in the certificate — a
-/// recovery claim, say, as a phrase-only device does — and send `request`.
-/// `Err` is a refusal at the handshake or on the stream; a refusal at the
-/// handshake starts [`REFUSED_AT_THE_HANDSHAKE`].
+/// A recovery authority that makes the claim for the connection it is shown, as a
+/// phrase-only device's does.
+pub(crate) struct AuthorityClaim(pub ed25519_dalek::SigningKey);
+
+impl kotton_net::transport::MakesClaim for AuthorityClaim {
+    fn claim(&self, awaiting: &kotton_net::transport::AwaitingAnswer) -> Option<kotton_net::transport::RecoveryClaim> {
+        awaiting.claim(&kotton_crypto::x25519::ed25519_priv_to_x25519(&self.0), self.0.verifying_key().to_bytes())
+    }
+}
+
+/// Dial the vault under `key`, offering `offer` if its door asks — a recovery
+/// claim, say, as a phrase-only device does — and send `request`. `Err` is a
+/// refusal at the handshake or on the stream; a refusal at the handshake starts
+/// [`REFUSED_AT_THE_HANDSHAKE`].
 async fn try_ask_the_vault_with(
     key: &ed25519_dalek::SigningKey,
-    offer: &kotton_net::transport::quic::tls::CertOffer,
+    offer: &kotton_net::transport::CircuitOffer,
     vault: &VaultIdentity,
     request: Vec<u8>,
 ) -> Result<UserResponse, String> {
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
 
     let vault_pub: [u8; 32] = hex::decode(&vault.pubkey_hex).unwrap().try_into().unwrap();
     let conn = match direct_dial(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
+        DirectDial::Answered(e @ kotton_sys::net::TransportError::NotAdmitted) => {
+            return Err(format!("{REFUSED_AT_THE_HANDSHAKE}: {e}"))
+        }
         other => return Err(format!("no connection: {other:?}")),
     };
-    let raw = QuicPeerChannel::new(conn)
-        .request(&request)
-        .await
-        .map_err(|e| match kotton_peer::refused_at_handshake(&e) {
-            Some(refused) => format!("{REFUSED_AT_THE_HANDSHAKE}: {refused}; {e}"),
-            None => format!("no answer: {e}"),
-        })?;
+    let raw = DirectChannel::new(conn).request(&request).await.map_err(|e| {
+        if kotton_peer::refused_this_key(&e) {
+            format!("{REFUSED_AT_THE_HANDSHAKE}: {e:#}")
+        } else {
+            format!("no answer: {e:#}")
+        }
+    })?;
     serde_json::from_slice::<UserResponse>(&raw).map_err(|e| e.to_string())
 }
 
@@ -2383,10 +2388,7 @@ async fn a_desktop_holding_the_operator_credential_invites_and_sets_a_quota_and_
 
     // The tenant's packs, unreadable to both. The credential's key, admitted
     // at the handshake, is refused every verb that reads.
-    let no_offer = kotton_net::transport::quic::tls::CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let no_offer = kotton_net::transport::CircuitOffer::default();
     for read in [
         UserRequest::ListSealed {
             user_id: "alice".into(),
@@ -2871,10 +2873,7 @@ async fn tell_as_operator(
     vault: &VaultIdentity,
     relays: Vec<kotton_wire::rendezvous::Stand>,
 ) -> UserResponse {
-    let offer = kotton_net::transport::quic::tls::CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = kotton_net::transport::CircuitOffer::default();
     let request = serde_json::to_vec(&VaultPeerRequest::StandAt { relays }).unwrap();
     try_ask_the_vault_with(key, &offer, vault, request)
         .await
@@ -3068,7 +3067,7 @@ async fn a_vault_told_a_new_relay_stands_there_and_its_tenant_follows_with_nothi
 
     // A tenant's device cannot say it.
     let sams_key = kotton_peer::daemon::nodes::load_device_operational_key(sam.env.runtime.secrets()).expect("sam's key");
-    let offer = kotton_net::transport::quic::tls::CertOffer { admission: vec![], claim: None };
+    let offer = kotton_net::transport::CircuitOffer::default();
     let said = try_ask_the_vault_with(
         &sams_key,
         &offer,
@@ -3796,7 +3795,7 @@ async fn a_vault_that_is_not_the_credentials_is_refused_at_the_operators_admit()
 #[serial]
 async fn revoking_the_operator_credential_ends_the_desktops_standing_at_once() {
     use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{PeerChannel as _, QuicPeerChannel};
+    use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_wire::ipc::OperatorVerb;
 
     init_crypto();
@@ -3822,24 +3821,21 @@ async fn revoking_the_operator_credential_ends_the_desktops_standing_at_once() {
     // A connection under the credential, held open across the revocation.
     let vault_pub: [u8; 32] = hex::decode(&vault_key_hex).unwrap().try_into().unwrap();
     let op_addr: SocketAddr = format!("127.0.0.1:{}", vault.op_port).parse().unwrap();
-    let offer = kotton_net::transport::quic::tls::CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let offer = kotton_net::transport::CircuitOffer::default();
     let conn = match within(
         "dialling as the credential",
         direct_dial(&operator_key, &offer, vault_pub, Some(op_addr), &NatConfig::default(), None),
     )
     .await
     {
-        DirectDial::Direct(c) => c,
+        DirectDial::Direct(c) => *c,
         other => panic!("the credential's key is admitted at the handshake: {other:?}"),
     };
-    let channel = QuicPeerChannel::new(conn);
+    let channel = Arc::new(DirectChannel::new(conn));
     let tenants = serde_json::to_vec(&VaultPeerRequest::Tenants).unwrap();
-    let ask = |channel: &QuicPeerChannel| {
+    let ask = |channel: &Arc<DirectChannel>| {
         let tenants = tenants.clone();
-        let channel = channel.clone();
+        let channel = Arc::clone(channel);
         async move {
             let raw = channel.request(&tenants).await.expect("the vault answers on the open connection");
             serde_json::from_slice::<UserResponse>(&raw).unwrap()
@@ -4085,10 +4081,7 @@ async fn a_desktop_that_drops_a_pool_keeps_its_standing_across_the_rebuild_the_d
     // And the credential's key, dialling the vault itself on a connection of
     // its own, completes the handshake and is answered as the operator.
     let tenants = serde_json::to_vec(&VaultPeerRequest::Tenants).unwrap();
-    let no_offer = kotton_net::transport::quic::tls::CertOffer {
-        admission: vec![],
-        claim: None,
-    };
+    let no_offer = kotton_net::transport::CircuitOffer::default();
     match within(
         "a fresh dial as the credential after the drop",
         try_ask_the_vault_with(&operator_key, &no_offer, &bob_vault, tenants),
@@ -4225,10 +4218,9 @@ async fn a_landlord_drops_one_of_two_tenants(
     // A phrase-only device of alice's is admitted at the handshake on a
     // recovery claim before the drop — the control for the refusal after it.
     let seed = kotton_crypto::try_mnemonic_to_seed32(&alice_phrase).expect("alice's phrase");
-    let claim_offer = |rung: u64, device: &ed25519_dalek::SigningKey| {
-        use kotton_net::transport::quic::tls::{CertOffer, RecoveryClaim};
+    let claim_offer = |rung: u64| {
         let reserve = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, rung));
-        CertOffer::claim(RecoveryClaim::sign(&reserve, &device.verifying_key().to_bytes()))
+        kotton_net::transport::CircuitOffer { events: Vec::new(), claim: Some(Arc::new(AuthorityClaim(reserve))) }
     };
     let fetch = serde_json::to_vec(&UserRequest::RecoveryFetch { user_id: "alice".into() }).unwrap();
     let before_key = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
@@ -4236,7 +4228,7 @@ async fn a_landlord_drops_one_of_two_tenants(
     for r in 0..4 {
         if let Ok(UserResponse::RecoveryMaterial { .. }) = within(
             "alice's claim before the drop",
-            try_ask_the_vault_with(&before_key, &claim_offer(r, &before_key), &alice_vault, fetch.clone()),
+            try_ask_the_vault_with(&before_key, &claim_offer(r), &alice_vault, fetch.clone()),
         )
         .await
         {
@@ -4313,7 +4305,7 @@ async fn a_landlord_drops_one_of_two_tenants(
     let after_key = ed25519_dalek::SigningKey::from_bytes(&[78u8; 32]);
     let refused = within(
         "alice's claim after the drop",
-        try_ask_the_vault_with(&after_key, &claim_offer(rung, &after_key), &alice_vault, fetch.clone()),
+        try_ask_the_vault_with(&after_key, &claim_offer(rung), &alice_vault, fetch.clone()),
     )
     .await;
     assert!(
@@ -5957,7 +5949,7 @@ async fn a_relays_enrol_takes_the_vaults_word_that_it_keeps_a_person_with_no_dev
     let signature = identity.sign(&change.signed_bytes("lee")).to_bytes().to_vec();
     let device_key = kotton_peer::daemon::nodes::load_device_operational_key(secrets).expect("the desktop's key");
     let request = serde_json::to_vec(&VaultPeerRequest::TenantDevice { user_id: "lee".into(), change, signature }).unwrap();
-    let offer = kotton_net::transport::quic::tls::CertOffer { admission: vec![], claim: None };
+    let offer = kotton_net::transport::CircuitOffer::default();
     let withdrawn = try_ask_the_vault_with(&device_key, &offer, &identity_of(&vault).await, request).await;
     assert!(matches!(withdrawn, Ok(UserResponse::Ok)), "the withdrawal was not taken: {withdrawn:?}");
     let left = tenants_at_the_door(&vault.ipc).await;
@@ -6859,7 +6851,7 @@ async fn dialled(vault: &RunningVault) -> VaultIdentity {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other() {
     init_crypto();
-    let offer = kotton_net::transport::quic::tls::CertOffer::default();
+    let offer = kotton_net::transport::CircuitOffer::default();
     let tenants = serde_json::to_vec(&VaultPeerRequest::Tenants).unwrap();
     let stranger = ed25519_dalek::SigningKey::from_bytes(&rand::random());
 
@@ -6908,7 +6900,7 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_strangers_handshake_is_refused_at_a_vault_and_no_claim_is_ever_open() {
     init_crypto();
-    let offer = kotton_net::transport::quic::tls::CertOffer::default();
+    let offer = kotton_net::transport::CircuitOffer::default();
     let tenants = serde_json::to_vec(&VaultPeerRequest::Tenants).unwrap();
     let vault = within("starting the vault", spawn_vault("vault")).await;
     let id = dialled(&vault).await;

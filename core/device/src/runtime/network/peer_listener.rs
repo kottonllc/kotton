@@ -16,7 +16,8 @@ use std::sync::{Arc, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
 
 impl DeviceRuntime {
-    /// Bind the QUIC peer-listener on `port` and start the accept loop.
+    /// Bind the QUIC peer listener on `port` and start its accept loop. Each connection
+    /// runs the handshake on its one stream, under this device's key, before it is served.
     ///
     /// # Arguments
     ///
@@ -26,8 +27,8 @@ impl DeviceRuntime {
     /// * `handler` -- async callback invoked for each inbound peer request.
     ///   Receives raw request bytes, returns raw response bytes.
     ///
-    /// Who may connect comes from [`paired_keys`](Self::paired_keys), which the
-    /// daemon seeds and keeps current.
+    /// Who is admitted comes from [`paired_keys`](Self::paired_keys), which the
+    /// daemon seeds and keeps current, and the node's admission.
     pub async fn start_peer_listener(
         self: &Arc<Self>,
         port: u16,
@@ -35,11 +36,7 @@ impl DeviceRuntime {
     ) -> Result<()> {
         let listener = self.reachability.bind_peer_listener(port).await?;
 
-        let handle = self.spawn_accept_loop(
-            Arc::from(listener),
-            format!("QUIC peer (port {port})"),
-            handler,
-        );
+        let handle = self.spawn_door_accept_loop(Arc::new(listener), handler);
         self.accept_tasks.lock().await.push(handle);
 
         Ok(())
@@ -96,8 +93,8 @@ impl DeviceRuntime {
     /// The live allowlist of paired device keys, for the daemon to seed from its
     /// records and keep current as devices are paired and revoked.
     ///
-    /// The same set the TLS handshake admits from and the reservations stand
-    /// for — see
+    /// The same set the peer listener's door and each reservation's door admit
+    /// from — see
     /// [`Reachability::paired_keys`](kotton_peer::Reachability::paired_keys).
     pub fn paired_keys(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
         self.reachability.paired_keys()

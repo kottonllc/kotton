@@ -68,6 +68,19 @@ pub fn refused_at_handshake(error: &anyhow::Error) -> Option<RefusedAtHandshake>
     error.chain().find_map(|e| e.downcast_ref::<RefusedAtHandshake>().copied())
 }
 
+/// Whether `error`, wherever in its chain, is the peer's own word that this side's key is not
+/// admitted there as things stand: on the handshake's path, its ask for events when the dial
+/// had none to offer ([`kotton_sys::net::TransportError::NotAdmitted`]); on a path whose TLS
+/// still carries identity, its alert ([`RefusedAtHandshake`]). Each is said under keys only
+/// the peer holds, so nothing between the two can say it. A close with no ask before it, or
+/// after an offer was made, is neither.
+pub fn refused_this_key(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        matches!(e.downcast_ref::<kotton_sys::net::TransportError>(), Some(kotton_sys::net::TransportError::NotAdmitted))
+            || e.downcast_ref::<RefusedAtHandshake>().is_some()
+    })
+}
+
 /// The refusal a QUIC connection's close is, if it is one: the peer closed it
 /// with a crypto error, which carries a TLS alert (RFC 9001 §4.8). A close by
 /// this side, an application's close, a reset or a timeout is not.
@@ -112,6 +125,12 @@ pub type Redial = Box<
 /// from this side, which is why the keep-alive, and not this, is what keeps an
 /// idle remote alive.
 ///
+/// An answer is read by the request that asked for it and by no other. A request that ends
+/// before its whole answer is read — by an error, or by its caller giving up on it — ends its
+/// link, which then reads as closed, and the next request dials again. The request that ended
+/// is not sent again: it fails to its caller, and whether it took effect at the peer is not
+/// known.
+///
 /// **A new dial is a new handshake.** It runs the whole mTLS exchange against
 /// the peer's pinned key, and the peer checks this device against its allowlist
 /// as it stands *now*: a device unpaired or a tenant dropped since the first
@@ -153,6 +172,40 @@ impl PeerChannel for RedialingChannel {
             std::sync::Arc::clone(&link)
         };
         link.request(req_bytes).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DirectChannel
+// ---------------------------------------------------------------------------
+
+/// A [`PeerChannel`] over the direct rung: the handshake's channel on a QUIC connection's one
+/// stream, to a peer listener. One request crosses at a time, as on a circuit.
+pub struct DirectChannel {
+    conn: kotton_net::transport::quic::QuicChannel,
+}
+
+impl DirectChannel {
+    /// Wrap a connection the direct dial made.
+    pub fn new(conn: kotton_net::transport::quic::QuicChannel) -> Self {
+        Self { conn }
+    }
+}
+
+#[async_trait]
+impl PeerChannel for DirectChannel {
+    async fn request(&self, req_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.conn
+            .request(req_bytes)
+            .await
+            .map_err(|e| {
+                let said = format!("direct request failed: {e}");
+                anyhow::Error::new(e).context(said)
+            })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.conn.is_closed()
     }
 }
 

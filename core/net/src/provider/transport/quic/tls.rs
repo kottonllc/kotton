@@ -871,6 +871,8 @@ pub fn build_peer_rustls_client_config(
         )
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
     config.resumption = rustls::client::Resumption::disabled();
+    // The peer is its key; no name it could be found under is written into the hello.
+    config.enable_sni = false;
     Ok(config)
 }
 
@@ -1027,7 +1029,7 @@ pub fn build_bootstrap_client_config(
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<ClientConfig, TransportError> {
     let verifier = BootstrapCertVerifier::new();
-    let rustls_client = rustls::ClientConfig::builder_with_provider(provider)
+    let mut rustls_client = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::ConfigError(e.to_string()))?
         .dangerous()
@@ -1037,6 +1039,8 @@ pub fn build_bootstrap_client_config(
             device_cert.private_key_der(),
         )
         .map_err(|e| TransportError::ConfigError(e.to_string()))?;
+    // No name is written into the hello.
+    rustls_client.enable_sni = false;
 
     let mut client_config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(rustls_client)
@@ -1056,7 +1060,7 @@ pub fn build_bootstrap_client_config(
 // ---------------------------------------------------------------------------
 
 /// The one signature scheme a peer handshake accepts.
-const HANDSHAKE_SCHEMES: [rustls::SignatureScheme; 1] = [rustls::SignatureScheme::ED25519];
+pub(super) const HANDSHAKE_SCHEMES: [rustls::SignatureScheme; 1] = [rustls::SignatureScheme::ED25519];
 
 /// The handshake's `CertificateVerify` signature, checked by the Ed25519 rule: every
 /// verifier in this module checks a TLS 1.3 signature here and nowhere else.
