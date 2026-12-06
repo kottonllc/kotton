@@ -1506,6 +1506,7 @@ impl DeviceDaemon {
                     tokio::spawn(supervise_kquicd(
                         token,
                         endpoint,
+                        Arc::clone(&this.device_db),
                         Arc::clone(&this.sidecar_states),
                     ));
                 }
@@ -3303,6 +3304,7 @@ async fn supervise_ksyncd(
 async fn supervise_kquicd(
     token: Arc<sidecar_token::SidecarToken>,
     endpoint: IpcEndpoint,
+    device_db: Arc<SqlitePool>,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
 ) {
     let kquicd_bin = sidecar_bin("kquicd");
@@ -3344,12 +3346,28 @@ async fn supervise_kquicd(
             entry.started_at = Some(now);
         }
 
+        // Where the gateway listens, and whom it admits, handed over at spawn
+        // and read at each start: the gateway asks the daemon nothing about
+        // itself. Both are set, defaults included, so it never guesses.
+        let gateway = kotton_device::config::ops::quic_gateway(device_db.as_ref()).await;
+        let spawn_env = match &gateway {
+            Ok(g) => {
+                let mut env = vec![("KQUICD_PORT", g.port.to_string()), ("KQUICD_BIND", g.bind.clone())];
+                if let Some(allow) = &g.allow {
+                    env.push(("KQUICD_ALLOW", allow.clone()));
+                }
+                env
+            }
+            Err(_) => Vec::new(),
+        };
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
         let result = tokio::process::Command::new(&kquicd_bin)
             .env("KQUICD_BOOTSTRAP_TOKEN", &bootstrap_token)
             .env(ipc_var, &ipc_value)
+            .env_remove("KQUICD_ALLOW")
+            .envs(spawn_env)
             .spawn();
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.

@@ -75,6 +75,7 @@ pub const RUST_TREES: &[&str] = &[
     "core/ipc/src",
     "core/kdeviced/src",
     "core/kquicd/src",
+    "core/kquicd/tests",
     "core/ksyncd/src",
     "core/kuserd/src",
     "core/kvaultd/src",
