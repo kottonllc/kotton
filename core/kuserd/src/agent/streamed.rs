@@ -408,16 +408,26 @@ fn opening<'a>(
             // replies. `khttpd` waits for this.
             let _ = tx.send(UserResponse::Ok).await;
             browser_channel::attach_outbound(ctx, key.clone(), tx).await;
-            // Watch the stream rather than the socket: the receiver is dropped
-            // when the caller goes away, which closes the sender, which is the
-            // signal the browser is gone.
+            // Watch the stream rather than the socket: the door drops the
+            // receiver when the caller goes away, which closes the sender, which
+            // is the signal the browser is gone. The pump waits on that beside
+            // the next frame, so the channel closes then, whether or not a
+            // frame is passing.
             let ctx_for_close = ctx.clone();
             let (out_tx, out_rx) = mpsc::channel::<UserResponse>(256);
             tokio::spawn(async move {
                 let mut rx = rx;
-                while let Some(frame) = rx.recv().await {
-                    if out_tx.send(frame).await.is_err() {
-                        break;
+                loop {
+                    tokio::select! {
+                        frame = rx.recv() => match frame {
+                            Some(frame) => {
+                                if out_tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        () = out_tx.closed() => break,
                     }
                 }
                 browser_channel::close_channel(&ctx_for_close, &key).await;
@@ -987,6 +997,217 @@ mod tests {
         assert!(frames.is_empty(), "the replaced desk said {frames:?}");
         let desk = ctx.browser_desks.lock().await.get("alice").map(|d| d.tx.clone()).expect("B is open");
         assert!(!desk.is_closed(), "the desk that replaced it was closed");
+    }
+
+    /// How a stream at [`a_watched_door`] ended: its verb ended it, or the door
+    /// dropped it, the client having gone.
+    #[derive(Debug, PartialEq)]
+    enum Ended {
+        ByTheVerb,
+        ByTheClient,
+    }
+
+    /// [`a_door`], with alice's session on every connection, and each stream
+    /// watched: what ended it is sent to `ended`, with the frames it carried.
+    async fn a_watched_door(ctx: AgentContext, endpoint: IpcEndpoint, ended: mpsc::UnboundedSender<(Ended, Vec<UserResponse>)>) {
+        let server = ChannelAcceptor::<UserRequest, UserResponse>::listen(endpoint, PeerUsers::OwnUser).await.expect("bind");
+        let (changes, _) = broadcast::channel(16);
+        let (_watching, watcher) = watch::channel(kotton_sync::engine::FsWatchState::Watching);
+        let _ = server
+            .accept_with_session_streaming(move |request, _caller, conn_session: ConnSession| {
+                let ctx = ctx.clone();
+                let changes = changes.clone();
+                let watcher = watcher.clone();
+                let ended = ended.clone();
+                async move {
+                    let alices = alices_connection(&ctx);
+                    *conn_session.lock().unwrap() = alices.lock().unwrap().take();
+                    let vfs = VfsWatchSource { changes: &changes, watcher: &watcher };
+                    let mut frames = match answer(&ctx, &request, &conn_session, vfs).await {
+                        Some(Ok(stream)) => stream,
+                        Some(Err(e)) => {
+                            let _ = ended.send((Ended::ByTheVerb, vec![UserResponse::Error { message: e.to_string() }]));
+                            return Err(e);
+                        }
+                        None => panic!("{}: not a streamed verb", request.variant_name()),
+                    };
+                    let (out, out_rx) = mpsc::channel(1);
+                    tokio::spawn(async move {
+                        let mut carried = vec![];
+                        let how = loop {
+                            tokio::select! {
+                                frame = frames.recv() => match frame {
+                                    Some(frame) => {
+                                        carried.push(frame.clone());
+                                        if out.send(frame).await.is_err() {
+                                            break Ended::ByTheClient;
+                                        }
+                                    }
+                                    None => break Ended::ByTheVerb,
+                                },
+                                () = out.closed() => break Ended::ByTheClient,
+                            }
+                        };
+                        let _ = ended.send((how, carried));
+                    });
+                    Ok(HandlerOutput::Stream(out_rx))
+                }
+            })
+            .await;
+    }
+
+    const ALICES_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+
+    /// What the ceremonies meet and are never answered by: a relay that takes every
+    /// stand and open (`ceremony_ends_tests`'s), answering under the key a device
+    /// holding it by its line names, and a UDP socket that reads nothing, as the far
+    /// side of a connection code. Held for as long as the value lives.
+    struct Silence {
+        relay: super::super::ceremony_ends_tests::relay::Relay,
+        relay_key: [u8; 32],
+        code: String,
+        _udp: tokio::net::UdpSocket,
+    }
+
+    async fn silence() -> Silence {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let relay = super::super::ceremony_ends_tests::relay::spawn_as(&key).await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("a loopback port");
+        let code = kotton_peer::pairing::encode_connection_code(&[7u8; 16], udp.local_addr().expect("its address"));
+        Silence { relay, relay_key: key.verifying_key().to_bytes(), code, _udp: udp }
+    }
+
+    /// A daemon at `base` with alice created, resident and unlocked, standing at
+    /// the relay `relay`.
+    async fn alice_at(base: &std::path::Path, relay: kotton_device::config::db::RelayChoice) -> super::super::DeviceDaemon {
+        let keychain: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
+            Arc::new(kotton_secret::MemorySecrets::new());
+        let runtime = kotton_device::DeviceRuntime::new_with_secrets(
+            base.to_path_buf(),
+            kotton_device::config::RuntimeConfig::default(),
+            keychain.clone(),
+        )
+        .await
+        .expect("a runtime");
+        kotton_device::users::DeviceUsers::create_user(&runtime, "alice", ALICES_PASSPHRASE).await.expect("alice is created");
+        drop(runtime);
+        let daemon = super::super::DeviceDaemon::new_with_base_secrets_and_relay(
+            base.to_path_buf(),
+            an_endpoint(base, "kuserd.sock"),
+            keychain,
+            relay,
+        )
+        .await
+        .expect("the daemon boots");
+        let unlocked = dispatch::handle_request(
+            &daemon.agent_context(),
+            UserRequest::UnlockWithPin { user_id: "alice".into(), pin: SecretText::new(ALICES_PASSPHRASE), repair: false },
+            kotton_ipc::Caller::anonymous(),
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .expect("answered");
+        assert!(matches!(unlocked, UserResponse::UnlockOk { .. }), "alice unlocks: {unlocked:?}");
+        daemon
+    }
+
+    /// Each streamed verb, as [`every_streamed_verb`] sends it, with the code
+    /// it names, where it names one, reaching `code`, and an invite's posture
+    /// the one an invite admits.
+    fn every_streamed_verb_naming(code: &str) -> Vec<UserRequest> {
+        every_streamed_verb()
+            .into_iter()
+            .map(|request| match request {
+                UserRequest::GatewayEnroll { user_id, ttl_seconds, .. } => {
+                    UserRequest::GatewayEnroll { user_id, code: SecretText::new(code), ttl_seconds }
+                }
+                UserRequest::ContactPairJoin { user_id, as_name, .. } => {
+                    UserRequest::ContactPairJoin { user_id, code: SecretText::new(code), as_name }
+                }
+                UserRequest::DeviceAdmit { user_id, ttl_seconds, operator_of, .. } => UserRequest::DeviceAdmit {
+                    user_id,
+                    code: SecretText::new(code),
+                    ttl_seconds,
+                    posture: kotton_schemas::membership::Posture::BlindStorage,
+                    operator_of,
+                },
+                UserRequest::DeviceJoin { user_id, as_name, .. } => {
+                    UserRequest::DeviceJoin { user_id, code: SecretText::new(code), as_name }
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    /// **A streamed verb's stream ends when its client closes.** Each of the
+    /// eleven is sent on alice's live session by a client that reads what comes
+    /// for a moment and then drops its reader, which closes its connection.
+    /// Alice is resident and holds by its line a relay that takes every stand
+    /// and joins no one to it, and each code names a far side that answers
+    /// nothing ([`silence`]), so no verb ends of its own: each stream is still
+    /// open when its client goes, and ends within five seconds of it, ended by
+    /// the door and not by the verb.
+    #[tokio::test]
+    async fn every_streamed_verb_ends_when_its_client_closes() {
+        use kotton_device::config::db::RelayChoice;
+        let nowhere = silence().await;
+        let dir = a_dir();
+        let daemon = alice_at(dir.path(), RelayChoice::Line(nowhere.relay.url.clone(), nowhere.relay_key)).await;
+        let endpoint = an_endpoint(dir.path(), "door.sock");
+        let (ended, mut how) = mpsc::unbounded_channel();
+        let door = tokio::spawn(a_watched_door(daemon.agent_context(), endpoint.clone(), ended));
+
+        let verbs = every_streamed_verb_naming(&nowhere.code);
+        assert_eq!(verbs.len(), 11, "every streamed verb");
+        for request in verbs {
+            let verb = request.variant_name();
+            let mut rx = a_client(&endpoint).await.send_streaming(&request).await.expect("sent");
+            let _ = tokio::time::timeout(Duration::from_millis(300), async { while rx.recv().await.is_some() {} }).await;
+            drop(rx);
+            let (ended, carried) = tokio::time::timeout(Duration::from_secs(5), how.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{verb}: the client closed, and the stream had not ended 5 s on"))
+                .expect("the door watches every stream");
+            assert_eq!(ended, Ended::ByTheClient, "{verb}: the verb ended its own stream, after {carried:?}");
+        }
+        door.abort();
+    }
+
+    /// **A browser's channel closes with the connection that reads its
+    /// outbound side, with nothing passing.** Alice's `BrowserOutbound` is
+    /// answered `Ok` and its channel is registered; no frame passes on it; its
+    /// client drops its reader, which closes its connection; and the channel is
+    /// gone from the registry within five seconds.
+    #[tokio::test]
+    async fn a_quiet_browser_channel_closes_with_its_outbound_connection() {
+        let dir = a_dir();
+        let daemon = a_daemon(dir.path()).await;
+        let ctx = daemon.agent_context();
+        let endpoint = an_endpoint(dir.path(), "door.sock");
+        let (ended, _how) = mpsc::unbounded_channel();
+        let door = tokio::spawn(a_watched_door(ctx.clone(), endpoint.clone(), ended));
+
+        let channel = "quiet".to_string();
+        let key = browser_channel::local_key("alice", Some(&channel));
+        let mut rx = a_client(&endpoint)
+            .await
+            .send_streaming(&UserRequest::BrowserOutbound { channel })
+            .await
+            .expect("sent");
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a first frame");
+        assert!(matches!(first, Some(UserResponse::Ok)), "{first:?}");
+        assert!(ctx.browser_channels.lock().await.contains_key(&key), "the channel is registered");
+
+        drop(rx);
+        let closed = std::time::Instant::now();
+        while ctx.browser_channels.lock().await.contains_key(&key) {
+            assert!(
+                closed.elapsed() < Duration::from_secs(5),
+                "the outbound connection closed, and the channel stayed registered"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        door.abort();
     }
 
     /// **A session-less streamed verb is not held to a session.** An invite is

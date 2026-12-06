@@ -13,9 +13,10 @@
 //!
 //! **Each entry point returns the ceremony's stream, and the type says so**
 //! (`io::Result<mpsc::Receiver<UserResponse>>`, #120). Every client of these
-//! verbs reads the answer with `send_streaming`, which ends only when the door
-//! closes the connection, and the door closes it after a stream and not after
-//! one frame. So a refusal before the ceremony starts is an `Err` (one error
+//! verbs reads the answer with `send_streaming`, which ends when the door
+//! closes the connection, or when its reader is dropped, which closes the
+//! connection from the client's side; and the door closes it after a stream and
+//! not after one frame. So a refusal before the ceremony starts is an `Err` (one error
 //! frame, then the door closes), or a frame on the stream before it ends; it
 //! cannot be a single frame left open, because there is no type to say one in.
 //!

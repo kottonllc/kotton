@@ -175,12 +175,13 @@ where
 /// request/response pattern).  A handler returns [`HandlerOutput::Stream`]
 /// when it wants to write an unbounded sequence of frames — e.g.
 /// `SubscribeEvents`.  After the stream channel closes the connection is
-/// terminated gracefully by the server.
+/// terminated gracefully by the server; a client that closes its connection
+/// first ends the stream then, and the handler's sender sees it.
 pub enum HandlerOutput<Resp> {
     /// Normal single-frame response.
     Single(Resp),
     /// Streaming: receive frames from `rx` and forward them to the client
-    /// until the sender is dropped.
+    /// until the sender is dropped or the client closes its connection.
     Stream(mpsc::Receiver<Resp>),
 }
 
@@ -223,7 +224,9 @@ where
     /// - [`HandlerOutput::Single`]: the server writes one response frame and
     ///   loops back to read the next request (identical to `accept_with_session`).
     /// - [`HandlerOutput::Stream`]: the server drains the channel, writing one
-    ///   frame per item, then terminates the connection when the channel closes.
+    ///   frame per item, then terminates the connection when the channel closes,
+    ///   or when the client closes its connection first ([`drain`]), dropping the
+    ///   channel's receiver so its sender sees the end.
     ///
     /// The session slot type `S` is caller-defined. A fresh `Arc<Mutex<Option<S>>>`
     /// is created for each accepted connection. `S = String` gives the simple
@@ -283,14 +286,10 @@ where
                                 break;
                             }
                         }
-                        Ok(HandlerOutput::Stream(mut rx)) => {
-                            // Drain the stream — one frame per item.
-                            while let Some(frame) = rx.recv().await {
-                                if write_frame(&mut *connection, &frame).await.is_err() {
-                                    break;
-                                }
-                            }
-                            // Stream ended — close connection.
+                        Ok(HandlerOutput::Stream(rx)) => {
+                            // The stream ends with its handler or with its client;
+                            // either way the connection closes here.
+                            drain(&mut *connection, rx).await;
                             break;
                         }
                         Err(e) => {
@@ -300,6 +299,64 @@ where
                     }
                 }
             });
+        }
+    }
+}
+
+/// What the door reads of a client while it answers that client's stream, at a time.
+/// Bytes read are no request and are given no answer.
+const UNASKED_READ: usize = 512;
+
+/// Answer a stream: write each frame `rx` yields, in order, and read the client while
+/// doing so.
+///
+/// **A stream ends with its handler or with its client.** The handler ends it by
+/// dropping its sender. The client ends it by closing its connection, or by the
+/// connection failing: a read that gives the end of the stream, or an error, ends the
+/// stream at once, whether or not a frame is passing. `rx` is dropped on return, so the
+/// handler's sender sees the end then, and the caller closes the connection. A socket
+/// reads a client that closed only its writing side as one that closed, and a named pipe
+/// has no such half; no client of these doors does either before it is done reading.
+///
+/// **A client that writes while its stream is answered is not answered.** What it
+/// writes is read, at most [`UNASKED_READ`] bytes at a time, and dropped: it is no
+/// request, and the stream goes on.
+///
+/// A frame waiting is written before the client is read again, so a client that writes
+/// without pause does not hold its own stream back. The read is abandoned and begun
+/// again around each frame written; nothing it would have read is wanted.
+async fn drain<Resp: Serialize>(conn: &mut dyn Connection, mut rx: mpsc::Receiver<Resp>) {
+    use std::task::Poll;
+
+    enum Next<R> {
+        Frame(Option<R>),
+        Read(kotton_sys::ipc::IpcResult<usize>),
+    }
+
+    let mut unasked = [0u8; UNASKED_READ];
+    loop {
+        let next = {
+            let mut read = conn.read(&mut unasked);
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(frame) = rx.poll_recv(cx) {
+                    return Poll::Ready(Next::Frame(frame));
+                }
+                read.as_mut().poll(cx).map(Next::Read)
+            })
+            .await
+        };
+        match next {
+            Next::Frame(Some(frame)) => {
+                if write_frame(conn, &frame).await.is_err() {
+                    return;
+                }
+            }
+            // The handler ended the stream.
+            Next::Frame(None) => return,
+            // The client wrote something: read, and dropped.
+            Next::Read(Ok(n)) if n > 0 => {}
+            // The client closed its connection, or the connection failed.
+            Next::Read(_) => return,
         }
     }
 }
@@ -565,6 +622,160 @@ mod tests {
         let after = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
         assert!(after.is_err(), "a `Single` ended the stream after all: {after:?}");
         serving.abort();
+    }
+
+    /// A streaming door whose every stream's sender is handed to the test, which
+    /// writes on it, and drops it, as the handler would. The door writes nothing
+    /// of its own.
+    async fn a_stream_door(endpoint: &IpcEndpoint) -> (tokio::task::JoinHandle<io::Result<()>>, mpsc::UnboundedReceiver<mpsc::Sender<Resp>>) {
+        let server = ChannelAcceptor::<Req, Resp>::listen(endpoint.clone(), PeerUsers::OwnUser).await.expect("bind");
+        let (hand, senders) = mpsc::unbounded_channel();
+        let serving = tokio::spawn(async move {
+            server
+                .accept_with_session_streaming::<_, _, ()>(move |_req, _caller, _session| {
+                    let hand = hand.clone();
+                    async move {
+                        let (tx, rx) = mpsc::channel(1);
+                        let _ = hand.send(tx);
+                        Ok(HandlerOutput::Stream(rx))
+                    }
+                })
+                .await
+        });
+        (serving, senders)
+    }
+
+    /// A client's connection, opened with nothing but the socket: it writes what
+    /// the test writes and reads what the door writes, and no more.
+    async fn a_raw_client(endpoint: &IpcEndpoint) -> crate::OsConnection {
+        for _ in 0..100 {
+            if let Ok(c) = crate::OsConnection::connect(endpoint).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the acceptor never listened");
+    }
+
+    /// **A client's close ends its stream, with no frame written.** The handler's
+    /// stream is open and quiet; the client closes its connection; the handler's
+    /// sender sees the end, and the door wrote the client nothing.
+    #[tokio::test]
+    async fn a_clients_close_ends_the_handlers_stream_with_no_frame_written() {
+        let (_dir, endpoint) = a_socket();
+        let (serving, mut senders) = a_stream_door(&endpoint).await;
+        let mut raw = a_raw_client(&endpoint).await;
+        write_all(&mut raw, &frame(&Req::Ping).expect("framed")).await.expect("the request");
+        let tx = tokio::time::timeout(Duration::from_secs(5), senders.recv())
+            .await
+            .expect("the handler ran")
+            .expect("a sender");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!tx.is_closed(), "the stream ended before its client closed");
+
+        drop(raw);
+        tokio::time::timeout(Duration::from_secs(5), tx.closed())
+            .await
+            .expect("the client closed, and the handler's stream did not end");
+        serving.abort();
+    }
+
+    /// **A stream's client closes with its reader.** The door here is a bare
+    /// listener that writes nothing, so no frame is passing; the client's receiver
+    /// is dropped, and the door reads the end of the connection, having read the
+    /// request and nothing after it.
+    #[tokio::test]
+    async fn a_dropped_reader_closes_the_clients_connection() {
+        let (_dir, endpoint) = a_socket();
+        let listener = crate::OsListener::bind(endpoint.clone()).await.expect("bind");
+        let served = tokio::spawn(async move {
+            let mut accepted = listener.accept_with_peer().await.expect("accept");
+            let mut got = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                match accepted.connection.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            got
+        });
+        let rx = a_client(&endpoint).await.send_streaming(&Req::Ping).await.expect("sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!served.is_finished(), "the connection closed while its reader was held");
+
+        drop(rx);
+        let got = tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the reader was dropped, and the connection stayed open")
+            .expect("join");
+        assert_eq!(got, frame(&Req::Ping).expect("framed"), "the client wrote more than its request");
+    }
+
+    /// **Bytes a client writes while its stream is answered are answered
+    /// nothing, and the stream goes on.** Mid-stream the client writes a whole
+    /// request and then bytes that are no frame; the handler's next frame
+    /// reaches it, nothing else does, the handler's sender is still open, and
+    /// the stream ends when the handler ends it.
+    #[tokio::test]
+    async fn bytes_written_during_a_stream_are_answered_nothing_and_the_stream_goes_on() {
+        let (_dir, endpoint) = a_socket();
+        let (serving, mut senders) = a_stream_door(&endpoint).await;
+        let mut raw = a_raw_client(&endpoint).await;
+        write_all(&mut raw, &frame(&Req::Ping).expect("framed")).await.expect("the request");
+        let tx = tokio::time::timeout(Duration::from_secs(5), senders.recv())
+            .await
+            .expect("the handler ran")
+            .expect("a sender");
+
+        write_all(&mut raw, &frame(&Req::Fail).expect("framed")).await.expect("a second request");
+        write_all(&mut raw, &[0xff; 2048]).await.expect("bytes that are no frame");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!tx.is_closed(), "bytes written mid-stream ended the stream");
+        assert!(senders.try_recv().is_err(), "bytes written mid-stream were taken as a request");
+
+        tx.send(Resp::Pong).await.expect("the stream is open");
+        drop(tx);
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await.expect("the stream ended") {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        assert_eq!(got, frame(&Resp::Pong).expect("framed"), "the door answered what was written mid-stream");
+        serving.abort();
+    }
+
+    /// **A read that fails mid-stream ends the stream, with no frame written.**
+    /// The connection is shut down, so its read reports an error rather than
+    /// EOF; the drain is run on a thread of its own, so a drain that read on
+    /// past the error would leave this test waiting, not hang it.
+    #[test]
+    fn a_failed_read_ends_the_stream_with_no_frame_written() {
+        let conn = crate::MemoryConnection::new();
+        let mut draining = conn.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(draining.shutdown())
+            .expect("shut down");
+        let (tx, rx) = mpsc::channel::<Resp>(1);
+        let (ended, ends) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime")
+                .block_on(drain(&mut draining, rx));
+            let _ = ended.send(());
+        });
+        assert!(
+            ends.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the read failed, and the stream did not end"
+        );
+        assert!(tx.is_closed(), "the stream ended, and its receiver was kept");
+        assert!(conn.written_frames().is_empty(), "a frame was written after the read failed");
     }
 
     /// A uid that is not this process's: the peer a test with one uid stands in.
