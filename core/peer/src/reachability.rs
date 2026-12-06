@@ -428,7 +428,7 @@ impl Reachability {
     pub async fn bind_door_listener(&self) -> Result<QuicDoorListener> {
         let door = self.peer_door().map_err(|e| anyhow::anyhow!("no door for the local-network door: {e}"))?;
         let bind = SocketAddr::from((crate::scope::inbound_bind_ip(), 0));
-        let listener = QuicDoorListener::bind(bind, door)
+        let listener = QuicDoorListener::bind(bind, kotton_net::transport::quic::connection::fixed(door))
             .map_err(|e| anyhow::anyhow!("failed to bind the local door on {bind}: {e}"))?;
         tracing::info!(%bind, "local-network door open");
         Ok(listener)
@@ -475,7 +475,7 @@ impl Reachability {
         let local_only = crate::scope::local_only();
         let bind = SocketAddr::from((crate::scope::bind_ip_for(local_only), port));
 
-        let listener = QuicDoorListener::bind(bind, door).map_err(|e| {
+        let listener = QuicDoorListener::bind(bind, kotton_net::transport::quic::connection::fixed(door)).map_err(|e| {
             anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}")
         })?;
         // Read back off the socket: the only source that is right for a port-0 bind.

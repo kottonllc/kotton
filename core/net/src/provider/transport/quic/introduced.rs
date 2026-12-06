@@ -247,7 +247,7 @@ pub fn listen_introduced(
     let socket = IntroducedSocket::new(std_socket, expect)
         .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
     let counts = socket.counts();
-    let listener = QuicDoorListener::for_one_session(Arc::new(socket), door, Openings::default())?;
+    let listener = QuicDoorListener::for_one_session(Arc::new(socket), super::connection::fixed(door), Openings::default())?;
     Ok((listener, counts))
 }
 

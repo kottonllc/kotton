@@ -73,7 +73,7 @@ mod tests {
             .unwrap(),
         );
         let door = Door::one(&ed25519_dalek::SigningKey::from_bytes(&[1; 32]), Arc::new(HeldKeys::only(Default::default())));
-        let listener = Arc::new(QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap());
+        let listener = Arc::new(QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), kotton_net::transport::quic::connection::fixed(door)).unwrap());
         listener.close();
         let handler: PeerHandler = kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ());
         let accept = rt.spawn_door_accept_loop(listener, handler);

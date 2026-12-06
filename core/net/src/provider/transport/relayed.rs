@@ -2183,11 +2183,7 @@ mod tests {
             assert_eq!(door_side.unwrap().0, pub_of(towards), "the door names the standing that answered");
         }
 
-        let listener = QuicDoorListener::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::into_inner(door).expect("the one handle to the door"),
-        )
-        .unwrap();
+        let listener = QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), Arc::new(move || Arc::clone(&door))).unwrap();
         let addr = listener.local_addr();
         for towards in [&second, &first] {
             let (offer, responder) = (CircuitOffer::default(), pub_of(towards));
@@ -2247,6 +2243,26 @@ mod tests {
         let mut written = Vec::new();
         c_io.read_to_end(&mut written).await.unwrap();
         assert!(written.is_empty(), "the door wrote {} bytes", written.len());
+
+        // At a QUIC listener: the opening is read whole and the connection closed on, with no
+        // byte written on its stream.
+        let listener = crate::transport::quic::connection::QuicDoorListener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::transport::quic::connection::fixed(Door::new(Vec::new()).unwrap()),
+        )
+        .expect("a listener of no standing binds");
+        let mut stream = crate::transport::quic::connection::open_stream(listener.local_addr(), None, Duration::from_secs(5))
+            .await
+            .expect("a QUIC connection");
+        stream.write_all(&opening).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut written = Vec::new();
+        let read = tokio::time::timeout(ADMIT_WAIT + Duration::from_secs(2), stream.read_to_end(&mut written))
+            .await
+            .expect("the listener closes");
+        assert!(read.is_ok() || written.is_empty(), "the stream ends: {read:?}");
+        assert!(written.is_empty(), "the listener wrote {} bytes", written.len());
+        assert!(stream.connection().close_reason().is_some(), "the connection is closed on");
     }
 
     /// A reservation holds at most [`MAX_OPENING`] circuits in their opening; a place frees

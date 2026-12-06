@@ -141,7 +141,7 @@ impl KnockFront {
             knock,
             rx: std::sync::Mutex::new(rx),
         };
-        let listener = QuicDoorListener::on_socket(Arc::new(socket), door, Openings::default())?;
+        let listener = QuicDoorListener::on_socket(Arc::new(socket), super::connection::fixed(door), Openings::default())?;
         self.doors.write().unwrap().insert(knock, tx);
         Ok(listener)
     }

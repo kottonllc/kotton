@@ -228,7 +228,7 @@ fn introduced_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
 /// A listener at loopback answering under `door_key`, admitting the live set `keys`.
 fn listening(door_key: &SigningKey, keys: Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>>) -> QuicDoorListener {
     let door = Door::one(door_key, Arc::new(HeldKeys::only(keys)));
-    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door).unwrap()
+    QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), kotton_net::transport::quic::connection::fixed(door)).unwrap()
 }
 
 fn held(keys: &[&SigningKey]) -> Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>> {
