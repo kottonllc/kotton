@@ -23,7 +23,7 @@
 //! |---|---|---|
 //! | `origin` | the trust floor — a `Remote` connection cannot reach a `Local`-tier verb | bound from the credential at `Authenticate` |
 //! | `scope` | an allow-list of variant names | **supplied by the caller**; `None` means no restriction |
-//! | `principal` | whether this is a disarmed deputy (RFC-0043 P1), which may only mint | the token's registration |
+//! | `principal` | whether this is a disarmed deputy (RFC-0043 P1), answered only the verbs on its own list | the token's registration |
 //!
 //! **Two properties of `scope` are worth knowing before relying on it.** It is
 //! *client-declared* — a caller narrowing itself, which is worth having and is
@@ -141,10 +141,8 @@ pub enum UserRequest {
     /// (e.g. `["ReadFile", "WriteFile"]`). When present and non-empty,
     /// `kuserd` will reject any request whose variant is not in this list
     /// (see `UserResponse::NotInScope`). A `None` or empty scope means full
-    /// access: what `kotton-client` asks for, and the CLI through it, and what
-    /// `kquicd` asks for when it mints a session for a peer it authenticated
-    /// and when it forwards a remote request. `kquicd`'s own administrative
-    /// connection and its refresh of the authorized keys ask for a scope.
+    /// access: what `kotton-client` asks for, and the CLI through it. `kquicd`
+    /// asks for `GatewayOpen` and `GatewayBytes` as its scope.
     /// This is a backwards-compatible addition, callers that omit `scope`
     /// continue to work unchanged.
     ///
@@ -234,18 +232,6 @@ pub enum UserRequest {
     PurgeFile {
         user_id: String,
         path: String,
-    },
-
-    /// Exchange evidence about a third party for a session **minted for that
-    /// party** (RFC-0043).
-    ///
-    /// The only operation a gateway's bootstrap token may invoke. A gateway holds
-    /// no authority of its own beyond the right to ask for one on someone's
-    /// behalf, so a compromised gateway inherits the principals currently
-    /// connected rather than the whole account.
-    MintPrincipalSession {
-        user_id: String,
-        evidence: PrincipalEvidence,
     },
 
     /// One frame of a browser's sealed channel (RFC-0078 GW3), relayed by
@@ -1396,25 +1382,6 @@ pub enum UserRequest {
     ///
     /// Answered with `QuicGatewayStatusResult`.
     QuicGatewayStatus,
-    /// Return the raw Ed25519 public-key bytes (hex) for every DID in `paired_nodes`
-    /// for `user_id`.
-    ///
-    /// Used by `kquicd` to build its in-memory authorised-client allowlist.
-    ///
-    /// Answered with `AuthorizedClients`.
-    GetAuthorizedClients {
-        user_id: String,
-    },
-    /// Return the Ed25519 signing key bytes (32 bytes, raw) for `user_id`.
-    ///
-    /// Used by `kquicd` to construct the QUIC mTLS server certificate that
-    /// remote clients verify against the node DID.  `Local`-tier —
-    /// never callable from a remote gateway connection.
-    ///
-    /// Answered with `DeviceCert`.
-    GetDeviceCert {
-        user_id: String,
-    },
 
     // -- HTTP gateway (RFC-0016) ----------------------------------------------
     /// Enable or reconfigure the HTTP gateway sidecar (`khttpd`).
@@ -2836,7 +2803,6 @@ impl UserRequest {
             Self::ListConflicts { user_id, .. } => Some(user_id),
             Self::ResolveConflict { user_id, .. } => Some(user_id),
             Self::PurgeFile { user_id, .. } => Some(user_id),
-            Self::MintPrincipalSession { user_id, .. } => Some(user_id),
             Self::ReadSealed { user_id, .. } => Some(user_id),
             Self::ListSealed { user_id, .. } => Some(user_id),
             Self::WriteSealed { user_id, .. } => Some(user_id),
@@ -2996,8 +2962,6 @@ impl UserRequest {
             // VFS watch (RFC-0017)
             Self::VfsWatch { user_id, .. } => Some(user_id),
             // QUIC gateway (RFC-0015) — user-scoped operations
-            Self::GetAuthorizedClients { user_id } => Some(user_id),
-            Self::GetDeviceCert { user_id } => Some(user_id),
             // HTTP gateway (RFC-0016) — user-scoped operations
             Self::WebShellPair { user_id, .. } => Some(user_id),
             Self::BrowserDeviceList { user_id } => Some(user_id),
@@ -3199,7 +3163,6 @@ impl UserRequest {
             Self::ListConflicts { .. } => "ListConflicts",
             Self::ResolveConflict { .. } => "ResolveConflict",
             Self::PurgeFile { .. } => "PurgeFile",
-            Self::MintPrincipalSession { .. } => "MintPrincipalSession",
             Self::BrowserFrame { .. } => "BrowserFrame",
             Self::ReadSealed { .. } => "ReadSealed",
             Self::ListSealed { .. } => "ListSealed",
@@ -3248,8 +3211,6 @@ impl UserRequest {
             Self::ConfigStatus => "ConfigStatus",
             Self::QuicGatewaySet { .. } => "QuicGatewaySet",
             Self::QuicGatewayStatus => "QuicGatewayStatus",
-            Self::GetAuthorizedClients { .. } => "GetAuthorizedClients",
-            Self::GetDeviceCert { .. } => "GetDeviceCert",
             Self::WebShellSet { .. } => "WebShellSet",
             Self::WebShellStatus => "WebShellStatus",
             Self::WebShellPair { .. } => "WebShellPair",
@@ -3405,7 +3366,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "GatewayBytes",
     "GatewayOpen",
     "GetActiveSession",
-    "GetAuthorizedClients",
     "GetHandlerFor",
     "GetKeyHealth",
     "GetLockPolicy",
@@ -3432,7 +3392,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "MessageDeliveries",
     "MessagePollInbox",
     "MessageSend",
-    "MintPrincipalSession",
     "MountEvict",
     "MountList",
     "MountPath",
@@ -3516,9 +3475,9 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize,
 )]
 pub enum ConnTrustOrigin {
-    /// A network peer, via a gateway session kuserd minted (`kquicd` / `khttpd`),
-    /// or a gateway acting as itself. Least privileged: may invoke only
-    /// `Remote`-tier operations.
+    /// A gateway or a carrier acting as itself (`khttpd`, `kquicd`), on the token the
+    /// daemon minted for its start. Least privileged: may invoke only `Remote`-tier
+    /// operations, and of those only the ones on its own list.
     Remote,
     /// A session minted from a sealed channel to a device the person admitted by
     /// ceremony — today, a browser DEC-0053 paired (`Principal::Browser`).
@@ -3562,13 +3521,15 @@ pub enum Principal {
     /// spawned it, in the runner's typed frames and host calls (`crate::runner`), as
     /// the [`ConnTrustOrigin::Local`] tier says.
     LocalOperator,
-    /// A gateway sidecar acting **as itself**, holding only its bootstrap token.
+    /// A gateway sidecar acting **as itself**: `khttpd`, holding only its bootstrap token.
     ///
-    /// Its sole authority is to exchange evidence about a third party for a
-    /// session minted for that party (P1). It is a distinct variant rather than
-    /// an absent principal so the restriction is something the type system can
-    /// carry: a handler asking "who is calling?" gets an answer that is checkable,
-    /// not a `None` that every call site must remember to interpret.
+    /// It carries a browser's sealed channel both ways and asks for nothing else:
+    /// `Authenticate`, `CallerInfo`, `GetActiveSession`, `BrowserFrame` and
+    /// `BrowserOutbound`, and every other verb is refused it. Every frame it carries is
+    /// sealed under a key it never had. It is a distinct variant rather than an absent
+    /// principal so the restriction is something the type system can carry: a handler
+    /// asking "who is calling?" gets an answer that is checkable, not a `None` that every
+    /// call site must remember to interpret.
     Gateway,
     /// A carrier acting as itself: `kquicd`, holding the token the daemon minted for one start
     /// of it and no other.
@@ -3589,32 +3550,9 @@ pub enum Principal {
         /// revoke, never the credential itself.
         credential_id: String,
     },
-    /// A remote client authenticated by mutual TLS, identified by its verified DID.
-    ///
-    /// The DID is **asserted by `kquicd`**: kuserd did not observe the handshake
-    /// and cannot re-derive it. kuserd validates what it can — the DID must be a
-    /// currently authorised client. This is a named trust boundary, not an
-    /// oversight; closing it requires kuserd to terminate TLS itself (RFC-0043
-    /// Alternatives).
-    RemoteClient {
-        /// The peer's `did:key:…` DID as verified during the TLS handshake.
-        did: String,
-    },
 }
 
 impl Principal {
-    /// Whether this principal is one of the user's own enrolled devices.
-    ///
-    /// Sealed replication (RFC-0041) and other own-device operations gate on this.
-    /// A `Browser` is never an own device: it holds a credential, not a device
-    /// identity, however privileged its session.
-    pub fn own_device_did(&self) -> Option<&str> {
-        match self {
-            Self::RemoteClient { did } => Some(did),
-            Self::LocalOperator | Self::Gateway | Self::Carrier | Self::Browser { .. } => None,
-        }
-    }
-
     /// Whether this principal is answered the verbs of its own list and no other: a gateway's
     /// and a carrier's, each acting as itself, which hold no authority over the person's data.
     pub fn is_held_to_its_list(&self) -> bool {
@@ -3624,12 +3562,11 @@ impl Principal {
     /// The RFC-0035 trust origin a session for this principal is bound to.
     ///
     /// Only a direct local client on the OS-protected socket is `Local`. A
-    /// gateway acting as itself and a peer authenticated by mutual TLS are
-    /// `Remote`: nothing about either says a person is watching. A browser is
-    /// `Paired` (DEC-0057) — it reaches kuserd through a gateway like the other
-    /// two, and unlike them it proved a human by the six-digit ceremony, holds a
-    /// device key of its own, and speaks inside a channel the gateway cannot
-    /// open. Deriving origin here, from *who* the credential says is calling,
+    /// gateway and a carrier, each acting as itself, are `Remote`: nothing about
+    /// either says a person is watching. A browser is `Paired` (DEC-0057) — it
+    /// reaches kuserd through a gateway, and unlike a gateway it proved a human by
+    /// the six-digit ceremony, holds a device key of its own, and speaks inside a
+    /// channel the gateway cannot open. Deriving origin here, from *who* the credential says is calling,
     /// leaves no parallel bookkeeping a mint site can forget to update: a
     /// session's floor is a property of its principal, not of which map its
     /// token landed in.
@@ -3637,27 +3574,9 @@ impl Principal {
         match self {
             Self::LocalOperator => ConnTrustOrigin::Local,
             Self::Browser { .. } => ConnTrustOrigin::Paired,
-            Self::Gateway | Self::Carrier | Self::RemoteClient { .. } => ConnTrustOrigin::Remote,
+            Self::Gateway | Self::Carrier => ConnTrustOrigin::Remote,
         }
     }
-}
-
-/// Evidence a gateway presents to mint a session for the party behind it.
-///
-/// The gateway does not name a principal; it hands over what it received and
-/// kuserd decides. That inversion is the point — see [`Principal`].
-#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum PrincipalEvidence {
-    /// The raw Ed25519 public key `kquicd` read from the peer certificate the
-    /// TLS handshake verified, hex-encoded.
-    ///
-    /// The gateway reports **what it saw**, not a conclusion drawn from it —
-    /// kuserd checks the key against the authorised set and derives the DID
-    /// itself. Keeping the transformation on the kuserd side means a bug in the
-    /// network-facing sidecar cannot express a peer identity that its certificate
-    /// does not actually carry. See [`Principal::RemoteClient`] for the boundary
-    /// that remains.
-    VerifiedPeerKey { pubkey_hex: String },
 }
 
 impl UserRequest {
@@ -3799,7 +3718,6 @@ impl UserRequest {
             | Self::ModelRemove { .. }
             | Self::ModelUse { .. }
             | Self::QuicGatewayStatus { .. }
-            | Self::GetDeviceCert { .. }
             | Self::WebShellSet { .. }
             | Self::WebShellStatus { .. }
             | Self::WebShellPair { .. }
@@ -4035,7 +3953,6 @@ impl UserRequest {
             | Self::DeleteFile { .. }
             | Self::ListConflicts { .. }
             | Self::ResolveConflict { .. }
-            | Self::MintPrincipalSession { .. }
             | Self::BrowserFrame { .. }
             | Self::BrowserOutbound { .. }
             | Self::GatewayOpen
@@ -4077,7 +3994,6 @@ impl UserRequest {
             // ports and binds — and this is the one fact split out of it.
             | Self::ReachStatus { .. }
             | Self::ConfigStatus { .. }
-            | Self::GetAuthorizedClients { .. }
             | Self::RecordInsert { .. }
             | Self::RecordQuery { .. }
             | Self::RecordSearch { .. }
@@ -4177,10 +4093,6 @@ mod trust_origin_tests {
             ConnTrustOrigin::Paired,
         );
         assert_eq!(Principal::Gateway.trust_origin(), ConnTrustOrigin::Remote);
-        assert_eq!(
-            Principal::RemoteClient { did: "did:key:z".into() }.trust_origin(),
-            ConnTrustOrigin::Remote,
-        );
         assert_eq!(Principal::LocalOperator.trust_origin(), ConnTrustOrigin::Local);
     }
 
@@ -4890,7 +4802,7 @@ mod secret_debug_tests {
     /// whether one is set, or the surface says otherwise and this names it.
     #[test]
     fn every_field_named_for_a_secret_is_secret_text_on_the_recorded_surface() {
-        const SECRET_NAMES: [&str; 11] = [
+        const SECRET_NAMES: [&str; 10] = [
             "passphrase",
             "pin",
             "recovery_key",
@@ -4901,12 +4813,11 @@ mod secret_debug_tests {
             "code",
             "session_token",
             "credentials",
-            "signing_key_bytes",
         ];
         const SECRET_TYPES: [&str; 3] = ["SecretText", "SecretValue", "SecretBytes"];
         let surfaces = [
             ("request", include_str!("../../wire-surface.txt"), 22),
-            ("response", include_str!("../../response-surface.txt"), 12),
+            ("response", include_str!("../../response-surface.txt"), 10),
             ("peer request", include_str!("../../peer-request-surface.txt"), 1),
             // No field of the vault's peer wire is named for a secret today;
             // the rule still holds for one written tomorrow.
@@ -5002,7 +4913,6 @@ mod target_user_id_tests {
             UserRequest::ListConflicts { user_id: u() },
             UserRequest::ResolveConflict { user_id: u(), path: s(), keep: None },
             UserRequest::PurgeFile { user_id: u(), path: s() },
-            UserRequest::MintPrincipalSession { user_id: u(), evidence: PrincipalEvidence::VerifiedPeerKey { pubkey_hex: s() } },
             UserRequest::GatewayEnroll { user_id: u(), code: secret(), ttl_seconds: 0 },
             UserRequest::DeviceAdmit { user_id: u(), code: secret(), ttl_seconds: 0, posture: Default::default(), operator_of: None },
             UserRequest::DeviceInvite { user_id: u(), ttl_seconds: 0, as_name: None },
@@ -5068,8 +4978,6 @@ mod target_user_id_tests {
             UserRequest::ModelList { user_id: u() },
             UserRequest::ModelRemove { user_id: u(), model: s() },
             UserRequest::ModelUse { user_id: u(), model: s(), rebuild_index: false },
-            UserRequest::GetAuthorizedClients { user_id: u() },
-            UserRequest::GetDeviceCert { user_id: u() },
             UserRequest::WebShellPair { user_id: u(), ttl_seconds: 0 },
             UserRequest::BrowserDeviceList { user_id: u() },
             UserRequest::BrowserDeviceRevoke { user_id: u(), name: s() },

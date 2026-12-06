@@ -466,7 +466,6 @@ pub(super) const GATEWAY_VERBS: &[&str] = &[
     "GetActiveSession",
     "BrowserFrame",
     "BrowserOutbound",
-    "MintPrincipalSession",
 ];
 
 /// The verbs a carrier acting as itself is answered (`kquicd`): to authenticate and say who
@@ -1090,14 +1089,12 @@ async fn answer_request(
                         } else {
                             kotton_wire::ipc::Principal::LocalOperator
                         });
-                    // Origin derives from the principal — a gateway acting as
-                    // itself and an mTLS peer are Remote, a browser the
+                    // Origin derives from the principal — a gateway and a
+                    // carrier, each acting as itself, are Remote, a browser the
                     // sealed-channel ceremony admitted is Paired, and only a
-                    // direct local client is Local. Keyed on `gateway_tokens`
-                    // membership instead, which holds only *bootstrap* tokens, a
-                    // gateway-*minted* session would arrive Local and the floor
-                    // would be a no-op for exactly the network-facing traffic it
-                    // exists to floor.
+                    // direct local client is Local. A session's floor is a
+                    // property of who its credential says is calling, not of
+                    // which map its token is in.
                     let origin = principal.trust_origin();
                     *conn_session.lock().unwrap() = Some(ConnSessionData {
                         token,
@@ -1230,21 +1227,6 @@ async fn answer_request(
                 &file_host(runtime, &**sync_resources),
                 user_id,
                 path,
-            )
-            .await
-        }
-
-        // -- Per-principal sessions -------------------------------------------
-        UserRequest::MintPrincipalSession { user_id, evidence } => {
-            // Resolving the store is the residency check: a name nobody here
-            // holds mints nothing, and the error says so.
-            let _resident = session_db().await?;
-            handlers::device_config::mint_principal_session(
-                sessions,
-                principal_sessions,
-                paired_keys,
-                user_id,
-                evidence,
             )
             .await
         }
@@ -1808,12 +1790,6 @@ async fn answer_request(
         } => handlers::device_config::quic_gateway_set(device_db, enabled, port, bind, allow).await,
         UserRequest::QuicGatewayStatus => {
             handlers::device_config::quic_gateway_status(device_db).await
-        }
-        UserRequest::GetAuthorizedClients { user_id } => {
-            handlers::device_config::get_authorized_clients(db, user_id).await
-        }
-        UserRequest::GetDeviceCert { user_id } => {
-            handlers::device_config::get_device_cert(&user_id, runtime.secrets()).await
         }
 
         // -- HTTP gateway -----------------------------------------------------

@@ -19,13 +19,11 @@
 //! error frame and then the end. There is no reader-side timeout and no list of
 //! frames a client must recognise as last, because neither side has to guess.
 //!
-//! **One gate, before any verb's own work.** Every verb here once carried its
-//! own session check, and they were not the same rule — a gateway's
-//! `MintPrincipalSession` session satisfied them, so a `Remote` origin could
-//! reach `Local`-tier `DeviceAdd`. The rule now lives in
-//! [`dispatch::stream_entry`], the same functions `handle_request`
-//! reads (both end in one session guard, `dispatch::session_entry`), and it is
-//! read here once, before the verb's opening runs. The opening
+//! **One gate, before any verb's own work.** No verb here carries a session
+//! check of its own. The rule lives in [`dispatch::stream_entry`], the same
+//! functions `handle_request` reads (both end in one session guard,
+//! `dispatch::session_entry`), and it is read here once, before the verb's
+//! opening runs. The opening
 //! is a future that has not been polled when the gate reads the request, so a
 //! refused verb does nothing at all: no desk is registered, no relay is read,
 //! no ceremony reserves a code.
@@ -487,10 +485,9 @@ mod tests {
         ]
     }
 
-    /// A gateway acting as itself: its token is mint-only, so the gate refuses
-    /// it every verb here but `BrowserOutbound`, which is on the mint-only list
-    /// and which the gate's session guard then refuses, for want of a live
-    /// session.
+    /// A gateway acting as itself: it is held to its list, so the gate refuses
+    /// it every verb here but `BrowserOutbound`, which is on its list and which
+    /// the gate's session guard then refuses, for want of a live session.
     fn a_gateway() -> ConnSessionData {
         let principal = Principal::Gateway;
         ConnSessionData {
@@ -614,7 +611,7 @@ mod tests {
     /// **A refused streaming request is its refusal, and then the end (#120).**
     ///
     /// Each verb a client reads with `send_streaming` is sent over a real
-    /// socket by a mint-only gateway, which the gate refuses, and `recv`
+    /// socket by a gateway held to its list, which the gate refuses, and `recv`
     /// returns the refusal and then `None`. Before this, the refusal was a
     /// `Single` and the door waited on the connection for a next request: the
     /// client had the refusal and no end.
@@ -640,7 +637,7 @@ mod tests {
     /// makes a refused verb do nothing. The compiler does not hold it: an arm
     /// whose argument expressions did the verb's work would build, and its
     /// stream would still end after the refusal, so the test above would stay
-    /// green. This holds it. Each verb is refused for a mint-only gateway, as
+    /// green. This holds it. Each verb is refused for a gateway held to its list, as
     /// above, and the two tables a verb that ran would have written are empty
     /// after it: the open web-shell desks, and the ceremonies waiting on a
     /// confirmation.

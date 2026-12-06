@@ -3,11 +3,8 @@
 //!
 //! Covers:
 //! 1. `QuicGatewaySet` / `QuicGatewayStatus` IPC round-trip.
-//! 2. `GetAuthorizedClients` returns paired-node public keys.
-//! 3. `GetDeviceCert` is blocked by scope enforcement (the RFC-0035 trust floor).
-//! 4. `REMOTE_ELIGIBLE` omits, preventing gateway-lifecycle variants from reaching kuserd
-//!    over a scoped connection (simulates what kquicd enforces at runtime).
-//! 5. The gateway is never handed a key: a paired device's dial, carried on a carrier's
+//! 2. `REMOTE_ELIGIBLE` omits the gateway's lifecycle verbs.
+//! 3. The gateway is never handed a key: a paired device's dial, carried on a carrier's
 //!    token through `GatewayOpen` and `GatewayBytes`, is answered at the peer listener's
 //!    door, and nothing the daemon answers the carrier holds a key.
 
@@ -156,86 +153,13 @@ async fn quic_gateway_set_and_status_roundtrip() {
     }
 }
 
-/// `GetAuthorizedClients` returns an empty list when no nodes are paired,
-/// and the response shape is correct.
-#[tokio::test]
-async fn get_authorized_clients_lists_paired_nodes() {
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
-    let token = env.client.session_token.clone().expect("session token");
-
-    let mut client = auth_client(&env.endpoint, &token, Some(vec!["GetAuthorizedClients"])).await;
-
-    let resp = client
-        .send(&UserRequest::GetAuthorizedClients {
-            user_id: USER.to_string(),
-        })
-        .await
-        .expect("GetAuthorizedClients send");
-
-    match resp {
-        UserResponse::AuthorizedClients { dids, pubkey_hexes } => {
-            // No nodes paired yet — list is empty but the shape is correct.
-            assert_eq!(
-                dids.len(),
-                pubkey_hexes.len(),
-                "dids and pubkeys must be the same length"
-            );
-        }
-        other => panic!("expected AuthorizedClients, got {other:?}"),
-    }
-}
-
-/// `GetDeviceCert` is absent from `REMOTE_ELIGIBLE`.
-/// Sending it over a scoped connection should return `NotInScope`.
-#[tokio::test]
-async fn get_device_cert_blocked_by_trust_floor() {
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
-    let token = env.client.session_token.clone().expect("session token");
-
-    // Open a connection with a scope that explicitly tries to include GetDeviceCert.
-    // The server's trust-floor check runs AFTER the scope check.
-    // We verify the variant is not REMOTE-eligible.
-    assert!(
-        !REMOTE_ELIGIBLE.contains(&"GetDeviceCert"),
-        "GetDeviceCert must not be REMOTE-eligible"
-    );
-
-    // Use a scoped connection (simulating kquicd's per-stream connection scope).
-    // A scope of None means "all allowed by scope" — the trust-floor gate
-    // is enforced separately by kquicd before forwarding.
-    // Here we test the full dispatch path does NOT execute GetDeviceCert when
-    // the caller has a scope that excludes it.
-    let mut client = auth_client(
-        &env.endpoint,
-        &token,
-        // Scope does NOT include GetDeviceCert — should get NotInScope from
-        // the IPC scope guard.
-        Some(vec!["DaemonStatus"]),
-    )
-    .await;
-
-    let resp = client
-        .send(&UserRequest::GetDeviceCert {
-            user_id: USER.to_string(),
-        })
-        .await
-        .expect("send");
-
-    assert!(
-        matches!(resp, UserResponse::NotInScope),
-        "GetDeviceCert should be NotInScope on a restricted connection, got {resp:?}"
-    );
-}
-
 /// `REMOTE_ELIGIBLE` omits the expected gateway-lifecycle variants.
 ///
 /// This is a compile-time / const verification test — it fails fast if someone
 /// accidentally removes an entry from the exclusion list.
 #[test]
 fn gateway_variants_are_not_remote_eligible() {
-    let required: &[&str] = &["QuicGatewaySet", "QuicGatewayStatus", "GetDeviceCert"];
+    let required: &[&str] = &["QuicGatewaySet", "QuicGatewayStatus"];
     for variant in required {
         assert!(
             !REMOTE_ELIGIBLE.contains(variant),
