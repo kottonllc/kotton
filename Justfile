@@ -176,8 +176,9 @@ test:
     # anyone who ran `cargo test --workspace` by hand. A test added to prove the
     # CLI works, not run by the gate that exists to run it. `kvaultd` is here for
     # `suite/headless.rs`, which installs it with the self-host adapter and starts it as
-    # its unit does.
-    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kvaultd
+    # its unit does. `kquicd` is here for `suite/did_transport.rs`, which runs the QUIC
+    # gateway against the suite's daemon as a second door.
+    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
     # The relay is its own workspace; the relay tests spawn this binary, from `out/relay`.
     cargo xtask build-relay
     cargo xtask bind-check
@@ -210,7 +211,7 @@ test:
 #
 # Build every input the integration suite needs, then run the suite tests named, exactly.
 test_suite +tests:
-    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kvaultd
+    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
     cargo xtask build-relay
     cargo xtask bind-check -- -p kotton-integration-tests --test suite -- --exact {{tests}}
 

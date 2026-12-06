@@ -1807,19 +1807,6 @@ impl DeviceDaemon {
         self.runtime.operational_did()
     }
 
-    /// Mint a **gateway bootstrap token** for `user_id`, exactly as sidecar spawn
-    /// does.
-    ///
-    /// The resulting token authenticates as `Principal::Gateway`: it may mint a
-    /// session for a third party and nothing else (mint-only). Intended for integration
-    /// tests that need to exercise the gateway credential without running a real
-    /// sidecar process.
-    /// The environment `kuserd` would hand `khttpd` at spawn, read from the
-    /// device configuration exactly as `supervise_khttpd` reads it.
-    ///
-    /// For integration tests that start the real `khttpd` binary themselves and
-    /// want to prove the stored configuration reaches its socket — the same
-    /// hand-over, not a test-only shortcut.
     /// The request-handling context: every shared handle a verb may need, bound
     /// once. Built for the IPC loop and for the peer path alike, so a verb that
     /// arrives over a relayed circuit is dispatched with the same state.
@@ -1862,6 +1849,12 @@ impl DeviceDaemon {
         }
     }
 
+    /// The environment `kuserd` would hand `khttpd` at spawn, read from the
+    /// device configuration exactly as `supervise_khttpd` reads it.
+    ///
+    /// For integration tests that start the real `khttpd` binary themselves and
+    /// want to prove the stored configuration reaches its socket — the same
+    /// hand-over, not a test-only shortcut.
     pub async fn khttpd_spawn_env(&self) -> io::Result<Vec<(&'static str, String)>> {
         Ok(
             kotton_device::config::ops::web_shell(self.device_db.as_ref())
@@ -1870,12 +1863,34 @@ impl DeviceDaemon {
         )
     }
 
+    /// Mint a token for `user_id` as `khttpd`'s spawn does.
+    ///
+    /// It authenticates as `Principal::Gateway`, which is answered the verbs on
+    /// a gateway's list (`dispatch::GATEWAY_VERBS`) and refused every other. For
+    /// integration tests that exercise the browser gateway's credential without
+    /// running `khttpd`.
     pub fn mint_gateway_bootstrap_token(&self, user_id: &str) -> String {
         let token = uuid::Uuid::new_v4().to_string();
         // Process-scoped for the same reason a real sidecar's token is: this
         // stands in for one.
         sessions::insert_process_scoped(&self.sessions, token.clone(), user_id.to_string());
         self.gateway_tokens.write().unwrap().insert(token.clone());
+        token
+    }
+
+    /// Mint a token for `user_id` as `kquicd`'s spawn does.
+    ///
+    /// It authenticates as `Principal::Carrier`, which is answered the verbs on
+    /// a carrier's list (`dispatch::CARRIER_VERBS`): `Authenticate`,
+    /// `CallerInfo`, `GatewayOpen` and `GatewayBytes`, and refused every other. For integration tests that carry a peer's link as the
+    /// QUIC gateway does, or run `kquicd` against this daemon.
+    pub fn mint_carrier_token(&self, user_id: &str) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        sessions::insert_process_scoped(&self.sessions, token.clone(), user_id.to_string());
+        self.principal_sessions
+            .write()
+            .unwrap()
+            .insert(token.clone(), kotton_wire::ipc::Principal::Carrier);
         token
     }
 

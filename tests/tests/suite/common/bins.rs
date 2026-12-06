@@ -35,6 +35,8 @@ pub enum Bin {
     MockRunner,
     /// The daemon `two_node_transfer` spawns.
     Kuserd,
+    /// The QUIC gateway `did_transport` runs as a second door.
+    Kquicd,
     /// The vault `headless` installs with the self-host adapter.
     Kvaultd,
     /// The relay — its own workspace, built into its own target directory.
@@ -42,7 +44,7 @@ pub enum Bin {
 }
 
 /// Every binary the suite runs, in the order a failure lists them.
-pub const ALL: [Bin; 5] = [Bin::Kotton, Bin::MockRunner, Bin::Kuserd, Bin::Kvaultd, Bin::Relay];
+pub const ALL: [Bin; 6] = [Bin::Kotton, Bin::MockRunner, Bin::Kuserd, Bin::Kquicd, Bin::Kvaultd, Bin::Relay];
 
 impl Bin {
     /// Cargo's name for it: what `--bin` takes.
@@ -51,6 +53,7 @@ impl Bin {
             Bin::Kotton => "kotton",
             Bin::MockRunner => "kotton-mock-runner",
             Bin::Kuserd => "kuserd",
+            Bin::Kquicd => "kquicd",
             Bin::Kvaultd => "kvaultd",
             Bin::Relay => "kotton-relay",
         }
@@ -76,6 +79,7 @@ impl Bin {
             Bin::Kotton => PathBuf::from(env!("KOTTON_BIN")),
             Bin::MockRunner => PathBuf::from(env!("MOCK_RUNNER_BIN")),
             Bin::Kuserd => PathBuf::from(env!("KUSERD_BIN")),
+            Bin::Kquicd => PathBuf::from(env!("KQUICD_BIN")),
             Bin::Kvaultd => PathBuf::from(env!("KVAULTD_BIN")),
             Bin::Relay => relay_built_at(),
         };
@@ -204,7 +208,7 @@ mod tests {
             .collect();
         let report = missing_report(Bin::Kvaultd, &all);
         assert!(report.starts_with("kvaultd is not built"), "{report}");
-        assert!(report.contains("The suite runs 5 binaries as processes, and 3 of them are not built"), "{report}");
+        assert!(report.contains("The suite runs 6 binaries as processes, and 3 of them are not built"), "{report}");
         for name in ["kotton-mock-runner", "kuserd", "kvaultd"] {
             assert!(report.contains(&format!("/t/debug/{name}")), "{name} unlisted:\n{report}");
         }
