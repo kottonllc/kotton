@@ -34,7 +34,7 @@ const BOUND: Duration = Duration::from_secs(10);
 /// is made to a label, sealed to this relay (answered nobody holds that door when nobody stands
 /// there, which a joiner waits out), and a holder comes with the value it was sent, which joins
 /// its leg to the open's. What it holds is what a test reads.
-mod relay {
+pub(super) mod relay {
     use kotton_handshake::relay::RelayChannel;
     use kotton_net::transport::relayed::WsByteStream;
     use kotton_wire::relay::{Answer, Come, Coming, Open, OpenAsk, Stand, KIND_COME, KIND_OPEN, KIND_STAND};
@@ -68,11 +68,20 @@ mod relay {
     }
 
     pub async fn spawn() -> Relay {
+        spawn_under(x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng)).await
+    }
+
+    /// [`spawn`], answering its channel under the Montgomery form of `key`: a relay a
+    /// device can hold by its line, which names `key`'s public half.
+    pub async fn spawn_as(key: &ed25519_dalek::SigningKey) -> Relay {
+        spawn_under(kotton_crypto::x25519::ed25519_priv_to_x25519(key)).await
+    }
+
+    async fn spawn_under(key: x25519_dalek::StaticSecret) -> Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the relay");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
-        let key = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 tokio::spawn(serve(tcp, Arc::clone(&shared), key.clone()));

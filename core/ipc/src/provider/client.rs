@@ -83,25 +83,46 @@ where
     /// reading stream frames until the sender (daemon) closes it.
     ///
     /// The spawned task sends frames into the channel until either:
-    /// - the connection is closed by the server, or
-    /// - the returned [`mpsc::Receiver`] is dropped (backpressure: the task
-    ///   will stop when the send fails).
+    /// - the connection is closed by the server, or fails, or
+    /// - the returned [`mpsc::Receiver`] is dropped.
+    ///
+    /// **A stream's client closes with its reader.** When the receiver is
+    /// dropped the connection is closed then, whether or not a frame is
+    /// passing, and the door ends the stream on reading the close. Nothing is
+    /// written on the connection after the request.
     pub async fn send_streaming(mut self, request: &Req) -> io::Result<mpsc::Receiver<Resp>>
     where
         Resp: Send + 'static,
         Req: Send + 'static,
         C: Send + 'static,
     {
+        use std::future::Future as _;
+        use std::task::Poll;
+
         self.write_request(request).await?;
 
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            // An error is the connection closing (or failing); either ends the stream.
-            while let Ok(frame) = self.read_frame().await {
+            loop {
+                // `None` once the receiver is dropped; otherwise the next frame, or
+                // the error that is the connection closing or failing.
+                let next = {
+                    let mut read = std::pin::pin!(self.read_frame());
+                    let mut gone = std::pin::pin!(tx.closed());
+                    std::future::poll_fn(|cx| {
+                        if gone.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        read.as_mut().poll(cx).map(Some)
+                    })
+                    .await
+                };
+                let Some(Ok(frame)) = next else { break };
                 if tx.send(frame).await.is_err() {
                     break; // receiver dropped
                 }
             }
+            // `self`, and with it the connection, is dropped here: closed.
         });
         Ok(rx)
     }
