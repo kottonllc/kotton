@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn after_the_stands_move_a_delivery_goes_to_the_address_they_are_at() {
         let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
-        let reach = Reachability::new(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32]));
+        let reach = crate::reachability::tests::standing(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32]));
         holding_its_relays(&reach);
         let (me, them) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes());
 
@@ -262,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn a_delivery_under_a_deadline_ends_at_it_while_the_stands_walk() {
         let ((kept, at_kept), (other, at_other)) = (relay_under(11).await, relay_under(11).await);
-        let reach = Arc::new(Reachability::new(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32])));
+        let reach = Arc::new(crate::reachability::tests::standing(standing_at(&kept, &key_of(11), &[&kept, &other]), SigningKey::from_bytes(&[1; 32])));
         holding_its_relays(&reach);
         let walking = Arc::new(tokio::sync::Notify::new());
         let walk = {
@@ -319,7 +319,7 @@ mod tests {
                 relay_key: Some(text.clone()),
                 ..standing_at(&kept, &key_of(11), &[&kept, &other])
             };
-            let reach = Reachability::new(nat, SigningKey::from_bytes(&[1; 32]));
+            let reach = crate::reachability::tests::standing(nat, SigningKey::from_bytes(&[1; 32]));
             holding_its_relays(&reach);
             let (me, them) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes());
             let mut failures = Vec::new();

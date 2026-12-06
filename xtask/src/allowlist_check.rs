@@ -41,7 +41,7 @@ use crate::user_database_check::{rel, walk};
 /// Each holder of the live allowlist, by file and the name it keeps the set under.
 pub(crate) const DECLARATIONS: &[(&str, &str)] = &[
     // Where the set is made and every handle to it handed out.
-    ("core/peer/src/reachability.rs", "paired_keys"),
+    ("core/peer/src/reachability.rs", "set"),
     // What a door reads at every connection.
     ("core/net/src/provider/transport/admits.rs", "keys"),
 ];

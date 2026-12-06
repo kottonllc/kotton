@@ -595,7 +595,7 @@ mod tests {
     fn dialer(k: &ed25519_dalek::SigningKey) -> Dialer {
         Dialer::new(
             k.clone(),
-            Arc::new(crate::Reachability::new(Default::default(), k.clone())),
+            Arc::new(crate::reachability::tests::standing(Default::default(), k.clone())),
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
         )
     }
@@ -983,7 +983,7 @@ mod tests {
 
     /// A device standing as `nat` says, with its relays held as the reservation loop holds them.
     fn device_at(nat: crate::nat::NatNetworkConfig) -> Dialer {
-        let reach = Arc::new(crate::Reachability::new(nat, key(1)));
+        let reach = Arc::new(crate::reachability::tests::standing(nat, key(1)));
         holding_its_relays(&reach);
         Dialer::new(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
     }

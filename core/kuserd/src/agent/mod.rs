@@ -247,10 +247,6 @@ pub(super) struct AgentContext {
     pub(super) browser_channels: browser_channel::BrowserChannels,
     /// A carrier's links to the peer listener's door, by name (`carrier_link`).
     pub(super) carrier_links: carrier_link::CarrierLinks,
-    /// What serves an admitted link's requests: the peer listener's handler,
-    /// built from the agent. `None` in a context built for one verb's work, which
-    /// answers no link.
-    pub(super) link_handler: Option<kotton_peer::PeerHandler>,
     /// Contact ceremonies in flight, and what a running one needs to reach the
     /// shell. Held here because a ceremony outlives the
     /// host call that starts it — see `agent::ceremony`.
@@ -1640,10 +1636,11 @@ impl DeviceDaemon {
         }
         println!("System daemon listening on {:?}", this.endpoint);
 
-        // The socket's context answers a carrier's links, with the peer
-        // listener's handler.
-        let mut ctx = this.agent_context();
-        ctx.link_handler = Some(this.build_peer_handler());
+        // The socket's context answers a carrier's links, at the peer listener's
+        // door: an admitted link is served by the handler of the device's standing,
+        // given here.
+        let ctx = this.agent_context();
+        this.runtime.serve_standing(this.build_peer_handler());
         // Still bound separately: these are used by the connection closure
         // itself rather than by request handling.
         let sessions = Arc::clone(&this.sessions);
@@ -1844,7 +1841,6 @@ impl DeviceDaemon {
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
             carrier_links: Arc::clone(&this.carrier_links),
-            link_handler: None,
             ceremonies: this.ceremonies.clone(),
             web_shell_setting: this.web_shell_setting.clone(),
         }

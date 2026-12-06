@@ -178,7 +178,8 @@ fn plain(listener: QuicDoorListener) -> Opens {
 /// The door for a person's own devices, as a device opens it on the local network: under
 /// `door_key`, admitting `admitted` from its live set.
 async fn own_devices_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
-    let reachability = kotton_peer::Reachability::new(Default::default(), door_key.clone());
+    let reachability = kotton_peer::Reachability::new(Default::default());
+    reachability.stand("this device", door_key.clone()).expect("the door's standing");
     reachability
         .paired_keys()
         .write()

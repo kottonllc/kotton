@@ -34,6 +34,7 @@ impl DeviceRuntime {
         port: u16,
         handler: PeerHandler,
     ) -> Result<()> {
+        self.serve_standing(handler.clone());
         let listener = self.reachability.bind_peer_listener(port).await?;
 
         let handle = self.spawn_door_accept_loop(Arc::new(listener), handler);
@@ -57,7 +58,15 @@ impl DeviceRuntime {
     /// what lets a device boot relay-less and become reachable from a
     /// `relay set` without a restart.
     pub fn start_relay_reservations(self: &Arc<Self>, handler: PeerHandler) {
-        self.reachability.spawn_relay_listener(handler);
+        self.serve_standing(handler);
+        self.reachability.spawn_relay_listener();
+    }
+
+    /// Give the device's standing, under its operational key, the handler that serves a
+    /// connection admitted under it, wherever it was admitted: the peer listener, a
+    /// reservation, the door for this person's own devices and a link a carrier hands in.
+    pub fn serve_standing(&self, handler: PeerHandler) {
+        self.reachability.serve_standing(&self.device_signing_key.verifying_key().to_bytes(), handler);
     }
 
     /// Where this device's peer listener bound, once it has — the address a

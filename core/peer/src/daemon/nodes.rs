@@ -1401,7 +1401,8 @@ pub async fn project_membership_into_allowlist(
     added
 }
 
-/// Rebuild the live allowlist as the union of the loaded users' contributions.
+/// Rebuild one standing's live set, `paired_keys`, as the union of the loaded users'
+/// contributions.
 ///
 /// The allowlist is the union of per-user contributions, present while the
 /// contributing daemon runs. Each loaded user contributes their own
@@ -1417,6 +1418,10 @@ pub async fn project_membership_into_allowlist(
 /// depend on a sync having completed — and then lets membership projection add on
 /// top, additively, exactly as before. The result is never smaller than the
 /// durable pairing record for a loaded user, so the hazard is not reachable here.
+///
+/// **What a rebuild that cannot read keeps.** Where the operator's keys or a user's rows cannot
+/// be read, the rebuild keeps the keys `paired_keys` holds, the set it was handed and no other
+/// standing's, rather than narrow on an error.
 ///
 /// Removal comes from a user ceasing to be loaded, not from a set comparison.
 /// That is what makes it safe: the question "is this contribution still live?" is
@@ -2842,6 +2847,31 @@ mod allowlist_rebuild {
         assert!(!said.contains("device revoke"), "{said}");
         reproject_allowlist(&none, &db, &paired_keys).await;
         assert!(paired_keys.read().unwrap().contains(&key), "the row is not admitted after the listing");
+    }
+
+    /// **A rebuild that cannot read keeps its own standing's keys and no others.** Of a node's
+    /// two standings, each with a set of its own, one's set is rebuilt from a database whose
+    /// rows cannot be read: it keeps the keys it held and takes none of the other's, and the
+    /// other's set is as it was.
+    #[tokio::test]
+    async fn a_rebuild_that_cannot_read_keeps_its_own_standings_keys_and_no_others() {
+        let key = |n: u8| VerifyingKey::from_bytes(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()).unwrap();
+        let (first, second) = (SigningKey::from_bytes(&[101; 32]), SigningKey::from_bytes(&[102; 32]));
+        let reach = crate::Reachability::new(Default::default());
+        reach.stand("first", first.clone()).unwrap();
+        reach.stand("second", second.clone()).unwrap();
+        let first_set = reach.set_of(&first.verifying_key().to_bytes()).unwrap();
+        let second_set = reach.set_of(&second.verifying_key().to_bytes()).unwrap();
+        first_set.write().unwrap().insert(key(103));
+        second_set.write().unwrap().insert(key(104));
+
+        // A database with no tables: neither the operator's keys nor any user's rows read.
+        let unreadable = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
+        let users: Vec<(String, Arc<dyn MemberStore>)> = vec![("alice".to_string(), Arc::new(NoMembers))];
+        reproject_allowlist(&users, &unreadable, &first_set).await;
+
+        assert_eq!(*first_set.read().unwrap(), HashSet::from([key(103)]), "the rebuilt standing keeps its own keys");
+        assert_eq!(*second_set.read().unwrap(), HashSet::from([key(104)]), "the other standing's set is as it was");
     }
 }
 

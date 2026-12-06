@@ -878,7 +878,6 @@ async fn answer_request(
         browser_desks: _,
         browser_channels: _,
         carrier_links: _,
-        link_handler: _,
         ceremonies,
         web_shell_setting,
     } = ctx;
