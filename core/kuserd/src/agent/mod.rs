@@ -1471,7 +1471,7 @@ impl DeviceDaemon {
 
             if let Some(user_id) = first_user {
                 let token =
-                    sidecar_token::SidecarToken::new(Arc::clone(&this.sessions), None, user_id);
+                    sidecar_token::SidecarToken::new(Arc::clone(&this.sessions), Arc::clone(&this.ipc_sessions), None, user_id);
                 let endpoint = this.endpoint.clone();
                 tokio::spawn(supervise_ksyncd(
                     token,
@@ -1499,6 +1499,7 @@ impl DeviceDaemon {
                     // kquicd is a carrier: its session is `Principal::Carrier`.
                     let token = sidecar_token::SidecarToken::new(
                         Arc::clone(&this.sessions),
+                        Arc::clone(&this.ipc_sessions),
                         Some(sidecar_token::Listed::Carrier(Arc::clone(&this.principal_sessions))),
                         user_id,
                     );
@@ -3303,6 +3304,8 @@ async fn supervise_ksyncd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("ksyncd", &sidecar_states, reason);
             return;
         }
@@ -3361,29 +3364,11 @@ async fn supervise_kquicd(
             entry.started_at = Some(now);
         }
 
-        // Where the gateway listens, and whom it admits, handed over at spawn
-        // and read at each start: the gateway asks the daemon nothing about
-        // itself. Both are set, defaults included, so it never guesses.
         let gateway = kotton_device::config::ops::quic_gateway(device_db.as_ref()).await;
-        let spawn_env = match &gateway {
-            Ok(g) => {
-                let mut env = vec![("KQUICD_PORT", g.port.to_string()), ("KQUICD_BIND", g.bind.clone())];
-                if let Some(allow) = &g.allow {
-                    env.push(("KQUICD_ALLOW", allow.clone()));
-                }
-                env
-            }
-            Err(_) => Vec::new(),
-        };
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
-        let result = tokio::process::Command::new(&kquicd_bin)
-            .env("KQUICD_BOOTSTRAP_TOKEN", &bootstrap_token)
-            .env(ipc_var, &ipc_value)
-            .env_remove("KQUICD_ALLOW")
-            .envs(spawn_env)
-            .spawn();
+        let result = kquicd_command(&kquicd_bin, &bootstrap_token, ipc_var, &ipc_value, gateway.as_ref().ok()).spawn();
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.
         let result = match result {
@@ -3429,12 +3414,41 @@ async fn supervise_kquicd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("kquicd", &sidecar_states, reason);
             return;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
     }
+}
+
+/// The command that starts `kquicd`: its token, the daemon's socket, and where it listens and
+/// whom it admits, read at this start and handed over here and from nowhere else. The three
+/// are removed from what it would inherit before `gateway`'s are set, so where the device
+/// configuration was not read it is handed no port and no bind, and does not start.
+fn kquicd_command(
+    bin: &std::path::Path,
+    bootstrap_token: &str,
+    ipc_var: &str,
+    ipc_value: &str,
+    gateway: Option<&kotton_device::config::ops::QuicGateway>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(bin);
+    command
+        .env("KQUICD_BOOTSTRAP_TOKEN", bootstrap_token)
+        .env(ipc_var, ipc_value)
+        .env_remove("KQUICD_PORT")
+        .env_remove("KQUICD_BIND")
+        .env_remove("KQUICD_ALLOW");
+    if let Some(g) = gateway {
+        command.env("KQUICD_PORT", g.port.to_string()).env("KQUICD_BIND", &g.bind);
+        if let Some(allow) = &g.allow {
+            command.env("KQUICD_ALLOW", allow);
+        }
+    }
+    command
 }
 
 /// Supervise the `khttpd` HTTP/WebSocket gateway sidecar.
@@ -3502,6 +3516,7 @@ pub(super) async fn ensure_khttpd(ctx: &AgentContext, for_user: Option<&str>) ->
     }
     let token = sidecar_token::SidecarToken::new(
         Arc::clone(&ctx.sessions),
+        Arc::clone(&ctx.ipc_sessions),
         Some(sidecar_token::Listed::Gateway(Arc::clone(&ctx.gateway_tokens))),
         user_id.clone(),
     );
@@ -3715,6 +3730,8 @@ async fn supervise_khttpd(
         }
 
         if let Some(reason) = liveness.exited(started.elapsed(), &result) {
+            // No start follows: a token minted for a spawn that failed ends here.
+            token.reaped();
             give_up("khttpd", &sidecar_states, reason);
             release_khttpd(&sidecar_states);
             return;
@@ -4389,5 +4406,53 @@ mod runner_resolution {
             None,
         );
         assert_eq!(got, named);
+    }
+}
+
+#[cfg(test)]
+mod kquicd_spawn {
+    use super::kquicd_command;
+    use kotton_device::config::ops::QuicGateway;
+
+    /// What the command sets each of the gateway's three variables to: `None` where it is
+    /// removed from what the child inherits.
+    fn handed(command: &tokio::process::Command) -> Vec<(String, Option<String>)> {
+        let mut handed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(k, _)| k.to_str().is_some_and(|k| k.starts_with("KQUICD_") && k != "KQUICD_BOOTSTRAP_TOKEN"))
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        handed.sort();
+        handed
+    }
+
+    /// **Where the gateway listens and whom it admits are handed at spawn and from nowhere
+    /// else.** With the device configuration read, the port and bind it holds are set and an
+    /// allow value it does not hold is removed; with none read, all three are removed from
+    /// what the child would inherit, so the gateway does not start.
+    #[test]
+    fn port_bind_and_allow_are_handed_at_spawn_and_from_nowhere_else() {
+        let unread = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", None);
+        assert_eq!(
+            handed(&unread),
+            [("KQUICD_ALLOW".into(), None), ("KQUICD_BIND".into(), None), ("KQUICD_PORT".into(), None)],
+            "with no configuration read, one of the three could be inherited"
+        );
+
+        let gateway = QuicGateway { enabled: true, port: 4433, bind: "loopback".into(), allow: None };
+        let read = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", Some(&gateway));
+        assert_eq!(
+            handed(&read),
+            [
+                ("KQUICD_ALLOW".into(), None),
+                ("KQUICD_BIND".into(), Some("loopback".into())),
+                ("KQUICD_PORT".into(), Some("4433".into())),
+            ]
+        );
+
+        let gateway = QuicGateway { allow: Some("10.0.0.0/8".into()), ..gateway };
+        let read = kquicd_command("kquicd".as_ref(), "t", "KUSERD_IPC_SOCKET", "s", Some(&gateway));
+        assert!(handed(&read).contains(&("KQUICD_ALLOW".into(), Some("10.0.0.0/8".into()))));
     }
 }
