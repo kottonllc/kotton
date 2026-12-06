@@ -319,7 +319,8 @@ impl Vault {
     /// Start the authenticated peer listener on `port`, and the relay-side
     /// listener beside it, both serving the vault's verbs and nothing else.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        self.peer.runtime.start_peer_listener(port, self.peer_handler()).await
+        self.peer.runtime.serve_standing(self.peer_handler());
+        self.peer.runtime.start_peer_listener(port).await
     }
 
     /// The vault's verbs, as the handler every door serves. It holds the
@@ -356,14 +357,15 @@ impl Vault {
         // held for a person (`DEC-0056`). This is what makes a vault reachable
         // when every device of theirs is asleep (RFC-0084, "the vault holds a
         // reservation"); the device-side handler answers its verbs there too.
-        self.peer.runtime.start_relay_reservations(self.peer_handler());
+        // The vault's one standing, under its key, is served by one handler, at the
+        // relay and at the peer listener alike.
+        self.peer.runtime.serve_standing(self.peer_handler());
+        self.peer.runtime.start_relay_reservations();
         // Carry what each person's outbox handed here, while no device of
         // theirs is awake to try it.
         let _carrying = carry::spawn(Arc::clone(&self.peer.runtime), Arc::clone(&self.peer.db));
         if let Some(port) = self.peer.runtime.config().peer_listen_port {
-            self.start_peer_listener_background(port)
-                .await
-                .map_err(io::Error::other)?;
+            self.peer.runtime.start_peer_listener(port).await.map_err(io::Error::other)?;
         }
         tracing::info!(
             pools = self.peer.pools.count(),

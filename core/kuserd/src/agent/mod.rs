@@ -1347,13 +1347,18 @@ impl DeviceDaemon {
         // anybody can reach. The relay reservations are not: they are the
         // inbound path for exactly those machines, and a contact's mailbox
         // is one of them, so they start either way.
+        //
+        // The device's one standing, under its key, is served by one handler:
+        // whatever is admitted under it, at the peer listener, a reservation, the
+        // local-network door or a carrier's link, is served by it.
+        this.runtime.serve_standing(this.build_peer_handler());
         if let Some(port) = this.runtime.config().peer_listen_port {
-            this.start_peer_listener_background(port)
+            this.runtime
+                .start_peer_listener(port)
                 .await
                 .map_err(io::Error::other)?;
         } else {
-            this.runtime
-                .start_relay_reservations(this.build_peer_handler());
+            this.runtime.start_relay_reservations();
         }
 
         // ── The local-network door ─────────────────────────────────────────
@@ -1361,7 +1366,7 @@ impl DeviceDaemon {
         // row says *10 minutes*, or this is the network *Always* is kept for:
         // the local network is a door opened on purpose, for ten minutes.
         handlers::device_config::restore_local_door(&this.runtime, &this.device_db).await?;
-        this.runtime.spawn_local_door_keeper(this.build_peer_handler());
+        this.runtime.spawn_local_door_keeper();
         // ── Introductions ──────────────────────────────────────────────────
         // Nothing is bound until one of the person's devices, reached through a
         // relay both are on, asks; then one listener, for that device, for one
@@ -1638,9 +1643,8 @@ impl DeviceDaemon {
 
         // The socket's context answers a carrier's links, at the peer listener's
         // door: an admitted link is served by the handler of the device's standing,
-        // given here.
+        // given above.
         let ctx = this.agent_context();
-        this.runtime.serve_standing(this.build_peer_handler());
         // Still bound separately: these are used by the connection closure
         // itself rather than by request handling.
         let sessions = Arc::clone(&this.sessions);
@@ -2046,8 +2050,8 @@ impl DeviceDaemon {
     /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
     /// the runtime crate stays free of a direct SQLite dep.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        let handler = self.build_peer_handler();
-        self.runtime.start_peer_listener(port, handler).await
+        self.runtime.serve_standing(self.build_peer_handler());
+        self.runtime.start_peer_listener(port).await
     }
 }
 

@@ -8,6 +8,7 @@
 //! device shuts down.
 
 use crate::config::NatNetworkConfig;
+use crate::runtime::network::accept::Serving;
 use crate::runtime::DeviceRuntime;
 use anyhow::Result;
 use kotton_peer::PeerHandler;
@@ -17,27 +18,19 @@ use kotton_crypto::ed25519::VerifyingKey;
 
 impl DeviceRuntime {
     /// Bind the QUIC peer listener on `port` and start its accept loop. Each connection
-    /// runs the handshake on its one stream, under this device's key, before it is served.
+    /// runs the handshake on its one stream, under the device's standing, before it is
+    /// served by the handler of the standing that answered it
+    /// ([`serve_standing`](Self::serve_standing) gives it).
     ///
-    /// # Arguments
-    ///
-    /// * `port` -- UDP port to bind on. The address comes from
-    ///   [`kotton_peer::scope`]: all interfaces normally, loopback when the run
-    ///   declared itself same-machine.
-    /// * `handler` -- async callback invoked for each inbound peer request.
-    ///   Receives raw request bytes, returns raw response bytes.
+    /// `port` is the UDP port to bind on. The address comes from [`kotton_peer::scope`]: all
+    /// interfaces normally, loopback when the run declared itself same-machine.
     ///
     /// Who is admitted comes from [`paired_keys`](Self::paired_keys), which the
     /// daemon seeds and keeps current, and the node's admission.
-    pub async fn start_peer_listener(
-        self: &Arc<Self>,
-        port: u16,
-        handler: PeerHandler,
-    ) -> Result<()> {
-        self.serve_standing(handler.clone());
+    pub async fn start_peer_listener(self: &Arc<Self>, port: u16) -> Result<()> {
         let listener = self.reachability.bind_peer_listener(port).await?;
 
-        let handle = self.spawn_door_accept_loop(Arc::new(listener), handler);
+        let handle = self.spawn_door_accept_loop(Arc::new(listener), Serving::ByStanding);
         self.accept_tasks.lock().await.push(handle);
 
         Ok(())
@@ -56,9 +49,9 @@ impl DeviceRuntime {
     ///
     /// Started unconditionally: it idles until a relay is configured, which is
     /// what lets a device boot relay-less and become reachable from a
-    /// `relay set` without a restart.
-    pub fn start_relay_reservations(self: &Arc<Self>, handler: PeerHandler) {
-        self.serve_standing(handler);
+    /// `relay set` without a restart. What arrives is served by the handler of the
+    /// device's standing ([`serve_standing`](Self::serve_standing)).
+    pub fn start_relay_reservations(self: &Arc<Self>) {
         self.reachability.spawn_relay_listener();
     }
 
