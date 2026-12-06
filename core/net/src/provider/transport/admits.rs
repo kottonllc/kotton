@@ -23,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
 
-use super::quic::tls::{Admission, Admitted};
 
 /// Who a door's connection is from: a key it admitted, or a recovery claim's standing. Never
 /// both, and a claimant is named by no key.
@@ -187,6 +186,166 @@ impl Admits for HeldKeys {
     }
 }
 
+/// How a device that was not on the allowlist got in — recorded by the verifier at the
+/// handshake, read by the request handler, which is the side that can persist it.
+///
+/// The handshake is where admission is *decided* (`RFC-0081`: the trust boundary does not
+/// move); the handler is where it is *written down*, because a verifier has no database.
+/// This map is the one place the two meet, keyed by the TLS key the handshake proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admitted {
+    /// The events offered continued the tip this node held and named the device key.
+    /// The handler persists membership and advances the tip (rule 4).
+    ByProof {
+        aid: String,
+        events: Vec<kotton_wire::kel::KelEvent>,
+    },
+    /// The device proved a recovery authority of `aid`. It may fetch that identity's
+    /// public chain and phrase-sealed recovery copy, and nothing else.
+    ByClaim { aid: String },
+}
+
+/// Everything a node knows that lets it admit a device it was never told about.
+///
+/// Three live maps behind one handle, shared between the listener's verifier and the
+/// daemon that keeps them current: the identity tips (`RFC-0081`'s tip model), the
+/// recovery authorities each hosted chain has committed, and the admissions the
+/// verifier has granted and the handler has not yet persisted. Cloning shares.
+#[derive(Debug, Clone, Default)]
+pub struct Admission {
+    /// AID → the latest key event this node holds for that identity.
+    pub tips: KnownTips,
+    /// Recovery public key → the AID whose chain committed it: each member of each set
+    /// `kel_verify::committed_set` returns for an event of a hosted chain, and no other
+    /// value. A set is carried by an inception, an add-recovery and a recovery rotation;
+    /// `committed_set` is what reads one. Written by [`Self::learn_chain`] and
+    /// [`Self::forget`] alone, and read through [`Self::authority`].
+    pub(crate) authorities: Arc<RwLock<std::collections::HashMap<[u8; 32], String>>>,
+    /// Device TLS key → how it was admitted, pending persistence.
+    pub admitted: Arc<RwLock<std::collections::HashMap<[u8; 32], Admitted>>>,
+}
+
+impl Admission {
+    /// Learn (or re-learn) a hosted identity's chain: its tip, and every recovery
+    /// authority any of its events committed.
+    ///
+    /// An event's authorities are what `kel_verify::committed_set` returns for it: the set
+    /// an inception, an add-recovery or a recovery rotation carries, where that set makes
+    /// the event's commitment. A set that does not make it teaches the index nothing, and
+    /// a member that is no Ed25519 key is not indexed.
+    ///
+    /// Indexes the whole chain, not just the tip, on purpose. A phrase added by a
+    /// `RotationAddRecovery` appears in that event's set and in no later one, and a
+    /// recovering device can only sign with a rung it knows it holds — the first.
+    pub fn learn_chain(&self, chain: &[kotton_wire::kel::KelEvent]) {
+        let Some(tip) = chain.last() else { return };
+        let aid = tip.aid.to_string();
+        {
+            let mut authorities = self.authorities.write().unwrap();
+            for set in chain.iter().filter_map(kotton_crypto::kel_verify::committed_set) {
+                for member in set.iter().filter(|m| VerifyingKey::from_bytes(m).is_ok()) {
+                    authorities.insert(*member, aid.clone());
+                }
+            }
+        }
+        self.tips.write().unwrap().insert(aid, tip.clone());
+    }
+
+    /// Forget an identity this node no longer hosts: its tip, every recovery
+    /// authority that names it, and any admission granted for it and not yet
+    /// written down. The inverse of [`Self::learn_chain`], for a vault dropping a
+    /// tenant — after it, a device proving that identity's root or claiming one
+    /// of its phrases is a stranger at the handshake.
+    ///
+    /// Keyed by AID alone. A caller hosting the same identity under another name
+    /// re-learns that chain afterwards, which is additive and restores it.
+    pub fn forget(&self, aid: &str) {
+        self.tips.write().unwrap().remove(aid);
+        self.authorities.write().unwrap().retain(|_, owner| owner != aid);
+        self.admitted.write().unwrap().retain(|_, how| match how {
+            Admitted::ByProof { aid: a, .. } | Admitted::ByClaim { aid: a } => a != aid,
+        });
+    }
+
+    /// The hosted identity whose chain committed `reserve_pub` as a recovery authority, if
+    /// any: what both doors read a recovery claim against.
+    pub fn authority(&self, reserve_pub: &[u8; 32]) -> Option<String> {
+        self.authorities.read().unwrap().get(reserve_pub).cloned()
+    }
+
+    /// Take the pending admission for `device_pub`, if the verifier granted one.
+    pub fn take_admitted(&self, device_pub: &[u8; 32]) -> Option<Admitted> {
+        self.admitted.write().unwrap().remove(device_pub)
+    }
+
+    /// Peek at the pending admission for `device_pub` without consuming it.
+    pub fn admitted(&self, device_pub: &[u8; 32]) -> Option<Admitted> {
+        self.admitted.read().unwrap().get(device_pub).cloned()
+    }
+}
+
+/// Test fixture: an honest hosted chain holding every kind of event, from the phrase `seed`.
+///
+/// The inception commits `{K_rec[0]}`; an add-recovery grows it to `{K_rec[0], a}`; a
+/// cooperative rotation and an interaction carry that forward; a mnemonic rotation reveals
+/// `K_rec[0]` and commits `{K_rec[1]}`; and a guardian rotation reveals `K_rec[1]` and commits
+/// `{g}`. `a` and `g` are keys of seeds 61 and 62.
+#[cfg(test)]
+pub(crate) fn a_hosted_chain_of_every_kind(seed: &[u8; 32]) -> Vec<kotton_wire::kel::KelEvent> {
+    use ed25519_dalek::{Signer, SigningKey};
+    use kotton_crypto::kel_verify as kel;
+    use kotton_wire::kel::{Authorization, ContestWindow, EventKind, KelEvent, KeyState};
+    let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
+    let rung = |i| SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(seed, i));
+    let state = |k: &SigningKey| KeyState { group_key: k.verifying_key().to_bytes(), threshold: 1, participants: 1 };
+    let signed = |mut e: KelEvent, by: &SigningKey| {
+        let sig = by.sign(e.canonical().as_bytes()).to_bytes().to_vec();
+        e.authorization = match e.authorization {
+            Authorization::Guardian { revealed_group_key, proof, .. } => Authorization::Guardian { revealed_group_key, proof, sig },
+            _ => Authorization::Quorum { sig },
+        };
+        e
+    };
+    let next = |prev: &KelEvent, kind, k: &SigningKey| KelEvent {
+        aid: prev.aid.clone(),
+        seq: prev.seq + 1,
+        prev_event_digest: Some(kel::digest(prev)),
+        kind,
+        key_state: state(k),
+        recovery_commitment: prev.recovery_commitment,
+        recovery_set: Vec::new(),
+        authorization: Authorization::Quorum { sig: vec![0u8; 64] },
+        contest_window: None,
+    };
+    let start = SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(seed));
+    let (first, second, third) = (key(63), key(64), key(65));
+    let r0 = rung(0).verifying_key().to_bytes();
+    let inception = kel::build_user_inception(seed);
+    let grown = [r0, key(61).verifying_key().to_bytes()];
+    let add = kel::build_add_recovery(&inception, &grown, &start);
+    let cooperative = signed(next(&add, EventKind::RotationCooperative, &first), &start);
+    let interaction = signed(next(&cooperative, EventKind::Interaction, &first), &first);
+    let mnemonic = kel::build_mnemonic_rotation(&interaction, seed, 0, &second, 0, &grown);
+    let g = key(62).verifying_key().to_bytes();
+    let mut guardian = next(&mnemonic, EventKind::RotationGuardian, &third);
+    guardian.recovery_commitment = kel::recovery_root(&[g]);
+    guardian.recovery_set = vec![g];
+    guardian.contest_window = Some(ContestWindow { min_seconds: 0 });
+    guardian.authorization = Authorization::Guardian {
+        revealed_group_key: rung(1).verifying_key().to_bytes(),
+        proof: Vec::new(),
+        sig: Vec::new(),
+    };
+    let guardian = signed(guardian, &rung(1));
+    vec![inception, add, cooperative, interaction, mnemonic, guardian]
+}
+
+/// AID → the latest key event this node holds for that identity.
+///
+/// A **tip**, not a log: `validate` reads only the immediately preceding event, so a verifier
+/// kept current needs one event per identity and nothing before it (`RFC-0081`).
+pub type KnownTips = Arc<RwLock<std::collections::HashMap<String, kotton_wire::kel::KelEvent>>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +422,244 @@ mod tests {
         assert_eq!(held.by_events(&initiator, &[b"not an event".to_vec()]), None);
         assert_eq!(held.by_events(&initiator, &[]), None);
         assert_eq!(held.by_claim(&key(5)), None);
+    }
+}
+
+/// What a node's admission admits, asked as a door asks it ([`HeldKeys`]): by the key the
+/// handshake delivered, by the events the initiator offers, and by the authority a claim names
+/// once its tag has been checked for the connection.
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use kotton_crypto::kel_verify::{build_mnemonic_rotation, build_user_inception};
+
+    /// A blind node holding only the inception, and a device recovered from the phrase.
+    fn scenario() -> (kotton_wire::kel::KelEvent, ed25519_dalek::SigningKey, Vec<kotton_wire::kel::KelEvent>) {
+        let seed = [42u8; 32];
+        let inception = build_user_inception(&seed);
+        let recovered = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let rotation = build_mnemonic_rotation(&inception, &seed, 0, &recovered, 0, &[kotton_crypto::kel_verify::kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0))]);
+        (inception, recovered, vec![rotation])
+    }
+
+    /// The Montgomery form the handshake delivers for `key`.
+    fn initiator(key: &ed25519_dalek::SigningKey) -> [u8; 32] {
+        montgomery(&key.verifying_key().to_bytes()).unwrap()
+    }
+
+    /// Each event as the frame that answers an ask carries it.
+    fn offered(events: &[kotton_wire::kel::KelEvent]) -> Vec<Vec<u8>> {
+        events.iter().map(|e| serde_json::to_vec(e).unwrap()).collect()
+    }
+
+    /// A door that holds no key and the admission of a node that has learned `chain`.
+    fn hosting(chain: &[kotton_wire::kel::KelEvent]) -> (HeldKeys, Admission) {
+        let admission = Admission::default();
+        admission.learn_chain(chain);
+        (HeldKeys::new(Arc::new(RwLock::new(HashSet::new())), admission.clone()), admission)
+    }
+
+    /// The authority of rung `rung` of the phrase `seed`.
+    fn rung(seed: &[u8; 32], rung: u64) -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(seed, rung))
+            .verifying_key()
+            .to_bytes()
+    }
+
+    /// A device the node was never told about is admitted because the events it offers prove
+    /// it now speaks for an identity the node holds.
+    #[test]
+    fn a_recovered_device_is_admitted_on_proof() {
+        let (inception, recovered, events) = scenario();
+        let (door, _) = hosting(std::slice::from_ref(&inception));
+        assert_eq!(door.by_events(&initiator(&recovered), &offered(&events)), Some(recovered.verifying_key().to_bytes()));
+    }
+
+    /// The live set still decides the ordinary case, with no events offered and no tips held.
+    #[test]
+    fn a_held_device_is_admitted_with_no_events() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let door = HeldKeys::only(Arc::new(RwLock::new(HashSet::from([VerifyingKey::from_bytes(&sk.verifying_key().to_bytes()).unwrap()]))));
+        assert_eq!(door.by_key(&initiator(&sk)), Some(sk.verifying_key().to_bytes()));
+    }
+
+    /// A stranger offering a valid chain for their own identity is refused: the node holds no
+    /// tip it continues.
+    #[test]
+    fn a_valid_chain_for_an_identity_this_node_does_not_host_is_refused() {
+        let (inception, _, _) = scenario();
+        let other_seed = [77u8; 32];
+        let theirs = build_user_inception(&other_seed);
+        let attacker = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
+        let rotation = build_mnemonic_rotation(&theirs, &other_seed, 0, &attacker, 0, &[kotton_crypto::kel_verify::kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&other_seed, 0))]);
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        assert_eq!(door.by_events(&initiator(&attacker), &offered(&[rotation])), None);
+        assert!(admission.admitted.read().unwrap().is_empty(), "a refusal recorded something");
+    }
+
+    /// Offering nothing, and offering events for a hosted identity from a key they do not
+    /// name, are refused alike, and nothing is recorded for either.
+    #[test]
+    fn every_refusal_reads_the_same() {
+        let (inception, _, events) = scenario();
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[13u8; 32]);
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        assert_eq!(door.by_key(&initiator(&stranger)), None);
+        assert_eq!(door.by_events(&initiator(&stranger), &[]), None);
+        assert_eq!(door.by_events(&initiator(&stranger), &offered(&events)), None);
+        assert!(admission.admitted.read().unwrap().is_empty(), "a refusal recorded something");
+    }
+
+    /// A device holding only the phrase proves a recovery authority the hosted chain
+    /// committed: the claim names the identity, and nothing is recorded for the claimant,
+    /// which is named by no key (#511).
+    #[test]
+    fn a_device_holding_only_the_phrase_is_admitted_on_a_recovery_claim() {
+        let seed = [42u8; 32];
+        let inception = build_user_inception(&seed);
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        assert_eq!(door.by_claim(&rung(&seed, 0)), Some(inception.aid.to_string()));
+        assert!(admission.admitted.read().unwrap().is_empty(), "a claimant was recorded");
+    }
+
+    /// An identity forgotten is a stranger: a claim on it and proof of its root are refused,
+    /// a pending admission for it goes with it, and another hosted identity's claim still
+    /// admits.
+    #[test]
+    fn a_forgotten_identity_is_admitted_by_neither_claim_nor_proof() {
+        let seed = [42u8; 32];
+        let inception = build_user_inception(&seed);
+        let other_seed = [43u8; 32];
+        let other = build_user_inception(&other_seed);
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        admission.learn_chain(std::slice::from_ref(&other));
+        assert!(door.by_claim(&rung(&seed, 0)).is_some());
+        let (_, recovered, events) = scenario();
+        assert!(door.by_events(&initiator(&recovered), &offered(&events)).is_some(), "proof of the root admits while it is hosted");
+        assert!(admission.admitted(&recovered.verifying_key().to_bytes()).is_some());
+
+        admission.forget(&inception.aid.to_string());
+        assert_eq!(admission.admitted(&recovered.verifying_key().to_bytes()), None, "a pending admission for the forgotten identity goes with it");
+        assert_eq!(door.by_claim(&rung(&seed, 0)), None, "a claim on a forgotten identity is refused");
+        assert_eq!(door.by_events(&initiator(&recovered), &offered(&events)), None, "and so is proof of its root");
+        assert_eq!(door.by_claim(&rung(&other_seed, 0)), Some(other.aid.to_string()), "the identity not forgotten is still admitted");
+    }
+
+    /// The honest chain the tests below change one event of resolves, and every member of
+    /// every set it commits is indexed.
+    #[test]
+    fn the_hosted_chain_of_every_kind_is_honest() {
+        let chain = a_hosted_chain_of_every_kind(&[42u8; 32]);
+        let kinds: Vec<_> = chain.iter().map(|e| e.kind).collect();
+        use kotton_wire::kel::EventKind::*;
+        assert_eq!(kinds, [Inception, RotationAddRecovery, RotationCooperative, Interaction, RotationMnemonic, RotationGuardian]);
+        kotton_crypto::kel_verify::resolve_current_key(&chain, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .expect("the fixture is an honest chain");
+        let admission = Admission::default();
+        admission.learn_chain(&chain);
+        let aid = chain[0].aid.to_string();
+        for e in &chain {
+            for m in kotton_crypto::kel_verify::committed_set(e).unwrap_or_default() {
+                assert_eq!(admission.authority(m), Some(aid.clone()));
+            }
+        }
+    }
+
+    /// For each kind of event, a chain in which that one event carries a set that does not
+    /// make its commitment (the set it commits and one key more) teaches the index none of
+    /// that set's members but those another event commits, and every member of every other
+    /// event's set. A claim by the key no event commits is refused as a stranger is, and
+    /// nothing is recorded; the phrase the chain commits still admits.
+    #[test]
+    fn a_carried_set_that_does_not_make_its_commitment_teaches_the_index_nothing() {
+        use kotton_crypto::kel_verify::committed_set;
+        let seed = [42u8; 32];
+        let honest = a_hosted_chain_of_every_kind(&seed);
+        let x = ed25519_dalek::SigningKey::from_bytes(&[33u8; 32]).verifying_key().to_bytes();
+        let everyone: std::collections::BTreeSet<[u8; 32]> = honest
+            .iter()
+            .flat_map(|e| committed_set(e).unwrap_or_default().to_vec())
+            .chain([x])
+            .collect();
+        for at in 0..honest.len() {
+            let mut chain = honest.clone();
+            let mut carried = committed_set(&chain[at]).unwrap_or_default().to_vec();
+            carried.push(x);
+            chain[at].recovery_set = carried;
+            assert_eq!(committed_set(&chain[at]), None);
+            let kind = chain[at].kind;
+            let taught: std::collections::BTreeSet<[u8; 32]> = chain
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != at)
+                .flat_map(|(_, e)| committed_set(e).unwrap_or_default().to_vec())
+                .collect();
+            assert!(!taught.contains(&x));
+
+            let (door, admission) = hosting(&chain);
+            for m in &everyone {
+                assert_eq!(
+                    admission.authority(m).is_some(),
+                    taught.contains(m),
+                    "{kind:?}: the index holds {m:?} where the other events' sets {}",
+                    if taught.contains(m) { "hold it" } else { "do not" }
+                );
+            }
+            assert_eq!(door.by_claim(&x), None, "{kind:?}: refused as a stranger is");
+            assert!(admission.admitted.read().unwrap().is_empty(), "{kind:?}: nothing is recorded");
+            assert!(door.by_claim(&rung(&seed, 0)).is_some(), "{kind:?}: the committed phrase admits");
+        }
+    }
+
+    /// A member that is no Ed25519 key is not indexed, though its set makes its commitment.
+    #[test]
+    fn a_committed_member_that_is_no_key_is_not_indexed() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let honest = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]).verifying_key().to_bytes();
+        for refused in [kotton_crypto::ed25519::refused::SMALL_ORDER_KEY, kotton_crypto::ed25519::refused::NOT_A_POINT] {
+            let mut inception = kotton_crypto::kel_verify::build_inception(&sk, &[honest]);
+            inception.recovery_commitment = kotton_crypto::kel_verify::recovery_root(&[honest, refused]);
+            inception.recovery_set = vec![honest, refused];
+            let admission = Admission::default();
+            admission.learn_chain(&[inception]);
+            assert!(admission.authority(&honest).is_some());
+            assert_eq!(admission.authority(&refused), None);
+        }
+    }
+
+    /// A claim by an authority no hosted chain committed is refused, as offering nothing is.
+    /// That a claim answers one connection and no other is its tag's, checked by the door
+    /// before this is asked (`relayed`'s `a_recovery_claim_is_admitted_by_its_tag_and_the_authority_held`).
+    #[test]
+    fn a_claim_by_an_authority_no_hosted_chain_committed_is_refused() {
+        let seed = [42u8; 32];
+        let inception = build_user_inception(&seed);
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        let unknown = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]).verifying_key().to_bytes();
+        assert_eq!(door.by_claim(&unknown), None);
+        assert!(admission.admitted.read().unwrap().is_empty());
+    }
+
+    /// Admission by proof records a verdict the handler can persist: the identity and the
+    /// events, keyed by the key the handshake proved.
+    #[test]
+    fn admission_by_proof_records_what_the_handler_must_persist() {
+        let (inception, recovered, events) = scenario();
+        let (door, admission) = hosting(std::slice::from_ref(&inception));
+        assert!(door.by_events(&initiator(&recovered), &offered(&events)).is_some());
+        let key = recovered.verifying_key().to_bytes();
+        assert_eq!(
+            admission.take_admitted(&key),
+            Some(Admitted::ByProof { aid: inception.aid.to_string(), events })
+        );
+        assert_eq!(admission.take_admitted(&key), None, "taken once, gone");
+    }
+
+    /// A node holding no tips admits nothing by events.
+    #[test]
+    fn a_node_with_no_tips_admits_nothing_by_events() {
+        let (_, recovered, events) = scenario();
+        let door = HeldKeys::only(Arc::new(RwLock::new(HashSet::new())));
+        assert_eq!(door.by_events(&initiator(&recovered), &offered(&events)), None);
     }
 }

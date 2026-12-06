@@ -1514,7 +1514,7 @@ mod tests {
         };
 
         // Offered by a peer, past the stored tip: the chain does not replay and is not kept.
-        let admission = kotton_net::transport::quic::tls::Admission::default();
+        let admission = kotton_net::transport::Admission::default();
         let before = stored(rt.base_dir());
         assert!(
             crate::users::admission::Chains::new(rt.base_dir().clone(), admission.clone())
@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(admission.authority(&x), None, "the carried set taught the index nothing");
         // And the stored chain, read again at the next start, teaches it none either.
         kotton_identity::kel_store::save_chain(rt.base_dir(), "alice", &[chain.clone(), vec![cooperative(vec![x])]].concat()).unwrap();
-        let restarted = kotton_net::transport::quic::tls::Admission::default();
+        let restarted = kotton_net::transport::Admission::default();
         crate::users::admission::reproject(rt.base_dir(), &["alice".to_string()], &restarted);
         assert_eq!(restarted.authority(&x), None, "the stored chain taught the index nothing");
         assert!(restarted.authority(&committed[0]).is_some());

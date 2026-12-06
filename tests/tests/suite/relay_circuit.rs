@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use kotton_crypto::DidKeyMethod;
-use kotton_net::transport::quic::tls::Admission;
+use kotton_net::transport::Admission;
 use kotton_net::transport::relayed::{CircuitOffer, Door, RelayClient, FIRST_FRAME_WAIT};
 use kotton_net::transport::{rendezvous_dial, AwaitingAnswer, HeldKeys, MakesClaim, RecoveryClaim};
 use kotton_wire::handshake::{RESPONDER_FRAME_LEN, TAG_LEN, THIRD_PAYLOAD_LEN};

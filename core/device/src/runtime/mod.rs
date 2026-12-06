@@ -466,7 +466,7 @@ impl DeviceRuntime {
     /// The live admission state the peer listener verifies against — identity
     /// tips, committed recovery authorities, and handshake verdicts awaiting
     /// persistence. Shared with the listener; cloning shares.
-    pub fn admission(&self) -> kotton_net::transport::quic::tls::Admission {
+    pub fn admission(&self) -> kotton_net::transport::Admission {
         self.reachability.admission()
     }
 

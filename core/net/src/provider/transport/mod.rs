@@ -10,7 +10,7 @@ pub mod tcp;
 pub mod websocket;
 
 pub use bind::outbound_bind_addr;
-pub use admits::{Admits, HeldKeys, Peer};
+pub use admits::{Admission, Admits, Admitted, HeldKeys, KnownTips, Peer};
 pub use relayed::{
     rendezvous_dial, rendezvous_reserve, AwaitingAnswer, CircuitOffer, DialEnded, Door, MakesClaim, Openings, Place,
     RecoveryClaim, RelayClient, RelayedByteStream, RelayedConnection, RelayedDial, RelayedInbound, RendezvousReservation,

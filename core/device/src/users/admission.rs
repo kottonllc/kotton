@@ -12,7 +12,7 @@ use crate::DeviceRuntime;
 use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
 use kotton_crypto::ed25519::VerifyingKey;
 use kotton_identity::kel_store;
-use kotton_net::transport::quic::tls::{Admission, Admitted};
+use kotton_net::transport::{Admission, Admitted};
 use kotton_net::transport::Peer;
 use kotton_wire::kel::KelEvent;
 use sqlx::SqlitePool;

@@ -97,7 +97,7 @@ impl QuicTransport {
         device_key: &ed25519_dalek::SigningKey,
         paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     ) -> Result<Self, TransportError> {
-        Self::new_peer_with_admission(device_key, paired_keys, tls::Admission::default())
+        Self::new_peer_with_admission(device_key, paired_keys, crate::transport::Admission::default())
     }
 
     /// As [`QuicTransport::new_peer`], for a node that hosts identities and can therefore
@@ -105,7 +105,7 @@ impl QuicTransport {
     pub fn new_peer_with_admission(
         device_key: &ed25519_dalek::SigningKey,
         paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
-        admission: tls::Admission,
+        admission: crate::transport::Admission,
     ) -> Result<Self, TransportError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let device_cert = tls::Ed25519DeviceCert::from_signing_key(device_key)?;

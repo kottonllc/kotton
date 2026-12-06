@@ -1088,7 +1088,7 @@ mod tests {
 
     use super::*;
     use crate::provider::transport::admits::HeldKeys;
-    use crate::provider::transport::quic::tls::{Admission, Admitted};
+    use crate::provider::transport::admits::{Admission, Admitted};
     use std::collections::HashSet;
     use std::sync::RwLock;
     use kotton_crypto::ed25519::VerifyingKey;
@@ -1444,7 +1444,7 @@ mod tests {
     async fn a_claim_by_a_key_no_event_commits_is_closed_on_as_any_refusal_is() {
         use kotton_crypto::kel_verify::committed_set;
         let seed = [42u8; 32];
-        let honest = crate::provider::transport::quic::tls::a_hosted_chain_of_every_kind(&seed);
+        let honest = crate::provider::transport::admits::a_hosted_chain_of_every_kind(&seed);
         let (door_key, claimant, outside) = (key(9), key(2), key(33));
         let phrase = SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
         for at in 0..honest.len() {
@@ -1586,7 +1586,7 @@ mod tests {
             .unwrap();
 
         // A hosted chain whose inception carries `outside` beyond what it commits.
-        let mut chain = crate::provider::transport::quic::tls::a_hosted_chain_of_every_kind(&seed);
+        let mut chain = crate::provider::transport::admits::a_hosted_chain_of_every_kind(&seed);
         let outside = key(33);
         let mut carried = committed_set(&chain[0]).unwrap_or_default().to_vec();
         carried.push(pub_of(&outside));

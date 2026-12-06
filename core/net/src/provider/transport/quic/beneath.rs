@@ -50,6 +50,9 @@ use rustls::sign::CertifiedKey;
 /// TLS writes no server name into its hello.
 pub const UNSENT_NAME: &str = "kotton-peer";
 
+/// The one signature scheme a peer handshake accepts.
+pub(crate) const HANDSHAKE_SCHEMES: [rustls::SignatureScheme; 1] = [rustls::SignatureScheme::ED25519];
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -144,7 +147,7 @@ impl rustls::client::danger::ServerCertVerifier for CheckedByNobody {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        super::tls::HANDSHAKE_SCHEMES.to_vec()
+        HANDSHAKE_SCHEMES.to_vec()
     }
 }
 

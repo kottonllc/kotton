@@ -43,6 +43,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
+use crate::transport::admits::{Admission, Admitted, KnownTips};
+#[cfg(test)]
+use crate::transport::admits::a_hosted_chain_of_every_kind;
+use super::beneath::HANDSHAKE_SCHEMES;
+
 // ---------------------------------------------------------------------------
 // Ed25519DeviceCert
 // ---------------------------------------------------------------------------
@@ -345,169 +350,11 @@ impl CertOffer {
     }
 }
 
-/// How a device that was not on the allowlist got in — recorded by the verifier at the
-/// handshake, read by the request handler, which is the side that can persist it.
-///
-/// The handshake is where admission is *decided* (`RFC-0081`: the trust boundary does not
-/// move); the handler is where it is *written down*, because a verifier has no database.
-/// This map is the one place the two meet, keyed by the TLS key the handshake proved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Admitted {
-    /// The events offered continued the tip this node held and named the device key.
-    /// The handler persists membership and advances the tip (rule 4).
-    ByProof {
-        aid: String,
-        events: Vec<kotton_wire::kel::KelEvent>,
-    },
-    /// The device proved a recovery authority of `aid`. It may fetch that identity's
-    /// public chain and phrase-sealed recovery copy, and nothing else.
-    ByClaim { aid: String },
-}
-
-/// Everything a node knows that lets it admit a device it was never told about.
-///
-/// Three live maps behind one handle, shared between the listener's verifier and the
-/// daemon that keeps them current: the identity tips (`RFC-0081`'s tip model), the
-/// recovery authorities each hosted chain has committed, and the admissions the
-/// verifier has granted and the handler has not yet persisted. Cloning shares.
-#[derive(Debug, Clone, Default)]
-pub struct Admission {
-    /// AID → the latest key event this node holds for that identity.
-    pub tips: KnownTips,
-    /// Recovery public key → the AID whose chain committed it: each member of each set
-    /// `kel_verify::committed_set` returns for an event of a hosted chain, and no other
-    /// value. A set is carried by an inception, an add-recovery and a recovery rotation;
-    /// `committed_set` is what reads one. Written by [`Self::learn_chain`] and
-    /// [`Self::forget`] alone, and read through [`Self::authority`].
-    authorities: Arc<RwLock<std::collections::HashMap<[u8; 32], String>>>,
-    /// Device TLS key → how it was admitted, pending persistence.
-    pub admitted: Arc<RwLock<std::collections::HashMap<[u8; 32], Admitted>>>,
-}
-
-impl Admission {
-    /// Learn (or re-learn) a hosted identity's chain: its tip, and every recovery
-    /// authority any of its events committed.
-    ///
-    /// An event's authorities are what `kel_verify::committed_set` returns for it: the set
-    /// an inception, an add-recovery or a recovery rotation carries, where that set makes
-    /// the event's commitment. A set that does not make it teaches the index nothing, and
-    /// a member that is no Ed25519 key is not indexed.
-    ///
-    /// Indexes the whole chain, not just the tip, on purpose. A phrase added by a
-    /// `RotationAddRecovery` appears in that event's set and in no later one, and a
-    /// recovering device can only sign with a rung it knows it holds — the first.
-    pub fn learn_chain(&self, chain: &[kotton_wire::kel::KelEvent]) {
-        let Some(tip) = chain.last() else { return };
-        let aid = tip.aid.to_string();
-        {
-            let mut authorities = self.authorities.write().unwrap();
-            for set in chain.iter().filter_map(kotton_crypto::kel_verify::committed_set) {
-                for member in set.iter().filter(|m| VerifyingKey::from_bytes(m).is_ok()) {
-                    authorities.insert(*member, aid.clone());
-                }
-            }
-        }
-        self.tips.write().unwrap().insert(aid, tip.clone());
-    }
-
-    /// Forget an identity this node no longer hosts: its tip, every recovery
-    /// authority that names it, and any admission granted for it and not yet
-    /// written down. The inverse of [`Self::learn_chain`], for a vault dropping a
-    /// tenant — after it, a device proving that identity's root or claiming one
-    /// of its phrases is a stranger at the handshake.
-    ///
-    /// Keyed by AID alone. A caller hosting the same identity under another name
-    /// re-learns that chain afterwards, which is additive and restores it.
-    pub fn forget(&self, aid: &str) {
-        self.tips.write().unwrap().remove(aid);
-        self.authorities.write().unwrap().retain(|_, owner| owner != aid);
-        self.admitted.write().unwrap().retain(|_, how| match how {
-            Admitted::ByProof { aid: a, .. } | Admitted::ByClaim { aid: a } => a != aid,
-        });
-    }
-
-    /// The hosted identity whose chain committed `reserve_pub` as a recovery authority, if
-    /// any: what both doors read a recovery claim against.
-    pub fn authority(&self, reserve_pub: &[u8; 32]) -> Option<String> {
-        self.authorities.read().unwrap().get(reserve_pub).cloned()
-    }
-
-    /// Take the pending admission for `device_pub`, if the verifier granted one.
-    pub fn take_admitted(&self, device_pub: &[u8; 32]) -> Option<Admitted> {
-        self.admitted.write().unwrap().remove(device_pub)
-    }
-
-    /// Peek at the pending admission for `device_pub` without consuming it.
-    pub fn admitted(&self, device_pub: &[u8; 32]) -> Option<Admitted> {
-        self.admitted.read().unwrap().get(device_pub).cloned()
-    }
-}
-
-/// Test fixture: an honest hosted chain holding every kind of event, from the phrase `seed`.
-///
-/// The inception commits `{K_rec[0]}`; an add-recovery grows it to `{K_rec[0], a}`; a
-/// cooperative rotation and an interaction carry that forward; a mnemonic rotation reveals
-/// `K_rec[0]` and commits `{K_rec[1]}`; and a guardian rotation reveals `K_rec[1]` and commits
-/// `{g}`. `a` and `g` are keys of seeds 61 and 62.
-#[cfg(test)]
-pub(crate) fn a_hosted_chain_of_every_kind(seed: &[u8; 32]) -> Vec<kotton_wire::kel::KelEvent> {
-    use ed25519_dalek::{Signer, SigningKey};
-    use kotton_crypto::kel_verify as kel;
-    use kotton_wire::kel::{Authorization, ContestWindow, EventKind, KelEvent, KeyState};
-    let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
-    let rung = |i| SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(seed, i));
-    let state = |k: &SigningKey| KeyState { group_key: k.verifying_key().to_bytes(), threshold: 1, participants: 1 };
-    let signed = |mut e: KelEvent, by: &SigningKey| {
-        let sig = by.sign(e.canonical().as_bytes()).to_bytes().to_vec();
-        e.authorization = match e.authorization {
-            Authorization::Guardian { revealed_group_key, proof, .. } => Authorization::Guardian { revealed_group_key, proof, sig },
-            _ => Authorization::Quorum { sig },
-        };
-        e
-    };
-    let next = |prev: &KelEvent, kind, k: &SigningKey| KelEvent {
-        aid: prev.aid.clone(),
-        seq: prev.seq + 1,
-        prev_event_digest: Some(kel::digest(prev)),
-        kind,
-        key_state: state(k),
-        recovery_commitment: prev.recovery_commitment,
-        recovery_set: Vec::new(),
-        authorization: Authorization::Quorum { sig: vec![0u8; 64] },
-        contest_window: None,
-    };
-    let start = SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(seed));
-    let (first, second, third) = (key(63), key(64), key(65));
-    let r0 = rung(0).verifying_key().to_bytes();
-    let inception = kel::build_user_inception(seed);
-    let grown = [r0, key(61).verifying_key().to_bytes()];
-    let add = kel::build_add_recovery(&inception, &grown, &start);
-    let cooperative = signed(next(&add, EventKind::RotationCooperative, &first), &start);
-    let interaction = signed(next(&cooperative, EventKind::Interaction, &first), &first);
-    let mnemonic = kel::build_mnemonic_rotation(&interaction, seed, 0, &second, 0, &grown);
-    let g = key(62).verifying_key().to_bytes();
-    let mut guardian = next(&mnemonic, EventKind::RotationGuardian, &third);
-    guardian.recovery_commitment = kel::recovery_root(&[g]);
-    guardian.recovery_set = vec![g];
-    guardian.contest_window = Some(ContestWindow { min_seconds: 0 });
-    guardian.authorization = Authorization::Guardian {
-        revealed_group_key: rung(1).verifying_key().to_bytes(),
-        proof: Vec::new(),
-        sig: Vec::new(),
-    };
-    let guardian = signed(guardian, &rung(1));
-    vec![inception, add, cooperative, interaction, mnemonic, guardian]
-}
 
 // ---------------------------------------------------------------------------
 // PairedDeviceVerifier
 // ---------------------------------------------------------------------------
 
-/// AID → the latest key event this node holds for that identity.
-///
-/// A **tip**, not a log: `validate` reads only the immediately preceding event, so a verifier
-/// kept current needs one event per identity and nothing before it (`RFC-0081`).
-pub type KnownTips = Arc<RwLock<std::collections::HashMap<String, kotton_wire::kel::KelEvent>>>;
 
 /// Allowlist-based certificate verifier for paired Kotton devices.
 ///
@@ -1059,8 +906,6 @@ pub fn build_bootstrap_client_config(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// The one signature scheme a peer handshake accepts.
-pub(super) const HANDSHAKE_SCHEMES: [rustls::SignatureScheme; 1] = [rustls::SignatureScheme::ED25519];
 
 /// The handshake's `CertificateVerify` signature, checked by the Ed25519 rule: every
 /// verifier in this module checks a TLS 1.3 signature here and nowhere else.
