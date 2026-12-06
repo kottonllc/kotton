@@ -143,8 +143,8 @@ pub enum DeviceRequest {
     },
 
     /// Return this machine's **device operational key** — the Ed25519 seed that
-    /// signs presence and builds the peer mTLS identity, and whose public half
-    /// `paired_nodes.public_key` records.
+    /// signs presence and is the key the device's handshake proves, and whose
+    /// public half `paired_nodes.public_key` records.
     ///
     /// Authorized for **supervised children only**, never for operators: an
     /// operator has no use for it, and the fewer principals that can name a

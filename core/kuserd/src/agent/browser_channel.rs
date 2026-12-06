@@ -6,10 +6,10 @@
 //! (GW3). This module runs the far end: [`kotton_pair::browser::Issuer`] over
 //! those frames, and — once the ceremony establishes — a sealed tunnel through
 //! which each inner [`UserRequest`] is dispatched **as the browser**, at `Paired`
-//! origin, through the same guard every other caller faces. `Paired`
-//! is a step above the `Remote` a gateway or an mTLS peer carries and a step
-//! below `Local`: the ceremony below is what earns it, so it is the same fact
-//! this module already establishes, read by the floor.
+//! origin, through the same guard every other caller faces. `Paired` is a step
+//! above the `Remote` a gateway or a device the handshake admitted carries, and
+//! a step below `Local`: the ceremony below is what earns it, so it is the same
+//! fact this module already establishes, read by the floor.
 //!
 //! The `Issuer` and the tunnel state live on the connection
 //! ([`ConnSessionData::browser`]): one browser is one `khttpd`→`kuserd`

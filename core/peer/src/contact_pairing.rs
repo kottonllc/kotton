@@ -11,7 +11,7 @@
 //! stand as handle, in the relay's channel ─▶
 //!                     ◀─ open the handle's door, sealed, in the relay's channel, as a one-time key
 //! come with the circuit's value, in a new channel ─▶
-//!            ◀════════ raw bridged bytes, mTLS-free ════════▶
+//!            ◀═════════ raw bridged bytes, no TLS ═════════▶
 //! J: PairHello{sid} · PAKE keyed by the code · key confirmation
 //! I: commit  J: reveal  I: reveal  · both derive keys and six digits
 //! each human compares the digits and confirms · confirm MACs

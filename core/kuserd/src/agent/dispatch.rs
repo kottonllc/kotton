@@ -3344,7 +3344,7 @@ async fn answer_request(
             message: "ContactPairJoin must be sent on a dedicated streaming connection".to_string(),
         }),
         // Peer-only: served in `handle_peer_request` to a device the
-        // mTLS handshake admitted. There is no IPC caller it makes sense for.
+        // handshake admitted. There is no IPC caller it makes sense for.
         UserRequest::RecoveryFetch { .. } => Ok(UserResponse::Error {
             message: "RecoveryFetch is served only over a peer connection".to_string(),
         }),

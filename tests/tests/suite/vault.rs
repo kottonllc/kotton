@@ -6863,8 +6863,8 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
     }
     // Refused at the handshake: no answer at all. A refusal by standing would
     // be an answer — an `Error` frame — and the connection would have been
-    // admitted; under QUIC the client learns of the server's refusal of its
-    // certificate as the connection lost before any answer.
+    // admitted; the client learns of the vault's refusal of its handshake as
+    // the connection lost before any answer.
     let refused = within("a stranger at the vault", try_ask_the_vault_with(&stranger, &offer, &id, tenants)).await;
     assert!(refused.is_err(), "a key the vault was not created for was answered: {refused:?}");
 
@@ -6892,11 +6892,10 @@ async fn a_service_started_with_its_operators_key_admits_that_key_and_no_other()
 /// (RFC-0084 V17, V19) — the inverse of the deleted
 /// `an_unclaimed_vault_admits_a_stranger_to_the_claim_and_nothing_else`. A
 /// key the vault has never seen, offering nothing — no key events, no
-/// recovery claim, the very certificate the claim's verifier arm let through —
-/// completes no handshake: when the vault has just started, once an operator is
-/// enrolled at its door, and once that operator is revoked again. There is no
-/// moment of the vault's life at which its peer port is anything but the
-/// allowlist.
+/// recovery claim — completes no handshake: when the vault has just started,
+/// once an operator is enrolled at its door, and once that operator is revoked
+/// again. There is no moment of the vault's life at which its peer port is
+/// anything but the allowlist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_strangers_handshake_is_refused_at_a_vault_and_no_claim_is_ever_open() {
     init_crypto();

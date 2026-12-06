@@ -1087,7 +1087,7 @@ pub enum UserRequest {
     /// `peer_pubkey_hex` is the 32-byte raw Ed25519 public key in lowercase hex.
     /// It must match the key the peer daemon was started with; it is inserted into
     /// the local `paired_nodes` table and live `paired_keys` allowlist so the peer
-    /// can authenticate its mTLS connection immediately.
+    /// is admitted at its next handshake.
     ///
     /// **It records a row and never a drive.** An address and a key say nothing
     /// of what a node keeps, so no caller's word makes a node a drive here: a
@@ -1112,7 +1112,7 @@ pub enum UserRequest {
     ///
     /// The signing key is the 32-byte raw Ed25519 public key of the ephemeral key
     /// generated at daemon startup — the same value a remote peer must store via
-    /// `PeerAdd` to allow mTLS connections from this node.  Not in
+    /// `PeerAdd` so that the handshake admits this node.  Not in
     /// `Remote`-eligible (public identity, not private key material).
     ///
     /// Answered with `NodeIdentity`.
@@ -2421,7 +2421,8 @@ pub enum UserRequest {
     /// `PairConnected` → `PairShowCode` → `ContactPaired` | `PairFailed`. The
     /// six digits are confirmed by `PairConfirmCode`. Needs a session and a
     /// screen of the person's own — `Paired`, so this machine or a browser it
-    /// admitted by ceremony, and not a gateway or an mTLS peer (DEC-0057).
+    /// admitted by ceremony, and not a gateway or a device the handshake admitted
+    /// (the trust floor's `Paired` step).
     /// Answered with `PairAdvertising`, the first of those frames.
     ContactPairStart {
         user_id: String,
@@ -3687,7 +3688,8 @@ impl UserRequest {
             // reason this is not.
             Self::PurgeFile { .. } => Local,
 
-            // PeerAdd grants mTLS trust to a node; only callable locally.
+            // PeerAdd puts a node's key on the allowlist the peer listener's
+            // handshake reads; only callable locally.
             Self::PeerAdd { .. } => Local,
 
             // A root an org owns, and who is in it (RFC-0088). Creating one and admitting a
@@ -3696,7 +3698,7 @@ impl UserRequest {
             // widen them, if it does.
             Self::OrgRootCreate { .. } | Self::OrgRootInvite { .. } => Local,
 
-            // Gateway configuration and this node's certificate/auth material.
+            // Gateway configuration: whether it listens, where, and from which addresses.
             // A gateway must not be able to reconfigure or re-authorise itself.
             Self::QuicGatewaySet { .. }
             // Starting a model runtime on this machine is the same kind of act:
@@ -3890,7 +3892,7 @@ impl UserRequest {
             // A browser DEC-0053 admitted proved a human by the same digits, holds
             // a device key of its own, and speaks inside a channel the gateway
             // cannot open, so it is such a screen. A gateway acting as itself and
-            // an mTLS peer are not, and they stay below this line.
+            // a device the handshake admitted are not, and they stay below this line.
             //
             // What a wrong pairing from a phone costs is bounded by what a contact
             // gets: RFC-0022 CP5 yields the contact role and nothing else. A wrong

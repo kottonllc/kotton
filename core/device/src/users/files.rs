@@ -195,7 +195,7 @@ fn effective_domain(
 ///
 /// **Caller narrowing lives in the peer dispatcher, not here.** This handler is
 /// reached from two places and deliberately makes no authorisation decision of
-/// its own. `handle_peer_request` holds the peer's DID from the mTLS handshake
+/// its own. `handle_peer_request` holds the DID of the key the handshake proved
 /// and refuses sealed replication to anything but a permanently paired device;
 /// local IPC callers have already cleared the session and trust
 /// floor. Putting the check here as well would duplicate a decision that belongs
