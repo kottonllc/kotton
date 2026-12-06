@@ -21,6 +21,15 @@
 //! reconnects when the relay changes, and there is no reservation to serve
 //! without one.
 //!
+//! # Standings
+//!
+//! A node's doors answer under a table of standings: each a key, its own live set, its own
+//! admission and the handler that serves it. The peer listener and the door for this person's
+//! own devices are handed a source of doors built from the table at each connection, a link a
+//! carrier hands in is answered at the same door, and a connection is served by the handler of
+//! the standing that answered it. Each reservation is made for one standing. A device holds one
+//! standing today, under its operational key.
+//!
 //! # What a relay learns
 //!
 //! A reservation stands **per paired peer**, under the handle only that peer

@@ -18,6 +18,10 @@
 //! [`HeldKeys`] answers it from what a door admits today: a live set of Ed25519 keys, and,
 //! for a node that keeps identities' logs, the [`Admission`] that admits a recovered device by
 //! the events it offers or a device that holds only a recovery authority by its claim.
+//!
+//! A door is a list of standings, each with an [`Admits`] of its own
+//! ([`crate::transport::relayed::Door`]): it is asked only of the standing whose static the
+//! first message opened under, so a set held under one key admits nobody under another.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -97,8 +101,8 @@ type Forms = HashMap<[u8; 32], Option<[u8; 32]>>;
 /// What a door admits today: a live set of Ed25519 keys, consulted at every connection, and
 /// the admission a node that keeps identities' logs holds.
 ///
-/// A device's door holds its paired devices' keys and its node's admission; a contact's door
-/// holds the one key the pair derives for the initiator this hour, and an empty admission.
+/// A device's standing holds its paired devices' keys and its node's admission; a contact's
+/// door holds the one key the pair derives for the initiator this hour, and an empty admission.
 #[derive(Clone, Debug)]
 pub struct HeldKeys {
     keys: Arc<RwLock<HashSet<VerifyingKey>>>,
