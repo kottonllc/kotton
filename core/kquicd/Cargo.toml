@@ -29,4 +29,3 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 # The tests dial the gateway as a peer does, and count what its TLS hands them.
 rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3.8"
-serde_json = { workspace = true }

@@ -249,10 +249,29 @@ impl Link {
                 }
             }
         };
+        // The link's stream is read beside each write: its end ends the link whatever the write
+        // is doing, as the door's waits drop a QUIC stream of its own mid-write. A frame that
+        // comes while a write waits is held, and the stream is read again once it is written.
         let down = async {
-            while let Some(UserResponse::GatewayBytes { bytes }) = frames.recv().await {
-                if send.write_all(&bytes).await.is_err() {
-                    return;
+            let mut next = frames.recv().await;
+            while let Some(UserResponse::GatewayBytes { bytes }) = next.take() {
+                let mut writing = std::pin::pin!(send.write_all(&bytes));
+                loop {
+                    tokio::select! {
+                        written = &mut writing => {
+                            if written.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        frame = frames.recv(), if next.is_none() => match frame {
+                            Some(frame) => next = Some(frame),
+                            None => return,
+                        },
+                    }
+                }
+                if next.is_none() {
+                    next = frames.recv().await;
                 }
             }
         };

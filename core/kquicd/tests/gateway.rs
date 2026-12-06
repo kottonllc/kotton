@@ -35,6 +35,10 @@ mod daemon {
         Silent,
         /// Opens the link and ends it at once.
         OpeningThenEnding,
+        /// Opens the link, writes to it, and ends it.
+        WritingThenEnding,
+        /// Opens the link and never takes what is handed in: no `GatewayBytes` is answered.
+        NeverTaking,
     }
 
     /// What the stood-in daemon saw.
@@ -62,7 +66,7 @@ mod daemon {
                         Ok(match request {
                             UserRequest::Authenticate { scope, .. } => {
                                 let _ = seen.send(Seen::Scope(scope));
-                                HandlerOutput::Single(serde_json::from_value(serde_json::json!({"ActiveSession": {"user_id": "u"}})).unwrap())
+                                HandlerOutput::Single(UserResponse::ActiveSession { user_id: "u".into() })
                             }
                             UserRequest::GatewayOpen => {
                                 let (tx, rx) = mpsc::channel(1);
@@ -72,7 +76,13 @@ mod daemon {
                                     Answers::OpeningThenEnding => {
                                         let _ = tx.send(UserResponse::GatewayOpened { link: "l".into() }).await;
                                     }
-                                    Answers::Echoing => {
+                                    Answers::WritingThenEnding => {
+                                        tokio::spawn(async move {
+                                            let _ = tx.send(UserResponse::GatewayOpened { link: "l".into() }).await;
+                                            let _ = tx.send(UserResponse::GatewayBytes { bytes: vec![1; 4096] }).await;
+                                        });
+                                    }
+                                    Answers::Echoing | Answers::NeverTaking => {
                                         let _ = tx.send(UserResponse::GatewayOpened { link: "l".into() }).await;
                                         let watching = tx.clone();
                                         let seen = seen.clone();
@@ -87,6 +97,9 @@ mod daemon {
                             }
                             UserRequest::GatewayBytes { bytes, .. } => {
                                 let _ = seen.send(Seen::Handed(bytes.clone()));
+                                if answers == Answers::NeverTaking {
+                                    std::future::pending::<()>().await;
+                                }
                                 let out = link.lock().unwrap().clone();
                                 if let Some(out) = out {
                                     let _ = out.send(UserResponse::GatewayBytes { bytes }).await;
@@ -207,15 +220,61 @@ async fn a_quic_connection_that_ends_closes_its_links_connection() {
     let mut one = [0u8; 1];
     tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut one)).await.expect("echoed").unwrap();
     conn.close(0u32.into(), b"");
-    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+    assert!(the_link_closed(&mut gateway.saw).await, "the QUIC connection ended, and the link's connection stayed open");
+}
+
+/// The link's connection seen closed within five seconds.
+async fn the_link_closed(saw: &mut mpsc::UnboundedReceiver<Seen>) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(Seen::LinkClosed) = gateway.saw.recv().await {
+            if let Some(Seen::LinkClosed) = saw.recv().await {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// **A QUIC connection that ends while what it handed in is not yet taken closes its link's
+/// connection**: the daemon has not answered the `GatewayBytes`, and the link is ended all the
+/// same.
+#[tokio::test]
+async fn a_quic_connection_that_ends_while_bytes_wait_closes_its_link() {
+    let mut gateway = a_gateway(Answers::NeverTaking, None).await;
+    let (_endpoint, conn) = a_dial(gateway.addr).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    let handed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(Seen::Handed(_)) = gateway.saw.recv().await {
                 return;
             }
         }
     })
     .await;
-    assert!(closed.is_ok(), "the QUIC connection ended, and the link's connection stayed open");
+    assert!(handed.is_ok(), "the bytes were not handed in");
+    conn.close(0u32.into(), b"");
+    assert!(the_link_closed(&mut gateway.saw).await, "the QUIC connection ended, and the link's connection stayed open");
+}
+
+/// **A link's end is read while a write to the QUIC stream waits**: the dial grants no stream
+/// window, so what the daemon writes cannot be written; the daemon then ends the link, and the
+/// one close comes within the wait.
+#[tokio::test]
+async fn a_links_end_is_read_while_a_write_waits() {
+    let gateway = a_gateway(Answers::WritingThenEnding, None).await;
+    let mut transport = beneath::dial_transport(None);
+    transport.stream_receive_window(0u32.into());
+    let config = beneath::dial_config_with(beneath::dial_tls().unwrap(), transport).unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint.connect_with(config, gateway.addr, beneath::UNSENT_NAME).unwrap().await.expect("the dial completes TLS");
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"the first frame").await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the link ended while a write waited, and the connection stayed open");
+    assert!(the_one_close(&reason), "closed with {reason:?}");
 }
 
 /// **The hello is answered with a certificate that differs between two connections.**
