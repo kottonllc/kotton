@@ -509,8 +509,8 @@ mod admission_tests {
     }
 
     /// A device holding only the phrase proves a recovery authority the hosted chain
-    /// committed: the claim names the identity, and nothing is recorded for the claimant,
-    /// which is named by no key (#511).
+    /// committed: the claim names the identity, and nothing is recorded for the claimant:
+    /// a claimant is named by no key, so no table shared across connections holds it.
     #[test]
     fn a_device_holding_only_the_phrase_is_admitted_on_a_recovery_claim() {
         let seed = [42u8; 32];
