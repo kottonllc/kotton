@@ -830,6 +830,48 @@ mod tests {
         assert!(matches!(passed, dispatch::Entry::Sessionless), "a session-less verb hands nothing on");
     }
 
+    /// **The trust floor refuses a streamed verb above the connection's origin.** A browser's
+    /// session is `Paired`, and `DeviceAdd` is `Local`: its streamed entry is `NotAllowed`,
+    /// whatever the session. The control: the same live session at `Local` is passed with its
+    /// user handed on.
+    #[tokio::test]
+    async fn the_trust_floor_refuses_a_streamed_verb_above_the_origin() {
+        let dir = a_dir();
+        let daemon = a_daemon(dir.path()).await;
+        let ctx = daemon.agent_context();
+        sessions::insert(&ctx.sessions, "alice-session".to_string(), "alice".to_string());
+        let session = |principal: Principal| -> Mutex<Option<ConnSessionData>> {
+            Mutex::new(Some(ConnSessionData {
+                origin: principal.trust_origin(),
+                token: "alice-session".to_string(),
+                scope: None,
+                cek_available: true,
+                principal,
+                browser_key: None,
+            }))
+        };
+        let add = UserRequest::DeviceAdd {
+            user_id: "alice".into(),
+            as_name: None,
+            ttl_seconds: 60,
+            port: 0,
+            posture: Default::default(),
+        };
+        let browser = Principal::Browser { credential_id: "b".into() };
+        assert_eq!(browser.trust_origin(), kotton_wire::ConnTrustOrigin::Paired);
+        let refused = dispatch::stream_entry(&ctx.sessions, &session(browser), &add);
+        assert!(
+            matches!(refused, dispatch::Entry::Refused(r) if matches!(*r, UserResponse::NotAllowed)),
+            "a browser's DeviceAdd was not refused at the floor"
+        );
+        let local = Principal::LocalOperator;
+        assert_eq!(local.trust_origin(), kotton_wire::ConnTrustOrigin::Local);
+        match dispatch::stream_entry(&ctx.sessions, &session(local), &add) {
+            dispatch::Entry::Session(user) => assert_eq!(user.as_str(), "alice"),
+            _ => panic!("the control: a Local session's DeviceAdd was not passed"),
+        }
+    }
+
     /// Alice's connection, holding her live session: the token the gate reads.
     fn alices_connection(ctx: &AgentContext) -> ConnSession {
         sessions::insert(&ctx.sessions, "alice-session".to_string(), "alice".to_string());
