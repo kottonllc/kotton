@@ -37,8 +37,7 @@ use ed25519_dalek::SigningKey;
 use kotton_net::transport::relay_channel::NotStood;
 use kotton_net::transport::quic::QuicDoorListener;
 use kotton_net::transport::{Admission, Door, HeldKeys, Openings, Place, RelayClient, RelayedConnection, RelayedInbound};
-use kotton_net::QuicTransport;
-use kotton_sys::net::{Address, Listener, Transport, TransportError};
+use kotton_sys::net::TransportError;
 use kotton_net::rendezvous::AdmissionKey;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -426,20 +425,24 @@ impl Reachability {
     /// *Always* door at each day's turn — so two recordings of the door on two days share
     /// no port. Under [`crate::scope::local_only`] it binds loopback, as every inbound
     /// socket does.
-    pub async fn bind_door_listener(&self) -> Result<Box<dyn Listener>> {
-        let transport = QuicTransport::new_peer_with_admission(
-            &self.signing_key,
-            self.paired_keys(),
-            self.admission(),
-        )
-        .map_err(|e| anyhow::anyhow!("failed to create door QUIC transport: {e}"))?;
+    pub async fn bind_door_listener(&self) -> Result<QuicDoorListener> {
+        let door = self.peer_door().map_err(|e| anyhow::anyhow!("no door for the local-network door: {e}"))?;
         let bind = SocketAddr::from((crate::scope::inbound_bind_ip(), 0));
-        let listener = transport
-            .listen(&Address::Quic(bind))
-            .await
+        let listener = QuicDoorListener::bind(bind, door)
             .map_err(|e| anyhow::anyhow!("failed to bind the local door on {bind}: {e}"))?;
         tracing::info!(%bind, "local-network door open");
         Ok(listener)
+    }
+
+    /// The door for this person's own devices, wherever one of them reaches this device: the
+    /// peer listener, the local-network door and a link a carrier hands in. It answers under
+    /// this device's key and admits whom [`paired_keys`](Self::paired_keys) and
+    /// [`admission`](Self::admission) admit, read at each connection.
+    fn peer_door(&self) -> Result<Door, TransportError> {
+        Door::new(
+            std::slice::from_ref(&self.signing_key),
+            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
+        )
     }
 
     /// The names this device announces its open door under on the network keyed
@@ -467,11 +470,7 @@ impl Reachability {
     /// Under [`crate::scope::local_only`] the socket binds `127.0.0.1`: the run has
     /// declared that nothing off this machine will dial it.
     pub async fn bind_peer_listener(&self, port: u16) -> Result<QuicDoorListener> {
-        let door = Door::new(
-            std::slice::from_ref(&self.signing_key),
-            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
-        )
-        .map_err(|e| anyhow::anyhow!("no door for the peer listener: {e}"))?;
+        let door = self.peer_door().map_err(|e| anyhow::anyhow!("no door for the peer listener: {e}"))?;
 
         // A same-machine run binds loopback: peers on this host dial 127.0.0.1, so
         // the wide bind reaches nobody it needs to and costs a firewall dialog.
@@ -506,10 +505,7 @@ impl Reachability {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let Ok(door) = Door::new(
-            std::slice::from_ref(&self.signing_key),
-            Arc::new(HeldKeys::new(self.paired_keys(), self.admission())),
-        ) else {
+        let Ok(door) = self.peer_door() else {
             return;
         };
         let Ok(link) = RelayedConnection::accept(stream, &door, place).await else {
