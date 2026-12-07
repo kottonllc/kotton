@@ -385,22 +385,6 @@ impl Reachability {
         *self.peer_listen_addr.read().unwrap()
     }
 
-    /// The admission of the one standing registered ([`Standing`]'s field). Cloning shares.
-    ///
-    /// Answers for the one standing a node holds today. With none or more than one it panics
-    /// in a debug build, and in a release build answers with an admission of its own, shared
-    /// with no standing, which admits nobody; no path in the tree calls it then.
-    pub fn admission(&self) -> Admission {
-        self.sole(|s| s.admission.clone())
-    }
-
-    /// `read` of the one standing registered: see [`admission`](Self::admission).
-    fn sole<T: Default>(&self, read: impl FnOnce(&Standing) -> T) -> T {
-        let standings = self.standings.read().unwrap();
-        debug_assert_eq!(standings.len(), 1, "asked for the one standing of a node that holds {}", standings.len());
-        the_one(&standings, read)
-    }
-
     /// Register a standing: the doors answer under the Montgomery form of `key`, admitting from a live set of its own, empty until it is
     /// seeded ([`set_of`](Self::set_of)), and an admission of its own. An empty set admits
     /// nobody, which is the safe direction to be wrong in. Nothing serves a connection
@@ -519,15 +503,6 @@ impl Reachability {
     /// The doors this node holds for others — see the field.
     pub fn dm_doors(&self) -> Arc<RwLock<Vec<DmDoor>>> {
         Arc::clone(&self.dm_doors)
-    }
-
-    /// The live set of the one standing registered, for the daemon to seed and keep current as
-    /// devices are paired and revoked: see [`admission`](Self::admission) for which standing
-    /// that is. One set, shared: the peer listener admits under that key exactly the devices
-    /// the reservations stand for. Handing out the `Arc` rather than copies is what keeps that
-    /// true.
-    pub fn paired_keys(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
-        self.sole(|s| Arc::clone(&s.set))
     }
 
     /// The door for this person's own devices, wherever one of them reaches this device: the
@@ -937,15 +912,6 @@ async fn hold_reservation(
     }
 }
 
-/// `read` of the one standing in `standings`; with none or more than one, the default: for a
-/// set or an admission, one of its own, shared with no standing, which admits nobody.
-fn the_one<T: Default>(standings: &[Standing], read: impl FnOnce(&Standing) -> T) -> T {
-    match standings {
-        [one] => read(one),
-        _ => T::default(),
-    }
-}
-
 /// A door of the standings of `standings` that are served: each answering under its key,
 /// admitting whom its own set and admission admit. A standing with no handler is in no door, so
 /// a caller under its key reads what a caller under a key the door does not hold reads. The
@@ -1303,13 +1269,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_allowlist_is_shared_not_copied() {
         let device = reachability(NatNetworkConfig::default());
+        let key = device.standing_keys()[0];
         let peer = VerifyingKey::from_bytes(&SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().to_bytes())
             .unwrap();
 
-        device.paired_keys().write().unwrap().insert(peer);
+        device.set_of(&key).unwrap().write().unwrap().insert(peer);
 
         assert!(
-            device.paired_keys().read().unwrap().contains(&peer),
+            device.set_of(&key).unwrap().read().unwrap().contains(&peer),
             "a second handle sees what the first one wrote"
         );
     }
@@ -2151,7 +2118,8 @@ mod link_tests {
         device.serve_standing(&door, echoing());
         let admitted = SigningKey::generate(&mut rand::rngs::OsRng);
         device
-            .paired_keys()
+            .set_of(&door)
+            .unwrap()
             .write()
             .unwrap()
             .insert(VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
@@ -2368,48 +2336,8 @@ mod link_tests {
         listener.close();
     }
 
-    /// **The one standing's set and admission are answered only where there is one**: with
-    /// none, or with two, the answer is a set and an admission of their own, shared with no
-    /// standing, which admit nobody. (`the_one` is the release answer the debug assertion in
-    /// `paired_keys` and `admission` wraps.)
-    #[test]
-    fn with_no_standing_or_two_the_one_standings_reads_answer_a_set_of_their_own() {
-        let device = Reachability::new(NatNetworkConfig::default());
-        let set = |standings: &[Standing]| the_one(standings, |s| Arc::clone(&s.set));
-        let admission = |standings: &[Standing]| the_one(standings, |s| s.admission.clone());
-
-        let none = device.standings.read().unwrap().clone();
-        assert!(set(&none).read().unwrap().is_empty(), "none: an empty set");
-
-        let (first, second) = (SigningKey::from_bytes(&[110; 32]), SigningKey::from_bytes(&[111; 32]));
-        device.stand(first.clone()).unwrap();
-        let one = device.standings.read().unwrap().clone();
-        assert!(Arc::ptr_eq(&set(&one), &device.set_of(&first.verifying_key().to_bytes()).unwrap()), "one: its set");
-
-        device.stand(second.clone()).unwrap();
-        for key in [&first, &second] {
-            device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&SigningKey::from_bytes(&[112; 32])));
-        }
-        let two = device.standings.read().unwrap().clone();
-        let detached = set(&two);
-        assert!(detached.read().unwrap().is_empty(), "two: an empty set");
-        for key in [&first, &second] {
-            assert!(!Arc::ptr_eq(&detached, &device.set_of(&key.verifying_key().to_bytes()).unwrap()), "two: shared with no standing");
-        }
-        detached.write().unwrap().insert(the(&SigningKey::from_bytes(&[113; 32])));
-        for key in [&first, &second] {
-            let held = device.set_of(&key.verifying_key().to_bytes()).unwrap();
-            assert_eq!(held.read().unwrap().len(), 1, "a write to the detached set reaches no standing");
-        }
-        let detached = admission(&two);
-        detached.tips.write().unwrap().insert("an identity".into(), kotton_crypto::kel_verify::build_inception(&first, &[]));
-        for key in [&first, &second] {
-            assert!(device.admission_of(&key.verifying_key().to_bytes()).unwrap().tips.read().unwrap().is_empty(), "two: an admission shared with no standing");
-        }
-    }
-
     /// **A node holds no two standings of one Montgomery form, and no more than a door's
-    /// bound**; its one-standing reads answer for the one it holds.
+    /// bound.**
     #[test]
     fn a_node_is_refused_a_standing_a_door_would_refuse() {
         let device = Reachability::new(NatNetworkConfig::default());

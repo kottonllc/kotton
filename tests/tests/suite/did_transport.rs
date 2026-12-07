@@ -188,7 +188,8 @@ async fn a_devices_peer_listener(door_key: &SigningKey, admitted: &SigningKey) -
         kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()),
     );
     reachability
-        .paired_keys()
+        .set_of(&door_key.verifying_key().to_bytes())
+        .expect("the door's standing")
         .write()
         .unwrap()
         .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());

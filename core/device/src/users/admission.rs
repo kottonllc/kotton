@@ -79,7 +79,7 @@ impl Chains {
     /// The runtime's own: its base directory and its live admission table (a
     /// clone of [`Admission`] shares the maps).
     pub fn of(runtime: &DeviceRuntime) -> Self {
-        Self::new(runtime.base_dir().clone(), runtime.admission())
+        Self::new(runtime.base_dir().clone(), runtime.node_admission())
     }
 
     /// The identity `user_id` is registered as ([`aid_for_user`]).
@@ -362,7 +362,7 @@ mod named_by_key_tests {
     }
 
     fn admitted_by_proof(rt: &DeviceRuntime, key: &VerifyingKey, aid: &str) {
-        rt.admission()
+        rt.node_admission()
             .admitted
             .write()
             .unwrap()
@@ -404,7 +404,7 @@ mod named_by_key_tests {
             assert_eq!(standing, PeerStanding::Stranger, "{did}");
             assert!(rows(&db).await.is_empty(), "{did}: a row was written");
             assert!(paired_keys.read().unwrap().is_empty(), "{did}: a key was admitted");
-            assert!(rt.admission().admitted(k.as_bytes()).is_some(), "{did}: the admission was taken");
+            assert!(rt.node_admission().admitted(k.as_bytes()).is_some(), "{did}: the admission was taken");
         }
     }
 

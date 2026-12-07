@@ -55,7 +55,7 @@ pub fn parse_key(key: &str) -> io::Result<VerifyingKey> {
 pub async fn admit(ctx: &PeerContext, key: &str) -> io::Result<()> {
     let key = parse_key(key)?;
     let new = kotton_peer::daemon::db::enrol_operator_key(&ctx.db, key.as_bytes()).await?;
-    ctx.runtime.paired_keys().write().unwrap().insert(key);
+    ctx.runtime.node_set().write().unwrap().insert(key);
     tracing::info!(key = %hex::encode(key.as_bytes()), new, "an operator credential is enrolled");
     Ok(())
 }
@@ -98,7 +98,7 @@ pub async fn revoke_all_but(ctx: &PeerContext, keep: &str) -> io::Result<usize> 
 /// Take `keys` out of the handshake's allowlist — each one that is not also a
 /// tenant's paired device, whose own row still admits it.
 async fn unadmit(ctx: &PeerContext, keys: &[[u8; 32]]) {
-    unadmit_from(&ctx.db, &ctx.runtime.paired_keys(), keys).await;
+    unadmit_from(&ctx.db, &ctx.runtime.node_set(), keys).await;
 }
 
 /// [`unadmit`] against the database and allowlist it is handed. A key stays

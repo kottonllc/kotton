@@ -1973,7 +1973,7 @@ mod maintenance_tests {
             Arc::clone(&db),
             Arc::clone(&rt),
             Arc::clone(&resources) as Arc<dyn crate::SyncHost>,
-            rt.paired_keys(),
+            rt.node_set(),
         );
         (dir, rt, engine, resources)
     }

@@ -733,7 +733,7 @@ impl DeviceDaemon {
         // locked user's peer, who then completes the handshake and fails on
         // keys — saying "the machine is up and your user is not available",
         // which is the one sentence that section exists to unsay.
-        let paired_keys = runtime.paired_keys();
+        let paired_keys = runtime.node_set();
         {
             let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
                 .all()
@@ -746,7 +746,7 @@ impl DeviceDaemon {
             // A locked user's identity is not admittable while its user is not,
             // for the reason given above.
             let user_ids: Vec<String> = resolved.iter().map(|(id, _)| id.clone()).collect();
-            kotton_device::users::admission::reproject(&base, &user_ids, &runtime.admission());
+            kotton_device::users::admission::reproject(&base, &user_ids, &runtime.node_admission());
         }
 
         // â”€â”€ Step 8: seed revoked session IDs from DB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1057,7 +1057,7 @@ impl DeviceDaemon {
         // locked user's peer, who then completes the handshake and fails on
         // keys — saying "the machine is up and your user is not available",
         // which is the one sentence that section exists to unsay.
-        let paired_keys = runtime.paired_keys();
+        let paired_keys = runtime.node_set();
         {
             let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
                 .all()
@@ -1988,7 +1988,7 @@ impl DeviceDaemon {
         let peer = Arc::new(PeerContext {
             standing: peer_reach::Standing::new(
                 Arc::clone(&self.db),
-                self.runtime.paired_keys(),
+                self.runtime.node_set(),
                 chains.clone(),
             ),
             // A read-only view of the open map: a guest lookup reads a

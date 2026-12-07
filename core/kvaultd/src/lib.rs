@@ -187,10 +187,10 @@ impl Vault {
 
         // What each pool's chain lets this vault admit (a recovered device on
         // proof, a phrase-only one on a claim), learned before the listener is up.
-        kotton_device::users::admission::reproject(&base, &ids, &runtime.admission());
+        kotton_device::users::admission::reproject(&base, &ids, &runtime.node_admission());
 
         let db = Arc::new(db);
-        let paired_keys = runtime.paired_keys();
+        let paired_keys = runtime.node_set();
         {
             let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = pools
                 .all()

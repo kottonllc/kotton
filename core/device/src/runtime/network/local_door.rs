@@ -1025,8 +1025,7 @@ mod tests {
         let room = kotton_peer::local_network::Room::new();
         rt.use_local_network(Arc::new(room.clone()));
         let paired = identity(21);
-        rt.reachability()
-            .paired_keys()
+        rt.node_set()
             .write()
             .unwrap()
             .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&paired.verifying_key().to_bytes()).unwrap());
