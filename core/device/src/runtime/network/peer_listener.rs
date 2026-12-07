@@ -57,7 +57,7 @@ impl DeviceRuntime {
 
     /// Give the device's standing, under its operational key, the handler that serves a
     /// connection admitted under it, wherever it was admitted: the peer listener, a
-    /// reservation, the door for this person's own devices and a link a carrier hands in.
+    /// reservation and a link a carrier hands in.
     pub fn serve_standing(&self, handler: PeerHandler) {
         self.reachability.serve_standing(&self.device_signing_key.verifying_key().to_bytes(), handler);
     }

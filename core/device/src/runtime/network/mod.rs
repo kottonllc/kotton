@@ -13,7 +13,7 @@
 //! # Wiring status
 //!
 //! - `peer_listener.rs` — binds the inbound QUIC socket; accept loop is a stub.
-//! - `local_door.rs` — the local-network door: a listener and an announcement that
+//! - `local_door.rs` — the local-network door: the contacts' socket and beacon, which
 //!   exist only while the person has opened it.
 //! - `introduction.rs` — the listener a relay's introduction opens for one of the
 //!   person's devices, for one session.
@@ -23,7 +23,7 @@ mod accept;
 // `discovery` and `transport` are reachable from `device::lifecycle`, which starts
 // them — the device owns the network, not the reverse.
 pub(crate) mod peer_listener;
-/// The local-network door's socket and announcement, which exist only while it is open.
+/// The local-network door's socket and beacon, which exist only while it is open.
 pub mod local_door;
 /// The listener an introduction opens: one device, one address, one token, one session.
 pub mod introduction;

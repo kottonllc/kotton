@@ -24,11 +24,11 @@
 //! # Standings
 //!
 //! A node's doors answer under a table of standings: each a key, its own live set, its own
-//! admission and the handler that serves it. The peer listener and the door for this person's
-//! own devices are handed a source of doors built from the table at each connection, a link a
-//! carrier hands in is answered at the same door, and a connection is served by the handler of
+//! admission and the handler that serves it. The peer listener is handed a source of doors
+//! built from the table at each connection, a link a carrier hands in is answered at the same
+//! door, and a connection is served by the handler of
 //! the standing that answered it. Each reservation is made for one standing. A standing is in a
-//! door, is announced and holds reservations only once it is served: until then a caller under
+//! door and holds reservations only once it is served: until then a caller under
 //! its key reads what a caller under a key no door holds reads. A device holds one standing
 //! today, under its operational key.
 //!
@@ -117,8 +117,8 @@ pub struct DmDoor {
 /// ([`Reachability::stand`], [`Reachability::withdraw`]).
 #[derive(Clone)]
 struct Standing {
-    /// The Ed25519 key whose Montgomery form a door answers under, on a circuit, at the peer
-    /// listener and at the door for this person's own devices alike.
+    /// The Ed25519 key whose Montgomery form a door answers under, on a circuit and at the peer
+    /// listener alike.
     key: SigningKey,
     /// The live set of keys admitted under this standing: raw Ed25519 public keys, consulted
     /// at every handshake that opens under its key, so removing one refuses it at its next
@@ -147,8 +147,8 @@ type Standings = Arc<RwLock<Vec<Standing>>>;
 
 pub struct Reachability {
     /// The standings this node's doors answer under: each a key, its live set, its admission
-    /// and its handler. The peer listener, the door for this person's own devices, a link a
-    /// carrier hands in and each reservation are answered from it, read at each connection.
+    /// and its handler. The peer listener, a link a carrier hands in and each reservation are
+    /// answered from it, read at each connection.
     standings: Standings,
 
     /// The live reachability config — the source of truth both the dial side and
@@ -530,25 +530,8 @@ impl Reachability {
         self.sole(|s| Arc::clone(&s.set))
     }
 
-    /// Bind the local-network door's listener
-    /// ([`crate::local_door`]): an ephemeral port, answering at [`doors`](Self::doors) —
-    /// it is a door on one network, not a way to be found on the
-    /// internet, and it is not [`peer_listen_addr`](Self::peer_listen_addr).
-    ///
-    /// A fresh port each time the door opens — and the device's keeper reopens an
-    /// *Always* door at each day's turn — so two recordings of the door on two days share
-    /// no port. Under [`crate::scope::local_only`] it binds loopback, as every inbound
-    /// socket does.
-    pub async fn bind_door_listener(&self) -> Result<QuicDoorListener> {
-        let bind = SocketAddr::from((crate::scope::inbound_bind_ip(), 0));
-        let listener = QuicDoorListener::bind(bind, self.doors())
-            .map_err(|e| anyhow::anyhow!("failed to bind the local door on {bind}: {e}"))?;
-        tracing::info!(%bind, "local-network door open");
-        Ok(listener)
-    }
-
     /// The door for this person's own devices, wherever one of them reaches this device: the
-    /// peer listener, the local-network door and a link a carrier hands in. It is the
+    /// peer listener and a link a carrier hands in. It is the
     /// standings registered and served now, each answering under its key and admitting whom its
     /// own set and admission admit, read at each connection.
     fn peer_door(&self) -> Door {
@@ -561,26 +544,6 @@ impl Reachability {
     pub fn doors(&self) -> Doors {
         let standings = Arc::clone(&self.standings);
         Arc::new(move || Arc::new(door_of(&standings.read().unwrap())))
-    }
-
-    /// The names this device announces its open door under on the network keyed
-    /// `router`, on `day`: one per paired device, each recognisable by that device
-    /// alone (`kotton_crypto::door_announce_name`). A pair whose key is not a curve
-    /// point is skipped rather than announced under something guessable. Only a standing that
-    /// is served announces, as only it is in the door.
-    pub fn door_names(&self, router: &[u8; 32], day: u64) -> Vec<String> {
-        let standings = self.standings.read().unwrap().clone();
-        standings
-            .iter()
-            .filter(|standing| standing.handler.is_some())
-            .flat_map(|standing| {
-                let peers: Vec<[u8; 32]> = standing.set.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
-                peers
-                    .into_iter()
-                    .filter_map(|peer| kotton_crypto::door_announce_name(&standing.key, &peer, router, day).ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
     }
 
     /// Bind the QUIC peer listener on `port`: the handshake on each connection's one stream,
@@ -2398,12 +2361,10 @@ mod link_tests {
             matches!(ask_on_a_link(&device, &dialer, &key).await, Err(DialEnded::Unanswered(_))),
             "not served: unanswered on a link"
         );
-        assert!(device.door_names(&[7; 32], 1).is_empty(), "not served: announced under no name");
 
         device.serve_standing(&key.verifying_key().to_bytes(), tagged("served"));
         assert_eq!(ask_at_listener(addr, &dialer, &key).await.expect("served: answered")["served_by"], "served");
         assert_eq!(ask_on_a_link(&device, &dialer, &key).await.expect("served: answered")["served_by"], "served");
-        assert!(!device.door_names(&[7; 32], 1).is_empty(), "served: announced");
         listener.close();
     }
 

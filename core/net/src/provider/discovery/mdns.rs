@@ -418,60 +418,44 @@ pub fn browse_pairing_offers(duration: Duration) -> DiscoveryResult<Vec<Discover
 /// mDNS service type for an open local-network door
 /// (`TASK-the-local-network-is-a-door-opened-on-purpose-for-ten-minutes-and-a-relay-introduces-your-devices`).
 /// Its own type, apart from `_kotton._tcp` presence and `_kotton-pair._udp` offers,
-/// so a device browsing for its own devices' doors finds nothing else and nothing
-/// else finds it by accident.
+/// so a device browsing for doors finds nothing else and nothing else finds it by
+/// accident.
 const DOOR_SERVICE_TYPE: &str = "_kotton-door._udp.local.";
 
-/// A live door announcement: one service per name. Unregisters every one and shuts
+/// A live door announcement: one service, under one name. Unregisters it and shuts
 /// the daemon on drop, so the announcement ends the moment the door closes.
 pub struct DoorAnnouncement {
     daemon: ServiceDaemon,
-    fullnames: Vec<String>,
-}
-
-impl DoorAnnouncement {
-    /// The instance names being announced, for a status readout and a test.
-    pub fn names(&self) -> Vec<String> {
-        self.fullnames
-            .iter()
-            .map(|f| f.split('.').next().unwrap_or_default().to_owned())
-            .collect()
-    }
+    fullname: String,
 }
 
 impl Drop for DoorAnnouncement {
     fn drop(&mut self) {
-        for fullname in &self.fullnames {
-            if let Ok(rx) = self.daemon.unregister(fullname) {
-                let _ = rx.recv_timeout(Duration::from_secs(1));
-            }
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
         }
         shutdown_daemon(&self.daemon);
     }
 }
 
-/// Announce an open door under each of `names` — one per paired device, each derived
-/// by `kotton_crypto::door_announce_name` so that only that device recognises it —
-/// at `ip:port`.
+/// Announce an open door under `name` at `ip:port`: the nonce the door drew when it
+/// opened, which names nobody (`kotton_peer::local_network`). One door, one name.
 ///
 /// **Nameless by construction** ([`build_door_service_info`]): the instance and host
-/// names are the derived name, the TXT record is empty, the one address is the IPv4
-/// address on the router's interface, and the port is the door listener's ephemeral
-/// one. No hostname, DID, device name, version string or hardware-derived address
-/// goes out. IPv6 is left off deliberately: an EUI-64 address is the MAC in another
-/// form, and it is the same on every network the device joins.
-pub fn announce_door(names: &[String], ip: std::net::Ipv4Addr, port: u16) -> DiscoveryResult<DoorAnnouncement> {
+/// names are the nonce, the TXT record is empty, the one address is the IPv4 address on
+/// the router's interface, and the port is the door's ephemeral one. No hostname, DID,
+/// device name, version string or hardware-derived address goes out. IPv6 is left off
+/// deliberately: an EUI-64 address is the MAC in another form, and it is the same on
+/// every network the device joins.
+pub fn announce_door(name: &str, ip: std::net::Ipv4Addr, port: u16) -> DiscoveryResult<DoorAnnouncement> {
     let daemon = ServiceDaemon::new()
         .map_err(|e| DiscoveryError::Failed(format!("mDNS daemon: {e}")))?;
-    let mut fullnames = Vec::with_capacity(names.len());
-    for name in names {
-        let info = build_door_service_info(name, ip, port)?;
-        fullnames.push(info.get_fullname().to_string());
-        daemon
-            .register(info)
-            .map_err(|e| DiscoveryError::Failed(format!("register door: {e}")))?;
-    }
-    Ok(DoorAnnouncement { daemon, fullnames })
+    let info = build_door_service_info(name, ip, port)?;
+    let fullname = info.get_fullname().to_string();
+    daemon
+        .register(info)
+        .map_err(|e| DiscoveryError::Failed(format!("register door: {e}")))?;
+    Ok(DoorAnnouncement { daemon, fullname })
 }
 
 /// One door heard on the local network: the name it announced — which is all it
@@ -602,8 +586,8 @@ mod tests {
         let record = |name: &str, ip: [u8; 4], port| {
             build_door_service_info(name, std::net::Ipv4Addr::from(ip), port).expect("build")
         };
-        // Names as `door_announce_name` makes them for two routers or two days, and the
-        // address and ephemeral port each opening happened to get.
+        // Names as a door draws them, one each opening, and the address and ephemeral
+        // port each opening happened to get.
         let home_monday = record("5f1c0e7a9b2d4c6e8f0a1b2c3d4e5f60", [192, 168, 1, 23], 50112);
         let home_tuesday = record("9e4b27c0d1f35a6b7c8d9e0f1a2b3c4d", [192, 168, 1, 23], 43391);
         let cafe = record("c3a9e1f07b5d42e6a8b0c1d2e3f40516", [10, 0, 0, 5], 61877);

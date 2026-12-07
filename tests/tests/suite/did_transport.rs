@@ -175,9 +175,10 @@ fn plain(listener: QuicDoorListener) -> Opens {
     })
 }
 
-/// The door for a person's own devices, as a device opens it on the local network: under
-/// `door_key`, admitting `admitted` from its live set.
-async fn own_devices_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
+/// The peer listener as a device binds it ([`kotton_peer::Reachability::bind_peer_listener`]):
+/// at the door built from the device's standings, under `door_key`, admitting `admitted` from
+/// its live set.
+async fn a_devices_peer_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
     let reachability = kotton_peer::Reachability::new(Default::default());
     reachability.stand(door_key.clone()).expect("the door's standing");
     // A door holds a standing once it is served. Nothing is asked of this door's handler: every
@@ -191,7 +192,7 @@ async fn own_devices_door(door_key: &SigningKey, admitted: &SigningKey) -> Opens
         .write()
         .unwrap()
         .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
-    plain(reachability.bind_door_listener().await.expect("the door opens"))
+    plain(reachability.bind_peer_listener(0).await.expect("the peer listener binds"))
 }
 
 /// A contact's door behind a knock front: answering under `door_key` and admitting
@@ -266,8 +267,9 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// **The first flights on the QUIC path hold no durable key**, at the peer listener, the door
-/// for a person's own devices, a contact's door and an introduced listener. Each listener's
+/// **The first flights on the QUIC path hold no durable key**, at the peer listener (one at a
+/// fixed door, and one as a device binds it, at the door built from its standings), a
+/// contact's door and an introduced listener. Each listener's
 /// certificate is neither the listener's key nor the dialer's, in either form, and two
 /// connections are shown two different certificates. The dialer presents no certificate: the
 /// listener's side of the admitted connection has no peer identity from TLS. And every byte
@@ -280,7 +282,7 @@ async fn the_first_flights_on_quic_hold_no_durable_key() {
     let dialer = SigningKey::generate(&mut OsRng);
     let doors: [(&str, Opens); 4] = [
         ("the peer listener", plain(listening(&door_key, held(&[&dialer])))),
-        ("the own-devices door", own_devices_door(&door_key, &dialer).await),
+        ("a device's peer listener", a_devices_peer_listener(&door_key, &dialer).await),
         ("a contact's door", contacts_door(&door_key, &dialer)),
         ("an introduced listener", introduced_listener(&door_key, &dialer)),
     ];
@@ -351,8 +353,9 @@ fn the_one_close() -> Ended {
     }))
 }
 
-/// **Every refusal on the QUIC path reads the same**, at the peer listener, the door for a
-/// person's own devices, a contact's door and an introduced listener. A dial under another
+/// **Every refusal on the QUIC path reads the same**, at the peer listener (one at a fixed
+/// door, and one as a device binds it, at the door built from its standings), a contact's door
+/// and an introduced listener. A dial under another
 /// responder key and
 /// an opening in a version the listener does not speak are read one frame and written
 /// nothing. A key the listener does not hold, offering nothing, has completed the handshake,
@@ -373,7 +376,7 @@ async fn every_refusal_reads_the_same() {
     let door_pub = door_key.verifying_key().to_bytes();
     let doors: [(&str, Opens); 4] = [
         ("the peer listener", plain(listening(&door_key, held(&[&admitted])))),
-        ("the own-devices door", own_devices_door(&door_key, &admitted).await),
+        ("a device's peer listener", a_devices_peer_listener(&door_key, &admitted).await),
         ("a contact's door", contacts_door(&door_key, &admitted)),
         ("an introduced listener", introduced_listener(&door_key, &admitted)),
     ];

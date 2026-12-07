@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The local-network door: closed by default, opened on purpose, and shut by itself.
 //!
-//! The local network is a door opened on purpose, for ten minutes; a relay
-//! introduces your devices otherwise. Not [`crate::door`], which is a *vocabulary* door on a peer
+//! The local network is a door opened on purpose, for ten minutes, to the people the
+//! person messages; a relay carries their messages otherwise. There is no door for a
+//! person's own devices on the local network: they meet at the peer listener, where one
+//! is bound, and over a relay. Not [`crate::door`], which is a *vocabulary* door on a peer
 //! circuit; this one is a socket on a network, and the thing it decides is whether
 //! there is one at all.
 //!
@@ -14,7 +16,7 @@
 //! that. The second design test in `CLAUDE.md` says a check at the door is evidence the
 //! door is reachable; on a strange network the better move is a door that is not there.
 //! So this module holds no admission rule. It holds the one fact that decides whether a
-//! local listener and a local announcement exist: which of three answers the person
+//! local socket and a local beacon exist: which of three answers the person
 //! gave, for which network, and until when.
 //!
 //! # The three answers, one control
@@ -26,11 +28,11 @@
 //! - **Closed** is the default everywhere, and what a fresh device holds.
 //! - **10 minutes** opens the door on the network the device is on now and shuts it
 //!   [`DOOR_OPEN_FOR`] later. Nothing is remembered: it lives in memory, so a restart
-//!   closes it too, and where the devices met is never written down.
+//!   closes it too, and where anyone met is never written down.
 //! - **Always** keeps the door open on **one** network, keyed by its router
 //!   ([`RouterKey`]) and never by the Wi-Fi name, which macOS 14 gates behind Location
-//!   Services and which any café can copy. A home with no relay needs it; on every other
-//!   network the door stays closed.
+//!   Services and which any café can copy. A home whose people message each other with
+//!   no relay needs it; on every other network the door stays closed.
 //!
 //! The clock is a parameter everywhere here, so *closed at eleven minutes* is a test
 //! and not a wait.
@@ -47,10 +49,10 @@ use tokio::time::Instant;
 /// `the_door_timer_is_the_token_files_number` holds the two together there, where the file is.
 pub const DOOR_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
 
-/// The person's answer on the row *Open to your devices here*.
+/// The person's answer on the row *Open to the people you message here*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DoorAnswer {
-    /// No listener, no announcement. The default.
+    /// No socket, no beacon. The default.
     #[default]
     Closed,
     /// Open on this network for [`DOOR_OPEN_FOR`], then closed.
@@ -94,8 +96,8 @@ impl fmt::Display for DoorAnswer {
 /// secret: a MAC is 48 bits under a known vendor prefix, so anyone holding the stored
 /// value can recover the router by trying the vendor's range. What it buys is narrower —
 /// the one row *Always* writes is not the router's address in plain text, and the same
-/// key is what two of the person's devices on that router both derive, which is why it
-/// cannot be salted per device. The row lives on the person's own disk, beside keys worth
+/// key is what two people's devices on that router both derive — a contact's knock is
+/// bound to it — which is why it cannot be salted per device. The row lives on the person's own disk, beside keys worth
 /// far more.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RouterKey([u8; 32]);
@@ -109,7 +111,7 @@ impl RouterKey {
         Self(h.finalize().into())
     }
 
-    /// The raw bytes, for deriving an announcement name.
+    /// The raw bytes, for binding a knock to this network.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
