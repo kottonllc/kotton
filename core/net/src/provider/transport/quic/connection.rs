@@ -223,7 +223,8 @@ impl Connection for QuicConnection {
 // **What is written.** Nothing on a refusal: no line, no key, no address. An admitted
 // connection carries the handshake's [`Peer`]: the admitted key, or a recovery claim's
 // standing, which names no key; and the Ed25519 key of the door's static that answered
-// ([`QuicChannel::answered_under`]).
+// ([`QuicChannel::answered_under`]) with the number its standing was built with
+// ([`QuicChannel::answered_by`]).
 
 /// The one close on this path once TLS is complete: QUIC's application close, code 0, no
 /// reason.
@@ -313,6 +314,12 @@ impl QuicChannel {
     /// ([`RelayedConnection::answered_under`]).
     pub fn answered_under(&self) -> [u8; 32] {
         self.inner.answered_under()
+    }
+
+    /// On the listener's side, the number of the standing that answered, as it was built with;
+    /// on the dialer's, none ([`RelayedConnection::answered_by`]).
+    pub fn answered_by(&self) -> Option<u64> {
+        self.inner.answered_by()
     }
 
     /// The address the far side is reached at.
