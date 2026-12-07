@@ -65,6 +65,7 @@ pub const RUST_TREES: &[&str] = &[
     "core/crypto/src",
     "core/device/src",
     "core/device/tests",
+    "core/devicekey/src",
     "core/diag/src",
     "core/ed25519/src",
     "core/fs/src",

@@ -2815,6 +2815,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotton-device-key"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "kotton-ed25519",
+ "rand 0.8.8",
+ "workspace-hack",
+ "zeroize",
+]
+
+[[package]]
 name = "kotton-diag"
 version = "0.1.0"
 dependencies = [
@@ -2908,6 +2919,7 @@ dependencies = [
  "hex",
  "kotton-common",
  "kotton-crypto",
+ "kotton-device-key",
  "kotton-secret",
  "kotton-sys",
  "kotton-wire",
@@ -2917,6 +2929,7 @@ dependencies = [
  "tokio",
  "tracing",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

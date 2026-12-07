@@ -14,6 +14,19 @@
 //! `users/{user_id}/vault.json`; on unlock the roots are unwrapped for the
 //! session. `seed32` is **never** part of this — the mnemonic seals only the
 //! separate recovery copies ([`crate::recovery`]).
+//!
+//! ## The device key, a fourth entry
+//!
+//! A person's device key on this device is sealed beside the three roots when
+//! one is given, as a fourth entry under its own AAD label, in a version of the
+//! copy that requires it: version 3 under the credential alone, version 4
+//! bound to the device as well. With no device key
+//! the copy is written at version 1 or 2, byte for byte what a reader that
+//! knows no fourth entry opens: the entry is not serialised when absent. A copy
+//! of version 3 or 4 without the entry is refused by name, and a copy of version
+//! 1 or 2 that carries one is refused, so the version and the entry always
+//! agree. The device key may equal the identity key (a recovery installs one
+//! key under both); nothing here refuses that.
 
 use anyhow::{bail, Context};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -33,18 +46,29 @@ const VERSION: u32 = 1;
 /// could diagnose. It is also what makes downgrade explicit — see
 /// [`binding_aad`].
 const VERSION_BOUND: u32 = 2;
+/// Version written for a vault under the credential alone that seals a device
+/// key as its fourth entry.
+const VERSION_DEVICE_KEY: u32 = 3;
+/// Version written for a vault bound to this device's hardware that seals a
+/// device key as its fourth entry.
+const VERSION_BOUND_DEVICE_KEY: u32 = 4;
 const LABEL_MASTER: &[u8] = b"master_secret";
 const LABEL_IDENTITY: &[u8] = b"identity_key";
 const LABEL_CEK: &[u8] = b"cek";
+const LABEL_DEVICE_KEY: &[u8] = b"device_key";
 /// HKDF domain separator mixing the device binding into the unlock key.
 const BINDING_INFO: &[u8] = b"kotton:vault:device-binding:v1";
 
-/// The three operational roots, in the clear (in memory only, for a session).
+/// The three operational roots, and the person's device key where they hold
+/// one, in the clear (in memory only, for a session).
 #[derive(Clone)]
 pub struct OperationalRoots {
     pub master_secret: [u8; 32],
     pub identity_key: [u8; 32],
     pub cek: [u8; 32],
+    /// The person's device key on this device, sealed as the fourth entry
+    /// where it is `Some`.
+    pub device_key: Option<[u8; 32]>,
 }
 
 /// One root sealed under `U`. Binary fields are lowercase hex.
@@ -59,13 +83,39 @@ pub struct SealedRoot {
 /// On-disk at-rest vault: the three operational roots wrapped under `U`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtRestVault {
-    /// Format version — always `1` for this implementation.
+    /// Format version: 1 under the credential alone, 2 bound to the device;
+    /// 3 and 4 the same, each sealing a device key as its fourth entry.
     pub version: u32,
     /// 16-byte random Argon2id salt, hex-encoded. `U = Argon2id(PIN, salt)`.
     pub salt: String,
     pub master_secret: SealedRoot,
     pub identity_key: SealedRoot,
     pub cek: SealedRoot,
+    /// The person's device key, present exactly in versions 3 and 4. Not
+    /// serialised when absent, so a copy with none is the bytes a reader that
+    /// knows no fourth entry reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<SealedRoot>,
+}
+
+impl AtRestVault {
+    /// Whether this copy's version seals a device key (3 or 4). A copy that
+    /// does must never be replaced by one that does not, or the key is lost.
+    pub fn seals_a_device_key(&self) -> bool {
+        version_shape(self.version).is_some_and(|(_, carries)| carries)
+    }
+}
+
+/// Whether a vault of `version` is bound to a device, and whether it carries a
+/// device key; `None` for a version this reader does not know.
+fn version_shape(version: u32) -> Option<(bool, bool)> {
+    match version {
+        VERSION => Some((false, false)),
+        VERSION_BOUND => Some((true, false)),
+        VERSION_DEVICE_KEY => Some((false, true)),
+        VERSION_BOUND_DEVICE_KEY => Some((true, true)),
+        _ => None,
+    }
 }
 
 /// AAD binding the format `version` and the per-root `label` into the AEAD tag.
@@ -174,10 +224,11 @@ pub fn seal_vault(
         .fill(&mut salt)
         .map_err(|_| anyhow::anyhow!("failed to generate random salt"))?;
 
-    let version = if binding.is_some() {
-        VERSION_BOUND
-    } else {
-        VERSION
+    let version = match (binding.is_some(), roots.device_key.is_some()) {
+        (false, false) => VERSION,
+        (true, false) => VERSION_BOUND,
+        (false, true) => VERSION_DEVICE_KEY,
+        (true, true) => VERSION_BOUND_DEVICE_KEY,
     };
     let u = unlock_key(pin, &salt, binding)?;
 
@@ -187,6 +238,11 @@ pub fn seal_vault(
         master_secret: seal_root(&u, LABEL_MASTER, version, &roots.master_secret)?,
         identity_key: seal_root(&u, LABEL_IDENTITY, version, &roots.identity_key)?,
         cek: seal_root(&u, LABEL_CEK, version, &roots.cek)?,
+        device_key: roots
+            .device_key
+            .as_ref()
+            .map(|key| seal_root(&u, LABEL_DEVICE_KEY, version, key))
+            .transpose()?,
     })
 }
 
@@ -202,16 +258,31 @@ pub fn open_vault(
     pin: &str,
     binding: Option<&[u8; 32]>,
 ) -> anyhow::Result<OperationalRoots> {
-    match (vault.version, binding) {
-        (VERSION, None) | (VERSION_BOUND, Some(_)) => {}
-        (VERSION_BOUND, None) => bail!(
+    let Some((bound, carries_device_key)) = version_shape(vault.version) else {
+        bail!("unsupported vault version: {}", vault.version)
+    };
+    match (bound, binding) {
+        (false, None) | (true, Some(_)) => {}
+        (true, None) => bail!(
             "this vault is bound to a device's hardware and cannot be opened without it \
              — recover with your recovery phrase on this device, or on another one"
         ),
-        (VERSION, Some(_)) => bail!(
+        (false, Some(_)) => bail!(
             "this vault predates device binding; opening it must not mix in a binding secret"
         ),
-        (other, _) => bail!("unsupported vault version: {other}"),
+    }
+    match (carries_device_key, vault.device_key.is_some()) {
+        (true, true) | (false, false) => {}
+        (true, false) => bail!(
+            "this vault's version {} seals a device key and the vault carries none; it is \
+             refused rather than opened without it",
+            vault.version
+        ),
+        (false, true) => bail!(
+            "this vault's version {} seals no device key and the vault carries one; it is \
+             refused rather than opened with an entry its version does not name",
+            vault.version
+        ),
     }
 
     let salt = hex::decode(&vault.salt).context("invalid salt hex in vault")?;
@@ -221,6 +292,11 @@ pub fn open_vault(
         master_secret: open_root(&u, LABEL_MASTER, vault.version, &vault.master_secret)?,
         identity_key: open_root(&u, LABEL_IDENTITY, vault.version, &vault.identity_key)?,
         cek: open_root(&u, LABEL_CEK, vault.version, &vault.cek)?,
+        device_key: vault
+            .device_key
+            .as_ref()
+            .map(|sealed| open_root(&u, LABEL_DEVICE_KEY, vault.version, sealed))
+            .transpose()?,
     })
 }
 
@@ -237,6 +313,7 @@ mod tests {
             master_secret: [1u8; 32],
             identity_key: [2u8; 32],
             cek: [3u8; 32],
+            device_key: None,
         }
     }
 
@@ -354,6 +431,116 @@ mod tests {
         let v = seal_vault("123456", &roots(), None).unwrap();
         assert_eq!(v.version, VERSION, "unbound seals must still write v1");
         assert!(open_vault(&v, "123456", None).is_ok());
+    }
+
+    // ── The device key, a fourth entry ─────────────────────────────────────
+
+    fn with_device_key(key: [u8; 32]) -> OperationalRoots {
+        OperationalRoots { device_key: Some(key), ..roots() }
+    }
+
+    #[test]
+    fn a_device_key_is_sealed_with_the_roots_and_opens_with_them() {
+        for (binding, version) in [(None, VERSION_DEVICE_KEY), (Some(&BINDING), VERSION_BOUND_DEVICE_KEY)] {
+            let v = seal_vault("123456", &with_device_key([4u8; 32]), binding).unwrap();
+            assert_eq!(v.version, version);
+            assert!(v.seals_a_device_key());
+            let out = open_vault(&v, "123456", binding).unwrap();
+            assert_eq!(out.device_key, Some([4u8; 32]));
+            assert_eq!(
+                (out.master_secret, out.identity_key, out.cek),
+                ([1u8; 32], [2u8; 32], [3u8; 32])
+            );
+        }
+    }
+
+    /// A version that names a device key and has none is refused by name.
+    #[test]
+    fn a_new_version_without_its_device_key_is_refused() {
+        for binding in [None, Some(&BINDING)] {
+            let mut v = seal_vault("123456", &with_device_key([4u8; 32]), binding).unwrap();
+            v.device_key = None;
+            let err = open_vault(&v, "123456", binding).err().expect("refused").to_string();
+            assert!(err.contains("seals a device key and the vault carries none"), "got: {err}");
+        }
+    }
+
+    /// An old version opens with no device key, and one carrying the entry is refused.
+    #[test]
+    fn an_old_version_opens_with_none_and_refuses_an_entry() {
+        for binding in [None, Some(&BINDING)] {
+            let v = seal_vault("123456", &roots(), binding).unwrap();
+            assert!(!v.seals_a_device_key());
+            assert_eq!(open_vault(&v, "123456", binding).unwrap().device_key, None);
+
+            let carried = seal_vault("123456", &with_device_key([4u8; 32]), binding).unwrap();
+            let mut v = v;
+            v.device_key = carried.device_key;
+            let err = open_vault(&v, "123456", binding).err().expect("refused").to_string();
+            assert!(err.contains("seals no device key and the vault carries one"), "got: {err}");
+        }
+    }
+
+    /// A device key equal to the identity key seals and opens: at a recovery the
+    /// two are one key.
+    #[test]
+    fn a_device_key_equal_to_the_identity_key_seals_and_opens() {
+        let v = seal_vault("123456", &with_device_key([2u8; 32]), None).unwrap();
+        let out = open_vault(&v, "123456", None).unwrap();
+        assert_eq!(out.device_key, Some(out.identity_key));
+    }
+
+    /// The device key's entry is sealed under its own label: neither it nor a
+    /// root opens in the other's place, and the version is in its AAD.
+    #[test]
+    fn the_device_keys_entry_cannot_be_substituted() {
+        let mut v = seal_vault("123456", &with_device_key([4u8; 32]), None).unwrap();
+        v.device_key = Some(v.identity_key.clone());
+        assert!(open_vault(&v, "123456", None).is_err());
+
+        let mut v = seal_vault("123456", &with_device_key([4u8; 32]), Some(&BINDING)).unwrap();
+        v.version = VERSION_DEVICE_KEY;
+        assert!(open_vault(&v, "123456", None).is_err(), "a v4 edited to v3 does not open");
+    }
+
+    /// The bytes do not move: with no device key the copy serialises to exactly
+    /// what the copy did before it had a fourth entry — the same fields, in the
+    /// same order, under the same version — so a reader that knows no fourth
+    /// entry opens it. Compared, as the vault file is written, with the shape the
+    /// vault had before: a struct of the five fields alone.
+    #[test]
+    fn with_no_device_key_the_bytes_written_are_the_three_root_copys() {
+        #[derive(Serialize, Deserialize)]
+        struct ThreeRootVault {
+            version: u32,
+            salt: String,
+            master_secret: SealedRoot,
+            identity_key: SealedRoot,
+            cek: SealedRoot,
+        }
+        for binding in [None, Some(&BINDING)] {
+            let v = seal_vault("123456", &roots(), binding).unwrap();
+            let earlier = ThreeRootVault {
+                version: v.version,
+                salt: v.salt.clone(),
+                master_secret: v.master_secret.clone(),
+                identity_key: v.identity_key.clone(),
+                cek: v.cek.clone(),
+            };
+            for (now, before) in [
+                (serde_json::to_string_pretty(&v).unwrap(), serde_json::to_string_pretty(&earlier).unwrap()),
+                (serde_json::to_string(&v).unwrap(), serde_json::to_string(&earlier).unwrap()),
+            ] {
+                assert_eq!(now.as_bytes(), before.as_bytes());
+                assert!(!now.contains("device_key"));
+            }
+            assert!(matches!(v.version, VERSION | VERSION_BOUND));
+            // And a copy written before reads back as one with no device key.
+            let read: AtRestVault =
+                serde_json::from_str(&serde_json::to_string(&earlier).unwrap()).unwrap();
+            assert!(read.device_key.is_none());
+            assert!(open_vault(&read, "123456", binding).is_ok());
+        }
     }
 
     /// The binding must actually change the key, not merely the version field.

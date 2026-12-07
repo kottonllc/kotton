@@ -1,0 +1,24 @@
+[package]
+name = "kotton-device-key"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "A person's device key: one person's Ed25519 signing key on one device, and what a read of it answers"
+
+[dependencies]
+# The key itself, made from the system's randomness or from 32 bytes read back.
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+# The public half, as the rest of the tree holds a public key.
+kotton-ed25519 = { path = "../ed25519" }
+# The key is zeroed when it is dropped.
+zeroize = "1"
+
+[dev-dependencies]
+workspace-hack = { path = "../../tools/workspace-hack" }
+
+[lints]
+workspace = true

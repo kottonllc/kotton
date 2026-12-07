@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `cargo xtask key-reach-check`: each guarded key type stays inside the crates entitled to
+//! it, and so do the functions that make, store and read it.
+//!
+//! No type may reach more authority than the crate it lives in names. This check holds that
+//! for the types that carry a key, one [`Row`] each: where the type lives (its home), which
+//! crates may name it, and which functions, defined in those crates, hand the key out. A row
+//! has four halves, because each alone is defeated by another:
+//!
+//! 1. **The dependency edge.** A crate whose manifest does not name the home cannot name the
+//!    type at all. That is absence rather than a rule: the items are not there.
+//! 2. **Re-exports.** A `pub use` of the home crate, outside the home, hands the type to
+//!    everything depending on the crate that re-exports it while the dependency graph still
+//!    looks clean. Any `pub use` line outside the home that names the row's crate or its type
+//!    is refused; a `pub use` split over lines is caught at its first line, where the crate is
+//!    named.
+//! 3. **The stale entry.** An allowed entry naming no crate reads as granted and enforces
+//!    nothing, so it is an error that asks to be deleted.
+//! 4. **Guarded functions.** A function that makes, stores or reads the key is named, as a
+//!    whole word, in no `.rs` file outside the home and the allowed crates, comments included.
+//!    A crate that may not name the type could otherwise reach the key through one of these.
+//!    A guarded name is one no other crate has a use for, since the check reads whole words.
+//!
+//! A row whose home has no dependent is a broken scan, not a passing one, and fails.
+//!
+//! The trees read are [`ROOTS`]: the code under `core`, `client`, `guest`, `system`, `infra`
+//! and the integration suite under `tests`. `xtask` and `tools` are not read: the gates name
+//! the guarded functions in their own rows and fixtures, and the test instruments carry no
+//! key.
+
+use std::path::{Path, PathBuf};
+
+/// One guarded key type and the crates entitled to it.
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    /// The crate directory the type lives in, relative to the workspace root.
+    pub home: &'static str,
+    /// The type that carries the key.
+    pub key_type: &'static str,
+    /// Crate directories permitted to depend on the home. Every entry must name a crate.
+    pub allowed: &'static [&'static str],
+    /// Functions that make, store or read the key, named in no `.rs` file outside the home
+    /// and the allowed crates.
+    pub guarded: &'static [&'static str],
+}
+
+/// The rows the tree is held to.
+pub const ROWS: &[Row] = &[
+    // The content key and the path-blinding key: reached through the user's authority alone.
+    Row { home: "core/context", key_type: "SealingKeys", allowed: &["core/store"], guarded: &[] },
+    // A person's device key: made, stored and read in `core/identity`, stood and dialed under
+    // in `core/peer`, handed from one to the other in `core/device`.
+    Row {
+        home: "core/devicekey",
+        key_type: "DeviceKey",
+        allowed: &["core/identity", "core/peer", "core/device"],
+        guarded: &["make_device_key", "read_device_key", "store_device_key"],
+    },
+];
+
+/// The trees read, relative to the workspace root.
+pub const ROOTS: &[&str] = &["core", "client", "guest", "system", "infra", "tests"];
+
+/// What one run found: a line for each row that holds, and each violation.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub held: Vec<String>,
+    pub violations: Vec<String>,
+}
+
+/// Run the check from the workspace root and exit 1 on any violation.
+pub fn run() {
+    let outcome = check(Path::new("."), ROWS);
+    for line in &outcome.held {
+        println!("{line}");
+    }
+    if outcome.violations.is_empty() {
+        return;
+    }
+    eprintln!("KEY REACH VIOLATIONS:");
+    for v in &outcome.violations {
+        eprintln!("  x {v}");
+    }
+    eprintln!(
+        "\nA key is reached through the crates its row allows. A crate that can name a guarded \
+         type, or call a function that makes, stores or reads its key, can reach the key; a \
+         `pub use` extends that reach to everything downstream without changing the dependency \
+         graph. Rows: xtask/src/key_reach_check.rs."
+    );
+    std::process::exit(1);
+}
+
+/// Hold every row to the tree under `root`.
+pub fn check(root: &Path, rows: &[Row]) -> Outcome {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for tree in ROOTS {
+        let dir = root.join(tree);
+        if dir.exists() {
+            crate::collect_files(&dir, &mut files);
+        }
+    }
+    let mut outcome = Outcome::default();
+    if files.is_empty() {
+        outcome.violations.push(format!("found no files under {ROOTS:?}; run from the workspace root"));
+        return outcome;
+    }
+
+    // Each file once: its path relative to the root, and its text.
+    let mut manifests: Vec<(String, String)> = Vec::new();
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let rel = rel.trim_start_matches("./").to_string();
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        if rel.ends_with("/Cargo.toml") {
+            manifests.push((rel, content));
+        } else if rel.ends_with(".rs") {
+            sources.push((rel, content));
+        }
+    }
+    let crate_dirs: Vec<String> = manifests
+        .iter()
+        .map(|(rel, _)| rel.trim_end_matches("/Cargo.toml").to_string())
+        .collect();
+
+    for row in rows {
+        hold_row(row, &manifests, &sources, &crate_dirs, &mut outcome);
+    }
+    outcome
+}
+
+fn hold_row(
+    row: &Row,
+    manifests: &[(String, String)],
+    sources: &[(String, String)],
+    crate_dirs: &[String],
+    outcome: &mut Outcome,
+) {
+    let home = row.home;
+    let within = |rel: &str, dir: &str| rel.starts_with(&format!("{dir}/"));
+    let crate_name = manifests
+        .iter()
+        .find(|(rel, _)| rel.trim_end_matches("/Cargo.toml") == home)
+        .and_then(|(_, content)| package_name(content))
+        .map(|name| name.replace('-', "_"));
+    let mut violations: Vec<String> = Vec::new();
+
+    // 1. The dependency edge.
+    let mut dependents: Vec<String> = Vec::new();
+    for (rel, content) in manifests {
+        let crate_dir = rel.trim_end_matches("/Cargo.toml");
+        if crate_dir == home {
+            continue;
+        }
+        for dep in crate::regex_find_paths(content) {
+            if crate::normalise_path(&format!("{crate_dir}/{dep}")) == home {
+                dependents.push(crate_dir.to_string());
+            }
+        }
+    }
+    dependents.sort();
+    dependents.dedup();
+    for d in &dependents {
+        if !row.allowed.contains(&d.as_str()) {
+            violations.push(format!(
+                "{d} depends on {home}, so it can name {}. Allowed: {:?}",
+                row.key_type, row.allowed
+            ));
+        }
+    }
+
+    // 2. Re-exports, and 4. guarded functions.
+    for (rel, content) in sources {
+        if within(rel, home) {
+            continue;
+        }
+        for (n, line) in content.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with("pub use")
+                && (contains_word(t, row.key_type)
+                    || crate_name.as_deref().is_some_and(|name| contains_word(t, name)))
+            {
+                violations.push(format!("{rel}:{}  re-exports {home}: {t}", n + 1));
+            }
+        }
+        if row.allowed.iter().any(|a| within(rel, a)) {
+            continue;
+        }
+        for (n, line) in content.lines().enumerate() {
+            for name in row.guarded {
+                if contains_word(line, name) {
+                    violations.push(format!(
+                        "{rel}:{}  names {name}, which reaches {}; only {home} and {:?} may",
+                        n + 1,
+                        row.key_type,
+                        row.allowed
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. The stale entry.
+    for a in row.allowed {
+        if !crate_dirs.iter().any(|c| c == a) {
+            violations.push(format!(
+                "the allowed entry {a} for {home} names no crate. The permission is inert but \
+                 still reads as granted: delete it from the row in xtask/src/key_reach_check.rs"
+            ));
+        }
+    }
+
+    // A check that finds nothing is broken, not passing.
+    if dependents.is_empty() {
+        violations.push(format!(
+            "found no crate depending on {home}, which cannot be true while {home} has any \
+             consumer. The manifest scan is broken and this row is silently vacuous. Fix the rule."
+        ));
+    }
+
+    if violations.is_empty() {
+        outcome.held.push(format!(
+            "key-reach-check: OK — {} crate(s) can name {} ({}), none re-export it{}.",
+            dependents.len(),
+            row.key_type,
+            dependents.join(", "),
+            if row.guarded.is_empty() {
+                String::new()
+            } else {
+                format!(", and no crate but those and {home} names {}", row.guarded.join(", "))
+            }
+        ));
+    }
+    outcome.violations.extend(violations);
+}
+
+/// The `name` of a manifest's `[package]`.
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if in_package {
+            if let Some(rest) = t.strip_prefix("name") {
+                let value = rest.trim_start().strip_prefix('=')?.trim();
+                return Some(value.trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether `word` appears in `text` with no identifier character on either side.
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROW: Row = Row {
+        home: "core/key",
+        key_type: "TheKey",
+        allowed: &["core/one", "core/two", "core/three"],
+        guarded: &["make_the_key", "read_the_key"],
+    };
+
+    /// A tree with the home, its three allowed crates (one depending on it), a crate outside
+    /// them, and an integration suite.
+    fn tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put("core/key/Cargo.toml", "[package]\nname = \"kotton-the-key\"\n");
+        put("core/key/src/lib.rs", "pub struct TheKey;\npub use self::TheKey as Alias;\n");
+        put(
+            "core/one/Cargo.toml",
+            "[package]\nname = \"one\"\n[dependencies]\nkotton-the-key = { path = \"../key\" }\n",
+        );
+        put("core/one/src/lib.rs", "pub fn make_the_key() {}\npub fn read_the_key() {}\n");
+        put("core/two/Cargo.toml", "[package]\nname = \"two\"\n");
+        put("core/two/src/lib.rs", "fn f() { one::read_the_key(); }\n");
+        put("core/three/Cargo.toml", "[package]\nname = \"three\"\n");
+        put("core/four/Cargo.toml", "[package]\nname = \"four\"\n");
+        put("core/four/src/lib.rs", "// reads the key the way the others do: read_the_keys\n");
+        put("tests/Cargo.toml", "[package]\nname = \"suite\"\n");
+        put("tests/tests/suite.rs", "#[test]\nfn t() {}\n");
+        dir
+    }
+
+    fn put(dir: &tempfile::TempDir, rel: &str, text: &str) {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn violations(dir: &tempfile::TempDir, rows: &[Row]) -> Vec<String> {
+        check(dir.path(), rows).violations
+    }
+
+    #[test]
+    fn a_tree_that_keeps_the_row_passes() {
+        let dir = tree();
+        let outcome = check(dir.path(), &[ROW]);
+        assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+        assert_eq!(outcome.held.len(), 1);
+    }
+
+    #[test]
+    fn a_fourth_dependent_fails() {
+        let dir = tree();
+        put(&dir, "core/four/Cargo.toml", "[package]\nname = \"four\"\n[dependencies]\nk = { path = \"../key\" }\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/four depends on core/key")), "{v:?}");
+    }
+
+    #[test]
+    fn a_pub_use_naming_the_crate_fails_even_split_over_lines() {
+        let dir = tree();
+        put(&dir, "core/two/src/lib.rs", "pub use kotton_the_key::{\n    TheKey,\n};\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/two/src/lib.rs:1  re-exports")), "{v:?}");
+
+        put(&dir, "core/two/src/lib.rs", "pub use kotton_the_key::*;\n");
+        assert!(!violations(&dir, &[ROW]).is_empty(), "a glob names the crate");
+
+        put(&dir, "core/two/src/lib.rs", "pub use somewhere::TheKey;\n");
+        assert!(!violations(&dir, &[ROW]).is_empty(), "the type named through another path");
+    }
+
+    #[test]
+    fn an_allowed_entry_naming_no_crate_fails() {
+        let dir = tree();
+        std::fs::remove_file(dir.path().join("core/three/Cargo.toml")).unwrap();
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.contains("allowed entry core/three")), "{v:?}");
+    }
+
+    #[test]
+    fn a_guarded_function_named_in_a_fourth_crate_fails() {
+        let dir = tree();
+        put(&dir, "core/four/src/lib.rs", "fn f() { one::make_the_key(); }\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/four/src/lib.rs:1  names make_the_key")), "{v:?}");
+    }
+
+    #[test]
+    fn a_guarded_function_named_in_the_suite_fails() {
+        let dir = tree();
+        put(&dir, "tests/tests/suite.rs", "// calls read_the_key\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("tests/tests/suite.rs:1  names read_the_key")), "{v:?}");
+    }
+
+    /// A name that only contains a guarded one, `read_the_keys`, is another word.
+    #[test]
+    fn a_guarded_name_is_read_as_a_whole_word() {
+        assert!(contains_word("a read_the_key(b)", "read_the_key"));
+        assert!(!contains_word("read_the_keys", "read_the_key"));
+        assert!(!contains_word("unread_the_key", "read_the_key"));
+    }
+
+    #[test]
+    fn a_row_with_no_dependent_fails_as_broken() {
+        let dir = tree();
+        put(&dir, "core/one/Cargo.toml", "[package]\nname = \"one\"\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.contains("found no crate depending on core/key")), "{v:?}");
+    }
+
+    /// Each row is held alone: a violation of one names its own home.
+    #[test]
+    fn each_row_is_held_on_its_own() {
+        let dir = tree();
+        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[] };
+        let outcome = check(dir.path(), &[ROW, other]);
+        assert_eq!(outcome.held.len(), 1);
+        assert_eq!(outcome.violations.len(), 1, "{:?}", outcome.violations);
+        assert!(outcome.violations[0].contains("core/none"));
+    }
+
+    /// Both rows pass on this tree.
+    #[test]
+    fn both_rows_pass_on_the_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let outcome = check(root, ROWS);
+        assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+        assert_eq!(outcome.held.len(), ROWS.len());
+    }
+}

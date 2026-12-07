@@ -81,6 +81,7 @@ mod rg;
 mod release;
 mod release_server;
 mod remote_request;
+mod key_reach_check;
 mod residency_check;
 mod scope_check;
 mod suite_check;
@@ -235,7 +236,7 @@ fn main() {
             bind_check(&rest);
         }
         Some("key-reach-check") => {
-            key_reach_check();
+            key_reach_check::run();
         }
         Some("link-check") => {
             link_check();
@@ -344,7 +345,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Unknown subcommand: {}\n\nAvailable:\n  gen-docs                                                   Re-generate docs/cli/reference.md (cargo xtask-docs)\n  gen-types                                                  Re-generate the TypeScript type surface from ts-rs annotations\n  build-apps [--force]                                       Compile bundled WASM apps for wasm32-wasip2\n  build-relay [cargo args]                                   Build kotton-relay into out/relay (or CARGO_TARGET_DIR) and print the binary's path\n  out [what]                                                 Print where a build output lives: target, xtask, relay, dist, bindwatch, guest/<app>, merge, release[/workspace|/relay]\n  release [--allow-dirty] [--no-build]                       Build the system's daemons and the CLI --release, pack them as one archive under out/dist/, and install-test it — prefer `just release::desktop`\n  release-test <archive>                                     Install an archive into a clean directory, run `kotton --help`, start it, and run `kotton id create` from it\n  release-server relay|vault|host [--not-a-release] [--no-build]  Build the relay or the vault for Linux, or both as the host's archive, pack it with its systemd units and SHA256SUMS under out/dist/, install-test it, and print its sha256\n  release-server-test <archive> [--relay <archive>]          Install a server or host archive into a clean root, start it there, and read /health or its first log line\n  run::headless                                              Run headless (kuserd + REPL). Assumes built — prefer `just headless::run`\n  run::desktop [user]                                        Run with the kuid display server; no user means the window onboards — prefer `just desktop::run`\n  run::first-run                                             Wipe .kotton.firstrun and start the daemon there with no user — prefer `just desktop::first-run`\n  demo::sync                                                 Two-node encrypted file transfer demo (QUIC)\n  doctor [--tier T]                                          Check this checkout has what it needs (lint | test | build | desktop | server)\n  constitution-check                                         Check the code against the principles it inspects: II, III and IV\n  tier-check                                                 Check the platform seam, and each repository's row: what it may link, and its owed list, printed, which only shrinks\n  exclude-check                                              Check every [workspace] exclude entry names a directory in the tree holding a tracked Cargo.toml\n  debug-check                                                Check no answer is printed by Debug outside tests, but the sites xtask/debug-owed.toml owes, a list which only shrinks\n  blindness-check                                            Check terminal storage backends hold no key material\n  vault-check                                                Check the vault names none of the crates that carry plaintext verbs, inference, the apps or the display\n  infer-check                                                Check core/infer links and names no socket\n  wx-check                                                   Check a server whose unit says MemoryDenyWriteExecute=yes links no code-emitting crate\n  ship-check                                                 Check every binary an archive packs links only the system's crates and crates.io, and print the cuts still owed\n  bind-check [-- args]                                       Run the tests and fail if any binds a non-loopback socket (Linux)\n  key-reach-check                                            Check only entitled crates can name SealingKeys\n  residency-check                                            Check `device` may name a user store but not enumerate one\n  scope-check                                                Check a declared IPC scope names verbs the channel has\n  channel-check                                              Check one acceptor serves one request type\n  caller-check                                               Check no request is accepted without being told who sent it\n  relay-address-check                                        Check a relay's address is compared in one place\n  device-add-check                                           Check no code under core/ spells `device add --` (tests, comments skipped)\n  recovery-set-check                                         Check an event's carried recovery set is read through kel_verify::committed_set alone (tests skipped)\n  ed25519-check                                              Check every Ed25519 check made with ed25519-dalek is strict: clippy.toml refuses the unstrict one, one exemption, and one seam\n  threshold-surface-check                                    Check no public item of kotton-crypto names a crate of the threshold library\n  allowlist-check                                            Check the allowlist's element is the key type: each holder declares a set of kotton_ed25519::VerifyingKey, and no live set of byte arrays is declared\n  config-key-check                                           Check every device-config key read is also written\n  request-domains                                            Check every UserRequest variant has a domain\n  wire-check                                                 Check the request, peer-request, vault-peer-request, relay-operator, operator-verb and response wire surfaces match their recordings in core/wire, each peer verb records its door twin's block, and each \"Answered with `X`\" doc under core/wire/src names a recorded response variant whose \"Answer to\" doc names that verb back\n  wire-surface                                               Re-record those surfaces after a deliberate wire change, then print (exit 0) any peer verb whose block no longer matches its door twin's, and any answer a doc names that is not recorded or does not name the verb back\n  remote-request[-check]                                     Re-generate, or check, RemoteRequest from required_trust()'s Remote arms\n  windows-check                                              Check no Unix-only path is compiled on Windows too\n  suite-check                                                Check every integration test file is compiled into the suite\n  port-check                                                 Check the relay and the vault compose onto one machine\n  license-check                                              Check every dependency's licence, every crate's and file's own, and LICENSE's table\n  third-party-notices                                        Print an archive's THIRD-PARTY-NOTICES\n  link-check                                                 Check relative Markdown links in docs/ and the root docs, and that none holds a merge-conflict marker\n  docs-check                                                 Check docs/cli/reference.md matches `gen-docs` output (cargo xtask-docs)\n  verb-check [--pinned]                                      Check the clap tree and the REPL's registry are the command-tree decision's, one tree for drive, pin and sync, and that no line a person reads names a retired verb (cargo xtask-docs)\n  schemas-check                                              Check every file of the core set under core/schemas/schemas/kotton/ is the protocol's file of that name byte for byte, or is named as not yet published there\n  docs-present-check                                         Check no page under docs/ or at the root, no line xtask prints and no Rust comment under the trees host-word-check reads (but the files not yet swept) names a record or narrates a date, and no file beside the pages names a record\n  claim-check [page…]                                        Check every `kotton` command README.md (and each page named) gives is one the binary has, and every script it runs is in the tree\n  host-word-check                                            Check the copy a person reads says host, instance, relay or vault\n  facts-check                                                Check repo paths named in CLAUDE.md, README.md and CONTRIBUTING.md exist\n  actions-check                                              Check every GitHub workflow is the release on a pushed tag or the pull-request lint, on Linux\n  signoff-check                                              Check no commit since origin/main is made as an agent and each is certified by a person\n  workspace-hack[-check]                                     Re-generate, or check, the one feature set every test build shares\n  merge <branch> -m <msg> [--no-fetch] [--no-push]           Merge a branch current with main into main, build the merged tree, run signoff-check at the tip, commit as the owner and push\n  worktrees [--prune]                                        Report each worktree's branch, age and out/ size; remove merged ones\n  reclaim [--dry-run]                                        Reclaim disk from this checkout's build caches\n  seed                                                       Populate a running daemon with a plausible household, through the real CLI",
+                "Unknown subcommand: {}\n\nAvailable:\n  gen-docs                                                   Re-generate docs/cli/reference.md (cargo xtask-docs)\n  gen-types                                                  Re-generate the TypeScript type surface from ts-rs annotations\n  build-apps [--force]                                       Compile bundled WASM apps for wasm32-wasip2\n  build-relay [cargo args]                                   Build kotton-relay into out/relay (or CARGO_TARGET_DIR) and print the binary's path\n  out [what]                                                 Print where a build output lives: target, xtask, relay, dist, bindwatch, guest/<app>, merge, release[/workspace|/relay]\n  release [--allow-dirty] [--no-build]                       Build the system's daemons and the CLI --release, pack them as one archive under out/dist/, and install-test it — prefer `just release::desktop`\n  release-test <archive>                                     Install an archive into a clean directory, run `kotton --help`, start it, and run `kotton id create` from it\n  release-server relay|vault|host [--not-a-release] [--no-build]  Build the relay or the vault for Linux, or both as the host's archive, pack it with its systemd units and SHA256SUMS under out/dist/, install-test it, and print its sha256\n  release-server-test <archive> [--relay <archive>]          Install a server or host archive into a clean root, start it there, and read /health or its first log line\n  run::headless                                              Run headless (kuserd + REPL). Assumes built — prefer `just headless::run`\n  run::desktop [user]                                        Run with the kuid display server; no user means the window onboards — prefer `just desktop::run`\n  run::first-run                                             Wipe .kotton.firstrun and start the daemon there with no user — prefer `just desktop::first-run`\n  demo::sync                                                 Two-node encrypted file transfer demo (QUIC)\n  doctor [--tier T]                                          Check this checkout has what it needs (lint | test | build | desktop | server)\n  constitution-check                                         Check the code against the principles it inspects: II, III and IV\n  tier-check                                                 Check the platform seam, and each repository's row: what it may link, and its owed list, printed, which only shrinks\n  exclude-check                                              Check every [workspace] exclude entry names a directory in the tree holding a tracked Cargo.toml\n  debug-check                                                Check no answer is printed by Debug outside tests, but the sites xtask/debug-owed.toml owes, a list which only shrinks\n  blindness-check                                            Check terminal storage backends hold no key material\n  vault-check                                                Check the vault names none of the crates that carry plaintext verbs, inference, the apps or the display\n  infer-check                                                Check core/infer links and names no socket\n  wx-check                                                   Check a server whose unit says MemoryDenyWriteExecute=yes links no code-emitting crate\n  ship-check                                                 Check every binary an archive packs links only the system's crates and crates.io, and print the cuts still owed\n  bind-check [-- args]                                       Run the tests and fail if any binds a non-loopback socket (Linux)\n  key-reach-check                                            Check each guarded key type, and the functions that reach its key, stay in the crates its row allows\n  residency-check                                            Check `device` may name a user store but not enumerate one\n  scope-check                                                Check a declared IPC scope names verbs the channel has\n  channel-check                                              Check one acceptor serves one request type\n  caller-check                                               Check no request is accepted without being told who sent it\n  relay-address-check                                        Check a relay's address is compared in one place\n  device-add-check                                           Check no code under core/ spells `device add --` (tests, comments skipped)\n  recovery-set-check                                         Check an event's carried recovery set is read through kel_verify::committed_set alone (tests skipped)\n  ed25519-check                                              Check every Ed25519 check made with ed25519-dalek is strict: clippy.toml refuses the unstrict one, one exemption, and one seam\n  threshold-surface-check                                    Check no public item of kotton-crypto names a crate of the threshold library\n  allowlist-check                                            Check the allowlist's element is the key type: each holder declares a set of kotton_ed25519::VerifyingKey, and no live set of byte arrays is declared\n  config-key-check                                           Check every device-config key read is also written\n  request-domains                                            Check every UserRequest variant has a domain\n  wire-check                                                 Check the request, peer-request, vault-peer-request, relay-operator, operator-verb and response wire surfaces match their recordings in core/wire, each peer verb records its door twin's block, and each \"Answered with `X`\" doc under core/wire/src names a recorded response variant whose \"Answer to\" doc names that verb back\n  wire-surface                                               Re-record those surfaces after a deliberate wire change, then print (exit 0) any peer verb whose block no longer matches its door twin's, and any answer a doc names that is not recorded or does not name the verb back\n  remote-request[-check]                                     Re-generate, or check, RemoteRequest from required_trust()'s Remote arms\n  windows-check                                              Check no Unix-only path is compiled on Windows too\n  suite-check                                                Check every integration test file is compiled into the suite\n  port-check                                                 Check the relay and the vault compose onto one machine\n  license-check                                              Check every dependency's licence, every crate's and file's own, and LICENSE's table\n  third-party-notices                                        Print an archive's THIRD-PARTY-NOTICES\n  link-check                                                 Check relative Markdown links in docs/ and the root docs, and that none holds a merge-conflict marker\n  docs-check                                                 Check docs/cli/reference.md matches `gen-docs` output (cargo xtask-docs)\n  verb-check [--pinned]                                      Check the clap tree and the REPL's registry are the command-tree decision's, one tree for drive, pin and sync, and that no line a person reads names a retired verb (cargo xtask-docs)\n  schemas-check                                              Check every file of the core set under core/schemas/schemas/kotton/ is the protocol's file of that name byte for byte, or is named as not yet published there\n  docs-present-check                                         Check no page under docs/ or at the root, no line xtask prints and no Rust comment under the trees host-word-check reads (but the files not yet swept) names a record or narrates a date, and no file beside the pages names a record\n  claim-check [page…]                                        Check every `kotton` command README.md (and each page named) gives is one the binary has, and every script it runs is in the tree\n  host-word-check                                            Check the copy a person reads says host, instance, relay or vault\n  facts-check                                                Check repo paths named in CLAUDE.md, README.md and CONTRIBUTING.md exist\n  actions-check                                              Check every GitHub workflow is the release on a pushed tag or the pull-request lint, on Linux\n  signoff-check                                              Check no commit since origin/main is made as an agent and each is certified by a person\n  workspace-hack[-check]                                     Re-generate, or check, the one feature set every test build shares\n  merge <branch> -m <msg> [--no-fetch] [--no-push]           Merge a branch current with main into main, build the merged tree, run signoff-check at the tip, commit as the owner and push\n  worktrees [--prune]                                        Report each worktree's branch, age and out/ size; remove merged ones\n  reclaim [--dry-run]                                        Reclaim disk from this checkout's build caches\n  seed                                                       Populate a running daemon with a plausible household, through the real CLI",
                 other.unwrap_or("<none>")
             );
             std::process::exit(1);
@@ -1978,167 +1979,7 @@ fn tier_check() {
 
 // ── Key reach ─────────────────────────────────────────────────────────────────
 
-/// Check that the type naming the sealing keys stays inside the crates entitled to it.
-///
-/// RFC-0062's invariant 2 is that no type may reach more authority than the crate it
-/// lives in names. Mechanising that in full is unresolved, but its most important case
-/// is checkable today: `SealingKeys` — the content key and the path-blinding key —
-/// lives in `kotton-context`, and only two crates have any business naming it.
-///
-/// The check has two halves, because either one alone is defeated by the other:
-///
-/// 1. **The dependency edge.** A crate that does not depend on `core/context` cannot
-///    name the type at all. That is absence rather than a rule, which is the whole
-///    point — `kotton-app` cannot reach user data because the items are not there.
-/// 2. **Re-exports.** `05_runtime/src/user/mod.rs` re-exported `SealingKeys` and
-///    thereby handed the type to everything depending on `kotton-runtime` — `kuserd`,
-///    `cli` — while the dependency graph still looked clean. A `pub use` punches a hole
-///    straight through the first half, so both are checked together.
-///
-/// The allowlist does **not** shrink on its own, which an earlier version of this comment
-/// claimed. When `05_runtime` stops existing its entry stops *matching* — the permission
-/// goes inert while still reading as granted, and nothing says so. Silent inertness is the
-/// failure mode this repo names as "a gate you cannot see fail is not a gate," so the third
-/// half below makes it loud: an allowlist entry naming no crate is an error that asks to be
-/// deleted. The allowlist then shrinks because the build stops until someone shrinks it.
-///
-/// Run locally: `cargo xtask key-reach-check`
-fn key_reach_check() {
-    /// Crates permitted to depend on `core/context`.
-    ///
-    /// Every entry must name a crate that exists — see the staleness check below.
-    /// **Exactly one crate**, as of 2026-08-22. `core/05_runtime` left this list
-    /// the day it stopped existing, and it did not leave quietly: the staleness
-    /// rule below failed the build until someone deleted the entry. That is the
-    /// mechanical form of RFC-0080's invariant — no type can reach the content key
-    /// except through a crate naming the user's authority.
-    const ALLOWED: &[&str] = &["core/store"];
-    /// Where the sealing keys are defined; exempt from the re-export rule by definition.
-    const HOME: &str = "core/context";
-    /// The type that names the keys.
-    const KEY_TYPE: &str = "SealingKeys";
-
-    let roots = ["core", "client", "guest", "system", "infra"];
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    for root in roots {
-        let dir = Path::new(root);
-        if dir.exists() {
-            collect_files(dir, &mut files);
-        }
-    }
-    if files.is_empty() {
-        eprintln!("key-reach-check: found no files under {roots:?}. Run from workspace root.");
-        std::process::exit(1);
-    }
-
-    let mut dependents: Vec<String> = Vec::new();
-    let mut reexports: Vec<String> = Vec::new();
-    let mut crate_dirs: Vec<String> = Vec::new();
-
-    for file in &files {
-        let rel = file
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        let Ok(content) = std::fs::read_to_string(file) else {
-            continue;
-        };
-
-        if rel.ends_with("/Cargo.toml") {
-            let crate_dir = rel.trim_end_matches("/Cargo.toml").to_string();
-            crate_dirs.push(crate_dir.clone());
-            if crate_dir == HOME {
-                continue;
-            }
-            for dep in regex_find_paths(&content) {
-                let resolved = normalise_path(&format!("{crate_dir}/{dep}"));
-                if resolved == HOME {
-                    dependents.push(crate_dir.clone());
-                }
-            }
-        } else if rel.ends_with(".rs") && !rel.starts_with(&format!("{HOME}/")) {
-            // A glob re-export leaks the type without ever naming it.
-            for (n, line) in content.lines().enumerate() {
-                let t = line.trim();
-                if !t.starts_with("pub use") {
-                    continue;
-                }
-                if t.contains(KEY_TYPE) || t.contains("kotton_context::*") {
-                    reexports.push(format!("{rel}:{}  {t}", n + 1));
-                }
-            }
-        }
-    }
-
-    // A check that finds nothing is not a passing check — it is a broken one. The
-    // dependency edge is known to exist today, so zero dependents means the manifest
-    // scan stopped working, not that the property improved.
-    if dependents.is_empty() {
-        eprintln!(
-            "key-reach-check: found no crate depending on {HOME}, which cannot be true \
-             while {HOME} has any consumer. The manifest scan is broken and this check \
-             is silently vacuous. Fix the rule."
-        );
-        std::process::exit(1);
-    }
-
-    // A permission for a crate that no longer exists reads as granted and enforces
-    // nothing. Left alone it would outlive the migration that made it pointless, so
-    // the entry has to be removed by whoever removed the crate — and the only way to
-    // make that happen is to stop the build until they do.
-    let stale_entries: Vec<&&str> = ALLOWED
-        .iter()
-        .filter(|a| !crate_dirs.iter().any(|c| c == *a))
-        .collect();
-    if !stale_entries.is_empty() {
-        eprintln!(
-            "key-reach-check: allowlist entr{} for {} name{} no crate. The permission is \
-             inert but still reads as granted. Delete {} from ALLOWED in xtask.",
-            if stale_entries.len() == 1 { "y" } else { "ies" },
-            stale_entries
-                .iter()
-                .map(|s| **s)
-                .collect::<Vec<_>>()
-                .join(", "),
-            if stale_entries.len() == 1 { "s" } else { "" },
-            if stale_entries.len() == 1 {
-                "it"
-            } else {
-                "them"
-            },
-        );
-        std::process::exit(1);
-    }
-
-    dependents.sort();
-    dependents.dedup();
-    let violations: Vec<&String> = dependents
-        .iter()
-        .filter(|d| !ALLOWED.contains(&d.as_str()))
-        .collect();
-
-    if violations.is_empty() && reexports.is_empty() {
-        println!(
-            "key-reach-check: OK — {} crate(s) can name {KEY_TYPE} ({}), none re-export it.",
-            dependents.len(),
-            dependents.join(", ")
-        );
-        return;
-    }
-
-    eprintln!("KEY REACH VIOLATIONS:");
-    for v in &violations {
-        eprintln!("  x {v} depends on {HOME}, so it can name {KEY_TYPE}. Allowed: {ALLOWED:?}");
-    }
-    for r in &reexports {
-        eprintln!("  x {r}");
-    }
-    eprintln!(
-        "\nKey material is reached through `UserContext::sealing_keys()`, never as a field. A crate \
-         that can name {KEY_TYPE} can reach the user's content key; a `pub use` extends \
-         that reach to everything downstream without changing the dependency graph."
-    );
-    std::process::exit(1);
-}
+// `key-reach-check` is `key_reach_check.rs`.
 
 /// Collect every file under `dir`, skipping build output and version control.
 fn collect_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

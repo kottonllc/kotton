@@ -55,4 +55,8 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
     fn adopt_root(&self, label: &str) -> anyhow::Result<bool> {
         Ok(self.custody().adopt_root(label)?)
     }
+
+    fn held(&self, label: &str) -> Option<(String, i64)> {
+        self.custody().held(label)
+    }
 }

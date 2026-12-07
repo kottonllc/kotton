@@ -202,6 +202,35 @@ impl SealedCustody {
         self.open_until(user_id).is_some()
     }
 
+    /// A root held in memory, and when its owner's custody closes: the two read
+    /// together, under one lock, so the time answered is the time of the root
+    /// answered. `None` where the root is not held.
+    ///
+    /// **From memory alone.** Unlike [`SecretsStore::get_secret`] this never
+    /// falls through to the platform's store, whatever that store holds under
+    /// the label: a root read here is a root custody holds, with its end.
+    ///
+    /// An owner past its deadline is dropped on the way past by the same step
+    /// every read here takes, so the end is the sweep's to name as any other
+    /// read's is, and nothing is answered. An identity whose end a read has met
+    /// is not held, until an unlock adopts its roots again.
+    pub fn held(&self, label: &str) -> Option<(String, i64)> {
+        let owner = kdf_labels::root_owner(label)?;
+        let now = now_secs();
+        {
+            let g = self.unlocked.read().unwrap();
+            match g.get(owner) {
+                Some(h) if h.live(now) => {
+                    return h.roots.get(label).map(|root| (root.clone(), h.open_until));
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        self.evict_if_expired(owner, now);
+        None
+    }
+
     /// When this identity's custody closes, if it is open now.
     ///
     /// The one readout of the window. `None` is *locked* — nothing held, or
@@ -661,5 +690,59 @@ mod tests {
         assert!(custody.is_unlocked_for("avery"));
         assert_eq!(platform.get_secret(&avery).unwrap(), None);
         assert!(custody.open_until("avery").unwrap() > now_secs());
+    }
+
+    // ── A held root and its end, read together ──────────────────────────────
+
+    /// The root and the deadline it is held until, in one answer.
+    #[test]
+    fn held_answers_the_root_and_its_deadline_together() {
+        let (_platform, custody) = custody();
+        let label = kdf_labels::device_key("avery");
+        custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&label).unwrap();
+        let until = now_secs() + 600;
+        assert!(custody.set_open_until("avery", until));
+
+        assert_eq!(custody.held(&label), Some(("d1".repeat(32), until)));
+        assert_eq!(custody.held(&kdf_labels::device_key("sam")), None, "sam holds nothing");
+        assert_eq!(
+            custody.held(&kdf_labels::operational_cek("avery")),
+            None,
+            "a root avery does not hold is not answered"
+        );
+        assert_eq!(custody.held(&kdf_labels::operational_cek_epoch("avery")), None, "not a root");
+    }
+
+    /// Past the deadline nothing is answered, though the platform's store holds
+    /// the label — a platform that refused the delete — and the sweep then names
+    /// the person.
+    #[test]
+    fn held_past_the_deadline_answers_nothing_and_the_sweep_names_the_person() {
+        let (platform, custody) = custody();
+        let label = kdf_labels::device_key("avery");
+        custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&label).unwrap();
+        platform.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
+        let now = now_secs();
+        assert!(custody.set_open_until("avery", now - 1));
+
+        assert_eq!(custody.held(&label), None);
+        assert_eq!(
+            custody.get_secret(&label).unwrap(),
+            Some("d1".repeat(32)),
+            "precondition: a read through the store falls through to the platform's copy"
+        );
+        assert_eq!(custody.held(&label), None, "and held still answers nothing");
+        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
+    }
+
+    /// Nothing held: `held` never asks the platform, which holds the label.
+    #[test]
+    fn held_never_reads_the_platform() {
+        let (platform, custody) = custody();
+        let label = kdf_labels::device_key("avery");
+        platform.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
+        assert_eq!(custody.held(&label), None);
     }
 }
