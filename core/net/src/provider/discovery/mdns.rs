@@ -422,44 +422,40 @@ pub fn browse_pairing_offers(duration: Duration) -> DiscoveryResult<Vec<Discover
 /// accident.
 const DOOR_SERVICE_TYPE: &str = "_kotton-door._udp.local.";
 
-/// A live door announcement: one service per name. Unregisters every one and shuts
+/// A live door announcement: one service, under one name. Unregisters it and shuts
 /// the daemon on drop, so the announcement ends the moment the door closes.
 pub struct DoorAnnouncement {
     daemon: ServiceDaemon,
-    fullnames: Vec<String>,
+    fullname: String,
 }
 
 impl Drop for DoorAnnouncement {
     fn drop(&mut self) {
-        for fullname in &self.fullnames {
-            if let Ok(rx) = self.daemon.unregister(fullname) {
-                let _ = rx.recv_timeout(Duration::from_secs(1));
-            }
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
         }
         shutdown_daemon(&self.daemon);
     }
 }
 
-/// Announce an open door under each of `names` at `ip:port`. The door announces one: the
-/// nonce it drew when it opened, which names nobody (`kotton_peer::local_network`).
+/// Announce an open door under `name` at `ip:port`: the nonce the door drew when it
+/// opened, which names nobody (`kotton_peer::local_network`). One door, one name.
 ///
 /// **Nameless by construction** ([`build_door_service_info`]): the instance and host
-/// names are the derived name, the TXT record is empty, the one address is the IPv4
-/// address on the router's interface, and the port is the door's ephemeral one. No hostname, DID, device name, version string or hardware-derived address
-/// goes out. IPv6 is left off deliberately: an EUI-64 address is the MAC in another
-/// form, and it is the same on every network the device joins.
-pub fn announce_door(names: &[String], ip: std::net::Ipv4Addr, port: u16) -> DiscoveryResult<DoorAnnouncement> {
+/// names are the nonce, the TXT record is empty, the one address is the IPv4 address on
+/// the router's interface, and the port is the door's ephemeral one. No hostname, DID,
+/// device name, version string or hardware-derived address goes out. IPv6 is left off
+/// deliberately: an EUI-64 address is the MAC in another form, and it is the same on
+/// every network the device joins.
+pub fn announce_door(name: &str, ip: std::net::Ipv4Addr, port: u16) -> DiscoveryResult<DoorAnnouncement> {
     let daemon = ServiceDaemon::new()
         .map_err(|e| DiscoveryError::Failed(format!("mDNS daemon: {e}")))?;
-    let mut fullnames = Vec::with_capacity(names.len());
-    for name in names {
-        let info = build_door_service_info(name, ip, port)?;
-        fullnames.push(info.get_fullname().to_string());
-        daemon
-            .register(info)
-            .map_err(|e| DiscoveryError::Failed(format!("register door: {e}")))?;
-    }
-    Ok(DoorAnnouncement { daemon, fullnames })
+    let info = build_door_service_info(name, ip, port)?;
+    let fullname = info.get_fullname().to_string();
+    daemon
+        .register(info)
+        .map_err(|e| DiscoveryError::Failed(format!("register door: {e}")))?;
+    Ok(DoorAnnouncement { daemon, fullname })
 }
 
 /// One door heard on the local network: the name it announced — which is all it
