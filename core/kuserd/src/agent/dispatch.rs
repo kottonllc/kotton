@@ -2582,27 +2582,37 @@ async fn answer_request(
             // The custody half is the user's, whoever asks. Three states, in
             // the order that makes the third honest: held in memory with an
             // end; nothing held anywhere; or held by the platform keychain with
-            // no end, which is readable and is not what "open" promises.
-            let custody = match runtime.custody().open_until(&user_id) {
-                Some(until) => kotton_wire::ipc::CustodyState::Open { until },
-                None => {
-                    let in_platform = runtime
-                        .secrets()
-                        .get_secret(
-                            &kotton_common::crypto::kdf_labels::master_secret_keychain_key(
-                                &user_id,
-                            ),
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    if in_platform {
-                        kotton_wire::ipc::CustodyState::InPlatformStore
-                    } else {
-                        kotton_wire::ipc::CustodyState::Locked
+            // no end, which is readable and is not what "open" promises. It is
+            // answered after the close it reports: an end this read meets is
+            // closed, its stores rebuilt cold, before the answer is given.
+            let custody = custody_window::answered_after_close(
+                runtime,
+                users,
+                user_dbs,
+                record_stores,
+                event_log_tasks,
+                || match runtime.custody().open_until(&user_id) {
+                    Some(until) => kotton_wire::ipc::CustodyState::Open { until },
+                    None => {
+                        let in_platform = runtime
+                            .secrets()
+                            .get_secret(
+                                &kotton_common::crypto::kdf_labels::master_secret_keychain_key(
+                                    &user_id,
+                                ),
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if in_platform {
+                            kotton_wire::ipc::CustodyState::InPlatformStore
+                        } else {
+                            kotton_wire::ipc::CustodyState::Locked
+                        }
                     }
-                }
-            };
+                },
+            )
+            .await;
             Ok(UserResponse::UnlockState {
                 session_live: session.is_some(),
                 session_until: session.and_then(|s| s.expires_at),
