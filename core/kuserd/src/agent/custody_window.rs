@@ -53,8 +53,10 @@ pub fn arm(runtime: &DeviceRuntime, base: &std::path::Path, user_id: &str) -> Op
 
 /// How often expired identities are closed. A minute: the deadline is enforced
 /// on every read regardless, so this only bounds how long a closed identity's
-/// *store* stays keyed. `KOTTON_CUSTODY_SWEEP_SECS` overrides it so a test need
-/// not wait that long to watch one close.
+/// *store* stays keyed — for every read but the unlock state, which closes
+/// what has ended before it answers ([`answered_after_close`]).
+/// `KOTTON_CUSTODY_SWEEP_SECS` overrides it so a test need not wait that long
+/// to watch one close.
 fn sweep_interval() -> Duration {
     std::env::var("KOTTON_CUSTODY_SWEEP_SECS")
         .ok()
@@ -62,6 +64,12 @@ fn sweep_interval() -> Duration {
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(60))
 }
+
+/// One close at a time, held across a close and its rebuilds: by the sweep's
+/// pass ([`close_expired`]), by a lock on request ([`lock_now`]) and by the
+/// unlock state's pass ([`answered_after_close`]). So the unlock state is never
+/// answered while a rebuild for an end it reports is under way.
+static CLOSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn spawn(
     runtime: Arc<DeviceRuntime>,
@@ -107,6 +115,19 @@ pub async fn close_expired(
     event_log_tasks: &EventLogTasks,
     now: i64,
 ) -> Vec<String> {
+    let _closing = CLOSING.lock().await;
+    close_expired_holding(runtime, users, user_dbs, record_stores, event_log_tasks, now).await
+}
+
+/// [`close_expired`]'s pass, for a caller that already holds [`CLOSING`].
+async fn close_expired_holding(
+    runtime: &Arc<DeviceRuntime>,
+    users: &UserRegistry,
+    user_dbs: &UserDbMap,
+    record_stores: &RecordStores,
+    event_log_tasks: &EventLogTasks,
+    now: i64,
+) -> Vec<String> {
     let closed = runtime.custody().sweep_expired(now);
     for user_id in &closed {
         tracing::info!(user_id, "custody window closed");
@@ -131,6 +152,7 @@ pub async fn lock_now(
     event_log_tasks: &EventLogTasks,
     user_id: &str,
 ) -> bool {
+    let _closing = CLOSING.lock().await;
     let was_held = runtime.custody().lock_identity(user_id);
     if was_held {
         tracing::info!(user_id, "custody closed on request");
@@ -138,6 +160,28 @@ pub async fn lock_now(
         forget_open_databases(user_dbs, record_stores, event_log_tasks, user_id).await;
     }
     was_held
+}
+
+/// Answer `read` — the unlock state's read of custody — after the close it
+/// reports, so what a person is told and what their stores hold agree.
+///
+/// The read comes first and the close after it, both under [`CLOSING`]: an
+/// end the read meets is closed before the answer is given, and an end a sweep
+/// or a lock already met has finished its rebuild before the read is made. An
+/// answer of *locked* is therefore never given while the stores still hold the
+/// key it says is gone.
+pub async fn answered_after_close<T>(
+    runtime: &Arc<DeviceRuntime>,
+    users: &UserRegistry,
+    user_dbs: &UserDbMap,
+    record_stores: &RecordStores,
+    event_log_tasks: &EventLogTasks,
+    read: impl FnOnce() -> T,
+) -> T {
+    let _closing = CLOSING.lock().await;
+    let answer = read();
+    close_expired_holding(runtime, users, user_dbs, record_stores, event_log_tasks, now_secs()).await;
+    answer
 }
 
 /// **The third step of a close: forget every database handle the account opened

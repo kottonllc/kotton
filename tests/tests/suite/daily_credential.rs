@@ -392,6 +392,42 @@ async fn custody_closes_when_its_window_elapses_and_the_credential_reopens_it() 
     );
 }
 
+/// **The unlock state is answered after the close it reports.** The window
+/// elapses and the first thing to meet it is the person asking for their unlock
+/// state, with no sweep called: the answer is *locked*, and so are their stores
+/// — their own file is refused — until the credential opens them again.
+#[tokio::test]
+async fn the_unlock_state_says_locked_only_once_the_stores_are_closed() {
+    let mut env = TestEnv::spawn().await;
+    user_with_a_passphrase(&mut env).await;
+
+    const PATH: &str = "/notes/asked.txt";
+    const BODY: &[u8] = b"closed when it says so";
+    env.client.write_file(USER, PATH, BODY).await.expect("write while unlocked");
+
+    assert!(
+        env.runtime.custody().set_open_until(USER, now_secs() - 1),
+        "precondition: the roots were in custody to have a window at all"
+    );
+
+    let locked = env.client.get_unlock_state(USER).await.expect("state past the deadline");
+    assert_eq!(locked.custody, CustodyState::Locked);
+    env.client
+        .read_file(USER, PATH)
+        .await
+        .expect_err("a vault that reads as locked must refuse the user's own file");
+
+    let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
+    assert_eq!(
+        fresh.unlock_with_pin(USER, PASSPHRASE).await.expect("unlock"),
+        PinUnlock::Unlocked
+    );
+    assert_eq!(
+        fresh.read_file(USER, PATH).await.expect("an unlocked account reads its own file"),
+        BODY
+    );
+}
+
 /// The window is the person's to set (RFC-0066: "the single dial trading
 /// convenience against exposure, and it is the user's to set"). Minutes in the
 /// policy are minutes on the deadline, and setting the policy — a credential
