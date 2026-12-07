@@ -455,10 +455,9 @@ pub fn fixed(door: Door) -> Doors {
 /// connection. Admitted connections are handed out by [`Self::accept`]; nothing is handed out,
 /// and nothing written, for any other.
 ///
-/// Every door in the tree is one: the peer listener's ([`Self::bind`]), the door for a
-/// person's own devices on the local network (the same, on a port made for each opening), and,
-/// on a socket that puts sixteen bytes on the front of every datagram, a contact's door and an
-/// introduced listener ([`Self::on_socket`], [`Self::for_one_session`]).
+/// Every door in the tree is one: the peer listener's ([`Self::bind`]), and, on a socket that
+/// puts sixteen bytes on the front of every datagram, a contact's door and an introduced
+/// listener ([`Self::on_socket`], [`Self::for_one_session`]).
 pub struct QuicDoorListener {
     endpoint: Endpoint,
     local_addr: SocketAddr,

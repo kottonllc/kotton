@@ -1349,8 +1349,8 @@ impl DeviceDaemon {
         // is one of them, so they start either way.
         //
         // The device's one standing, under its key, is served by one handler:
-        // whatever is admitted under it, at the peer listener, a reservation, the
-        // local-network door or a carrier's link, is served by it.
+        // whatever is admitted under it, at the peer listener, a reservation or a
+        // carrier's link, is served by it.
         this.runtime.serve_standing(this.build_peer_handler());
         if let Some(port) = this.runtime.config().peer_listen_port {
             this.runtime

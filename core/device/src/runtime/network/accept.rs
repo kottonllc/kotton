@@ -18,16 +18,15 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) enum Serving {
     /// The handler of the standing that answered it ([`kotton_peer::Reachability::handler_for`]):
-    /// the peer listener and the door for this person's own devices. A connection under a
-    /// standing that has no handler now is let go.
+    /// the peer listener. A connection under a standing that has no handler now is let go.
     ByStanding,
     /// This one handler: a contact's door, a door of one standing that is not the device's.
     Handler(PeerHandler),
 }
 
 impl DeviceRuntime {
-    /// Spawn the accept loop for a door listener: the peer listener, the door for a
-    /// person's own devices on the local network, or a contact's door behind its front.
+    /// Spawn the accept loop for a door listener: the peer listener, or a contact's door
+    /// behind its front on the local network.
     ///
     /// Each admitted connection is served on its own task, request by request, as the
     /// peer the handshake named, until it closes or a request fails. The loop ends when

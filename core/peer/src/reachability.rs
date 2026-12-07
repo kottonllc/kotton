@@ -24,9 +24,9 @@
 //! # Standings
 //!
 //! A node's doors answer under a table of standings: each a key, its own live set, its own
-//! admission and the handler that serves it. The peer listener and the door for this person's
-//! own devices are handed a source of doors built from the table at each connection, a link a
-//! carrier hands in is answered at the same door, and a connection is served by the handler of
+//! admission and the handler that serves it. The peer listener is handed a source of doors
+//! built from the table at each connection, a link a carrier hands in is answered at the same
+//! door, and a connection is served by the handler of
 //! the standing that answered it. Each reservation is made for one standing. A standing is in a
 //! door, is announced and holds reservations only once it is served: until then a caller under
 //! its key reads what a caller under a key no door holds reads. A device holds one standing
@@ -117,8 +117,8 @@ pub struct DmDoor {
 /// ([`Reachability::stand`], [`Reachability::withdraw`]).
 #[derive(Clone)]
 struct Standing {
-    /// The Ed25519 key whose Montgomery form a door answers under, on a circuit, at the peer
-    /// listener and at the door for this person's own devices alike.
+    /// The Ed25519 key whose Montgomery form a door answers under, on a circuit and at the peer
+    /// listener alike.
     key: SigningKey,
     /// The live set of keys admitted under this standing: raw Ed25519 public keys, consulted
     /// at every handshake that opens under its key, so removing one refuses it at its next
@@ -147,8 +147,8 @@ type Standings = Arc<RwLock<Vec<Standing>>>;
 
 pub struct Reachability {
     /// The standings this node's doors answer under: each a key, its live set, its admission
-    /// and its handler. The peer listener, the door for this person's own devices, a link a
-    /// carrier hands in and each reservation are answered from it, read at each connection.
+    /// and its handler. The peer listener, a link a carrier hands in and each reservation are
+    /// answered from it, read at each connection.
     standings: Standings,
 
     /// The live reachability config — the source of truth both the dial side and
@@ -548,7 +548,7 @@ impl Reachability {
     }
 
     /// The door for this person's own devices, wherever one of them reaches this device: the
-    /// peer listener, the local-network door and a link a carrier hands in. It is the
+    /// peer listener and a link a carrier hands in. It is the
     /// standings registered and served now, each answering under its key and admitting whom its
     /// own set and admission admit, read at each connection.
     fn peer_door(&self) -> Door {
