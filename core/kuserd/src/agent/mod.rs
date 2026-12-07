@@ -733,6 +733,9 @@ impl DeviceDaemon {
         // locked user's peer, who then completes the handshake and fails on
         // keys — saying "the machine is up and your user is not available",
         // which is the one sentence that section exists to unsay.
+        // A node that holds people: every door built from its standings hands the responder a
+        // door's bound in trials, whatever the table holds.
+        runtime.reachability().holds_people();
         let paired_keys = runtime.node_set();
         {
             let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
@@ -1057,6 +1060,9 @@ impl DeviceDaemon {
         // locked user's peer, who then completes the handshake and fails on
         // keys — saying "the machine is up and your user is not available",
         // which is the one sentence that section exists to unsay.
+        // A node that holds people: every door built from its standings hands the responder a
+        // door's bound in trials, whatever the table holds.
+        runtime.reachability().holds_people();
         let paired_keys = runtime.node_set();
         {
             let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
