@@ -17,8 +17,9 @@ use std::sync::Arc;
 /// What serves a connection a door listener admitted.
 #[derive(Clone)]
 pub(crate) enum Serving {
-    /// The handler of the standing that answered it ([`kotton_peer::Reachability::handler_for`]):
-    /// the peer listener. A connection under a standing that has no handler now is let go.
+    /// The handler of the standing that admitted it ([`kotton_peer::Reachability::handler_for`]):
+    /// the peer listener. A connection whose standing is not the one registered now under its
+    /// key, or has no handler, is let go.
     ByStanding,
     /// This one handler: a contact's door, a door of one standing that is not the device's.
     Handler(PeerHandler),
@@ -41,7 +42,7 @@ impl DeviceRuntime {
             tracing::info!("door accept loop started");
             while let Some(conn) = listener.accept().await {
                 let handler = match &serving {
-                    Serving::ByStanding => match reachability.handler_for(&conn.answered_under()) {
+                    Serving::ByStanding => match reachability.handler_for(&conn.answered_under(), conn.answered_by()) {
                         Some(handler) => handler,
                         None => continue,
                     },
