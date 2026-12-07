@@ -912,7 +912,7 @@ pub enum UserResponse {
         /// Seconds left on *10 minutes*, when it is running here.
         #[serde(default)]
         remaining_secs: Option<u64>,
-        /// Where the door's listener is bound, when one exists.
+        /// Where the door's socket is bound, when one stands.
         #[serde(default)]
         listening: Option<String>,
         /// Whether this machine can tell which network it is on — whether *Always*

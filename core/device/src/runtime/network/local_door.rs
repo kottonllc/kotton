@@ -8,15 +8,14 @@
 //! (`peer_listener.rs` says why), and a door that closed its state but kept its socket
 //! would be the failure this exists to prevent.
 //!
-//! The door is the contacts' door: one socket behind the knock front
-//! (`kotton_net::transport::quic::knocked`), a contact's pair door behind it, and one
-//! beacon naming the socket by a nonce drawn when it opened. A person's own devices do
-//! not meet here: they meet at the peer listener and over a relay. The own-devices door
-//! on the local network left, announcement and listener together, because nothing
-//! dialled it — a door nobody dials is a surface kept for nothing, and an announcement
-//! is an observation made for no reader. Every request at a pair door is served as the
-//! peer the handshake named; the door's lines say that it opened, where it bound and
-//! that it closed, and name no peer.
+//! The door is open to the people the person messages — their contacts, and the people
+//! they share a channel with: one socket behind the knock front
+//! (`kotton_net::transport::quic::knocked`), a pair door behind it for each of them, and
+//! one beacon naming the socket by a nonce drawn when it opened. There is no door for a
+//! person's own devices on the local network: they meet at the peer listener, where one
+//! is bound, and over a relay. Every request at a pair door is served as the peer the
+//! handshake named; the door's lines say that it opened, where it bound and that it
+//! closed, and name no peer.
 //!
 //! [`DeviceRuntime::reconcile_local_door`] takes the clock and the network as
 //! arguments, so *closed at eleven minutes* is a test that calls it twice, and the
@@ -181,7 +180,7 @@ impl LocalWay {
     }
 }
 
-/// What the row *Open to your devices here* draws, and what a test reads back.
+/// What the row *Open to the people you message here* draws, and what a test reads back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoorReading {
     /// The one lit answer on this network.
@@ -268,7 +267,7 @@ impl DeviceRuntime {
         let state = self.local_door.door.lock().unwrap().state(now, here.router);
         let should_open = state.is_open();
         // A new day renews only a standing door. A ten-minute one that spans midnight
-        // keeps its port and names until its timer ends, minutes later, rather than
+        // keeps its port and name until its timer ends, minutes later, rather than
         // dropping the sessions through it partway.
         let standing = matches!(state, kotton_peer::local_door::DoorState::AlwaysHere);
         {
@@ -289,6 +288,8 @@ impl DeviceRuntime {
                 *self.local_door.opening.lock().unwrap() =
                     Some(Opening { router: door.router, shut: door.standing.subscribe() });
                 *open = Some(door);
+                // Its close says so too, whether or not a front stands behind it.
+                tracing::info!("local-network door opened");
             }
             if let Some(door) = open.as_mut() {
                 self.refresh_contact_front(door, here).await;
@@ -1012,6 +1013,41 @@ mod tests {
         assert_eq!(a.addr.ip(), b.addr.ip(), "the lease is the network's, and repeats");
         assert_eq!(a.name.len(), 32, "the name is sixteen random bytes and nothing else");
         assert!(local_network::beacon_nonce(a).is_some());
+    }
+
+    /// **An open door announces one name, the opening's nonce, and nothing for a person's
+    /// own devices**: with a paired device's key in the device's live set, the room hears
+    /// exactly one beacon, and its name is the nonce this opening drew.
+    #[tokio::test]
+    async fn an_open_door_announces_its_nonce_alone_with_a_device_paired() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        let room = kotton_peer::local_network::Room::new();
+        rt.use_local_network(Arc::new(room.clone()));
+        let paired = identity(21);
+        rt.reachability()
+            .paired_keys()
+            .write()
+            .unwrap()
+            .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&paired.verifying_key().to_bytes()).unwrap());
+        let cafe = at(9);
+        rt.choose_local_door(DoorAnswer::TenMinutes, cafe).unwrap();
+        rt.reconcile_local_door(Instant::now(), DAY, cafe).await;
+
+        let nonce = rt
+            .local_door
+            .open
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|o| o.contacts.as_ref())
+            .map(|c| c.nonce)
+            .expect("the door is open, with its front");
+        let heard = room.heard();
+        assert_eq!(heard.len(), 1, "one beacon, and none for a paired device: {heard:?}");
+        assert_eq!(local_network::beacon_nonce(&heard[0]), Some(nonce), "its name is the opening's nonce");
+        rt.close_local_door().await;
+        assert!(room.heard().is_empty());
     }
 
     /// A ten-minute door open at the day's turn keeps its port until its timer ends:

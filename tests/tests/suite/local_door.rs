@@ -2,8 +2,8 @@
 //! Integration tests — the local-network door is closed on a fresh device, the row's verb
 //! opens and shuts it, and an open door is the contacts' door alone
 //! (`TASK-the-local-network-is-a-door-opened-on-purpose-for-ten-minutes-and-a-relay-introduces-your-devices`).
-//! A person's own devices meet at the peer listener and over a relay: the own-devices door
-//! on the local network left, announcement and listener together.
+//! There is no door for a person's own devices on the local network: they meet at the peer
+//! listener, where one is bound, and over a relay.
 //!
 //! # Why the socket-table tests run in a child process
 //!
