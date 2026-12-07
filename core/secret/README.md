@@ -61,7 +61,9 @@ are kept in this process's memory and not as plaintext in the keychain:
 - Every identity held has a deadline: `DEFAULT_WINDOW_SECS`, twelve hours, until the person
   sets their own. A fresh credential re-arms it (`set_open_until`), a read past it reads as
   locked, and `sweep_expired` names the identities whose window closed so the daemon can
-  rebuild their stores.
+  rebuild their stores. An end a read meets first is kept until the sweep takes it, so the
+  sweep names every end once, whoever met it; `lock_identity` takes a pending end as it takes
+  a held one.
 - A read looks in memory first and then in the platform store; anything that is not a root
   passes straight through.
 

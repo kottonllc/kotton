@@ -256,6 +256,9 @@ enum HowItLocks {
     OnRequest,
     /// The sweep, after the window has elapsed — the lock nobody asks for.
     WindowElapsed,
+    /// The sweep, after the window has elapsed and a read of a root has met
+    /// the deadline first, as a request arriving before the timer does.
+    WindowElapsedAfterARead,
 }
 
 /// **A lock is a restart's lock, not a smaller one.** `LockCustody` and the
@@ -290,6 +293,24 @@ async fn a_lock_closes_what_the_account_had_open(how: HowItLocks) {
                 env.daemon.close_expired_custody(now).await,
                 vec![USER.to_string()],
                 "the sweep closed this account"
+            );
+        }
+        HowItLocks::WindowElapsedAfterARead => {
+            let now = kotton_common::time::now_secs();
+            assert!(
+                env.runtime.custody().set_open_until(USER, now - 1),
+                "precondition: the roots were in custody to have a window at all"
+            );
+            let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key(USER);
+            assert_eq!(
+                env.runtime.secrets().get_secret(&master).expect("the read answers"),
+                None,
+                "the read meets the deadline"
+            );
+            assert_eq!(
+                env.daemon.close_expired_custody(now).await,
+                vec![USER.to_string()],
+                "the sweep closed this account, though a read met its end first"
             );
         }
     }
@@ -338,6 +359,11 @@ async fn locking_custody_closes_what_the_account_had_open() {
 #[tokio::test]
 async fn the_window_closing_closes_what_the_account_had_open() {
     a_lock_closes_what_the_account_had_open(HowItLocks::WindowElapsed).await;
+}
+
+#[tokio::test]
+async fn the_window_closing_after_a_read_closes_what_the_account_had_open() {
+    a_lock_closes_what_the_account_had_open(HowItLocks::WindowElapsedAfterARead).await;
 }
 
 /// **A threshold signature, asked of a locked node that is not enrolled in one.** The

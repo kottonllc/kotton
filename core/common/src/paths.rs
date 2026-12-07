@@ -919,6 +919,7 @@ mod tests {
             ("core/kuserd/src/agent/ceremony_ends_tests.rs", "`alice_at` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/claim_request_tests.rs", "`alice_at` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/co_member_tests.rs", "`alice_unlocked` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
+            ("core/kuserd/src/agent/custody_window.rs", "`alice_open` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/handlers/device_config.rs", "`construct` hands a daemon `kuserd.sock` under its tempdir base and never serves it: nothing in the file listens, so nothing binds the path"),
             ("core/kuserd/src/agent/message_open_tests.rs", "`alice_unlocked` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/mod.rs", "its `UnixSocket(` are match arms reading an endpoint it was handed; its tempdirs are binary-lookup directories no socket goes in"),
