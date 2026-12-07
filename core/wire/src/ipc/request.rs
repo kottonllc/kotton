@@ -1333,8 +1333,8 @@ pub enum UserRequest {
         enabled: bool,
     },
 
-    /// Read, or answer, the row *Open to your devices here*: whether this machine
-    /// listens and announces on the local network it is on
+    /// Read, or answer, the row *Open to the people you message here*: whether this
+    /// machine stands a door for them, and its beacon, on the local network it is on
     /// (`TASK-the-local-network-is-a-door-opened-on-purpose-for-ten-minutes-and-a-relay-introduces-your-devices`).
     ///
     /// `answer` is `closed`, `10m` or `always`; `None` reads without changing. The

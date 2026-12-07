@@ -18,16 +18,15 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) enum Serving {
     /// The handler of the standing that answered it ([`kotton_peer::Reachability::handler_for`]):
-    /// the peer listener and the door for this person's own devices. A connection under a
-    /// standing that has no handler now is let go.
+    /// the peer listener. A connection under a standing that has no handler now is let go.
     ByStanding,
     /// This one handler: a contact's door, a door of one standing that is not the device's.
     Handler(PeerHandler),
 }
 
 impl DeviceRuntime {
-    /// Spawn the accept loop for a door listener: the peer listener, the door for a
-    /// person's own devices on the local network, or a contact's door behind its front.
+    /// Spawn the accept loop for a door listener: the peer listener, or a contact's door
+    /// behind its front on the local network.
     ///
     /// Each admitted connection is served on its own task, request by request, as the
     /// peer the handshake named, until it closes or a request fails. The loop ends when
@@ -99,9 +98,10 @@ mod tests {
         assert!(rt.reachability.handler_for(&key).is_some());
     }
 
-    /// **Each connection is served by the handler of the standing that answered it**, through
-    /// the accept loop that serves by standing: of two standings, each with a handler of its
-    /// own, a request made under each key is answered by that key's handler.
+    /// **Each connection is served by the handler of the standing that answered it, as the peer
+    /// the handshake named**, through the accept loop that serves by standing: of two
+    /// standings, each with a handler of its own, a request made under each key is answered by
+    /// that key's handler, which is handed the dialer's key.
     #[tokio::test]
     async fn the_accept_loop_serves_each_connection_by_the_standing_that_answered() {
         use kotton_net::transport::{CircuitOffer, DialEnded};
@@ -117,7 +117,9 @@ mod tests {
         );
         let tagged = |tag: &'static str| {
             kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
-                move |_, _| async move { serde_json::Value::String(tag.into()) },
+                move |peer: kotton_peer::door::Peer, _| async move {
+                    serde_json::json!([tag, peer.did().unwrap_or("no key")])
+                },
                 serde_json::Value::String,
             )
         };
@@ -138,6 +140,9 @@ mod tests {
         let listener = Arc::new(rt.reachability.bind_peer_listener(0).await.unwrap());
         let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
         let accept = rt.spawn_door_accept_loop(Arc::clone(&listener), Serving::ByStanding);
+        let named = kotton_crypto::DidKeyMethod::from_public_key_bytes(&dialer.verifying_key().to_bytes())
+            .unwrap()
+            .to_string();
         for (key, tag) in [(&other, "other"), (&device, "device"), (&other, "other")] {
             let responder = key.verifying_key().to_bytes();
             let conn = kotton_net::transport::quic::connection::dial(
@@ -152,7 +157,11 @@ mod tests {
             .map_err(DialEnded::into_error)
             .expect("admitted under its standing");
             let answer = conn.request(b"null").await.expect("an answer");
-            assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap(), serde_json::json!(tag));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
+                serde_json::json!([tag, named]),
+                "served by {tag}'s handler, as the peer the handshake named"
+            );
         }
         listener.close();
         accept.abort();

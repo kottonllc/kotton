@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 /// device was carried onto, which is a join key that composes into a location history.
 /// Nothing browsed through it; the runtime only counted it. The local network is reached
 /// through the door (`runtime::network::local_door`), which announces only while the
-/// person holds it open, under names that change with the day. Nothing loads a
+/// person holds it open, under a name drawn at each opening. Nothing loads a
 /// `RuntimeConfig` from a file: a discovery method is named in code, and a
 /// serialized value that names `MDns` is refused by name when it is decoded.
 ///
