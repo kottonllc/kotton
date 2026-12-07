@@ -67,7 +67,7 @@ impl Mdns {
         let std::net::IpAddr::V4(ip) = beacon.addr.ip() else {
             anyhow::bail!("a door beacon carries an IPv4 address only");
         };
-        let announced = kotton_net::announce_door(&[beacon.name], ip, beacon.addr.port())
+        let announced = kotton_net::announce_door(&beacon.name, ip, beacon.addr.port())
             .map_err(|e| anyhow::anyhow!("announce the door's beacon: {e}"))?;
         Ok(Box::new(announced))
     }
@@ -162,8 +162,8 @@ pub fn door_nonce() -> ([u8; 16], String) {
     (nonce, hex::encode(nonce))
 }
 
-/// The nonce a beacon's name carries, or `None` for a name that is not one — which
-/// is every other kind of door on the network, and is skipped.
+/// The nonce a beacon's name carries, or `None` for a name that is not one, which is
+/// skipped.
 pub fn beacon_nonce(beacon: &Beacon) -> Option<[u8; 16]> {
     hex::decode(&beacon.name).ok()?.try_into().ok()
 }

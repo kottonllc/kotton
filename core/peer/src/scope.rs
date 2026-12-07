@@ -29,9 +29,9 @@
 //!   down to the per-family socket bind beneath it
 //! - the mDNS pairing advertise and browse (`kuserd`'s pairing handlers)
 //! - the QUIC peer listener ([`Reachability::bind_peer_listener`])
-//! - the local-network door ([`crate::local_door`]): its listener through
-//!   [`Reachability::bind_door_listener`], and its announcement, which the device's
-//!   keeper skips
+//! - the local-network door ([`crate::local_door`]): the contacts' front, bound on
+//!   [`inbound_bind_ip`], and its beacon, which [`crate::local_network::Mdns`] does not
+//!   put on the network
 //!
 //! # What it cannot reach, and why
 //!
@@ -50,7 +50,6 @@
 //! primitive's test module has.
 //!
 //! [`Reachability::bind_peer_listener`]: crate::reachability::Reachability::bind_peer_listener
-//! [`Reachability::bind_door_listener`]: crate::reachability::Reachability::bind_door_listener
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

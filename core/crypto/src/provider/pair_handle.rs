@@ -164,63 +164,22 @@ pub fn dm_inbox_target(
     Ok(did)
 }
 
-/// Domain separator for the local-network door's announcement
-/// (`TASK-the-local-network-is-a-door-opened-on-purpose-for-ten-minutes-and-a-relay-introduces-your-devices`).
-///
-/// Its own separator, for the reason [`DM_INBOX_INFO`] has one: a name shouted on a
-/// café's network must never collide with a handle a relay holds, and the two are
-/// retired independently.
-pub const DOOR_NAME_INFO: &[u8] = b"kotton:door-name:v1";
-
-/// How long a door name lasts: one day. A name is also bound to the router, so a
-/// recording made on another network, or on another day, shares nothing with it.
+/// How long one opening of a door kept *Always* lasts: one day, after which it opens
+/// again on a fresh port under a fresh name, so a recording made on another day shares
+/// nothing with it.
 pub const DOOR_DAY_SECS: u64 = 86_400;
 
-/// The day containing `unix_secs`, as a door name counts days.
+/// The day containing `unix_secs`, as the door counts days.
 pub fn door_day(unix_secs: u64) -> u64 {
     unix_secs / DOOR_DAY_SECS
-}
-
-/// The mDNS instance name **this device** announces under while its door is open,
-/// so that `peer_ed_pub` — one of the person's own devices — recognises it.
-///
-/// ```text
-/// shared = X25519(own_priv, peer_pub)
-/// name   = hex(HKDF-SHA256(shared, DOOR_NAME_INFO ‖ day_be ‖ router ‖ publisher_pub)[..16])
-/// ```
-///
-/// No hostname, DID, device name or stable address goes in, so nothing that comes
-/// out can be joined to a device: a stranger sees 32 hex characters that change
-/// with the network and the day. `router` is the opaque key the caller derives for
-/// the network it is on; this function never learns what it names.
-pub fn door_announce_name(
-    own_signing_key: &SigningKey,
-    peer_ed_pub: &[u8; 32],
-    router: &[u8; 32],
-    day: u64,
-) -> Result<String> {
-    let own_pub = own_signing_key.verifying_key().to_bytes();
-    door_name(own_signing_key, peer_ed_pub, &own_pub, router, day)
-}
-
-/// The name `peer_ed_pub` announces under on `router` on `day` — what this device
-/// looks for when it browses. The peer computes the same string with
-/// [`door_announce_name`].
-pub fn door_expect_name(
-    own_signing_key: &SigningKey,
-    peer_ed_pub: &[u8; 32],
-    router: &[u8; 32],
-    day: u64,
-) -> Result<String> {
-    door_name(own_signing_key, peer_ed_pub, peer_ed_pub, router, day)
 }
 
 /// Domain separator for the knock a contact puts on every datagram to a person's
 /// door on the local network
 /// (`TASK-a-contacts-message-can-reach-their-device-over-the-local-network-while-its-door-is-open`).
 ///
-/// Its own separator, for the reason [`DOOR_NAME_INFO`] has one: a knock must never
-/// equal a door name or a relay handle, and the three are retired independently.
+/// Its own separator, for the reason [`DM_INBOX_INFO`] has one: a knock must never
+/// equal a relay handle, and the two are retired independently.
 pub const CONTACT_KNOCK_INFO: &[u8] = b"kotton:contact-knock:v1";
 
 /// How long a knock is: 128 bits, which nobody on the network guesses.
@@ -288,31 +247,6 @@ fn contact_knock(
     Ok(knock)
 }
 
-fn door_name(
-    own_signing_key: &SigningKey,
-    peer_ed_pub: &[u8; 32],
-    owner_ed_pub: &[u8; 32],
-    router: &[u8; 32],
-    day: u64,
-) -> Result<String> {
-    let own_x = ed25519_priv_to_x25519(own_signing_key);
-    let peer = VerifyingKey::from_bytes(peer_ed_pub).context("door name: the peer's key is not an Ed25519 key")?;
-    let peer_x: X25519PublicKey = ed25519_pub_to_x25519(&peer);
-    let shared = own_x.diffie_hellman(&peer_x);
-
-    let mut info = Vec::with_capacity(DOOR_NAME_INFO.len() + 8 + 32 + 32);
-    info.extend_from_slice(DOOR_NAME_INFO);
-    info.extend_from_slice(&day.to_be_bytes());
-    info.extend_from_slice(router);
-    info.extend_from_slice(owner_ed_pub);
-
-    let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
-    let mut name = [0u8; 16];
-    hk.expand(&info, &mut name)
-        .map_err(|_| anyhow::anyhow!("door name: HKDF expand failed"))?;
-    Ok(hex::encode(name))
-}
-
 /// Both directions in one place. The shared secret is symmetric; only the
 /// owner's key in the `info` string tells the directions apart, and only the
 /// domain separator tells the schemes apart.
@@ -373,32 +307,6 @@ mod tests {
         assert!(recovered.verify(b"addr=203.0.113.9:7700", &signature).is_ok());
     }
 
-    /// The door's name: what A announces on a router today is what B expects, and
-    /// a different router, a different day, or a different peer gives a name that
-    /// shares nothing with it.
-    #[test]
-    fn a_door_name_is_recognised_by_the_pair_and_changes_with_router_and_day() {
-        let (a, b) = pair();
-        let (a_pub, b_pub) = (a.verifying_key().to_bytes(), b.verifying_key().to_bytes());
-        let home = [7u8; 32];
-        let cafe = [9u8; 32];
-
-        let today = door_announce_name(&a, &b_pub, &home, 20_000).unwrap();
-        assert_eq!(today, door_expect_name(&b, &a_pub, &home, 20_000).unwrap());
-        assert_eq!(today.len(), 32, "16 bytes, hex: {today}");
-
-        let elsewhere = door_announce_name(&a, &b_pub, &cafe, 20_000).unwrap();
-        let tomorrow = door_announce_name(&a, &b_pub, &home, 20_001).unwrap();
-        let (c, _) = pair();
-        let other_peer =
-            door_announce_name(&a, &c.verifying_key().to_bytes(), &home, 20_000).unwrap();
-        for other in [&elsewhere, &tomorrow, &other_peer] {
-            assert_ne!(&today, other);
-        }
-        // Directional, as a rendezvous handle is: B's own announcement is not A's.
-        assert_ne!(today, door_announce_name(&b, &a_pub, &home, 20_000).unwrap());
-    }
-
     /// The knock a contact dials with is the one the door opens for, and only in the
     /// session, epoch and network it was derived for: a new nonce, a new hour, another
     /// router, a third person, or the other direction each gives a knock that shares
@@ -427,9 +335,6 @@ mod tests {
         for other in others {
             assert_ne!(open, other);
         }
-        // And it is not the door name for the same pair: separate separators.
-        let name = door_announce_name(&a, &b_pub, &home, 500).unwrap();
-        assert_ne!(hex::encode(open), name);
     }
 
     /// What A publishes under is what B looks up, with neither having sent anything.
@@ -500,7 +405,7 @@ mod tests {
         );
     }
 
-    /// No handle, mailbox, door name or knock is made with a peer's key the rule refuses: each
+    /// No handle, mailbox or knock is made with a peer's key the rule refuses: each
     /// refuses every vector, and nothing is converted.
     #[test]
     fn nothing_is_derived_from_a_key_the_rule_refuses() {
@@ -511,8 +416,6 @@ mod tests {
             assert!(lookup_handle(&a, &bytes, 42).is_err(), "a lookup with {name}");
             assert!(dm_inbox_handle(&a, &bytes, 42).is_err(), "a mailbox with {name}");
             assert!(dm_inbox_target(&a, &bytes, 42).is_err(), "a mailbox target with {name}");
-            assert!(door_announce_name(&a, &bytes, &router, 7).is_err(), "a door name with {name}");
-            assert!(door_expect_name(&a, &bytes, &router, 7).is_err(), "an expected door name with {name}");
             assert!(contact_knock_to_open(&a, &bytes, &[1; 16], 42, &router).is_err(), "a knock to open with {name}");
             assert!(contact_knock_to_dial(&a, &bytes, &[1; 16], 42, &router).is_err(), "a knock to dial with {name}");
         }

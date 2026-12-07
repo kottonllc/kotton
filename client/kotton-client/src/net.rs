@@ -406,7 +406,7 @@ pub struct LocalDoor {
     pub answer: String,
     /// Seconds left on `10m`, when it is running here.
     pub remaining_secs: Option<u64>,
-    /// Where the door's listener is bound, when one exists.
+    /// Where the door's socket is bound, when one stands.
     pub listening: Option<String>,
     /// Whether this device can tell which network it is on.
     pub network_known: bool,
