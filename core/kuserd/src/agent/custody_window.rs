@@ -87,7 +87,13 @@ pub fn spawn(
 }
 
 /// One pass: every identity whose window has closed by `now` is dropped from
-/// custody and its resident store rebuilt without a key. Returns who closed.
+/// custody, and every identity custody names — those dropped here and those
+/// whose end a read met first — has its resident store rebuilt without a key
+/// and its open databases forgotten. Returns who closed.
+///
+/// An end is the same event whichever part of the daemon met the deadline:
+/// custody keeps an end a read met until this takes it
+/// (`SealedCustody::sweep_expired`), so each end is closed here once.
 ///
 /// The rebuild is what makes the close real. Without it the roots are gone
 /// and every read still succeeds, because the store derived what it needed
@@ -114,8 +120,9 @@ pub async fn close_expired(
 /// (`LockCustody`). The same two
 /// steps as the sweep — drop the roots, rebuild the store cold — so the two
 /// ways custody ends cannot come to mean different things. Returns whether
-/// anything was held; locking an already-locked identity is routine and
-/// changes nothing.
+/// anything was held, counting an end a read met that the sweep has not yet
+/// closed — that end is closed here, at once, and the sweep does not name it
+/// again. Locking an already-locked identity is routine and changes nothing.
 pub async fn lock_now(
     runtime: &Arc<DeviceRuntime>,
     users: &UserRegistry,
@@ -666,6 +673,138 @@ mod tests {
         assert!(err.to_string().contains("does not open under it"), "and say so: {err}");
         let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key("alice");
         assert_eq!(runtime.secrets().get_secret(&master).unwrap(), None, "nothing was restored");
+    }
+
+    mod an_end_a_read_met {
+        use super::*;
+        use crate::agent::*;
+
+        const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+
+        /// Alice created, the process gone, a daemon booted over the same
+        /// keychain, and alice unlocked through the `UnlockWithPin` arm: her
+        /// resident store keyed, her `agent.db` open, her event log running
+        /// and her record store opened.
+        async fn alice_open(base: &Path) -> DeviceDaemon {
+            let secrets: Arc<dyn SecretsStore> = Arc::new(kotton_secret::MemorySecrets::default());
+            let runtime = DeviceRuntime::new_with_secrets(
+                base.to_path_buf(),
+                kotton_device::config::RuntimeConfig::default(),
+                secrets.clone(),
+            )
+            .await
+            .unwrap();
+            runtime.create_user("alice", PASSPHRASE).await.unwrap();
+            drop(runtime);
+            #[cfg(unix)]
+            let endpoint = IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
+            #[cfg(windows)]
+            let endpoint = IpcEndpoint::NamedPipe(format!("kotton-test-{}", uuid::Uuid::new_v4().simple()));
+            let daemon = DeviceDaemon::new_with_base_secrets_and_relay(base.to_path_buf(), endpoint, secrets, RelayChoice::None)
+                .await
+                .expect("the daemon boots");
+            let ctx = daemon.agent_context();
+            let resp = dispatch::handle_request(
+                &ctx,
+                UserRequest::UnlockWithPin {
+                    user_id: "alice".into(),
+                    pin: kotton_wire::ipc::SecretText::new(PASSPHRASE),
+                    repair: false,
+                },
+                kotton_ipc::Caller::anonymous(),
+                Arc::new(std::sync::Mutex::new(None)),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(resp, UserResponse::UnlockOk { .. }), "the unlock opens: {resp:?}");
+            assert!(ctx.users.get("alice").unwrap().sealing_keys().is_some(), "her store is keyed");
+            assert!(ctx.event_log_tasks.lock().unwrap().contains_key("alice"), "her event log runs");
+            assert!(
+                matches!(ctx.user_dbs.read().unwrap().get("alice"), Some(UserDbSlot::Live(_))),
+                "her agent.db is open"
+            );
+            ctx.record_stores
+                .get_or_open(ctx.runtime.base_dir(), "alice", ctx.runtime.secrets())
+                .expect("her record store opens while she is unlocked");
+            daemon
+        }
+
+        /// Her deadline in the past, and the read `GetUnlockState` makes meets it.
+        fn past_her_deadline_and_read(ctx: &AgentContext) -> i64 {
+            let now = now_secs();
+            assert!(ctx.runtime.custody().set_open_until("alice", now - 1));
+            assert_eq!(ctx.runtime.custody().open_until("alice"), None, "the read meets the deadline");
+            now
+        }
+
+        /// What a close leaves, as it leaves it when the sweep is first: the
+        /// resident store holds no key, the record store and `agent.db` are
+        /// forgotten, and the event log is stopped.
+        fn closed_cold(ctx: &AgentContext) {
+            assert!(
+                ctx.users.get("alice").expect("still resident").sealing_keys().is_none(),
+                "the resident store is rebuilt with no key"
+            );
+            assert!(!ctx.event_log_tasks.lock().unwrap().contains_key("alice"), "the event log is stopped");
+            assert!(ctx.user_dbs.read().unwrap().get("alice").is_none(), "agent.db is forgotten");
+            assert!(
+                ctx.record_stores
+                    .get_or_open(ctx.runtime.base_dir(), "alice", ctx.runtime.secrets())
+                    .is_err(),
+                "the record store is forgotten, and does not open again with no key"
+            );
+        }
+
+        /// **The sweep closes an end a read met first**, as it closes one it
+        /// meets itself.
+        #[tokio::test]
+        async fn the_sweep_closes_an_end_a_read_met_first() {
+            let temp = tempfile::tempdir().unwrap();
+            let daemon = alice_open(temp.path()).await;
+            let ctx = daemon.agent_context();
+            let now = past_her_deadline_and_read(&ctx);
+
+            let closed = close_expired(
+                &ctx.runtime,
+                &ctx.users,
+                &ctx.user_dbs,
+                &ctx.record_stores,
+                &ctx.event_log_tasks,
+                now,
+            )
+            .await;
+
+            assert_eq!(closed, vec!["alice".to_string()], "the sweep names her");
+            closed_cold(&ctx);
+        }
+
+        /// **A lock on request closes an end a read met first**, at once.
+        #[tokio::test]
+        async fn a_lock_on_request_closes_an_end_a_read_met_first() {
+            let temp = tempfile::tempdir().unwrap();
+            let daemon = alice_open(temp.path()).await;
+            let ctx = daemon.agent_context();
+            let now = past_her_deadline_and_read(&ctx);
+
+            let was_held = lock_now(
+                &ctx.runtime,
+                &ctx.users,
+                &ctx.user_dbs,
+                &ctx.record_stores,
+                &ctx.event_log_tasks,
+                "alice",
+            )
+            .await;
+
+            assert!(was_held, "her end was there to close");
+            closed_cold(&ctx);
+            assert!(
+                close_expired(&ctx.runtime, &ctx.users, &ctx.user_dbs, &ctx.record_stores, &ctx.event_log_tasks, now)
+                    .await
+                    .is_empty(),
+                "and the sweep does not name it again"
+            );
+        }
     }
 
     #[test]
