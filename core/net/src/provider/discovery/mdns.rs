@@ -429,16 +429,6 @@ pub struct DoorAnnouncement {
     fullnames: Vec<String>,
 }
 
-impl DoorAnnouncement {
-    /// The instance names being announced, for a status readout and a test.
-    pub fn names(&self) -> Vec<String> {
-        self.fullnames
-            .iter()
-            .map(|f| f.split('.').next().unwrap_or_default().to_owned())
-            .collect()
-    }
-}
-
 impl Drop for DoorAnnouncement {
     fn drop(&mut self) {
         for fullname in &self.fullnames {
