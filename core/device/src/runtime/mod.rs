@@ -98,6 +98,10 @@ pub struct DeviceRuntime {
     /// session one of the person's devices asked for, none otherwise.
     pub(crate) introductions: Arc<network::introduction::Introductions>,
 
+    /// Held across a read of a person's device key and the change of the table it makes, so
+    /// two reads are applied in the order they were made (`runtime::people`).
+    pub(crate) standing_reads: std::sync::Mutex<()>,
+
     // Multi-user support
     pub(crate) device_routing: Arc<RwLock<HashMap<String, String>>>, // device_fingerprint → user_id
     /// One lock per mount, keyed `(user_id, mount)` — see [`DeviceRuntime::lock_mount`].
@@ -328,6 +332,7 @@ impl DeviceRuntime {
             reachability,
             local_door: Default::default(),
             introductions,
+            standing_reads: std::sync::Mutex::new(()),
             device_routing: Arc::new(RwLock::new(HashMap::new())),
             mount_locks: Arc::new(RwLock::new(HashMap::new())),
             schema_registry: Arc::new(RwLock::new(SchemaRegistry::new())),

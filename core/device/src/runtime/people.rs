@@ -11,6 +11,17 @@
 //! answers this machine's key for every person, as a key with no sealed copy, so nothing a peer
 //! sees changes while no person stands. That answer is the one place the device key type is
 //! built from the machine's key.
+//!
+//! **Two reads of one person's key are applied in the order they were made.** `person_stands`,
+//! `person_window_moved` and `person_leaves` each hold one lock of the runtime's
+//! (`standing_reads`) from before the read to after the change of the table it makes, so no
+//! other of the three falls between a read and its change, for any person; in `core/peer` the
+//! comparison of the key read with the standing's and the change it decides are one hold of
+//! the table's write lock ([`kotton_peer::reachability::Reachability::person_read_again`]).
+//! The lock cannot deadlock: what is done under it reads custody and changes the table, and
+//! never adopts, writes or seals a key; the host's call (`device_key_moved`), which takes it,
+//! arrives at the end of an adoption, made by a caller that does not hold it; and nothing that
+//! holds the table's lock takes it.
 
 use crate::runtime::DeviceRuntime;
 use kotton_device_key::{DeviceKey, Ends, Held};
@@ -22,21 +33,33 @@ impl DeviceRuntime {
     /// `core/peer` with the time the read gave, and served. Where they stand already, their
     /// standing is replaced.
     ///
-    /// `false`, standing nothing, where no key is read for them or its time has passed; an
-    /// error where the read fails or another standing answers under the same Montgomery form.
+    /// `false` where no key is read for them or its time has passed, and an error where the
+    /// read fails or another standing answers under the same Montgomery form, or the key read
+    /// has a time and the listener's timer cannot run: in each of these the person stands on
+    /// nothing when it returns, whatever standing they had before the call is withdrawn.
     pub fn person_stands(&self, user_id: &str, handler: PeerHandler) -> anyhow::Result<bool> {
-        let Some(held) = kotton_identity::provisioning::read_device_key(self, user_id)? else {
-            return Ok(false);
+        let _one_step = self.one_step();
+        let stood = match kotton_identity::provisioning::read_device_key(self, user_id) {
+            Ok(Some(held)) => self
+                .reachability
+                .stand_person(user_id, held)
+                .map_err(|e| anyhow::anyhow!("{user_id}'s standing: {e}")),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
         };
-        if !self.reachability.stand_person(user_id, held).map_err(|e| anyhow::anyhow!("{user_id}'s standing: {e}"))? {
-            return Ok(false);
+        match stood {
+            Ok(true) => Ok(self.reachability.serve_person(user_id, handler)),
+            refused => {
+                self.reachability.withdraw_person(user_id);
+                refused
+            }
         }
-        Ok(self.reachability.serve_person(user_id, handler))
     }
 
     /// Let `user_id`'s standing go: their doors, reservations and introduced listeners end, and
     /// their key leaves `core/peer`. `false` where they did not stand.
     pub fn person_leaves(&self, user_id: &str) -> bool {
+        let _one_step = self.one_step();
         self.reachability.withdraw_person(user_id)
     }
 
@@ -46,6 +69,7 @@ impl DeviceRuntime {
     /// is another key the standing is replaced; where nothing is read, or the read fails, the
     /// standing is dropped. Nothing where `user_id` does not stand.
     pub fn person_window_moved(&self, user_id: &str) {
+        let _one_step = self.one_step();
         if !self.reachability.people().iter().any(|p| p == user_id) {
             return;
         }
@@ -60,6 +84,13 @@ impl DeviceRuntime {
             tracing::warn!(user_id, error = %e, "a person's standing could not take the key read again; it is let go");
             self.reachability.withdraw_person(user_id);
         }
+    }
+
+    /// The one step a read of a person's key and the change of the table it makes are
+    /// (the module doc says what holds it). A panic while it was held poisoned nothing it
+    /// guards, which is the table's own, so a poisoned lock is taken as it is.
+    fn one_step(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.standing_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Give the node's own standing, under this machine's key, the handler that serves a
@@ -225,6 +256,43 @@ mod tests {
         assert_eq!(after.id, before.id, "the standing it was");
         assert_eq!(after.public, before.public);
         assert_eq!(served_by(&rt, "alice").await, Some(serde_json::to_vec("alice's").unwrap()));
+    }
+
+    /// **A person asked to stand where no key is read stands on nothing.** A person who stands
+    /// is locked, and is asked to stand again: the answer is `false` and the table holds no
+    /// standing for them.
+    #[tokio::test]
+    async fn a_person_who_stood_and_is_locked_stands_on_nothing_when_asked_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        assert!(rt.custody().lock_identity("alice"));
+        assert!(rt.person_standing("alice").is_some(), "nothing has told the table yet");
+
+        assert!(!rt.person_stands("alice", answering("alice's")).unwrap());
+        assert!(rt.person_standing("alice").is_none(), "the standing is withdrawn");
+        assert!(rt.reachability.people().is_empty());
+    }
+
+    /// **Two window moves leave the later read's time.** The window is set later, then
+    /// earlier, then later again, each followed by its move: the standing holds the time of the
+    /// read made last each time, with the identity it had.
+    #[tokio::test]
+    async fn two_window_moves_leave_the_later_reads_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        let before = rt.person_standing("alice").unwrap();
+        let until = before.until().unwrap();
+        for at in [until + 600, until - 600, until + 60] {
+            assert!(rt.custody().set_open_until("alice", at));
+            rt.person_window_moved("alice");
+            let now = rt.person_standing("alice").unwrap();
+            assert_eq!(now.until(), Some(at), "the read made last");
+            assert_eq!(now.id, before.id);
+        }
     }
 
     /// **A standing ends with the key.** A person stands with their unlock open; custody stops
