@@ -29,6 +29,7 @@ mod multi_transport_tests;
 #[cfg(test)]
 mod boot_announces_nothing_tests;
 pub(crate) mod network;
+pub(crate) mod people;
 pub(crate) mod routing;
 use crate::config::RuntimeConfig;
 use kotton_peer::Reachability;
@@ -307,7 +308,7 @@ impl DeviceRuntime {
         // under today, with a live set and an admission of its own.
         let reachability = Arc::new(Reachability::new(config.nat.clone()));
         reachability
-            .stand(machine_key.clone())
+            .stand_node(machine_key.clone())
             .map_err(|e| anyhow::anyhow!("the device's standing: {e}"))?;
 
         let introductions = Arc::new(network::introduction::Introductions::new(
@@ -427,12 +428,15 @@ impl DeviceRuntime {
     /// Built on demand: the three parts are cheap (`Arc` clones and a key copy),
     /// and naming them is what lets dialing live in `peer`, where its return
     /// type lives.
+    /// A dialer for people: each dial asks this device's source for the key of
+    /// the person the connect names ([`people::MachineKeyForEveryone`], which
+    /// answers this machine's key for every person).
     /// It asks what a key is to the person a connect names of the question
     /// this runtime was built with; a runtime built with none hands out a
     /// dialler that reads every node as one the person has no row for.
     pub fn dialer(&self) -> kotton_peer::dialer::Dialer {
-        let dialer = kotton_peer::dialer::Dialer::new(
-            self.machine_key.clone(),
+        let dialer = kotton_peer::dialer::Dialer::for_people(
+            Arc::new(people::MachineKeyForEveryone::new(self.machine_key.clone())),
             Arc::clone(&self.reachability),
             Arc::clone(&self.event_bus),
         );

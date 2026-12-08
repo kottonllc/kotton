@@ -249,7 +249,7 @@ pub enum DirectDial {
 
 /// Attempt a direct QUIC connection to `peer_pubkey` at the address held for it.
 ///
-/// * `device_signing_key` — local Ed25519 signing key, whose Montgomery form is the dial's
+/// * `proving_key` — the Ed25519 key the dial proves, whose Montgomery form is the dial's
 ///   static in the handshake.
 /// * `offer` — what the dial offers if the node asks for its events.
 /// * `peer_pubkey` — remote device's 32-byte Ed25519 public key.
@@ -257,7 +257,7 @@ pub enum DirectDial {
 /// * `config` — the dial's parameters.
 /// * `event_bus` — optional structured event sink.
 pub async fn direct_dial(
-    device_signing_key: &ed25519_dalek::SigningKey,
+    proving_key: &ed25519_dalek::SigningKey,
     offer: &CircuitOffer,
     peer_pubkey: [u8; 32],
     direct_addr: Option<SocketAddr>,
@@ -273,7 +273,7 @@ pub async fn direct_dial(
     // The direct QUIC path, to the address held.
     if let Some(addr) = direct_addr {
         debug!(peer = %addr, "NAT: trying direct QUIC");
-        match try_direct_quic(device_signing_key, offer, peer_pubkey, addr, config).await {
+        match try_direct_quic(proving_key, offer, peer_pubkey, addr, config).await {
             Ok(conn) => {
                 info!(peer = %addr, "NAT: direct path succeeded");
                 emit(EventLevel::Info, format!("Direct QUIC to {addr}"));
@@ -291,7 +291,7 @@ pub async fn direct_dial(
 // ── Private helpers ───────────────────────────────────────────────────────────
 
 async fn try_direct_quic(
-    device_signing_key: &ed25519_dalek::SigningKey,
+    proving_key: &ed25519_dalek::SigningKey,
     offer: &CircuitOffer,
     peer_pubkey: [u8; 32],
     peer_addr: SocketAddr,
@@ -299,7 +299,7 @@ async fn try_direct_quic(
 ) -> Result<QuicChannel, DialEnded> {
     quic::dial(
         peer_addr,
-        device_signing_key,
+        proving_key,
         &peer_pubkey,
         offer,
         config.keepalive(),

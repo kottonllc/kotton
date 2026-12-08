@@ -47,6 +47,7 @@ kotton-secret = { path = "../secret" }
 # The machine implements `identity`'s ProvisioningHost; identity must not
 # know this crate exists, so the impl lives on this side.
 kotton-identity = { path = "../identity" }
+kotton-device-key = { path = "../devicekey" }
 kotton-common = { path = "../common" }
 blake3 = "1"
 rand = "0.8"

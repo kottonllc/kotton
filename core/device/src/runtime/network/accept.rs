@@ -131,7 +131,7 @@ mod tests {
         let device = rt.machine_key().clone();
         let other = ed25519_dalek::SigningKey::from_bytes(&[120; 32]);
         let dialer = ed25519_dalek::SigningKey::from_bytes(&[121; 32]);
-        rt.reachability.stand(other.clone()).unwrap();
+        rt.reachability.stand_node(other.clone()).unwrap();
         for (key, tag) in [(&device, "device"), (&other, "other")] {
             let public = key.verifying_key().to_bytes();
             assert!(rt.reachability.serve_standing(&public, tagged(tag)));

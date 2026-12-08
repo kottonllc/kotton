@@ -278,13 +278,14 @@ impl OperatorCredential {
     }
 
     /// A dialer that authenticates as this credential rather than as the
-    /// device — the one connection a vault stands as its operator.
+    /// device — the one connection a vault stands as its operator. It dials
+    /// with this key in hand and asks no source of a person's key.
     pub fn dialer(
         &self,
         reachability: std::sync::Arc<crate::Reachability>,
         events: std::sync::Arc<kotton_diag::EventBus>,
     ) -> Dialer {
-        Dialer::new(self.key.clone(), reachability, events)
+        Dialer::with_key_in_hand(self.key.clone(), reachability, events)
     }
 }
 
@@ -652,7 +653,7 @@ mod tests {
 
     /// **The operator's dialler asks no question of the person's rows**: it
     /// dials for no person, so what its vault answers is weighed as from a
-    /// node the person has no row for (`Dialer::new`, which carries none).
+    /// node the person has no row for (`Dialer::with_key_in_hand`, which carries none).
     #[test]
     fn the_operators_dialler_carries_no_question() {
         let key = SigningKey::from_bytes(&[5u8; 32]);

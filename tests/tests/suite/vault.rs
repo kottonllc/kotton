@@ -3239,7 +3239,7 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
 
     // As the tenant: the device's own key, for lee's pool.
     let device_key = kotton_peer::daemon::nodes::load_device_operational_key(desk.runtime.secrets()).expect("the desktop's key");
-    let tenant = kotton_peer::dialer::Dialer::new(device_key, Arc::clone(desk.runtime.reachability()), Arc::clone(&events));
+    let tenant = kotton_peer::dialer::Dialer::with_key_in_hand(device_key, Arc::clone(desk.runtime.reachability()), Arc::clone(&events));
     let as_tenant = kotton_wire::peer::PairedNode {
         addresses: vec![unreachable],
         relay_url: Some(bx.relay_url.clone()),

@@ -182,7 +182,7 @@ fn plain(listener: QuicDoorListener) -> Opens {
 async fn a_devices_peer_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
     let reachability = kotton_peer::Reachability::new(Default::default());
     reachability.holds_people();
-    reachability.stand(door_key.clone()).expect("the door's standing");
+    reachability.stand_node(door_key.clone()).expect("the door's standing");
     // A door holds a standing once it is served. Nothing is asked of this door's handler: every
     // case here is answered or refused at the handshake.
     reachability.serve_standing(
