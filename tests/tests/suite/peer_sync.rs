@@ -998,7 +998,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     assert_eq!(conn.learned_relay(), Some(relay_url.as_str()));
 
     // No row: A pairs B for carol, and B keeps no row for A under carol.
-    let b_pub = b_rt.device_signing_pubkey_bytes();
+    let b_pub = b_rt.machine_key_bytes();
     let a_db = a.daemon.machine_db();
     network_db::insert_paired_node(&a_db, "b-for-carol", "carol", &kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap(), "[]", 0, Some("full"))
         .await

@@ -230,7 +230,7 @@ async fn entry_for(ctx: &AgentContext, key: &str) -> Arc<tokio::sync::Mutex<Brow
         e.last = now;
         return Arc::clone(&e.channel);
     }
-    let node_key = ctx.runtime.device_signing_key().clone();
+    let node_key = ctx.runtime.machine_key().clone();
     let admitted = Arc::new(std::sync::OnceLock::new());
     let channel = Arc::new(tokio::sync::Mutex::new(BrowserChannel::new(
         node_key,

@@ -394,7 +394,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         //
         // The operational key's DID: it is what the ceremony recorded on the
         // other device, so it is the string a row in `nodes` can equal.
-        let this_did = self.runtime.operational_did();
+        let this_did = self.runtime.machine_did();
 
         // The name comes from the membership record, which is the only store
         // holding one a person chose. Not from `paired_nodes.id`, which four

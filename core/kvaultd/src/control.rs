@@ -195,8 +195,8 @@ async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<Han
         // Which node this is, for the device that will pair it: its stable DID
         // and its signing key. Public by construction.
         VaultRequest::GetNodeIdentity => Ok(HandlerOutput::Single(UserResponse::NodeIdentity {
-            device_did: peer.runtime.operational_did(),
-            signing_pubkey_hex: hex::encode(peer.runtime.device_signing_pubkey_bytes()),
+            device_did: peer.runtime.machine_did(),
+            signing_pubkey_hex: hex::encode(peer.runtime.machine_key_bytes()),
         })),
         // Admission with nothing listening (RFC-0084 V8): the vault reserves at
         // its relay under the invite's handle and the person's device dials the

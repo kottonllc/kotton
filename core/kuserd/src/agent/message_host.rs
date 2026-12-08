@@ -152,7 +152,7 @@ impl MessageHost for DaemonMessageHost<'_> {
         from_did: &str,
         to_did: &str,
     ) -> kotton_wire::ipc::DeliveryAck {
-        kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, self.runtime.device_signing_key())
+        kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, self.runtime.machine_key())
     }
 
     async fn contact_reach_note(

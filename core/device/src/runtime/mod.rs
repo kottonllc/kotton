@@ -71,10 +71,10 @@ pub struct DeviceRuntime {
     /// The key this device's handshake answers under at the peer listener and
     /// at its doors, and proves on every dial. Loaded from — or
     /// created and persisted to — the secrets store on startup
-    /// ([`load_or_create_device_signing_key`]), so the operational identity is
+    /// ([`load_or_create_machine_key`]), so the operational identity is
     /// **stable across restarts**. Binding it to the user's root via a
     /// `WarmKeyDelegation` is not built.
-    pub(crate) device_signing_key: ed25519_dalek::SigningKey,
+    pub(crate) machine_key: ed25519_dalek::SigningKey,
 
     // Network infrastructure
     pub(crate) transports: Arc<RwLock<Vec<Box<dyn Transport>>>>, // All configured transports
@@ -163,7 +163,7 @@ pub struct DeviceRuntime {
 /// either for one would mint over the key the node's chain admits.
 /// What a vault's `create` asks of a state it would adopt, so it never mints a
 /// key over existing state.
-pub fn stored_device_signing_key(
+pub fn stored_machine_key(
     secrets: &(dyn SecretsStore + Send + Sync),
 ) -> Result<Option<ed25519_dalek::SigningKey>> {
     use kotton_common::crypto::kdf_labels;
@@ -191,10 +191,10 @@ pub fn stored_device_signing_key(
 
 /// Make a fresh operational signing key and keep it in `secrets`, under
 /// [`kdf_labels::device_operational_key`] as a lowercase-hex 32-byte Ed25519
-/// seed — the one form [`stored_device_signing_key`] reads.
+/// seed — the one form [`stored_machine_key`] reads.
 ///
 /// [`kdf_labels::device_operational_key`]: kotton_common::crypto::kdf_labels::device_operational_key
-pub fn make_device_signing_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Result<ed25519_dalek::SigningKey> {
+pub fn make_machine_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Result<ed25519_dalek::SigningKey> {
     use kotton_common::crypto::kdf_labels;
     let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     secrets
@@ -221,14 +221,14 @@ pub fn make_device_signing_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Re
 ///
 /// A key is made only when the store answered that it holds none. One it could
 /// not read, or one that does not decode, stops the start
-/// ([`stored_device_signing_key`]); neither is replaced, the first by reading
+/// ([`stored_machine_key`]); neither is replaced, the first by reading
 /// `get_secret(..).ok()` nor the second with a warning.
-fn load_or_create_device_signing_key(
+fn load_or_create_machine_key(
     secrets: &(dyn SecretsStore + Send + Sync),
 ) -> Result<ed25519_dalek::SigningKey> {
-    match stored_device_signing_key(secrets)? {
+    match stored_machine_key(secrets)? {
         Some(key) => Ok(key),
-        None => make_device_signing_key(secrets),
+        None => make_machine_key(secrets),
     }
 }
 
@@ -299,7 +299,7 @@ impl DeviceRuntime {
         // is the stable, device-level identity that authenticates operational
         // peer connections — stable across restarts, unlike a per-process
         // ephemeral key.
-        let device_signing_key = load_or_create_device_signing_key(secrets.as_ref())?;
+        let machine_key = load_or_create_machine_key(secrets.as_ref())?;
 
         // Seed reachability from the boot config before `config` is moved. A
         // runtime `relay set` moves it on from there without a restart.
@@ -307,11 +307,11 @@ impl DeviceRuntime {
         // under today, with a live set and an admission of its own.
         let reachability = Arc::new(Reachability::new(config.nat.clone()));
         reachability
-            .stand(device_signing_key.clone())
+            .stand(machine_key.clone())
             .map_err(|e| anyhow::anyhow!("the device's standing: {e}"))?;
 
         let introductions = Arc::new(network::introduction::Introductions::new(
-            device_signing_key.clone(),
+            machine_key.clone(),
         ));
 
         let runtime = Self {
@@ -321,7 +321,7 @@ impl DeviceRuntime {
             contacts_changed: Arc::new(tokio::sync::Notify::new()),
             reach_changed: Arc::new(tokio::sync::Notify::new()),
             device_fingerprint: device_identity.fingerprint,
-            device_signing_key,
+            machine_key,
             transports: Arc::new(RwLock::new(Vec::new())),
             discoveries: Arc::new(RwLock::new(Vec::new())),
             active_connections: Arc::new(Mutex::new(HashMap::new())),
@@ -432,7 +432,7 @@ impl DeviceRuntime {
     /// dialler that reads every node as one the person has no row for.
     pub fn dialer(&self) -> kotton_peer::dialer::Dialer {
         let dialer = kotton_peer::dialer::Dialer::new(
-            self.device_signing_key.clone(),
+            self.machine_key.clone(),
             Arc::clone(&self.reachability),
             Arc::clone(&self.event_bus),
         );
@@ -460,8 +460,8 @@ impl DeviceRuntime {
     // outside it — and it narrows what they can reach: a caller asks for the
     // mount locks, not for the machine.
     /// The device's operational Ed25519 signing key.
-    pub fn device_signing_key(&self) -> &ed25519_dalek::SigningKey {
-        &self.device_signing_key
+    pub fn machine_key(&self) -> &ed25519_dalek::SigningKey {
+        &self.machine_key
     }
 
     /// Poked when a user's contact set changes, so whoever keeps the contact
@@ -570,8 +570,8 @@ impl DeviceRuntime {
     ///
     /// This is the public key the remote peer must store in `PairedNode.public_key`
     /// so that it admits this device at the handshake.
-    pub fn device_signing_pubkey_bytes(&self) -> [u8; 32] {
-        self.device_signing_key.verifying_key().to_bytes()
+    pub fn machine_key_bytes(&self) -> [u8; 32] {
+        self.machine_key.verifying_key().to_bytes()
     }
 
     /// The routing fingerprint from `device/identity.json`, as a DID — **the
@@ -581,7 +581,7 @@ impl DeviceRuntime {
     /// `remote_add`, in the sense that matters: the key behind it was generated
     /// once and its private half discarded, so the DID names a key nobody can present, and a peer that
     /// records it cannot check it against anything. What *is* checked is the
-    /// operational key, and the DID of that key is [`Self::operational_did`].
+    /// operational key, and the DID of that key is [`Self::machine_did`].
     /// This one survives because `resolve_user_keys` derives a label from it;
     /// changing it re-keys every existing install. A node identity that is two
     /// keys is a debt, named here.
@@ -593,15 +593,15 @@ impl DeviceRuntime {
     /// signing key, the same string a peer derives from the key this node
     /// proves in the handshake. This is what `GetNodeIdentity` answers, what
     /// the pairing ceremony records, and what a person writes down.
-    pub fn operational_did(&self) -> String {
-        kotton_crypto::DidKeyMethod::from_public_key(&self.operational_key()).to_string()
+    pub fn machine_did(&self) -> String {
+        kotton_crypto::DidKeyMethod::from_public_key(&self.machine_public_key()).to_string()
     }
 
     /// The key this node presents, as the Ed25519 rule's type: what
-    /// [`Self::operational_did`] names, and what a reader that finds this
+    /// [`Self::machine_did`] names, and what a reader that finds this
     /// device among the person's compares by its bytes.
-    pub fn operational_key(&self) -> kotton_crypto::ed25519::VerifyingKey {
-        kotton_crypto::ed25519::verifying_key(&self.device_signing_key)
+    pub fn machine_public_key(&self) -> kotton_crypto::ed25519::VerifyingKey {
+        kotton_crypto::ed25519::verifying_key(&self.machine_key)
     }
 
     /// Check if runtime is started
@@ -798,7 +798,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let key1 = rt1.device_signing_pubkey_bytes();
+        let key1 = rt1.machine_key_bytes();
 
         let temp2 = tempfile::tempdir().unwrap();
         let rt2 = DeviceRuntime::new_with_secrets(
@@ -810,7 +810,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             key1,
-            rt2.device_signing_pubkey_bytes(),
+            rt2.machine_key_bytes(),
             "operational key persists across restarts (loaded from the keychain)"
         );
 
@@ -825,14 +825,14 @@ mod tests {
         .unwrap();
         assert_ne!(
             key1,
-            rt3.device_signing_pubkey_bytes(),
+            rt3.machine_key_bytes(),
             "a distinct device (separate keychain) has a distinct operational key"
         );
     }
 
     /// Stands in for the Linux kernel keyring refusing `add_key` — the shape
     /// a container's default seccomp profile produces.
-    /// `set_secret` is the only call `load_or_create_device_signing_key`
+    /// `set_secret` is the only call `load_or_create_machine_key`
     /// reaches on a fresh install, so it is the only one that needs to refuse.
     struct RefusingKeyring;
 

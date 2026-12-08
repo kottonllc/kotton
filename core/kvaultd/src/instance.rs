@@ -126,7 +126,7 @@ pub async fn refuse_unless_operated(state_dir: &Path) -> io::Result<()> {
 /// differs (unlock the keychain, not change the settings), and the key may well
 /// be there.
 pub fn refuse_unless_keyed(state_dir: &Path, secrets: &(dyn SecretsStore + Send + Sync)) -> io::Result<()> {
-    match kotton_device::runtime::stored_device_signing_key(secrets) {
+    match kotton_device::runtime::stored_machine_key(secrets) {
         Ok(Some(_)) => Ok(()),
         Err(e) => Err(io::Error::other(format!(
             "the vault at {} could not read its key from the secrets provider it was started with, so it \
@@ -446,7 +446,7 @@ async fn create_with(
             ));
         }
         // 4. Adopted: its own key, from its own provider, or nothing at all.
-        kotton_device::runtime::stored_device_signing_key(secrets)
+        kotton_device::runtime::stored_machine_key(secrets)
             .map_err(|e| unreadable_key(state_dir, e))?
             .ok_or_else(|| {
             io::Error::new(
@@ -463,9 +463,9 @@ async fn create_with(
         // 6. A new vault's own key — one the provider already keeps is kept, and
         // one is made only when the provider answered that it holds none: a
         // provider it could not read may hold one, and is refused.
-        match kotton_device::runtime::stored_device_signing_key(secrets).map_err(|e| unreadable_key(state_dir, e))? {
+        match kotton_device::runtime::stored_machine_key(secrets).map_err(|e| unreadable_key(state_dir, e))? {
             Some(key) => key,
-            None => kotton_device::runtime::make_device_signing_key(secrets).map_err(|e| io::Error::other(e.to_string()))?,
+            None => kotton_device::runtime::make_machine_key(secrets).map_err(|e| io::Error::other(e.to_string()))?,
         }
     };
     // 5 and 7. The state, and the operator as its first row.
@@ -554,7 +554,7 @@ pub(crate) mod tests {
         let secrets = MemorySecrets::new();
         let (_, operator) = a_key();
         let line = create(base.path(), &secrets, &operator, "vault.example:7710".into()).await.unwrap();
-        let key = kotton_device::runtime::stored_device_signing_key(&secrets).unwrap().expect("its own key is made");
+        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().expect("its own key is made");
         assert_eq!(
             line,
             InstanceLine::new(OperatedService::Vault, "vault.example:7710", key.verifying_key().to_bytes()).unwrap()
@@ -582,7 +582,7 @@ pub(crate) mod tests {
         assert_eq!(mode_of(base.path()), 0o700, "the directory's mode is as it was");
         assert!(e.to_string().contains("kvaultd operator enrol"), "{e}");
         assert_eq!(operators(base.path()).await, [unhex(&first)], "the operator set is as it was");
-        let key = kotton_device::runtime::stored_device_signing_key(&secrets).unwrap().unwrap();
+        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().unwrap();
         assert_eq!(line.key, key.verifying_key().to_bytes(), "the key is as it was");
     }
 
@@ -626,7 +626,7 @@ pub(crate) mod tests {
         let e = create(base.path(), &elsewhere, &a_key().1, String::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         assert!(e.to_string().contains("never makes a new key"), "{e}");
-        assert!(kotton_device::runtime::stored_device_signing_key(&elsewhere).unwrap().is_none(), "a key was minted");
+        assert!(kotton_device::runtime::stored_machine_key(&elsewhere).unwrap().is_none(), "a key was minted");
         assert!(operators(base.path()).await.is_empty(), "the refusal recorded an operator");
     }
 
@@ -817,7 +817,7 @@ pub(crate) mod tests {
             .err()
             .expect("a vault started with a provider holding no key for it");
         assert!(e.to_string().contains("KOTTON_SECRETS") && e.to_string().contains("never makes a new key"), "{e}");
-        assert!(kotton_device::runtime::stored_device_signing_key(elsewhere.as_ref()).unwrap().is_none(), "a key was minted");
+        assert!(kotton_device::runtime::stored_machine_key(elsewhere.as_ref()).unwrap().is_none(), "a key was minted");
     }
 
     /// The permission bits of `path`'s own entry, a symlink's not followed.
@@ -909,7 +909,7 @@ pub(crate) mod tests {
         assert_eq!(mode_of(base.path()), 0o750, "the directory's mode is as it was");
         assert_eq!(snapshot(base.path()), before, "the refusal wrote into the state");
         assert_eq!(operators(base.path()).await, [unhex(&first)], "the operator set is as it was");
-        let key = kotton_device::runtime::stored_device_signing_key(&secrets).unwrap().unwrap();
+        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().unwrap();
         assert_eq!(line.key, key.verifying_key().to_bytes(), "the key is as it was");
     }
 

@@ -82,7 +82,7 @@ async fn a_pass_s_own_claim_wakes_no_pass() {
     let daemon = alice_and_bob(dir.path()).await;
     let ctx = daemon.agent_context();
     let _ = next(&ctx.sync_engine);
-    let me = ctx.runtime.operational_did();
+    let me = ctx.runtime.machine_did();
     let store = kotton_sync::engine::records_for_a_pass(&*ctx.sync_resources, "alice").expect("alice's records");
     let wrote = kotton_device::users::pins::claim(&ctx.runtime.schema_registry, &store, &[], &me)
         .await

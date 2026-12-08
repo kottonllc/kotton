@@ -90,7 +90,7 @@ impl OtherDevices {
     /// Read from the person's members — the set every device of theirs holds —
     /// and what each of those devices last told this one.
     pub fn of(runtime: &DeviceRuntime, user_id: &str, members: &[Member]) -> Self {
-        let this = runtime.device_signing_pubkey_bytes();
+        let this = runtime.machine_key_bytes();
         let keys = runtime.reachability().relay_keys();
         let mut others = Self::default();
         for m in members.iter().filter(|m| {
@@ -207,7 +207,7 @@ fn device_keys(runtime: &DeviceRuntime, members: &[Member]) -> Vec<String> {
         .iter()
         .filter(|m| m.role == Role::OwnDevice)
         .map(|m| hex::encode(m.public_key))
-        .chain(std::iter::once(hex::encode(runtime.device_signing_pubkey_bytes())))
+        .chain(std::iter::once(hex::encode(runtime.machine_key_bytes())))
         .collect();
     keys.sort();
     keys.dedup();
@@ -606,7 +606,7 @@ mod tests {
     /// The own-device member for `device`, named by its key's derivation, as
     /// every writer of an own-device member names it.
     fn member(device: &DeviceRuntime, name: &str, posture: Option<Posture>) -> Member {
-        let public_key = device.device_signing_pubkey_bytes();
+        let public_key = device.machine_key_bytes();
         Member {
             did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&public_key).unwrap().to_string(),
             public_key,
@@ -723,7 +723,7 @@ mod tests {
         let desktop_node = kotton_wire::peer::PairedNode {
             id: "desktop".into(),
             device_did: kotton_wire::did::Did::new("key", "desktop"),
-            public_key: desktop.device_signing_pubkey_bytes(),
+            public_key: desktop.machine_key_bytes(),
             paired_at: 0,
             addresses: vec![],
             relay_url: Some(third.clone()),

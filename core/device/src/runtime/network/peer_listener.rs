@@ -59,12 +59,12 @@ impl DeviceRuntime {
     /// connection admitted under it, wherever it was admitted: the peer listener, a
     /// reservation and a link a carrier hands in.
     pub fn serve_standing(&self, handler: PeerHandler) {
-        self.reachability.serve_standing(&self.device_signing_key.verifying_key().to_bytes(), handler);
+        self.reachability.serve_standing(&self.machine_key.verifying_key().to_bytes(), handler);
     }
 
     /// Whether the device's standing has been given a handler ([`serve_standing`](Self::serve_standing)).
     pub fn standing_is_served(&self) -> bool {
-        self.reachability.is_served(&self.device_signing_key.verifying_key().to_bytes())
+        self.reachability.is_served(&self.machine_key.verifying_key().to_bytes())
     }
 
     /// Where this device's peer listener bound, once it has — the address a
@@ -106,7 +106,7 @@ impl DeviceRuntime {
     /// from its start and nothing withdraws it; were it ever not to stand, this is a set of its
     /// own, shared with no standing, which admits nobody.
     pub fn node_set(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
-        self.reachability.set_of(&self.device_signing_key.verifying_key().to_bytes()).unwrap_or_default()
+        self.reachability.set_of(&self.machine_key.verifying_key().to_bytes()).unwrap_or_default()
     }
 
     /// The live admission of the node's own standing: identity tips, committed recovery
@@ -115,7 +115,7 @@ impl DeviceRuntime {
     /// shares. As [`node_set`](Self::node_set), an admission of its own were the node ever not
     /// to stand.
     pub fn node_admission(&self) -> kotton_net::transport::Admission {
-        self.reachability.admission_of(&self.device_signing_key.verifying_key().to_bytes()).unwrap_or_default()
+        self.reachability.admission_of(&self.machine_key.verifying_key().to_bytes()).unwrap_or_default()
     }
 
     /// Live-apply a reachability config change (e.g. a runtime `relay set`) — no

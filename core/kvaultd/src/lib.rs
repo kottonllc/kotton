@@ -255,7 +255,7 @@ impl Vault {
         let config = self.peer.runtime.config();
         instance::line(
             instance::hint(config.public_ip, config.peer_listen_port),
-            self.peer.runtime.device_signing_pubkey_bytes(),
+            self.peer.runtime.machine_key_bytes(),
         )
     }
 
