@@ -85,7 +85,7 @@ mod tests {
     /// routing fingerprint is a different key — one whose private half was
     /// never kept — and it stays what it is: a label scope.
     #[tokio::test]
-    async fn the_operational_did_is_the_did_of_the_key_the_node_presents() {
+    async fn the_machine_did_is_the_did_of_the_key_the_node_presents() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = DeviceRuntime::new_with_secrets(
             temp.path().to_path_buf(),
@@ -95,13 +95,13 @@ mod tests {
         .await
         .unwrap();
 
-        let did = kotton_wire::did::Did::parse(&runtime.operational_did()).expect("a DID");
+        let did = kotton_wire::did::Did::parse(&runtime.machine_did()).expect("a DID");
         assert_eq!(
             *kotton_crypto::DidKeyMethod::to_public_key(&did).expect("did:key").as_bytes(),
-            runtime.device_signing_pubkey_bytes()
+            runtime.machine_key_bytes()
         );
         assert_ne!(
-            runtime.operational_did(),
+            runtime.machine_did(),
             runtime.device_did(),
             "the fingerprint names a key nobody holds; it is not the node's identity"
         );

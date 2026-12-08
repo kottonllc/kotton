@@ -1491,8 +1491,8 @@ async fn answer_request(
             // One key, two spellings: the DID is derived from the same public
             // key the `signing_pubkey_hex` beside it carries, so `peer identity`
             // here and `peer list` on the device that paired this node agree.
-            let device_did = runtime.operational_did();
-            let pubkey_bytes = runtime.device_signing_pubkey_bytes();
+            let device_did = runtime.machine_did();
+            let pubkey_bytes = runtime.machine_key_bytes();
             let signing_pubkey_hex = hex::encode(pubkey_bytes);
             Ok(UserResponse::NodeIdentity {
                 device_did,
@@ -1561,7 +1561,7 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let me = runtime.operational_key();
+            let me = runtime.machine_public_key();
             match kotton_device::users::pins::set(&runtime.schema_registry, &records, &store, db, &user_id, &me, &scope, value).await? {
                 Ok(pins) => {
                     if value == Some(kotton_wire::ipc::PinValue::Whole) {
@@ -1578,7 +1578,7 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.operational_key()).await?;
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.machine_public_key()).await?;
             Ok(UserResponse::Pins { pins: read.readout(db, &user_id).await? })
         }
         UserRequest::Status { user_id } => {
@@ -1586,7 +1586,7 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.operational_key()).await?;
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.machine_public_key()).await?;
             let mut status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
             // How many outbox entries this device could not read, counted as
             // the outbox is listed now; not said when it cannot be listed, and

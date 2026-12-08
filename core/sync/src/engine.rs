@@ -1435,7 +1435,7 @@ async fn keep_for(
     if mount != "local" {
         return None;
     }
-    let me = runtime.operational_did();
+    let me = runtime.machine_did();
     let Some(machine_db) = resources.machine_db() else {
         tracing::warn!(user_id, "sync: this device's database is not open, so its pin settings do not read; this pass keeps everything");
         return None;

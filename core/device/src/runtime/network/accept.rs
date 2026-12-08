@@ -90,7 +90,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let key = rt.device_signing_key().verifying_key().to_bytes();
+        let key = rt.machine_key().verifying_key().to_bytes();
         assert_eq!(rt.reachability.standing_keys(), vec![key]);
         let set = rt.reachability.set_of(&key).expect("the device's standing");
         assert!(Arc::ptr_eq(&set, &rt.node_set()), "the node's set is its standing's");
@@ -128,7 +128,7 @@ mod tests {
                 serde_json::Value::String,
             )
         };
-        let device = rt.device_signing_key().clone();
+        let device = rt.machine_key().clone();
         let other = ed25519_dalek::SigningKey::from_bytes(&[120; 32]);
         let dialer = ed25519_dalek::SigningKey::from_bytes(&[121; 32]);
         rt.reachability.stand(other.clone()).unwrap();

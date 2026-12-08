@@ -532,7 +532,7 @@ type Names = Arc<Vec<([u8; 32], String)>>;
 
 /// The person's devices as `store` lists them, this one among them.
 async fn device_names(runtime: &DeviceRuntime, store: &UserStore) -> Names {
-    Arc::new(pins::devices(store, &runtime.operational_key()).await)
+    Arc::new(pins::devices(store, &runtime.machine_public_key()).await)
 }
 
 /// The device whose key `did` names, under this device's name for it: `this
@@ -786,7 +786,7 @@ fn describe(drive: &Drive, sizes: &HashMap<([u8; 32], String), u64>, pins: &pins
 /// What a drive's descriptors need of the whole-keeper claims, read once per
 /// verb.
 async fn pins_now(runtime: &DeviceRuntime, records: &SqliteRecordStore, store: &UserStore, db: &SqlitePool, user_id: &str) -> io::Result<pins::Read> {
-    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, &runtime.operational_key()).await
+    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, &runtime.machine_public_key()).await
 }
 
 /// The name of the lock a drive is held under on this device while a verb

@@ -352,7 +352,7 @@ async fn prove_and_rotate(
 
     // 4. Rotate onto this device's key. From here the identity signs with the same
     // key the device presents to every peer.
-    let device_sk = runtime.device_signing_key().clone();
+    let device_sk = runtime.machine_key().clone();
     let rotation =
         rotate_identity_to_key(base, runtime.secrets(), user_id, recovery_key, &device_sk)
             .await?;
@@ -638,7 +638,7 @@ mod tests {
 
         assert!(done.sealed_copy_removed, "the replacement is reported");
         assert!(!staged.exists(), "the staged copy is gone");
-        let device_key = rt.device_signing_key().verifying_key().to_bytes();
+        let device_key = rt.machine_key().verifying_key().to_bytes();
         assert_eq!(done.new_key_hex, hex::encode(device_key), "the identity signs with this device's key");
         let opened = open_vault_under(&rt, "alice", NEW_PASSPHRASE).expect("the copy opens under the new passphrase");
         assert_eq!(

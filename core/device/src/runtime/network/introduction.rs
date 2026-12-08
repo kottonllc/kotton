@@ -384,7 +384,7 @@ mod tests {
 
         let (conn, _) = dial_introduced(
             &device_key(),
-            rt.device_signing_key().verifying_key().to_bytes(),
+            rt.machine_key().verifying_key().to_bytes(),
             socket,
             IntroducedPeer { addr: at, token: expect.token },
             Duration::from_secs(5),
