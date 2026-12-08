@@ -12,6 +12,10 @@ kotton-wire = { path = "../wire" }
 kotton-sys = { path = "../sys" }
 # PlatformBinding: sealing a PIN vault to hardware where the machine offers it.
 kotton-secret = { path = "../secret" }
+# A person's device key: made, stored and read here, and nowhere else outside its crate.
+kotton-device-key = { path = "../devicekey" }
+# The device key's hex on its way in and out of the store is zeroed when dropped.
+zeroize = "1"
 
 anyhow = "1.0"
 ed25519-dalek = { workspace = true }

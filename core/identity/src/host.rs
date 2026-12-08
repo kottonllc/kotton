@@ -79,6 +79,12 @@ pub trait ProvisioningHost: Send + Sync {
     /// copy be purged from platform storage afterwards.
     fn adopt_root(&self, label: &str) -> Result<bool>;
 
+    /// A root memory custody holds, with the time custody stops holding it, in
+    /// one read: `None` where custody does not hold it, or holds it no longer.
+    /// Never read from the platform's store, whatever that store holds — the
+    /// read a person's device key takes where they have a sealed copy here.
+    fn held(&self, label: &str) -> Option<(String, i64)>;
+
     // ── The hardware binding ─────────────────────────────────────────────
     //
     // Which hardware this machine binds a vault to is the machine's fact, and

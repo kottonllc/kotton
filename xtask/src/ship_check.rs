@@ -83,6 +83,7 @@ pub(crate) const SYSTEM_CRATES: &[&str] = &[
     "kotton-handshake",
     "kotton-proc",
     "kotton-context",
+    "kotton-device-key",
     "kotton-wire",
     "kotton-schemas",
     "kotton-crypto",

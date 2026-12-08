@@ -360,6 +360,7 @@ async fn prove_and_rotate(
         master_secret: data.master_secret,
         identity_key: device_sk.to_bytes(),
         cek: data.cek,
+        device_key: None,
     };
     store_operational_roots(runtime.secrets(), user_id, &roots);
     // Re-seal the copy this device keeps: the same two data roots, and — if the
