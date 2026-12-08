@@ -25,8 +25,8 @@ impl DeviceRuntime {
     /// `port` is the UDP port to bind on. The address comes from [`kotton_peer::scope`]: all
     /// interfaces normally, loopback when the run declared itself same-machine.
     ///
-    /// Who is admitted comes from [`paired_keys`](Self::paired_keys), which the
-    /// daemon seeds and keeps current, and the node's admission.
+    /// Who is admitted comes from [`node_set`](Self::node_set), which the
+    /// daemon seeds and keeps current, and [`node_admission`](Self::node_admission).
     pub async fn start_peer_listener(self: &Arc<Self>, port: u16) -> Result<()> {
         let listener = self.reachability.bind_peer_listener(port).await?;
 
@@ -64,7 +64,7 @@ impl DeviceRuntime {
 
     /// Whether the device's standing has been given a handler ([`serve_standing`](Self::serve_standing)).
     pub fn standing_is_served(&self) -> bool {
-        self.reachability.handler_for(&self.device_signing_key.verifying_key().to_bytes()).is_some()
+        self.reachability.is_served(&self.device_signing_key.verifying_key().to_bytes())
     }
 
     /// Where this device's peer listener bound, once it has — the address a
@@ -97,14 +97,25 @@ impl DeviceRuntime {
         })
     }
 
-    /// The live allowlist of paired device keys, for the daemon to seed from its
-    /// records and keep current as devices are paired and revoked.
+    /// The live set of the node's own standing, under its operational key: the paired device
+    /// keys, for the daemon to seed from its records and keep current as devices are paired and
+    /// revoked.
     ///
-    /// The same set the peer listener's door and each reservation's door admit
-    /// from — see
-    /// [`Reachability::paired_keys`](kotton_peer::Reachability::paired_keys).
-    pub fn paired_keys(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
-        self.reachability.paired_keys()
+    /// The same set the peer listener's door and each reservation's door admit from under that
+    /// standing ([`Reachability::set_of`](kotton_peer::Reachability::set_of)). The node stands
+    /// from its start and nothing withdraws it; were it ever not to stand, this is a set of its
+    /// own, shared with no standing, which admits nobody.
+    pub fn node_set(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
+        self.reachability.set_of(&self.device_signing_key.verifying_key().to_bytes()).unwrap_or_default()
+    }
+
+    /// The live admission of the node's own standing: identity tips, committed recovery
+    /// authorities, and handshake verdicts awaiting persistence
+    /// ([`Reachability::admission_of`](kotton_peer::Reachability::admission_of)). Cloning
+    /// shares. As [`node_set`](Self::node_set), an admission of its own were the node ever not
+    /// to stand.
+    pub fn node_admission(&self) -> kotton_net::transport::Admission {
+        self.reachability.admission_of(&self.device_signing_key.verifying_key().to_bytes()).unwrap_or_default()
     }
 
     /// Live-apply a reachability config change (e.g. a runtime `relay set`) — no

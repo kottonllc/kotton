@@ -263,7 +263,7 @@ pub async fn finalize_joined_node(
     // root — the tip it will verify against, and the recovery authorities a
     // phrase-only device can claim. Learned here, at the moment the
     // chain arrives, so the listener that is already up sees it without a restart.
-    runtime.admission().learn_chain(&joined.kel);
+    runtime.node_admission().learn_chain(&joined.kel);
     if let Some(bundle) = joined.recovery_bundle.as_deref() {
         kotton_identity::provisioning::write_recovery_bundle_raw(
             runtime.base_dir(),

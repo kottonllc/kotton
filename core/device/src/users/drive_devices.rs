@@ -279,7 +279,7 @@ pub async fn revoke(
     }
     // What was resolved is what is revoked: the row the drives were just told
     // of, or the members the set's own listing returned.
-    let revoked = revoke_named(member_store, db, &user_id, &named, &runtime.paired_keys()).await?;
+    let revoked = revoke_named(member_store, db, &user_id, &named, &runtime.node_set()).await?;
     // A row's revoke that leaves another row of the person's under its key
     // answers with an error that names it (kottonllc/kotton#597, 34A). Where a
     // drive was missed too, one answer says both, and says what revoking that

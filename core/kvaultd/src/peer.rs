@@ -182,7 +182,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
     let standing = match peer_standing(
         &ctx.runtime,
         &ctx.db,
-        &ctx.runtime.paired_keys(),
+        &ctx.runtime.node_set(),
         from,
         pool.as_deref(),
     )
@@ -453,7 +453,7 @@ async fn handle_claim(ctx: &PeerContext, from: &Peer, request: VaultPeerRequest)
     };
     // Standing is decided under this, as for every peer (`PeerContext::tenancy`).
     let _steady = ctx.tenancy.read().await;
-    let standing = match peer_standing(&ctx.runtime, &ctx.db, &ctx.runtime.paired_keys(), from, pool.as_deref()).await {
+    let standing = match peer_standing(&ctx.runtime, &ctx.db, &ctx.runtime.node_set(), from, pool.as_deref()).await {
         Ok(s) => s,
         Err(e) => {
             return UserResponse::Error {

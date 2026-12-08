@@ -464,14 +464,6 @@ impl DeviceRuntime {
         &self.device_signing_key
     }
 
-    /// How this device is reached by the other devices its user owns.
-    /// The live admission state the peer listener verifies against — identity
-    /// tips, committed recovery authorities, and handshake verdicts awaiting
-    /// persistence. Shared with the listener; cloning shares.
-    pub fn admission(&self) -> kotton_net::transport::Admission {
-        self.reachability.admission()
-    }
-
     /// Poked when a user's contact set changes, so whoever keeps the contact
     /// mailboxes rebuilds them from membership rather than polling
     /// it. The ceremony that admits a contact is here; the registry it feeds is

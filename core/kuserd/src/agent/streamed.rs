@@ -1329,4 +1329,19 @@ mod tests {
         };
         assert_eq!(message, super::super::NO_RELAY_FOR_AN_INVITE);
     }
+
+    /// **A daemon holds people, so its peer door is padded**: the door its peer listener and a
+    /// carrier's link are answered at hands the responder a door's bound in statics with the
+    /// daemon's one standing in it, so a first frame there costs that many trials.
+    #[tokio::test]
+    async fn a_daemons_peer_door_costs_a_doors_bound_in_trials() {
+        let dir = a_dir();
+        let daemon = a_daemon(dir.path()).await;
+        let door = (daemon.runtime.reachability().doors())();
+        assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
+        daemon.runtime.serve_standing(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+        let door = (daemon.runtime.reachability().doors())();
+        assert_eq!(door.keys().len(), 1, "the daemon's one standing, served");
+        assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
+    }
 }

@@ -608,3 +608,41 @@ async fn a_listener_asks_for_its_door_at_each_connection() {
     let answered = accepting.await.unwrap();
     assert_eq!(answered, vec![first.verifying_key().to_bytes(), second.verifying_key().to_bytes()]);
 }
+
+/// **A connection given no place asks the source of doors for nothing.** With every opening
+/// place held by a validated connection that has not sent its first frame, the door was asked
+/// once for each of them, and one more dial, given no place, asks for none.
+#[tokio::test]
+async fn a_connection_given_no_place_asks_for_no_door() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let door = Arc::new(Door::one(&key(83), Arc::new(HeldKeys::only(held(&[])))));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let doors: connection::Doors = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Arc::clone(&door)
+        })
+    };
+    let listener = QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), doors).unwrap();
+    let addr = listener.local_addr();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..MAX_LISTENER_OPENING {
+        let conn = endpoint
+            .connect_with(beneath::dial_config(None).unwrap(), addr, UNSENT_NAME)
+            .unwrap()
+            .await
+            .expect("a place is free");
+        held.push(conn);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while asked.load(Ordering::SeqCst) < MAX_LISTENER_OPENING && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), MAX_LISTENER_OPENING, "asked once for each connection given a place");
+    let past = sent_back_within(addr, Duration::from_secs(1)).await;
+    assert!(past.is_empty(), "a connection past the bound was sent {} packets", past.len());
+    assert_eq!(asked.load(Ordering::SeqCst), MAX_LISTENER_OPENING, "a connection given no place asked for a door");
+    drop(held);
+}

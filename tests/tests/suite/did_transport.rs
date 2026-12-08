@@ -175,11 +175,13 @@ fn plain(listener: QuicDoorListener) -> Opens {
     })
 }
 
-/// The peer listener as a device binds it ([`kotton_peer::Reachability::bind_peer_listener`]):
-/// at the door built from the device's standings, under `door_key`, admitting `admitted` from
+/// The peer listener as a device that holds people binds it
+/// ([`kotton_peer::Reachability::bind_peer_listener`]): at the door kept from the device's
+/// standings, padded to a door's bound in trials, under `door_key`, admitting `admitted` from
 /// its live set.
 async fn a_devices_peer_listener(door_key: &SigningKey, admitted: &SigningKey) -> Opens {
     let reachability = kotton_peer::Reachability::new(Default::default());
+    reachability.holds_people();
     reachability.stand(door_key.clone()).expect("the door's standing");
     // A door holds a standing once it is served. Nothing is asked of this door's handler: every
     // case here is answered or refused at the handshake.
@@ -188,7 +190,8 @@ async fn a_devices_peer_listener(door_key: &SigningKey, admitted: &SigningKey) -
         kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()),
     );
     reachability
-        .paired_keys()
+        .set_of(&door_key.verifying_key().to_bytes())
+        .expect("the door's standing")
         .write()
         .unwrap()
         .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
