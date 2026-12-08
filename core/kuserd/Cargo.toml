@@ -103,6 +103,9 @@ kotton-secret = { path = "../secret", features = ["test-utils"] }
 # speaks to a relay with, and the relay's half of its channel.
 tokio-tungstenite = "0.21"
 kotton-handshake = { path = "../handshake" }
+# A person stood under a key the test never names
+# (`DeviceRuntime::person_stands_under_a_new_key`), for the custody window's cases.
+kotton-device = { path = "../device", features = ["test-support"] }
 
 [lints]
 workspace = true

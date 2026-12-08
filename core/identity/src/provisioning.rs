@@ -419,12 +419,30 @@ pub fn load_operational_roots(rt: &dyn ProvisioningHost, user_id: &str) -> Resul
 
 // ── A person's device key ─────────────────────────────────────────────────────
 //
-// One person's Ed25519 key on this device, a root under
-// `kdf_labels::device_key`. Where the person has a sealed copy here (their
+// One person's Ed25519 key on this device, a root under the label
+// [`device_key_label`] makes. Where the person has a sealed copy here (their
 // `VAULT_FILE` exists) it is the copy's fourth entry, adopted into memory
 // custody with the other roots and read from there alone, with the time custody
 // stops holding it. Where they have none, it is kept in the platform's store and
 // is readable until the person is removed. It is in no recovery copy.
+
+/// The entry name of `user_id`'s device key on this device (lowercase-hex 32-byte Ed25519
+/// seed): the key that person's standing on this device answers and dials under, and no other
+/// person's.
+///
+/// A root, owned by that person in custody ([`kdf_labels::is_operational_root`],
+/// [`kdf_labels::root_owner`] by its first segment): where they have a sealed copy on the
+/// device it is a fourth entry of that copy and is read from memory custody alone; where they
+/// have none it is kept in the platform's store. It is in no recovery copy, and it is deleted
+/// with the person's other secrets. Not the machine's own key
+/// ([`kdf_labels::device_operational_key`]), whose first segment differs.
+///
+/// Made here and in no other crate, and not public: the label stays with the key, so the
+/// three crates that may name the key are the only ones that can name its label to a store or
+/// to custody, and a person's device key is read through [`read_device_key`] alone.
+fn device_key_label(user_id: &str) -> String {
+    format!("kotton:device_key:{user_id}")
+}
 
 /// A new device key for a person, from the system's randomness. Nothing else of
 /// the person's is used to make it, so it is none of their other roots.
@@ -453,7 +471,7 @@ pub fn store_device_key(
 ) -> Result<()> {
     let hex_key = zeroize::Zeroizing::new(hex::encode(key.signing_key().to_bytes()));
     secrets
-        .set_secret(&kdf_labels::device_key(user_id), &hex_key)
+        .set_secret(&device_key_label(user_id), &hex_key)
         .map_err(|e| anyhow!("could not store the device key for '{user_id}': {e}"))
 }
 
@@ -470,7 +488,7 @@ pub fn store_device_key(
 /// Bytes that are not a 32-byte key, and a store that cannot answer, are
 /// errors, never "no key".
 pub fn read_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<Held>> {
-    let label = kdf_labels::device_key(user_id);
+    let label = device_key_label(user_id);
     let (text, ends) = if let Some((text, until)) = rt.held(&label) {
         (zeroize::Zeroizing::new(text), Ends::Until(until))
     } else if pin_is_set(&rt.base_dir().join("users").join(user_id)) {
@@ -505,7 +523,7 @@ pub fn delete_all_user_secrets(secrets: &dyn kotton_sys::secret::SecretsStore, u
         kdf_labels::identity_signing_key(user_id),
         kdf_labels::master_secret_keychain_key(user_id),
         kdf_labels::operational_cek(user_id),
-        kdf_labels::device_key(user_id),
+        device_key_label(user_id),
         kdf_labels::operational_cek_epoch(user_id),
         kdf_labels::frost_share(user_id),
         kdf_labels::frost_pubkey_package(user_id),
@@ -1067,11 +1085,22 @@ pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
 /// not held ([`read_device_key`] answers `None`), a rewrite without it is
 /// refused by the rule [`write_sealed`] holds, and the next unlock adopts it
 /// again.
+///
+/// **Its host is told when it is done**, whichever way it ended: held, not
+/// held, or nothing to adopt ([`ProvisioningHost::device_key_moved`]). A host
+/// that stands the person reads their key again then, so a standing does not
+/// outlive what custody holds, at every call that adopts.
 fn adopt_device_key_from_copy(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots) {
+    adopt_device_key(rt, user_id, roots);
+    rt.device_key_moved(user_id);
+}
+
+/// [`adopt_device_key_from_copy`]'s work, before its host is told.
+fn adopt_device_key(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots) {
     let Some(sealed) = &roots.device_key else {
         return;
     };
-    let label = kdf_labels::device_key(user_id);
+    let label = device_key_label(user_id);
     let hex_key = zeroize::Zeroizing::new(hex::encode(sealed));
     let why = match rt.secrets().set_secret(&label, &hex_key) {
         // The store's error text can name the label or a path, so the line
@@ -1198,7 +1227,7 @@ pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &s
         (kdf_labels::operational_cek(user_id), roots.cek),
     ];
     if let Some(device_key) = roots.device_key {
-        labelled.push((kdf_labels::device_key(user_id), device_key));
+        labelled.push((device_key_label(user_id), device_key));
     }
 
     let mut to_write: Vec<&(String, [u8; 32])> = Vec::new();
@@ -1625,6 +1654,7 @@ mod credential_ladder_tests {
         fn held(&self, _: &str) -> Option<(String, i64)> {
             None
         }
+        fn device_key_moved(&self, _: &str) {}
         fn binding_from_stored(&self, stored: Vec<u8>) -> Box<dyn DeviceBinding> {
             Box::new(CounterView(self.counter(&stored)))
         }
@@ -1836,7 +1866,7 @@ mod device_key_tests {
             self.inner.get_secret(key)
         }
         fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-            if key == kdf_labels::device_key(USER) && self.refuse_device_key_writes.load(Ordering::SeqCst) {
+            if key == device_key_label(USER) && self.refuse_device_key_writes.load(Ordering::SeqCst) {
                 return Err(SecretsError::Storage("the keychain refused the write".into()));
             }
             self.inner.set_secret(key, value)
@@ -1862,7 +1892,7 @@ mod device_key_tests {
             self.custody.get_secret(key)
         }
         fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-            if key == kdf_labels::device_key(USER) {
+            if key == device_key_label(USER) {
                 if self.refuse_device_key_writes.load(Ordering::SeqCst) {
                     return Err(SecretsError::Storage("the store refused the write".into()));
                 }
@@ -1883,6 +1913,8 @@ mod device_key_tests {
         platform: Arc<Platform>,
         custody: Arc<SealedCustody>,
         store: Store,
+        /// Each person the host was told about, in order ([`ProvisioningHost::device_key_moved`]).
+        moved: std::sync::Mutex<Vec<String>>,
     }
     impl ProvisioningHost for Host {
         fn base_dir(&self) -> &Path {
@@ -1911,6 +1943,9 @@ mod device_key_tests {
         }
         fn held(&self, label: &str) -> Option<(String, i64)> {
             self.custody.held(label)
+        }
+        fn device_key_moved(&self, user_id: &str) {
+            self.moved.lock().unwrap().push(user_id.to_string());
         }
         /// A stored binding opens to `BINDING` under `PIN`.
         fn binding_from_stored(&self, _stored: Vec<u8>) -> Box<dyn DeviceBinding> {
@@ -1944,7 +1979,7 @@ mod device_key_tests {
     }
 
     fn label() -> String {
-        kdf_labels::device_key(USER)
+        device_key_label(USER)
     }
 
     fn random_roots() -> OperationalRoots {
@@ -1967,7 +2002,7 @@ mod device_key_tests {
             refuse_device_key_writes: AtomicBool::new(false),
             drop_device_key_writes: AtomicBool::new(false),
         };
-        let host = Host { base: tmp.path().to_owned(), platform, custody, store };
+        let host = Host { base: tmp.path().to_owned(), platform, custody, store, moved: Default::default() };
         store_operational_roots(host.secrets(), USER, &random_roots());
         (tmp, host)
     }
@@ -2303,5 +2338,57 @@ mod device_key_tests {
 
         assert_eq!(host.custody.held(&label()), None);
         assert!(read_device_key(&host, USER).unwrap().is_none());
+    }
+
+    /// **The label made for a person's device key is a root, owned by that person.**
+    #[test]
+    fn the_label_of_a_persons_device_key_is_a_root_owned_by_them() {
+        for person in [USER, "sam", "did:kel:EabcXYZ"] {
+            let label = device_key_label(person);
+            assert!(kdf_labels::is_operational_root(&label), "{label}");
+            assert_eq!(kdf_labels::root_owner(&label), Some(person), "{label}");
+        }
+        assert_ne!(device_key_label(USER), kdf_labels::device_operational_key(), "not the machine's own key");
+    }
+
+    /// What the host was told since the last look, taken.
+    fn told(host: &Host) -> Vec<String> {
+        std::mem::take(&mut *host.moved.lock().unwrap())
+    }
+
+    /// **An adoption tells its host.** An unlock, a credential set and a bind each tell the host
+    /// once for the person when the adoption is done: where the key is held after it, and
+    /// where the store refused the write and nothing is held.
+    #[tokio::test]
+    async fn an_adoption_tells_its_host_once_held_or_not() {
+        for refused in [false, true] {
+            // An unlock.
+            let (_tmp, host) = self::host();
+            sealed_with_a_device_key(&host).await;
+            assert!(host.custody.lock_identity(USER));
+            host.platform.refuse_device_key_writes.store(refused, Ordering::SeqCst);
+            told(&host);
+            unlock_with_pin(&host, USER, PIN).await.unwrap();
+            assert_eq!(told(&host), vec![USER.to_string()], "an unlock, refused: {refused}");
+            assert_eq!(read_device_key(&host, USER).unwrap().is_some(), !refused, "an unlock, refused: {refused}");
+
+            // A credential set.
+            let (_tmp, host) = self::host();
+            store_device_key(host.secrets(), USER, &make_device_key()).unwrap();
+            host.platform.refuse_device_key_writes.store(refused, Ordering::SeqCst);
+            told(&host);
+            set_user_pin(&host, USER, PIN).await.unwrap();
+            assert_eq!(told(&host), vec![USER.to_string()], "a credential set, refused: {refused}");
+            assert_eq!(read_device_key(&host, USER).unwrap().is_some(), !refused, "a credential set, refused: {refused}");
+
+            // A bind.
+            let (_tmp, host) = self::host();
+            sealed_with_a_device_key(&host).await;
+            host.store.refuse_device_key_writes.store(refused, Ordering::SeqCst);
+            told(&host);
+            bind_device(&host, USER, PIN).await.unwrap();
+            assert_eq!(told(&host), vec![USER.to_string()], "a bind, refused: {refused}");
+            assert_eq!(read_device_key(&host, USER).unwrap().is_some(), !refused, "a bind, refused: {refused}");
+        }
     }
 }

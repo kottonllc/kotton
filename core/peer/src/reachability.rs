@@ -272,6 +272,17 @@ pub struct PersonStanding {
     pub ends: Ends,
 }
 
+impl PersonStanding {
+    /// The time the standing leaves at, where it has one: `None` for a person with no sealed
+    /// copy, whose standing has no time.
+    pub fn until(&self) -> Option<i64> {
+        match self.ends {
+            Ends::Until(until) => Some(until),
+            Ends::NoSealedCopy => None,
+        }
+    }
+}
+
 /// The standings of a node's doors and the door built from them, under one lock, shared with
 /// every source of doors it hands a listener.
 struct Table {

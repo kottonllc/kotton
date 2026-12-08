@@ -104,6 +104,12 @@ impl DeviceRuntime {
         }
         self.person_stands(user_id, handler)
     }
+
+    /// `user_id`'s standing as it is now, where they stand: its identity, its public key and
+    /// its time ([`kotton_peer::reachability::Reachability::person_standing`]).
+    pub fn person_standing(&self, user_id: &str) -> Option<kotton_peer::reachability::PersonStanding> {
+        self.reachability.person_standing(user_id)
+    }
 }
 
 /// The source a dialer for people asks on this device ([`kotton_peer::DeviceKeys`]): this
@@ -219,6 +225,27 @@ mod tests {
         assert_eq!(after.id, before.id, "the standing it was");
         assert_eq!(after.public, before.public);
         assert_eq!(served_by(&rt, "alice").await, Some(serde_json::to_vec("alice's").unwrap()));
+    }
+
+    /// **A standing ends with the key.** A person stands with their unlock open; custody stops
+    /// holding their key; the host's call (the one every adoption ends with) drops the standing,
+    /// before the time it was given.
+    #[tokio::test]
+    async fn a_standing_ends_with_the_key_custody_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        let until = rt.person_standing("alice").and_then(|s| s.until()).expect("a time");
+        assert!(until > kotton_common::time::now_secs() + 60, "a time well ahead");
+
+        assert!(rt.custody().lock_identity("alice"));
+        assert!(rt.person_standing("alice").is_some(), "nothing has told the table yet");
+        kotton_identity::ProvisioningHost::device_key_moved(&rt, "alice");
+
+        assert!(rt.person_standing("alice").is_none(), "the standing ended with the key");
+        assert!(rt.reachability.people().is_empty());
+        assert!(kotton_common::time::now_secs() < until, "before the time it was given");
     }
 
     /// Nothing moves for a person who does not stand.

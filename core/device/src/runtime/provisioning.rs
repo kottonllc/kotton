@@ -59,4 +59,8 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
     fn held(&self, label: &str) -> Option<(String, i64)> {
         self.custody().held(label)
     }
+
+    fn device_key_moved(&self, user_id: &str) {
+        self.person_window_moved(user_id)
+    }
 }

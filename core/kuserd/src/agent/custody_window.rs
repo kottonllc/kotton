@@ -42,13 +42,16 @@ pub fn window_secs(policy: &LockPolicy) -> i64 {
 /// Re-arm `user_id`'s window from their policy, now that a credential has
 /// been presented. Returns the new deadline, or `None` if nothing is held —
 /// a window is a property of held roots, never a promise to hold them.
+///
+/// The person's standing, where they stand, takes the window as its time,
+/// later or earlier (`DeviceRuntime::person_window_moved`), so a policy that
+/// shortens the window shortens how long they can be reached under it.
 pub fn arm(runtime: &DeviceRuntime, base: &std::path::Path, user_id: &str) -> Option<i64> {
     let policy = kotton_session::lock_policy::load(base, user_id).unwrap_or_default();
     let until = now_secs() + window_secs(&policy);
-    runtime
-        .custody()
-        .set_open_until(user_id, until)
-        .then_some(until)
+    let armed = runtime.custody().set_open_until(user_id, until);
+    runtime.person_window_moved(user_id);
+    armed.then_some(until)
 }
 
 /// How often expired identities are closed. A minute: the deadline is enforced
@@ -849,6 +852,44 @@ mod tests {
                 "and the sweep does not name it again"
             );
         }
+    }
+
+    /// **A lock policy that shortens the window shortens the standing.** Alice stands with her
+    /// unlock open, until the default window's end; a policy of five minutes is recorded and
+    /// the window armed from it; her standing's time is the window's, with the identity it had.
+    #[tokio::test]
+    async fn a_lock_policy_that_shortens_the_window_shortens_the_standing() {
+        const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            kotton_device::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        runtime.create_user("alice", PASSPHRASE).await.unwrap();
+        let handler = kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ());
+        assert!(runtime.person_stands_under_a_new_key("alice", Some(PASSPHRASE), handler).await.unwrap());
+        let before = runtime.person_standing("alice").expect("alice stands");
+        let until = before.until().expect("a person unlocked stands until a time");
+        assert!(until > now_secs() + 5 * 60, "the default window is longer than the policy's");
+
+        kotton_session::lock_policy::prepare_policy(
+            kotton_wire::ipc::LockMode::Passphrase,
+            5,
+            Some(PASSPHRASE),
+            kotton_sys::secret::AttemptLimiting::None,
+        )
+        .unwrap()
+        .record(temp.path(), "alice")
+        .unwrap();
+        let armed = arm(&runtime, temp.path(), "alice").expect("her roots are held");
+
+        let after = runtime.person_standing("alice").expect("alice still stands");
+        assert_eq!(after.until(), Some(armed), "the standing's time is the window's");
+        assert!(armed < until, "the policy shortened the window");
+        assert_eq!(after.id, before.id, "the standing it was");
     }
 
     #[test]
