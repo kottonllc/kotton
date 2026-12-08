@@ -18,15 +18,16 @@
 //!    first line.
 //! 3. **The stale entry.** An allowed entry naming no crate reads as granted and enforces
 //!    nothing, so it is an error that asks to be deleted.
-//! 4. **Guarded names.** Each name the row lists is named, as a whole word, in no `.rs` file
-//!    outside the home and the allowed crates, comments included. A crate that may not name
+//! 4. **Guarded names.** Each name the row lists is named, as a whole word, in no `.rs` file of
+//!    the trees [`ROOTS`] lists outside the home and the allowed crates, comments included. A crate that may not name
 //!    the type could otherwise reach the key through one of these. A guarded name is one no
 //!    other crate has a use for, since the check reads whole words. **Only the names listed
 //!    are read:** a function, method, alias or field in an allowed crate that hands out the
 //!    key under another name is not, and such a name joins the row in the change that adds
 //!    it.
 //! 5. **Spelled text.** Each text the row lists is read as written, as a substring, in no `.rs`
-//!    file outside the home and the allowed crates, comments included. It is for what is not a
+//!    file of the trees [`ROOTS`] lists outside the home and the allowed crates, comments
+//!    included. It is for what is not a
 //!    name: the prefix of the label a key is kept under in a store or in custody, which a crate
 //!    could spell to read the key's bytes by its label where it cannot name the function that
 //!    makes the label.
@@ -49,11 +50,12 @@ pub struct Row {
     pub key_type: &'static str,
     /// Crate directories permitted to depend on the home. Every entry must name a crate.
     pub allowed: &'static [&'static str],
-    /// Names that hand out the key, named in no `.rs` file outside the home and the allowed
-    /// crates. Only these are read: another name for the key joins this list when it is added.
+    /// Names that hand out the key, named in no `.rs` file of the trees [`ROOTS`] lists outside
+    /// the home and the allowed crates. Only these are read: another name for the key joins
+    /// this list when it is added.
     pub guarded: &'static [&'static str],
-    /// Text read as written, a substring, in no `.rs` file outside the home and the allowed
-    /// crates: the prefix of the label the key is kept under.
+    /// Text read as written, a substring, in no `.rs` file of the trees [`ROOTS`] lists outside
+    /// the home and the allowed crates: the prefix of the label the key is kept under.
     pub spelled: &'static [&'static str],
     /// What a violation of this row is told: where the key is reached from instead.
     pub hint: &'static str,
