@@ -1242,7 +1242,7 @@ mod tests {
         let dir = a_dir();
         let daemon = Arc::new(a_daemon(dir.path()).await);
         let ctx = daemon.agent_context();
-        daemon.runtime.serve_standing(daemon.build_peer_handler());
+        daemon.runtime.stand_node(daemon.build_peer_handler());
         sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
         let links = Arc::clone(&ctx.carrier_links);
         let endpoint = an_endpoint(dir.path(), "door.sock");
@@ -1339,7 +1339,7 @@ mod tests {
         let daemon = a_daemon(dir.path()).await;
         let door = (daemon.runtime.reachability().doors())();
         assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
-        daemon.runtime.serve_standing(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+        daemon.runtime.stand_node(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
         let door = (daemon.runtime.reachability().doors())();
         assert_eq!(door.keys().len(), 1, "the daemon's one standing, served");
         assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);

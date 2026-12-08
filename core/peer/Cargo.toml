@@ -35,6 +35,7 @@ chacha20poly1305 = { workspace = true }
 rand = { workspace = true }
 kotton-wire = { path = "../wire" }
 kotton-identity = { path = "../identity" }
+kotton-device-key = { path = "../devicekey" }
 kotton-record = { path = "../record" }
 # `membership` states what it needs somewhere to put member records; a
 # `UserStore` is the thing that satisfies it. The impl lives here rather than

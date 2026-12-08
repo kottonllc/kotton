@@ -834,14 +834,14 @@ mod tests {
     #[test]
     fn held_answers_the_root_and_its_deadline_together() {
         let (_platform, custody) = custody();
-        let label = kdf_labels::device_key("avery");
+        let label = kdf_labels::identity_signing_key("avery");
         custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
         custody.adopt_root(&label).unwrap();
         let until = now_secs() + 600;
         assert!(custody.set_open_until("avery", until));
 
         assert_eq!(custody.held(&label), Some(("d1".repeat(32), until)));
-        assert_eq!(custody.held(&kdf_labels::device_key("sam")), None, "sam holds nothing");
+        assert_eq!(custody.held(&kdf_labels::identity_signing_key("sam")), None, "sam holds nothing");
         assert_eq!(
             custody.held(&kdf_labels::operational_cek("avery")),
             None,
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn held_past_the_deadline_answers_nothing_and_the_sweep_names_the_person() {
         let (platform, custody) = custody();
-        let label = kdf_labels::device_key("avery");
+        let label = kdf_labels::identity_signing_key("avery");
         custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
         custody.adopt_root(&label).unwrap();
         platform.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn held_after_a_pending_end_and_a_new_unlock_answers_the_new_root_and_deadline() {
         let (_platform, custody) = custody();
-        let label = kdf_labels::device_key("avery");
+        let label = kdf_labels::identity_signing_key("avery");
         custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
         custody.adopt_root(&label).unwrap();
         assert!(custody.set_open_until("avery", now_secs() - 1));
@@ -899,7 +899,7 @@ mod tests {
     #[test]
     fn held_never_reads_the_platform() {
         let (platform, custody) = custody();
-        let label = kdf_labels::device_key("avery");
+        let label = kdf_labels::identity_signing_key("avery");
         platform.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
         assert_eq!(custody.held(&label), None);
     }

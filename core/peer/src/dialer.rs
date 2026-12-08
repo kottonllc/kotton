@@ -72,7 +72,8 @@ pub enum RowsSay {
 /// admit the dial.
 #[derive(Clone)]
 pub struct Dialer {
-    signing_key: ed25519_dalek::SigningKey,
+    /// What each dial proves: a person's device key read at the dial, or one key in hand.
+    proves: Proves,
     reachability: Arc<crate::Reachability>,
     events: Arc<kotton_diag::EventBus>,
     /// The key events this dial offers a door that asks: empty unless the caller is
@@ -88,18 +89,43 @@ pub struct Dialer {
     what_key_is: Option<Arc<dyn WhatKeyIs>>,
 }
 
+/// What a dialer's dials prove.
+#[derive(Clone)]
+enum Proves {
+    /// For people: the device key of the person a connect names, asked of the source at each
+    /// dial and each redial, and held for that dial alone.
+    People(Arc<dyn crate::DeviceKeys>),
+    /// One key in hand, for every dial: the operator's credential.
+    KeyInHand(Box<ed25519_dalek::SigningKey>),
+}
+
 impl Dialer {
-    /// The three things dialing a peer needs, and the co-travel test passes on
-    /// them: the device key that authenticates the link, the live reachability
-    /// config the NAT stack reads, and the bus the attempt reports to. Every
-    /// verb below uses all three.
-    pub fn new(
-        signing_key: ed25519_dalek::SigningKey,
+    /// A dialer for people: each dial and each redial asks `keys` for the device key of the
+    /// person the connect names, and proves what it read for that dial alone; a dial for a
+    /// person whose read answers nothing, or whose time is at or before now, is refused before
+    /// any address is dialled. With it, the live reachability config the NAT stack reads and
+    /// the bus the attempt reports to.
+    pub fn for_people(
+        keys: Arc<dyn crate::DeviceKeys>,
         reachability: Arc<crate::Reachability>,
         events: Arc<kotton_diag::EventBus>,
     ) -> Self {
+        Self::proving(Proves::People(keys), reachability, events)
+    }
+
+    /// A dialer with one key in hand, which every dial proves and which asks no source: the
+    /// operator's credential's.
+    pub fn with_key_in_hand(
+        key: ed25519_dalek::SigningKey,
+        reachability: Arc<crate::Reachability>,
+        events: Arc<kotton_diag::EventBus>,
+    ) -> Self {
+        Self::proving(Proves::KeyInHand(Box::new(key)), reachability, events)
+    }
+
+    fn proving(proves: Proves, reachability: Arc<crate::Reachability>, events: Arc<kotton_diag::EventBus>) -> Self {
         Self {
-            signing_key,
+            proves,
             reachability,
             events,
             offered: Vec::new(),
@@ -109,8 +135,8 @@ impl Dialer {
     }
 
     /// Weigh what a peer answers by what its key is to the person, asked of
-    /// `what_key_is`. A dialer built without it ([`Self::new`] alone, the
-    /// operator's) reads every node as one the person has no row for.
+    /// `what_key_is`. A dialer built without it (the operator's) reads every
+    /// node as one the person has no row for.
     #[must_use]
     pub fn asking(mut self, what_key_is: Arc<dyn WhatKeyIs>) -> Self {
         self.what_key_is = Some(what_key_is);
@@ -173,7 +199,8 @@ async fn connect_peer(
     // alive — the peer restarts, the path changes. What it holds is the dial,
     // so a dead connection is replaced by the same dial — a full handshake
     // against the same pinned key — rather than failing every request after it
-    // (`RedialingChannel`).
+    // (`RedialingChannel`). The redial holds the dialer and the person, never a
+    // key: each redial reads the person's key again, as the first dial did.
     let redial: crate::channel::Redial = {
         let dialer = rt.clone();
         let node = node.clone();
@@ -272,14 +299,52 @@ async fn learn_where_it_reserves(
     }
 }
 
+/// The key one dial for `user_id` proves, read at the dial: a dialer for people asks its source,
+/// once the standings past their time have left, and is refused where the read answers nothing
+/// or is past its time; a dialer with a key in hand proves that key. Held for the dial alone.
+enum DialKey<'a> {
+    Read(Box<kotton_device_key::Held>),
+    InHand(&'a ed25519_dalek::SigningKey),
+}
+
+impl DialKey<'_> {
+    fn key(&self) -> &ed25519_dalek::SigningKey {
+        match self {
+            DialKey::Read(held) => held.key.signing_key(),
+            DialKey::InHand(key) => key,
+        }
+    }
+}
+
+fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
+    match &rt.proves {
+        Proves::KeyInHand(key) => Ok(DialKey::InHand(key)),
+        Proves::People(keys) => {
+            let now = rt.reachability.now();
+            rt.reachability.drop_ended(now);
+            let Some(held) = keys.device_key_of(user_id) else {
+                anyhow::bail!("no device key is read for this person on this device, so nothing is dialled");
+            };
+            if !held.ends.live_at(now) {
+                anyhow::bail!("this person's device key is past its time on this device, so nothing is dialled");
+            }
+            Ok(DialKey::Read(Box::new(held)))
+        }
+    }
+}
+
 /// One connection to `node` — direct to the address held, then through the relay's
-/// circuit — and, on the direct path, the address it was reached at.
+/// circuit — and, on the direct path, the address it was reached at. The key it proves is read
+/// first ([`dial_key`]), and nothing is dialled where none is.
 async fn open_channel(
     rt: &Dialer,
     node: &PairedNode,
-    // Whose introduction a relayed fallback asks for (`introduced`).
+    // Whose introduction a relayed fallback asks for (`introduced`), and whose key the dial
+    // proves.
     user_id: &str,
 ) -> anyhow::Result<(Arc<dyn crate::channel::PeerChannel>, Option<std::net::SocketAddr>)> {
+    let proving = dial_key(rt, user_id)?;
+    let key = proving.key();
     // Read the LIVE reachability config (a `relay set` at runtime updates this
     // without a restart), not the immutable boot config.
     let nat = rt.reachability.nat();
@@ -306,7 +371,7 @@ async fn open_channel(
     let direct_addr = node.addresses.first().copied();
 
     let result = direct_dial(
-        &rt.signing_key,
+        key,
         &rt.circuit_offer(),
         node.public_key,
         direct_addr,
@@ -348,7 +413,7 @@ async fn open_channel(
                 peer = %node.device_did,
                 "no direct path; trying the relay's circuit",
             );
-            match relayed_dial(rt, node, &config, peer_admission).await {
+            match relayed_dial(rt, key, node, &config, peer_admission).await {
                 Ok(conn) => {
                     tracing::info!(
                         peer = %node.device_did,
@@ -360,7 +425,7 @@ async fn open_channel(
                     // direct whenever it can. The introduced address is good for
                     // one session, so it is never `observed_direct_addr`: that
                     // would write a door that has already shut into the node's row.
-                    match introduced(rt, &relayed, node.public_key, user_id).await {
+                    match introduced(key, &relayed, node.public_key, user_id).await {
                         Ok(conn) => {
                             tracing::info!(
                                 peer = %node.device_did,
@@ -421,7 +486,7 @@ fn introduced_at(answer: &[u8]) -> anyhow::Result<std::net::SocketAddr> {
 /// handshake — gets [`DIRECT_WITHIN`](crate::introduction::DIRECT_WITHIN); a pair
 /// on two networks never answers, and the relayed connection stands.
 async fn introduced(
-    rt: &Dialer,
+    key: &ed25519_dalek::SigningKey,
     relayed: &Arc<dyn crate::channel::PeerChannel>,
     peer_key: [u8; 32],
     user_id: &str,
@@ -450,7 +515,7 @@ async fn introduced(
         // The introduced dial offers nothing: the far listener admits one key, the key of
         // the relayed connection the introduction was asked over, which is this device's.
         let (conn, _) = dial_introduced(
-            &rt.signing_key,
+            key,
             peer_key,
             socket,
             IntroducedPeer { addr: there, token },
@@ -494,6 +559,7 @@ fn peer_relay<'a>(node: &'a PairedNode, config: &'a NatConfig) -> &'a str {
 /// Where the relay's key on record is no key, no attempt is made, and the error says so.
 async fn relayed_dial(
     rt: &Dialer,
+    key: &ed25519_dalek::SigningKey,
     node: &PairedNode,
     config: &NatConfig,
     admission: Option<kotton_net::rendezvous::AdmissionKey>,
@@ -505,7 +571,7 @@ async fn relayed_dial(
     // `kotton_peer::rendezvous`'s policy, kept there so step 5 deletes it in
     // one place.
     let attempts = crate::rendezvous::circuit_attempts(
-        &rt.signing_key,
+        key,
         &node.public_key,
         crate::rendezvous::unix_now(),
     )?;
@@ -526,7 +592,7 @@ async fn relayed_dial(
             .with_admission(admission.clone())
             .holding(open.holding);
         match client
-            .dial(&attempt.target, &rt.signing_key, &node.public_key, &offer)
+            .dial(&attempt.target, key, &node.public_key, &offer)
             .await
         {
             Ok(conn) => return Ok(conn),
@@ -593,7 +659,7 @@ mod tests {
     }
 
     fn dialer(k: &ed25519_dalek::SigningKey) -> Dialer {
-        Dialer::new(
+        Dialer::with_key_in_hand(
             k.clone(),
             Arc::new(crate::reachability::tests::standing(Default::default(), k.clone())),
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
@@ -716,8 +782,8 @@ mod tests {
     }
 
     /// **A dialler built with no question reads every node as one the person
-    /// has no row for** — `Dialer::new` alone, which the operator's dialler
-    /// is. The same answer teaches no `offer` and no *mine*, and the relay it
+    /// has no row for** — `Dialer::with_key_in_hand` alone, which the
+    /// operator's dialler is. The same answer teaches no `offer` and no *mine*, and the relay it
     /// named, as from an answer with no `offer`, is learned.
     #[tokio::test]
     async fn a_dialler_with_no_question_learns_no_offer_and_learns_the_relay() {
@@ -853,7 +919,7 @@ mod tests {
         }))
         .await;
 
-        let direct = introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice")
+        let direct = introduced(&key(2), &channel, key(1).verifying_key().to_bytes(), "alice")
             .await
             .expect("the pair goes direct");
         let (from, token, at) = seen_request.lock().unwrap().clone().expect("asked");
@@ -927,7 +993,7 @@ mod tests {
             UserResponse::Introduced { addr: at.to_string() }
         }))
         .await;
-        let asked = introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice")
+        let asked = introduced(&key(2), &channel, key(1).verifying_key().to_bytes(), "alice")
             .await
             .expect_err("a listener that holds another key admitted this one");
         assert!(crate::refused_this_key(&asked), "the refusal is not typed: {asked:#}");
@@ -947,7 +1013,7 @@ mod tests {
         .await;
         let started = std::time::Instant::now();
         let refused =
-            introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice").await;
+            introduced(&key(2), &channel, key(1).verifying_key().to_bytes(), "alice").await;
         assert!(refused.is_err());
         assert!(started.elapsed() < crate::introduction::DIRECT_WITHIN);
     }
@@ -964,7 +1030,7 @@ mod tests {
         .await;
         let started = std::time::Instant::now();
         let gave_up =
-            introduced(&dialer(&key(2)), &channel, key(1).verifying_key().to_bytes(), "alice").await;
+            introduced(&key(2), &channel, key(1).verifying_key().to_bytes(), "alice").await;
         assert!(gave_up.is_err());
         assert!(started.elapsed() < crate::introduction::DIRECT_WITHIN + Duration::from_millis(500));
         drop(unanswered);
@@ -985,7 +1051,7 @@ mod tests {
     fn device_at(nat: crate::nat::NatNetworkConfig) -> Dialer {
         let reach = Arc::new(crate::reachability::tests::standing(nat, key(1)));
         holding_its_relays(&reach);
-        Dialer::new(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
+        Dialer::with_key_in_hand(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
     }
 
     /// A paired node that named `relay` as where it stands.
@@ -997,7 +1063,7 @@ mod tests {
     /// path failed.
     async fn open(rt: &Dialer, node: &PairedNode) -> anyhow::Result<RelayedDial> {
         let config = NatConfig::from(&rt.reachability.nat());
-        relayed_dial(rt, node, &config, None).await
+        relayed_dial(rt, &key(1), node, &config, None).await
     }
 
     fn asks(asked: &AtomicUsize) -> usize {
@@ -1270,6 +1336,196 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(link.request(b"after").await.unwrap(), b"after");
         assert_eq!(dials.load(Ordering::SeqCst), 1, "the new link is kept");
+    }
+}
+
+#[cfg(test)]
+mod a_dial_reads_its_key {
+    //! A dialer for people reads the person's key at each dial; a dialer with a key in hand
+    //! proves that key.
+
+    use super::*;
+    use kotton_crypto::ed25519::VerifyingKey;
+    use kotton_device_key::{DeviceKey, Ends, Held};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A source the test sets: the key `[n; 32]` and its end, or nothing; and how often it was
+    /// asked, and for whom.
+    #[derive(Default)]
+    struct Source {
+        answers: Mutex<Option<(u8, Ends)>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl crate::DeviceKeys for Source {
+        fn device_key_of(&self, person: &str) -> Option<Held> {
+            self.asked.lock().unwrap().push(person.to_string());
+            self.answers.lock().unwrap().map(|(n, ends)| Held { key: DeviceKey::from_bytes(&[n; 32]), ends })
+        }
+    }
+
+    fn key(n: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// A peer listener on loopback under `server`, admitting `admitted`, answering each request
+    /// with the `did:key` it was served as; how many connections it admitted; and a cut, which
+    /// ends every connection it holds when notified.
+    async fn a_peer(
+        server: &ed25519_dalek::SigningKey,
+        admitted: &ed25519_dalek::SigningKey,
+    ) -> (PairedNode, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+        let reach = Arc::new(crate::Reachability::new(Default::default()));
+        reach.stand_node(server.clone()).unwrap();
+        let door = server.verifying_key().to_bytes();
+        reach.serve_standing(
+            &door,
+            crate::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+                |peer: crate::door::Peer, _| async move { serde_json::json!(peer.did().unwrap_or("no key")) },
+                serde_json::Value::String,
+            ),
+        );
+        reach.set_of(&door).unwrap().write().unwrap().insert(VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
+        let listener = reach.bind_peer_listener(0).await.unwrap();
+        let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&admitted);
+        let cut = Arc::new(tokio::sync::Notify::new());
+        let cutting = Arc::clone(&cut);
+        tokio::spawn(async move {
+            let _reach = reach;
+            while let Some(conn) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let cutting = Arc::clone(&cutting);
+                tokio::spawn(async move {
+                    let peer = conn.peer().clone();
+                    loop {
+                        let served = conn.serve_one_request({
+                            let peer = peer.clone();
+                            move |_| async move { serde_json::to_vec(&peer.did().unwrap_or("no key")).unwrap() }
+                        });
+                        tokio::select! {
+                            more = served => if !matches!(more, Ok(true)) { break },
+                            _ = cutting.notified() => {
+                                conn.connection().close(0u32.into(), b"cut");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let node = PairedNode {
+            id: "desk".into(),
+            device_did: kotton_wire::did::Did::new("key", "desk"),
+            public_key: door,
+            paired_at: 0,
+            addresses: vec![at],
+            relay_url: None,
+            posture: Some("full".into()),
+        };
+        (node, admitted, cut)
+    }
+
+    /// A node held at an address where a datagram is counted, and named at a relay address
+    /// where a connection is counted: anything dialled for it is seen.
+    async fn watched() -> (PairedNode, Arc<AtomicUsize>, std::net::UdpSocket) {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", tcp.local_addr().unwrap());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
+        tokio::spawn(async move {
+            while tcp.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let node = PairedNode {
+            id: "watched".into(),
+            device_did: kotton_wire::did::Did::new("key", "watched"),
+            public_key: key(9).verifying_key().to_bytes(),
+            paired_at: 0,
+            addresses: vec![udp.local_addr().unwrap()],
+            relay_url: Some(url),
+            posture: Some("full".into()),
+        };
+        (node, taken, udp)
+    }
+
+    fn nothing_dialled(taken: &AtomicUsize, udp: &std::net::UdpSocket) -> bool {
+        let mut buf = [0u8; 2048];
+        udp.recv_from(&mut buf).is_err() && taken.load(Ordering::SeqCst) == 0
+    }
+
+    fn events() -> Arc<kotton_diag::EventBus> {
+        Arc::new(kotton_diag::EventBus::with_default_capacity())
+    }
+
+    /// **A dial reads at the dial.** A remote opened with `connect` while its person's key
+    /// could be read proves that key; once the source answers nothing and the peer has ended
+    /// the connection, a request on the remote is refused by its redial, which reads again and
+    /// finds nothing, and the peer admits no second connection. A dial for a node nothing has
+    /// been dialled to is refused before any address is dialled, with nothing read and at or
+    /// after the time the read gives. Each dial asks the source again, for the person the
+    /// connect names.
+    #[tokio::test]
+    async fn a_dial_for_a_person_reads_the_key_at_the_dial() {
+        let (person, server) = (key(3), key(4));
+        let (node, admitted, cut) = a_peer(&server, &person).await;
+        let source = Arc::new(Source::default());
+        *source.answers.lock().unwrap() = Some((3, Ends::NoSealedCopy));
+        let dialer = Dialer::for_people(
+            Arc::clone(&source) as Arc<dyn crate::DeviceKeys>,
+            Arc::new(crate::Reachability::new(Default::default())),
+            events(),
+        );
+
+        let remote = dialer.connect(node.clone(), "avery").await.expect("connected while the key is read");
+        assert_eq!(admitted.load(Ordering::SeqCst), 1, "the connect's one connection");
+        assert_eq!(*source.asked.lock().unwrap(), vec!["avery"], "the connect read the person's key");
+
+        *source.answers.lock().unwrap() = None;
+        cut.notify_waiters();
+        let mut refused = None;
+        for _ in 0..100 {
+            match remote.send_sealed(kotton_wire::ipc::SealedVerb::NodeRelay { user_id: "avery".into() }).await {
+                Err(e) if format!("{e:#}").contains("no device key is read") => {
+                    refused = Some(e);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        assert!(refused.is_some(), "a request on the remote was not refused by its redial");
+        assert_eq!(admitted.load(Ordering::SeqCst), 1, "the redial reached the peer with nothing read");
+        assert!(source.asked.lock().unwrap().len() >= 2, "the redial asked the source again");
+
+        let (watched, taken, udp) = watched().await;
+        let asked = source.asked.lock().unwrap().len();
+        assert!(open_channel(&dialer, &watched, "avery").await.is_err());
+        assert!(nothing_dialled(&taken, &udp), "an address was dialled with nothing read");
+        let now = kotton_common::time::now_secs();
+        *source.answers.lock().unwrap() = Some((3, Ends::Until(now)));
+        let ended = open_channel(&dialer, &watched, "avery").await.err().expect("a dial at the time");
+        assert!(ended.to_string().contains("past its time"), "{ended}");
+        assert!(nothing_dialled(&taken, &udp), "an address was dialled with the key past its time");
+        let asked = source.asked.lock().unwrap()[asked..].to_vec();
+        assert_eq!(asked, vec!["avery"; 2], "each dial asked the source for the person named");
+    }
+
+    /// **A dialer with a key in hand proves that key and asks no source.**
+    #[tokio::test]
+    async fn a_dialer_with_a_key_in_hand_proves_that_key() {
+        let (operator, server) = (key(5), key(6));
+        let (node, _, _) = a_peer(&server, &operator).await;
+        let dialer = Dialer::with_key_in_hand(operator.clone(), Arc::new(crate::Reachability::new(Default::default())), events());
+        let (opened, _) = open_channel(&dialer, &node, "a-pool").await.expect("admitted under the key in hand");
+        let named = kotton_crypto::DidKeyMethod::from_public_key_bytes(&operator.verifying_key().to_bytes()).unwrap().to_string();
+        assert_eq!(opened.request(b"null").await.unwrap(), serde_json::to_vec(&named).unwrap());
+        assert!(matches!(dialer.proves, Proves::KeyInHand(_)), "a dialer with a key in hand holds no source");
     }
 }
 

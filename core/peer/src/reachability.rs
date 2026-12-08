@@ -37,13 +37,24 @@
 //! under its key reads what a caller under a key no door holds reads.
 //!
 //! The table holds more standings than a door does. The kept door holds the first
-//! [`MAX_DOOR_KEYS`] served standings in the order they came to stand ([`Reachability::stand`]),
+//! [`MAX_DOOR_KEYS`] served standings in the order they came to stand
+//! ([`Reachability::stand_node`], [`Reachability::stand_person`]),
 //! not the order they were served; one past the bound holds its reservations, and takes a place
 //! in the door when one leaves, or gives its place up to one that stood before it and is served
 //! after it. At a node that holds people
 //! the kept door is padded ([`Door::padded`]), so a first frame there costs [`MAX_DOOR_KEYS`]
 //! trials whatever the table holds. A device holds one standing today, under its operational
 //! key.
+//!
+//! A standing is of one of two kinds, by type. A node's own stands under its bare key, with no
+//! person and no time ([`Reachability::stand_node`]); it is asked for by its key. A person's
+//! stands under their device key, with the time the read gave ([`Reachability::stand_person`]);
+//! it is asked for by its person, and a person holds one standing at a time. A person's key is
+//! held here only inside that person's standing: the standing's one copy, shared with the kept
+//! door, its reservations and their tasks, and let go of when the standing leaves. A standing
+//! past its time leaves ([`Reachability::drop_ended`]): at a timer of the listener's own, at
+//! each hand-out of the kept door, at each reconcile and at each dial for a person, whichever
+//! meets the time first; and nothing past its time is served in the meantime.
 //!
 //! # What a relay learns
 //!
@@ -66,10 +77,11 @@ use kotton_net::transport::{
 };
 use kotton_sys::net::TransportError;
 use kotton_net::rendezvous::AdmissionKey;
+use kotton_device_key::{DeviceKey, Ends, Held};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use kotton_crypto::ed25519::VerifyingKey;
 use std::time::Duration;
 
@@ -86,6 +98,10 @@ const RELAY_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 /// is touched only when something changed. Well under the two-epoch window, so
 /// an epoch boundary crossed between checks never leaves the device undialable.
 const RESERVATION_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest the listener's timer sleeps between looks at the table, in seconds, so a wall
+/// clock set back or forward is met within it.
+const TIMER_LOOKS_WITHIN_SECS: i64 = 60;
 
 /// This device's reachability: the state and the tasks that keep its paired
 /// peers able to open a connection to it.
@@ -128,8 +144,8 @@ pub struct DmDoor {
 
 /// One standing of this node's doors: a key they answer under, whom they admit under it, what
 /// serves a connection admitted under it, and the identity the table gave it. Registered,
-/// replaced and removed by calls ([`Reachability::stand`], [`Reachability::replace`],
-/// [`Reachability::withdraw`]).
+/// replaced and removed by calls ([`Reachability::stand_node`], [`Reachability::stand_person`],
+/// [`Reachability::replace`], [`Reachability::withdraw`], [`Reachability::withdraw_person`]).
 #[derive(Clone)]
 struct Standing {
     /// Given by the table when the standing is registered and again when it is given a
@@ -137,8 +153,8 @@ struct Standing {
     /// this beyond its key, and each of its reservations is known by it.
     id: u64,
     /// The Ed25519 key whose Montgomery form a door answers under, on a circuit and at the peer
-    /// listener alike.
-    key: SigningKey,
+    /// listener alike, and whose it is.
+    holds: Holds,
     /// The live set of keys admitted under this standing: raw Ed25519 public keys, consulted
     /// at every handshake that opens under its key, so removing one refuses it at its next
     /// connection without a restart. It answers two questions that must not diverge: who may
@@ -151,13 +167,126 @@ struct Standing {
     /// Whom a door admits under this key: `set` and `admission`, asked at every connection.
     admits: Arc<HeldKeys>,
     /// What serves a connection admitted under this key; none until one is given
-    /// ([`Reachability::serve_standing`]).
+    /// ([`Reachability::serve_standing`], [`Reachability::serve_person`]).
     handler: Option<PeerHandler>,
+}
+
+/// The key a standing answers under, and whose it is.
+#[derive(Clone)]
+enum Holds {
+    /// A node's own bare key: no person and no time.
+    Node(SigningKey),
+    /// A person's device key and the time the read gave with it. The key is the standing's
+    /// one copy: what is made from the standing shares it, and it is let go of when the
+    /// standing and all that was made from it end.
+    Person { person: String, key: Arc<DeviceKey>, ends: Ends },
+}
+
+impl Holds {
+    fn signing(&self) -> &SigningKey {
+        match self {
+            Holds::Node(key) => key,
+            Holds::Person { key, .. } => key.signing_key(),
+        }
+    }
+
+    /// What a reservation made from the standing answers under: the node's key, or the
+    /// person's one copy shared.
+    fn responder(&self) -> Responder {
+        match self {
+            Holds::Node(key) => Responder::Bare(Box::new(key.clone())),
+            Holds::Person { key, .. } => Responder::Person(Arc::clone(key)),
+        }
+    }
+
+    fn person(&self) -> Option<&str> {
+        match self {
+            Holds::Node(_) => None,
+            Holds::Person { person, .. } => Some(person),
+        }
+    }
+
+    /// The time a person's standing ends, where it has one.
+    fn until(&self) -> Option<i64> {
+        match self {
+            Holds::Person { ends: Ends::Until(until), .. } => Some(*until),
+            _ => None,
+        }
+    }
+
+    /// Whether the standing serves at `now`: a node's and a person's with no sealed copy always,
+    /// a person's with a time only before it.
+    fn live_at(&self, now: i64) -> bool {
+        match self {
+            Holds::Node(_) => true,
+            Holds::Person { ends, .. } => ends.live_at(now),
+        }
+    }
+}
+
+/// The key a reservation's door answers under: a bare key (a node's own, or a contact door's
+/// pair key), or a person's device key, shared with the standing it was made from.
+#[derive(Clone)]
+enum Responder {
+    Bare(Box<SigningKey>),
+    Person(Arc<DeviceKey>),
+}
+
+impl Responder {
+    fn key(&self) -> &SigningKey {
+        match self {
+            Responder::Bare(key) => key,
+            Responder::Person(key) => key.signing_key(),
+        }
+    }
 }
 
 impl Standing {
     fn public(&self) -> [u8; 32] {
-        self.key.verifying_key().to_bytes()
+        self.holds.signing().verifying_key().to_bytes()
+    }
+
+    /// Whether this is a node's own standing under `key`: what every by-key function matches. A
+    /// person's standing is asked for by its person, never by its key.
+    fn is_node_under(&self, key: &[u8; 32]) -> bool {
+        self.holds.person().is_none() && &self.public() == key
+    }
+}
+
+/// The standing an introduction is asked under: the node's own, by its key, or a person's, by
+/// the person ([`Reachability::listen_introduced_for`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whom {
+    Node([u8; 32]),
+    Person(String),
+}
+
+impl Whom {
+    fn is(&self, standing: &Standing) -> bool {
+        match self {
+            Whom::Node(key) => standing.is_node_under(key),
+            Whom::Person(person) => standing.holds.person() == Some(person.as_str()),
+        }
+    }
+}
+
+/// What a person's standing is now ([`Reachability::person_standing`]): the identity the table
+/// gave it, the Ed25519 public key its doors answer under, and its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonStanding {
+    pub id: u64,
+    pub public: [u8; 32],
+    pub ends: Ends,
+}
+
+impl PersonStanding {
+    /// The time the standing leaves at, where it has one: `None` for a person with no sealed
+    /// copy, whose standing has no time.
+    pub fn until(&self) -> Option<i64> {
+        match self.ends {
+            Ends::Until(until) => Some(until),
+            Ends::NoSealedCopy => None,
+        }
     }
 }
 
@@ -169,6 +298,9 @@ struct Table {
     /// The door the peer listener and a link a carrier hands in are answered at: built from
     /// `standings` at each change of the table and kept ([`door_of`]).
     door: Arc<Door>,
+    /// The earliest time among the standings, kept beside the door so a hand-out of it
+    /// compares once.
+    earliest: Option<i64>,
     /// Made once, when the node is told it holds people ([`Reachability::holds_people`]); in
     /// every door built from the table after that.
     pads: Option<Pads>,
@@ -181,6 +313,7 @@ impl Table {
     /// where a served standing has no place in it.
     fn rebuild(&mut self) {
         self.door = Arc::new(door_of(&self.standings, self.pads.as_ref()));
+        self.reckon();
         let served = self.standings.iter().filter(|s| s.handler.is_some()).count();
         if served > MAX_DOOR_KEYS {
             if !self.said_full {
@@ -191,9 +324,53 @@ impl Table {
             self.said_full = false;
         }
     }
+
+    /// Read the earliest time among the standings again.
+    fn reckon(&mut self) {
+        self.earliest = self.standings.iter().filter_map(|s| s.holds.until()).min();
+    }
 }
 
-type Standings = Arc<RwLock<Table>>;
+/// The time a standing's end is compared with, in Unix seconds.
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// The table, and what a change of it wakes, shared with each source of doors, each
+/// reservation that is a standing's, the listener's timer and each introduced listener.
+struct Shared {
+    table: RwLock<Table>,
+    /// One clock: custody's ([`kotton_common::time::now_secs`]).
+    clock: Clock,
+    /// Wakes the reservation loop to reconcile at a change of the table. It ends no
+    /// reservation: those of a standing the change did not touch keep running.
+    standings_changed: tokio::sync::Notify,
+    /// Moved at every change of the table and every change of a standing's time: the
+    /// listener's timer is set again, and an introduced listener looks whether its standing
+    /// is still there.
+    moved: tokio::sync::watch::Sender<u64>,
+}
+
+impl Shared {
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Table> {
+        self.table.read().unwrap()
+    }
+
+    /// Wake the reservation loop and move the watch: the table changed.
+    fn changed(&self) {
+        self.standings_changed.notify_one();
+        self.moved_only();
+    }
+
+    /// Move the watch alone: a standing's time changed and no door did.
+    fn moved_only(&self) {
+        self.moved.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+type Standings = Arc<Shared>;
 
 pub struct Reachability {
     /// The standings this node's doors answer under, each a key, its live set, its admission,
@@ -205,9 +382,8 @@ pub struct Reachability {
     /// Where the identities the table gives come from.
     next_id: AtomicU64,
 
-    /// Wakes the reservation loop to reconcile at a change of the table. It ends no
-    /// reservation: those of a standing the change did not touch keep running.
-    standings_changed: tokio::sync::Notify,
+    /// Whether the listener's timer runs: started at the first [`Self::stand_person`].
+    timer_started: AtomicBool,
 
     /// The reservations held now, by slot (`"<relay> <label> <standing>"`), each the task that
     /// holds it. Written by the reservation loop alone.
@@ -230,7 +406,7 @@ pub struct Reachability {
 
     /// Signals the always-running reservation listener to reconnect: every reservation ends
     /// and is made again at the new relay. This is the load-bearing inbound path: it needs only
-    /// the relay URL. A change of the table never uses it ([`Self::standings_changed`]).
+    /// the relay URL. A change of the table never uses it ([`Shared::standings_changed`]).
     relay_changed: tokio::sync::Notify,
 
     /// The reservations whose control socket is open on the relay right now,
@@ -312,18 +488,34 @@ pub struct OpenAt {
 
 impl Reachability {
     /// Build the handle from the device's boot config. It holds no standing: one is
-    /// registered by [`stand`](Self::stand), and a door built before then answers under no
-    /// key.
+    /// registered by [`stand_node`](Self::stand_node) or [`stand_person`](Self::stand_person),
+    /// and a door built before then answers under no key.
     pub fn new(nat: NatNetworkConfig) -> Self {
+        Self::on_clock(nat, Arc::new(kotton_common::time::now_secs))
+    }
+
+    /// [`Self::new`], with the standings' ends compared with `clock`.
+    #[cfg(test)]
+    pub(crate) fn with_clock(nat: NatNetworkConfig, clock: Clock) -> Self {
+        Self::on_clock(nat, clock)
+    }
+
+    fn on_clock(nat: NatNetworkConfig, clock: Clock) -> Self {
         Self {
-            standings: Arc::new(RwLock::new(Table {
-                standings: Vec::new(),
-                door: Arc::new(door_of(&[], None)),
-                pads: None,
-                said_full: false,
-            })),
+            standings: Arc::new(Shared {
+                table: RwLock::new(Table {
+                    standings: Vec::new(),
+                    door: Arc::new(door_of(&[], None)),
+                    earliest: None,
+                    pads: None,
+                    said_full: false,
+                }),
+                clock,
+                standings_changed: tokio::sync::Notify::new(),
+                moved: tokio::sync::watch::Sender::new(0),
+            }),
             next_id: AtomicU64::new(1),
-            standings_changed: tokio::sync::Notify::new(),
+            timer_started: AtomicBool::new(false),
             reservations: Mutex::new(HashMap::new()),
             nat: RwLock::new(nat),
             peer_listen_addr: RwLock::new(None),
@@ -461,84 +653,223 @@ impl Reachability {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Change the table under its lock, then build the kept door again and wake the
-    /// reservation loop to reconcile, by the wake of the table's own.
-    fn change<T>(&self, change: impl FnOnce(&mut Table) -> T) -> T {
+    /// The time a standing's end is compared with now ([`Shared::clock`]).
+    pub(crate) fn now(&self) -> i64 {
+        self.standings.now()
+    }
+
+    /// Change the table under its lock and, where `change` answers that it changed something,
+    /// build the kept door again and wake the reservation loop to reconcile, by the wake of the
+    /// table's own. Where it changed nothing, the kept door is the one it was and nothing wakes.
+    fn change(&self, change: impl FnOnce(&mut Table) -> bool) -> bool {
         let changed = {
-            let mut table = self.standings.write().unwrap();
+            let mut table = self.standings.table.write().unwrap();
             let changed = change(&mut table);
-            table.rebuild();
+            if changed {
+                table.rebuild();
+            }
             changed
         };
-        self.standings_changed.notify_one();
+        if changed {
+            self.standings.changed();
+        }
         changed
     }
 
-    /// Register a standing: the doors answer under the Montgomery form of `key`, admitting
-    /// from a live set of its own, empty until it is seeded ([`set_of`](Self::set_of)), and an
-    /// admission of its own, under an identity the table gives it. An empty set admits nobody,
-    /// which is the safe direction to be wrong in. Nothing serves a connection admitted under
-    /// it, and no door answers under it, until a handler is given
-    /// ([`serve_standing`](Self::serve_standing)).
+    /// Register a node's own standing: the doors answer under the Montgomery form of `key`, a
+    /// bare key with no person and no time, admitting from a live set of its own, empty until
+    /// it is seeded ([`set_of`](Self::set_of)), and an admission of its own, under an identity
+    /// the table gives it. An empty set admits nobody, which is the safe direction to be wrong
+    /// in. Nothing serves a connection admitted under it, and no door answers under it, until a
+    /// handler is given ([`serve_standing`](Self::serve_standing)). It is asked for by its key.
     ///
     /// Refused where the node holds a standing whose key has the same Montgomery form: a door
     /// answers under no two such. The table may hold more standings than a door does
     /// ([`MAX_DOOR_KEYS`]); one past the bound is in no listener door until one before it leaves.
-    pub fn stand(&self, key: SigningKey) -> Result<(), TransportError> {
+    pub fn stand_node(&self, key: SigningKey) -> Result<(), TransportError> {
         let id = self.fresh_id();
-        let mut table = self.standings.write().unwrap();
-        if table.standings.iter().any(|s| same_form(&s.key, &key)) {
-            return Err(TransportError::ConfigError("a node holds no two standings of one Montgomery form".into()));
+        let mut table = self.standings.table.write().unwrap();
+        if table.standings.iter().any(|s| same_form(s.holds.signing(), &key)) {
+            return Err(one_form());
         }
-        let (set, admission) = (Arc::new(RwLock::new(HashSet::new())), Admission::default());
-        let admits = Arc::new(HeldKeys::new(Arc::clone(&set), admission.clone()));
-        table.standings.push(Standing { id, key, set, admission, admits, handler: None });
+        table.standings.push(fresh_standing(id, Holds::Node(key)));
         table.rebuild();
         drop(table);
-        self.standings_changed.notify_one();
+        self.standings.changed();
         Ok(())
     }
 
-    /// Replace the standing under `leaving` (an Ed25519 public key) by one under `key`, in one
-    /// change of the table: the later standing takes the earlier one's place in the order, its
-    /// live set, its admission and its handler, under an identity of its own. The kept door is
-    /// built once, so no read of it holds both or neither; the earlier standing's reservations
-    /// end at the reconcile the change wakes, and the later one's are made.
+    /// Stand `person` under the device key `held` carries, until the time it carries: their
+    /// doors answer under its Montgomery form, as a node's do under its own key. The key is the
+    /// standing's one copy; what is made from the standing shares it.
     ///
-    /// Refused, changing nothing, where no standing is under `leaving`, or where another
-    /// standing's key has the Montgomery form of `key`.
+    /// Where `person` stands already, their standing is replaced in one change of the table:
+    /// the later standing takes the earlier one's place in the order, its live set, its
+    /// admission and its handler, under an identity of its own; the kept door is built once, so
+    /// no read of it holds both or neither; the earlier standing's reservations end at the
+    /// reconcile the change wakes, and the later one's are made. Where `person` does not stand,
+    /// the standing is new, with a set and an admission of its own and no handler until one is
+    /// given ([`serve_person`](Self::serve_person)).
+    ///
+    /// `Ok(false)`, registering nothing, where the time `held` carries is at or before now.
+    /// Refused, changing nothing, where another standing's key has the Montgomery form of this
+    /// one, and where `held` carries a time ([`Ends::Until`]) and the listener's timer is not
+    /// running and cannot be started (no tokio runtime is current): a standing with a time is
+    /// registered only where the timer that lets it go at that time runs. A key with no sealed
+    /// copy has no time and needs no timer. The first call starts the timer, which lets a
+    /// standing go at its time with nothing else to notice it ([`drop_ended`](Self::drop_ended)).
+    pub fn stand_person(&self, person: &str, held: Held) -> Result<bool, TransportError> {
+        let Held { key, ends } = held;
+        self.timer_for(ends)?;
+        if !ends.live_at(self.now()) {
+            return Ok(false);
+        }
+        let id = self.fresh_id();
+        let mut table = self.standings.table.write().unwrap();
+        let at = table.standings.iter().position(|s| s.holds.person() == Some(person));
+        put_person(&mut table, at, id, person, key, ends)?;
+        table.rebuild();
+        drop(table);
+        self.standings.changed();
+        Ok(true)
+    }
+
+    /// Read `person`'s device key again: `read` is what the read answered. Where it is the key
+    /// `person` stands under, the time it carries is the standing's time, later or earlier, and
+    /// the standing keeps its identity and its reservations; where it is another key, the
+    /// standing is replaced, as [`stand_person`](Self::stand_person) replaces it; where nothing
+    /// was read, or what was read is past its time, the standing leaves. Nothing where `person`
+    /// does not stand.
+    ///
+    /// **One step.** The comparison of the key read with the standing's key and the change it
+    /// decides are made in one hold of the table's write lock, so no other change of the table
+    /// falls between them. Refused, changing nothing, where another standing's key has the
+    /// Montgomery form of the key read, or where what was read carries a time and the
+    /// listener's timer cannot run ([`stand_person`](Self::stand_person)).
+    pub fn person_read_again(&self, person: &str, read: Option<Held>) -> Result<(), TransportError> {
+        if let Some(held) = &read {
+            self.timer_for(held.ends)?;
+        }
+        let now = self.now();
+        let id = self.fresh_id();
+        let door_changed = {
+            let mut table = self.standings.table.write().unwrap();
+            let Some(at) = table.standings.iter().position(|s| s.holds.person() == Some(person)) else {
+                return Ok(());
+            };
+            match read {
+                Some(Held { key, ends }) if ends.live_at(now) => {
+                    if key.public_bytes() == table.standings[at].public() {
+                        if let Holds::Person { ends: kept, .. } = &mut table.standings[at].holds {
+                            *kept = ends;
+                        }
+                        table.reckon();
+                        false
+                    } else {
+                        put_person(&mut table, Some(at), id, person, key, ends)?;
+                        table.rebuild();
+                        true
+                    }
+                }
+                _ => {
+                    table.standings.remove(at);
+                    table.rebuild();
+                    true
+                }
+            }
+        };
+        if door_changed {
+            self.standings.changed();
+        } else {
+            self.standings.moved_only();
+        }
+        Ok(())
+    }
+
+    /// Let go of every person's standing whose time is at or before `now`, under the table's
+    /// lock: the kept door is built again without them, the reservation loop is woken to end
+    /// their reservations, and the listener's timer is set again. Answers who left. A node's
+    /// standing and a person's with no sealed copy have no time and never leave here; a
+    /// standing that does not leave keeps its identity and its reservations, and where none
+    /// leaves the kept door is the one it was.
+    pub fn drop_ended(&self, now: i64) -> Vec<String> {
+        drop_ended_in(&self.standings, now)
+    }
+
+    /// Start the listener's timer where a standing with `ends` needs it: refused where `ends` is
+    /// a time and the timer is not running and cannot be started. A key with no sealed copy has
+    /// no time; the timer is still started where it can be.
+    fn timer_for(&self, ends: Ends) -> Result<(), TransportError> {
+        self.start_timer();
+        match ends {
+            Ends::Until(_) if !self.timer_started.load(Ordering::Acquire) => Err(TransportError::ConfigError(
+                "a standing with a time is registered only where the listener's timer runs, and no runtime is here to run it"
+                    .into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Start the listener's timer, once, where a runtime is running to hold it.
+    fn start_timer(&self) {
+        if self.timer_started.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.timer_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let watch = self.standings.moved.subscribe();
+        runtime.spawn(run_timer(Arc::downgrade(&self.standings), watch));
+    }
+
+    /// Replace the standing under `leaving` (an Ed25519 public key) by a node's standing under
+    /// `key`, in one change of the table: the later standing takes the earlier one's place in
+    /// the order, its live set, its admission and its handler, under an identity of its own.
+    /// The kept door is built once, so no read of it holds both or neither; the earlier
+    /// standing's reservations end at the reconcile the change wakes, and the later one's are
+    /// made.
+    ///
+    /// Refused, changing nothing, where no node's standing is under `leaving` (a person's
+    /// standing under it included: it is replaced by its person, through
+    /// [`stand_person`](Self::stand_person)), or where another standing's key has the
+    /// Montgomery form of `key`.
     pub fn replace(&self, leaving: &[u8; 32], key: SigningKey) -> Result<(), TransportError> {
         let id = self.fresh_id();
-        let mut table = self.standings.write().unwrap();
-        let Some(at) = table.standings.iter().position(|s| &s.public() == leaving) else {
-            return Err(TransportError::ConfigError("no standing is under the key to be replaced".into()));
+        let mut table = self.standings.table.write().unwrap();
+        let Some(at) = table.standings.iter().position(|s| s.is_node_under(leaving)) else {
+            return Err(TransportError::ConfigError("no node's standing is under the key to be replaced".into()));
         };
-        if table.standings.iter().enumerate().any(|(i, s)| i != at && same_form(&s.key, &key)) {
-            return Err(TransportError::ConfigError("a node holds no two standings of one Montgomery form".into()));
+        if table.standings.iter().enumerate().any(|(i, s)| i != at && same_form(s.holds.signing(), &key)) {
+            return Err(one_form());
         }
-        let earlier = &table.standings[at];
-        let later = Standing {
-            id,
-            key,
-            set: Arc::clone(&earlier.set),
-            admission: earlier.admission.clone(),
-            admits: Arc::clone(&earlier.admits),
-            handler: earlier.handler.clone(),
-        };
+        let later = succeeding(&table.standings[at], id, Holds::Node(key));
         table.standings[at] = later;
         table.rebuild();
         drop(table);
-        self.standings_changed.notify_one();
+        self.standings.changed();
         Ok(())
     }
 
-    /// Give the standing under `key` (an Ed25519 public key) the handler that serves a
+    /// Give the node's standing under `key` (an Ed25519 public key) the handler that serves a
     /// connection admitted under it, in place of any it had, and a new identity: a connection
     /// admitted before is not served by it, and its reservations are made again. `false` where
-    /// no standing is under that key.
+    /// no node's standing is under that key; a person's is served by its person
+    /// ([`serve_person`](Self::serve_person)).
     pub fn serve_standing(&self, key: &[u8; 32], handler: PeerHandler) -> bool {
+        self.serve_where(|s| s.is_node_under(key), handler)
+    }
+
+    /// [`serve_standing`](Self::serve_standing), for `person`'s standing.
+    pub fn serve_person(&self, person: &str, handler: PeerHandler) -> bool {
+        self.serve_where(|s| s.holds.person() == Some(person), handler)
+    }
+
+    fn serve_where(&self, which: impl Fn(&Standing) -> bool, handler: PeerHandler) -> bool {
         let id = self.fresh_id();
-        self.change(|table| match table.standings.iter_mut().find(|s| &s.public() == key) {
+        self.change(|table| match table.standings.iter_mut().find(|s| which(s)) {
             Some(standing) => {
                 standing.handler = Some(handler);
                 standing.id = id;
@@ -548,14 +879,26 @@ impl Reachability {
         })
     }
 
-    /// Remove the standing under `key`: the kept door is built again without it, a connection
-    /// admitted under it and not yet served is served by no handler, and its reservations end
-    /// at the reconcile the change wakes, with the tasks answering their circuits. A connection
-    /// already given its handler keeps it until it closes. `false` where none was.
+    /// Remove the node's standing under `key`: the kept door is built again without it, a
+    /// connection admitted under it and not yet served is served by no handler, and its
+    /// reservations end at the reconcile the change wakes, with the tasks answering their
+    /// circuits. A connection already given its handler keeps it until it closes. `false` where
+    /// no node's standing was under it; a person's leaves by its person
+    /// ([`withdraw_person`](Self::withdraw_person)).
     pub fn withdraw(&self, key: &[u8; 32]) -> bool {
+        self.withdraw_where(|s| s.is_node_under(key))
+    }
+
+    /// [`withdraw`](Self::withdraw), for `person`'s standing: their key leaves this crate with
+    /// it, once what was made from the standing has ended.
+    pub fn withdraw_person(&self, person: &str) -> bool {
+        self.withdraw_where(|s| s.holds.person() == Some(person))
+    }
+
+    fn withdraw_where(&self, which: impl Fn(&Standing) -> bool) -> bool {
         self.change(|table| {
             let before = table.standings.len();
-            table.standings.retain(|s| &s.public() != key);
+            table.standings.retain(|s| !which(s));
             table.standings.len() != before
         })
     }
@@ -565,7 +908,7 @@ impl Reachability {
     /// carrier's link costs [`MAX_DOOR_KEYS`] trials whatever the table holds. A reservation's
     /// door and a contact's are not built from the table and are not padded.
     pub fn holds_people(&self) {
-        let mut table = self.standings.write().unwrap();
+        let mut table = self.standings.table.write().unwrap();
         if table.pads.is_none() {
             table.pads = Some(Pads::new());
             table.rebuild();
@@ -574,38 +917,102 @@ impl Reachability {
 
     /// The Ed25519 key of each standing registered, in the order they were.
     pub fn standing_keys(&self) -> Vec<[u8; 32]> {
-        self.standings.read().unwrap().standings.iter().map(Standing::public).collect()
+        self.standings.read().standings.iter().map(Standing::public).collect()
     }
 
-    /// The live set of the standing under `key`. Cloning shares: the doors and the reservations
-    /// of that standing admit from it, and announce to it.
+    /// The people who stand, in the order they came to stand.
+    pub fn people(&self) -> Vec<String> {
+        self.standings.read().standings.iter().filter_map(|s| s.holds.person().map(str::to_string)).collect()
+    }
+
+    /// `person`'s standing as it is now, where they stand: its identity, its public key and
+    /// its time. The key itself is not answered.
+    pub fn person_standing(&self, person: &str) -> Option<PersonStanding> {
+        self.standings.read().standings.iter().find_map(|s| match &s.holds {
+            Holds::Person { person: p, ends, .. } if p == person => {
+                Some(PersonStanding { id: s.id, public: s.public(), ends: *ends })
+            }
+            _ => None,
+        })
+    }
+
+    /// The live set of the node's standing under `key`. Cloning shares: the doors and the
+    /// reservations of that standing admit from it, and announce to it. `None` for a person's
+    /// standing, whose set is asked for by its person ([`set_of_person`](Self::set_of_person)).
     pub fn set_of(&self, key: &[u8; 32]) -> Option<Arc<RwLock<HashSet<VerifyingKey>>>> {
-        self.standings.read().unwrap().standings.iter().find(|s| &s.public() == key).map(|s| Arc::clone(&s.set))
+        self.standings.read().standings.iter().find(|s| s.is_node_under(key)).map(|s| Arc::clone(&s.set))
     }
 
-    /// The admission of the standing under `key`. Cloning shares.
+    /// The admission of the node's standing under `key`. Cloning shares. `None` for a person's
+    /// ([`admission_of_person`](Self::admission_of_person)).
     pub fn admission_of(&self, key: &[u8; 32]) -> Option<Admission> {
-        self.standings.read().unwrap().standings.iter().find(|s| &s.public() == key).map(|s| s.admission.clone())
+        self.standings.read().standings.iter().find(|s| s.is_node_under(key)).map(|s| s.admission.clone())
+    }
+
+    /// [`set_of`](Self::set_of), for `person`'s standing.
+    pub fn set_of_person(&self, person: &str) -> Option<Arc<RwLock<HashSet<VerifyingKey>>>> {
+        self.standings.read().standings.iter().find(|s| s.holds.person() == Some(person)).map(|s| Arc::clone(&s.set))
+    }
+
+    /// [`admission_of`](Self::admission_of), for `person`'s standing.
+    pub fn admission_of_person(&self, person: &str) -> Option<Admission> {
+        self.standings.read().standings.iter().find(|s| s.holds.person() == Some(person)).map(|s| s.admission.clone())
     }
 
     /// The handler of the standing that admitted a connection: `answered` is the key the
     /// connection names ([`kotton_net::transport::quic::QuicChannel::answered_under`]) and `by`
     /// the identity ([`kotton_net::transport::quic::QuicChannel::answered_by`]). `None` where
     /// the standing under that key now is not the one that admitted it (withdrawn, registered
-    /// again, given another handler), where none is, or where it has no handler; the connection
-    /// is then let go.
+    /// again, given another handler), where none is, where it has no handler, or where its time
+    /// is at or before now; the connection is then let go.
     pub fn handler_for(&self, answered: &[u8; 32], by: Option<u64>) -> Option<PeerHandler> {
         handler_in(&self.standings, answered, by)
     }
 
-    /// Whether the standing under `key` has a handler.
+    /// Whether the node's standing under `key` has a handler. `false` for a person's
+    /// ([`is_person_served`](Self::is_person_served)).
     pub fn is_served(&self, key: &[u8; 32]) -> bool {
-        self.standings.read().unwrap().standings.iter().any(|s| &s.public() == key && s.handler.is_some())
+        self.standings.read().standings.iter().any(|s| s.is_node_under(key) && s.handler.is_some())
+    }
+
+    /// Whether `person`'s standing has a handler.
+    pub fn is_person_served(&self, person: &str) -> bool {
+        self.standings.read().standings.iter().any(|s| s.holds.person() == Some(person) && s.handler.is_some())
     }
 
     /// Whether any standing has a handler: a link a carrier hands in is answered only then.
     pub fn serves(&self) -> bool {
-        self.standings.read().unwrap().standings.iter().any(|s| s.handler.is_some())
+        self.standings.read().standings.iter().any(|s| s.handler.is_some())
+    }
+
+    /// Open the listener an introduction asked for, for the standing `whom` names alone: under
+    /// that standing's key, hearing only `expect` on `bind`, admitting `peer_key` alone and
+    /// holding one session ([`listen_introduced`](kotton_net::transport::quic::introduced::listen_introduced)).
+    /// Answers the listener and the standing it was opened for, which says when that standing
+    /// leaves and which handler the table holds for it ([`IntroducedFor`]).
+    ///
+    /// Refused, opening nothing, where `whom` does not stand, stands with no handler, or is past
+    /// its time.
+    pub fn listen_introduced_for(
+        &self,
+        whom: &Whom,
+        peer_key: [u8; 32],
+        bind: SocketAddr,
+        expect: kotton_net::transport::quic::introduced::IntroducedPeer,
+    ) -> Result<(QuicDoorListener, IntroducedFor)> {
+        let watch = self.standings.moved.subscribe();
+        let now = self.now();
+        let (id, key) = self
+            .standings
+            .read()
+            .standings
+            .iter()
+            .find(|s| whom.is(s) && s.handler.is_some() && s.holds.live_at(now))
+            .map(|s| (s.id, s.holds.responder()))
+            .ok_or_else(|| anyhow::anyhow!("this device answers no introductions under that standing"))?;
+        let (listener, _counts) = kotton_net::transport::quic::introduced::listen_introduced(key.key(), peer_key, bind, expect)
+            .map_err(|e| anyhow::anyhow!("the introduced listener could not open: {e}"))?;
+        Ok((listener, IntroducedFor { id, shared: Arc::clone(&self.standings), watch }))
     }
 
     /// A snapshot of the live reachability config — what the dial side reads
@@ -649,17 +1056,17 @@ impl Reachability {
 
     /// The kept door, wherever one of this person's own devices reaches this node: the peer
     /// listener and a link a carrier hands in. Built when the table changes ([`door_of`]); a
-    /// hand-out is the one `Arc`.
+    /// hand-out is the one `Arc`, once the standings past their time have left ([`kept_door`]).
     fn peer_door(&self) -> Arc<Door> {
-        Arc::clone(&self.standings.read().unwrap().door)
+        kept_door(&self.standings)
     }
 
     /// The source of doors a listener is handed: the kept door ([`peer_door`](Self::peer_door)),
     /// so a standing registered or withdrawn is seen at the next connection without a new
-    /// bind, and a connection costs one read of it.
+    /// bind, and a connection costs one read of it and one comparison of the time.
     pub fn doors(&self) -> Doors {
         let standings = Arc::clone(&self.standings);
-        Arc::new(move || Arc::clone(&standings.read().unwrap().door))
+        Arc::new(move || kept_door(&standings))
     }
 
     /// Bind the QUIC peer listener on `port`: the handshake on each connection's one stream,
@@ -784,7 +1191,7 @@ impl Reachability {
                 self.relay_wanted.store(0, std::sync::atomic::Ordering::Relaxed);
                 tokio::select! {
                     _ = self.relay_changed.notified() => {}
-                    _ = self.standings_changed.notified() => {}
+                    _ = self.standings.standings_changed.notified() => {}
                 }
                 continue;
             }
@@ -798,9 +1205,10 @@ impl Reachability {
                 .collect();
 
             // The identities this device should currently be dialable under, at each relay it
-            // holds ([`wanted_of`]).
-            let standings: Vec<Standing> = self.standings.read().unwrap().standings.clone();
-            let mut desired = wanted_of(&standings, &relays, now);
+            // holds ([`wanted_of`]), once the standings past their time have left.
+            self.drop_ended(self.now());
+            let standings: Vec<Standing> = self.standings.read().standings.clone();
+            let mut desired = wanted_of(&standings, &relays, now, &self.standings);
             // The copy of the table is not kept past the reconcile.
             drop(standings);
 
@@ -869,12 +1277,12 @@ impl Reachability {
                         // not the identity's: the contact knows the pair and
                         // nothing about the machine answering for it. The door
                         // is known by this key, and admits the one key below.
-                        responder_key: handle.signing_key.clone(),
+                        responder: Responder::Bare(Box::new(handle.signing_key.clone())),
                         admit: Arc::new(RwLock::new(admit)),
                         // No admission-by-proof at a mailbox: the one key
                         // above is the whole of who may arrive.
                         admission: Admission::default(),
-                        handler: door_handler.clone(),
+                        serves: Serves::Handler(door_handler.clone()),
                         standing: None,
                     });
                 }
@@ -908,10 +1316,10 @@ impl Reachability {
                         w.relay_key,
                         w.addresses,
                         w.reservation_key,
-                        w.responder_key,
+                        w.responder,
                         w.admit,
                         w.admission,
-                        serves_of(w.standing, w.handler, &self.standings),
+                        w.serves,
                         w.standing,
                         Arc::clone(&self.relay_live),
                         slot.clone(),
@@ -929,7 +1337,7 @@ impl Reachability {
                     tracing::info!("relay changed; moving reservations to the new relay");
                     self.end_every_reservation();
                 }
-                _ = self.standings_changed.notified() => {}
+                _ = self.standings.standings_changed.notified() => {}
                 _ = tokio::time::sleep(RESERVATION_RECHECK_INTERVAL) => {}
             }
         }
@@ -948,28 +1356,35 @@ impl Reachability {
 
 /// The reservations each standing that is served wants held at each of `relays` at `now`: for
 /// each, the handles its own key derives with each key of its own set, each answering under
-/// that standing's key, admitting from its set and admission, and served by its handler. The
-/// slot is the relay, the label and the standing's identity, so a standing registered again,
-/// or given another handler, wants reservations of its own, and one the change did not touch
-/// wants the ones it held.
-fn wanted_of(standings: &[Standing], relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)], now: u64) -> Vec<Wanted> {
+/// that standing's key, admitting from its set and admission, and served by the handler `table`
+/// holds for it when a circuit arrives. The slot is the relay, the label and the standing's
+/// identity, so a standing registered again, or given another handler, wants reservations of its
+/// own, and one the change did not touch wants the ones it held.
+fn wanted_of(
+    standings: &[Standing],
+    relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)],
+    now: u64,
+    table: &Standings,
+) -> Vec<Wanted> {
     let mut desired = Vec::new();
     for standing in standings {
-        let Some(handler) = &standing.handler else { continue };
+        if standing.handler.is_none() {
+            continue;
+        }
         let peers: Vec<[u8; 32]> = standing.set.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
         for (relay, relay_key, addresses) in relays {
             for peer in &peers {
-                for handle in rendezvous::reservation_handles(&standing.key, peer, now) {
+                for handle in rendezvous::reservation_handles(standing.holds.signing(), peer, now) {
                     let fingerprint = handle.did.to_string();
                     desired.push(Wanted {
                         slot: format!("{relay} {fingerprint} {}", standing.id),
                         relay_key: *relay_key,
                         addresses: Arc::clone(addresses),
                         reservation_key: handle.signing_key,
-                        responder_key: standing.key.clone(),
+                        responder: standing.holds.responder(),
                         admit: Arc::clone(&standing.set),
                         admission: standing.admission.clone(),
-                        handler: handler.clone(),
+                        serves: Serves::Standing(Arc::clone(table)),
                         standing: Some(standing.id),
                     });
                 }
@@ -993,15 +1408,14 @@ struct Wanted {
     addresses: Arc<RelayAddresses>,
     /// Proves the label to the relay.
     reservation_key: SigningKey,
-    /// The key a served circuit's handshake answers under.
-    responder_key: SigningKey,
+    /// The key a served circuit's handshake answers under: for a standing's reservation, the
+    /// standing's own, shared with it.
+    responder: Responder,
     /// Whose keys the door admits there.
     admit: Arc<RwLock<HashSet<VerifyingKey>>>,
     admission: Admission,
-    /// What serves a circuit admitted there: for a contact's door, this; for a standing's
-    /// reservation, the handler the table holds for the standing `standing` names, asked at each
-    /// circuit, and this is not read.
-    handler: PeerHandler,
+    /// What serves a circuit admitted there.
+    serves: Serves,
     /// The identity of the standing the reservation is made for, which its door names to each
     /// circuit it admits; none for a contact's door, which is no standing's.
     standing: Option<u64>,
@@ -1011,19 +1425,11 @@ struct Wanted {
 #[derive(Clone)]
 enum Serves {
     /// A standing's reservation: the handler of the standing that admitted the circuit, where
-    /// it is the one registered now ([`handler_in`]), asked at each circuit.
+    /// it is the one registered now and its time has not come ([`handler_in`]), asked of the
+    /// table at each circuit.
     Standing(Standings),
     /// A contact's door: this one handler.
     Handler(PeerHandler),
-}
-
-/// What serves the circuits of a reservation made for `standing`: the table, asked at each
-/// circuit, for a standing's; `handler` for a contact's door.
-fn serves_of(standing: Option<u64>, handler: PeerHandler, table: &Standings) -> Serves {
-    match standing {
-        Some(_) => Serves::Standing(Arc::clone(table)),
-        None => Serves::Handler(handler),
-    }
 }
 
 impl Serves {
@@ -1050,18 +1456,19 @@ where
 /// Hold one reservation under `reservation_key`'s label, reconnecting until aborted.
 ///
 /// The reservation *label* is that key's (a pair handle); the
-/// handshake inside a served circuit answers under `device_key`, the key of the one standing
-/// the reservation is made for, and admits whom that standing's live `set` and `admission`
-/// admit, asked at every circuit — the label is how a dial finds this door, never who answers
-/// there. A circuit it admits is served by what `serves` names: for a standing's reservation,
-/// whose door names the standing's identity, only where that standing is the one registered
-/// now. The drain and the tasks answering its circuits are this task's, and end with it.
+/// handshake inside a served circuit answers under `responder`, the key of the one standing
+/// the reservation is made for (shared with it), and admits whom that standing's live `set` and
+/// `admission` admit, asked at every circuit — the label is how a dial finds this door, never
+/// who answers there. A circuit it admits is served by what `serves` names: for a standing's
+/// reservation, whose door names the standing's identity, only where that standing is the one
+/// registered now and its time has not come. The drain and the tasks answering its circuits are
+/// this task's, and end with it, and so does its share of the key.
 #[allow(clippy::too_many_arguments)]
 async fn hold_reservation(
     key: KeyOnRecord,
     addresses: Arc<RelayAddresses>,
     reservation_key: SigningKey,
-    device_key: SigningKey,
+    responder: Responder,
     set: Arc<RwLock<HashSet<VerifyingKey>>>,
     admission: Admission,
     serves: Serves,
@@ -1076,7 +1483,7 @@ async fn hold_reservation(
     let mut drain = tokio::task::JoinSet::new();
     drain.spawn(drain_circuits(rx, serves));
 
-    let door = reservation_door(&device_key, set, admission, standing);
+    let door = reservation_door(&responder, set, admission, standing);
     loop {
         // Each stand in a channel of its own at this relay, held to its key: the relay's key
         // from its line, so a channel that delivers another is closed. A door at a relay whose
@@ -1119,34 +1526,189 @@ async fn hold_reservation(
     }
 }
 
-/// The door one reservation answers at: under `device_key` alone, admitting whom `set` and
+/// The door one reservation answers at: under `responder` alone, admitting whom `set` and
 /// `admission` admit, and naming `standing`'s identity to each circuit it admits (a contact's
 /// door, which is no standing's, names none). Not padded: a reservation's label is one
 /// standing's.
 fn reservation_door(
-    device_key: &SigningKey,
+    responder: &Responder,
     set: Arc<RwLock<HashSet<VerifyingKey>>>,
     admission: Admission,
     standing: Option<u64>,
 ) -> Arc<Door> {
     let admits: Arc<dyn kotton_net::transport::Admits> = Arc::new(HeldKeys::new(set, admission));
     match standing {
-        Some(id) => Arc::new(Door::new(vec![DoorStanding::numbered(device_key, admits, id)]).expect("a door of one standing")),
-        None => Arc::new(Door::one(device_key, admits)),
+        Some(id) => Arc::new(Door::new(vec![DoorStanding::numbered(responder.key(), admits, id)]).expect("a door of one standing")),
+        None => Arc::new(Door::one(responder.key(), admits)),
     }
 }
 
 /// The handler of the standing in `table` under `answered` whose identity is `by`, where it is
-/// the one registered now and has a handler ([`Reachability::handler_for`]).
+/// the one registered now, has a handler, and its time has not come ([`Reachability::handler_for`]):
+/// a standing past its time serves nothing, whether or not anything has let it go yet.
 fn handler_in(table: &Standings, answered: &[u8; 32], by: Option<u64>) -> Option<PeerHandler> {
     let by = by?;
+    let now = table.now();
     table
         .read()
-        .unwrap()
         .standings
         .iter()
-        .find(|s| &s.public() == answered && s.id == by)
+        .find(|s| &s.public() == answered && s.id == by && s.holds.live_at(now))
         .and_then(|s| s.handler.clone())
+}
+
+/// The handler of the standing whose identity is `id`, where it is registered now and its time
+/// has not come.
+fn handler_of(table: &Shared, id: u64) -> Option<PeerHandler> {
+    let now = table.now();
+    table.read().standings.iter().find(|s| s.id == id && s.holds.live_at(now)).and_then(|s| s.handler.clone())
+}
+
+/// The kept door, once the standings past their time have left: one comparison of now with the
+/// earliest time kept beside the door, and the door as it is where none has come.
+fn kept_door(shared: &Shared) -> Arc<Door> {
+    let now = shared.now();
+    {
+        let table = shared.read();
+        if table.earliest.is_none_or(|earliest| earliest > now) {
+            return Arc::clone(&table.door);
+        }
+    }
+    drop_ended_in(shared, now);
+    Arc::clone(&shared.read().door)
+}
+
+/// [`Reachability::drop_ended`], on the shared table.
+fn drop_ended_in(shared: &Shared, now: i64) -> Vec<String> {
+    let mut left = Vec::new();
+    {
+        let mut table = shared.table.write().unwrap();
+        table.standings.retain(|s| match &s.holds {
+            Holds::Person { person, ends, .. } if !ends.live_at(now) => {
+                left.push(person.clone());
+                false
+            }
+            _ => true,
+        });
+        if left.is_empty() {
+            return left;
+        }
+        table.rebuild();
+    }
+    shared.changed();
+    tracing::info!(count = left.len(), "standings past their time let go");
+    left
+}
+
+/// The listener's timer: sleeps to the earliest time among the standings, and at most
+/// [`TIMER_LOOKS_WITHIN_SECS`], then lets go of what has ended; set again at every change of the
+/// table. It rests on no relay, no connection and no call from outside, and ends with the table.
+async fn run_timer(shared: Weak<Shared>, mut moved: tokio::sync::watch::Receiver<u64>) {
+    loop {
+        let wait = {
+            let Some(shared) = shared.upgrade() else { return };
+            let now = shared.now();
+            let until = shared.read().earliest.map_or(TIMER_LOOKS_WITHIN_SECS, |earliest| earliest - now);
+            Duration::from_secs(until.clamp(0, TIMER_LOOKS_WITHIN_SECS) as u64)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {
+                let Some(shared) = shared.upgrade() else { return };
+                let now = shared.now();
+                drop_ended_in(&shared, now);
+            }
+            changed = moved.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A standing an introduced listener was opened for ([`Reachability::listen_introduced_for`]):
+/// what serves its session, and when it leaves.
+pub struct IntroducedFor {
+    id: u64,
+    shared: Arc<Shared>,
+    watch: tokio::sync::watch::Receiver<u64>,
+}
+
+impl IntroducedFor {
+    /// The handler the table holds for the standing now; none once it has left, been given
+    /// another handler, or come to its time.
+    pub fn handler(&self) -> Option<PeerHandler> {
+        handler_of(&self.shared, self.id)
+    }
+
+    /// Returns once the standing is no longer the one registered: withdrawn, replaced, given
+    /// another handler, or let go at its time.
+    pub async fn left(&mut self) {
+        loop {
+            if self.handler().is_none() {
+                return;
+            }
+            if self.watch.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A standing of `holds` under identity `id`, with a set and an admission of its own and no
+/// handler.
+fn fresh_standing(id: u64, holds: Holds) -> Standing {
+    let (set, admission) = (Arc::new(RwLock::new(HashSet::new())), Admission::default());
+    let admits = Arc::new(HeldKeys::new(Arc::clone(&set), admission.clone()));
+    Standing { id, holds, set, admission, admits, handler: None }
+}
+
+/// Put `person`'s standing under `key` until `ends` into `table`, in place of the one at `at`
+/// (which takes its set, its admission and its handler) or as a new one, under identity `id`.
+/// Refused, changing nothing, where another standing's key has the same Montgomery form. The
+/// caller rebuilds the door.
+fn put_person(
+    table: &mut Table,
+    at: Option<usize>,
+    id: u64,
+    person: &str,
+    key: DeviceKey,
+    ends: Ends,
+) -> Result<(), TransportError> {
+    if table
+        .standings
+        .iter()
+        .enumerate()
+        .any(|(i, s)| Some(i) != at && same_form(s.holds.signing(), key.signing_key()))
+    {
+        return Err(one_form());
+    }
+    let holds = Holds::Person { person: person.to_string(), key: Arc::new(key), ends };
+    match at {
+        Some(at) => {
+            let later = succeeding(&table.standings[at], id, holds);
+            table.standings[at] = later;
+        }
+        None => table.standings.push(fresh_standing(id, holds)),
+    }
+    Ok(())
+}
+
+/// The standing that takes `earlier`'s place: its live set, its admission and its handler, under
+/// `holds` and identity `id`.
+fn succeeding(earlier: &Standing, id: u64, holds: Holds) -> Standing {
+    Standing {
+        id,
+        holds,
+        set: Arc::clone(&earlier.set),
+        admission: earlier.admission.clone(),
+        admits: Arc::clone(&earlier.admits),
+        handler: earlier.handler.clone(),
+    }
+}
+
+fn one_form() -> TransportError {
+    TransportError::ConfigError("a node holds no two standings of one Montgomery form".into())
 }
 
 /// Whether two keys have one Montgomery form: a door answers under no two such.
@@ -1169,7 +1731,7 @@ fn door_of(standings: &[Standing], pads: Option<&Pads>) -> Door {
         .take(MAX_DOOR_KEYS)
         .map(|s| {
             let admits: Arc<dyn kotton_net::transport::Admits> = s.admits.clone();
-            DoorStanding::numbered(&s.key, admits, s.id)
+            DoorStanding::numbered(s.holds.signing(), admits, s.id)
         })
         .collect();
     let built = match pads {
@@ -1455,7 +2017,7 @@ pub(crate) mod tests {
     /// A node holding one standing, under `key`.
     pub(crate) fn standing(nat: NatNetworkConfig, key: SigningKey) -> Reachability {
         let reach = Reachability::new(nat);
-        reach.stand(key).expect("the first standing");
+        reach.stand_node(key).expect("the first standing");
         reach
     }
 
@@ -2523,7 +3085,7 @@ mod link_tests {
             "a standing not yet registered is unanswered"
         );
 
-        device.stand(second.clone()).expect("a second standing");
+        device.stand_node(second.clone()).expect("a second standing");
         device.serve_standing(&second.verifying_key().to_bytes(), tagged("second"));
         device.set_of(&second.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
         assert!(ask_at_listener(addr, &dialer, &second).await.is_ok(), "added: seen at the listener's next connection");
@@ -2550,7 +3112,7 @@ mod link_tests {
         let (first, second, dialer) = (SigningKey::from_bytes(&[93; 32]), SigningKey::from_bytes(&[94; 32]), SigningKey::from_bytes(&[95; 32]));
         let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
         for (key, tag) in [(&first, "first"), (&second, "second")] {
-            device.stand(key.clone()).expect("a standing");
+            device.stand_node(key.clone()).expect("a standing");
             device.serve_standing(&key.verifying_key().to_bytes(), tagged(tag));
             device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
         }
@@ -2574,7 +3136,7 @@ mod link_tests {
         use kotton_net::transport::DialEnded;
         let (key, dialer) = (SigningKey::from_bytes(&[97; 32]), SigningKey::from_bytes(&[98; 32]));
         let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
-        device.stand(key.clone()).unwrap();
+        device.stand_node(key.clone()).unwrap();
         device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(&dialer));
         let listener = Arc::new(device.bind_peer_listener(0).await.expect("the listener binds"));
         let addr = listener.local_addr();
@@ -2609,7 +3171,7 @@ mod link_tests {
     /// The identity the table gives the standing under `key` now.
     fn id_of(device: &Reachability, key: &SigningKey) -> u64 {
         let public = key.verifying_key().to_bytes();
-        device.standings.read().unwrap().standings.iter().find(|s| s.public() == public).expect("a standing").id
+        device.standings.read().standings.iter().find(|s| s.public() == public).expect("a standing").id
     }
 
     /// The tasks holding the standing's reservations under `id`.
@@ -2631,7 +3193,7 @@ mod link_tests {
 
     /// Stand `key`, serve it with a handler tagged `tag`, and admit `peer` under it.
     fn stand_served(device: &Reachability, key: &SigningKey, tag: &'static str, peer: &SigningKey) {
-        device.stand(key.clone()).expect("a standing");
+        device.stand_node(key.clone()).expect("a standing");
         assert!(device.serve_standing(&key.verifying_key().to_bytes(), tagged(tag)));
         device.set_of(&key.verifying_key().to_bytes()).unwrap().write().unwrap().insert(the(peer));
     }
@@ -2708,10 +3270,10 @@ mod link_tests {
         let device = Reachability::new(NatNetworkConfig::default());
         stand_served(&device, &first, "first", &first_peer);
         stand_served(&device, &second, "second", &second_peer);
-        let standings = device.standings.read().unwrap().standings.clone();
+        let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
         let now = rendezvous::unix_now();
-        let wanted = wanted_of(&standings, &relays, now);
+        let wanted = wanted_of(&standings, &relays, now, &device.standings);
         assert_eq!(wanted.len(), 4, "two handles for each standing's one peer");
 
         for (key, peer, other_peer, tag) in [(&first, &first_peer, &second_peer, "first"), (&second, &second_peer, &first_peer, "second")] {
@@ -2723,15 +3285,14 @@ mod link_tests {
             let its: Vec<&Wanted> = wanted.iter().filter(|w| labels.contains(&w.slot)).collect();
             assert_eq!(its.len(), 2, "{tag}: its own labels, under its own identity");
             for w in &its {
-                assert_eq!(w.responder_key.verifying_key().to_bytes(), key.verifying_key().to_bytes(), "{tag}: answers under its own key");
+                assert_eq!(w.responder.key().verifying_key().to_bytes(), key.verifying_key().to_bytes(), "{tag}: answers under its own key");
                 assert!(Arc::ptr_eq(&w.admit, &standing.set), "{tag}: admits from its own set");
-                let answer = w.handler.serve(kotton_net::transport::Peer::Key("a peer".into()), b"1".to_vec()).await;
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["served_by"], tag, "{tag}: its own handler");
+                assert!(matches!(w.serves, Serves::Standing(_)), "{tag}: served by the table");
             }
 
             let w = its[0];
             assert!(its.iter().all(|w| w.standing == Some(standing.id)), "{tag}: made for its own standing");
-            let door = reservation_door(&w.responder_key, Arc::clone(&w.admit), w.admission.clone(), w.standing);
+            let door = reservation_door(&w.responder, Arc::clone(&w.admit), w.admission.clone(), w.standing);
             assert_eq!(door.keys(), vec![key.verifying_key().to_bytes()], "{tag}: the reservation's door is its own key's");
             for (dialer, admitted) in [(peer, true), (other_peer, false)] {
                 let (theirs, ours) = tokio::io::duplex(1 << 16);
@@ -2841,7 +3402,7 @@ mod link_tests {
             assert!(Arc::ptr_eq(&now, &doors()), "{what}: two connections with no change between, two doors");
             was = now;
         };
-        changed("a standing registered", &|| device.stand(first.clone()).unwrap());
+        changed("a standing registered", &|| device.stand_node(first.clone()).unwrap());
         changed("a standing served", &|| assert!(device.serve_standing(&first.verifying_key().to_bytes(), tagged("first"))));
         changed("a standing replaced", &|| device.replace(&first.verifying_key().to_bytes(), second.clone()).unwrap());
         changed("told it holds people", &|| device.holds_people());
@@ -2874,11 +3435,11 @@ mod link_tests {
         assert_eq!(device.peer_door().keys(), public[..MAX_DOOR_KEYS], "the first eight, in the order they came to stand");
 
         let ninth = &keys[MAX_DOOR_KEYS];
-        let standings = device.standings.read().unwrap().standings.clone();
+        let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now());
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
         assert!(
-            wanted.iter().any(|w| w.responder_key.verifying_key() == ninth.verifying_key()),
+            wanted.iter().any(|w| w.responder.key().verifying_key() == ninth.verifying_key()),
             "the ninth holds its reservations"
         );
 
@@ -2887,20 +3448,20 @@ mod link_tests {
     }
 
     /// The reservation `device` wants for the standing under `key`, at one relay, its door,
-    /// and its drain serving what `serves_of` names, as the reservation loop builds them.
+    /// and its drain serving what its `serves` names, as the reservation loop builds them.
     fn a_reservation_of(
         device: &Reachability,
         key: &SigningKey,
     ) -> (Arc<Door>, tokio::sync::mpsc::Sender<RelayedConnection<tokio::io::DuplexStream>>, tokio::task::JoinHandle<()>) {
-        let standings = device.standings.read().unwrap().standings.clone();
+        let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let w = wanted_of(&standings, &relays, rendezvous::unix_now())
+        let w = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings)
             .into_iter()
-            .find(|w| w.responder_key.verifying_key() == key.verifying_key())
+            .find(|w| w.responder.key().verifying_key() == key.verifying_key())
             .expect("a reservation for the standing");
-        let door = reservation_door(&w.responder_key, w.admit, w.admission, w.standing);
+        let door = reservation_door(&w.responder, w.admit, w.admission, w.standing);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let drain = tokio::spawn(drain_circuits(rx, serves_of(w.standing, w.handler, &device.standings)));
+        let drain = tokio::spawn(drain_circuits(rx, w.serves));
         (door, tx, drain)
     }
 
@@ -3078,10 +3639,10 @@ mod link_tests {
     fn a_node_is_refused_a_second_standing_of_one_form_and_no_ninth() {
         let device = Reachability::new(NatNetworkConfig::default());
         let key = SigningKey::from_bytes(&[96; 32]);
-        device.stand(key.clone()).unwrap();
-        assert!(device.stand(key.clone()).is_err(), "two standings of one form");
+        device.stand_node(key.clone()).unwrap();
+        assert!(device.stand_node(key.clone()).is_err(), "two standings of one form");
         for n in 1..=MAX_DOOR_KEYS as u8 {
-            device.stand(SigningKey::from_bytes(&[96 + n; 32])).expect("a standing past a door's bound");
+            device.stand_node(SigningKey::from_bytes(&[96 + n; 32])).expect("a standing past a door's bound");
         }
         assert_eq!(device.standing_keys().len(), MAX_DOOR_KEYS + 1);
         let other = SigningKey::from_bytes(&[97; 32]);
@@ -3090,5 +3651,403 @@ mod link_tests {
         assert_eq!(device.standing_keys().len(), MAX_DOOR_KEYS + 1, "a refused replace changes nothing");
         assert!(device.withdraw(&key.verifying_key().to_bytes()));
         assert!(!device.withdraw(&key.verifying_key().to_bytes()), "withdrawn once");
+    }
+
+    // ── A person's standing: its key, its time ─────────────────────────────────────
+
+    /// A clock the test sets, starting at `at`.
+    fn settable(at: i64) -> (Clock, Arc<std::sync::atomic::AtomicI64>) {
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(at));
+        let read = Arc::clone(&now);
+        (Arc::new(move || read.load(Ordering::SeqCst)), now)
+    }
+
+    /// A node on a clock the test sets, at `nat`.
+    fn on_clock(nat: NatNetworkConfig) -> (Arc<Reachability>, Arc<std::sync::atomic::AtomicI64>, i64) {
+        let at = kotton_common::time::now_secs();
+        let (clock, now) = settable(at);
+        (Arc::new(Reachability::with_clock(nat, clock)), now, at)
+    }
+
+    fn silent_relay() -> NatNetworkConfig {
+        NatNetworkConfig { relay_url: "ws://127.0.0.1:9".into(), ..NatNetworkConfig::default() }
+    }
+
+    /// The device key `[n; 32]` as a read answers it, ending as `ends`.
+    fn held(n: u8, ends: Ends) -> Held {
+        Held { key: DeviceKey::from_bytes(&[n; 32]), ends }
+    }
+
+    /// The bare signing key of the device key `[n; 32]`, for the test's own dials and reads.
+    fn bare(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// Stand `person` under the device key `[n; 32]` until `ends`, serve it with a handler
+    /// tagged `tag`, and admit `peer` under it.
+    fn person_served(device: &Reachability, person: &str, n: u8, ends: Ends, tag: &'static str, peer: &SigningKey) {
+        assert!(device.stand_person(person, held(n, ends)).expect("no other standing of its form"), "stood");
+        assert!(device.serve_person(person, tagged(tag)));
+        device.set_of_person(person).unwrap().write().unwrap().insert(the(peer));
+    }
+
+    /// The people standing in the table, read off the table and not through a hand-out.
+    fn standing_people(device: &Reachability) -> Vec<String> {
+        device.standings.read().standings.iter().filter_map(|s| s.holds.person().map(str::to_string)).collect()
+    }
+
+    /// The kept door as the table holds it, read without a hand-out.
+    fn door_held(device: &Reachability) -> Arc<Door> {
+        Arc::clone(&device.standings.read().door)
+    }
+
+    /// **Dropped with nothing to notice, on the table.** A person stands with a time; no relay
+    /// is configured, no connection arrives and nothing calls in. At the time, `drop_ended`
+    /// answers that person, the table holds no standing for them, and the kept door is another
+    /// `Arc` without their key; the node beside them is as it was.
+    #[tokio::test]
+    async fn a_standing_past_its_time_is_dropped_with_nothing_to_notice_on_the_table() {
+        let (device, now, at) = on_clock(NatNetworkConfig::default());
+        let (node, peer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &peer);
+        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        let node_id = id_of(&device, &node);
+        let before = door_held(&device);
+        assert_eq!(before.keys().len(), 2);
+
+        now.store(at + 30, Ordering::SeqCst);
+        assert_eq!(device.drop_ended(at + 30), vec!["avery".to_string()], "who left");
+        assert!(standing_people(&device).is_empty(), "the table holds no standing for avery");
+        let after = door_held(&device);
+        assert!(!Arc::ptr_eq(&before, &after), "the kept door was not built again");
+        assert_eq!(after.keys(), vec![node.verifying_key().to_bytes()], "the door holds the node alone");
+        assert_eq!(id_of(&device, &node), node_id, "the node's standing is as it was");
+        assert!(device.drop_ended(at + 30).is_empty(), "nobody leaves twice");
+    }
+
+    /// **Dropped with nothing to notice, by the listener's timer under a paused clock.** No
+    /// relay, no connection, no call: the timer the first `stand_person` started lets the
+    /// standing go at its time.
+    #[tokio::test(start_paused = true)]
+    async fn a_standing_past_its_time_is_dropped_by_the_listeners_timer() {
+        let at = kotton_common::time::now_secs();
+        let start = tokio::time::Instant::now();
+        let clock: Clock = Arc::new(move || at + start.elapsed().as_secs() as i64);
+        let device = Reachability::with_clock(NatNetworkConfig::default(), clock);
+        let peer = bare(2);
+        person_served(&device, "avery", 3, Ends::Until(at + 90), "avery", &peer);
+        let before = door_held(&device);
+
+        tokio::time::sleep(Duration::from_secs(89)).await;
+        assert_eq!(standing_people(&device), vec!["avery".to_string()], "before its time it stands");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(standing_people(&device).is_empty(), "the timer did not let the standing go");
+        let after = door_held(&device);
+        assert!(!Arc::ptr_eq(&before, &after), "the kept door was not built again");
+        assert!(after.keys().is_empty());
+    }
+
+    /// **A hand-out at or after the earliest time** hands out a door without that standing,
+    /// with no timer run; a reconcile after it lists no reservation for that standing. And at a
+    /// node whose reservations are held, the standing's reservation task ends once its time has
+    /// come.
+    #[tokio::test]
+    async fn a_hand_out_at_or_after_the_earliest_time_hands_out_a_door_without_that_standing() {
+        let (device, now, at) = on_clock(silent_relay());
+        let (node, peer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &peer);
+        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        let doors = device.doors();
+        assert_eq!(doors().keys().len(), 2, "before its time, both");
+
+        now.store(at + 30, Ordering::SeqCst);
+        assert_eq!(doors().keys(), vec![node.verifying_key().to_bytes()], "the hand-out holds the node alone");
+        assert!(standing_people(&device).is_empty(), "the hand-out let the standing go");
+        let standings = device.standings.read().standings.clone();
+        let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        assert!(
+            wanted.iter().all(|w| w.responder.key().verifying_key() == node.verifying_key()),
+            "a reconcile lists a reservation for the standing that left"
+        );
+
+        let (device, now, at) = on_clock(silent_relay());
+        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        device.spawn_relay_listener();
+        let id = id_of(&device, &bare(3));
+        until("avery's reservations", || (tasks_of(&device, id).len() == 2).then_some(())).await;
+        now.store(at + 30, Ordering::SeqCst);
+        until("avery's reservation tasks end", || tasks(&device).is_empty().then_some(())).await;
+    }
+
+    /// **Nothing is served past the time.** A circuit admitted at a standing's reservation at
+    /// its time, before anything has let the standing go, is given no handler.
+    #[tokio::test]
+    async fn a_circuit_at_a_standings_reservation_at_its_time_is_given_no_handler() {
+        let (device, now, at) = on_clock(NatNetworkConfig::default());
+        let peer = bare(2);
+        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        let (door, drain, draining) = a_reservation_of(&device, &bare(3));
+        assert_eq!(a_circuit(&door, &drain, &peer, &bare(3), || ()).await.as_deref(), Some("avery"), "the control");
+        let served = a_circuit(&door, &drain, &peer, &bare(3), || now.store(at + 30, Ordering::SeqCst)).await;
+        assert_eq!(served, None, "a circuit admitted at the standing's time was served");
+        assert_eq!(standing_people(&device), vec!["avery".to_string()], "nothing had let the standing go");
+        draining.abort();
+    }
+
+    /// **Only what has ended leaves.** Beside a person past their time stand the node, a person
+    /// with no sealed copy and a person with a later time: each keeps its identity and its
+    /// reservation tasks.
+    #[tokio::test]
+    async fn only_a_standing_past_its_time_leaves() {
+        let (device, now, at) = on_clock(silent_relay());
+        let (node, peer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &peer);
+        person_served(&device, "ended", 3, Ends::Until(at + 30), "ended", &peer);
+        person_served(&device, "joined", 4, Ends::NoSealedCopy, "joined", &peer);
+        person_served(&device, "later", 5, Ends::Until(at + 300), "later", &peer);
+        device.spawn_relay_listener();
+        let kept = [node.clone(), bare(4), bare(5)];
+        let ended = id_of(&device, &bare(3));
+        let held: Vec<(u64, HashSet<tokio::task::Id>)> = until("every standing's reservations", || {
+            let all: Vec<_> = kept.iter().map(|k| (id_of(&device, k), tasks_of(&device, id_of(&device, k)))).collect();
+            (all.iter().all(|(_, t)| t.len() == 2) && tasks_of(&device, ended).len() == 2).then_some(all)
+        })
+        .await;
+
+        now.store(at + 30, Ordering::SeqCst);
+        device.drop_ended(at + 30);
+        until("the ended standing's reservations end", || tasks_of(&device, ended).is_empty().then_some(())).await;
+        assert_eq!(standing_people(&device), vec!["joined".to_string(), "later".to_string()]);
+        for (key, (id, tasks)) in kept.iter().zip(&held) {
+            assert_eq!(id_of(&device, key), *id, "its identity");
+            assert_eq!(&tasks_of(&device, *id), tasks, "its reservation tasks");
+        }
+    }
+
+    /// **A key past its time does not come to stand.** `stand_person` handed a key whose time is
+    /// at or before now registers nothing, and the kept door is the `Arc` it was.
+    #[tokio::test]
+    async fn a_key_past_its_time_does_not_come_to_stand() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        let before = door_held(&device);
+        for until in [at, at - 1] {
+            assert_eq!(device.stand_person("avery", held(3, Ends::Until(until))).ok(), Some(false), "at {until}");
+            assert!(standing_people(&device).is_empty());
+            assert!(Arc::ptr_eq(&before, &door_held(&device)), "the kept door was built again");
+        }
+    }
+
+    /// **The window moved.** A later time keeps the standing, its identity and its reservation
+    /// task; an earlier time is the standing's time; another key replaces the standing; a read
+    /// that answers nothing drops it.
+    #[tokio::test]
+    async fn a_read_again_moves_the_standings_time_replaces_its_key_or_drops_it() {
+        let (device, _now, at) = on_clock(silent_relay());
+        let peer = bare(2);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        device.spawn_relay_listener();
+        let id = id_of(&device, &bare(3));
+        let reserving = until("avery's reservations", || {
+            let t = tasks_of(&device, id);
+            (t.len() == 2).then_some(t)
+        })
+        .await;
+        let time = |device: &Reachability| device.standings.read().standings[0].holds.until();
+
+        device.person_read_again("avery", Some(held(3, Ends::Until(at + 200)))).unwrap();
+        assert_eq!(time(&device), Some(at + 200), "a later time is the standing's");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(id_of(&device, &bare(3)), id, "a later time keeps the identity");
+        assert_eq!(tasks_of(&device, id), reserving, "a later time keeps the reservation tasks");
+
+        device.person_read_again("avery", Some(held(3, Ends::Until(at + 50)))).unwrap();
+        assert_eq!(time(&device), Some(at + 50), "an earlier time is the standing's");
+        assert_eq!(id_of(&device, &bare(3)), id, "an earlier time keeps the identity");
+
+        device.person_read_again("avery", Some(held(4, Ends::Until(at + 50)))).unwrap();
+        assert_eq!(device.standing_keys(), vec![bare(4).verifying_key().to_bytes()], "another key replaces the standing");
+        assert_ne!(id_of(&device, &bare(4)), id);
+        assert!(device.is_person_served("avery"), "the replacing standing keeps the handler");
+
+        device.person_read_again("avery", None).unwrap();
+        assert!(standing_people(&device).is_empty(), "a read that answers nothing drops the standing");
+        device.person_read_again("avery", Some(held(3, Ends::NoSealedCopy))).unwrap();
+        assert!(standing_people(&device).is_empty(), "a read again stands nobody who does not stand");
+    }
+
+    /// **Two reads again are applied in the order they were made.** Each read's comparison and
+    /// the change it decides are one hold of the table: a later read's time is the standing's,
+    /// earlier or later than the one before it, and the standing keeps its identity.
+    #[tokio::test]
+    async fn two_reads_again_are_applied_in_the_order_they_were_made() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &bare(2));
+        let id = id_of(&device, &bare(3));
+        for (first, second) in [(at + 300, at + 40), (at + 40, at + 300)] {
+            device.person_read_again("avery", Some(held(3, Ends::Until(first)))).unwrap();
+            device.person_read_again("avery", Some(held(3, Ends::Until(second)))).unwrap();
+            let standing = device.person_standing("avery").expect("avery stands");
+            assert_eq!(standing.ends, Ends::Until(second), "the later read's time, after {first}");
+            assert_eq!(standing.id, id, "the standing it was");
+        }
+    }
+
+    /// **A person's standing is asked for by its person, never by its key.** With a person
+    /// standing beside the node, each by-key function handed that person's public key finds
+    /// nothing and changes nothing, and a replace under it is refused; the node's own standing
+    /// is still reached by its key.
+    #[tokio::test]
+    async fn a_persons_standing_is_not_reached_by_its_key() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        let (node, peer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &peer);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        let before = device.person_standing("avery").expect("avery stands");
+        let public = before.public;
+        let door = door_held(&device);
+
+        assert!(device.set_of(&public).is_none(), "set_of");
+        assert!(device.admission_of(&public).is_none(), "admission_of");
+        assert!(!device.is_served(&public), "is_served");
+        assert!(!device.serve_standing(&public, tagged("other")), "serve_standing");
+        assert!(!device.withdraw(&public), "withdraw");
+        assert!(device.replace(&public, bare(5)).is_err(), "replace");
+
+        assert_eq!(device.person_standing("avery"), Some(before), "nothing changed");
+        assert!(Arc::ptr_eq(&door, &door_held(&device)), "the kept door is the one it was");
+        assert_eq!(standing_people(&device), vec!["avery".to_string()]);
+        assert!(device.is_person_served("avery"));
+        let node_public = node.verifying_key().to_bytes();
+        assert!(device.set_of(&node_public).is_some() && device.is_served(&node_public), "the node by its key");
+    }
+
+    /// **A person does not come to stand with a time where no timer can run.** Outside a tokio
+    /// runtime, a key with a time is refused, registering nothing; a key with no sealed copy has
+    /// no time and stands.
+    #[test]
+    fn a_key_with_a_time_does_not_stand_where_no_timer_can_run() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        let at = kotton_common::time::now_secs();
+        assert!(device.stand_person("avery", held(3, Ends::Until(at + 600))).is_err(), "a time and no timer");
+        assert!(standing_people(&device).is_empty(), "nothing registered");
+        assert!(device.stand_person("sam", held(4, Ends::NoSealedCopy)).unwrap(), "no time, no timer needed");
+        assert_eq!(standing_people(&device), vec!["sam".to_string()]);
+        assert!(device.person_read_again("sam", Some(held(4, Ends::Until(at + 600)))).is_err(), "nor by a read again");
+        assert_eq!(device.person_standing("sam").map(|s| s.ends), Some(Ends::NoSealedCopy), "unchanged");
+    }
+
+    /// **One standing a person.** Standing a person who stands leaves one standing, the later
+    /// key's; the earlier one's reservations end and the later one's are made.
+    #[tokio::test]
+    async fn standing_a_person_who_stands_leaves_one_standing_the_later_keys() {
+        let (device, _now, at) = on_clock(silent_relay());
+        let peer = bare(2);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        device.spawn_relay_listener();
+        let earlier = id_of(&device, &bare(3));
+        until("the earlier key's reservations", || (tasks_of(&device, earlier).len() == 2).then_some(())).await;
+
+        assert!(device.stand_person("avery", held(4, Ends::Until(at + 100))).unwrap());
+        assert_eq!(standing_people(&device), vec!["avery".to_string()], "one standing for one person");
+        assert_eq!(device.standing_keys(), vec![bare(4).verifying_key().to_bytes()], "the later key's");
+        let later = id_of(&device, &bare(4));
+        until("the earlier one's reservations end and the later one's are made", || {
+            (tasks_of(&device, earlier).is_empty() && tasks_of(&device, later).len() == 2).then_some(())
+        })
+        .await;
+        assert_eq!(tasks(&device).len(), 2);
+    }
+
+    /// **A person's key in this crate is one copy, the standing's.** The reservations wanted for
+    /// it share that copy, and once the standing leaves and what was made from it has ended,
+    /// nothing holds it.
+    #[tokio::test]
+    async fn a_persons_key_is_the_standings_one_copy_and_is_let_go_of_with_it() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &bare(2));
+        let copy = match &device.standings.read().standings[0].holds {
+            Holds::Person { key, .. } => Arc::clone(key),
+            Holds::Node(_) => unreachable!("a person's standing"),
+        };
+        let standings = device.standings.read().standings.clone();
+        let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        assert_eq!(wanted.len(), 2);
+        for w in &wanted {
+            assert!(matches!(&w.responder, Responder::Person(k) if Arc::ptr_eq(k, &copy)), "a reservation's key is the standing's copy");
+            assert!(matches!(w.serves, Serves::Standing(_)), "a standing's reservation carries no handler of its own");
+        }
+        let gone = Arc::downgrade(&copy);
+        drop((copy, standings));
+        assert!(gone.upgrade().is_some(), "held while the standing and its reservations are");
+        assert!(device.withdraw_person("avery"));
+        drop(wanted);
+        assert!(gone.upgrade().is_none(), "a copy of the key outlived its standing");
+    }
+
+    /// **A standing's reservation is served by the table alone**: its circuit is served by the
+    /// handler the table holds for that standing when the circuit arrives, and a standing
+    /// withdrawn serves none.
+    #[tokio::test]
+    async fn a_standings_reservation_is_served_by_the_table_alone() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        let peer = bare(2);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        let (door, drain, draining) = a_reservation_of(&device, &bare(3));
+        assert_eq!(a_circuit(&door, &drain, &peer, &bare(3), || ()).await.as_deref(), Some("avery"));
+        let withdrawn = a_circuit(&door, &drain, &peer, &bare(3), || assert!(device.withdraw_person("avery"))).await;
+        assert_eq!(withdrawn, None, "served with the standing gone from the table");
+        draining.abort();
+    }
+
+    /// **An introduction is its standing's.** With two standings present, a listener opened for
+    /// one is under that one's key and its session is served by that one's handler; when that
+    /// standing leaves, its `left` returns and it serves nothing, and the other's is untouched.
+    #[tokio::test]
+    async fn an_introduced_listener_is_its_standings() {
+        use kotton_net::transport::quic::introduced::{dial_introduced, IntroducedPeer};
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        let (node, dialer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &dialer);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &dialer);
+        assert!(
+            device.listen_introduced_for(&Whom::Person("nobody".into()), [0; 32], "127.0.0.1:0".parse().unwrap(), IntroducedPeer {
+                addr: "127.0.0.1:9".parse().unwrap(),
+                token: crate::introduction::new_token(),
+            })
+            .is_err(),
+            "a person who does not stand opens nothing"
+        );
+
+        for (whom, key, tag) in [(Whom::Person("avery".into()), bare(3), "avery"), (Whom::Node(node.verifying_key().to_bytes()), node.clone(), "node")] {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let expect = IntroducedPeer { addr: socket.local_addr().unwrap(), token: crate::introduction::new_token() };
+            let (listener, mut standing) = device
+                .listen_introduced_for(&whom, dialer.verifying_key().to_bytes(), "127.0.0.1:0".parse().unwrap(), expect)
+                .expect("opened for a standing that is served");
+            let at_listener = IntroducedPeer { addr: listener.local_addr(), token: expect.token };
+            let (dialled, accepted) = tokio::join!(
+                dial_introduced(&dialer, key.verifying_key().to_bytes(), socket, at_listener, Duration::from_secs(5)),
+                listener.accept()
+            );
+            dialled.map_err(kotton_net::transport::DialEnded::into_error).expect("under the standing's own key");
+            let conn = accepted.expect("a session");
+            let handler = standing.handler().expect("served by its standing");
+            let answer = handler.serve(conn.peer().clone(), b"1".to_vec()).await;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&answer).unwrap()["served_by"], tag);
+            if tag == "avery" {
+                let left = tokio::spawn(async move {
+                    standing.left().await;
+                    standing
+                });
+                tokio::task::yield_now().await;
+                assert!(!left.is_finished(), "left before its standing did");
+                assert!(device.withdraw_person("avery"));
+                let standing = tokio::time::timeout(Duration::from_secs(5), left).await.expect("left").unwrap();
+                assert!(standing.handler().is_none(), "a standing that left serves its introduction");
+            }
+            listener.close();
+        }
     }
 }

@@ -4,8 +4,9 @@
 //!
 //! No type may reach more authority than the crate it lives in names. This check holds that
 //! for the types that carry a key, one [`Row`] each: where the type lives (its home), which
-//! crates may name it, and which names, defined in those crates, hand the key out. A row has
-//! four halves, because each alone is defeated by another:
+//! crates may name it, which names, defined in those crates, hand the key out, and which text
+//! names where the key is kept. A row has five halves, because each alone is defeated by
+//! another:
 //!
 //! 1. **The dependency edge.** A crate whose manifest does not name the home cannot name the
 //!    type at all. That is absence rather than a rule: the items are not there.
@@ -17,13 +18,19 @@
 //!    first line.
 //! 3. **The stale entry.** An allowed entry naming no crate reads as granted and enforces
 //!    nothing, so it is an error that asks to be deleted.
-//! 4. **Guarded names.** Each name the row lists is named, as a whole word, in no `.rs` file
-//!    outside the home and the allowed crates, comments included. A crate that may not name
+//! 4. **Guarded names.** Each name the row lists is named, as a whole word, in no `.rs` file of
+//!    the trees [`ROOTS`] lists outside the home and the allowed crates, comments included. A crate that may not name
 //!    the type could otherwise reach the key through one of these. A guarded name is one no
 //!    other crate has a use for, since the check reads whole words. **Only the names listed
 //!    are read:** a function, method, alias or field in an allowed crate that hands out the
 //!    key under another name is not, and such a name joins the row in the change that adds
 //!    it.
+//! 5. **Spelled text.** Each text the row lists is read as written, as a substring, in no `.rs`
+//!    file of the trees [`ROOTS`] lists outside the home and the allowed crates, comments
+//!    included. It is for what is not a
+//!    name: the prefix of the label a key is kept under in a store or in custody, which a crate
+//!    could spell to read the key's bytes by its label where it cannot name the function that
+//!    makes the label.
 //!
 //! A row whose home has no dependent is a broken scan, not a passing one, and fails.
 //!
@@ -43,9 +50,13 @@ pub struct Row {
     pub key_type: &'static str,
     /// Crate directories permitted to depend on the home. Every entry must name a crate.
     pub allowed: &'static [&'static str],
-    /// Names that hand out the key, named in no `.rs` file outside the home and the allowed
-    /// crates. Only these are read: another name for the key joins this list when it is added.
+    /// Names that hand out the key, named in no `.rs` file of the trees [`ROOTS`] lists outside
+    /// the home and the allowed crates. Only these are read: another name for the key joins
+    /// this list when it is added.
     pub guarded: &'static [&'static str],
+    /// Text read as written, a substring, in no `.rs` file of the trees [`ROOTS`] lists outside
+    /// the home and the allowed crates: the prefix of the label the key is kept under.
+    pub spelled: &'static [&'static str],
     /// What a violation of this row is told: where the key is reached from instead.
     pub hint: &'static str,
 }
@@ -58,18 +69,29 @@ pub const ROWS: &[Row] = &[
         key_type: "SealingKeys",
         allowed: &["core/store"],
         guarded: &[],
+        spelled: &[],
         hint: "Key material is reached through `UserContext::sealing_keys()`, never as a field. A \
                crate that can name SealingKeys can reach the user's content key.",
     },
     // A person's device key: made, stored and read in `core/identity`, stood and dialed under
-    // in `core/peer`, handed from one to the other in `core/device`.
+    // in `core/peer`, handed from one to the other in `core/device`. Its label is made in
+    // `core/identity` alone, and spelled nowhere else.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
         allowed: &["core/identity", "core/peer", "core/device"],
-        guarded: &["make_device_key", "read_device_key", "store_device_key"],
+        guarded: &[
+            "make_device_key",
+            "read_device_key",
+            "store_device_key",
+            "stand_person",
+            "device_key_of",
+            "device_key_label",
+        ],
+        spelled: &["kotton:device_key"],
         hint: "A person's device key is made, stored and read through `core/identity` alone, and \
-               reaches `core/peer` through `core/device`.",
+               reaches `core/peer` through `core/device`; a daemon names the person \
+               (`DeviceRuntime::person_stands`), never the key, its label or its source.",
     },
 ];
 
@@ -195,7 +217,7 @@ fn hold_row(
         }
     }
 
-    // 2. Re-exports, and 4. guarded names.
+    // 2. Re-exports, 4. guarded names, and 5. spelled text.
     for (rel, content) in sources {
         if within(rel, home) {
             continue;
@@ -215,6 +237,16 @@ fn hold_row(
                 if contains_word(line, name) {
                     violations.push(format!(
                         "{rel}:{}  names {name}, which reaches {}; only {home} and {:?} may",
+                        n + 1,
+                        row.key_type,
+                        row.allowed
+                    ));
+                }
+            }
+            for text in row.spelled {
+                if line.contains(text) {
+                    violations.push(format!(
+                        "{rel}:{}  spells {text:?}, where {} is kept; only {home} and {:?} may",
                         n + 1,
                         row.key_type,
                         row.allowed
@@ -255,8 +287,13 @@ fn hold_row(
                 String::new()
             } else {
                 format!(", and no crate but those and {home} names {}", row.guarded.join(", "))
-            }
+            },
         ));
+        if !row.spelled.is_empty() {
+            let held = outcome.held.last_mut().expect("just pushed");
+            held.pop();
+            held.push_str(&format!(" or spells {:?}.", row.spelled));
+        }
     }
     outcome.violations.extend(violations);
 }
@@ -323,6 +360,7 @@ mod tests {
         key_type: "TheKey",
         allowed: &["core/one", "core/two", "core/three"],
         guarded: &["make_the_key", "read_the_key"],
+        spelled: &["kotton:the_key"],
         hint: "the key is reached through core/one",
     };
 
@@ -341,7 +379,10 @@ mod tests {
             "core/one/Cargo.toml",
             "[package]\nname = \"one\"\n[dependencies]\nkotton-the-key = { path = \"../key\" }\n",
         );
-        put("core/one/src/lib.rs", "pub fn make_the_key() {}\npub fn read_the_key() {}\n");
+        put(
+            "core/one/src/lib.rs",
+            "pub fn make_the_key() {}\npub fn read_the_key() {}\nfn label() -> &'static str { \"kotton:the_key:\" }\n",
+        );
         put("core/two/Cargo.toml", "[package]\nname = \"two\"\n");
         put("core/two/src/lib.rs", "fn f() { one::read_the_key(); }\n");
         put("core/three/Cargo.toml", "[package]\nname = \"three\"\n");
@@ -454,11 +495,45 @@ mod tests {
     #[test]
     fn each_row_is_held_on_its_own() {
         let dir = tree();
-        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], hint: "" };
+        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], spelled: &[], hint: "" };
         let outcome = check(dir.path(), &[ROW, other]);
         assert_eq!(outcome.held.len(), 1);
         assert_eq!(outcome.violations.len(), 1, "{:?}", outcome.violations);
         assert!(outcome.violations[0].contains("core/none"));
+    }
+
+    /// The spelled text fails in a fourth crate's code, in its comments and in the suite, and
+    /// is read as written: inside a longer word too.
+    #[test]
+    fn spelled_text_outside_the_three_fails_in_code_in_a_comment_and_in_the_suite() {
+        for (rel, text) in [
+            ("core/four/src/lib.rs", "fn f() -> String { format!(\"kotton:the_key:{}\", 1) }\n"),
+            ("core/four/src/lib.rs", "// kept under kotton:the_key:<user>\n"),
+            ("core/four/src/lib.rs", "const L: &str = \"xkotton:the_keys\";\n"),
+            ("tests/tests/suite.rs", "#[test]\nfn t() { let _ = \"kotton:the_key:avery\"; }\n"),
+        ] {
+            let dir = tree();
+            put(&dir, rel, text);
+            let v = violations(&dir, &[ROW]);
+            assert!(v.iter().any(|v| v.starts_with(rel) && v.contains("spells \"kotton:the_key\"")), "{rel}: {text:?}: {v:?}");
+        }
+    }
+
+    /// A guarded name of the device key's row, named in a crate outside the three, fails.
+    #[test]
+    fn the_device_keys_names_fail_in_a_fourth_crate() {
+        let row = ROWS.iter().find(|r| r.key_type == "DeviceKey").copied().unwrap();
+        let row = Row { home: "core/key", allowed: ROW.allowed, ..row };
+        for name in ["stand_person", "device_key_of", "device_key_label"] {
+            let dir = tree();
+            put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));
+            let v = violations(&dir, &[row]);
+            assert!(v.iter().any(|v| v.starts_with(&format!("core/four/src/lib.rs:1  names {name}"))), "{name}: {v:?}");
+        }
+        let dir = tree();
+        put(&dir, "core/four/src/lib.rs", "// kotton:device_key:alice\n");
+        let v = violations(&dir, &[row]);
+        assert!(v.iter().any(|v| v.contains("spells \"kotton:device_key\"")), "{v:?}");
     }
 
     /// Both rows pass on this tree.

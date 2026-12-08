@@ -66,6 +66,16 @@ pub mod rendezvous;
 /// consults, so a same-machine run stays off the LAN and raises no firewall dialog.
 pub mod scope;
 
+/// Where a dialer for people reads a person's device key, at each dial: the one source of a
+/// person's key this crate is handed, so no dialer, remote or redial keeps one between dials.
+///
+/// `None` where no key is read for the person; the dial is then refused before any address is
+/// dialled, as it is where the time the read gives is at or before now.
+pub trait DeviceKeys: Send + Sync {
+    /// `person`'s device key, and when it stops being readable.
+    fn device_key_of(&self, person: &str) -> Option<kotton_device_key::Held>;
+}
+
 pub use provider::*;
 pub use door::PeerHandler;
 pub use reachability::Reachability;

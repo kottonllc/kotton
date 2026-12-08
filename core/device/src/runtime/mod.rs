@@ -29,6 +29,7 @@ mod multi_transport_tests;
 #[cfg(test)]
 mod boot_announces_nothing_tests;
 pub(crate) mod network;
+pub(crate) mod people;
 pub(crate) mod routing;
 use crate::config::RuntimeConfig;
 use kotton_peer::Reachability;
@@ -93,9 +94,13 @@ pub struct DeviceRuntime {
     /// opened it, and holding its socket only while it is open.
     pub(crate) local_door: network::local_door::DoorKeeper,
 
-    /// The listeners introductions opened (`network::introduction`): one per
+    /// The listeners introductions opened (`network::introduction`), each for one standing: one per
     /// session one of the person's devices asked for, none otherwise.
     pub(crate) introductions: Arc<network::introduction::Introductions>,
+
+    /// Held across a read of a person's device key and the change of the table it makes, so
+    /// two reads are applied in the order they were made (`runtime::people`).
+    pub(crate) standing_reads: std::sync::Mutex<()>,
 
     // Multi-user support
     pub(crate) device_routing: Arc<RwLock<HashMap<String, String>>>, // device_fingerprint → user_id
@@ -307,12 +312,10 @@ impl DeviceRuntime {
         // under today, with a live set and an admission of its own.
         let reachability = Arc::new(Reachability::new(config.nat.clone()));
         reachability
-            .stand(machine_key.clone())
+            .stand_node(machine_key.clone())
             .map_err(|e| anyhow::anyhow!("the device's standing: {e}"))?;
 
-        let introductions = Arc::new(network::introduction::Introductions::new(
-            machine_key.clone(),
-        ));
+        let introductions = Arc::new(network::introduction::Introductions::new(&reachability));
 
         let runtime = Self {
             base_dir,
@@ -329,6 +332,7 @@ impl DeviceRuntime {
             reachability,
             local_door: Default::default(),
             introductions,
+            standing_reads: std::sync::Mutex::new(()),
             device_routing: Arc::new(RwLock::new(HashMap::new())),
             mount_locks: Arc::new(RwLock::new(HashMap::new())),
             schema_registry: Arc::new(RwLock::new(SchemaRegistry::new())),
@@ -427,12 +431,15 @@ impl DeviceRuntime {
     /// Built on demand: the three parts are cheap (`Arc` clones and a key copy),
     /// and naming them is what lets dialing live in `peer`, where its return
     /// type lives.
+    /// A dialer for people: each dial asks this device's source for the key of
+    /// the person the connect names ([`people::MachineKeyForEveryone`], which
+    /// answers this machine's key for every person).
     /// It asks what a key is to the person a connect names of the question
     /// this runtime was built with; a runtime built with none hands out a
     /// dialler that reads every node as one the person has no row for.
     pub fn dialer(&self) -> kotton_peer::dialer::Dialer {
-        let dialer = kotton_peer::dialer::Dialer::new(
-            self.machine_key.clone(),
+        let dialer = kotton_peer::dialer::Dialer::for_people(
+            Arc::new(people::MachineKeyForEveryone::new(self.machine_key.clone())),
             Arc::clone(&self.reachability),
             Arc::clone(&self.event_bus),
         );

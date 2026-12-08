@@ -98,9 +98,18 @@ mod tests {
         rt.node_admission().tips.write().unwrap().insert("an identity".into(), tip);
         let held = rt.reachability.admission_of(&key).expect("the device's standing");
         assert_eq!(held.tips.read().unwrap().len(), 1, "the node's admission is its standing's");
-        assert!(!rt.standing_is_served(), "served once a handler is given");
-        rt.serve_standing(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
-        assert!(rt.standing_is_served());
+        assert!(!rt.node_is_served(), "served once a handler is given");
+        rt.stand_node(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+        assert!(rt.node_is_served());
+        assert_eq!(rt.reachability.standing_keys(), vec![key], "the node's standing, and no other");
+        // The source the device's dialer asks answers the machine's key for any person named,
+        // with no sealed copy.
+        let source = crate::runtime::people::MachineKeyForEveryone::new(rt.machine_key().clone());
+        for person in ["alice", "bob"] {
+            let held = kotton_peer::DeviceKeys::device_key_of(&source, person).expect("a key for any person");
+            assert_eq!(held.key.public_bytes(), key, "{person}");
+            assert_eq!(held.ends, kotton_device_key::Ends::NoSealedCopy, "{person}");
+        }
     }
 
     /// **Each connection is served by the handler of the standing that answered it, as the peer
@@ -131,7 +140,7 @@ mod tests {
         let device = rt.machine_key().clone();
         let other = ed25519_dalek::SigningKey::from_bytes(&[120; 32]);
         let dialer = ed25519_dalek::SigningKey::from_bytes(&[121; 32]);
-        rt.reachability.stand(other.clone()).unwrap();
+        rt.reachability.stand_node(other.clone()).unwrap();
         for (key, tag) in [(&device, "device"), (&other, "other")] {
             let public = key.verifying_key().to_bytes();
             assert!(rt.reachability.serve_standing(&public, tagged(tag)));

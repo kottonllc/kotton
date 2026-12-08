@@ -13,10 +13,13 @@
 //! Three crates and no others: `core/identity`, which makes, stores and reads it; `core/peer`,
 //! which stands and dials under it; `core/device`, which hands one to the other.
 //! `cargo xtask key-reach-check` holds the list: no other crate depends on this one or
-//! re-exports it, and the names its row lists (`make_device_key`, `read_device_key`,
-//! `store_device_key`) are named in no other crate. A function, method, alias or field in one
-//! of the three that hands the key out under another name is not read by the check; such a
-//! name joins the row in the change that adds it.
+//! re-exports it; the names its row lists (`make_device_key`, `read_device_key`,
+//! `store_device_key`, `stand_person`, `device_key_of` and the label's constructor,
+//! `device_key_label`) are named in no other crate; and the label's prefix, the text its row
+//! spells, is written in no other crate, read as written in the `.rs` files of the trees the
+//! check reads. A function, method, alias or field in one of the three that hands the key out
+//! under another name is not read by the check; such a name joins the row in the change that
+//! adds it.
 //!
 //! ## What the type gives and keeps
 //!

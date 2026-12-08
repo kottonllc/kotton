@@ -11,7 +11,6 @@ use crate::config::NatNetworkConfig;
 use crate::runtime::network::accept::Serving;
 use crate::runtime::DeviceRuntime;
 use anyhow::Result;
-use kotton_peer::PeerHandler;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
@@ -20,7 +19,7 @@ impl DeviceRuntime {
     /// Bind the QUIC peer listener on `port` and start its accept loop. Each connection
     /// runs the handshake on its one stream, under the device's standing, before it is
     /// served by the handler of the standing that answered it
-    /// ([`serve_standing`](Self::serve_standing) gives it).
+    /// ([`stand_node`](Self::stand_node) gives the node's).
     ///
     /// `port` is the UDP port to bind on. The address comes from [`kotton_peer::scope`]: all
     /// interfaces normally, loopback when the run declared itself same-machine.
@@ -50,21 +49,9 @@ impl DeviceRuntime {
     /// Started unconditionally: it idles until a relay is configured, which is
     /// what lets a device boot relay-less and become reachable from a
     /// `relay set` without a restart. What arrives is served by the handler of the
-    /// device's standing ([`serve_standing`](Self::serve_standing)).
+    /// device's standing ([`stand_node`](Self::stand_node)).
     pub fn start_relay_reservations(self: &Arc<Self>) {
         self.reachability.spawn_relay_listener();
-    }
-
-    /// Give the device's standing, under its operational key, the handler that serves a
-    /// connection admitted under it, wherever it was admitted: the peer listener, a
-    /// reservation and a link a carrier hands in.
-    pub fn serve_standing(&self, handler: PeerHandler) {
-        self.reachability.serve_standing(&self.machine_key.verifying_key().to_bytes(), handler);
-    }
-
-    /// Whether the device's standing has been given a handler ([`serve_standing`](Self::serve_standing)).
-    pub fn standing_is_served(&self) -> bool {
-        self.reachability.is_served(&self.machine_key.verifying_key().to_bytes())
     }
 
     /// Where this device's peer listener bound, once it has — the address a

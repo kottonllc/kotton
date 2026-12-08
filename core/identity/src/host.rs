@@ -85,6 +85,12 @@ pub trait ProvisioningHost: Send + Sync {
     /// read a person's device key takes where they have a sealed copy here.
     fn held(&self, label: &str) -> Option<(String, i64)>;
 
+    /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
+    /// sealed copy seals is done, whichever way it ended, held or not. Called once for the
+    /// person at the end of every adoption, so a host that stands people reads their key again
+    /// where the adoption is, with no other site to remember.
+    fn device_key_moved(&self, user_id: &str);
+
     // ── The hardware binding ─────────────────────────────────────────────
     //
     // Which hardware this machine binds a vault to is the machine's fact, and

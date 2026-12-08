@@ -1356,8 +1356,8 @@ impl DeviceDaemon {
         //
         // The device's one standing, under its key, is served by one handler:
         // whatever is admitted under it, at the peer listener, a reservation or a
-        // carrier's link, is served by it.
-        this.runtime.serve_standing(this.build_peer_handler());
+        // carrier's link or an introduction, is served by it.
+        this.runtime.stand_node(this.build_peer_handler());
         if let Some(port) = this.runtime.config().peer_listen_port {
             this.runtime
                 .start_peer_listener(port)
@@ -1373,11 +1373,6 @@ impl DeviceDaemon {
         // the local network is a door opened on purpose, for ten minutes.
         handlers::device_config::restore_local_door(&this.runtime, &this.device_db).await?;
         this.runtime.spawn_local_door_keeper();
-        // ── Introductions ──────────────────────────────────────────────────
-        // Nothing is bound until one of the person's devices, reached through a
-        // relay both are on, asks; then one listener, for that device, for one
-        // session. A relay introduces your devices.
-        this.runtime.serve_introductions(this.build_peer_handler());
 
         // â”€â”€ Spawn background sync engine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         // ── The contact mailboxes ───────────────────────────────────────────
@@ -2041,8 +2036,8 @@ impl DeviceDaemon {
     /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
     /// the runtime crate stays free of a direct SQLite dep.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        if !self.runtime.standing_is_served() {
-            self.runtime.serve_standing(self.build_peer_handler());
+        if !self.runtime.node_is_served() {
+            self.runtime.stand_node(self.build_peer_handler());
         }
         self.runtime.start_peer_listener(port).await
     }
@@ -2088,7 +2083,8 @@ impl DeviceDaemon {
 ///   `PackSource` the registry lent it.
 /// - `relay` — where this node reserves, and what it presents there.
 /// - `introducer` — the device's lent handle that opens an introduced
-///   listener (`kotton_device::Introducer`).
+///   listener for the standing this handler serves, the node's
+///   (`kotton_device::Introducer`).
 /// - `recovery` — a person's public chain and phrase-sealed copy.
 /// - `db` — the paired-node rows a posture is read from.
 /// - `sync_wake` — the two wakes: it starts a pass sooner, and reaches nothing
