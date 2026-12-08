@@ -1798,23 +1798,6 @@ impl DeviceDaemon {
 
     // â”€â”€ Peer-listener helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-    /// Raw bytes of the device's operational Ed25519 verifying key.
-    ///
-    /// The remote peer must store this value as `PairedNode.public_key` so that
-    /// it admits this device at the handshake. The key is persisted
-    /// and stable across restarts (`load_or_create_device_signing_key` in
-    /// `kotton_device`).
-    pub fn device_signing_pubkey_bytes(&self) -> [u8; 32] {
-        self.runtime.device_signing_pubkey_bytes()
-    }
-
-    /// The DID this node presents to peers — the operational key's — as
-    /// `PairedNode.device_did` on the remote peer and the `peer_did` argument
-    /// to `remote_add(Kotton { peer_did })` on the connecting side.
-    pub fn device_did(&self) -> String {
-        self.runtime.operational_did()
-    }
-
     /// The request-handling context: every shared handle a verb may need, bound
     /// once. Built for the IPC loop and for the peer path alike, so a verb that
     /// arrives over a relayed circuit is dispatched with the same state.
