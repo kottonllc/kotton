@@ -544,7 +544,7 @@ async fn a_fetched_chain_carrying_a_set_it_does_not_commit_is_refused_and_teache
         kotton_identity::kel_store::load_chain(runtime.base_dir(), "alice").unwrap_or_default().is_empty(),
         "the device keeps the refused chain"
     );
-    assert_eq!(runtime.admission().authority(&x), None, "the set the inception carried taught the index");
+    assert_eq!(runtime.node_admission().authority(&x), None, "the set the inception carried taught the index");
 }
 
 /// The same demonstration with the vault's pools on an S3-compatible bucket
@@ -4313,7 +4313,7 @@ async fn a_landlord_drops_one_of_two_tenants(
         "the handshake refuses a claim on a dropped tenant's identity: {refused:?}"
     );
     assert_eq!(
-        vault.vault.runtime().admission().admitted(&after_key.verifying_key().to_bytes()),
+        vault.vault.runtime().node_admission().admitted(&after_key.verifying_key().to_bytes()),
         None,
         "no admission was granted for the dropped identity"
     );

@@ -170,7 +170,7 @@ async fn two_strangers_pair_on_a_spoken_code_through_a_relay() {
 #[tokio::test]
 async fn a_contact_is_given_a_door_and_not_this_devices() {
     let (_relay, mut a, _alice_did, mut b, _bob_did) = two_nodes().await;
-    let allowlist = |env: &TestEnv| env.runtime.reachability().paired_keys().read().unwrap().clone();
+    let allowlist = |env: &TestEnv| env.runtime.node_set().read().unwrap().clone();
     let (a_before, b_before) = (allowlist(&a), allowlist(&b));
 
     let (oa, ob) = pair(&a, &b).await;
@@ -701,7 +701,7 @@ async fn a_contact_learns_a_rotated_key_from_the_persons_own_key_log() {
     // Learning a key admits nobody to Bob's device door: a contact is reached at
     // the pair's own door, and the device allowlist is not theirs to be on.
     {
-        let paired = b.runtime.paired_keys();
+        let paired = b.runtime.node_set();
         let paired = paired.read().unwrap();
         assert!(
             !paired.iter().any(|k| k.as_bytes() == &new_pub || k.as_bytes() == &old_key.verifying_key().to_bytes()),

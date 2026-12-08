@@ -558,7 +558,7 @@ mod tests {
         };
 
         let reach = a_reach_serving(key, handler);
-        reach.paired_keys().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
+        reach.set_of(&door).unwrap().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&admitted.verifying_key().to_bytes()).unwrap());
         let links = links();
         let mut frames = open(&links, Arc::clone(&reach), "c".into()).await.unwrap();
         let Some(UserResponse::GatewayOpened { link: name }) = within("opened", frames.recv()).await else {

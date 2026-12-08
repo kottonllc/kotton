@@ -321,7 +321,7 @@ pub async fn drop_tenant(
     ctx.meter.forget(user_id).await;
     kotton_session::service::tokens::remove_user(sessions, user_id);
     ctx.reassembly.lock().await.retain(|key, _| key.0 != user_id);
-    let admission = ctx.runtime.admission();
+    let admission = ctx.runtime.node_admission();
     for aid in &aids {
         admission.forget(aid);
     }
@@ -332,7 +332,7 @@ pub async fn drop_tenant(
         .into_iter()
         .map(|(id, s)| (id, s as Arc<dyn kotton_peer::membership::MemberStore>))
         .collect();
-    kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.paired_keys()).await;
+    kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.node_set()).await;
     crate::doors::refresh(&ctx.runtime, &ctx.db).await;
     // Nothing of theirs is reachable now; everyone else is served again.
     drop(alone);

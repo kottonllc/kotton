@@ -90,7 +90,7 @@ fn refused(why: impl std::fmt::Display) -> UserResponse {
 /// Take `change` to `user_id`'s devices here, if the identity said it. The
 /// caller has found the connection `Paired` to `user_id`'s pool.
 pub async fn change(ctx: &PeerContext, user_id: &str, change: TenantDeviceChange, signature: &[u8]) -> UserResponse {
-    if let Err(why) = accept(ctx.runtime.base_dir(), &ctx.db, &ctx.runtime.paired_keys(), user_id, &change, signature).await {
+    if let Err(why) = accept(ctx.runtime.base_dir(), &ctx.db, &ctx.runtime.node_set(), user_id, &change, signature).await {
         return refused(why);
     }
     if change.act == TenantDeviceAct::Withdraw {
@@ -101,7 +101,7 @@ pub async fn change(ctx: &PeerContext, user_id: &str, change: TenantDeviceChange
             .into_iter()
             .map(|(id, s)| (id, s as Arc<dyn kotton_peer::membership::MemberStore>))
             .collect();
-        kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.paired_keys()).await;
+        kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.node_set()).await;
     }
     tracing::info!(user_id, device = %change.device_did, act = ?change.act, "took a change to a tenant's devices");
     UserResponse::Ok

@@ -162,7 +162,7 @@ pub async fn recover(
                 return Err(refused);
             };
             return Err(
-                match kotton_peer::daemon::nodes::take_back_added(db, &runtime.paired_keys(), user_id, &vault.did).await {
+                match kotton_peer::daemon::nodes::take_back_added(db, &runtime.node_set(), user_id, &vault.did).await {
                     Ok(()) => refused,
                     Err(e) => anyhow!(
                         "{refused:#}; and the node '{added}' this recovery added for the line is still paired \
@@ -242,7 +242,7 @@ async fn point_at_the_vault(
     // beside them (kottonllc/kotton#597, 5B): it is re-addressed, by its key,
     // under its DID as stored, and no row is added.
     if paired.is_some() {
-        return match kotton_peer::daemon::nodes::peer_readdress(db, &runtime.paired_keys(), user_id, &key, addr)
+        return match kotton_peer::daemon::nodes::peer_readdress(db, &runtime.node_set(), user_id, &key, addr)
             .await
             .map_err(|e| anyhow!("{e}; nothing was changed"))?
         {
@@ -257,7 +257,7 @@ async fn point_at_the_vault(
     let (label, added) = (label_for(&nodes, &key), true);
     match kotton_peer::daemon::nodes::peer_add(
         db,
-        &runtime.paired_keys(),
+        &runtime.node_set(),
         user_id.to_string(),
         label.clone(),
         did.clone(),
@@ -366,7 +366,7 @@ async fn prove_and_rotate(
     // fetched copy was an old one that carried a signing key — without it.
     write_recovery_bundle(base, user_id, &seed32, &roots.master_secret, &roots.cek)?;
     chain.push(rotation.clone());
-    runtime.admission().learn_chain(&chain);
+    runtime.node_admission().learn_chain(&chain);
     // The copy this device sealed under the old passphrase holds the key just
     // replaced, and that passphrase would restore it, so it goes, and its record
     // with it; then the roots are sealed under the passphrase chosen for this
@@ -700,11 +700,11 @@ mod tests {
         let refused = recover(&rt, &NobodyResident, &pool, "alice", NOT_THEIRS, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await;
         assert!(refused.expect_err("words that prove nothing").to_string().contains("not an authority"));
         assert!(rows(&pool).await.is_empty(), "the node the line added was left");
-        assert!(!rt.paired_keys().read().unwrap().contains(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&key(9)).unwrap()), "the line's key was left on the allowlist");
+        assert!(!rt.node_set().read().unwrap().contains(&kotton_crypto::ed25519::VerifyingKey::from_bytes(&key(9)).unwrap()), "the line's key was left on the allowlist");
 
         kotton_peer::daemon::nodes::peer_add(
             &pool,
-            &rt.paired_keys(),
+            &rt.node_set(),
             "alice".into(),
             "home".into(),
             did_of(&key(9)),
@@ -786,7 +786,7 @@ mod tests {
             assert_eq!(n.posture.as_deref(), *posture, "{label}: the posture was changed");
             assert_eq!(n.addresses, vec![ADDR.parse::<std::net::SocketAddr>().unwrap()], "{label}: not at the line's address");
             assert!(
-                rt.paired_keys().read().unwrap().contains(&kotton_crypto::ed25519::VerifyingKey::from_bytes(k).unwrap()),
+                rt.node_set().read().unwrap().contains(&kotton_crypto::ed25519::VerifyingKey::from_bytes(k).unwrap()),
                 "{label}: the key is not on the live allowlist"
             );
         }
@@ -825,7 +825,7 @@ mod tests {
                 assert!(e.to_string().contains("nothing was changed"), "{name}, {case}: {e:#}");
                 assert_eq!(format!("{:?}", rows(&pool).await), before, "{name}, {case}: a row changed");
                 assert!(kotton_peer::daemon::drives::list(&pool, "alice").await.unwrap().is_empty(), "{name}, {case}: a drive was recorded");
-                assert!(rt.paired_keys().read().unwrap().is_empty(), "{name}, {case}: something was admitted");
+                assert!(rt.node_set().read().unwrap().is_empty(), "{name}, {case}: something was admitted");
                 assert_eq!(kel_store::load_chain(rt.base_dir(), "alice").unwrap().len(), chain_before, "{name}, {case}: a rotation was appended");
                 assert_eq!(std::fs::read(&sealed).unwrap(), copy_before, "{name}, {case}: the sealed copy changed");
             }

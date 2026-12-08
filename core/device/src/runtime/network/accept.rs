@@ -17,8 +17,9 @@ use std::sync::Arc;
 /// What serves a connection a door listener admitted.
 #[derive(Clone)]
 pub(crate) enum Serving {
-    /// The handler of the standing that answered it ([`kotton_peer::Reachability::handler_for`]):
-    /// the peer listener. A connection under a standing that has no handler now is let go.
+    /// The handler of the standing that admitted it ([`kotton_peer::Reachability::handler_for`]):
+    /// the peer listener. A connection whose standing is not the one registered now under its
+    /// key, or has no handler, is let go.
     ByStanding,
     /// This one handler: a contact's door, a door of one standing that is not the device's.
     Handler(PeerHandler),
@@ -41,7 +42,7 @@ impl DeviceRuntime {
             tracing::info!("door accept loop started");
             while let Some(conn) = listener.accept().await {
                 let handler = match &serving {
-                    Serving::ByStanding => match reachability.handler_for(&conn.answered_under()) {
+                    Serving::ByStanding => match reachability.handler_for(&conn.answered_under(), conn.answered_by()) {
                         Some(handler) => handler,
                         None => continue,
                     },
@@ -76,9 +77,9 @@ mod tests {
     use crate::config::RuntimeConfig;
     use kotton_net::transport::{Door, HeldKeys};
 
-    /// **A device holds one standing, under its key, from its start**: so the reads that
-    /// answer for the one standing (`paired_keys`, `admission`) never meet none or more than
-    /// one on a device's path, and the set they hand out is that standing's.
+    /// **A device holds one standing, under its key, from its start**: so the node's own reads
+    /// (`node_set`, `node_admission`) answer that standing's set and admission, the ones its
+    /// doors admit from, and not a set of their own.
     #[tokio::test]
     async fn a_device_holds_one_standing_under_its_key_from_its_start() {
         let temp = tempfile::tempdir().unwrap();
@@ -92,10 +93,14 @@ mod tests {
         let key = rt.device_signing_key().verifying_key().to_bytes();
         assert_eq!(rt.reachability.standing_keys(), vec![key]);
         let set = rt.reachability.set_of(&key).expect("the device's standing");
-        assert!(Arc::ptr_eq(&set, &rt.paired_keys()), "the one standing's set is the one handed out");
-        assert!(rt.reachability.handler_for(&key).is_none(), "served once a handler is given");
+        assert!(Arc::ptr_eq(&set, &rt.node_set()), "the node's set is its standing's");
+        let tip = kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[122; 32]), &[]);
+        rt.node_admission().tips.write().unwrap().insert("an identity".into(), tip);
+        let held = rt.reachability.admission_of(&key).expect("the device's standing");
+        assert_eq!(held.tips.read().unwrap().len(), 1, "the node's admission is its standing's");
+        assert!(!rt.standing_is_served(), "served once a handler is given");
         rt.serve_standing(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
-        assert!(rt.reachability.handler_for(&key).is_some());
+        assert!(rt.standing_is_served());
     }
 
     /// **Each connection is served by the handler of the standing that answered it, as the peer
