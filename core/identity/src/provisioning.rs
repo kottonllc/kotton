@@ -372,8 +372,8 @@ fn open_bundle(bundle: &RecoveryBundle, seed32: &[u8; 32]) -> Result<DataRoots> 
 /// Store the three operational roots into the OS keychain for the session.
 ///
 /// Not the device key, which a sealed copy may carry: that is written and
-/// adopted by `adopt_device_key_from_copy`, where a failed write is an error
-/// rather than dropped.
+/// adopted by `adopt_device_key_from_copy`, which leaves nothing held under the
+/// label, and says so, where the write fails.
 pub fn store_operational_roots(
     secrets: &(dyn SecretsStore + Send + Sync),
     user_id: &str,
@@ -772,7 +772,8 @@ fn seal_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result
     // before the write would leave the roots in memory only, and a restart would
     // be data loss rather than a re-lock.
     adopt_roots_into_memory(rt, user_id);
-    adopt_device_key_from_copy(rt, user_id, &roots)
+    adopt_device_key_from_copy(rt, user_id, &roots);
+    Ok(())
 }
 
 /// Write the sealed vault, and **leave the platform's plaintext copies alone**.
@@ -1054,34 +1055,45 @@ pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
 /// Where the copy seals no device key (version 1 or 2), nothing is adopted
 /// under the label, from anywhere: the platform's store is not read for a
 /// sealed person's device key, at adoption either. Where it seals one, the
-/// copy's value is written through the store, a failed write being an error,
-/// and adopted; memory is then read back, and a value other than the copy's is
-/// an error.
-fn adopt_device_key_from_copy(
-    rt: &dyn ProvisioningHost,
-    user_id: &str,
-    roots: &OperationalRoots,
-) -> Result<()> {
+/// copy's value is written through the store and adopted, and memory is read
+/// back.
+///
+/// **Its failure is not the caller's.** It runs once the caller's operation is
+/// durable (the copy written, or the three roots adopted), as
+/// [`adopt_roots_into_memory`] does, so it answers nothing. Where the store
+/// refuses the write, or memory reads back a value other than the copy's,
+/// nothing is left held under the label (a value that is not the copy's is
+/// removed) and one line is logged at `warn`. The person's key then reads as
+/// not held ([`read_device_key`] answers `None`), a rewrite without it is
+/// refused by the rule [`write_sealed`] holds, and the next unlock adopts it
+/// again.
+fn adopt_device_key_from_copy(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots) {
     let Some(sealed) = &roots.device_key else {
-        return Ok(());
+        return;
     };
     let label = kdf_labels::device_key(user_id);
     let hex_key = zeroize::Zeroizing::new(hex::encode(sealed));
-    rt.secrets()
-        .set_secret(&label, &hex_key)
-        .map_err(|e| anyhow!("could not restore {label} from the sealed copy: {e}"))?;
-    match rt.adopt_root(&label) {
-        Ok(true) => tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage"),
-        Ok(false) => {}
-        Err(e) => tracing::warn!(user_id = %user_id, "could not take {label} into memory-only custody: {e}"),
-    }
-    let held = rt.held(&label).map(|(text, _)| zeroize::Zeroizing::new(text));
-    match held {
-        Some(text) if text.as_str() == hex_key.as_str() => Ok(()),
-        _ => Err(anyhow!(
-            "memory custody does not hold the device key the sealed copy of '{user_id}' seals"
-        )),
-    }
+    let why = match rt.secrets().set_secret(&label, &hex_key) {
+        Err(e) => format!("the store refused its write: {e}"),
+        Ok(()) => {
+            match rt.adopt_root(&label) {
+                Ok(true) => tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(user_id = %user_id, "could not take {label} into memory-only custody: {e}"),
+            }
+            let held = rt.held(&label).map(|(text, _)| zeroize::Zeroizing::new(text));
+            match held {
+                Some(text) if text.as_str() == hex_key.as_str() => return,
+                Some(_) => "memory read back a value other than the copy's".to_string(),
+                None => "memory does not hold it".to_string(),
+            }
+        }
+    };
+    let _ = rt.secrets().delete_secret(&label);
+    tracing::warn!(
+        user_id = %user_id,
+        "the device key the sealed copy seals is not held: {why}; it reads as not held until an unlock adopts it"
+    );
 }
 
 /// Open the PIN vault and restore the operational roots to the secrets store.
@@ -1110,7 +1122,8 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
     // every unlock would re-deposit plaintext roots in the keychain and quietly
     // undo the purge.
     adopt_roots_into_memory(rt, user_id);
-    adopt_device_key_from_copy(rt, user_id, &roots)
+    adopt_device_key_from_copy(rt, user_id, &roots);
+    Ok(())
 }
 
 /// What [`repair_roots_from_vault`] wrote: the labels it restored from the vault.
@@ -1235,7 +1248,7 @@ pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &s
     }
 
     adopt_roots_into_memory(rt, user_id);
-    adopt_device_key_from_copy(rt, user_id, &roots)?;
+    adopt_device_key_from_copy(rt, user_id, &roots);
     Ok(RootsRepair { written })
 }
 
@@ -1813,12 +1826,17 @@ mod device_key_tests {
     struct Platform {
         inner: MemorySecrets,
         refuse_deletes: AtomicBool,
+        /// Refuses every write of the device key's label while set.
+        refuse_device_key_writes: AtomicBool,
     }
     impl SecretsStore for Platform {
         fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
             self.inner.get_secret(key)
         }
         fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+            if key == kdf_labels::device_key(USER) && self.refuse_device_key_writes.load(Ordering::SeqCst) {
+                return Err(SecretsError::Storage("the keychain refused the write".into()));
+            }
             self.inner.set_secret(key, value)
         }
         fn delete_secret(&self, key: &str) -> SecretsResult<()> {
@@ -1829,18 +1847,47 @@ mod device_key_tests {
         }
     }
 
+    /// The store provisioning is handed: memory custody, with a seam that
+    /// refuses, or drops, a write of the device key's label wherever it would
+    /// land, memory included.
+    struct Store {
+        custody: Arc<SealedCustody>,
+        refuse_device_key_writes: AtomicBool,
+        drop_device_key_writes: AtomicBool,
+    }
+    impl SecretsStore for Store {
+        fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+            self.custody.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+            if key == kdf_labels::device_key(USER) {
+                if self.refuse_device_key_writes.load(Ordering::SeqCst) {
+                    return Err(SecretsError::Storage("the store refused the write".into()));
+                }
+                if self.drop_device_key_writes.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+            self.custody.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+            self.custody.delete_secret(key)
+        }
+    }
+
     /// A device as provisioning sees it: memory custody over `platform`.
     struct Host {
         base: std::path::PathBuf,
         platform: Arc<Platform>,
-        custody: SealedCustody,
+        custody: Arc<SealedCustody>,
+        store: Store,
     }
     impl ProvisioningHost for Host {
         fn base_dir(&self) -> &Path {
             &self.base
         }
         fn secrets(&self) -> &(dyn SecretsStore + Send + Sync) {
-            &self.custody
+            &self.store
         }
         fn device_fingerprint(&self) -> &str {
             "fp-test"
@@ -1866,6 +1913,12 @@ mod device_key_tests {
         /// A stored binding opens to `BINDING` under `PIN`.
         fn binding_from_stored(&self, _stored: Vec<u8>) -> Box<dyn DeviceBinding> {
             Box::new(kotton_secret::CountingBinding::new(BINDING, PIN, 100))
+        }
+        fn create_binding(&self, credential: &str) -> Result<(Box<dyn DeviceBinding>, Vec<u8>)> {
+            Ok((Box::new(kotton_secret::CountingBinding::new(BINDING, credential, 100)), vec![0]))
+        }
+        fn binding_available(&self) -> bool {
+            true
         }
     }
 
@@ -1906,8 +1959,13 @@ mod device_key_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("users").join(USER)).unwrap();
         let platform = Arc::new(Platform::default());
-        let custody = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
-        let host = Host { base: tmp.path().to_owned(), platform, custody };
+        let custody = Arc::new(SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>));
+        let store = Store {
+            custody: custody.clone(),
+            refuse_device_key_writes: AtomicBool::new(false),
+            drop_device_key_writes: AtomicBool::new(false),
+        };
+        let host = Host { base: tmp.path().to_owned(), platform, custody, store };
         store_operational_roots(host.secrets(), USER, &random_roots());
         (tmp, host)
     }
@@ -2171,5 +2229,77 @@ mod device_key_tests {
             .to_string();
         assert!(err.contains("seals a device key"), "got: {err}");
         assert!(!user_file(&host, STAGED_VAULT_FILE).exists());
+    }
+
+    // ── An adoption that fails is not the operation's failure ──────────────
+
+    /// The unlock succeeds though the platform's store refuses the write of the
+    /// key the copy seals: the three roots are held, the key is not.
+    #[tokio::test]
+    async fn an_unlock_whose_key_write_is_refused_succeeds_and_holds_no_key() {
+        let (_tmp, host) = host();
+        sealed_with_a_device_key(&host).await;
+        assert!(host.custody.lock_identity(USER));
+        host.platform.refuse_device_key_writes.store(true, Ordering::SeqCst);
+
+        unlock_with_pin(&host, USER, PIN).await.unwrap();
+
+        for label in [
+            kdf_labels::master_secret_keychain_key(USER),
+            kdf_labels::identity_signing_key(USER),
+            kdf_labels::operational_cek(USER),
+        ] {
+            assert!(host.custody.held(&label).is_some(), "{label} is held");
+        }
+        assert!(read_device_key(&host, USER).unwrap().is_none());
+        assert_eq!(host.custody.held(&label()), None);
+    }
+
+    /// A credential set answers changed though the platform's store refuses the
+    /// write of the key the new copy seals, and the copy opens under it.
+    #[tokio::test]
+    async fn a_credential_set_whose_key_write_is_refused_answers_changed() {
+        let (_tmp, host) = host();
+        let key = make_device_key();
+        store_device_key(host.secrets(), USER, &key).unwrap();
+        host.platform.refuse_device_key_writes.store(true, Ordering::SeqCst);
+
+        set_user_pin(&host, USER, PIN).await.unwrap();
+
+        let copy = open_vault_under(&host, USER, PIN).unwrap();
+        assert_eq!(copy.device_key, Some(key.signing_key().to_bytes()));
+        assert!(read_device_key(&host, USER).unwrap().is_none());
+    }
+
+    /// A bind keeps its binding though the store refuses the write of the key
+    /// the copy seals, and the copy opens on this device.
+    #[tokio::test]
+    async fn a_bind_whose_key_write_is_refused_keeps_its_binding() {
+        let (_tmp, host) = host();
+        let key = sealed_with_a_device_key(&host).await;
+        host.store.refuse_device_key_writes.store(true, Ordering::SeqCst);
+
+        bind_device(&host, USER, PIN).await.unwrap();
+
+        assert!(user_file(&host, BINDING_FILE).exists(), "the binding is kept");
+        assert_eq!(live_vault(&host, VAULT_FILE).version, 4);
+        assert_eq!(open_vault_under(&host, USER, PIN).unwrap().device_key, Some(key));
+        assert!(read_device_key(&host, USER).unwrap().is_none());
+    }
+
+    /// Memory holding a value under the label that is not the copy's has it
+    /// removed: the unlock leaves nothing held under the label.
+    #[tokio::test]
+    async fn a_value_in_memory_that_is_not_the_copys_is_removed() {
+        let (_tmp, host) = host();
+        sealed_with_a_device_key(&host).await;
+        host.custody.set_secret(&label(), &"d9".repeat(32)).unwrap();
+        assert_eq!(host.custody.held(&label()).map(|(v, _)| v), Some("d9".repeat(32)));
+        host.store.drop_device_key_writes.store(true, Ordering::SeqCst);
+
+        unlock_with_pin(&host, USER, PIN).await.unwrap();
+
+        assert_eq!(host.custody.held(&label()), None);
+        assert!(read_device_key(&host, USER).unwrap().is_none());
     }
 }
