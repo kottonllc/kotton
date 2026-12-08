@@ -37,7 +37,8 @@
 //! under its key reads what a caller under a key no door holds reads.
 //!
 //! The table holds more standings than a door does. The kept door holds the first
-//! [`MAX_DOOR_KEYS`] served standings in the order they came to stand ([`Reachability::stand`]),
+//! [`MAX_DOOR_KEYS`] served standings in the order they came to stand
+//! ([`Reachability::stand_node`], [`Reachability::stand_person`]),
 //! not the order they were served; one past the bound holds its reservations, and takes a place
 //! in the door when one leaves, or gives its place up to one that stood before it and is served
 //! after it. At a node that holds people
@@ -244,6 +245,12 @@ impl Standing {
     fn public(&self) -> [u8; 32] {
         self.holds.signing().verifying_key().to_bytes()
     }
+
+    /// Whether this is a node's own standing under `key`: what every by-key function matches. A
+    /// person's standing is asked for by its person, never by its key.
+    fn is_node_under(&self, key: &[u8; 32]) -> bool {
+        self.holds.person().is_none() && &self.public() == key
+    }
 }
 
 /// The standing an introduction is asked under: the node's own, by its key, or a person's, by
@@ -257,7 +264,7 @@ pub enum Whom {
 impl Whom {
     fn is(&self, standing: &Standing) -> bool {
         match self {
-            Whom::Node(key) => standing.holds.person().is_none() && &standing.public() == key,
+            Whom::Node(key) => standing.is_node_under(key),
             Whom::Person(person) => standing.holds.person() == Some(person.as_str()),
         }
     }
@@ -651,16 +658,21 @@ impl Reachability {
         self.standings.now()
     }
 
-    /// Change the table under its lock, then build the kept door again and wake the
-    /// reservation loop to reconcile, by the wake of the table's own.
-    fn change<T>(&self, change: impl FnOnce(&mut Table) -> T) -> T {
+    /// Change the table under its lock and, where `change` answers that it changed something,
+    /// build the kept door again and wake the reservation loop to reconcile, by the wake of the
+    /// table's own. Where it changed nothing, the kept door is the one it was and nothing wakes.
+    fn change(&self, change: impl FnOnce(&mut Table) -> bool) -> bool {
         let changed = {
             let mut table = self.standings.table.write().unwrap();
             let changed = change(&mut table);
-            table.rebuild();
+            if changed {
+                table.rebuild();
+            }
             changed
         };
-        self.standings.changed();
+        if changed {
+            self.standings.changed();
+        }
         changed
     }
 
@@ -701,33 +713,21 @@ impl Reachability {
     ///
     /// `Ok(false)`, registering nothing, where the time `held` carries is at or before now.
     /// Refused, changing nothing, where another standing's key has the Montgomery form of this
-    /// one. The first call starts the listener's timer, which lets a standing go at its time
-    /// with nothing else to notice it ([`drop_ended`](Self::drop_ended)).
+    /// one, and where `held` carries a time ([`Ends::Until`]) and the listener's timer is not
+    /// running and cannot be started (no tokio runtime is current): a standing with a time is
+    /// registered only where the timer that lets it go at that time runs. A key with no sealed
+    /// copy has no time and needs no timer. The first call starts the timer, which lets a
+    /// standing go at its time with nothing else to notice it ([`drop_ended`](Self::drop_ended)).
     pub fn stand_person(&self, person: &str, held: Held) -> Result<bool, TransportError> {
-        self.start_timer();
         let Held { key, ends } = held;
+        self.timer_for(ends)?;
         if !ends.live_at(self.now()) {
             return Ok(false);
         }
         let id = self.fresh_id();
         let mut table = self.standings.table.write().unwrap();
         let at = table.standings.iter().position(|s| s.holds.person() == Some(person));
-        if table
-            .standings
-            .iter()
-            .enumerate()
-            .any(|(i, s)| Some(i) != at && same_form(s.holds.signing(), key.signing_key()))
-        {
-            return Err(one_form());
-        }
-        let holds = Holds::Person { person: person.to_string(), key: Arc::new(key), ends };
-        match at {
-            Some(at) => {
-                let later = succeeding(&table.standings[at], id, holds);
-                table.standings[at] = later;
-            }
-            None => table.standings.push(fresh_standing(id, holds)),
-        }
+        put_person(&mut table, at, id, person, key, ends)?;
         table.rebuild();
         drop(table);
         self.standings.changed();
@@ -740,42 +740,50 @@ impl Reachability {
     /// standing is replaced, as [`stand_person`](Self::stand_person) replaces it; where nothing
     /// was read, or what was read is past its time, the standing leaves. Nothing where `person`
     /// does not stand.
+    ///
+    /// **One step.** The comparison of the key read with the standing's key and the change it
+    /// decides are made in one hold of the table's write lock, so no other change of the table
+    /// falls between them. Refused, changing nothing, where another standing's key has the
+    /// Montgomery form of the key read, or where what was read carries a time and the
+    /// listener's timer cannot run ([`stand_person`](Self::stand_person)).
     pub fn person_read_again(&self, person: &str, read: Option<Held>) -> Result<(), TransportError> {
-        let Some(standing) = self.public_of_person(person) else {
-            return Ok(());
-        };
-        match read {
-            None => {
-                self.withdraw_person(person);
-            }
-            Some(held) if held.key.public_bytes() == standing => self.person_ends(person, held.ends),
-            Some(held) => {
-                if !self.stand_person(person, held)? {
-                    self.withdraw_person(person);
-                }
-            }
+        if let Some(held) = &read {
+            self.timer_for(held.ends)?;
         }
-        Ok(())
-    }
-
-    /// Make `ends` the time of `person`'s standing, keeping its identity, its door and its
-    /// reservations; a time at or before now lets it go.
-    fn person_ends(&self, person: &str, ends: Ends) {
-        {
+        let now = self.now();
+        let id = self.fresh_id();
+        let door_changed = {
             let mut table = self.standings.table.write().unwrap();
-            for standing in table.standings.iter_mut() {
-                if let Holds::Person { person: p, ends: e, .. } = &mut standing.holds {
-                    if p == person {
-                        *e = ends;
+            let Some(at) = table.standings.iter().position(|s| s.holds.person() == Some(person)) else {
+                return Ok(());
+            };
+            match read {
+                Some(Held { key, ends }) if ends.live_at(now) => {
+                    if key.public_bytes() == table.standings[at].public() {
+                        if let Holds::Person { ends: kept, .. } = &mut table.standings[at].holds {
+                            *kept = ends;
+                        }
+                        table.reckon();
+                        false
+                    } else {
+                        put_person(&mut table, Some(at), id, person, key, ends)?;
+                        table.rebuild();
+                        true
                     }
                 }
+                _ => {
+                    table.standings.remove(at);
+                    table.rebuild();
+                    true
+                }
             }
-            table.reckon();
+        };
+        if door_changed {
+            self.standings.changed();
+        } else {
+            self.standings.moved_only();
         }
-        self.standings.moved_only();
-        if !ends.live_at(self.now()) {
-            self.drop_ended(self.now());
-        }
+        Ok(())
     }
 
     /// Let go of every person's standing whose time is at or before `now`, under the table's
@@ -786,6 +794,20 @@ impl Reachability {
     /// leaves the kept door is the one it was.
     pub fn drop_ended(&self, now: i64) -> Vec<String> {
         drop_ended_in(&self.standings, now)
+    }
+
+    /// Start the listener's timer where a standing with `ends` needs it: refused where `ends` is
+    /// a time and the timer is not running and cannot be started. A key with no sealed copy has
+    /// no time; the timer is still started where it can be.
+    fn timer_for(&self, ends: Ends) -> Result<(), TransportError> {
+        self.start_timer();
+        match ends {
+            Ends::Until(_) if !self.timer_started.load(Ordering::Acquire) => Err(TransportError::ConfigError(
+                "a standing with a time is registered only where the listener's timer runs, and no runtime is here to run it"
+                    .into(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Start the listener's timer, once, where a runtime is running to hold it.
@@ -810,13 +832,15 @@ impl Reachability {
     /// standing's reservations end at the reconcile the change wakes, and the later one's are
     /// made.
     ///
-    /// Refused, changing nothing, where no standing is under `leaving`, or where another
-    /// standing's key has the Montgomery form of `key`.
+    /// Refused, changing nothing, where no node's standing is under `leaving` (a person's
+    /// standing under it included: it is replaced by its person, through
+    /// [`stand_person`](Self::stand_person)), or where another standing's key has the
+    /// Montgomery form of `key`.
     pub fn replace(&self, leaving: &[u8; 32], key: SigningKey) -> Result<(), TransportError> {
         let id = self.fresh_id();
         let mut table = self.standings.table.write().unwrap();
-        let Some(at) = table.standings.iter().position(|s| &s.public() == leaving) else {
-            return Err(TransportError::ConfigError("no standing is under the key to be replaced".into()));
+        let Some(at) = table.standings.iter().position(|s| s.is_node_under(leaving)) else {
+            return Err(TransportError::ConfigError("no node's standing is under the key to be replaced".into()));
         };
         if table.standings.iter().enumerate().any(|(i, s)| i != at && same_form(s.holds.signing(), &key)) {
             return Err(one_form());
@@ -829,12 +853,13 @@ impl Reachability {
         Ok(())
     }
 
-    /// Give the standing under `key` (an Ed25519 public key) the handler that serves a
+    /// Give the node's standing under `key` (an Ed25519 public key) the handler that serves a
     /// connection admitted under it, in place of any it had, and a new identity: a connection
     /// admitted before is not served by it, and its reservations are made again. `false` where
-    /// no standing is under that key.
+    /// no node's standing is under that key; a person's is served by its person
+    /// ([`serve_person`](Self::serve_person)).
     pub fn serve_standing(&self, key: &[u8; 32], handler: PeerHandler) -> bool {
-        self.serve_where(|s| &s.public() == key, handler)
+        self.serve_where(|s| s.is_node_under(key), handler)
     }
 
     /// [`serve_standing`](Self::serve_standing), for `person`'s standing.
@@ -854,12 +879,14 @@ impl Reachability {
         })
     }
 
-    /// Remove the standing under `key`: the kept door is built again without it, a connection
-    /// admitted under it and not yet served is served by no handler, and its reservations end
-    /// at the reconcile the change wakes, with the tasks answering their circuits. A connection
-    /// already given its handler keeps it until it closes. `false` where none was.
+    /// Remove the node's standing under `key`: the kept door is built again without it, a
+    /// connection admitted under it and not yet served is served by no handler, and its
+    /// reservations end at the reconcile the change wakes, with the tasks answering their
+    /// circuits. A connection already given its handler keeps it until it closes. `false` where
+    /// no node's standing was under it; a person's leaves by its person
+    /// ([`withdraw_person`](Self::withdraw_person)).
     pub fn withdraw(&self, key: &[u8; 32]) -> bool {
-        self.withdraw_where(|s| &s.public() == key)
+        self.withdraw_where(|s| s.is_node_under(key))
     }
 
     /// [`withdraw`](Self::withdraw), for `person`'s standing: their key leaves this crate with
@@ -909,20 +936,17 @@ impl Reachability {
         })
     }
 
-    /// The Ed25519 public key `person` stands under, where they stand.
-    fn public_of_person(&self, person: &str) -> Option<[u8; 32]> {
-        self.standings.read().standings.iter().find(|s| s.holds.person() == Some(person)).map(Standing::public)
-    }
-
-    /// The live set of the standing under `key`. Cloning shares: the doors and the reservations
-    /// of that standing admit from it, and announce to it.
+    /// The live set of the node's standing under `key`. Cloning shares: the doors and the
+    /// reservations of that standing admit from it, and announce to it. `None` for a person's
+    /// standing, whose set is asked for by its person ([`set_of_person`](Self::set_of_person)).
     pub fn set_of(&self, key: &[u8; 32]) -> Option<Arc<RwLock<HashSet<VerifyingKey>>>> {
-        self.standings.read().standings.iter().find(|s| &s.public() == key).map(|s| Arc::clone(&s.set))
+        self.standings.read().standings.iter().find(|s| s.is_node_under(key)).map(|s| Arc::clone(&s.set))
     }
 
-    /// The admission of the standing under `key`. Cloning shares.
+    /// The admission of the node's standing under `key`. Cloning shares. `None` for a person's
+    /// ([`admission_of_person`](Self::admission_of_person)).
     pub fn admission_of(&self, key: &[u8; 32]) -> Option<Admission> {
-        self.standings.read().standings.iter().find(|s| &s.public() == key).map(|s| s.admission.clone())
+        self.standings.read().standings.iter().find(|s| s.is_node_under(key)).map(|s| s.admission.clone())
     }
 
     /// [`set_of`](Self::set_of), for `person`'s standing.
@@ -945,9 +969,10 @@ impl Reachability {
         handler_in(&self.standings, answered, by)
     }
 
-    /// Whether the standing under `key` has a handler.
+    /// Whether the node's standing under `key` has a handler. `false` for a person's
+    /// ([`is_person_served`](Self::is_person_served)).
     pub fn is_served(&self, key: &[u8; 32]) -> bool {
-        self.standings.read().standings.iter().any(|s| &s.public() == key && s.handler.is_some())
+        self.standings.read().standings.iter().any(|s| s.is_node_under(key) && s.handler.is_some())
     }
 
     /// Whether `person`'s standing has a handler.
@@ -1636,6 +1661,37 @@ fn fresh_standing(id: u64, holds: Holds) -> Standing {
     let (set, admission) = (Arc::new(RwLock::new(HashSet::new())), Admission::default());
     let admits = Arc::new(HeldKeys::new(Arc::clone(&set), admission.clone()));
     Standing { id, holds, set, admission, admits, handler: None }
+}
+
+/// Put `person`'s standing under `key` until `ends` into `table`, in place of the one at `at`
+/// (which takes its set, its admission and its handler) or as a new one, under identity `id`.
+/// Refused, changing nothing, where another standing's key has the same Montgomery form. The
+/// caller rebuilds the door.
+fn put_person(
+    table: &mut Table,
+    at: Option<usize>,
+    id: u64,
+    person: &str,
+    key: DeviceKey,
+    ends: Ends,
+) -> Result<(), TransportError> {
+    if table
+        .standings
+        .iter()
+        .enumerate()
+        .any(|(i, s)| Some(i) != at && same_form(s.holds.signing(), key.signing_key()))
+    {
+        return Err(one_form());
+    }
+    let holds = Holds::Person { person: person.to_string(), key: Arc::new(key), ends };
+    match at {
+        Some(at) => {
+            let later = succeeding(&table.standings[at], id, holds);
+            table.standings[at] = later;
+        }
+        None => table.standings.push(fresh_standing(id, holds)),
+    }
+    Ok(())
 }
 
 /// The standing that takes `earlier`'s place: its live set, its admission and its handler, under
@@ -3818,6 +3874,67 @@ mod link_tests {
         assert!(standing_people(&device).is_empty(), "a read that answers nothing drops the standing");
         device.person_read_again("avery", Some(held(3, Ends::NoSealedCopy))).unwrap();
         assert!(standing_people(&device).is_empty(), "a read again stands nobody who does not stand");
+    }
+
+    /// **Two reads again are applied in the order they were made.** Each read's comparison and
+    /// the change it decides are one hold of the table: a later read's time is the standing's,
+    /// earlier or later than the one before it, and the standing keeps its identity.
+    #[tokio::test]
+    async fn two_reads_again_are_applied_in_the_order_they_were_made() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &bare(2));
+        let id = id_of(&device, &bare(3));
+        for (first, second) in [(at + 300, at + 40), (at + 40, at + 300)] {
+            device.person_read_again("avery", Some(held(3, Ends::Until(first)))).unwrap();
+            device.person_read_again("avery", Some(held(3, Ends::Until(second)))).unwrap();
+            let standing = device.person_standing("avery").expect("avery stands");
+            assert_eq!(standing.ends, Ends::Until(second), "the later read's time, after {first}");
+            assert_eq!(standing.id, id, "the standing it was");
+        }
+    }
+
+    /// **A person's standing is asked for by its person, never by its key.** With a person
+    /// standing beside the node, each by-key function handed that person's public key finds
+    /// nothing and changes nothing, and a replace under it is refused; the node's own standing
+    /// is still reached by its key.
+    #[tokio::test]
+    async fn a_persons_standing_is_not_reached_by_its_key() {
+        let (device, _now, at) = on_clock(NatNetworkConfig::default());
+        let (node, peer) = (bare(1), bare(2));
+        stand_served(&device, &node, "node", &peer);
+        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        let before = device.person_standing("avery").expect("avery stands");
+        let public = before.public;
+        let door = door_held(&device);
+
+        assert!(device.set_of(&public).is_none(), "set_of");
+        assert!(device.admission_of(&public).is_none(), "admission_of");
+        assert!(!device.is_served(&public), "is_served");
+        assert!(!device.serve_standing(&public, tagged("other")), "serve_standing");
+        assert!(!device.withdraw(&public), "withdraw");
+        assert!(device.replace(&public, bare(5)).is_err(), "replace");
+
+        assert_eq!(device.person_standing("avery"), Some(before), "nothing changed");
+        assert!(Arc::ptr_eq(&door, &door_held(&device)), "the kept door is the one it was");
+        assert_eq!(standing_people(&device), vec!["avery".to_string()]);
+        assert!(device.is_person_served("avery"));
+        let node_public = node.verifying_key().to_bytes();
+        assert!(device.set_of(&node_public).is_some() && device.is_served(&node_public), "the node by its key");
+    }
+
+    /// **A person does not come to stand with a time where no timer can run.** Outside a tokio
+    /// runtime, a key with a time is refused, registering nothing; a key with no sealed copy has
+    /// no time and stands.
+    #[test]
+    fn a_key_with_a_time_does_not_stand_where_no_timer_can_run() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        let at = kotton_common::time::now_secs();
+        assert!(device.stand_person("avery", held(3, Ends::Until(at + 600))).is_err(), "a time and no timer");
+        assert!(standing_people(&device).is_empty(), "nothing registered");
+        assert!(device.stand_person("sam", held(4, Ends::NoSealedCopy)).unwrap(), "no time, no timer needed");
+        assert_eq!(standing_people(&device), vec!["sam".to_string()]);
+        assert!(device.person_read_again("sam", Some(held(4, Ends::Until(at + 600)))).is_err(), "nor by a read again");
+        assert_eq!(device.person_standing("sam").map(|s| s.ends), Some(Ends::NoSealedCopy), "unchanged");
     }
 
     /// **One standing a person.** Standing a person who stands leaves one standing, the later
