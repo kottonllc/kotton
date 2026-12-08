@@ -440,6 +440,18 @@ impl std::fmt::Debug for RelayKeyring {
 /// relay its person operates at the address their credential names,
 /// `operated` — `own` of its key before what was `handed`; anywhere else, what
 /// was `handed` and nothing of this device's.
+/// Whether the relay at `url` proved `relay`, its key held: what makes a paired
+/// node's word on where it reserves safe to act on ([`RelayKeyring::learn_proven`]).
+async fn proved_at(url: &str, relay: &RelayId) -> bool {
+    match crate::relay_key::prove_relay(url, Some(relay)).await {
+        Ok(crate::relay_key::Proved::Held) => true,
+        other => {
+            tracing::info!(url, answer = ?other.err(), "a paired node named a relay its address did not prove; nothing learned");
+            false
+        }
+    }
+}
+
 fn supplied(
     dialing: &str,
     handed: Option<AdmissionKey>,
@@ -632,16 +644,47 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) -> bool {
-        match crate::relay_key::prove_relay(url, Some(relay)).await {
-            Ok(crate::relay_key::Proved::Held) => {
-                self.learn(user, node, offers, url, relay, admission);
-                true
-            }
-            other => {
-                tracing::info!(url, answer = ?other.err(), "a paired node named a relay its address did not prove; nothing learned");
-                false
-            }
+        let proved = proved_at(url, relay).await;
+        if proved {
+            self.learn(user, node, offers, url, relay, admission);
         }
+        proved
+    }
+
+    /// What the paired node `node` answered a dial with `operator`'s operator
+    /// credential in hand, **once the relay at `url` has proved `relay`**, as
+    /// [`Self::learn_proven`] has it: the relay and the key handed, kept for the
+    /// dials `operator` makes with the credential to that node
+    /// ([`Self::present_for_peer`] under `operator`) and for nothing else. No key
+    /// is held from it: what such a dial is handed is never a key any stand,
+    /// meeting or other person's dial presents, and nothing is kept under
+    /// [`THE_NODE`], the pool the dial names on the wire. No `offer` is learned
+    /// from it, and an answer that carries one teaches no key.
+    pub async fn learn_proven_on_a_dial_in_hand(
+        &self,
+        operator: &str,
+        node: &[u8; 32],
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&RelayAdmission>,
+    ) -> bool {
+        let proved = proved_at(url, relay).await;
+        if proved {
+            self.learn_on_a_dial_in_hand(operator, node, url, relay, admission);
+        }
+        proved
+    }
+
+    /// [`Self::learn_proven_on_a_dial_in_hand`]'s second half, once the proof holds.
+    pub(crate) fn learn_on_a_dial_in_hand(
+        &self,
+        operator: &str,
+        node: &[u8; 32],
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&RelayAdmission>,
+    ) {
+        self.reached(operator, node, false, url, relay, admission);
     }
 
     /// [`Self::learn_proven`]'s second half, once the proof holds. What the key
@@ -676,6 +719,28 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) {
+        let Some((admission, present)) = self.reached(user, node, offers, url, relay, admission) else { return };
+        if offers {
+            let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
+            self.hand(user, node, relay, present, offer);
+        } else {
+            self.hold(user, relay, present, Tier::Opens, None);
+        }
+    }
+
+    /// Record that `node` reserves at `relay`, at `url`, and the key it handed
+    /// `user` there, for `user`'s next dial to it ([`Self::present_for_peer`]):
+    /// [`Self::learn`]'s first half, and all that a dial with a key in hand
+    /// keeps. Answers the admission and its key, where one is learned.
+    fn reached<'a>(
+        &self,
+        user: &str,
+        node: &[u8; 32],
+        offers: bool,
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&'a RelayAdmission>,
+    ) -> Option<(&'a RelayAdmission, AdmissionKey)> {
         let admission = admission.filter(|a| {
             let honest = a.offer.is_none() || offers;
             if !honest {
@@ -694,13 +759,7 @@ impl RelayKeyring {
             (user.to_string(), *node),
             PeerRelay { relay: *relay, url: url.to_string(), handed: present.clone() },
         );
-        let (Some(admission), Some(present)) = (admission, present) else { return };
-        if offers {
-            let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
-            self.hand(user, node, relay, present, offer);
-        } else {
-            self.hold(user, relay, present, Tier::Opens, None);
-        }
+        admission.zip(present)
     }
 
     /// A pair `node`, one of `user`'s own full devices, handed for `relay`: the
@@ -1544,7 +1603,8 @@ pub(crate) mod tests {
 
     /// **The key an operator's device keeps for the relay it operates is never
     /// replaced by a handed key.** What another of the operator's devices hands
-    /// is not kept to try there; a refusal of *mine* tries nothing; and a pair
+    /// is not kept to try there; a refusal of *mine* tries nothing, a pair handed
+    /// before *mine* was kept included; and a pair
     /// the relay admitted for that person changes nothing held, and is not
     /// sealed. A learned *mine* is a key handed like any other.
     #[test]
@@ -1552,7 +1612,12 @@ pub(crate) mod tests {
         let ring = RelayKeyring::default();
         ring.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
         ring.learn("lee", &NODE, FULL, URL, &R, Some(&answer(3, Some(4))));
-        assert!(ring.to_try_at(&R, &sam(), Some(&k(1))).is_empty(), "a key handed beside mine kept is tried");
+        let lee = StandsAs::Person("lee".into());
+        assert!(ring.to_try_at(&R, &lee, Some(&k(1))).is_empty(), "a key handed beside mine kept is tried");
+        let handed_first = RelayKeyring::default();
+        handed_first.learn("lee", &NODE, FULL, URL, &R, Some(&answer(3, Some(4))));
+        handed_first.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
+        assert!(handed_first.to_try_at(&R, &lee, Some(&k(1))).is_empty(), "a key handed before mine was kept is tried");
         let sealed = Arc::new(std::sync::Mutex::new(0));
         ring.seal_admitted_with({
             let sealed = Arc::clone(&sealed);
