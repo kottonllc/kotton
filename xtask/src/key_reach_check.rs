@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask key-reach-check`: each guarded key type stays inside the crates entitled to
-//! it, and so do the functions that make, store and read it.
+//! it, and so do the names its row lists.
 //!
 //! No type may reach more authority than the crate it lives in names. This check holds that
 //! for the types that carry a key, one [`Row`] each: where the type lives (its home), which
-//! crates may name it, and which functions, defined in those crates, hand the key out. A row
-//! has four halves, because each alone is defeated by another:
+//! crates may name it, and which names, defined in those crates, hand the key out. A row has
+//! four halves, because each alone is defeated by another:
 //!
 //! 1. **The dependency edge.** A crate whose manifest does not name the home cannot name the
 //!    type at all. That is absence rather than a rule: the items are not there.
 //! 2. **Re-exports.** A `pub use` of the home crate, outside the home, hands the type to
 //!    everything depending on the crate that re-exports it while the dependency graph still
-//!    looks clean. Any `pub use` line outside the home that names the row's crate or its type
-//!    is refused; a `pub use` split over lines is caught at its first line, where the crate is
-//!    named.
+//!    looks clean. Any `pub use` outside the home that names the row's crate or its type is
+//!    refused. A `pub use` is read to its `;`, so one split over lines, the crate named on a
+//!    line after the first (`pub use {` and then the crate), is caught, and reported at its
+//!    first line.
 //! 3. **The stale entry.** An allowed entry naming no crate reads as granted and enforces
 //!    nothing, so it is an error that asks to be deleted.
-//! 4. **Guarded functions.** A function that makes, stores or reads the key is named, as a
-//!    whole word, in no `.rs` file outside the home and the allowed crates, comments included.
-//!    A crate that may not name the type could otherwise reach the key through one of these.
-//!    A guarded name is one no other crate has a use for, since the check reads whole words.
+//! 4. **Guarded names.** Each name the row lists is named, as a whole word, in no `.rs` file
+//!    outside the home and the allowed crates, comments included. A crate that may not name
+//!    the type could otherwise reach the key through one of these. A guarded name is one no
+//!    other crate has a use for, since the check reads whole words. **Only the names listed
+//!    are read:** a function, method, alias or field in an allowed crate that hands out the
+//!    key under another name is not, and such a name joins the row in the change that adds
+//!    it.
 //!
 //! A row whose home has no dependent is a broken scan, not a passing one, and fails.
 //!
@@ -39,15 +43,24 @@ pub struct Row {
     pub key_type: &'static str,
     /// Crate directories permitted to depend on the home. Every entry must name a crate.
     pub allowed: &'static [&'static str],
-    /// Functions that make, store or read the key, named in no `.rs` file outside the home
-    /// and the allowed crates.
+    /// Names that hand out the key, named in no `.rs` file outside the home and the allowed
+    /// crates. Only these are read: another name for the key joins this list when it is added.
     pub guarded: &'static [&'static str],
+    /// What a violation of this row is told: where the key is reached from instead.
+    pub hint: &'static str,
 }
 
 /// The rows the tree is held to.
 pub const ROWS: &[Row] = &[
     // The content key and the path-blinding key: reached through the user's authority alone.
-    Row { home: "core/context", key_type: "SealingKeys", allowed: &["core/store"], guarded: &[] },
+    Row {
+        home: "core/context",
+        key_type: "SealingKeys",
+        allowed: &["core/store"],
+        guarded: &[],
+        hint: "Key material is reached through `UserContext::sealing_keys()`, never as a field. A \
+               crate that can name SealingKeys can reach the user's content key.",
+    },
     // A person's device key: made, stored and read in `core/identity`, stood and dialed under
     // in `core/peer`, handed from one to the other in `core/device`.
     Row {
@@ -55,6 +68,8 @@ pub const ROWS: &[Row] = &[
         key_type: "DeviceKey",
         allowed: &["core/identity", "core/peer", "core/device"],
         guarded: &["make_device_key", "read_device_key", "store_device_key"],
+        hint: "A person's device key is made, stored and read through `core/identity` alone, and \
+               reaches `core/peer` through `core/device`.",
     },
 ];
 
@@ -66,6 +81,8 @@ pub const ROOTS: &[&str] = &["core", "client", "guest", "system", "infra", "test
 pub struct Outcome {
     pub held: Vec<String>,
     pub violations: Vec<String>,
+    /// The hint of each row with a violation.
+    pub hints: Vec<&'static str>,
 }
 
 /// Run the check from the workspace root and exit 1 on any violation.
@@ -81,11 +98,14 @@ pub fn run() {
     for v in &outcome.violations {
         eprintln!("  x {v}");
     }
+    for hint in &outcome.hints {
+        eprintln!("\n{hint}");
+    }
     eprintln!(
         "\nA key is reached through the crates its row allows. A crate that can name a guarded \
-         type, or call a function that makes, stores or reads its key, can reach the key; a \
-         `pub use` extends that reach to everything downstream without changing the dependency \
-         graph. Rows: xtask/src/key_reach_check.rs."
+         type, or a name its row lists, can reach the key; a `pub use` extends that reach to \
+         everything downstream without changing the dependency graph. Rows: \
+         xtask/src/key_reach_check.rs."
     );
     std::process::exit(1);
 }
@@ -175,18 +195,16 @@ fn hold_row(
         }
     }
 
-    // 2. Re-exports, and 4. guarded functions.
+    // 2. Re-exports, and 4. guarded names.
     for (rel, content) in sources {
         if within(rel, home) {
             continue;
         }
-        for (n, line) in content.lines().enumerate() {
-            let t = line.trim();
-            if t.starts_with("pub use")
-                && (contains_word(t, row.key_type)
-                    || crate_name.as_deref().is_some_and(|name| contains_word(t, name)))
+        for (n, statement) in pub_uses(content) {
+            if contains_word(&statement, row.key_type)
+                || crate_name.as_deref().is_some_and(|name| contains_word(&statement, name))
             {
-                violations.push(format!("{rel}:{}  re-exports {home}: {t}", n + 1));
+                violations.push(format!("{rel}:{}  re-exports {home}: {statement}", n + 1));
             }
         }
         if row.allowed.iter().any(|a| within(rel, a)) {
@@ -224,6 +242,9 @@ fn hold_row(
         ));
     }
 
+    if !violations.is_empty() {
+        outcome.hints.push(row.hint);
+    }
     if violations.is_empty() {
         outcome.held.push(format!(
             "key-reach-check: OK — {} crate(s) can name {} ({}), none re-export it{}.",
@@ -238,6 +259,30 @@ fn hold_row(
         ));
     }
     outcome.violations.extend(violations);
+}
+
+/// Each `pub use` statement in `content`, read from its first line to its `;` and joined into
+/// one line, with the index of its first line.
+fn pub_uses(content: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    for (n, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if open.is_none() && t.starts_with("pub use") {
+            open = Some((n, String::new()));
+        }
+        if let Some((_, statement)) = open.as_mut() {
+            if !statement.is_empty() {
+                statement.push(' ');
+            }
+            statement.push_str(t);
+            if t.contains(';') {
+                found.extend(open.take());
+            }
+        }
+    }
+    found.extend(open);
+    found
 }
 
 /// The `name` of a manifest's `[package]`.
@@ -278,6 +323,7 @@ mod tests {
         key_type: "TheKey",
         allowed: &["core/one", "core/two", "core/three"],
         guarded: &["make_the_key", "read_the_key"],
+        hint: "the key is reached through core/one",
     };
 
     /// A tree with the home, its three allowed crates (one depending on it), a crate outside
@@ -346,6 +392,24 @@ mod tests {
         assert!(!violations(&dir, &[ROW]).is_empty(), "the type named through another path");
     }
 
+    /// `pub use {` with the crate named on a following line is read to its `;`.
+    #[test]
+    fn a_pub_use_naming_the_crate_on_a_later_line_fails() {
+        let dir = tree();
+        put(&dir, "core/two/src/lib.rs", "fn f() {}\npub use {\n    kotton_the_key::Alias,\n};\n");
+        let v = violations(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/two/src/lib.rs:2  re-exports")), "{v:?}");
+    }
+
+    /// A violation is told its row's hint, and a row that holds says nothing.
+    #[test]
+    fn a_violation_is_told_its_rows_hint() {
+        let dir = tree();
+        assert!(check(dir.path(), &[ROW]).hints.is_empty());
+        put(&dir, "core/four/src/lib.rs", "fn f() { one::make_the_key(); }\n");
+        assert_eq!(check(dir.path(), &[ROW]).hints, vec![ROW.hint]);
+    }
+
     #[test]
     fn an_allowed_entry_naming_no_crate_fails() {
         let dir = tree();
@@ -390,7 +454,7 @@ mod tests {
     #[test]
     fn each_row_is_held_on_its_own() {
         let dir = tree();
-        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[] };
+        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], hint: "" };
         let outcome = check(dir.path(), &[ROW, other]);
         assert_eq!(outcome.held.len(), 1);
         assert_eq!(outcome.violations.len(), 1, "{:?}", outcome.violations);

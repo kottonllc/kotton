@@ -12,8 +12,11 @@
 //!
 //! Three crates and no others: `core/identity`, which makes, stores and reads it; `core/peer`,
 //! which stands and dials under it; `core/device`, which hands one to the other.
-//! `cargo xtask key-reach-check` holds the list, and holds the functions that make, store and
-//! read a key to those crates too.
+//! `cargo xtask key-reach-check` holds the list: no other crate depends on this one or
+//! re-exports it, and the names its row lists (`make_device_key`, `read_device_key`,
+//! `store_device_key`) are named in no other crate. A function, method, alias or field in one
+//! of the three that hands the key out under another name is not read by the check; such a
+//! name joins the row in the change that adds it.
 //!
 //! ## What the type gives and keeps
 //!
@@ -24,7 +27,9 @@
 //! - Its `Debug` prints none of its bytes, and neither does [`Held`]'s.
 //! - It is not `Clone`, and neither is [`Held`]. A holder that hands the key to more than one
 //!   task, as a standing hands it to its reservations, shares one copy through an `Arc`, so
-//!   every holder drops the same bytes and none keeps a copy of its own.
+//!   every holder drops the same bytes and none keeps a copy of its own. What leaves through
+//!   [`DeviceKey::signing_key`] is the callee's: a `SigningKey` is `Clone` and gives its
+//!   bytes, and a copy taken from it is the callee's to drop.
 //! - Its public half is a [`kotton_ed25519::VerifyingKey`] or its 32 bytes.
 //! - The bare `ed25519_dalek::SigningKey` is handed out by [`DeviceKey::signing_key`] alone,
 //!   for the handshake and the transport, which take a signing key of that type.

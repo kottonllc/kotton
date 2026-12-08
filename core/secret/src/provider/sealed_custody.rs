@@ -873,6 +873,28 @@ mod tests {
         assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
     }
 
+    /// An end a read met is pending; the person unlocks again; `held` answers
+    /// the root and the deadline the new unlock gave, and the earlier end
+    /// answers nothing for it.
+    #[test]
+    fn held_after_a_pending_end_and_a_new_unlock_answers_the_new_root_and_deadline() {
+        let (_platform, custody) = custody();
+        let label = kdf_labels::device_key("avery");
+        custody.set_secret(&label, "d1".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&label).unwrap();
+        assert!(custody.set_open_until("avery", now_secs() - 1));
+        assert_eq!(custody.held(&label), None, "the read meets the end, which is now pending");
+
+        custody.set_secret(&label, "d2".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&label).unwrap();
+        let until = now_secs() + 600;
+        assert!(custody.set_open_until("avery", until));
+
+        assert_eq!(custody.held(&label), Some(("d2".repeat(32), until)));
+        assert!(custody.sweep_expired(now_secs()).is_empty(), "an open person is not closed");
+        assert_eq!(custody.held(&label), Some(("d2".repeat(32), until)));
+    }
+
     /// Nothing held: `held` never asks the platform, which holds the label.
     #[test]
     fn held_never_reads_the_platform() {
