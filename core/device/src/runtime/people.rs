@@ -1,13 +1,110 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The people who stand on this device, and the source a dialer asks for a person's key.
 //!
+//! The daemons name people, not keys: [`DeviceRuntime::person_stands`],
+//! [`DeviceRuntime::person_leaves`] and [`DeviceRuntime::person_window_moved`] read a person's
+//! device key through `core/identity` and hand it to `core/peer`, and the node's own standing
+//! is given its handler by [`DeviceRuntime::stand_node`].
+//!
 //! `core/peer` is handed a source of device keys ([`kotton_peer::DeviceKeys`]) and asks it at
 //! each dial for the person a connect names; it keeps no key between dials. The source here
 //! answers this machine's key for every person, as a key with no sealed copy, so nothing a peer
 //! sees changes while no person stands. That answer is the one place the device key type is
 //! built from the machine's key.
 
+use crate::runtime::DeviceRuntime;
 use kotton_device_key::{DeviceKey, Ends, Held};
+use kotton_peer::PeerHandler;
+
+impl DeviceRuntime {
+    /// Stand `user_id` on this device's doors, served by `handler`: their key is read through
+    /// `core/identity` ([`kotton_identity::provisioning::read_device_key`]), handed to
+    /// `core/peer` with the time the read gave, and served. Where they stand already, their
+    /// standing is replaced.
+    ///
+    /// `false`, standing nothing, where no key is read for them or its time has passed; an
+    /// error where the read fails or another standing answers under the same Montgomery form.
+    pub fn person_stands(&self, user_id: &str, handler: PeerHandler) -> anyhow::Result<bool> {
+        let Some(held) = kotton_identity::provisioning::read_device_key(self, user_id)? else {
+            return Ok(false);
+        };
+        if !self.reachability.stand_person(user_id, held).map_err(|e| anyhow::anyhow!("{user_id}'s standing: {e}"))? {
+            return Ok(false);
+        }
+        Ok(self.reachability.serve_person(user_id, handler))
+    }
+
+    /// Let `user_id`'s standing go: their doors, reservations and introduced listeners end, and
+    /// their key leaves `core/peer`. `false` where they did not stand.
+    pub fn person_leaves(&self, user_id: &str) -> bool {
+        self.reachability.withdraw_person(user_id)
+    }
+
+    /// Read `user_id`'s key again, now that the window custody holds it for has moved or what
+    /// custody holds for them has changed: the time read is their standing's time, later or
+    /// earlier, and the standing keeps its identity and its reservations; where the key read
+    /// is another key the standing is replaced; where nothing is read, or the read fails, the
+    /// standing is dropped. Nothing where `user_id` does not stand.
+    pub fn person_window_moved(&self, user_id: &str) {
+        if !self.reachability.people().iter().any(|p| p == user_id) {
+            return;
+        }
+        let read = match kotton_identity::provisioning::read_device_key(self, user_id) {
+            Ok(read) => read,
+            Err(_) => {
+                tracing::warn!(user_id, "a person's device key could not be read again; their standing is let go");
+                None
+            }
+        };
+        if let Err(e) = self.reachability.person_read_again(user_id, read) {
+            tracing::warn!(user_id, error = %e, "a person's standing could not take the key read again; it is let go");
+            self.reachability.withdraw_person(user_id);
+        }
+    }
+
+    /// Give the node's own standing, under this machine's key, the handler that serves a
+    /// connection admitted under it, wherever it was admitted: the peer listener, a reservation,
+    /// a link a carrier hands in and an introduction.
+    pub fn stand_node(&self, handler: PeerHandler) {
+        self.reachability.serve_standing(&self.machine_key.verifying_key().to_bytes(), handler);
+    }
+
+    /// Whether the node's own standing has been given a handler ([`Self::stand_node`]).
+    pub fn node_is_served(&self) -> bool {
+        self.reachability.is_served(&self.machine_key.verifying_key().to_bytes())
+    }
+}
+
+/// A way for a test to have a person stand under a key it never names. Under the `test-support`
+/// feature only, which the integration suite and the daemons' tests turn on and no daemon's
+/// build does.
+#[cfg(any(test, feature = "test-support"))]
+impl DeviceRuntime {
+    /// Give `user_id` a new device key and stand them under it, served by `handler`, as
+    /// [`Self::person_stands`] does.
+    ///
+    /// With no `credential` the key is kept in the platform's store, as for a person with no
+    /// sealed copy on this device, and their standing has no time. With one, `user_id` must be a
+    /// person created here: their sealed copy is written again under `credential` with the key
+    /// in it and the key is adopted into memory custody, so their standing's time is the time
+    /// custody gave it.
+    pub async fn person_stands_under_a_new_key(
+        &self,
+        user_id: &str,
+        credential: Option<&str>,
+        handler: PeerHandler,
+    ) -> anyhow::Result<bool> {
+        use kotton_identity::provisioning as p;
+        p::store_device_key(self.secrets(), user_id, &p::make_device_key())?;
+        if let Some(credential) = credential {
+            // A copy that exists takes a person's key from memory alone, so the copy goes first
+            // and the seal reads the key from the platform's store.
+            p::remove_sealed_copy(self, user_id)?;
+            p::set_user_pin(self, user_id, credential).await?;
+        }
+        self.person_stands(user_id, handler)
+    }
+}
 
 /// The source a dialer for people asks on this device ([`kotton_peer::DeviceKeys`]): this
 /// machine's key, for every person, as [`Ends::NoSealedCopy`].
@@ -30,7 +127,114 @@ impl kotton_peer::DeviceKeys for MachineKeyForEveryone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::DeviceUsers as _;
+    use kotton_peer::door::Peer;
     use kotton_peer::DeviceKeys;
+
+    const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+
+    async fn runtime(temp: &tempfile::TempDir) -> DeviceRuntime {
+        DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            std::sync::Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A handler that answers every request with `said`.
+    fn answering(said: &'static str) -> PeerHandler {
+        kotton_peer::door::PeerDoor::<String, String>::serving(move |_, _| async move { said.to_owned() }, |e| e)
+    }
+
+    /// What the handler the table holds for `person`'s standing answers.
+    async fn served_by(rt: &DeviceRuntime, person: &str) -> Option<Vec<u8>> {
+        let standing = rt.reachability.person_standing(person)?;
+        let handler = rt.reachability.handler_for(&standing.public, Some(standing.id))?;
+        Some(handler.serve(Peer::Key("did:key:z".into()), br#""who""#.to_vec()).await)
+    }
+
+    /// **A person stands where their key is read.** `person_stands` answers `true` and the
+    /// table serves the person's standing with the handler given; `person_leaves` removes it,
+    /// and answers `false` where none was.
+    #[tokio::test]
+    async fn a_person_stands_where_their_key_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        assert!(rt.person_stands_under_a_new_key("alice", None, answering("alice's")).await.unwrap());
+        assert_eq!(rt.reachability.people(), vec!["alice".to_string()]);
+        let standing = rt.reachability.person_standing("alice").unwrap();
+        assert_ne!(standing.public, rt.machine_key().verifying_key().to_bytes(), "under a key of the person's");
+        assert_eq!(standing.ends, Ends::NoSealedCopy);
+        assert_eq!(served_by(&rt, "alice").await, Some(serde_json::to_vec("alice's").unwrap()));
+
+        assert!(rt.person_leaves("alice"));
+        assert!(rt.reachability.person_standing("alice").is_none());
+        assert!(rt.reachability.people().is_empty());
+        assert!(!rt.person_leaves("alice"), "nobody stood to leave");
+        assert!(!rt.person_leaves("bob"));
+    }
+
+    /// **A locked person does not stand.** A person with a sealed copy, locked, whose platform
+    /// store still holds their key (its delete refused): `person_stands` answers `false` and
+    /// the table holds no standing for them.
+    #[tokio::test]
+    async fn a_locked_person_does_not_stand() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        let held = kotton_identity::provisioning::read_device_key(&rt, "alice").unwrap().unwrap();
+        assert!(matches!(held.ends, Ends::Until(_)), "held by custody while unlocked");
+        assert!(rt.person_leaves("alice"));
+
+        // Locked, and the platform's store left holding the key the copy seals.
+        assert!(rt.custody().lock_identity("alice"));
+        kotton_identity::provisioning::store_device_key(rt.secrets(), "alice", &held.key).unwrap();
+        drop(held);
+
+        assert!(!rt.person_stands("alice", answering("alice's")).unwrap());
+        assert!(rt.reachability.person_standing("alice").is_none());
+        assert!(rt.reachability.people().is_empty());
+    }
+
+    /// **A shorter window is the standing's time.** After custody's window is set earlier,
+    /// `person_window_moved` leaves the standing with the earlier time and the identity it had.
+    #[tokio::test]
+    async fn a_shorter_window_is_the_standings_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        let before = rt.reachability.person_standing("alice").unwrap();
+        let Ends::Until(until) = before.ends else { panic!("a person unlocked stands until a time") };
+
+        let earlier = until - 600;
+        assert!(rt.custody().set_open_until("alice", earlier));
+        rt.person_window_moved("alice");
+
+        let after = rt.reachability.person_standing("alice").unwrap();
+        assert_eq!(after.ends, Ends::Until(earlier));
+        assert_eq!(after.id, before.id, "the standing it was");
+        assert_eq!(after.public, before.public);
+        assert_eq!(served_by(&rt, "alice").await, Some(serde_json::to_vec("alice's").unwrap()));
+    }
+
+    /// Nothing moves for a person who does not stand.
+    #[tokio::test]
+    async fn a_window_moved_for_a_person_who_does_not_stand_stands_nobody() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        kotton_identity::provisioning::store_device_key(
+            rt.secrets(),
+            "alice",
+            &kotton_identity::provisioning::make_device_key(),
+        )
+        .unwrap();
+        rt.person_window_moved("alice");
+        assert!(rt.reachability.people().is_empty());
+    }
 
     /// **The source answers the machine's key for any person named, with no sealed copy.**
     #[test]

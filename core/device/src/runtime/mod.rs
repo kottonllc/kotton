@@ -94,7 +94,7 @@ pub struct DeviceRuntime {
     /// opened it, and holding its socket only while it is open.
     pub(crate) local_door: network::local_door::DoorKeeper,
 
-    /// The listeners introductions opened (`network::introduction`): one per
+    /// The listeners introductions opened (`network::introduction`), each for one standing: one per
     /// session one of the person's devices asked for, none otherwise.
     pub(crate) introductions: Arc<network::introduction::Introductions>,
 
@@ -311,9 +311,7 @@ impl DeviceRuntime {
             .stand_node(machine_key.clone())
             .map_err(|e| anyhow::anyhow!("the device's standing: {e}"))?;
 
-        let introductions = Arc::new(network::introduction::Introductions::new(
-            machine_key.clone(),
-        ));
+        let introductions = Arc::new(network::introduction::Introductions::new(&reachability));
 
         let runtime = Self {
             base_dir,

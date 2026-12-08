@@ -536,7 +536,7 @@ mod tests {
             .unwrap(),
         );
         // The device's standing is served, as a daemon serves it before opening a door.
-        rt.serve_standing(handler());
+        rt.stand_node(handler());
         // A room of its own: the door's beacon goes nowhere but here.
         rt.use_local_network(Arc::new(kotton_peer::local_network::Room::new()));
         rt

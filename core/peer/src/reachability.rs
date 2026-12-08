@@ -263,6 +263,15 @@ impl Whom {
     }
 }
 
+/// What a person's standing is now ([`Reachability::person_standing`]): the identity the table
+/// gave it, the Ed25519 public key its doors answer under, and its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonStanding {
+    pub id: u64,
+    pub public: [u8; 32],
+    pub ends: Ends,
+}
+
 /// The standings of a node's doors and the door built from them, under one lock, shared with
 /// every source of doors it hands a listener.
 struct Table {
@@ -876,6 +885,17 @@ impl Reachability {
     /// The people who stand, in the order they came to stand.
     pub fn people(&self) -> Vec<String> {
         self.standings.read().standings.iter().filter_map(|s| s.holds.person().map(str::to_string)).collect()
+    }
+
+    /// `person`'s standing as it is now, where they stand: its identity, its public key and
+    /// its time. The key itself is not answered.
+    pub fn person_standing(&self, person: &str) -> Option<PersonStanding> {
+        self.standings.read().standings.iter().find_map(|s| match &s.holds {
+            Holds::Person { person: p, ends, .. } if p == person => {
+                Some(PersonStanding { id: s.id, public: s.public(), ends: *ends })
+            }
+            _ => None,
+        })
     }
 
     /// The Ed25519 public key `person` stands under, where they stand.
