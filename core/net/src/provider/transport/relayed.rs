@@ -209,9 +209,9 @@ impl DoorStanding {
 
 /// Statics that belong to no standing, [`MAX_DOOR_KEYS`] of them, made from the system's
 /// randomness: what a padded door ([`Door::padded`]) fills its trials with. Their private
-/// halves are held here and nowhere else, so no first message is made under one but by
-/// chance. Cloning shares nothing secret beyond the pads themselves; they print nothing.
-#[derive(Clone)]
+/// halves are held by the pads and by the doors built with them, each of which holds copies
+/// in its statics, and leave the process nowhere; so no first message is made under one but
+/// by chance. They print nothing.
 pub struct Pads(Vec<StaticSecret>);
 
 impl Pads {
@@ -1186,39 +1186,60 @@ impl Reservation {
     /// Each circuit is come to on its own task, so one that sends nothing holds no other
     /// up. Its places and waits are the module's *Every stage at a door has a bound*: a
     /// circuit past [`MAX_OPENING`] is not come to. A refused or expired circuit is
-    /// dropped without a line: what it sent is nobody's record.
-    pub async fn serve(
-        mut self,
-        door: Arc<Door>,
-        out: mpsc::Sender<RelayedInbound>,
-    ) -> Result<(), TransportError> {
+    /// dropped without a line: what it sent is nobody's record. The circuits' tasks are the
+    /// reservation's: they end when this returns or is dropped, so nothing holding `door`
+    /// outlives the reservation.
+    pub async fn serve(self, door: Arc<Door>, out: mpsc::Sender<RelayedInbound>) -> Result<(), TransportError> {
         let ws_base = self.ws_base.clone();
         let relay = *self.standing.relay_key();
-        let openings = Openings::default();
-        while let Some(value) = self.standing.next().await? {
-            if out.is_closed() {
-                break; // consumer gone
-            }
-            let Some(place) = openings.admit() else {
-                continue;
-            };
-            tokio::spawn(answer_circuit(ws_base.clone(), relay, value, Arc::clone(&door), place, out.clone()));
-        }
-        Ok(())
+        answer_circuits(self.standing, door, out, move |value| {
+            let ws_base = ws_base.clone();
+            async move { relay_channel::come(&ws_base, &relay, value).await }
+        })
+        .await
     }
+}
+
+/// Answer each circuit `standing` is sent a value for, at `door`, coming to it by `come`, on a
+/// task this holds: every one of them ends when this returns or is dropped.
+async fn answer_circuits<S, T, C, CF>(
+    mut standing: relay_channel::Standing<S>,
+    door: Arc<Door>,
+    out: mpsc::Sender<RelayedConnection<T>>,
+    come: C,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: Fn([u8; 32]) -> CF,
+    CF: std::future::Future<Output = Result<T, TransportError>> + Send + 'static,
+{
+    let openings = Openings::default();
+    let mut circuits = tokio::task::JoinSet::new();
+    while let Some(value) = standing.next().await? {
+        while circuits.try_join_next().is_some() {}
+        if out.is_closed() {
+            break; // consumer gone
+        }
+        let Some(place) = openings.admit() else {
+            continue;
+        };
+        circuits.spawn(answer_circuit(come(value), Arc::clone(&door), place, out.clone()));
+    }
+    Ok(())
 }
 
 /// Come to one circuit in a channel of its own, within [`DIAL_BACK_WAIT`], holding `place`
 /// while it does; answer it at `door`, and send it to `out` if admitted.
-async fn answer_circuit(
-    ws_base: String,
-    relay: x25519_dalek::PublicKey,
-    value: [u8; 32],
+async fn answer_circuit<T>(
+    come: impl std::future::Future<Output = Result<T, TransportError>>,
     door: Arc<Door>,
     place: Place,
-    out: mpsc::Sender<RelayedInbound>,
-) {
-    let stream = match tokio::time::timeout(DIAL_BACK_WAIT, relay_channel::come(&ws_base, &relay, value)).await {
+    out: mpsc::Sender<RelayedConnection<T>>,
+) where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let stream = match tokio::time::timeout(DIAL_BACK_WAIT, come).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             warn!(error = %e, "coming to a relay's circuit failed");
@@ -2404,6 +2425,73 @@ mod tests {
         assert_eq!(accepted.answered_by(), Some(7), "the door's side names the standing's number");
     }
 
+    /// **A reservation's circuits end with it.** A relay written here over a pipe stands a
+    /// reservation and sends it two circuits' values; each is come to over a pipe whose far end
+    /// sends nothing, so both are in their opening, holding the door. When the reservation's
+    /// task ends, so do they, and nothing holds the door but its maker.
+    #[tokio::test]
+    async fn a_reservations_circuits_end_with_it() {
+        use kotton_handshake::relay::RelayChannel;
+        let relay = kotton_crypto::x25519::ed25519_priv_to_x25519(&key(143));
+        let (values, sent) = mpsc::channel::<[u8; 32]>(4);
+        let connect = {
+            let mut far_end = Some((relay, sent));
+            move || {
+                let (near, mut far) = tokio::io::duplex(4096);
+                let (relay, mut sent) = far_end.take().expect("one channel");
+                tokio::spawn(async move {
+                    let mut head = [0u8; 3];
+                    far.read_exact(&mut head).await.unwrap();
+                    let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+                    far.read_exact(&mut first).await.unwrap();
+                    let (mut rc, second) = RelayChannel::answer(&relay, head[0], &first).unwrap();
+                    far.write_all(&second).await.unwrap();
+                    let body = read_body(&mut far).await.unwrap().unwrap();
+                    rc.channel().open(&body).unwrap();
+                    far.write_all(&rc.channel().seal(&kotton_wire::relay::Answer::Stands.encode()).unwrap()).await.unwrap();
+                    while let Some(value) = sent.recv().await {
+                        let coming = kotton_wire::relay::Coming { value }.encode();
+                        far.write_all(&rc.channel().seal(&coming).unwrap()).await.unwrap();
+                    }
+                    let _ = far.read_to_end(&mut Vec::new()).await;
+                });
+                std::future::ready(Ok(near))
+            }
+        };
+        let standing = relay_channel::stand_with(connect, None, &key(144), None, relay_channel::PLACES, kotton_wire::relay::Strangers::No)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("stood");
+
+        let door = Arc::new(Door::one(&key(145), Arc::new(HeldKeys::only(Arc::default()))));
+        let (out, _admitted) = mpsc::channel::<RelayedConnection<tokio::io::DuplexStream>>(4);
+        let silent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reservation = tokio::spawn({
+            let (door, silent) = (Arc::clone(&door), Arc::clone(&silent));
+            async move {
+                answer_circuits(standing, door, out, move |_| {
+                    let (near, far) = tokio::io::duplex(4096);
+                    silent.lock().unwrap().push(far);
+                    std::future::ready(Ok(near))
+                })
+                .await
+            }
+        });
+        values.send([1; 32]).await.unwrap();
+        values.send([2; 32]).await.unwrap();
+        async fn held(door: &Arc<Door>, n: usize) -> usize {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while Arc::strong_count(door) != n && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Arc::strong_count(door)
+        }
+        assert_eq!(held(&door, 4).await, 4, "the door held by its maker, the reservation and two circuits in their opening");
+        reservation.abort();
+        let _ = reservation.await;
+        assert_eq!(held(&door, 1).await, 1, "a circuit's task outlived its reservation");
+    }
+
     /// A reservation holds at most [`MAX_OPENING`] circuits in their opening; a place frees
     /// when a first frame is whole or its wait runs out.
     #[test]
@@ -2510,7 +2598,12 @@ mod tests {
         let (out, mut admitted) = mpsc::channel(1);
         let started = tokio::time::Instant::now();
         let relay = x25519_dalek::PublicKey::from(&StaticSecret::from([0x22; 32]));
-        let answering = tokio::spawn(answer_circuit(format!("ws://{addr}"), relay, [0xc1; 32], door, place, out));
+        let answering = tokio::spawn(answer_circuit(
+            async move { relay_channel::come(&format!("ws://{addr}"), &relay, [0xc1; 32]).await },
+            door,
+            place,
+            out,
+        ));
         tokio::task::yield_now().await;
         assert!(openings.admit().is_none(), "the dial-back holds its place");
         answering.await.unwrap();
