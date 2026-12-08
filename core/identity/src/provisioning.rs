@@ -1074,18 +1074,20 @@ fn adopt_device_key_from_copy(rt: &dyn ProvisioningHost, user_id: &str, roots: &
     let label = kdf_labels::device_key(user_id);
     let hex_key = zeroize::Zeroizing::new(hex::encode(sealed));
     let why = match rt.secrets().set_secret(&label, &hex_key) {
-        Err(e) => format!("the store refused its write: {e}"),
+        // The store's error text can name the label or a path, so the line
+        // says only which step failed.
+        Err(_) => "the store refused its write",
         Ok(()) => {
-            match rt.adopt_root(&label) {
-                Ok(true) => tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!(user_id = %user_id, "could not take {label} into memory-only custody: {e}"),
+            // A refused adoption is caught by the read back below, which
+            // finds memory not holding the copy's value.
+            if let Ok(true) = rt.adopt_root(&label) {
+                tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage");
             }
             let held = rt.held(&label).map(|(text, _)| zeroize::Zeroizing::new(text));
             match held {
                 Some(text) if text.as_str() == hex_key.as_str() => return,
-                Some(_) => "memory read back a value other than the copy's".to_string(),
-                None => "memory does not hold it".to_string(),
+                Some(_) => "memory read back a value other than the copy's",
+                None => "memory does not hold it",
             }
         }
     };
