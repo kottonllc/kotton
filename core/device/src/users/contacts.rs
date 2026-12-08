@@ -17,6 +17,7 @@ use kotton_common::time::now_secs;
 use kotton_peer::contact_pairing::{self, ContactIdentity, PairedContact};
 use kotton_peer::daemon::nodes::{ceremony_failure, load_signing_key, PendingConfirms, StreamingConfirmer};
 use kotton_peer::membership::Membership as _;
+use kotton_peer::relay_keys::StandsAs;
 use kotton_schemas::membership::{Ceremony, Member, Role};
 use kotton_wire::ipc::UserResponse;
 use std::io;
@@ -172,9 +173,10 @@ async fn run(
     // by its address alone: the ceremony's channel at the relay is held to it. A key held that
     // does not read as one is refused, as a mint refuses it, and never read as none.
     let relay_key = held_relay_key(runtime.reachability().nat().relay_key.as_deref())?;
-    // The key this device presents at its own relay, if it holds one, and
-    // what it is — said when the relay refuses it.
-    let admission = runtime.reachability().presenting_at_own_relay();
+    // The key the person the code is for stands with at this device's relay, if
+    // they hold one, and what it is — said when the relay refuses it. No other
+    // person's key on this device is read.
+    let admission = runtime.reachability().presenting_at_own_relay_for(&StandsAs::Person(user_id.clone()));
     let code = match (side, code) {
         (Side::Start, _) => contact_pairing::generate_code(),
         (Side::Join, Some(c)) => contact_pairing::normalize_code(&c),
@@ -295,6 +297,179 @@ mod held_relay_key_tests {
         for bad in ["not hex", "abcd", &"zz".repeat(32)] {
             let err = held_relay_key(Some(bad)).expect_err("a key that does not decode was read");
             assert!(err.to_string().contains("relay set <its line>"), "{err}");
+        }
+    }
+}
+
+/// What a meeting at this device's relay presents: the key of the person it is for.
+#[cfg(test)]
+mod a_meeting_presents_tests {
+    use crate::runtime::DeviceRuntime;
+    use crate::users::DeviceUsers as _;
+    use kotton_common::crypto::kdf_labels;
+    use kotton_net::rendezvous::AdmissionKey;
+    use kotton_peer::relay_keys::StandsAs;
+    use kotton_store::runtime::user::UserStore;
+    use kotton_sys::secret::SecretsStore as _;
+    use kotton_wire::ipc::UserResponse;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// The unlock credential these people are created with, as the crate's other fixtures
+    /// create them.
+    const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+
+    fn k(b: u8) -> AdmissionKey {
+        AdmissionKey::from_bytes([b; 32])
+    }
+
+    /// The stands a relay read: whether each was a door for strangers, and which of the keys
+    /// it was told its tag was made under (none where it carried no tag, or one under no key
+    /// it was told).
+    type Stands = Arc<Mutex<Vec<(bool, Option<AdmissionKey>)>>>;
+
+    /// A relay at a loopback address whose channel completes under `sk`, which refuses every
+    /// stand with not admitted, inside its channel, and records each by which of `keys` made
+    /// its tag.
+    async fn refusing_relay(sk: ed25519_dalek::SigningKey, keys: Vec<AdmissionKey>) -> (String, Stands) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stands: Stands = Arc::default();
+        let read = Arc::clone(&stands);
+        let key = kotton_crypto::x25519::ed25519_priv_to_x25519(&sk);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (key, keys, read) = (key.clone(), keys.clone(), Arc::clone(&read));
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let mut s = kotton_net::transport::relayed::WsByteStream::new(ws);
+                    let mut head = [0u8; 3];
+                    if s.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let Ok((mut rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, head[0], &first) else { return };
+                    if s.write_all(&second).await.is_err() || s.flush().await.is_err() {
+                        return;
+                    }
+                    let mut len = [0u8; 2];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut frame = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                    if s.read_exact(&mut frame).await.is_err() {
+                        return;
+                    }
+                    let hash = *rc.hash();
+                    let Ok(ask) = rc.channel().open(&frame) else { return };
+                    if let Ok(stand) = kotton_wire::relay::Stand::decode(&ask) {
+                        let under = stand.tag.and_then(|tag| keys.iter().find(|k| k.stand_tag(&hash, &stand.label) == tag).cloned());
+                        read.lock().unwrap().push((stand.for_strangers.admits_strangers(), under));
+                    }
+                    if let Ok(sealed) = rc.channel().seal(&kotton_wire::relay::Answer::NotAdmitted.encode()) {
+                        let _ = s.write_all(&sealed).await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+        (url, stands)
+    }
+
+    /// The one person lent to this device at a time, as a daemon lends them.
+    #[derive(Default)]
+    struct Lent(Mutex<Option<(String, Arc<UserStore>)>>);
+
+    impl crate::users::residency::Residency for Lent {
+        fn insert(&self, user_id: String, store: Arc<UserStore>) {
+            *self.0.lock().unwrap() = Some((user_id, store));
+        }
+        fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
+            self.0.lock().unwrap().as_ref().filter(|(lent, _)| lent == user_id).map(|(_, store)| Arc::clone(store))
+        }
+    }
+
+    /// The key the first stand at a door for strangers was made under, since `stands` was last
+    /// read, waiting for one.
+    async fn first_meeting(stands: &Stands) -> Option<AdmissionKey> {
+        for _ in 0..200 {
+            let read = std::mem::take(&mut *stands.lock().unwrap());
+            if let Some((_, under)) = read.into_iter().find(|(strangers, _)| *strangers) {
+                return under;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no meeting stood at the relay");
+    }
+
+    /// **A meeting presents its person's relay key.** Alice and Bob are on this device, which
+    /// stands at a relay that refuses every stand. Alice holds *mine* there and Bob an invite;
+    /// Alice's ranks above Bob's and is the machine's pick. A contact's spoken code started for
+    /// each presents that person's key, and the code says the kind of key it presented when the
+    /// relay refuses it; an invite minted for each presents that person's key.
+    #[tokio::test]
+    async fn a_meeting_presents_its_persons_relay_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        let runtime = Arc::new(
+            DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap(),
+        );
+        let users = Arc::new(Lent::default());
+        let alice = runtime.create_user("alice", PASSPHRASE).await.unwrap().1;
+        let bob = runtime.create_user("bob", PASSPHRASE).await.unwrap().1;
+        let relay_sk = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        let relay = relay_sk.verifying_key().to_bytes();
+        let (url, stands) = refusing_relay(relay_sk, vec![k(1), k(2)]).await;
+        runtime
+            .reconfigure_network(kotton_peer::nat::NatNetworkConfig { relay_url: url.clone(), relay_key: Some(hex::encode(relay)), ..Default::default() })
+            .await
+            .unwrap();
+        let ring = runtime.reachability().relay_keys();
+        ring.hold_as_operator("alice", &relay, None, k(1), Some(k(3)));
+        ring.hold_invited("bob", &relay, k(2), Some(k(4)));
+        let tier = |person: &str| ring.standing_key(person, &relay).map(|(_, tier)| tier);
+        assert!(tier("alice") > tier("bob"), "alice's key does not rank above bob's");
+        let db = Arc::new(crate::db::open_machine_db(temp.path().join("agent.db")).await.unwrap());
+
+        for (person, store, key, said) in [("alice", alice, k(1), "as its operator"), ("bob", bob, k(2), "as one of the people its operator invites")] {
+            crate::users::residency::Residency::insert(users.as_ref(), person.to_string(), store);
+            let pending: kotton_peer::daemon::nodes::PendingConfirms = Default::default();
+            let mut rx = super::handle_contact_pair_start(Arc::clone(&runtime), users.clone(), pending, person.to_string(), None, 60)
+                .await
+                .expect("the code starts");
+            assert_eq!(first_meeting(&stands).await, Some(key.clone()), "{person}'s spoken code presented another's key");
+            let reason = loop {
+                match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("the code ends") {
+                    Some(UserResponse::PairFailed { reason }) => break reason,
+                    Some(_) => continue,
+                    None => panic!("{person}'s code ended with nothing said"),
+                }
+            };
+            assert!(reason.contains(said), "{person}'s code did not say what it presented: {reason}");
+
+            let minted = crate::users::pairing::handle_device_invite(
+                Arc::clone(&runtime),
+                url.clone(),
+                users.clone(),
+                Arc::clone(&db),
+                Arc::clone(&db),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                person.to_string(),
+                60,
+                None,
+                crate::users::pairing::JoinPolicy::Any,
+                StandsAs::Person(person.to_string()),
+            )
+            .await;
+            assert!(minted.is_err(), "a relay that refuses this node minted {person}'s invite");
+            assert_eq!(first_meeting(&stands).await, Some(key), "{person}'s invite presented another's key");
         }
     }
 }

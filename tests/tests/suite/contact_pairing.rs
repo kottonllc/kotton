@@ -971,7 +971,8 @@ async fn a_joiner_who_holds_no_key_of_a_narrowed_relay_opens_the_ceremonys_door(
     // Carol is at the same relay by its address alone, and holds no key of it.
     let mut c = common::relay::env_on(&bx.relay_addr).await;
     let (carol_did, _) = c.client.create_user("carol", TEST_PASSPHRASE).await.expect("carol");
-    assert_eq!(c.runtime.reachability().present_at_own_relay(), None, "carol holds no key at the relay");
+    let carols = || c.runtime.reachability().presenting_at_own_relay_for(&kotton_peer::relay_keys::StandsAs::Person("carol".into())).into_key();
+    assert_eq!(carols(), None, "carol holds no key at the relay");
     assert!(
         crate::vault::refused_by_the_rule(&crate::vault::a_stand_at(&bx.relay_url, None).await),
         "the relay reads a key where one is read"
@@ -986,7 +987,7 @@ async fn a_joiner_who_holds_no_key_of_a_narrowed_relay_opens_the_ceremonys_door(
     assert!(oa.sas.is_some() && oa.sas == oc.sas, "both screens showed the same six digits");
     assert_eq!(oa.paired.as_ref().map(|p| p.0.as_str()), Some(carol_did.as_str()), "alice does not hold carol");
     assert_eq!(oc.paired.as_ref().map(|p| p.0.as_str()), Some(alice_did.as_str()), "carol does not hold alice");
-    assert_eq!(c.runtime.reachability().present_at_own_relay(), None, "carol was handed a key of the relay's");
+    assert_eq!(carols(), None, "carol was handed a key of the relay's");
 }
 
 /// Someone who is not a contact cannot be messaged: there is no key, and no

@@ -973,9 +973,11 @@ trait Wire: Sync {
     fn runtime(&self) -> &DeviceRuntime;
     /// Send `requests` to the vault `credential` operates, dial included, at
     /// its address or at `stands_at`, the relay this desktop told it to stand
-    /// at ([`in_order`]).
+    /// at ([`in_order`]). `store` is the person's who keeps the credential: the
+    /// dial presents their relay keys as an operator, and no one else's.
     fn vault(
         &self,
+        store: &UserStore,
         credential: &OperatorCredential,
         stands_at: Option<&str>,
         requests: Vec<VaultPeerRequest>,
@@ -1004,11 +1006,12 @@ impl Wire for Live<'_> {
 
     async fn vault(
         &self,
+        store: &UserStore,
         credential: &OperatorCredential,
         stands_at: Option<&str>,
         requests: Vec<VaultPeerRequest>,
     ) -> anyhow::Result<UserResponse> {
-        let dialer = credential.dialer(Arc::clone(self.0.reachability()), Arc::clone(self.0.event_bus()));
+        let dialer = credential.dialer(store.user_id(), Arc::clone(self.0.reachability()), Arc::clone(self.0.event_bus()));
         // No pool is named to the dialer: the operator stands to the vault, not to
         // anyone's pool, and the connection carries nothing but `requests`.
         // The vault is reached at its address, or at the relay this desktop told
@@ -1443,7 +1446,7 @@ async fn ask_as_operator(runtime: &DeviceRuntime, users: &UserRegistry, store: &
             let told = stands_of(store, vault);
             let reach = told.as_ref().and_then(|t| t.relays.first()).map(|r| r.hint.as_str());
             let Ok(node) = credential.vault_node(reach) else { return Asked::Silent };
-            let dialer = credential.dialer(Arc::clone(runtime.reachability()), Arc::clone(runtime.event_bus()));
+            let dialer = credential.dialer(store.user_id(), Arc::clone(runtime.reachability()), Arc::clone(runtime.event_bus()));
             // A dial the vault refused under its own key is its answer about this
             // key ([`vault_said`]). Any other failed dial does not say whether nothing
             // answered or something answered under another key; neither is the vault
@@ -1989,7 +1992,7 @@ async fn enrol_one(
         Ok(c) => c,
         Err(e) => return refused_with(format!("{e:#}")),
     };
-    if let Err(not) = held_to_the_line(runtime, owed_reads(users, store), &credential, &line, chosen.is_some()).await {
+    if let Err(not) = held_to_the_line(runtime, store.user_id(), owed_reads(users, store), &credential, &line, chosen.is_some()).await {
         return readout(true, not.reached, not.matched_not.then_some(false), LineCame::Refused { why: not.why });
     }
     let service = credential.service();
@@ -2057,6 +2060,7 @@ struct NotHeld {
 /// been sent but the dial and that read.
 async fn held_to_the_line(
     runtime: &DeviceRuntime,
+    operator: &str,
     owed: Arc<dyn kotton_net::rendezvous::OwedReads>,
     credential: &OperatorCredential,
     line: &kotton_wire::line::InstanceLine,
@@ -2087,7 +2091,7 @@ async fn held_to_the_line(
             held_at_the_relays_door(credential, line, chosen, said.ok())
         }
         Operates::Vault { .. } => {
-            let dialer = credential.dialer(Arc::clone(runtime.reachability()), Arc::clone(runtime.event_bus()));
+            let dialer = credential.dialer(operator, Arc::clone(runtime.reachability()), Arc::clone(runtime.event_bus()));
             let node = credential
                 .vault_node(None)
                 .map_err(|e| NotHeld { reached: None, matched_not: false, why: format!("{e:#}") })?;
@@ -2470,7 +2474,7 @@ async fn tell(net: &impl Wire, store: &UserStore, vault: &OperatorCredential, re
     let before = stands_of(store, &v);
     let reach = before.as_ref().and_then(|b| b.relays.first()).map(|r| r.hint.as_str());
     let request = vec![VaultPeerRequest::StandAt { relays: set }];
-    reach_taken(&vault.name, tokio::time::timeout(WITHIN, net.vault(vault, reach, request)).await.ok())?;
+    reach_taken(&vault.name, tokio::time::timeout(WITHIN, net.vault(store, vault, reach, request)).await.ok())?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -3083,7 +3087,7 @@ async fn speak_by(
         _ => None,
     };
     let reach = told.as_ref().and_then(|t| t.relays.first()).map(|r| r.hint.as_str());
-    let answer = match tokio::time::timeout(WITHIN, net.vault(&credential, reach, requests_for(verb))).await {
+    let answer = match tokio::time::timeout(WITHIN, net.vault(&store, &credential, reach, requests_for(verb))).await {
         Ok(Ok(answer)) => from_the_vault(answer),
         Ok(Err(e)) => return refused(format!("the vault '{name}' could not be reached: {e:#}")),
         Err(_) => return refused(format!("the vault '{name}' did not answer within {}s", WITHIN.as_secs())),
@@ -3187,7 +3191,7 @@ async fn drop_pool(
             }
         };
         if !waits {
-            if let Some(not_kept) = kept_there(net, credential, reach, pool).await {
+            if let Some(not_kept) = kept_there(net, store, credential, reach, pool).await {
                 return not_kept;
             }
         }
@@ -3198,7 +3202,7 @@ async fn drop_pool(
         }
     }
     let requests = requests_for(OperatorVerb::Drop { pool: pool.to_string() });
-    let (answer, unanswered) = match tokio::time::timeout(WITHIN, net.vault(credential, reach, requests)).await {
+    let (answer, unanswered) = match tokio::time::timeout(WITHIN, net.vault(store, credential, reach, requests)).await {
         Ok(Ok(answer)) => (from_the_vault(answer), None),
         Ok(Err(e)) => (
             refused(format!("the vault '{name}' could not be reached: {e:#}")),
@@ -3244,9 +3248,9 @@ fn stands_at_an_operated_relay(told: Option<&StandsAt>, kept: &[OperatorCredenti
 /// of it is kept or sent: `None` when its `Tenants` lists the name, and
 /// otherwise the person's answer, with nothing sent and nothing kept — a name
 /// it does not list, or a vault that could not be asked within [`WITHIN`].
-async fn kept_there(net: &impl Wire, credential: &OperatorCredential, reach: Option<&str>, pool: &str) -> Option<UserResponse> {
+async fn kept_there(net: &impl Wire, store: &UserStore, credential: &OperatorCredential, reach: Option<&str>, pool: &str) -> Option<UserResponse> {
     let name = credential.name.as_str();
-    let asked = tokio::time::timeout(WITHIN, net.vault(credential, reach, vec![VaultPeerRequest::Tenants])).await;
+    let asked = tokio::time::timeout(WITHIN, net.vault(store, credential, reach, vec![VaultPeerRequest::Tenants])).await;
     Some(refused(match asked {
         Ok(Ok(UserResponse::VaultTenants { tenants })) => {
             if tenants.iter().any(|t| t.user_id == pool) {
@@ -3346,7 +3350,7 @@ async fn gone_at(net: &impl Wire, store: &UserStore, credential: &OperatorCreden
             None => {
                 let told = stands_of(store, &key);
                 let reach = told.as_ref().and_then(|t| t.relays.first()).map(|r| r.hint.as_str());
-                asked = match tokio::time::timeout(WITHIN, net.vault(credential, reach, vec![VaultPeerRequest::Tenants])).await {
+                asked = match tokio::time::timeout(WITHIN, net.vault(store, credential, reach, vec![VaultPeerRequest::Tenants])).await {
                     Ok(Ok(answer)) => answer,
                     Ok(Err(e)) => refused(format!("{e:#}")),
                     Err(_) => refused(format!("no answer within {}s", WITHIN.as_secs())),
@@ -3906,7 +3910,7 @@ async fn found_gone(
             continue;
         };
         let reach = vault_key(credential).and_then(|k| stands_of(store, &k)).and_then(|t| t.relays.first().map(|r| r.hint.clone()));
-        let listed = tokio::time::timeout(WITHIN, net.vault(credential, reach.as_deref(), vec![VaultPeerRequest::Tenants])).await;
+        let listed = tokio::time::timeout(WITHIN, net.vault(store, credential, reach.as_deref(), vec![VaultPeerRequest::Tenants])).await;
         match listed {
             Ok(Ok(UserResponse::VaultTenants { tenants })) => gone.extend(
                 waiting
@@ -6308,6 +6312,7 @@ mod tests {
 
         async fn vault(
             &self,
+            _store: &UserStore,
             credential: &OperatorCredential,
             _stands_at: Option<&str>,
             requests: Vec<VaultPeerRequest>,

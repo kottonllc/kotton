@@ -66,7 +66,7 @@ use kotton_wire::ipc::{RelayReadout, RelayState};
 use crate::door::PeerHandler;
 use crate::nat::NatNetworkConfig;
 use crate::rendezvous;
-use crate::relay_keys::{relay_id, RelayId, RelayKeyring};
+use crate::relay_keys::{relay_id, RelayId, RelayKeyring, StandsAs};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_net::transport::relay_channel::NotStood;
@@ -119,6 +119,9 @@ const TIMER_LOOKS_WITHIN_SECS: i64 = 60;
 /// lets a vault handed the same keys answer this door identically
 /// ([`DmDoor`]), while *who wrote* is proved inside the seal.
 pub struct DmInbox {
+    /// The person whose contact the door is for: its reservation stands as them, and
+    /// presents the relay key they hold ([`crate::relay_keys::StandsAs::Person`]).
+    pub person: String,
     /// The user's identity signing key: derives the door for each epoch. Never
     /// presented inside the circuit.
     pub own_identity: SigningKey,
@@ -132,7 +135,9 @@ pub struct DmInbox {
 /// One door held on someone's behalf: a pair handle for one
 /// epoch, handed to this node by a device that derived it. A vault holds these
 /// for a person whose devices may all be asleep; it can answer the door and
-/// open nothing behind it.
+/// open nothing behind it. Its reservation stands as the node
+/// ([`crate::relay_keys::StandsAs::Node`]): it presents the key held under the node's
+/// name and no person's.
 pub struct DmDoor {
     pub epoch: u64,
     /// Reserves the label, and is the key a served circuit's handshake answers under.
@@ -607,9 +612,8 @@ impl Reachability {
     /// delivery: at this device's own relay by its own record, `user`'s own key
     /// there, and what the contact `handed` only when `user` holds none; at any
     /// other address, what the contact handed and nothing of `user`'s
-    /// ([`crate::relay_keys::RelayKeyring::at_supplied_address`]). A relayed
-    /// dial is the machine's reach and does not come here
-    /// ([`crate::relay_keys::RelayKeyring::dialing_supplied_address`]).
+    /// ([`crate::relay_keys::RelayKeyring::at_supplied_address`]), the rule a
+    /// relayed dial for `user` reads too (`dialer`).
     pub fn present_at_supplied(
         &self,
         user: &str,
@@ -621,20 +625,20 @@ impl Reachability {
         self.relay_keys.at_supplied_address(user, dialing, handed, &nat.relay_url, own.as_ref())
     }
 
-    /// The key this machine presents at its own relay: the one held under the
-    /// key that relay proved when this device recorded it. `None` when it holds
-    /// none, or recorded no key for its relay — the keyring is by the relay's
-    /// key and never its address (`crate::relay_keys`).
-    pub fn present_at_own_relay(&self) -> Option<kotton_net::rendezvous::AdmissionKey> {
-        self.presenting_at_own_relay().into_key()
-    }
-
-    /// [`Self::present_at_own_relay`], with what the key is — for a contact's
-    /// spoken code, which meets at this relay and says what it presented when
-    /// the relay refuses it ([`crate::relay_keys::RefusedAtTheRelay`]).
-    pub fn presenting_at_own_relay(&self) -> crate::relay_keys::Presenting {
+    /// What a meeting at this device's own relay presents for `who`, and what it
+    /// is: the key that stands `who` holds there, under the key that relay proved
+    /// when this device recorded it ([`crate::relay_keys::RelayKeyring::standing_key`])
+    /// — a person's for a contact's spoken code and an invite minted for them, the
+    /// node's for a vault's invite. Nothing where `who` holds no key that stands
+    /// there, or this device recorded no key for its relay (the keyring is by the
+    /// relay's key and never its address, `crate::relay_keys`). A meeting is never
+    /// the machine's pick, which is a node's own standing's: told it, it presents
+    /// nothing. Said when the relay refuses it
+    /// ([`crate::relay_keys::RefusedAtTheRelay`]).
+    pub fn presenting_at_own_relay_for(&self, who: &crate::relay_keys::StandsAs) -> crate::relay_keys::Presenting {
         let relay = relay_id(self.nat.read().unwrap().relay_key.as_deref());
-        crate::relay_keys::Presenting::held(relay.and_then(|r| self.relay_keys.presented_at(&r)))
+        let held = relay.zip(who.name()).and_then(|(r, name)| self.relay_keys.standing_key(name, &r));
+        crate::relay_keys::Presenting::held(held)
     }
 
     /// Where this device's peer listener bound, once it has. The address a
@@ -1205,88 +1209,11 @@ impl Reachability {
                 .collect();
 
             // The identities this device should currently be dialable under, at each relay it
-            // holds ([`wanted_of`]), once the standings past their time have left.
+            // holds ([`wanted_of`]), once the standings past their time have left; and the
+            // mailboxes, on the same epochs and the same relays.
             self.drop_ended(self.now());
-            let standings: Vec<Standing> = self.standings.read().standings.clone();
-            let mut desired = wanted_of(&standings, &relays, now, &self.standings);
-            // The copy of the table is not kept past the reconcile.
-            drop(standings);
-
-            // The mailboxes, on the same epochs and the same relays. Each is its
-            // own door: its own address, admitting one key, and a
-            // handler that can serve one verb. Both ends of a
-            // served circuit prove the pair's key for the epoch, never an
-            // identity — so a vault handed the same keys answers identically,
-            // and who wrote is settled inside the seal.
-            let inboxes: Vec<(SigningKey, [u8; 32], PeerHandler)> = self
-                .dm_inboxes
-                .read()
-                .unwrap()
-                .iter()
-                .map(|i| (i.own_identity.clone(), i.contact_pub, i.handler.clone()))
-                .collect();
-            let epoch = kotton_crypto::epoch_at(now);
-            let live_epochs = [Some(epoch), epoch.checked_sub(1)];
-            let mut doors: Vec<(u64, kotton_crypto::PairHandle, [u8; 32], PeerHandler)> = Vec::new();
-            for (own_identity, contact_pub, inbox_handler) in &inboxes {
-                for e in live_epochs.iter().flatten() {
-                    match rendezvous::dm_door(own_identity, contact_pub, *e) {
-                        Ok(k) => doors.push((*e, k.handle, k.admit, inbox_handler.clone())),
-                        Err(err) => tracing::warn!(error = %err, "mailbox: no handle for a contact"),
-                    }
-                }
-            }
-            for d in self.dm_doors.read().unwrap().iter() {
-                if live_epochs.contains(&Some(d.epoch)) {
-                    doors.push((
-                        d.epoch,
-                        kotton_crypto::PairHandle {
-                            did: d.handle.did.clone(),
-                            signing_key: d.handle.signing_key.clone(),
-                        },
-                        d.admit,
-                        d.handler.clone(),
-                    ));
-                }
-            }
-            for (relay, relay_key, addresses) in &relays {
-                for (epoch, handle, admit_key, door_handler) in &doors {
-                    let fingerprint = handle.did.to_string();
-                    // The one thing that could not be seen from outside. A relay
-                    // reports a truncated device id per reservation and nothing
-                    // maps it back to a handle, so "reservations are open" and "a
-                    // reservation for *this* door is open" read identically —
-                    // which is how a vault holding a person's doors and a sender
-                    // getting 404 from the same relay would stay indistinguishable.
-                    // The sender logs the address it dials; this is the other half
-                    // of that comparison.
-                    tracing::debug!(
-                        epoch,
-                        relay = %relay,
-                        door = %fingerprint,
-                        "reserving a pair door"
-                    );
-                    // Bytes the Ed25519 rule refuses are no key, and the door admits nothing.
-                    let admit: HashSet<_> = VerifyingKey::from_bytes(admit_key).into_iter().collect();
-                    desired.push(Wanted {
-                        slot: format!("{relay} {fingerprint}"),
-                        relay_key: *relay_key,
-                        addresses: Arc::clone(addresses),
-                        reservation_key: handle.signing_key.clone(),
-                        // The pair's key for this epoch, not the device's and
-                        // not the identity's: the contact knows the pair and
-                        // nothing about the machine answering for it. The door
-                        // is known by this key, and admits the one key below.
-                        responder: Responder::Bare(Box::new(handle.signing_key.clone())),
-                        admit: Arc::new(RwLock::new(admit)),
-                        // No admission-by-proof at a mailbox: the one key
-                        // above is the whole of who may arrive.
-                        admission: Admission::default(),
-                        serves: Serves::Handler(door_handler.clone()),
-                        standing: None,
-                    });
-                }
-            }
+            let mut desired = self.standings_wanted(&relays, now);
+            desired.extend(self.doors_wanted(&relays, now));
             // Coexistence (step 4/6): deleting this block is part of step 5, and
             // until then the relay still holds a durable identifier → live socket.
 
@@ -1321,6 +1248,7 @@ impl Reachability {
                         w.admission,
                         w.serves,
                         w.standing,
+                        w.stands_as,
                         Arc::clone(&self.relay_live),
                         slot.clone(),
                         self.relay_keys(),
@@ -1343,6 +1271,103 @@ impl Reachability {
         }
     }
 
+    /// The reservations the table's standings want held at `relays` at `now` ([`wanted_of`]),
+    /// each standing as whose standing it is: read with whether the node was told it holds
+    /// people, under one read of the table. The copy of the table is not kept past it.
+    fn standings_wanted(&self, relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)], now: u64) -> Vec<Wanted> {
+        let (standings, holds_people): (Vec<Standing>, bool) = {
+            let table = self.standings.read();
+            (table.standings.clone(), table.pads.is_some())
+        };
+        wanted_of(&standings, relays, now, &self.standings, holds_people)
+    }
+
+    /// The reservations the contacts' doors and the doors held for another want held at
+    /// `relays` at `now`.
+    fn doors_wanted(&self, relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)], now: u64) -> Vec<Wanted> {
+        let mut desired = Vec::new();
+        // The mailboxes, on the same epochs and the same relays. Each is its
+        // own door: its own address, admitting one key, and a
+        // handler that can serve one verb. Both ends of a
+        // served circuit prove the pair's key for the epoch, never an
+        // identity — so a vault handed the same keys answers identically,
+        // and who wrote is settled inside the seal. A contact's door stands as the
+        // person it is for, and presents their relay key; a door held for another
+        // stands as the node.
+        let inboxes: Vec<(StandsAs, SigningKey, [u8; 32], PeerHandler)> = self
+            .dm_inboxes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|i| (StandsAs::Person(i.person.clone()), i.own_identity.clone(), i.contact_pub, i.handler.clone()))
+            .collect();
+        let epoch = kotton_crypto::epoch_at(now);
+        let live_epochs = [Some(epoch), epoch.checked_sub(1)];
+        let mut doors: Vec<(StandsAs, u64, kotton_crypto::PairHandle, [u8; 32], PeerHandler)> = Vec::new();
+        for (person, own_identity, contact_pub, inbox_handler) in &inboxes {
+            for e in live_epochs.iter().flatten() {
+                match rendezvous::dm_door(own_identity, contact_pub, *e) {
+                    Ok(k) => doors.push((person.clone(), *e, k.handle, k.admit, inbox_handler.clone())),
+                    Err(err) => tracing::warn!(error = %err, "mailbox: no handle for a contact"),
+                }
+            }
+        }
+        for d in self.dm_doors.read().unwrap().iter() {
+            if live_epochs.contains(&Some(d.epoch)) {
+                doors.push((
+                    StandsAs::Node,
+                    d.epoch,
+                    kotton_crypto::PairHandle {
+                        did: d.handle.did.clone(),
+                        signing_key: d.handle.signing_key.clone(),
+                    },
+                    d.admit,
+                    d.handler.clone(),
+                ));
+            }
+        }
+        for (relay, relay_key, addresses) in relays {
+            for (stands_as, epoch, handle, admit_key, door_handler) in &doors {
+                let fingerprint = handle.did.to_string();
+                // The one thing that could not be seen from outside. A relay
+                // reports a truncated device id per reservation and nothing
+                // maps it back to a handle, so "reservations are open" and "a
+                // reservation for *this* door is open" read identically —
+                // which is how a vault holding a person's doors and a sender
+                // getting 404 from the same relay would stay indistinguishable.
+                // The sender logs the address it dials; this is the other half
+                // of that comparison.
+                tracing::debug!(
+                    epoch,
+                    relay = %relay,
+                    door = %fingerprint,
+                    "reserving a pair door"
+                );
+                // Bytes the Ed25519 rule refuses are no key, and the door admits nothing.
+                let admit: HashSet<_> = VerifyingKey::from_bytes(admit_key).into_iter().collect();
+                desired.push(Wanted {
+                    slot: format!("{relay} {fingerprint}"),
+                    relay_key: *relay_key,
+                    addresses: Arc::clone(addresses),
+                    reservation_key: handle.signing_key.clone(),
+                    // The pair's key for this epoch, not the device's and
+                    // not the identity's: the contact knows the pair and
+                    // nothing about the machine answering for it. The door
+                    // is known by this key, and admits the one key below.
+                    responder: Responder::Bare(Box::new(handle.signing_key.clone())),
+                    admit: Arc::new(RwLock::new(admit)),
+                    // No admission-by-proof at a mailbox: the one key
+                    // above is the whole of who may arrive.
+                    admission: Admission::default(),
+                    serves: Serves::Handler(door_handler.clone()),
+                    standing: None,
+                    stands_as: stands_as.clone(),
+                });
+            }
+        }
+        desired
+    }
+
     /// End every reservation held, and forget where each relay's stands went and what was
     /// live: a change of relay, or no relay at all.
     fn end_every_reservation(&self) {
@@ -1360,17 +1385,28 @@ impl Reachability {
 /// holds for it when a circuit arrives. The slot is the relay, the label and the standing's
 /// identity, so a standing registered again, or given another handler, wants reservations of its
 /// own, and one the change did not touch wants the ones it held.
+///
+/// Each stands as whose standing it is ([`StandsAs`]): a person's as that person; the node's
+/// own as the node, at a node not told it `holds_people` ([`Reachability::holds_people`]), and
+/// at one that was, as the machine's pick, which the node's own standing there has until it
+/// has a person.
 fn wanted_of(
     standings: &[Standing],
     relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)],
     now: u64,
     table: &Standings,
+    holds_people: bool,
 ) -> Vec<Wanted> {
     let mut desired = Vec::new();
     for standing in standings {
         if standing.handler.is_none() {
             continue;
         }
+        let stands_as = match &standing.holds {
+            Holds::Person { person, .. } => StandsAs::Person(person.clone()),
+            Holds::Node(_) if holds_people => StandsAs::TheMachinesPick,
+            Holds::Node(_) => StandsAs::Node,
+        };
         let peers: Vec<[u8; 32]> = standing.set.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
         for (relay, relay_key, addresses) in relays {
             for peer in &peers {
@@ -1386,6 +1422,7 @@ fn wanted_of(
                         admission: standing.admission.clone(),
                         serves: Serves::Standing(Arc::clone(table)),
                         standing: Some(standing.id),
+                        stands_as: stands_as.clone(),
                     });
                 }
             }
@@ -1419,6 +1456,8 @@ struct Wanted {
     /// The identity of the standing the reservation is made for, which its door names to each
     /// circuit it admits; none for a contact's door, which is no standing's.
     standing: Option<u64>,
+    /// Whose relay key its stand presents ([`stand_at`]).
+    stands_as: StandsAs,
 }
 
 /// What serves a circuit admitted at one reservation.
@@ -1462,7 +1501,8 @@ where
 /// who answers there. A circuit it admits is served by what `serves` names: for a standing's
 /// reservation, whose door names the standing's identity, only where that standing is the one
 /// registered now and its time has not come. The drain and the tasks answering its circuits are
-/// this task's, and end with it, and so does its share of the key.
+/// this task's, and end with it, and so does its share of the key. Each stand presents the relay
+/// key of `stands_as` ([`stand_at`]).
 #[allow(clippy::too_many_arguments)]
 async fn hold_reservation(
     key: KeyOnRecord,
@@ -1473,6 +1513,7 @@ async fn hold_reservation(
     admission: Admission,
     serves: Serves,
     standing: Option<u64>,
+    stands_as: StandsAs,
     live: Arc<RwLock<HashSet<String>>>,
     slot: String,
     keys: crate::relay_keys::RelayKeyring,
@@ -1493,13 +1534,13 @@ async fn hold_reservation(
         // each other address of its list ([`stand_at_an_address`]).
         let relay = key.held();
         let stand = |url: String| {
-            let (keys, reservation_key) = (keys.clone(), reservation_key.clone());
+            let (keys, reservation_key, stands_as) = (keys.clone(), reservation_key.clone(), stands_as.clone());
             async move {
                 let stand = |key: Option<AdmissionKey>| {
                     let client = RelayClient::new(&url, reservation_key.clone()).with_admission(key).holding(relay);
                     async move { client.reserve().await }
                 };
-                stand_at(&keys, relay, stand).await
+                stand_at(&keys, relay, &stands_as, stand).await
             }
         };
         // Held only once the relay has accepted the reservation: that is the
@@ -1923,32 +1964,41 @@ where
 }
 
 /// Stand at the relay whose key is `relay` through `stand`, which makes one stand in a channel
-/// of its own completed under that key, presenting the key given. First under the key this
-/// device holds there ([`RelayKeyring::present_at`], read at every attempt, so a key held or
-/// rotated while the loop waited is the one presented). Where the relay answers that stand not
-/// admitted — inside its channel, and no other failure — once more under each other key a
-/// device last handed a person who held the key refused, for that relay ([`RelayKeyring::to_try_at`]),
-/// newest handed first, one stand for each key however many were handed it, stopping at the
-/// first it admits, which is then held in place of the key refused by each person who was
-/// handed it and still holds that key ([`RelayKeyring::admitted`]). A stand
-/// that fails short of the relay's answer ends the stands for that refusal. So a refusal of
-/// the key held costs at most one stand for each such key, and a key held that is admitted
-/// costs none. Where none is admitted, nothing held changes and the relay's refusal of the
-/// key held is the answer. A relay whose key is not on record has no keys held for it, and is
-/// stood at once.
-async fn stand_at<T, E, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, mut stand: F) -> Result<T, E>
+/// of its own completed under that key, presenting the key given. First under the key `who`
+/// holds there that stands, read at every attempt, so a key held or rotated while the loop waited
+/// is the one presented: a person's own ([`RelayKeyring::standing_key`]), and none where they
+/// hold none, which a relay that admits anyone admits and a narrowed relay refuses, so they do
+/// not stand there; the node's, held under [`crate::relay_keys::THE_NODE`], and no person's;
+/// and for the node's own standing at a node that holds people, the one stand that still does,
+/// the machine's pick ([`RelayKeyring::present_at`]). Never the key that opens.
+///
+/// Where the relay answers that stand not admitted — inside its channel, and no other failure —
+/// once more under each other key a device last handed `who` for that relay, where `who` held
+/// the key refused, and nothing handed to anyone else ([`RelayKeyring::to_try_at`]; for the
+/// machine's pick, what was handed each person who held it), newest handed first, one stand
+/// for each key however many were handed it, stopping at the first it admits, which is then
+/// held in place of the key refused by the one it was handed to, where they still hold that key
+/// ([`RelayKeyring::admitted`]). A stand that fails short of the relay's answer ends the stands
+/// for that refusal. So a refusal of the key held costs at most one stand for each such key,
+/// and a key held that is admitted costs none. Where none is admitted, nothing held changes and
+/// the relay's refusal of the key held is the answer. A stand that presented nothing tries
+/// nothing. A relay whose key is not on record has no keys held for it, and is stood at once.
+async fn stand_at<T, E, F, Fut>(keys: &RelayKeyring, relay: Option<RelayId>, who: &StandsAs, mut stand: F) -> Result<T, E>
 where
     E: Refusal,
     F: FnMut(Option<AdmissionKey>) -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
 {
-    let held = relay.and_then(|r| keys.present_at(&r));
+    let held = relay.and_then(|r| match who.name() {
+        Some(name) => keys.standing_key(name, &r).map(|(key, _)| key),
+        None => keys.present_at(&r),
+    });
     let refused = match stand(held.clone()).await {
         Err(e) if e.refused() => e,
         other => return other,
     };
     let Some(relay) = relay else { return Err(refused) };
-    for trial in keys.to_try_at(&relay, held.as_ref()) {
+    for trial in keys.to_try_at(&relay, who, held.as_ref()) {
         match stand(Some(trial.key().clone())).await {
             Ok(standing) => {
                 if keys.admitted(&relay, &trial) {
@@ -2144,6 +2194,15 @@ pub(crate) mod tests {
         AdmissionKey::from_bytes([b; 32])
     }
 
+    /// Sam, as a stand for Sam names them.
+    fn sam() -> StandsAs {
+        StandsAs::Person("sam".into())
+    }
+
+    fn person(name: &str) -> StandsAs {
+        StandsAs::Person(name.into())
+    }
+
     const R: RelayId = [1u8; 32];
     const URL: &str = "http://r:7700";
 
@@ -2169,10 +2228,10 @@ pub(crate) mod tests {
         handed(&ring, 4, &R, 9, 10);
         let relay = ARelay::reading(&[k(7), k(5)]);
         for round in 0..3 {
-            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the invite is admitted");
+            stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("the invite is admitted");
             assert_eq!(relay.stands(), vec![Some(k(7))], "round {round}: a second stand while the key held is admitted");
         }
-        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))));
+        assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(7)), Some(k(8))));
         let own = ring.for_own_device("sam", &R).expect("handed on");
         assert_eq!((own.present.expose(), own.offer.map(|o| o.expose().to_string())), (k(7).to_text().as_str(), Some(k(8).to_text())));
     }
@@ -2187,16 +2246,16 @@ pub(crate) mod tests {
             let ring = RelayKeyring::default();
             let relay = ARelay::reading(&[k(5), k(9)]);
             handed(&ring, 3, &R, first.0, first.1);
-            assert_eq!(ring.present_at(&R), Some(k(first.0)));
-            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+            assert_eq!(ring.present_for("sam", &R), Some(k(first.0)));
+            stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("admitted");
             handed(&ring, 4, &R, second.0, second.1);
             for _ in 0..3 {
-                stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+                stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("admitted");
                 handed(&ring, 3, &R, first.0, first.1);
                 handed(&ring, 4, &R, second.0, second.1);
             }
             assert_eq!(relay.stands(), vec![Some(k(first.0)); 4], "{first:?} then {second:?}: the key presented moved");
-            assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(first.0)), Some(k(first.1))));
+            assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(first.0)), Some(k(first.1))));
         }
     }
 
@@ -2218,11 +2277,11 @@ pub(crate) mod tests {
         handed(&ring, 5, &OTHER, 11, 12);
         let relay = ARelay::reading(&[k(20)]);
         for round in 0..2 {
-            let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect_err("nothing was admitted");
+            let refused = stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect_err("nothing was admitted");
             assert!(crate::relay_keys::not_admitted(&refused), "round {round}: {refused}");
             assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5)), Some(k(3))], "round {round}");
             assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(1), Tier::Invited)), Some(k(2))));
-            assert_eq!(ring.present_at(&OTHER), Some(k(13)), "the other relay's keys changed");
+            assert_eq!(ring.present_for("sam", &OTHER), Some(k(13)), "the other relay's keys changed");
         }
     }
 
@@ -2244,27 +2303,27 @@ pub(crate) mod tests {
         handed(&ring, 6, &R, 7, 8); // D
         let relay = ARelay::reading(&[k(5), k(9)]);
 
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("a key handed is admitted");
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("a key handed is admitted");
         assert_eq!(relay.stands(), vec![Some(k(3)), Some(k(7)), Some(k(5))], "the first refusal");
         assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
         for _ in 0..3 {
-            stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("admitted");
+            stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("admitted");
         }
         assert_eq!(relay.stands(), vec![Some(k(5)); 3], "a second stand while the key held is admitted");
 
         relay.read(&[k(9), k(3)]);
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("a key handed is admitted");
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("a key handed is admitted");
         assert_eq!(relay.stands(), vec![Some(k(5)), Some(k(7)), Some(k(9))], "the second refusal");
-        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(9)), Some(k(10))));
+        assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(9)), Some(k(10))));
 
-        let failed = stand_at(&ring, Some(R), |key| {
+        let failed = stand_at(&ring, Some(R), &sam(), |key| {
             relay.stands.lock().unwrap().push(key);
             async { Err::<(), _>(TransportError::AnotherKey("another key".into())) }
         })
         .await;
         assert!(matches!(failed, Err(TransportError::AnotherKey(_))));
         assert_eq!(relay.stands(), vec![Some(k(9))], "a failure that is not a refusal was read as one");
-        assert_eq!(ring.present_at(&R), Some(k(9)));
+        assert_eq!(ring.present_for("sam", &R), Some(k(9)));
     }
 
     /// **A relay whose key is not on record is stood at once, and nothing is tried.**
@@ -2274,7 +2333,7 @@ pub(crate) mod tests {
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         handed(&ring, 3, &R, 3, 4);
         let relay = ARelay::reading(&[k(3)]);
-        assert!(stand_at(&ring, None, |key| relay.stand(key)).await.is_err());
+        assert!(stand_at(&ring, None, &sam(), |key| relay.stand(key)).await.is_err());
         assert_eq!(relay.stands(), vec![None]);
     }
 
@@ -2286,7 +2345,7 @@ pub(crate) mod tests {
         ring.hold_as_operator("sam", &R, Some(URL), k(1), Some(k(2)));
         handed(&ring, 3, &R, 3, 4);
         let relay = ARelay::reading(&[k(3)]);
-        assert!(stand_at(&ring, Some(R), |key| relay.stand(key)).await.is_err());
+        assert!(stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.is_err());
         assert_eq!(relay.stands(), vec![Some(k(1))], "a refusal of mine kept tried a handed key");
         assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::KeptMine)));
     }
@@ -2300,11 +2359,14 @@ pub(crate) mod tests {
         ring.learn(user, &[node; 32], true, URL, relay, Some(&a));
     }
 
-    /// **Two people at one relay: one's key refused, the other's handed key is never stood
-    /// under.** Sam holds an invite, Jo a key one of Jo's devices handed, and each was handed
-    /// another key, which the relay reads only of Jo's. The relay refuses Sam's key, the one
-    /// this machine presents: one stand, under it, and none under Jo's. Jo's key held, Sam's
-    /// and Jo's records, are as they were: nothing is sealed.
+    /// **People at one relay: one's key refused, another's handed key is never stood under,
+    /// and each other stands under their own.** Sam holds an invite, Jo a key one of Jo's
+    /// devices handed, and Lu the same invite as Sam; each was handed another key, which the
+    /// relay reads of Jo's and of Lu's. Sam's stand presents Sam's invite and, refused, tries
+    /// only what Sam's own devices handed: two stands, none under Jo's keys or under the key
+    /// handed Lu, who holds the key refused, and the answer is the refusal. Jo's stand presents
+    /// Jo's key and is admitted under it. Every key held and every record is as it was:
+    /// nothing is sealed.
     #[tokio::test]
     async fn one_persons_refusal_never_stands_anothers_handed_key() {
         let ring = RelayKeyring::default();
@@ -2317,27 +2379,25 @@ pub(crate) mod tests {
         handed_to(&ring, "sam", 3, &R, 3, 4);
         handed_to(&ring, "jo", 4, &R, 11, 12);
         handed_to(&ring, "jo", 5, &R, 15, 16);
-        assert_eq!(ring.present_at(&R), Some(k(1)), "the machine presents sam's invite");
-        let relay = ARelay::reading(&[k(15), k(11)]);
-        let answer = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        ring.hold_invited("lu", &R, k(1), Some(k(2)));
+        handed_to(&ring, "lu", 6, &R, 17, 18);
+        let relay = ARelay::reading(&[k(15), k(11), k(17)]);
+        let answer = stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await;
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(3))], "a key another person's device handed was stood under");
         assert!(matches!(&answer, Err(e) if crate::relay_keys::not_admitted(e)), "sam's keys were not refused");
+        stand_at(&ring, Some(R), &person("jo"), |key| relay.stand(key)).await.expect("jo's own key is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(11))], "jo's stand did not present jo's key");
         assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Learned)), "jo's key held changed");
         assert_eq!(ring.at("sam", &R).present, Some((k(1), Tier::Invited)));
+        assert_eq!(ring.at("lu", &R).present, Some((k(1), Tier::Invited)), "lu's key held changed");
         assert_eq!(*sealed.lock().unwrap(), 0, "a record was sealed");
     }
 
-    /// **Two people on this machine who hold one refused key, each handed the key the relay
-    /// admits, take it alike.** Sam, Jo and Lu each stood here with the same invite. One of
-    /// Sam's devices and one of Jo's each handed the key the relay now reads, each with its own
-    /// key to pass on; one of Lu's handed a key the relay does not read. The relay refuses the
-    /// invite: one stand under it, one under the key handed, and no more. Sam and Jo each hold
-    /// the key handed in the invite's place, with the key to pass on handed to each, and the
-    /// keeper is asked to seal each one's record; Lu, who was not handed it, keeps the invite,
-    /// and nothing of Lu's is sealed.
-    #[tokio::test]
-    async fn two_people_who_hold_one_refused_key_each_take_the_pair_the_relay_admits() {
-        let ring = RelayKeyring::default();
+    /// One pair admitted, as `(person, relay, refused, key, offer)`.
+    type Sealed = (String, RelayId, AdmissionKey, AdmissionKey, Option<AdmissionKey>);
+
+    /// The keeper of every pair admitted in `ring`.
+    fn sealing(ring: &RelayKeyring) -> Arc<std::sync::Mutex<Vec<Sealed>>> {
         let sealed = Arc::new(std::sync::Mutex::new(Vec::new()));
         ring.seal_admitted_with({
             let sealed = Arc::clone(&sealed);
@@ -2345,6 +2405,21 @@ pub(crate) mod tests {
                 sealed.lock().unwrap().push((user.to_string(), *relay, refused.clone(), key.clone(), opens.cloned()));
             })
         });
+        sealed
+    }
+
+    /// **Two people on this machine who hold one refused key, each handed the key the relay
+    /// admits, each take only their own pair.** Sam, Jo and Lu each stood here with the same
+    /// invite. One of Sam's devices and one of Jo's each handed the key the relay now reads, each
+    /// with its own key to pass on; one of Lu's handed a key the relay does not read. Sam's stand
+    /// is refused under the invite and admitted under the key Sam was handed: Sam holds it with
+    /// Sam's key to pass on, and the keeper seals Sam's record alone; Jo and Lu hold the invite as
+    /// they did. Jo's stand then does the same for Jo alone. Lu's is refused under both, and Lu
+    /// keeps the invite, with nothing of Lu's sealed.
+    #[tokio::test]
+    async fn two_people_who_hold_one_refused_key_each_take_only_their_own_pair() {
+        let ring = RelayKeyring::default();
+        let sealed = sealing(&ring);
         for user in ["sam", "jo", "lu"] {
             ring.hold_invited(user, &R, k(1), Some(k(2)));
         }
@@ -2352,24 +2427,25 @@ pub(crate) mod tests {
         handed_to(&ring, "jo", 4, &R, 5, 7);
         handed_to(&ring, "lu", 5, &R, 9, 10);
         let relay = ARelay::reading(&[k(5)]);
+        let held = |user: &str| (ring.at(user, &R).present, ring.offer_for(user, &R));
+        let invite = (Some((k(1), Tier::Invited)), Some(k(2)));
 
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key handed is admitted");
-        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the key handed");
-        for (user, offer) in [("sam", 6), ("jo", 7)] {
-            assert_eq!(
-                (ring.at(user, &R).present, ring.offer_for(user, &R)),
-                (Some((k(5), Tier::Invited)), Some(k(offer))),
-                "{user} does not hold the pair the relay admitted"
-            );
-        }
-        assert_eq!((ring.at("lu", &R).present, ring.offer_for("lu", &R)), (Some((k(1), Tier::Invited)), Some(k(2))), "lu's key changed");
-        let mut sealed = sealed.lock().unwrap().clone();
-        sealed.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            sealed,
-            vec![("jo".to_string(), R, k(1), k(5), Some(k(7))), ("sam".to_string(), R, k(1), k(5), Some(k(6)))],
-            "each one handed the key is not sealed holding the pair, or someone else is"
-        );
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("the key sam was handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))]);
+        assert_eq!(held("sam"), (Some((k(5), Tier::Invited)), Some(k(6))), "sam does not hold sam's pair");
+        assert_eq!((held("jo"), held("lu")), (invite.clone(), invite.clone()), "sam's admission changed another's key");
+        assert_eq!(*sealed.lock().unwrap(), vec![("sam".to_string(), R, k(1), k(5), Some(k(6)))], "a record other than sam's was sealed");
+
+        stand_at(&ring, Some(R), &person("jo"), |key| relay.stand(key)).await.expect("the key jo was handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))]);
+        assert_eq!(held("jo"), (Some((k(5), Tier::Invited)), Some(k(7))), "jo does not hold jo's pair");
+        assert_eq!(held("sam"), (Some((k(5), Tier::Invited)), Some(k(6))), "jo's admission changed sam's");
+
+        let refused = stand_at(&ring, Some(R), &person("lu"), |key| relay.stand(key)).await;
+        assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "lu was admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(9))], "lu's stand tried a key another was handed");
+        assert_eq!(held("lu"), invite, "lu's key changed");
+        assert_eq!(sealed.lock().unwrap().len(), 2, "lu's record was sealed");
     }
 
     /// **Of the pairs one device handed, the last is kept and no earlier one is stood under.**
@@ -2383,10 +2459,10 @@ pub(crate) mod tests {
         handed(&ring, 3, &R, 3, 4);
         handed(&ring, 3, &R, 5, 6);
         let relay = ARelay::reading(&[k(3)]);
-        let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        let refused = stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await;
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "an earlier pair the device handed was stood under");
         assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
-        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+        assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
     }
 
     /// **A device that hands the key held hands its last pair.** One of Sam's devices hands a
@@ -2400,10 +2476,10 @@ pub(crate) mod tests {
         handed(&ring, 3, &R, 3, 4);
         handed(&ring, 3, &R, 1, 2);
         let relay = ARelay::reading(&[k(3)]);
-        let refused = stand_at(&ring, Some(R), |key| relay.stand(key)).await;
+        let refused = stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await;
         assert_eq!(relay.stands(), vec![Some(k(1))], "a pair the device handed before the key held was stood under");
         assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
-        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+        assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
     }
 
     /// **Two devices that handed one key each keep it as the last they handed.** Two of Sam's
@@ -2418,7 +2494,7 @@ pub(crate) mod tests {
         handed(&ring, 4, &R, 5, 6);
         handed(&ring, 4, &R, 7, 8);
         let relay = ARelay::reading(&[k(5)]);
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key the first device last handed is admitted");
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("the key the first device last handed is admitted");
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(7)), Some(k(5))], "the key the first device last handed was not stood under");
         assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
     }
@@ -2434,7 +2510,7 @@ pub(crate) mod tests {
         handed(&ring, 3, &R, 5, 6);
         handed(&ring, 4, &R, 5, 7);
         let relay = ARelay::reading(&[k(5)]);
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the key handed is admitted");
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("the key handed is admitted");
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the key two devices handed");
         assert_eq!(
             (ring.at("sam", &R).present, ring.offer_for("sam", &R)),
@@ -2454,7 +2530,7 @@ pub(crate) mod tests {
         assert_eq!(ring.at("sam", &R).present, Some((k(5), Tier::Learned)));
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         let relay = ARelay::reading(&[k(5)]);
-        stand_at(&ring, Some(R), |key| relay.stand(key)).await.expect("the first pair handed is admitted");
+        stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.expect("the first pair handed is admitted");
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "the first pair handed was not stood under");
         assert_eq!((ring.at("sam", &R).present, ring.offer_for("sam", &R)), (Some((k(5), Tier::Invited)), Some(k(6))));
     }
@@ -2470,7 +2546,7 @@ pub(crate) mod tests {
         handed(&ring, 3, &R, 3, 4);
         handed(&ring, 4, &R, 5, 6);
         let relay = ARelay::reading(&[k(3)]);
-        let refused = stand_at(&ring, Some(R), |key| {
+        let refused = stand_at(&ring, Some(R), &sam(), |key| {
             let short = key == Some(k(5));
             let answer = relay.stand(key);
             async move {
@@ -2484,7 +2560,217 @@ pub(crate) mod tests {
         .await;
         assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "the trials went on past a stand that failed short of an answer");
         assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "the answer is not the relay's refusal");
-        assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+        assert_eq!((ring.present_for("sam", &R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
+    }
+
+    // ── Whose key each stand presents ─────────────────────────────────────────────────
+
+    /// The relay `R`, at `URL`, as the reconcile holds it.
+    fn at_r() -> Vec<(String, KeyOnRecord, Arc<RelayAddresses>)> {
+        vec![(URL.to_string(), KeyOnRecord::Held(R), Arc::new(RelayAddresses::new(URL, vec![URL.to_string()])))]
+    }
+
+    /// The peer a standing in these cases admits, so it wants a reservation.
+    fn a_peer() -> VerifyingKey {
+        VerifyingKey::from_bytes(&SigningKey::from_bytes(&[201; 32]).verifying_key().to_bytes()).unwrap()
+    }
+
+    /// Stand `person` under the device key `[n; 32]`, served, admitting [`a_peer`].
+    fn person_stands(device: &Reachability, person: &str, n: u8) {
+        let held = Held { key: DeviceKey::from_bytes(&[n; 32]), ends: Ends::NoSealedCopy };
+        assert!(device.stand_person(person, held).expect("a person's standing"));
+        assert!(device.serve_person(person, super::link_tests::echoing()));
+        device.set_of_person(person).unwrap().write().unwrap().insert(a_peer());
+    }
+
+    /// Serve the node's own standing, under `key`, admitting [`a_peer`].
+    fn node_served(device: &Reachability, key: &SigningKey) {
+        let public = key.verifying_key().to_bytes();
+        assert!(device.serve_standing(&public, super::link_tests::echoing()));
+        device.set_of(&public).unwrap().write().unwrap().insert(a_peer());
+    }
+
+    /// A contact's door of `person`'s, under the identity key `[identity; 32]`.
+    fn inbox(person: &str, identity: u8, contact: u8) -> DmInbox {
+        DmInbox {
+            person: person.to_string(),
+            own_identity: SigningKey::from_bytes(&[identity; 32]),
+            contact_pub: SigningKey::from_bytes(&[contact; 32]).verifying_key().to_bytes(),
+            handler: super::link_tests::echoing(),
+        }
+    }
+
+    /// The pair handles a contact's door of `identity`'s with `contact` reserves under, by epoch.
+    fn door_handles(identity: u8, contact: u8, now: u64) -> Vec<[u8; 32]> {
+        let epoch = kotton_crypto::epoch_at(now);
+        [Some(epoch), epoch.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                let own = SigningKey::from_bytes(&[identity; 32]);
+                let theirs = SigningKey::from_bytes(&[contact; 32]).verifying_key().to_bytes();
+                rendezvous::dm_door(&own, &theirs, e).unwrap().handle.signing_key.verifying_key().to_bytes()
+            })
+            .collect()
+    }
+
+    /// The key the first stand of `wanted` presents at `relay`, made as the reconcile's task
+    /// makes it.
+    async fn first_presented(device: &Reachability, wanted: &Wanted, relay: &ARelay) -> Option<AdmissionKey> {
+        let _ = stand_at(&device.relay_keys(), Some(R), &wanted.stands_as, |key| relay.stand(key)).await;
+        relay.stands().first().cloned().flatten()
+    }
+
+    /// **Each stand presents its own person's relay key.** Sam holds an invite at the relay,
+    /// and Jo holds *mine* there, which ranks above it and is the machine's pick. Each stands,
+    /// and each has a contact's door. The reservation wanted for each one's standing names that
+    /// one, and so does each door of theirs; each stand presents that person's key: none of
+    /// Sam's presents Jo's key because the device holds it, and none of Jo's presents Sam's.
+    #[tokio::test]
+    async fn each_stand_presents_its_own_persons_relay_key() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        device.holds_people();
+        let ring = device.relay_keys();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.hold_as_operator("jo", &R, None, k(3), Some(k(4)));
+        assert_eq!(ring.present_at(&R), Some(k(3)), "the machine's pick is jo's");
+        person_stands(&device, "sam", 31);
+        person_stands(&device, "jo", 32);
+        device.dm_inboxes().write().unwrap().extend([inbox("sam", 41, 51), inbox("jo", 42, 52)]);
+        let relay = ARelay::reading(&[k(1), k(3)]);
+        let now = rendezvous::unix_now();
+        let keys = |who: &str| if who == "sam" { k(1) } else { k(3) };
+
+        let standings = device.standings_wanted(&at_r(), now);
+        let mut stood = Vec::new();
+        for w in &standings {
+            let whose = ["sam", "jo"].into_iter().find(|p| device.person_standing(p).map(|s| s.id) == w.standing).expect("a standing's reservation");
+            assert_eq!(w.stands_as, person(whose), "a reservation of {whose}'s standing names another");
+            assert_eq!(first_presented(&device, w, &relay).await, Some(keys(whose)), "{whose}'s standing presented another's key");
+            stood.push(whose);
+        }
+        stood.dedup();
+        assert_eq!(stood, ["sam", "jo"], "a standing wants no reservation");
+
+        let doors = device.doors_wanted(&at_r(), now);
+        assert_eq!(doors.len(), 4, "two epochs of each contact's door");
+        for w in &doors {
+            let label = w.reservation_key.verifying_key().to_bytes();
+            let whose = if door_handles(41, 51, now).contains(&label) { "sam" } else { "jo" };
+            assert!(whose == "sam" || door_handles(42, 52, now).contains(&label), "a door nobody's");
+            assert_eq!(w.stands_as, person(whose), "a contact's door of {whose}'s names another");
+            assert_eq!(first_presented(&device, w, &relay).await, Some(keys(whose)), "{whose}'s door presented another's key");
+        }
+    }
+
+    /// **A person with no relay key does not stand at a narrowed relay.** Sam holds an invite the
+    /// relay reads; Jo holds no key there. Jo's stand presents none, is refused, and tries
+    /// nothing: no stand is made under Sam's key. At a relay that admits anyone, Jo's stand,
+    /// presenting none, is admitted.
+    #[tokio::test]
+    async fn a_person_with_no_relay_key_does_not_stand_at_a_narrowed_relay() {
+        let ring = RelayKeyring::default();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        handed_to(&ring, "sam", 3, &R, 5, 6);
+        let relay = ARelay::reading(&[k(1), k(5)]);
+        let refused = stand_at(&ring, Some(R), &person("jo"), |key| relay.stand(key)).await;
+        assert!(matches!(&refused, Err(e) if crate::relay_keys::not_admitted(e)), "jo stood at a narrowed relay");
+        assert_eq!(relay.stands(), vec![None], "jo's stand presented a key, or tried one");
+
+        let anyone = Arc::new(std::sync::Mutex::new(Vec::new()));
+        stand_at(&ring, Some(R), &person("jo"), |key| {
+            anyone.lock().unwrap().push(key);
+            async { Ok::<(), TransportError>(()) }
+        })
+        .await
+        .expect("a relay that admits anyone admits jo");
+        assert_eq!(*anyone.lock().unwrap(), vec![None]);
+    }
+
+    /// **The key that opens is not presented at a person's stand.** Sam's vault handed Sam the key
+    /// that opens at its relay, and Sam holds no other there. Sam's stand presents none, though
+    /// the relay would read that key, and the refusal tries nothing.
+    #[tokio::test]
+    async fn a_key_that_opens_is_not_presented_at_a_persons_stand() {
+        let ring = RelayKeyring::default();
+        let opens = kotton_wire::rendezvous::RelayAdmission { present: kotton_wire::ipc::SecretText::new(k(3).to_text()), offer: None };
+        ring.learn("sam", &[9u8; 32], false, URL, &R, Some(&opens));
+        assert_eq!(ring.at("sam", &R).present, Some((k(3), Tier::Opens)));
+        let relay = ARelay::reading(&[k(3)]);
+        assert!(stand_at(&ring, Some(R), &sam(), |key| relay.stand(key)).await.is_err(), "sam stood under the key that opens");
+        assert_eq!(relay.stands(), vec![None], "the key that opens was presented at sam's stand");
+    }
+
+    /// **A node that holds no people stands as itself.** A key is held under the node's name and
+    /// another, ranked above it, under a person's. The node's own standing presents the node's,
+    /// and so does a door it holds for that person.
+    #[tokio::test]
+    async fn a_node_that_holds_no_people_stands_as_itself() {
+        let key = SigningKey::from_bytes(&[61; 32]);
+        let device = standing(NatNetworkConfig::default(), key.clone());
+        node_served(&device, &key);
+        let ring = device.relay_keys();
+        ring.hold_invited(crate::relay_keys::THE_NODE, &R, k(7), Some(k(8)));
+        ring.hold_as_operator("sam", &R, None, k(1), Some(k(2)));
+        assert_eq!(ring.present_at(&R), Some(k(1)), "the machine's pick is sam's");
+        let now = rendezvous::unix_now();
+        let door = rendezvous::dm_door(&SigningKey::from_bytes(&[41; 32]), &SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes(), kotton_crypto::epoch_at(now)).unwrap();
+        device.dm_doors().write().unwrap().push(DmDoor { epoch: kotton_crypto::epoch_at(now), handle: door.handle, admit: door.admit, handler: super::link_tests::echoing() });
+        let relay = ARelay::reading(&[k(1), k(7)]);
+
+        let wanted: Vec<Wanted> = device.standings_wanted(&at_r(), now).into_iter().chain(device.doors_wanted(&at_r(), now)).collect();
+        assert_eq!(wanted.iter().filter(|w| w.standing.is_none()).count(), 1, "the door held for sam is not wanted");
+        assert!(wanted.iter().any(|w| w.standing.is_some()), "the node's standing is not wanted");
+        for w in &wanted {
+            assert_eq!(w.stands_as, StandsAs::Node, "a reservation of a node that holds no people stands as another");
+            assert_eq!(first_presented(&device, w, &relay).await, Some(k(7)), "the node presented a key held under a person's name");
+        }
+    }
+
+    /// **A node's standing where it holds people presents the machine's pick, and tries as it
+    /// always has.** The node, told it holds people, has its own standing and no person's. Sam,
+    /// Jo and Lu each stood here with the same invite; one of Sam's devices and one of Jo's each
+    /// handed the key the relay reads, one of Lu's a key it does not. The node's own standing stands as the machine's
+    /// pick: it presents the invite, the highest-ranked key that stands any of them holds; and,
+    /// refused, stands once under the key handed, which Sam and Jo each take with their own key
+    /// to pass on, sealed for each; Lu keeps the invite. This is the one stand that reads across
+    /// people.
+    #[tokio::test]
+    async fn a_nodes_standing_where_it_holds_people_presents_the_machines_pick() {
+        let key = SigningKey::from_bytes(&[62; 32]);
+        let device = standing(NatNetworkConfig::default(), key.clone());
+        device.holds_people();
+        node_served(&device, &key);
+        let ring = device.relay_keys();
+        let sealed = sealing(&ring);
+        for user in ["sam", "jo", "lu"] {
+            ring.hold_invited(user, &R, k(1), Some(k(2)));
+        }
+        handed_to(&ring, "sam", 3, &R, 5, 6);
+        handed_to(&ring, "jo", 4, &R, 5, 7);
+        handed_to(&ring, "lu", 5, &R, 9, 10);
+        let relay = ARelay::reading(&[k(5)]);
+
+        let wanted = device.standings_wanted(&at_r(), rendezvous::unix_now());
+        assert!(!wanted.is_empty(), "the node's standing is not wanted");
+        assert!(wanted.iter().all(|w| w.stands_as == StandsAs::TheMachinesPick), "the node's standing does not stand as the machine's pick");
+        stand_at(&ring, Some(R), &wanted[0].stands_as, |key| relay.stand(key)).await.expect("the key handed is admitted");
+        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the invite and one under the key handed");
+        for (user, offer) in [("sam", 6), ("jo", 7)] {
+            assert_eq!(
+                (ring.at(user, &R).present, ring.offer_for(user, &R)),
+                (Some((k(5), Tier::Invited)), Some(k(offer))),
+                "{user} does not hold the pair the relay admitted"
+            );
+        }
+        assert_eq!((ring.at("lu", &R).present, ring.offer_for("lu", &R)), (Some((k(1), Tier::Invited)), Some(k(2))), "lu's key changed");
+        let mut sealed = sealed.lock().unwrap().clone();
+        sealed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            sealed,
+            vec![("jo".to_string(), R, k(1), k(5), Some(k(7))), ("sam".to_string(), R, k(1), k(5), Some(k(6)))],
+            "each one handed the key is not sealed holding the pair, or someone else is"
+        );
     }
 
     /// A relay's addresses as a test dials them: what each answers a stand, and every stand
@@ -2882,10 +3168,11 @@ pub(crate) mod tests {
         let reach = reachability(standing_at(A, &key_of(1), &[A, B]));
         reach.relay_keys().hold_invited("sam", &key_of(1), k(1), Some(k(2)));
         holding_its_relays(&reach);
-        let before = (reach.present_at_supplied("sam", A, Some(k(9))), reach.present_at_own_relay());
+        let sams = |reach: &Reachability| reach.presenting_at_own_relay_for(&StandsAs::Person("sam".into())).into_key();
+        let before = (reach.present_at_supplied("sam", A, Some(k(9))), sams(&reach));
         assert_eq!(before, (Some(k(1)), Some(k(1))));
         move_stands(&reach, A, B).await;
-        let after = (reach.present_at_supplied("sam", A, Some(k(9))), reach.present_at_own_relay());
+        let after = (reach.present_at_supplied("sam", A, Some(k(9))), sams(&reach));
         assert_eq!(after, before, "the key presented changed when the stands moved");
         assert_eq!((reach.nat().relay_url, reach.nat().relay_addresses), (A.to_string(), listed(&[A, B])));
     }
@@ -2919,8 +3206,9 @@ pub(crate) mod tests {
 mod link_tests {
     use super::*;
 
-    /// A handler that answers each request with its own bytes, as JSON.
-    fn echoing() -> PeerHandler {
+    /// A handler that answers each request with its own bytes, as JSON. The stand cases
+    /// above serve it too.
+    pub(super) fn echoing() -> PeerHandler {
         crate::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
             |_, request| async move { request },
             serde_json::Value::String,
@@ -3273,7 +3561,7 @@ mod link_tests {
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
         let now = rendezvous::unix_now();
-        let wanted = wanted_of(&standings, &relays, now, &device.standings);
+        let wanted = wanted_of(&standings, &relays, now, &device.standings, false);
         assert_eq!(wanted.len(), 4, "two handles for each standing's one peer");
 
         for (key, peer, other_peer, tag) in [(&first, &first_peer, &second_peer, "first"), (&second, &second_peer, &first_peer, "second")] {
@@ -3437,7 +3725,7 @@ mod link_tests {
         let ninth = &keys[MAX_DOOR_KEYS];
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
         assert!(
             wanted.iter().any(|w| w.responder.key().verifying_key() == ninth.verifying_key()),
             "the ninth holds its reservations"
@@ -3455,7 +3743,7 @@ mod link_tests {
     ) -> (Arc<Door>, tokio::sync::mpsc::Sender<RelayedConnection<tokio::io::DuplexStream>>, tokio::task::JoinHandle<()>) {
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let w = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings)
+        let w = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false)
             .into_iter()
             .find(|w| w.responder.key().verifying_key() == key.verifying_key())
             .expect("a reservation for the standing");
@@ -3765,7 +4053,7 @@ mod link_tests {
         assert!(standing_people(&device).is_empty(), "the hand-out let the standing go");
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
         assert!(
             wanted.iter().all(|w| w.responder.key().verifying_key() == node.verifying_key()),
             "a reconcile lists a reservation for the standing that left"
@@ -3972,7 +4260,7 @@ mod link_tests {
         };
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
         assert_eq!(wanted.len(), 2);
         for w in &wanted {
             assert!(matches!(&w.responder, Responder::Person(k) if Arc::ptr_eq(k, &copy)), "a reservation's key is the standing's copy");

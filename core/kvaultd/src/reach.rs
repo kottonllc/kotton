@@ -40,13 +40,10 @@
 
 use kotton_device::DeviceRuntime;
 use kotton_net::rendezvous::AdmissionKey;
-use kotton_peer::relay_keys::{relay_id, RelayId};
+use kotton_peer::relay_keys::{relay_id, RelayId, THE_NODE};
 use kotton_wire::rendezvous::{RelayAdmission, Stand};
 use sqlx::SqlitePool;
 use std::io;
-
-/// Whose the keys are in the keyring: the vault's, which is no person's.
-const VAULT: &str = "";
 
 /// Where the admission keys the set carries are kept: beside the machine db
 /// and not in it, in a file born `0600` and replaced whole. The db holds which
@@ -338,13 +335,14 @@ pub async fn stand_at(
 /// it reserves, none when the set is empty. What start and a telling both do.
 pub async fn apply(runtime: &DeviceRuntime, set: &[Stand], nat: Option<kotton_peer::nat::NatNetworkConfig>) {
     let keys = runtime.reachability().relay_keys();
-    keys.forget(VAULT);
+    // The vault's keys are held under the node's own name, which is no person's.
+    keys.forget(THE_NODE);
     for stand in set {
         match checked(stand) {
             // Held with no address of its own: the relay a vault reserves at
             // is its own by the first stand of its set, which is its
             // reachability record (below), and that is unchanged.
-            Ok((relay, Some((mine, opens)))) => keys.hold_as_operator(VAULT, &relay, None, mine, opens),
+            Ok((relay, Some((mine, opens)))) => keys.hold_as_operator(THE_NODE, &relay, None, mine, opens),
             Ok((_, None)) => {}
             Err(e) => tracing::warn!(error = %e, "a relay this vault keeps does not read; its keys are not presented"),
         }
@@ -401,7 +399,7 @@ pub fn for_tenant(runtime: &DeviceRuntime) -> (Option<String>, Option<String>, O
 /// *mine*: a carried dial is the tenant's, not the operator's.
 pub fn opens(runtime: &DeviceRuntime) -> Option<AdmissionKey> {
     let relay = relay_id(runtime.reachability().nat().relay_key.as_deref())?;
-    runtime.reachability().relay_keys().offer_for(VAULT, &relay)
+    runtime.reachability().relay_keys().offer_for(THE_NODE, &relay)
 }
 
 /// The one line `kvaultd drop` prints after `dropped=`, read from the door's

@@ -77,6 +77,11 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 tempfile = "3.8"
 # A sealed write is checked against its content hash; a test must declare one.
 blake3 = { workspace = true }
+# A relay written for a test: it completes the relay's channel under a key it is given, as
+# `kotton-relay` does, and reads the stand a vault's invite makes there
+# (`a_vaults_invite_presents_the_vaults_relay_key`). Both are already in the tree.
+kotton-handshake = { path = "../handshake" }
+tokio-tungstenite = "0.21"
 
 [lints]
 workspace = true

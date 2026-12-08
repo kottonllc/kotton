@@ -279,13 +279,18 @@ impl OperatorCredential {
 
     /// A dialer that authenticates as this credential rather than as the
     /// device — the one connection a vault stands as its operator. It dials
-    /// with this key in hand and asks no source of a person's key.
+    /// with this key in hand and asks no source of a person's key. `operator` is
+    /// the person whose store keeps the credential: where a relay carries its
+    /// dial, it presents the key `operator` keeps as the operator of a relay
+    /// their credential names, at that address, and no other person's
+    /// ([`Dialer::with_key_in_hand`]).
     pub fn dialer(
         &self,
+        operator: &str,
         reachability: std::sync::Arc<crate::Reachability>,
         events: std::sync::Arc<kotton_diag::EventBus>,
     ) -> Dialer {
-        Dialer::with_key_in_hand(self.key.clone(), reachability, events)
+        Dialer::with_key_in_hand(self.key.clone(), operator, reachability, events)
     }
 }
 
@@ -659,7 +664,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[5u8; 32]);
         let c = OperatorCredential::parse(&vault_text(&key)).expect("reads");
         let reach = std::sync::Arc::new(crate::reachability::tests::standing(Default::default(), key.clone()));
-        let dialer = c.dialer(reach, std::sync::Arc::new(kotton_diag::EventBus::with_default_capacity()));
+        let dialer = c.dialer("lee", reach, std::sync::Arc::new(kotton_diag::EventBus::with_default_capacity()));
         assert!(!dialer.asks(), "the operator's dialler asks what a key is to a person");
     }
 

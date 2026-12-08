@@ -218,6 +218,7 @@ pub async fn refresh(
         let doors = pass.person(&user_id, store.as_ref(), co).await;
         for (did, public_key) in doors.all() {
             inboxes.push(DmInbox {
+                person: user_id.clone(),
                 own_identity: own_identity.clone(),
                 contact_pub: *public_key,
                 handler: handler(
@@ -577,5 +578,49 @@ mod tests {
             "a whole read rebuilds the set: A no longer names sam"
         );
         assert!(pass.finish());
+    }
+
+    /// **A contact's door names its person.** Alice and Bob are on this device, each with a
+    /// contact of their own. After the registry is built, each inbox carries the person whose
+    /// contact it is for: the identity it derives its door from is that person's, and so is the
+    /// name it stands as.
+    #[tokio::test]
+    async fn a_contacts_door_names_its_person() {
+        use kotton_device::users::DeviceUsers as _;
+        const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
+        let runtime = Arc::new(
+            DeviceRuntime::new_with_secrets(dir.path().to_owned(), kotton_device::config::RuntimeConfig::default(), Arc::clone(&secrets))
+                .await
+                .unwrap(),
+        );
+        let users = UserRegistry::new();
+        for (person, contact) in [("alice", 1u8), ("bob", 2u8)] {
+            let (_, store) = runtime.create_user(person, PASSPHRASE).await.unwrap();
+            let member = Member {
+                did: format!("did:kel:contact-of-{person}"),
+                public_key: card_key(contact),
+                role: Role::Contact,
+                admitted_by: Ceremony::Pairing,
+                added_at: "2026-12-08T00:00:00Z".to_string(),
+                posture: None,
+                label: None,
+                reach: None,
+            };
+            store.write_member(&member).await.expect("the card is written");
+            users.insert(person.to_string(), store);
+        }
+        assert!(refresh(&runtime, &users, &RecordStores::new(), &mut Kept::default()).await, "a read failed");
+
+        let inboxes = runtime.reachability().dm_inboxes();
+        let inboxes = inboxes.read().unwrap();
+        let mut named: Vec<(String, [u8; 32])> = inboxes.iter().map(|i| (i.person.clone(), i.contact_pub)).collect();
+        named.sort();
+        assert_eq!(named, vec![("alice".to_string(), card_key(1)), ("bob".to_string(), card_key(2))], "an inbox names no person, or another's");
+        for inbox in inboxes.iter() {
+            let identity = load_signing_key(&inbox.person, runtime.secrets()).expect("the person's identity key");
+            assert_eq!(inbox.own_identity.verifying_key(), identity.verifying_key(), "{}'s inbox derives from another's identity", inbox.person);
+        }
     }
 }

@@ -735,6 +735,7 @@ mod tests {
             kotton_wire::ipc::ContactResponse::Refused { reason: format!("took {}", request.sealed().body) }
         });
         rt.reachability().dm_inboxes().write().unwrap().push(kotton_peer::reachability::DmInbox {
+            person: "alice".into(),
             own_identity: identity(1),
             contact_pub: identity(2).verifying_key().to_bytes(),
             handler: door,
@@ -989,6 +990,7 @@ mod tests {
         let rt = alice_in(&room, &temp).await;
         for n in 3..6u8 {
             rt.reachability().dm_inboxes().write().unwrap().push(kotton_peer::reachability::DmInbox {
+                person: "alice".into(),
                 own_identity: identity(1),
                 contact_pub: identity(n).verifying_key().to_bytes(),
                 handler: handler(),

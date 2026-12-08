@@ -1649,7 +1649,8 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_
         UserResponse::PairingComplete { node, .. } => node,
         other => panic!("the person handed the invite was refused under the people I invite: {other:?}"),
     };
-    assert_eq!(friend.runtime.reachability().present_at_own_relay(), None, "the friend was handed a key that stands");
+    let sams = friend.runtime.reachability().presenting_at_own_relay_for(&kotton_peer::relay_keys::StandsAs::Person("sam".into()));
+    assert_eq!(sams.into_key(), None, "the friend was handed a key that stands");
 
     // And joins: their push reaches the vault, which keeps for them.
     within(
@@ -3237,9 +3238,9 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
     let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let events = Arc::clone(desk.runtime.event_bus());
 
-    // As the tenant: the device's own key, for lee's pool.
-    let device_key = kotton_peer::daemon::nodes::load_device_operational_key(desk.runtime.secrets()).expect("the desktop's key");
-    let tenant = kotton_peer::dialer::Dialer::with_key_in_hand(device_key, Arc::clone(desk.runtime.reachability()), Arc::clone(&events));
+    // As the tenant: the device's dialer for people, for lee's pool, which presents lee's key
+    // at the device's own relay and no other person's.
+    let tenant = desk.runtime.dialer();
     let as_tenant = kotton_wire::peer::PairedNode {
         addresses: vec![unreachable],
         relay_url: Some(bx.relay_url.clone()),
@@ -3253,9 +3254,10 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
         .expect("the relayed connection carries a request");
     assert!(matches!(answer, UserResponse::NodeRelayResult { .. }), "{answer:?}");
 
-    // As the operator: the credential's key, for no pool — `say`'s dial.
+    // As the operator: the credential's key, for no pool — `say`'s dial — kept in lee's store,
+    // which presents the key lee keeps as the relay's operator.
     let credential = kotton_peer::operator::OperatorCredential::parse(&bx.vault_credential).expect("the vault's credential");
-    let operator = credential.dialer(Arc::clone(desk.runtime.reachability()), Arc::clone(&events));
+    let operator = credential.dialer("lee", Arc::clone(desk.runtime.reachability()), Arc::clone(&events));
     let mut as_operator = credential.vault_node(Some(&bx.relay_url)).expect("the vault as a node");
     as_operator.addresses = vec![unreachable];
     let conn = within_for(WHOLE, "the operator's relayed dial", operator.connect(as_operator, ""))
@@ -4997,7 +4999,8 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
         .present_for("sam", &bx.relay_id)
         .expect("the friend holds the invited key at the relay");
     assert_eq!(presented.to_text(), invited.to_text(), "the invited key, and no other");
-    assert_eq!(friend.runtime.reachability().present_at_own_relay().map(|k| k.to_text()), Some(invited.to_text()));
+    let sams = friend.runtime.reachability().presenting_at_own_relay_for(&kotton_peer::relay_keys::StandsAs::Person("sam".into()));
+    assert_eq!(sams.into_key().map(|k| k.to_text()), Some(invited.to_text()));
     assert_eq!(
         friend.runtime.reachability().relay_keys().offer_for("sam", &bx.relay_id).map(|k| k.to_text()),
         Some(opens.to_text()),

@@ -336,6 +336,8 @@ fn opening<'a>(
                 *ttl_seconds,
                 as_name.clone(),
                 pairing::JoinPolicy::Any,
+                // The invite's reservation presents the relay key of the person it is for.
+                kotton_peer::relay_keys::StandsAs::Person(user_id.clone()),
             )
             .await
         }),
