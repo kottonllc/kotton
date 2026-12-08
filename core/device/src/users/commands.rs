@@ -154,6 +154,7 @@ pub async fn create_user(
         master_secret: generate_cek()?, // cryptographically-random 32 bytes
         identity_key: generate_cek()?,  // cryptographically-random 32 bytes
         cek: generate_cek()?,           // cryptographically-random 32 bytes
+        device_key: None,
     };
     let inception = kotton_crypto::kel_verify::build_fresh_inception(
         &ed25519_dalek::SigningKey::from_bytes(&roots.identity_key),
@@ -382,7 +383,7 @@ pub async fn login_with_recovery_key(
             store_operational_roots(
                 rt.secrets(),
                 user_id,
-                &OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek },
+                &OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek, device_key: None },
             );
         }
         // A re-authentication, after a session lock or expiry. The daemon handler
@@ -419,7 +420,7 @@ pub async fn login_with_recovery_key(
              rotates the identity onto this device and installs the data roots."
         )
     })?;
-    let roots = OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek };
+    let roots = OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek, device_key: None };
 
     let user_runtime = load_user_store(
         rt.shelves(),

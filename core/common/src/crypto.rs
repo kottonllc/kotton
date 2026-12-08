@@ -394,6 +394,20 @@ pub mod kdf_labels {
         format!("kotton:cek_operational:{user_id}")
     }
 
+    /// Entry name of **one person's device key** on this device
+    /// (lowercase-hex 32-byte Ed25519 seed): the key that person's standing on
+    /// this device answers and dials under, and no other person's.
+    ///
+    /// A root, owned by that person in custody: where they have a sealed copy on
+    /// the device it is a fourth entry of that copy and is read from memory
+    /// custody alone; where they have none it is kept in the platform's store.
+    /// It is in no recovery copy, and it is deleted with the person's other
+    /// secrets. Not [`device_operational_key`](Self::device_operational_key),
+    /// the machine's own key, whose first segment differs.
+    pub fn device_key(user_id: &str) -> String {
+        format!("kotton:device_key:{user_id}")
+    }
+
     /// Whether `label` names one of the **operational roots** — key material
     /// that opens the user's data, as opposed to a fingerprint, epoch, or
     /// bookkeeping value.
@@ -410,7 +424,7 @@ pub mod kdf_labels {
     pub fn is_operational_root(label: &str) -> bool {
         matches!(
             label.strip_prefix("kotton:").and_then(|l| l.split(':').next()),
-            Some("seed32" | "identity_key" | "master_secret" | "cek_operational")
+            Some("seed32" | "identity_key" | "master_secret" | "cek_operational" | "device_key")
         )
     }
 
@@ -512,6 +526,7 @@ mod tests {
             L::identity_signing_key("avery"),
             L::master_secret_keychain_key("avery"),
             L::operational_cek("avery"),
+            L::device_key("avery"),
         ] {
             assert!(
                 L::is_operational_root(&label),
@@ -528,6 +543,8 @@ mod tests {
         for label in [
             L::operational_cek_epoch("avery"),
             L::org_signing_key("did:kel:org"),
+            // The machine's own key: its first segment is not `device_key`.
+            L::device_operational_key(),
         ] {
             assert!(
                 !L::is_operational_root(&label),
@@ -556,6 +573,7 @@ mod tests {
             L::identity_signing_key("avery"),
             L::master_secret_keychain_key("avery"),
             L::operational_cek("avery"),
+            L::device_key("avery"),
         ] {
             assert_eq!(L::root_owner(&label), Some("avery"), "for {label}");
         }
