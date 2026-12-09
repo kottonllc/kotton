@@ -196,7 +196,7 @@ async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_
     assert!(format!("{err:?}").contains(&rule), "the lock screen's door refuses by the rule: {err:?}");
 
     assert!(!ctx.gates.has_lock_for(SPELLED), "no lock is made for the spelling");
-    assert!(!ctx.base.join("users").join(SPELLED).exists(), "nothing is written under users/{SPELLED}");
+    assert!(!named_exactly(&ctx.base.join("users"), SPELLED), "nothing is written under users/{SPELLED}");
     assert_eq!(platform.asked_under(SPELLED), Vec::<String>::new(), "the platform's store is asked nothing under it");
     assert!(ctx.runtime.custody().open_until(REGISTERED).is_some(), "alice is still open");
     assert!(
@@ -220,6 +220,16 @@ async fn first_frame(ctx: &super::super::AgentContext, request: UserRequest) -> 
         .await
         .expect("the door answers within the bound")
         .expect("the door gives a frame")
+}
+
+/// Whether `dir` lists an entry named exactly `name`. A path's existence is
+/// not that question on a filesystem that folds case, where `users/Alice`
+/// exists because `users/alice` does; the listing keeps the spelling.
+fn named_exactly(dir: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| e.file_name() == name)
 }
 
 /// Whether the device's list of people names `user_id` exactly.
@@ -255,7 +265,7 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
     runtime.create_user(SPELLED, PASSPHRASE).await.expect("the runtime registers the spelling");
     drop(runtime);
     assert!(on_the_list(base, SPELLED), "precondition: the device's list names {SPELLED}");
-    assert!(base.join("users").join(SPELLED).exists(), "precondition: {SPELLED} has a directory");
+    assert!(named_exactly(&base.join("users"), SPELLED), "precondition: {SPELLED} has a directory");
     #[cfg(unix)]
     let endpoint = kotton_sys::ipc::IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
     #[cfg(windows)]
@@ -282,7 +292,7 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
     let removed = answer_request(&ctx, request, Caller::anonymous(), conn.clone(), handed).await.unwrap();
     assert!(matches!(removed, UserResponse::UserLoggedOut), "{SPELLED} is removed: {removed:?}");
     assert!(!on_the_list(base, SPELLED), "the device's list no longer names {SPELLED}");
-    assert!(!base.join("users").join(SPELLED).exists(), "{SPELLED}'s directory is gone");
+    assert!(!named_exactly(&base.join("users"), SPELLED), "{SPELLED}'s directory is gone");
     assert!(!ctx.gates.has_lock_for(SPELLED), "and so is her lock");
 
     const UNHELD: &str = "Bob";
@@ -304,7 +314,7 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
             other => panic!("{door} refuses {UNHELD} by the rule: {other:?}"),
         }
     }
-    assert!(!base.join("users").join(UNHELD).exists(), "nothing is written under users/{UNHELD}");
+    assert!(!named_exactly(&base.join("users"), UNHELD), "nothing is written under users/{UNHELD}");
     assert!(!on_the_list(base, UNHELD), "the device's list does not name {UNHELD}");
     assert!(
         !crate::device_users::user_exists(base, UNHELD).unwrap(),
