@@ -95,8 +95,9 @@ enum Proves {
     /// For people: the device key of the person a connect names, asked of the source at each
     /// dial and each redial, and held for that dial alone.
     People(Arc<dyn crate::DeviceKeys>),
-    /// One key in hand, for every dial: the operator's credential.
-    KeyInHand(Box<ed25519_dalek::SigningKey>),
+    /// One key in hand, for every dial: the operator's credential, and `operator`, the person
+    /// whose store keeps it, whose relay keys as that relay's operator its dials present.
+    KeyInHand { key: Box<ed25519_dalek::SigningKey>, operator: String },
 }
 
 impl Dialer {
@@ -114,13 +115,17 @@ impl Dialer {
     }
 
     /// A dialer with one key in hand, which every dial proves and which asks no source: the
-    /// operator's credential's.
+    /// operator's credential's, kept in `operator`'s store. Where a relay carries its dial, it
+    /// presents the key `operator` keeps as the operator of a relay their credential names at
+    /// that address, and what was handed anywhere else
+    /// ([`crate::relay_keys::RelayKeyring::dialing_supplied_address`]).
     pub fn with_key_in_hand(
         key: ed25519_dalek::SigningKey,
+        operator: &str,
         reachability: Arc<crate::Reachability>,
         events: Arc<kotton_diag::EventBus>,
     ) -> Self {
-        Self::proving(Proves::KeyInHand(Box::new(key)), reachability, events)
+        Self::proving(Proves::KeyInHand { key: Box::new(key), operator: operator.to_string() }, reachability, events)
     }
 
     fn proving(proves: Proves, reachability: Arc<crate::Reachability>, events: Arc<kotton_diag::EventBus>) -> Self {
@@ -269,7 +274,15 @@ async fn learn_where_it_reserves(
             // would let it name this device's own relay beside an address it
             // runs, and be sent *mine* (`RelayKeyring::learn_proven`). A peer
             // that names no key teaches no key.
-            if let (Some(url), Some(relay)) = (&relay_url, crate::relay_keys::relay_id(relay_key.as_deref())) {
+            if let (Some(url), Some(relay), Proves::KeyInHand { operator, .. }) =
+                (&relay_url, crate::relay_keys::relay_id(relay_key.as_deref()), &rt.proves)
+            {
+                // A dial with an operator's credential in hand names the empty pool on the
+                // wire; what it is handed is kept for that operator's dials with the
+                // credential alone, apart from what the node told that person's dials for
+                // people, and no key is held from it.
+                rt.reachability.relay_keys().learn_proven_on_a_dial_in_hand(operator, key, url, &relay, admission.as_ref()).await;
+            } else if let (Some(url), Some(relay)) = (&relay_url, crate::relay_keys::relay_id(relay_key.as_deref())) {
                 // Whether an `offer` is learned from it is what the key is to
                 // this person by the narrowest of their rows, asked once, here,
                 // before the relay is asked to prove its key: the same answer
@@ -318,7 +331,7 @@ impl DialKey<'_> {
 
 fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
     match &rt.proves {
-        Proves::KeyInHand(key) => Ok(DialKey::InHand(key)),
+        Proves::KeyInHand { key, .. } => Ok(DialKey::InHand(key)),
         Proves::People(keys) => {
             let now = rt.reachability.now();
             rt.reachability.drop_ended(now);
@@ -330,6 +343,51 @@ fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
             }
             Ok(DialKey::Read(Box::new(held)))
         }
+    }
+}
+
+/// The relay key a relayed dial to `node` for `user_id` presents where a relay carries it. The
+/// keys to present are held under the relay's key, never its address: this device's own relay by
+/// the key it recorded; a peer's relay gets only what that peer handed over.
+///
+/// At the relay a peer named, the key that peer handed `user_id` over and nothing else — never a
+/// key this device holds, whatever relay key the peer named beside the address
+/// ([`crate::relay_keys::RelayKeyring::present_for_peer`]); none where it handed none. A dial for
+/// a person, at this device's own relay by its own record however the peer spelled it, or at a
+/// relay that person operates by their own credential, presents the key that person holds there,
+/// at any tier, the key that opens included, since a dial opens and does not stand, and what the
+/// peer handed them only where they hold none: that person's key, and no other's
+/// ([`crate::relay_keys::RelayKeyring::at_supplied_address`]). A dial with an operator's
+/// credential in hand presents the key its operator keeps for a relay their credential names, at
+/// the address it names, and what was handed anywhere else, the relay this device stands at
+/// included ([`crate::relay_keys::RelayKeyring::dialing_supplied_address`]); what it was handed
+/// is what that operator's own dials with the credential were handed, kept under the operator
+/// apart from what their dials for people were handed, and not under the empty pool the dial
+/// names on the wire ([`crate::relay_keys::RelayKeyring::handed_on_a_dial_in_hand`]). No dial
+/// presents a
+/// key chosen across the people this device holds.
+fn presenting_on_a_relayed_dial(
+    rt: &Dialer,
+    node: &PairedNode,
+    user_id: &str,
+    nat: &crate::nat::NatNetworkConfig,
+    config: &NatConfig,
+) -> Option<kotton_net::rendezvous::AdmissionKey> {
+    let keys = rt.reachability.relay_keys();
+    // What the peer handed is read from the record of the dial's own kind: the person's dials for
+    // people, or the operator's dials with the credential in hand, never the empty pool the
+    // latter names on the wire.
+    let handed = node.relay_url.as_deref().and_then(|url| match &rt.proves {
+        Proves::People(_) => keys.present_for_peer(user_id, &node.public_key, url),
+        Proves::KeyInHand { operator, .. } => keys.handed_on_a_dial_in_hand(operator, &node.public_key, url),
+    });
+    let dialing = peer_relay(node, config);
+    match &rt.proves {
+        Proves::People(_) => {
+            let own = crate::relay_keys::relay_id(nat.relay_key.as_deref());
+            keys.at_supplied_address(user_id, dialing, handed, &nat.relay_url, own.as_ref())
+        }
+        Proves::KeyInHand { operator, .. } => keys.dialing_supplied_address(operator, dialing, handed),
     }
 }
 
@@ -349,24 +407,7 @@ async fn open_channel(
     // without a restart), not the immutable boot config.
     let nat = rt.reachability.nat();
     let config = NatConfig::from(&nat);
-    // The keys to present are held under the relay's key, never its address:
-    // this
-    // device's own relay by the key it recorded; a peer's relay gets only what
-    // that peer handed over.
-    let keys = rt.reachability.relay_keys();
-    let own = crate::relay_keys::relay_id(nat.relay_key.as_deref());
-    // At the relay a peer named, only the key that peer handed over — never
-    // this person's own keys, whatever relay key the peer named beside the
-    // address (`RelayKeyring::present_for_peer`). At this device's own relay by
-    // its own record, however the peer spelled it, the key this machine
-    // presents there for its own reservations, and the handed key only when it
-    // holds none: a dial is the machine's reach, whoever it is for — the
-    // operator's, for no pool, included.
-    let handed = node
-        .relay_url
-        .as_deref()
-        .and_then(|url| keys.present_for_peer(user_id, &node.public_key, url));
-    let peer_admission = keys.dialing_supplied_address(peer_relay(node, &config), handed, &nat.relay_url, own.as_ref());
+    let peer_admission = presenting_on_a_relayed_dial(rt, node, user_id, &nat, &config);
 
     let direct_addr = node.addresses.first().copied();
 
@@ -661,6 +702,25 @@ mod tests {
     fn dialer(k: &ed25519_dalek::SigningKey) -> Dialer {
         Dialer::with_key_in_hand(
             k.clone(),
+            "lee",
+            Arc::new(crate::reachability::tests::standing(Default::default(), k.clone())),
+            Arc::new(kotton_diag::EventBus::with_default_capacity()),
+        )
+    }
+
+    /// A source that reads no key: the answers these cases weigh ask it nothing.
+    struct NoKeys;
+
+    impl crate::DeviceKeys for NoKeys {
+        fn device_key_of(&self, _: &str) -> Option<kotton_device_key::Held> {
+            None
+        }
+    }
+
+    /// A dialer for people, on a node standing under `k`.
+    fn for_people(k: &ed25519_dalek::SigningKey) -> Dialer {
+        Dialer::for_people(
+            Arc::new(NoKeys),
             Arc::new(crate::reachability::tests::standing(Default::default(), k.clone())),
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
         )
@@ -717,6 +777,20 @@ mod tests {
         }
     }
 
+    /// A vault's answer to `NodeRelay`: the relay at `url`, by its key `relay`,
+    /// and the key that opens there, with no `offer`.
+    fn opens_answer(url: &str, relay: &[u8; 32]) -> UserResponse {
+        UserResponse::NodeRelayResult {
+            relay_url: Some(url.to_owned()),
+            relay_key: Some(hex::encode(relay)),
+            admission: Some(kotton_wire::rendezvous::RelayAdmission {
+                present: kotton_wire::ipc::SecretText::new(kotton_net::rendezvous::AdmissionKey::from_bytes([7; 32]).to_text()),
+                offer: None,
+            }),
+            opens_held: false,
+        }
+    }
+
     /// The peer the connect dialled, handed in as the caller read it: a row
     /// that says `full`.
     fn dialled_as_full() -> PairedNode {
@@ -753,7 +827,7 @@ mod tests {
             (vec![Some("full"), None], true),
         ] {
             let what = format!("rows {rows:?}");
-            let dialer = dialer(&key(2)).asking(Arc::new(Rows(rows)));
+            let dialer = for_people(&key(2)).asking(Arc::new(Rows(rows)));
             let storage = connected(&dialer, Arc::new(Answers(full_answer(&url, &relay))), None, dialled_as_full(), "alice").await;
             let keys = dialer.reachability.relay_keys();
             let node = key(1).verifying_key().to_bytes();
@@ -770,7 +844,7 @@ mod tests {
     #[tokio::test]
     async fn rows_that_cannot_be_read_learn_nothing_from_the_answer() {
         let (url, relay) = a_relay().await;
-        let dialer = dialer(&key(2)).asking(Arc::new(Unread));
+        let dialer = for_people(&key(2)).asking(Arc::new(Unread));
         let storage = connected(&dialer, Arc::new(Answers(full_answer(&url, &relay))), None, dialled_as_full(), "alice").await;
         let keys = dialer.reachability.relay_keys();
         let node = key(1).verifying_key().to_bytes();
@@ -782,20 +856,48 @@ mod tests {
     }
 
     /// **A dialler built with no question reads every node as one the person
-    /// has no row for** — `Dialer::with_key_in_hand` alone, which the
-    /// operator's dialler is. The same answer teaches no `offer` and no *mine*, and the relay it
-    /// named, as from an answer with no `offer`, is learned.
+    /// has no row for.** The same answer teaches a dialer for people with no question no
+    /// `offer` and no *mine*, and the relay it named, as from an answer with no `offer`, is
+    /// learned. The operator's dialler, `Dialer::with_key_in_hand`, which asks none and names the
+    /// empty pool, records the relay for its connect and holds no key for anyone: not under the
+    /// operator's name, and nothing under the node's; and its operator's dials for people read no
+    /// relay from it. Answered with the key that opens and no `offer`, the operator's dial keeps
+    /// that key for its operator's next dial in hand to the node, and nothing under the node's
+    /// name, for a dial for people, or as a key held.
     #[tokio::test]
     async fn a_dialler_with_no_question_learns_no_offer_and_learns_the_relay() {
         let (url, relay) = a_relay().await;
-        let dialer = dialer(&key(2));
-        let storage = connected(&dialer, Arc::new(Answers(full_answer(&url, &relay))), None, dialled_as_full(), "alice").await;
-        let keys = dialer.reachability.relay_keys();
         let node = key(1).verifying_key().to_bytes();
+        let people = for_people(&key(2));
+        let storage = connected(&people, Arc::new(Answers(full_answer(&url, &relay))), None, dialled_as_full(), "alice").await;
+        let keys = people.reachability.relay_keys();
         assert_eq!(keys.offer_for("alice", &relay), None, "an offer was learned with no question");
         assert_eq!(keys.present_for("alice", &relay), None, "mine was learned with no question");
         assert_eq!(keys.relay_of("alice", &node, &url), Some(relay), "the relay was not learned");
         assert_eq!(storage.learned_relay(), Some(url.as_str()));
+
+        let operators = dialer(&key(3));
+        let storage = connected(&operators, Arc::new(Answers(full_answer(&url, &relay))), None, dialled_as_full(), "").await;
+        let keys = operators.reachability.relay_keys();
+        for name in ["lee", crate::relay_keys::THE_NODE] {
+            assert_eq!(keys.offer_for(name, &relay), None, "an offer was learned under {name:?}");
+            assert_eq!(keys.present_for(name, &relay), None, "a key was held under {name:?}");
+        }
+        for name in ["lee", crate::relay_keys::THE_NODE] {
+            assert_eq!(keys.relay_of(name, &node, &url), None, "a dial for people under {name:?} reads the relay a dial in hand learned");
+        }
+        assert_eq!(storage.learned_relay(), Some(url.as_str()));
+
+        let operators = dialer(&key(4));
+        connected(&operators, Arc::new(Answers(opens_answer(&url, &relay))), None, dialled_as_full(), "").await;
+        let keys = operators.reachability.relay_keys();
+        let opens = kotton_net::rendezvous::AdmissionKey::from_bytes([7; 32]);
+        assert_eq!(keys.handed_on_a_dial_in_hand("lee", &node, &url), Some(opens), "the key handed was not kept for the operator's dial in hand");
+        for name in ["lee", crate::relay_keys::THE_NODE] {
+            assert_eq!(keys.present_for(name, &relay), None, "a key was held under {name:?}");
+            assert_eq!(keys.present_for_peer(name, &node, &url), None, "a dial for people under {name:?} reads what a dial in hand was handed");
+        }
+        assert_eq!(keys.handed_on_a_dial_in_hand(crate::relay_keys::THE_NODE, &node, &url), None, "the key handed was kept under the node's name");
     }
 
     /// A relay that forwards both ways and keeps a copy of everything.
@@ -1051,7 +1153,7 @@ mod tests {
     fn device_at(nat: crate::nat::NatNetworkConfig) -> Dialer {
         let reach = Arc::new(crate::reachability::tests::standing(nat, key(1)));
         holding_its_relays(&reach);
-        Dialer::with_key_in_hand(key(1), reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
+        Dialer::with_key_in_hand(key(1), "lee", reach, Arc::new(kotton_diag::EventBus::with_default_capacity()))
     }
 
     /// A paired node that named `relay` as where it stands.
@@ -1521,11 +1623,11 @@ mod a_dial_reads_its_key {
     async fn a_dialer_with_a_key_in_hand_proves_that_key() {
         let (operator, server) = (key(5), key(6));
         let (node, _, _) = a_peer(&server, &operator).await;
-        let dialer = Dialer::with_key_in_hand(operator.clone(), Arc::new(crate::Reachability::new(Default::default())), events());
+        let dialer = Dialer::with_key_in_hand(operator.clone(), "lee", Arc::new(crate::Reachability::new(Default::default())), events());
         let (opened, _) = open_channel(&dialer, &node, "a-pool").await.expect("admitted under the key in hand");
         let named = kotton_crypto::DidKeyMethod::from_public_key_bytes(&operator.verifying_key().to_bytes()).unwrap().to_string();
         assert_eq!(opened.request(b"null").await.unwrap(), serde_json::to_vec(&named).unwrap());
-        assert!(matches!(dialer.proves, Proves::KeyInHand(_)), "a dialer with a key in hand holds no source");
+        assert!(matches!(dialer.proves, Proves::KeyInHand { .. }), "a dialer with a key in hand holds no source");
     }
 }
 
@@ -1557,5 +1659,149 @@ mod an_introductions_answer {
         assert!(!unread.contains("no `door`"), "{unread}");
         let at = introduced_at(&serde_json::to_vec(&UserResponse::Introduced { addr: "127.0.0.1:9".into() }).unwrap());
         assert_eq!(at.unwrap(), "127.0.0.1:9".parse::<std::net::SocketAddr>().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod whose_relay_key_a_dial_presents {
+    //! The relay key a relayed dial presents: a dial for a person presents that person's, and a
+    //! dial with a key in hand its operator's; none presents a key chosen across the people this
+    //! device holds.
+
+    use super::*;
+    use crate::relay_keys::RelayId;
+    use kotton_net::rendezvous::AdmissionKey;
+    use kotton_wire::rendezvous::RelayAdmission;
+
+    const R: RelayId = [1u8; 32];
+    const Q: RelayId = [2u8; 32];
+    const OWN: &str = "http://own.relay:7700";
+    const THEIRS: &str = "http://their.relay:7700";
+
+    fn k(b: u8) -> AdmissionKey {
+        AdmissionKey::from_bytes([b; 32])
+    }
+
+    /// A source that reads no key: the choice of what a dial presents asks it nothing.
+    struct NoKeys;
+
+    impl crate::DeviceKeys for NoKeys {
+        fn device_key_of(&self, _: &str) -> Option<kotton_device_key::Held> {
+            None
+        }
+    }
+
+    /// A paired node, under `[n; 32]`, that named `relay` as where it reserves.
+    fn naming(n: u8, relay: &str) -> PairedNode {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+        PairedNode {
+            id: format!("node-{n}"),
+            device_did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&key).unwrap(),
+            public_key: key,
+            paired_at: 0,
+            addresses: vec![],
+            relay_url: Some(relay.to_string()),
+            posture: None,
+        }
+    }
+
+    /// What `node` handed `user` for its relay `relay` at `url`: the key that opens, as a vault
+    /// hands its tenant.
+    fn handed(reach: &crate::Reachability, user: &str, node: &PairedNode, url: &str, relay: &RelayId, key: u8) {
+        let admission = RelayAdmission { present: kotton_wire::ipc::SecretText::new(k(key).to_text()), offer: None };
+        reach.relay_keys().learn(user, &node.public_key, false, url, relay, Some(&admission));
+    }
+
+    /// **Two people's dials each present their own relay key.** This device stands at relay `R`.
+    /// Sam holds an invite there and Jo *mine*, which ranks above it and is the machine's pick;
+    /// Al holds only the key that opens, which a vault handed; Cy holds nothing and was handed
+    /// nothing. Each dials a node that names this device's own relay: Sam's dial presents Sam's
+    /// key and Jo's Jo's, Al's the key that opens, Cy's none. At a relay another node named, Dee's
+    /// dial presents what that node handed Dee, and Sam's, handed nothing there, presents none.
+    /// A dial with Lee's credential in hand, at this device's own relay, which Lee does not
+    /// operate, presents none of theirs.
+    #[test]
+    fn two_peoples_dials_each_present_their_own_relay_key() {
+        let nat = crate::nat::NatNetworkConfig { relay_url: OWN.into(), relay_key: Some(hex::encode(R)), ..Default::default() };
+        let reach = Arc::new(crate::Reachability::new(nat.clone()));
+        let config = NatConfig::from(&nat);
+        let ring = reach.relay_keys();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.hold_as_operator("jo", &R, None, k(3), Some(k(4)));
+        let vault = naming(7, OWN);
+        handed(&reach, "al", &vault, OWN, &R, 5);
+        assert!(ring.standing_key("jo", &R).is_some_and(|(_, tier)| tier > ring.standing_key("sam", &R).unwrap().1), "jo's key does not rank above sam's");
+
+        let dialer = Dialer::for_people(Arc::new(NoKeys), Arc::clone(&reach), Arc::new(kotton_diag::EventBus::with_default_capacity()));
+        let at_own = naming(8, OWN);
+        for (person, key) in [("sam", Some(k(1))), ("jo", Some(k(3))), ("al", Some(k(5))), ("cy", None)] {
+            assert_eq!(presenting_on_a_relayed_dial(&dialer, &at_own, person, &nat, &config), key, "{person}'s dial at this device's own relay");
+        }
+        assert_eq!(presenting_on_a_relayed_dial(&dialer, &vault, "al", &nat, &config), Some(k(5)), "al's dial to the vault that handed the key");
+
+        let elsewhere = naming(9, THEIRS);
+        handed(&reach, "dee", &elsewhere, THEIRS, &Q, 9);
+        assert_eq!(presenting_on_a_relayed_dial(&dialer, &elsewhere, "dee", &nat, &config), Some(k(9)), "dee's dial did not present what the node handed dee");
+        assert_eq!(presenting_on_a_relayed_dial(&dialer, &elsewhere, "sam", &nat, &config), None, "sam's dial at a relay a node named presented a key sam was not handed");
+
+        let lees = Dialer::with_key_in_hand(
+            ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
+            "lee",
+            Arc::clone(&reach),
+            Arc::new(kotton_diag::EventBus::with_default_capacity()),
+        );
+        assert_eq!(presenting_on_a_relayed_dial(&lees, &at_own, "", &nat, &config), None, "a dial with a key in hand presented a key another person holds");
+    }
+
+    /// A dialer with `operator`'s credential in hand.
+    fn in_hand(reach: &Arc<crate::Reachability>, operator: &str, seed: u8) -> Dialer {
+        Dialer::with_key_in_hand(
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+            operator,
+            Arc::clone(reach),
+            Arc::new(kotton_diag::EventBus::with_default_capacity()),
+        )
+    }
+
+    /// **Each operator's dial presents what that operator's dial was handed, and nothing is kept
+    /// under the empty name.** Lee and Jo each keep an operator's credential on this device. Each
+    /// dials, with the credential in hand and naming the empty pool, a vault that reserves at
+    /// relay `Q` and hands each a different key that opens. Each one's next dial there presents
+    /// what that one was handed; Mo, who dialled it with no answer kept, presents none. Nothing is
+    /// held under the node's name, nothing is read there, and neither operator holds a key at `Q`
+    /// from the answer. The two kinds of dial keep apart: Lee's dial for people to that vault
+    /// presents none of what Lee's dial in hand was handed, and learns no relay for it; and where
+    /// another node hands Lee's dial for people a key, Lee's dial in hand to it presents none.
+    #[test]
+    fn each_operators_dial_presents_what_that_operator_was_handed() {
+        let nat = crate::nat::NatNetworkConfig { relay_url: OWN.into(), relay_key: Some(hex::encode(R)), ..Default::default() };
+        let reach = Arc::new(crate::Reachability::new(nat.clone()));
+        let config = NatConfig::from(&nat);
+        let ring = reach.relay_keys();
+        let vault = naming(7, THEIRS);
+        for (operator, key) in [("lee", 5), ("jo", 6)] {
+            let admission = RelayAdmission { present: kotton_wire::ipc::SecretText::new(k(key).to_text()), offer: None };
+            ring.learn_on_a_dial_in_hand(operator, &vault.public_key, THEIRS, &Q, Some(&admission));
+        }
+
+        for (operator, seed, key) in [("lee", 11, Some(k(5))), ("jo", 12, Some(k(6))), ("mo", 13, None)] {
+            let dialer = in_hand(&reach, operator, seed);
+            assert_eq!(presenting_on_a_relayed_dial(&dialer, &vault, "", &nat, &config), key, "{operator}'s dial with the credential in hand");
+        }
+        let node = crate::relay_keys::THE_NODE;
+        assert_eq!(ring.at(node, &Q).present, None, "a key was held under the node's name");
+        assert_eq!(ring.present_for_peer(node, &vault.public_key, THEIRS), None, "what an operator's dial was handed was kept under the node's name");
+        for operator in ["lee", "jo"] {
+            assert_eq!(ring.at(operator, &Q).present, None, "{operator} holds a key from a dial with the credential in hand");
+        }
+
+        let for_people = Dialer::for_people(Arc::new(NoKeys), Arc::clone(&reach), Arc::new(kotton_diag::EventBus::with_default_capacity()));
+        assert_eq!(presenting_on_a_relayed_dial(&for_people, &vault, "lee", &nat, &config), None, "lee's dial for people presented what lee's dial in hand was handed");
+        assert_eq!(ring.relay_of("lee", &vault.public_key, THEIRS), None, "lee's dial for people reads the relay lee's dial in hand learned");
+        assert_eq!(ring.told_relay("lee", &vault.public_key), None, "lee's dial for people reads the relay lee's dial in hand learned");
+        let other = naming(10, THEIRS);
+        handed(&reach, "lee", &other, THEIRS, &Q, 8);
+        assert_eq!(presenting_on_a_relayed_dial(&for_people, &other, "lee", &nat, &config), Some(k(8)), "the control");
+        assert_eq!(presenting_on_a_relayed_dial(&in_hand(&reach, "lee", 11), &other, "", &nat, &config), None, "lee's dial in hand presented what lee's dial for people was handed");
     }
 }

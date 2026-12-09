@@ -12,11 +12,19 @@
 //! **A key that stands, and the key that opens** (kotton-protocol, "A relay's rule
 //! tells one who stands from one who opens"). A relay's narrowed rule reads three
 //! keys: *mine* and *invited* let their holder stand and open, and the key that
-//! opens lets its holder open and nothing else. A device presents a key that stands
-//! for its own reach — its reservations and its pushes — and never the key that
-//! opens there ([`RelayKeyring::present_at`]). The key it offers on, in its
-//! person's reach note and to their other devices, is the key that opens and no
-//! other ([`RelayKeys::offer`]).
+//! opens lets its holder open and nothing else. Every stand and every meeting at a
+//! relay presents the key that stands of the one it is for, and never the key that
+//! opens there ([`RelayKeyring::standing_key`]): a person's, for that person's
+//! standing, doors and meetings; the node's, held under [`THE_NODE`], for a node
+//! that holds no people. A person who holds no key that stands presents none. The
+//! key offered on, in a person's reach note and to their other devices, is the key
+//! that opens and no other ([`RelayKeys::offer`]).
+//!
+//! **Whose key, and the one stand that reads across people** ([`StandsAs`]). No
+//! stand, meeting or dial presents a key chosen across the people a node holds,
+//! but one: the node's own standing at a node that holds people, which has no
+//! person of its own yet, presents the highest-ranked key that stands any person
+//! there holds ([`RelayKeyring::present_at`], [`StandsAs::TheMachinesPick`]).
 //!
 //! **Where the keys come from, and nothing else puts them here:**
 //!
@@ -66,7 +74,8 @@
 //! that is also a tenant of its own vault keeps
 //! presenting the key its own rule reads under *only my devices* — at its own
 //! relay, *mine* is chosen before anything its vault handed it
-//! ([`RelayKeyring::at_supplied_address`], and for a relayed dial
+//! ([`RelayKeyring::at_supplied_address`], for a delivery and a dial for a person
+//! alike; and for a dial with the operator's credential in hand,
 //! [`RelayKeyring::dialing_supplied_address`]).
 //!
 //! **Its own relay is read from its own records, and there are two**: the
@@ -133,6 +142,42 @@ pub struct RelayKeys {
     pub operated_at: Option<String>,
 }
 
+/// The name the keyring holds a node's own keys under: a vault's, which is no
+/// person's. A node that holds people holds none under it, and no stand, meeting or
+/// dial there reads it.
+pub const THE_NODE: &str = "";
+
+/// Whose relay key a stand or a meeting presents: there are three answers and no
+/// other. Each reads the key that stands, never the key that opens
+/// ([`RelayKeyring::standing_key`]); after a refusal a stand tries only what was
+/// handed to the one it stands as ([`RelayKeyring::to_try_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandsAs {
+    /// A person: a person's standing, each of their contacts' doors, and their
+    /// meetings. They present the key they hold, and none where they hold none.
+    Person(String),
+    /// The node itself, under [`THE_NODE`]: the standing of a node that holds no
+    /// people (a vault), every door it holds for another, and its invites. No key
+    /// held under a person's name is read.
+    Node,
+    /// The highest-ranked key that stands any person on the node holds for the
+    /// relay ([`RelayKeyring::present_at`]): the node's own standing at a node that
+    /// holds people, which has no person of its own yet, and nothing else.
+    TheMachinesPick,
+}
+
+impl StandsAs {
+    /// The name the keyring holds this one's keys under: the person's, or
+    /// [`THE_NODE`]; none for the machine's pick, which is read across every name.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            StandsAs::Person(person) => Some(person),
+            StandsAs::Node => Some(THE_NODE),
+            StandsAs::TheMachinesPick => None,
+        }
+    }
+}
+
 /// What a device presented at a relay, by kind and never by key: what it can
 /// say of a refusal there from its own knowledge, since the relay answers every
 /// refusal with one answer in its channel, not admitted, and says nothing more
@@ -147,6 +192,7 @@ pub enum Presented {
     /// The key another party handed for this one dial, at an address that
     /// party supplied. Made now by one dial only: a relayed dial to a paired
     /// node's relay with the key that node handed (`dialer`, through
+    /// [`RelayKeyring::at_supplied_address`] or
     /// [`RelayKeyring::dialing_supplied_address`]), which reads the key and
     /// never this kind. No first contact presents a key, so no refusal a
     /// ceremony reads ([`RefusedAtTheRelay`]) carries it today; its copy is kept
@@ -290,11 +336,12 @@ pub fn relay_id(hex_key: Option<&str>) -> Option<RelayId> {
 ///
 /// By person because a device can serve more than one, and a key is one
 /// person's: what one person's note offers, what one person's own devices are
-/// handed and what one person's deliveries present are read for that person
-/// alone ([`Self::present_for`], [`Self::offer_for`], [`Self::for_own_device`]).
-/// The device's own reservations and relayed dials are the
-/// machine's reach and present any key it holds for the relay
-/// ([`Self::present_at`]) — a relay learns only which tier, never whose.
+/// handed, what one person's stands, doors, meetings, deliveries and dials present
+/// are read for that person alone ([`Self::standing_key`], [`Self::offer_for`],
+/// [`Self::for_own_device`], [`Self::at_supplied_address`]). A node's own keys are
+/// held under [`THE_NODE`]. One stand still reads across people: the node's own
+/// standing at a node that holds people presents the highest-ranked key that stands
+/// any person there holds ([`Self::present_at`]).
 ///
 /// By relay means by the relay's key ([`RelayId`]). Whoever holds keys for a
 /// relay and whoever presents them there meet at the key the relay proved, so a
@@ -319,6 +366,20 @@ pub struct RelayKeyring {
     /// ([`Self::present_for_peer`]) — the reach rule: *mine*, and any key this person holds as their
     /// own, is never selected by anything a peer said.
     reached_by: Arc<RwLock<HashMap<Reach, PeerRelay>>>,
+    /// The same, for the dials made with an operator's credential in hand: what
+    /// each paired node told one of those dials, kept per (operator, node) apart
+    /// from what it told that person's dials for people. A dial of one kind
+    /// presents nothing the other kind was handed
+    /// ([`Self::handed_on_a_dial_in_hand`]). In memory only.
+    reached_in_hand: Arc<RwLock<HashMap<Reach, PeerRelay>>>,
+}
+
+/// Which kind of dial a node's answer came to, and so which record keeps it: a
+/// dial for a person, or a dial with an operator's credential in hand.
+#[derive(Clone, Copy)]
+enum DialKind {
+    ForPeople,
+    InHand,
 }
 
 /// One node's answer about where it reserves, as [`RelayKeyring::learn_proven`] kept it.
@@ -357,10 +418,10 @@ struct Handed {
 }
 
 /// A key to stand under once more at a relay that refused the key held there:
-/// the key it would take the place of, the key, and each person on this
-/// machine who holds the key refused there and was handed this key, with the
-/// key to pass on handed to them with it ([`RelayKeyring::to_try_at`]). Its
-/// `Debug` names no key.
+/// the key it would take the place of, the key, and the one the stand was for who
+/// holds the key refused there and was handed this key — or, for the machine's
+/// pick, each person on this machine who does — with the key to pass on handed to
+/// them with it ([`RelayKeyring::to_try_at`]). Its `Debug` names no key.
 #[derive(Clone)]
 pub struct Trial {
     refused: AdmissionKey,
@@ -384,6 +445,30 @@ impl std::fmt::Debug for Trial {
 impl std::fmt::Debug for RelayKeyring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RelayKeyring(<redacted>)")
+    }
+}
+
+/// A node's answer, where it may be acted on: one that carries an `offer` is
+/// a false answer unless the node `offers` ([`offers_from`]), and teaches no key.
+fn honest(admission: Option<&RelayAdmission>, offers: bool) -> Option<&RelayAdmission> {
+    admission.filter(|a| {
+        let honest = a.offer.is_none() || offers;
+        if !honest {
+            tracing::warn!("a paired node that is no full device of this person's offered a relay key; nothing learned");
+        }
+        honest
+    })
+}
+
+/// Whether the relay at `url` proved `relay`, its key held: what makes a paired
+/// node's word on where it reserves safe to act on ([`RelayKeyring::learn_proven`]).
+async fn proved_at(url: &str, relay: &RelayId) -> bool {
+    match crate::relay_key::prove_relay(url, Some(relay)).await {
+        Ok(crate::relay_key::Proved::Held) => true,
+        other => {
+            tracing::info!(url, answer = ?other.err(), "a paired node named a relay its address did not prove; nothing learned");
+            false
+        }
     }
 }
 
@@ -432,10 +517,10 @@ fn slot(user: &str, relay: &RelayId) -> (String, RelayId) {
 }
 
 impl RelayKeyring {
-    /// The key this machine presents at `relay` for its own reach — its
-    /// reservations, its pushes, and its dials at its own relay: the
-    /// highest-ranked key that stands any person here holds for it. Never the
-    /// key that opens alone, which the relay does not let stand.
+    /// The machine's pick at `relay`: the highest-ranked key that stands any
+    /// person here holds for it. Never the key that opens alone, which the relay
+    /// does not let stand. Read by one stand and nothing else: the node's own
+    /// standing at a node that holds people ([`StandsAs::TheMachinesPick`]).
     pub fn present_at(&self, relay: &RelayId) -> Option<AdmissionKey> {
         self.presented_at(relay).map(|(key, _)| key)
     }
@@ -452,9 +537,19 @@ impl RelayKeyring {
             .max_by_key(|(_, tier)| *tier)
     }
 
-    /// The key `user` presents at `relay`, if they hold one.
+    /// The key `user` holds for `relay`, of any tier, the key that opens
+    /// included, if they hold one: what a delivery or a dial opens with. Not what a
+    /// stand reads ([`Self::standing_key`]).
     pub fn present_for(&self, user: &str, relay: &RelayId) -> Option<AdmissionKey> {
         self.at(user, relay).present.map(|(key, _)| key)
+    }
+
+    /// The key `user` stands with at `relay`, with its tier: the key they hold
+    /// there above the tier that only opens, and none where they hold only the key
+    /// that opens or nothing. What a stand or a meeting for `user` presents, and
+    /// for [`THE_NODE`] what a node that holds no people presents.
+    pub fn standing_key(&self, user: &str, relay: &RelayId) -> Option<(AdmissionKey, Tier)> {
+        self.at(user, relay).present.filter(|(_, tier)| *tier > Tier::Opens)
     }
 
     /// Everything held for `user` at `relay`.
@@ -486,14 +581,14 @@ impl RelayKeyring {
         );
     }
 
-    /// The relay whose operator record names `dialing` as its address — held
-    /// by `user` alone, or by anyone on this machine for `None` — if any.
-    fn operated_at(&self, user: Option<&str>, dialing: &str) -> Option<RelayId> {
+    /// The relay whose operator record, held by `user` alone, names `dialing` as
+    /// its address, if any. Nobody else's record is read.
+    fn operated_at(&self, user: &str, dialing: &str) -> Option<RelayId> {
         self.held
             .read()
             .unwrap()
             .iter()
-            .filter(|((u, _), _)| user.is_none_or(|user| u == user))
+            .filter(|((u, _), _)| u == user)
             .find(|(_, k)| {
                 k.operated_at.as_deref().is_some_and(|at| kotton_schemas::membership::same_relay_address(dialing, at))
             })
@@ -575,16 +670,48 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) -> bool {
-        match crate::relay_key::prove_relay(url, Some(relay)).await {
-            Ok(crate::relay_key::Proved::Held) => {
-                self.learn(user, node, offers, url, relay, admission);
-                true
-            }
-            other => {
-                tracing::info!(url, answer = ?other.err(), "a paired node named a relay its address did not prove; nothing learned");
-                false
-            }
+        let proved = proved_at(url, relay).await;
+        if proved {
+            self.learn(user, node, offers, url, relay, admission);
         }
+        proved
+    }
+
+    /// What the paired node `node` answered a dial with `operator`'s operator
+    /// credential in hand, **once the relay at `url` has proved `relay`**, as
+    /// [`Self::learn_proven`] has it: the relay and the key handed, kept for the
+    /// dials `operator` makes with the credential to that node
+    /// ([`Self::handed_on_a_dial_in_hand`]) and for nothing else, apart from what
+    /// that node told `operator`'s dials for people. No key
+    /// is held from it: what such a dial is handed is never a key any stand,
+    /// meeting or other person's dial presents, and nothing is kept under
+    /// [`THE_NODE`], the pool the dial names on the wire. No `offer` is learned
+    /// from it, and an answer that carries one teaches no key.
+    pub(crate) async fn learn_proven_on_a_dial_in_hand(
+        &self,
+        operator: &str,
+        node: &[u8; 32],
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&RelayAdmission>,
+    ) -> bool {
+        let proved = proved_at(url, relay).await;
+        if proved {
+            self.learn_on_a_dial_in_hand(operator, node, url, relay, admission);
+        }
+        proved
+    }
+
+    /// [`Self::learn_proven_on_a_dial_in_hand`]'s second half, once the proof holds.
+    pub(crate) fn learn_on_a_dial_in_hand(
+        &self,
+        operator: &str,
+        node: &[u8; 32],
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&RelayAdmission>,
+    ) {
+        self.reached(DialKind::InHand, operator, node, url, relay, honest(admission, false));
     }
 
     /// [`Self::learn_proven`]'s second half, once the proof holds. What the key
@@ -619,13 +746,30 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) {
-        let admission = admission.filter(|a| {
-            let honest = a.offer.is_none() || offers;
-            if !honest {
-                tracing::warn!("a paired node that is no full device of this person's offered a relay key; nothing learned");
-            }
-            honest
-        });
+        let Some((admission, present)) = self.reached(DialKind::ForPeople, user, node, url, relay, honest(admission, offers)) else { return };
+        if offers {
+            let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
+            self.hand(user, node, relay, present, offer);
+        } else {
+            self.hold(user, relay, present, Tier::Opens, None);
+        }
+    }
+
+    /// Record that `node` reserves at `relay`, at `url`, and the key it handed
+    /// `user` there, for `user`'s next dial of the same `kind` to it
+    /// ([`Self::present_for_peer`], [`Self::handed_on_a_dial_in_hand`]):
+    /// [`Self::learn`]'s first half, and all that a dial with a key in hand
+    /// keeps. `admission` is what [`honest`] lets through. Answers the
+    /// admission and its key, where one is learned.
+    fn reached<'a>(
+        &self,
+        kind: DialKind,
+        user: &str,
+        node: &[u8; 32],
+        url: &str,
+        relay: &RelayId,
+        admission: Option<&'a RelayAdmission>,
+    ) -> Option<(&'a RelayAdmission, AdmissionKey)> {
         let present = admission.and_then(|a| {
             let k = AdmissionKey::parse(a.present.expose());
             if k.is_none() {
@@ -633,17 +777,11 @@ impl RelayKeyring {
             }
             k
         });
-        self.reached_by.write().unwrap().insert(
+        self.answers(kind).write().unwrap().insert(
             (user.to_string(), *node),
             PeerRelay { relay: *relay, url: url.to_string(), handed: present.clone() },
         );
-        let (Some(admission), Some(present)) = (admission, present) else { return };
-        if offers {
-            let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
-            self.hand(user, node, relay, present, offer);
-        } else {
-            self.hold(user, relay, present, Tier::Opens, None);
-        }
+        admission.zip(present)
     }
 
     /// A pair `node`, one of `user`'s own full devices, handed for `relay`: the
@@ -678,24 +816,29 @@ impl RelayKeyring {
     }
 
     /// The keys to stand under once more at `relay`, which refused `refused`
-    /// to a stand: the last pair each device handed the person whose key that
-    /// stands there is `refused`, newest handed first, each distinct from
-    /// `refused` and from each other — and for no one else, so one person's
-    /// refusal never stands another's keys. A key two of the person's devices
+    /// to a stand made as `who`: the last pair each device handed the one the
+    /// stand was for — a person, or the node under [`THE_NODE`] — where their key
+    /// that stands there is `refused`, newest handed first, each distinct from
+    /// `refused` and from each other, and nothing handed to anyone else, though
+    /// another person here holds the key refused. A key two of their devices
     /// handed is one trial, with the key to pass on of the pair handed last of
-    /// the two. Where more than one person on this
-    /// machine holds `refused` there, each one's pairs, person by person, and
-    /// a key handed to several of them is one trial, for each of them: one
-    /// stand under it, and the admission is theirs alike ([`Self::admitted`]).
+    /// the two; its admission is theirs alone ([`Self::admitted`]).
+    ///
+    /// For the machine's pick ([`StandsAs::TheMachinesPick`]), which presented a
+    /// key some person here holds, the pairs of each person on this machine who
+    /// holds `refused` there, person by person, and a key handed to several of
+    /// them is one trial, for each of them: one stand under it, and the admission
+    /// is theirs alike.
+    ///
     /// None where `refused` is *mine* this device keeps for the relay it
     /// operates, which is never replaced so, and none where nothing was
     /// presented.
-    pub fn to_try_at(&self, relay: &RelayId, refused: Option<&AdmissionKey>) -> Vec<Trial> {
+    pub fn to_try_at(&self, relay: &RelayId, who: &StandsAs, refused: Option<&AdmissionKey>) -> Vec<Trial> {
         let Some(refused) = refused else { return Vec::new() };
         let held = self.held.read().unwrap();
         let mut whose: Vec<&String> = held
             .iter()
-            .filter(|((_, r), _)| r == relay)
+            .filter(|((u, r), _)| r == relay && who.name().is_none_or(|name| u == name))
             .filter(|(_, k)| matches!(&k.present, Some((key, t)) if key == refused && *t > Tier::Opens && *t != Tier::KeptMine))
             .map(|((user, _), _)| user)
             .collect();
@@ -718,8 +861,9 @@ impl RelayKeyring {
     }
 
     /// The relay admitted `trial` to a stand after refusing the key held
-    /// there. For each person the trial is theirs — each who held the refused
-    /// key and was handed this one — where that person's slot still holds the
+    /// there. For each one the trial is theirs — the one the stand was for, or
+    /// for the machine's pick each who held the refused key and was handed this
+    /// one ([`Self::to_try_at`]) — where that one's slot still holds the
     /// refused key — compared, and then replaced, under one hold of the
     /// keyring — the keeper seals the pair in that key's place
     /// ([`Self::seal_admitted_with`]), and the person holds it in place of that
@@ -763,7 +907,7 @@ impl RelayKeyring {
     /// `dialing` is the address it named with it. A readout: nothing presents a
     /// key through this.
     pub fn relay_of(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<RelayId> {
-        self.peer(user, node, dialing).map(|p| p.relay)
+        self.peer(DialKind::ForPeople, user, node, dialing).map(|p| p.relay)
     }
 
     /// The address `node` last told `user` it reserves at, once the relay there
@@ -779,19 +923,28 @@ impl RelayKeyring {
 
     /// The key to present on a relayed dial to `node` at `dialing` — the
     /// address `node` named as its relay: exactly the key **`node` handed
-    /// `user`** with that answer, and nothing else. Never the keyring-wide
-    /// ranking ([`Self::present_at`]): an address a peer supplied is not a
+    /// `user`** with that answer, and nothing else. Never a key this device
+    /// holds: an address a peer supplied is not a
     /// place this person's own keys go, whatever relay key the peer named
     /// beside it and whatever that address proves (a forwarder in front of this
     /// person's own relay proves that relay's key). A node that handed no key,
     /// or an address it did not name, gets none.
     pub fn present_for_peer(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
-        self.peer(user, node, dialing).and_then(|p| p.handed)
+        self.peer(DialKind::ForPeople, user, node, dialing).and_then(|p| p.handed)
+    }
+
+    /// [`Self::present_for_peer`] for a dial with `operator`'s credential in
+    /// hand: the key `node` handed one of those dials with its answer
+    /// ([`Self::learn_proven_on_a_dial_in_hand`]), and nothing `node` told
+    /// `operator`'s dials for people.
+    pub fn handed_on_a_dial_in_hand(&self, operator: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
+        self.peer(DialKind::InHand, operator, node, dialing).and_then(|p| p.handed)
     }
 
     /// **The one choice of what to present at an address a peer or a contact
     /// supplied** — a paired node's relay, a contact's note — for `user`'s
-    /// contact delivery; a relayed dial is the machine's reach and reads
+    /// contact delivery and for every relayed dial a device makes for `user`;
+    /// a dial with an operator's credential in hand reads
     /// [`Self::dialing_supplied_address`]. Every path driven by what another
     /// party said goes through one of the two.
     ///
@@ -802,7 +955,9 @@ impl RelayKeyring {
     /// operator credentials names for the relay it operates
     /// ([`Self::hold_as_operator`]) — never from a relay key the other
     /// party wrote beside the address. There, the key `user` holds for it is
-    /// presented, and what the other party handed only when `user` holds none:
+    /// presented, at any tier, the key that opens included, since a delivery and a
+    /// dial open and do not stand; and what the other party handed only when
+    /// `user` holds none. No other person's key is read:
     /// an operator's device that is also a tenant of its own vault is handed
     /// *invited*, and its own rule reads *mine*: the supplied-address check
     /// never refuses the person at their own relay.
@@ -818,45 +973,39 @@ impl RelayKeyring {
         own_url: &str,
         own_relay: Option<&RelayId>,
     ) -> Option<AdmissionKey> {
-        supplied(dialing, handed, own_url, own_relay, self.operated_at(Some(user), dialing), |r| self.at(user, r).present)
+        supplied(dialing, handed, own_url, own_relay, self.operated_at(user, dialing), |r| self.at(user, r).present)
             .into_key()
     }
 
-    /// [`Self::at_supplied_address`] for a **relayed dial**, which is this
-    /// machine's reach: at this device's own relay by its own record, the key
-    /// this machine presents there for its own reservations
-    /// ([`Self::present_at`]) — the relay learns nothing from the dial it did
-    /// not from the reservation. So a dial made for no person's pool, the
-    /// operator's to their own vault, presents the key its own relay reads.
-    /// A relay operated from this machine, at the address its credential
-    /// names, is its own relay by that record too: the operator's admit of
-    /// their own vault's invite, met at the relay they operate, presents
-    /// *mine* there though this device stands nowhere.
-    /// Anywhere else, exactly what was handed.
-    pub fn dialing_supplied_address(
-        &self,
-        dialing: &str,
-        handed: Option<AdmissionKey>,
-        own_url: &str,
-        own_relay: Option<&RelayId>,
-    ) -> Option<AdmissionKey> {
-        self.presenting_on_a_dial(dialing, handed, own_url, own_relay).into_key()
+    /// What a **relayed dial with an operator's credential in hand** presents at
+    /// `dialing`, for `operator`, the person whose store keeps the credential: at
+    /// a relay `operator` operates, at the address their credential for it names
+    /// ([`Self::hold_as_operator`]), the key they keep there as its operator — so
+    /// the operator's admit of their own vault's invite, met at the relay they
+    /// operate, presents *mine* there though this device stands nowhere. Anywhere
+    /// else, exactly what was `handed`. The relay this device stands at is not its
+    /// own here unless `operator` operates it, and no key another person holds is
+    /// read.
+    pub fn dialing_supplied_address(&self, operator: &str, dialing: &str, handed: Option<AdmissionKey>) -> Option<AdmissionKey> {
+        self.presenting_on_a_dial(operator, dialing, handed).into_key()
     }
 
     /// [`Self::dialing_supplied_address`], with what the key it chose is
     /// ([`Presented`]).
-    pub fn presenting_on_a_dial(
-        &self,
-        dialing: &str,
-        handed: Option<AdmissionKey>,
-        own_url: &str,
-        own_relay: Option<&RelayId>,
-    ) -> Presenting {
-        supplied(dialing, handed, own_url, own_relay, self.operated_at(None, dialing), |r| self.presented_at(r))
+    pub fn presenting_on_a_dial(&self, operator: &str, dialing: &str, handed: Option<AdmissionKey>) -> Presenting {
+        supplied(dialing, handed, "", None, self.operated_at(operator, dialing), |r| self.at(operator, r).present)
     }
 
-    fn peer(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<PeerRelay> {
-        self.reached_by
+    /// The record that keeps what a node told dials of `kind`.
+    fn answers(&self, kind: DialKind) -> &RwLock<HashMap<Reach, PeerRelay>> {
+        match kind {
+            DialKind::ForPeople => &self.reached_by,
+            DialKind::InHand => &self.reached_in_hand,
+        }
+    }
+
+    fn peer(&self, kind: DialKind, user: &str, node: &[u8; 32], dialing: &str) -> Option<PeerRelay> {
+        self.answers(kind)
             .read()
             .unwrap()
             .get(&(user.to_string(), *node))
@@ -889,6 +1038,11 @@ impl RelayKeyring {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Sam, the one person most cases stand as.
+    fn sam() -> StandsAs {
+        StandsAs::Person("sam".into())
+    }
 
     fn k(b: u8) -> AdmissionKey {
         AdmissionKey::from_bytes([b; 32])
@@ -957,7 +1111,7 @@ pub(crate) mod tests {
         ring.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
         ring.hold_as_operator("lee", &OTHER, Some("http://other:7700"), k(3), Some(k(4)));
         ring.hold_as_operator("jo", &R, None, k(5), Some(k(6)));
-        assert_eq!(ring.operated_at(Some("lee"), URL), Some(R));
+        assert_eq!(ring.operated_at("lee", URL), Some(R));
         // *Mine* learned from another of the person's own devices, at a relay
         // this device keeps no record for: the tier between kept and invited.
         const LEARNED: RelayId = [3u8; 32];
@@ -971,7 +1125,7 @@ pub(crate) mod tests {
         assert_eq!(ring.present_for("lee", &R), None);
         assert_eq!(ring.offer_for("lee", &R), None);
         assert!(ring.at("lee", &R).operated_at.is_none());
-        assert_eq!(ring.operated_at(Some("lee"), URL), None, "the address is still read as the person's own");
+        assert_eq!(ring.operated_at("lee", URL), None, "the address is still read as the person's own");
         assert_eq!(ring.present_for("lee", &OTHER), Some(k(3)), "another relay's keys went with it");
         assert_eq!(ring.present_for("jo", &R), Some(k(5)), "another person's keys at the relay went with it");
         assert_eq!(ring.present_at(&R), Some(k(5)));
@@ -1209,10 +1363,12 @@ pub(crate) mod tests {
     /// **At this device's own relay, the person's own key comes before what a
     /// vault handed them.** An operator's device that is also a tenant of its own vault is
     /// handed the key that opens by the vault's `NodeRelay`, at the vault's relay — which
-    /// is this device's own. A contact delivery there and a relayed dial there
-    /// both present *mine*, which the relay's *only my devices* reads; the
-    /// handed key is still what goes anywhere else it came with, and what a
-    /// tenant who holds nothing of their own presents at the same relay.
+    /// is this device's own. A contact delivery there and a relayed dial for the person
+    /// there both present *mine* ([`RelayKeyring::at_supplied_address`]), which the
+    /// relay's *only my devices* reads; the handed key is still what goes anywhere else
+    /// it came with, and what a tenant who holds nothing of their own presents at the
+    /// same relay. A dial with their credential in hand takes the device's own relay
+    /// for its own only where its record names it, and this one names no address.
     #[test]
     fn at_its_own_relay_the_person_presents_mine_before_what_their_vault_handed() {
         let ring = RelayKeyring::default();
@@ -1224,17 +1380,18 @@ pub(crate) mod tests {
         assert_eq!(handed, Some(k(2)), "the vault handed the key that opens");
 
         assert_eq!(ring.at_supplied_address("lee", own_url, handed.clone(), own_url, Some(&R)), Some(k(1)), "invited was presented at the operator's own relay");
-        assert_eq!(ring.dialing_supplied_address(own_url, handed.clone(), own_url, Some(&R)), Some(k(1)), "a dial presented invited at the operator's own relay");
+        assert_eq!(ring.dialing_supplied_address("lee", own_url, handed.clone()), handed, "a dial with a key in hand took the device's own relay for its own");
 
         // Elsewhere, what was handed and nothing of lee's.
         let theirs = "http://their.relay:7700";
         assert_eq!(ring.at_supplied_address("lee", theirs, handed.clone(), own_url, Some(&R)), Some(k(2)));
-        assert_eq!(ring.dialing_supplied_address(theirs, None, own_url, Some(&R)), None, "mine went to an address that is not this device's relay");
+        assert_eq!(ring.at_supplied_address("lee", theirs, None, own_url, Some(&R)), None, "mine went to an address that is not this device's relay");
+        assert_eq!(ring.dialing_supplied_address("lee", theirs, None), None, "mine went to an address the credential does not name");
 
         // A tenant holding nothing of their own presents what they were handed.
         let tenant = RelayKeyring::default();
         assert_eq!(tenant.at_supplied_address("sam", own_url, Some(k(2)), own_url, Some(&R)), Some(k(2)));
-        assert_eq!(tenant.dialing_supplied_address(own_url, Some(k(2)), own_url, Some(&R)), Some(k(2)));
+        assert_eq!(tenant.dialing_supplied_address("sam", own_url, Some(k(2))), Some(k(2)));
     }
 
     /// **A relay this person operates is their own relay by their own record,
@@ -1255,39 +1412,50 @@ pub(crate) mod tests {
         let invited = Some(k(2));
 
         for dialing in [operated, "http://own.relay:7700/"] {
-            assert_eq!(ring.dialing_supplied_address(dialing, invited.clone(), "", None), Some(k(1)), "the admit presented invited at {dialing:?}");
+            assert_eq!(ring.dialing_supplied_address("lee", dialing, invited.clone()), Some(k(1)), "the admit presented invited at {dialing:?}");
             assert_eq!(ring.at_supplied_address("lee", dialing, invited.clone(), "", None), Some(k(1)), "a delivery presented invited at {dialing:?}");
         }
-        // Standing at another relay changes nothing at the operated one.
-        let stood = "http://stood.relay:7700";
-        assert_eq!(ring.dialing_supplied_address(operated, invited.clone(), stood, Some(&[3u8; 32])), Some(k(1)));
+        // Another person's credential dial at the address lee's record names is handed nothing of lee's.
+        assert_eq!(ring.dialing_supplied_address("jo", operated, invited.clone()), invited, "jo's dial presented lee's key");
 
         let theirs = "http://their.relay:7700";
-        assert_eq!(ring.dialing_supplied_address(theirs, None, "", None), None, "mine went to an address the operator's record does not name");
-        assert_eq!(ring.dialing_supplied_address(theirs, Some(k(7)), "", None), Some(k(7)));
+        assert_eq!(ring.dialing_supplied_address("lee", theirs, None), None, "mine went to an address the operator's record does not name");
+        assert_eq!(ring.dialing_supplied_address("lee", theirs, Some(k(7))), Some(k(7)));
         assert_eq!(ring.at_supplied_address("lee", theirs, None, "", None), None);
         assert_eq!(ring.at_supplied_address("jo", operated, None, "", None), None, "another person was handed lee's key");
 
         let unaddressed = RelayKeyring::default();
         unaddressed.hold_as_operator("lee", &R, None, k(1), Some(k(2)));
-        assert_eq!(unaddressed.dialing_supplied_address(operated, invited.clone(), "", None), invited, "keys held with no address made one own");
+        assert_eq!(unaddressed.dialing_supplied_address("lee", operated, invited.clone()), invited, "keys held with no address made one own");
     }
 
-    /// **A relayed dial at this device's own relay presents the machine's key
-    /// there, whoever it is for** (case 2). The operator's dial to their vault
-    /// names no pool, so it is for no person; it presents what this machine
-    /// presents at its own relay for its own reservations. A contact delivery
-    /// stays the person's: another person on this machine is handed nothing of
-    /// the operator's.
+    /// **A dial with a key in hand presents its operator's key, and no other person's**
+    /// ([`RelayKeyring::dialing_supplied_address`]). Lee keeps the credential, and operates
+    /// relay `R` at the address it names; Jo, another person on this device, operates
+    /// relay `Q` at another, where Lee holds an invite; Sam holds an invite at the relay
+    /// this device stands at, which Lee does not operate. Lee's dial with the credential in
+    /// hand presents *mine* at the address Lee's record names; at the device's own relay,
+    /// and at Jo's, what was handed or nothing, and never Sam's invite, Jo's *mine*, or the
+    /// invite Lee holds where Lee is not the operator.
     #[test]
-    fn a_dial_for_no_pool_at_its_own_relay_presents_the_machines_key() {
+    fn a_dial_with_a_key_in_hand_presents_its_operators_key_and_no_other_persons() {
+        const Q: RelayId = [4u8; 32];
+        const S: RelayId = [6u8; 32];
         let ring = RelayKeyring::default();
-        let own_url = "http://own.relay:7700";
-        ring.hold_as_operator("lee", &R, None, k(1), Some(k(2)));
-        assert_eq!(ring.dialing_supplied_address(own_url, None, own_url, Some(&R)), ring.present_at(&R));
-        assert_eq!(ring.dialing_supplied_address(own_url, None, own_url, Some(&R)), Some(k(1)));
-        assert_eq!(ring.at_supplied_address("", own_url, None, own_url, Some(&R)), None, "a delivery for no person read someone's key");
-        assert_eq!(ring.dialing_supplied_address(own_url, None, own_url, None), None, "a relay recorded with no key names no slot");
+        let (lees, jos, own_url) = ("http://lee.relay:7700", "http://jo.relay:7700", "http://own.relay:7700");
+        ring.hold_as_operator("lee", &R, Some(lees), k(1), Some(k(2)));
+        ring.hold_as_operator("jo", &Q, Some(jos), k(3), Some(k(4)));
+        ring.hold_invited("lee", &Q, k(7), Some(k(8)));
+        ring.hold_invited("sam", &S, k(5), Some(k(6)));
+        assert_eq!(ring.present_at(&S), Some(k(5)), "the machine's pick at the device's own relay is sam's invite");
+
+        assert_eq!(ring.dialing_supplied_address("lee", lees, Some(k(9))), Some(k(1)), "the operator's key was not presented where the credential names");
+        for (at, whose) in [(own_url, "the device's own relay"), (jos, "a relay jo operates")] {
+            assert_eq!(ring.dialing_supplied_address("lee", at, Some(k(9))), Some(k(9)), "at {whose}, what was handed was not presented");
+            assert_eq!(ring.dialing_supplied_address("lee", at, None), None, "at {whose}, a key another person holds was presented");
+        }
+        let at_jos = ring.presenting_on_a_dial("lee", jos, None);
+        assert_eq!((at_jos.key(), at_jos.what()), (None, Presented::Nothing));
     }
 
     /// **The two spellings of this device's own relay are one address**
@@ -1304,36 +1472,36 @@ pub(crate) mod tests {
         let slashed = "http://own.relay:7700/";
         for (dialing, own_url) in [(slashed, bare), (bare, slashed), (slashed, slashed), (" http://own.relay:7700/ ", bare)] {
             assert_eq!(ring.at_supplied_address("lee", dialing, None, own_url, Some(&R)), Some(k(1)), "{dialing:?} at {own_url:?}");
-            assert_eq!(ring.dialing_supplied_address(dialing, None, own_url, Some(&R)), Some(k(1)), "{dialing:?} at {own_url:?}");
         }
         assert_eq!(ring.at_supplied_address("lee", "http://own.relay:7700//x/", None, bare, Some(&R)), None);
         assert_eq!(ring.at_supplied_address("lee", "http://their.relay:7700/", None, bare, Some(&R)), None);
         assert_eq!(ring.at_supplied_address("lee", "/", None, "", Some(&R)), None, "an empty address is no relay's");
     }
 
-    /// **A relayed dial knows what it presents**:
+    /// **A relayed dial with a key in hand knows what it presents**:
     /// the key the one choice made ([`RelayKeyring::presenting_on_a_dial`]) and
-    /// its kind travel together — *mine* kept or learned, or *invited*, at this
-    /// device's own relay by its own record; what the invite handed, or nothing,
-    /// anywhere else.
+    /// its kind travel together — *mine* kept, at a relay its operator operates by
+    /// their own record; what was handed, or nothing, anywhere else, the relay
+    /// this device stands at included.
     #[test]
     fn a_dial_says_which_key_it_presented() {
         let ring = RelayKeyring::default();
         let own_url = "http://own.relay:7700";
         let theirs = "http://their.relay:7700";
         ring.hold_as_operator("lee", &R, Some(own_url), k(1), Some(k(2)));
-        let at_own = ring.presenting_on_a_dial(own_url, Some(k(7)), "", None);
+        let at_own = ring.presenting_on_a_dial("lee", own_url, Some(k(7)));
         assert_eq!((at_own.key(), at_own.what()), (Some(&k(1)), Presented::Held(Tier::KeptMine)));
-        let handed = ring.presenting_on_a_dial(theirs, Some(k(7)), "", None);
+        let handed = ring.presenting_on_a_dial("lee", theirs, Some(k(7)));
         assert_eq!((handed.key(), handed.what()), (Some(&k(7)), Presented::Handed));
-        let nothing = ring.presenting_on_a_dial(theirs, None, "", None);
+        let nothing = ring.presenting_on_a_dial("lee", theirs, None);
         assert_eq!((nothing.key(), nothing.what()), (None, Presented::Nothing));
 
         let invitee = RelayKeyring::default();
         invitee.hold_invited("sam", &R, k(2), None);
-        let stood = invitee.presenting_on_a_dial(own_url, None, own_url, Some(&R));
-        assert_eq!((stood.key(), stood.what()), (Some(&k(2)), Presented::Held(Tier::Invited)));
-        assert_eq!(Presenting::held(invitee.presented_at(&[9u8; 32])).what(), Presented::Nothing, "a relay held nothing for");
+        let stood = invitee.presenting_on_a_dial("sam", own_url, None);
+        assert_eq!((stood.key(), stood.what()), (None, Presented::Nothing), "an invite was read as an operator's record");
+        assert_eq!(Presenting::held(invitee.standing_key("sam", &R)).what(), Presented::Held(Tier::Invited));
+        assert_eq!(Presenting::held(invitee.standing_key("sam", &[9u8; 32])).what(), Presented::Nothing, "a relay held nothing for");
     }
 
     /// **Only the relay's refusal in its channel is a refusal**
@@ -1376,11 +1544,12 @@ pub(crate) mod tests {
         let tenant = RelayKeyring::default();
         tenant.learn("sam", &NODE, VAULT, own_url, &R, Some(&answer(3, None)));
         assert_eq!(tenant.at("sam", &R).present, Some((k(3), Tier::Opens)));
-        assert_eq!(tenant.present_at(&R), None, "the key that opens was presented for this device's own reach");
+        assert_eq!(tenant.standing_key("sam", &R), None, "the key that opens was read as a key that stands");
+        assert_eq!(tenant.present_at(&R), None, "the key that opens was the machine's pick");
         assert_eq!(tenant.offer_for("sam", &R), None, "the key that opens was offered on");
         assert!(tenant.for_own_device("sam", &R).is_none(), "the key that opens was handed to another device");
         let handed = tenant.present_for_peer("sam", &NODE, own_url);
-        assert_eq!(tenant.dialing_supplied_address(own_url, handed, own_url, Some(&R)), Some(k(3)), "the vault's door was not opened with it");
+        assert_eq!(tenant.at_supplied_address("sam", own_url, handed, own_url, Some(&R)), Some(k(3)), "the vault's door was not opened with it");
 
         let invitee = RelayKeyring::default();
         invitee.hold_invited("sam", &R, k(5), Some(k(6)));
@@ -1464,15 +1633,16 @@ pub(crate) mod tests {
         let ring = RelayKeyring::default();
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(5))));
-        assert!(ring.to_try_at(&R, Some(&k(1))).is_empty(), "a pair whose key to pass on is its key to stand with was kept to try");
+        assert!(ring.to_try_at(&R, &sam(), Some(&k(1))).is_empty(), "a pair whose key to pass on is its key to stand with was kept to try");
         ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
-        assert_eq!(ring.to_try_at(&R, Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>(), vec![k(5)], "the control");
+        assert_eq!(ring.to_try_at(&R, &sam(), Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>(), vec![k(5)], "the control");
         assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(1)), Some(k(2))));
     }
 
     /// **The key an operator's device keeps for the relay it operates is never
     /// replaced by a handed key.** What another of the operator's devices hands
-    /// is not kept to try there; a refusal of *mine* tries nothing; and a pair
+    /// is not kept to try there; a refusal of *mine* tries nothing, a pair handed
+    /// before *mine* was kept included; and a pair
     /// the relay admitted for that person changes nothing held, and is not
     /// sealed. A learned *mine* is a key handed like any other.
     #[test]
@@ -1480,7 +1650,12 @@ pub(crate) mod tests {
         let ring = RelayKeyring::default();
         ring.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
         ring.learn("lee", &NODE, FULL, URL, &R, Some(&answer(3, Some(4))));
-        assert!(ring.to_try_at(&R, Some(&k(1))).is_empty(), "a key handed beside mine kept is tried");
+        let lee = StandsAs::Person("lee".into());
+        assert!(ring.to_try_at(&R, &lee, Some(&k(1))).is_empty(), "a key handed beside mine kept is tried");
+        let handed_first = RelayKeyring::default();
+        handed_first.learn("lee", &NODE, FULL, URL, &R, Some(&answer(3, Some(4))));
+        handed_first.hold_as_operator("lee", &R, Some(URL), k(1), Some(k(2)));
+        assert!(handed_first.to_try_at(&R, &lee, Some(&k(1))).is_empty(), "a key handed before mine was kept is tried");
         let sealed = Arc::new(std::sync::Mutex::new(0));
         ring.seal_admitted_with({
             let sealed = Arc::clone(&sealed);
@@ -1507,7 +1682,7 @@ pub(crate) mod tests {
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         ring.learn("sam", &A, FULL, URL, &R, Some(&answer(5, Some(6))));
         ring.learn("sam", &B, FULL, "http://r.example:7700/", &R, Some(&answer(7, Some(8))));
-        let tried = |relay: &RelayId| ring.to_try_at(relay, Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>();
+        let tried = |relay: &RelayId| ring.to_try_at(relay, &sam(), Some(&k(1))).iter().map(|t| t.key().clone()).collect::<Vec<_>>();
         assert_eq!(tried(&R), vec![k(7), k(5)], "newest handed first, by the relay's key");
         assert!(tried(&OTHER).is_empty(), "a key handed for one relay is tried at another");
         ring.learn("sam", &A, FULL, URL, &R, Some(&answer(9, Some(10))));
@@ -1543,12 +1718,12 @@ pub(crate) mod tests {
         let (ring, seen) = keeping();
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
-        let trial = ring.to_try_at(&R, Some(&k(1))).remove(0);
+        let trial = ring.to_try_at(&R, &sam(), Some(&k(1))).remove(0);
         assert!(ring.admitted(&R, &trial));
         assert_eq!(*seen.lock().unwrap(), vec![("sam".to_string(), R, k(1), k(5), Some(k(6)))], "not sealed");
         assert_eq!(ring.at("sam", &R).present, Some((k(5), Tier::Invited)));
         assert_eq!(ring.offer_for("sam", &R), Some(k(6)));
-        assert!(ring.to_try_at(&R, Some(&k(5))).is_empty(), "the key held is a key to try");
+        assert!(ring.to_try_at(&R, &sam(), Some(&k(5))).is_empty(), "the key held is a key to try");
         assert!(!format!("{trial:?}").contains(&k(5).to_text()), "a trial's Debug names its key");
     }
 
@@ -1563,7 +1738,7 @@ pub(crate) mod tests {
         ring.hold_invited("sam", &R, k(1), Some(k(2)));
         ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
         ring.learn("sam", &[8u8; 32], FULL, URL, &R, Some(&answer(7, Some(8))));
-        let trials = ring.to_try_at(&R, Some(&k(1)));
+        let trials = ring.to_try_at(&R, &sam(), Some(&k(1)));
         ring.hold_invited("sam", &R, k(9), Some(k(10)));
         assert!(!ring.admitted(&R, &trials[0]), "an invite stood since the refusal was replaced");
         assert_eq!((ring.present_at(&R), ring.offer_for("sam", &R)), (Some(k(9)), Some(k(10))));
@@ -1573,7 +1748,7 @@ pub(crate) mod tests {
         ring2.hold_invited("sam", &R, k(1), Some(k(2)));
         ring2.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
         ring2.learn("sam", &[8u8; 32], FULL, URL, &R, Some(&answer(7, Some(8))));
-        let trials = ring2.to_try_at(&R, Some(&k(1)));
+        let trials = ring2.to_try_at(&R, &sam(), Some(&k(1)));
         assert!(ring2.admitted(&R, &trials[0]));
         assert!(!ring2.admitted(&R, &trials[1]), "a second admission replaced the first");
         assert_eq!(ring2.present_at(&R), Some(trials[0].key().clone()));
@@ -1594,10 +1769,14 @@ pub(crate) mod tests {
         ring.learn("sam", &NODE, FULL, URL, &R, Some(&answer(5, Some(6))));
         ring.hold_invited("jo", &R, k(11), Some(k(12)));
         ring.learn("jo", &[8u8; 32], FULL, URL, &R, Some(&answer(15, Some(16))));
-        let keys = |refused: u8| ring.to_try_at(&R, Some(&k(refused))).iter().map(|t| t.key().clone()).collect::<Vec<_>>();
-        assert_eq!(keys(1), vec![k(5)], "another person's key was listed for a refusal of sam's");
-        assert_eq!(keys(11), vec![k(15)]);
-        assert!(keys(20).is_empty(), "a key no one holds lists keys to try");
+        let keys = |who: &str, refused: u8| {
+            ring.to_try_at(&R, &StandsAs::Person(who.into()), Some(&k(refused))).iter().map(|t| t.key().clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys("sam", 1), vec![k(5)], "another person's key was listed for a refusal of sam's");
+        assert_eq!(keys("jo", 11), vec![k(15)]);
+        assert!(keys("sam", 11).is_empty(), "a refusal of a key sam does not hold listed keys for sam's stand");
+        assert!(keys("jo", 1).is_empty(), "a refusal of a key jo does not hold listed keys for jo's stand");
+        assert!(keys("sam", 20).is_empty(), "a key no one holds lists keys to try");
         assert!(!ring.admitted(&R, &Trial { refused: k(1), key: k(15), whose: vec![("jo".into(), Some(k(16)))] }));
         assert_eq!(ring.at("jo", &R).present, Some((k(11), Tier::Invited)), "jo's key was replaced on sam's refusal");
         assert!(seen.lock().unwrap().is_empty(), "jo's record was sealed on sam's refusal");

@@ -130,7 +130,7 @@ use kotton_peer::pairing::{
     encode_connection_code, open_pair_listener, parse_connection_code,
     run_enroll_issuer_committed, run_enroll_join_committed, Invite, JoinAnswer,
 };
-use kotton_peer::relay_keys::relay_id;
+use kotton_peer::relay_keys::{relay_id, StandsAs};
 use crate::users::DeviceUsers as _;
 use crate::DeviceRuntime;
 use kotton_schemas::membership::Posture;
@@ -1627,6 +1627,11 @@ fn not_minted(relay_url: &str, why: &kotton_peer::pairing::InviteNotReserved) ->
 /// code is met there holding no key of it.
 /// The invite's handle is reserved before the code is handed out, so a relay
 /// that refuses this node refuses the mint, never the person handed it.
+///
+/// `stands` is whose relay key that reservation presents: the person the
+/// invite is for at a node that holds people, and the node itself at a vault
+/// ([`StandsAs`]); the key that stands, never the key that opens, and none
+/// where they hold none.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_device_invite(
     runtime: Arc<DeviceRuntime>,
@@ -1641,6 +1646,7 @@ pub async fn handle_device_invite(
     ttl_seconds: u64,
     as_name: Option<String>,
     policy: JoinPolicy,
+    stands: StandsAs,
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     use kotton_peer::pairing::run_enroll_join_relayed;
 
@@ -1656,17 +1662,19 @@ pub async fn handle_device_invite(
     // by its address alone is named in no code, and nothing is minted.
     let relay_key = relay_id(runtime.reachability().nat().relay_key.as_deref())
         .ok_or_else(|| io::Error::other(RELAY_KEY_NOT_HELD))?;
-    // The vault reserves the invite's handle at its own relay, presenting the
-    // key its operator told it with its reach set (`StandAt`) — and does so
-    // before the code is handed to anyone, so a relay that refuses this node
-    // refuses the mint rather than the person handed the code.
+    // The invite's handle is reserved at this node's own relay, presenting the
+    // key `stands` stands with there: at `kuserd` the person the invite is for;
+    // at a vault the vault itself, the key its operator told it with its reach
+    // set (`StandAt`), whichever tenant the invite is for. It does so before the
+    // code is handed to anyone, so a relay that refuses this node refuses the
+    // mint rather than the person handed the code.
     // The code is made first: an invite whose relay is at no address a code can name is
     // refused before anything is reserved.
     let code = invite
         .code_for(node_key.verifying_key().to_bytes(), relay_key)
         .map_err(|e| io::Error::other(format!("the invite names its relay by an address that is none: {e}")))?
         .to_text();
-    let admission = runtime.reachability().present_at_own_relay();
+    let admission = runtime.reachability().presenting_at_own_relay_for(&stands).into_key();
     let reserved = kotton_peer::pairing::reserve_invite(&invite, &relay_key, admission.as_ref())
         .await
         .map_err(|e| io::Error::other(not_minted(&invite.relay_url, &e)))?;

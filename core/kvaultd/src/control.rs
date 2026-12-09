@@ -433,6 +433,9 @@ pub async fn mint_invite(
         ttl_seconds,
         as_name,
         JoinPolicy::BlindOnly,
+        // A vault stands as itself: the invite's reservation presents the key held
+        // under the vault's own name, whichever tenant the invite is for.
+        kotton_peer::relay_keys::StandsAs::Node,
     )
     .await
 }
@@ -899,5 +902,90 @@ pub(crate) mod tests {
         assert!(invite_window(u64::MAX, now).is_err());
         // Within the bound but past any timestamp: refused, never wrapped.
         assert!(invite_window(60, u64::MAX - 1).is_err());
+    }
+
+    /// A relay at a loopback address whose channel completes under `sk`, which refuses every
+    /// stand with not admitted, inside its channel, and records each stand at a door for
+    /// strangers by which of `keys` made its tag (none where it carried no tag, or one under no
+    /// key it was told).
+    async fn a_relay_reading_whose_key(
+        sk: ed25519_dalek::SigningKey,
+        keys: Vec<kotton_net::rendezvous::AdmissionKey>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Option<kotton_net::rendezvous::AdmissionKey>>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read = Arc::clone(&stands);
+        let key = kotton_crypto::x25519::ed25519_priv_to_x25519(&sk);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (key, keys, read) = (key.clone(), keys.clone(), Arc::clone(&read));
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let mut s = kotton_net::transport::relayed::WsByteStream::new(ws);
+                    let mut head = [0u8; 3];
+                    if s.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut first = vec![0u8; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let Ok((mut rc, second)) = kotton_handshake::relay::RelayChannel::answer(&key, head[0], &first) else { return };
+                    if s.write_all(&second).await.is_err() || s.flush().await.is_err() {
+                        return;
+                    }
+                    let mut len = [0u8; 2];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut frame = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                    if s.read_exact(&mut frame).await.is_err() {
+                        return;
+                    }
+                    let hash = *rc.hash();
+                    let Ok(ask) = rc.channel().open(&frame) else { return };
+                    if let Ok(stand) = kotton_wire::relay::Stand::decode(&ask) {
+                        if stand.for_strangers.admits_strangers() {
+                            let under = stand.tag.and_then(|tag| keys.iter().find(|k| k.stand_tag(&hash, &stand.label) == tag).cloned());
+                            read.lock().unwrap().push(under);
+                        }
+                    }
+                    if let Ok(sealed) = rc.channel().seal(&kotton_wire::relay::Answer::NotAdmitted.encode()) {
+                        let _ = s.write_all(&sealed).await;
+                        let _ = s.flush().await;
+                    }
+                });
+            }
+        });
+        (url, stands)
+    }
+
+    /// **A vault's invite presents the vault's relay key.** A vault told to stand at a relay holds
+    /// *mine* there under its own name; a key is held there under the name of the tenant an invite
+    /// is then minted for. The invite's reservation presents the key held under the vault's own
+    /// name, and not the tenant's.
+    #[tokio::test]
+    async fn a_vaults_invite_presents_the_vaults_relay_key() {
+        let key = |b: u8| kotton_net::rendezvous::AdmissionKey::from_bytes([b; 32]);
+        let relay_sk = ed25519_dalek::SigningKey::from_bytes(&[73; 32]);
+        let relay = relay_sk.verifying_key().to_bytes();
+        let (url, stands) = a_relay_reading_whose_key(relay_sk, vec![key(10), key(20)]).await;
+        let base = crate::instance::tests::a_state_dir();
+        let (_door_dir, door) = a_door();
+        let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
+        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets).await.expect("a vault");
+        let text = |k: kotton_net::rendezvous::AdmissionKey| kotton_wire::ipc::SecretText::new(k.to_text());
+        let stand = kotton_wire::rendezvous::Stand { key: hex::encode(relay), hint: url, mine: Some(text(key(10))), opens: Some(text(key(11))) };
+        let runtime = vault.runtime();
+        crate::reach::apply(runtime, &[stand], Some(runtime.reachability().nat())).await;
+        runtime.reachability().relay_keys().hold_as_operator("sam", &relay, None, key(20), None);
+
+        let minted = mint_invite(&vault.control, "sam".into(), 60, None).await;
+        assert!(minted.is_err(), "a relay that refuses this vault minted the invite");
+        let presented = stands.lock().unwrap().clone();
+        assert_eq!(presented.first(), Some(&Some(key(10))), "the invite did not present the vault's key: {:?}", presented.iter().map(|k| k.as_ref().map(|k| k == &key(20))).collect::<Vec<_>>());
     }
 }
