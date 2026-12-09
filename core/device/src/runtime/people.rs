@@ -126,7 +126,7 @@ impl DeviceRuntime {
         handler: PeerHandler,
     ) -> anyhow::Result<bool> {
         use kotton_identity::provisioning as p;
-        p::store_device_key(self.secrets(), user_id, &p::make_device_key())?;
+        p::store_device_key(self, user_id, &p::make_device_key())?;
         if let Some(credential) = credential {
             // A copy that exists takes a person's key from memory alone, so the copy goes first
             // and the seal reads the key from the platform's store.
@@ -228,7 +228,7 @@ mod tests {
 
         // Locked, and the platform's store left holding the key the copy seals.
         assert!(rt.custody().lock_identity("alice"));
-        kotton_identity::provisioning::store_device_key(rt.secrets(), "alice", &held.key).unwrap();
+        kotton_identity::provisioning::store_device_key(&rt, "alice", &held.key).unwrap();
         drop(held);
 
         assert!(!rt.person_stands("alice", answering("alice's")).unwrap());
@@ -322,13 +322,35 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let rt = runtime(&temp).await;
         kotton_identity::provisioning::store_device_key(
-            rt.secrets(),
+            &rt,
             "alice",
             &kotton_identity::provisioning::make_device_key(),
         )
         .unwrap();
         rt.person_window_moved("alice");
         assert!(rt.reachability.people().is_empty());
+    }
+
+    /// **A runtime's store and custody answer nothing for a person's device key.** For a person
+    /// given a key with no credential, and for one given a key with a credential, the
+    /// runtime's store and custody's `held` answer nothing for the label the key is kept
+    /// under, and the person stands.
+    #[tokio::test]
+    async fn a_runtimes_store_and_custody_answer_nothing_for_a_persons_device_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("bob", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", None, answering("alice's")).await.unwrap());
+        assert!(rt.person_stands_under_a_new_key("bob", Some(PASSPHRASE), answering("bob's")).await.unwrap());
+
+        for (person, ends) in [("alice", "no sealed copy"), ("bob", "a time")] {
+            let label = format!("kotton:device_key:{person}");
+            assert_eq!(rt.secrets().get_secret(&label).unwrap(), None, "{person}: the store");
+            assert_eq!(rt.custody().held(&label), None, "{person}: custody's held");
+            assert!(rt.person_standing(person).is_some(), "{person} stands, with {ends}");
+        }
+        assert!(matches!(rt.person_standing("alice").unwrap().ends, Ends::NoSealedCopy));
+        assert!(matches!(rt.person_standing("bob").unwrap().ends, Ends::Until(_)));
     }
 
     /// **The source answers the machine's key for any person named, with no sealed copy.**

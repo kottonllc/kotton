@@ -407,13 +407,54 @@ pub mod kdf_labels {
     /// only safe place to decide "is this a root" is the module that names them
     /// — a classifier anywhere else drifts the first time a root is added.
     /// `every_root_label_is_classified` holds the two in step. One root's label
-    /// is made elsewhere: a person's device key's, whose first segment is
-    /// `device_key`, is made in `core/identity` alone, beside the key's only
-    /// readers, and a case there holds it to this classification.
+    /// is made elsewhere: a person's device key's, a label whose first segment
+    /// is `device_key`, is made in `core/identity` alone, beside the key's only
+    /// readers, and a case there holds it to this classification. Whether a
+    /// label is that key's is decided here too, by [`device_key_owner`] and
+    /// [`reads_as_a_device_key`], so the segment is written once.
     pub fn is_operational_root(label: &str) -> bool {
         matches!(
             label.strip_prefix("kotton:").and_then(|l| l.split(':').next()),
-            Some("seed32" | "identity_key" | "master_secret" | "cek_operational" | "device_key")
+            Some("seed32" | "identity_key" | "master_secret" | "cek_operational" | DEVICE_KEY)
+        )
+    }
+
+    /// The first segment of the label a person's device key is kept under.
+    const DEVICE_KEY: &str = "device_key";
+
+    /// The owner of a person's device key, where `label` is exactly the label
+    /// that key is kept under: `kotton:`, the segment `device_key`, `:` and an
+    /// owner that is not empty, read by the parse [`root_owner`] makes, so an
+    /// owner holding a colon is whole. `None` for every other label, however
+    /// near.
+    ///
+    /// The answer custody's own calls for that entry take: they refuse a label
+    /// this gives no owner for.
+    pub fn device_key_owner(label: &str) -> Option<&str> {
+        let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
+        (kind == DEVICE_KEY && !owner.is_empty()).then_some(owner)
+    }
+
+    /// Whether `label` is a person's device key's however it is spelled: read
+    /// lowercased over ASCII and cut at every run of characters that are not
+    /// ASCII letters, digits or `_`, empty pieces dropped, it is one where the
+    /// first piece is `kotton` and the second `device_key`.
+    ///
+    /// So a label that differs from the exact one in case, in whitespace
+    /// anywhere, in its separator, or that has no owner, is the same label
+    /// here, and a label put together from parts is decided as its whole text
+    /// is. Custody's general calls decide on this, not on [`device_key_owner`]:
+    /// whether two spellings name one entry is the platform's store's to
+    /// decide, and custody does not rest on it. No other label made here reads
+    /// as one, the machine's own key among them, whose second piece is longer.
+    pub fn reads_as_a_device_key(label: &str) -> bool {
+        let mut pieces = label
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|piece| !piece.is_empty());
+        matches!(
+            (pieces.next(), pieces.next()),
+            (Some(first), Some(second))
+                if first.eq_ignore_ascii_case("kotton") && second.eq_ignore_ascii_case(DEVICE_KEY)
         )
     }
 
@@ -538,6 +579,96 @@ mod tests {
                 !L::is_operational_root(&label),
                 "{label} is not key material that opens data"
             );
+        }
+    }
+
+    /// Every label this module makes, by every constructor, for one owner.
+    fn every_label_made_here(owner: &str) -> Vec<String> {
+        let mut labels: Vec<String> = [
+            L::MASTER,
+            L::SYSTEM_DB,
+            L::HMAC_EVENTS,
+            L::IDENTITY_ED25519,
+            L::CEK,
+            L::CEK_RECOVERY,
+            L::CEK_DOMAIN_ID,
+            L::PATH_BLIND,
+            L::PACK,
+            L::HISTORY_LOG,
+            L::IDENTITY_RECOVERY,
+            L::MASTER_RECOVERY,
+            L::KEL_RECOVERY,
+        ]
+        .map(str::to_string)
+        .to_vec();
+        labels.extend([
+            L::user_records_db(owner),
+            L::user_agent_db(owner),
+            L::app_db(owner),
+            L::seed32_keychain_key(owner),
+            L::session(owner),
+            L::identity_signing_key(owner),
+            L::master_secret_keychain_key(owner),
+            L::frost_share(owner),
+            L::frost_pubkey_package(owner),
+            L::warm_signing_key(owner),
+            L::warm_key_delegation(owner),
+            L::operational_cek(owner),
+            L::operational_cek_epoch(owner),
+            L::sealed_mount_domain(owner, "photos"),
+            L::device_operational_key(),
+            L::device_operator_key(),
+            L::org_signing_key(owner),
+        ]);
+        labels
+    }
+
+    /// **Whether a label is a person's device key's is decided here, on the label as
+    /// parsed.** The exact answer gives the owner of the exact label and of nothing else;
+    /// the spelled answer is true of that label however it is spelled, and false of every
+    /// other label made here and of the two shapes a namespaced key takes elsewhere.
+    #[test]
+    fn a_device_keys_label_is_told_from_every_other() {
+        // Put together from its parts, as no label is written whole outside the crate
+        // that makes it.
+        let label = |owner: &str| format!("{}:{}:{owner}", "kotton", "device_key");
+
+        assert_eq!(L::device_key_owner(&label("alice")), Some("alice"));
+        assert_eq!(L::device_key_owner(&label("did:kel:EabcXYZ")), Some("did:kel:EabcXYZ"), "an owner holding colons is whole");
+        assert_eq!(L::device_key_owner(&label("")), None, "an empty owner");
+        for other in every_label_made_here("alice") {
+            assert_eq!(L::device_key_owner(&other), None, "{other}");
+        }
+        assert_eq!(L::device_key_owner(&L::device_operational_key()), None, "the machine's own key");
+
+        let exact = label("alice");
+        let mut spellings = vec![
+            exact.to_uppercase(),
+            exact.replacen("kotton", "Kotton", 1).replacen("device", "Device", 1),
+        ];
+        for space in [" ", "\t", "\n"] {
+            spellings.push(format!("{space}{exact}"));
+            spellings.push(format!("{exact}{space}"));
+            spellings.push(exact.replacen(':', &format!(":{space}"), 1));
+            spellings.push(exact.replacen(':', &format!("{space}:"), 2));
+        }
+        for separator in ["/", ".", "::"] {
+            spellings.push(exact.replace(':', separator));
+        }
+        spellings.push(format!("{}:{}", "kotton", "device_key"));
+        spellings.push(format!("{}:{}:", "kotton", "device_key"));
+        spellings.push(["kotton", ":device", "_key:alice"].concat());
+        assert!(L::reads_as_a_device_key(&exact));
+        for spelled in &spellings {
+            assert!(L::reads_as_a_device_key(spelled), "{spelled:?}");
+        }
+
+        for other in every_label_made_here("alice")
+            .into_iter()
+            .chain(every_label_made_here("device_key"))
+            .chain(["Kotton:remote.alice.home".to_string(), "Kotton:extension/ext/credential/slot".to_string()])
+        {
+            assert!(!L::reads_as_a_device_key(&other), "{other}");
         }
     }
 
