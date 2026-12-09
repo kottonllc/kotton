@@ -492,9 +492,10 @@ pub fn store_device_key(rt: &dyn ProvisioningHost, user_id: &str, key: &DeviceKe
 ///   platform's store ([`ReadsFrom::MemoryThenPlatform`]):
 ///   [`Ends::NoSealedCopy`], or `None` where it holds no key.
 ///
-/// The one function that answers a person's device key to a caller, and the one
-/// that makes the key's type from the text custody keeps. Bytes that are not a
-/// 32-byte key, and a store that cannot answer, are errors, never "no key".
+/// The one function that answers a person's device key to a caller, as
+/// [`Held`], and the one that makes the key's type from the text custody keeps.
+/// Bytes that are not a 32-byte key, and a store that cannot answer, are
+/// errors, never "no key".
 pub fn read_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<Held>> {
     let label = device_key_label(user_id);
     let from = if pin_is_set(&rt.base_dir().join("users").join(user_id)) {

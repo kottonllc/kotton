@@ -1241,6 +1241,8 @@ mod tests {
 
     /// The spellings of a person's device key's label that are not that label
     /// as made, with the one that is that label put together from three parts.
+    /// The same spellings as `kotton-common`'s `a_device_keys_label_is_told_from_every_other`
+    /// (`crypto.rs`); a change to one is made to both.
     fn spellings(owner: &str) -> Vec<String> {
         let exact = device_key(owner);
         let mut spellings = vec![
@@ -1252,12 +1254,20 @@ mod tests {
             spellings.push(format!("{exact}{space}"));
             spellings.push(exact.replacen(':', &format!(":{space}"), 1));
             spellings.push(exact.replacen(':', &format!("{space}:"), 2));
+            spellings.push(device_key(&format!("{space}{owner}")));
         }
         for separator in ["/", ".", "::"] {
             spellings.push(exact.replace(':', separator));
         }
         spellings.push(format!("{}:{}", "kotton", "device_key"));
         spellings.push(format!("{}:{}:", "kotton", "device_key"));
+        // An owner holding whitespace or a control character anywhere, and one
+        // ending in a control character.
+        let (head, tail) = owner.split_at(owner.len() / 2);
+        for inside in [" ", "\t", "\u{0}"] {
+            spellings.push(device_key(&format!("{head}{inside}{tail}")));
+        }
+        spellings.push(format!("{exact}\u{7}"));
         spellings.push(["kotton", ":device", "_key:", owner].concat());
         spellings
     }
@@ -1349,7 +1359,8 @@ mod tests {
     /// general read answers nothing with the platform not asked, though the
     /// platform holds the spelling; the general write and adoption refuse; and
     /// each named call refuses it as not the label, where it is not the label of
-    /// a person's device key as made.
+    /// a person's device key as made: every spelling but the one whose text is
+    /// the label.
     #[test]
     fn a_label_spelled_another_way_is_held_the_same() {
         let (platform, custody) = counted();
@@ -1377,13 +1388,9 @@ mod tests {
             assert!(custody.adopt_device_key_root(&spelled).is_err(), "{spelled:?}");
             assert_eq!(platform.inner.get_secret(&spelled).unwrap(), Some("c1".repeat(32)), "{spelled:?}");
         }
-        // Taken as made: the label put together from parts is the label, and one
-        // that ends in whitespace is the label as made for an owner ending in it.
-        let mut expected = vec![avery.clone()];
-        expected.extend([" ", "\t", "\n"].map(|space| format!("{avery}{space}")));
-        expected.sort();
-        taken_as_made.sort();
-        assert_eq!(taken_as_made, expected);
+        // Taken as made: the label put together from parts, whose text is the
+        // label, and no other spelling.
+        assert_eq!(taken_as_made, vec![avery.clone()]);
 
         let until = custody.open_until("avery").unwrap();
         assert_eq!(

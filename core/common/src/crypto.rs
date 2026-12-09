@@ -424,15 +424,18 @@ pub mod kdf_labels {
 
     /// The owner of a person's device key, where `label` is exactly the label
     /// that key is kept under: `kotton:`, the segment `device_key`, `:` and an
-    /// owner that is not empty, read by the parse [`root_owner`] makes, so an
-    /// owner holding a colon is whole. `None` for every other label, however
-    /// near.
+    /// owner that is not empty and holds no whitespace or control character
+    /// anywhere, read by the parse [`root_owner`] makes, so an owner holding a
+    /// colon is whole. `None` for every other label, however near.
     ///
     /// The answer custody's own calls for that entry take: they refuse a label
-    /// this gives no owner for.
+    /// this gives no owner for, so they take one spelling of each label. An
+    /// owner's case, and characters outside ASCII, are not decided here: which
+    /// names a person may have is the rule of the doors that admit them.
     pub fn device_key_owner(label: &str) -> Option<&str> {
         let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
-        (kind == DEVICE_KEY && !owner.is_empty()).then_some(owner)
+        let spelled_once = !owner.is_empty() && !owner.chars().any(|c| c.is_whitespace() || c.is_control());
+        (kind == DEVICE_KEY && spelled_once).then_some(owner)
     }
 
     /// Whether `label` is a person's device key's however it is spelled: read
@@ -642,6 +645,8 @@ mod tests {
         assert_eq!(L::device_key_owner(&L::device_operational_key()), None, "the machine's own key");
 
         let exact = label("alice");
+        // The same spellings as `kotton-secret`'s `a_label_spelled_another_way_is_held_the_same`
+        // (`spellings` in `sealed_custody.rs`); a change to one is made to both.
         let mut spellings = vec![
             exact.to_uppercase(),
             exact.replacen("kotton", "Kotton", 1).replacen("device", "Device", 1),
@@ -651,16 +656,29 @@ mod tests {
             spellings.push(format!("{exact}{space}"));
             spellings.push(exact.replacen(':', &format!(":{space}"), 1));
             spellings.push(exact.replacen(':', &format!("{space}:"), 2));
+            spellings.push(label(&format!("{space}alice")));
         }
         for separator in ["/", ".", "::"] {
             spellings.push(exact.replace(':', separator));
         }
         spellings.push(format!("{}:{}", "kotton", "device_key"));
         spellings.push(format!("{}:{}:", "kotton", "device_key"));
-        spellings.push(["kotton", ":device", "_key:alice"].concat());
+        // An owner holding whitespace or a control character anywhere, and one
+        // ending in a control character.
+        for owner in ["al ice", "al\tice", "al\u{0}ice"] {
+            spellings.push(label(owner));
+        }
+        spellings.push(format!("{exact}\u{7}"));
+        let assembled = ["kotton", ":device", "_key:alice"].concat();
+        spellings.push(assembled.clone());
         assert!(L::reads_as_a_device_key(&exact));
         for spelled in &spellings {
             assert!(L::reads_as_a_device_key(spelled), "{spelled:?}");
+            if *spelled == assembled {
+                assert_eq!(L::device_key_owner(spelled), Some("alice"), "its text is the label");
+            } else {
+                assert_eq!(L::device_key_owner(spelled), None, "not the label as made: {spelled:?}");
+            }
         }
 
         for other in every_label_made_here("alice")
