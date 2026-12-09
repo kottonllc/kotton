@@ -1115,6 +1115,9 @@ impl Reachability {
     /// Admitted, its requests are served by the handler of the standing that admitted it, as
     /// the peer the handshake named, until the stream ends; refused, expired or ended, or where
     /// that standing is not the one registered now or has no handler, the stream is dropped.
+    /// The handler is asked of the table again at each request, once it is read and before any
+    /// of it is served; where none is answered, nothing is written and the stream is dropped. A
+    /// request already being served finishes.
     /// Nothing is written down either way: a link is bytes, and the carrier is no one.
     pub async fn answer_link<S>(&self, stream: S, place: Place)
     where
@@ -1124,13 +1127,26 @@ impl Reachability {
         let Ok(link) = RelayedConnection::accept(stream, &door, place).await else {
             return;
         };
-        let Some(handler) = self.handler_for(&link.answered_under(), link.answered_by()) else {
+        let (answered, by) = (link.answered_under(), link.answered_by());
+        if self.handler_for(&answered, by).is_none() {
             return;
-        };
+        }
         let peer = link.peer().clone();
         loop {
-            let (h, p) = (handler.clone(), peer.clone());
-            match link.serve_one_request(move |req| async move { h.serve(p, req).await }).await {
+            let p = peer.clone();
+            // Asked once the request is read and before any of it is served.
+            let served = link
+                .serve_one_request_or_end(|req| {
+                    let handler = self.handler_for(&answered, by);
+                    async move {
+                        match handler {
+                            Some(h) => Some(h.serve(p, req).await),
+                            None => None,
+                        }
+                    }
+                })
+                .await;
+            match served {
                 Ok(true) => {}
                 Ok(false) | Err(_) => return,
             }
@@ -1481,14 +1497,17 @@ impl Serves {
 }
 
 /// Serve each circuit admitted at one reservation, as it arrives on `rx`, by what `serves`
-/// names; a circuit nothing serves is dropped. Ends when every sender is gone.
+/// names, asked at each of its requests ([`serve_relayed_conn`]); a circuit nothing serves is
+/// dropped. Ends when every sender is gone.
 async fn drain_circuits<S>(mut rx: tokio::sync::mpsc::Receiver<RelayedConnection<S>>, serves: Serves)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     while let Some(conn) = rx.recv().await {
-        let Some(handler) = serves.handler_for(&conn) else { continue };
-        tokio::spawn(serve_relayed_conn(conn, handler));
+        if serves.handler_for(&conn).is_none() {
+            continue;
+        }
+        tokio::spawn(serve_relayed_conn(conn, serves.clone()));
     }
 }
 
@@ -2018,12 +2037,17 @@ where
     Err(refused)
 }
 
-/// Serve requests from one inbound relayed circuit until the peer closes it.
+/// Serve requests from one inbound relayed circuit until the peer closes it, or until what
+/// `serves` names answers no handler.
 ///
-/// The handler is handed who the circuit is from as the door admitted it: a
+/// The handler is asked of `serves` at each request, once it is read and before any of it is
+/// served: a standing's reservation asks the table, by the key and the identity the circuit
+/// names ([`handler_in`]), and where it answers none nothing is written and the circuit is let
+/// go; a contact's door serves its one handler. A request already being served finishes. The
+/// handler is handed who the circuit is from as the door admitted it: a
 /// key, or a recovery claim's standing, which names no key (#511). A claim's
 /// circuit is written down by no line that names a key or the identity.
-async fn serve_relayed_conn<S>(conn: RelayedConnection<S>, handler: PeerHandler)
+async fn serve_relayed_conn<S>(conn: RelayedConnection<S>, serves: Serves)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
@@ -2031,14 +2055,21 @@ where
     // What a line may name the peer by: its key, and nothing for a claimant.
     let named = peer.did().unwrap_or_default().to_string();
     loop {
-        let h = handler.clone();
         let p = peer.clone();
         match conn
-            .serve_one_request(move |req| async move { h.serve(p, req).await })
+            .serve_one_request_or_end(|req| {
+                let handler = serves.handler_for(&conn);
+                async move {
+                    match handler {
+                        Some(h) => Some(h.serve(p, req).await),
+                        None => None,
+                    }
+                }
+            })
             .await
         {
             Ok(true) => {}      // served one request; continue
-            Ok(false) => break, // peer closed cleanly
+            Ok(false) => break, // peer closed cleanly, or nothing serves it now
             Err(e) => {
                 // A gateway drops its circuit when the browser behind it goes
                 // away, and at this layer that is a reset, not a close. It is
@@ -4336,6 +4367,125 @@ mod link_tests {
                 assert!(standing.handler().is_none(), "a standing that left serves its introduction");
             }
             listener.close();
+        }
+    }
+
+    /// A handler tagged `tag` that answers at once, but for a request `"hold"`: that one says it
+    /// is being served (`entered`) and is answered once `release` is notified.
+    fn holding(tag: &'static str, entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) -> PeerHandler {
+        crate::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+            move |_, request| {
+                let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+                async move {
+                    if request == serde_json::json!("hold") {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    serde_json::json!({ "served_by": tag, "asked": request })
+                }
+            },
+            serde_json::Value::String,
+        )
+    }
+
+    /// Who served `answer`, where one was read.
+    fn served_by(answer: Result<Vec<u8>, TransportError>) -> Option<String> {
+        let answer = answer.ok()?;
+        serde_json::from_slice::<serde_json::Value>(&answer).ok()?["served_by"].as_str().map(str::to_string)
+    }
+
+    /// **A request on a connection admitted before its standing left is served nothing**, at a
+    /// link a carrier hands in and at a reservation's circuit: a connection admitted under
+    /// avery's standing is served; a request it makes is being served when the standing leaves,
+    /// and is answered; the next request on it is given no handler, nothing is written, and the
+    /// connection is let go. A connection of the node's standing beside it is served request
+    /// after request, before and after.
+    #[tokio::test]
+    async fn a_request_on_a_connection_admitted_before_its_standing_left_is_served_nothing() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        type Conn = RelayedConnection<tokio::io::DuplexStream>;
+        let (node, peer) = (bare(1), bare(2));
+        for site in ["a link", "a circuit"] {
+            let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
+            stand_served(&device, &node, "node", &peer);
+            let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+            assert!(device.stand_person("avery", held(3, Ends::NoSealedCopy)).unwrap());
+            assert!(device.serve_person("avery", holding("avery", Arc::clone(&entered), Arc::clone(&release))));
+            device.set_of_person("avery").unwrap().write().unwrap().insert(the(&peer));
+
+            // One connection to the door under `key`, kept, and the task answering it.
+            let reservations: Vec<_> = if site == "a circuit" {
+                [&node, &bare(3)].into_iter().map(|key| a_reservation_of(&device, key)).collect()
+            } else {
+                Vec::new()
+            };
+            let connect = |key: &SigningKey| {
+                let (device, key, peer) = (Arc::clone(&device), key.clone(), peer.clone());
+                let reservation = reservations
+                    .iter()
+                    .find(|(door, _, _)| door.keys().contains(&key.verifying_key().to_bytes()))
+                    .map(|(door, drain, _)| (Arc::clone(door), drain.clone()));
+                async move {
+                    let (theirs, ours) = tokio::io::duplex(1 << 18);
+                    let answering = match reservation {
+                        None => {
+                            let place = device.link_place().expect("a place");
+                            tokio::spawn(async move { device.answer_link(ours, place).await })
+                        }
+                        Some((door, drain)) => tokio::spawn(async move {
+                            let conn = RelayedConnection::accept(ours, &door, Openings::default().admit().unwrap())
+                                .await
+                                .expect("admitted at the reservation's door");
+                            let _ = drain.send(conn).await;
+                        }),
+                    };
+                    let conn: Conn = RelayedConnection::dial(theirs, &peer, &key.verifying_key().to_bytes(), &CircuitOffer::default())
+                        .await
+                        .map_err(DialEnded::into_error)
+                        .expect("admitted");
+                    (Arc::new(conn), answering)
+                }
+            };
+            let (theirs, answering) = connect(&bare(3)).await;
+            let (nodes, _node_answering) = connect(&node).await;
+            let ask = |conn: &Arc<Conn>, what: serde_json::Value| {
+                let conn = Arc::clone(conn);
+                async move {
+                    tokio::time::timeout(Duration::from_secs(5), conn.request(&serde_json::to_vec(&what).unwrap()))
+                        .await
+                        .expect("an answer or an end")
+                }
+            };
+
+            assert_eq!(served_by(ask(&theirs, serde_json::json!(1)).await).as_deref(), Some("avery"), "{site}: the control");
+            assert_eq!(served_by(ask(&nodes, serde_json::json!(1)).await).as_deref(), Some("node"), "{site}: the node's");
+            let held_request = tokio::spawn(ask(&theirs, serde_json::json!("hold")));
+            tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("the request is being served");
+            assert!(device.withdraw_person("avery"));
+            release.notify_one();
+            assert_eq!(
+                served_by(held_request.await.unwrap()).as_deref(),
+                Some("avery"),
+                "{site}: a request being served when the standing left is answered"
+            );
+            let after = ask(&theirs, serde_json::json!(2)).await;
+            assert!(after.is_err(), "{site}: a request after the standing left was answered: {after:?}");
+            if site == "a link" {
+                tokio::time::timeout(Duration::from_secs(5), answering)
+                    .await
+                    .expect("the connection is let go")
+                    .unwrap();
+            }
+            for n in 2..5 {
+                assert_eq!(
+                    served_by(ask(&nodes, serde_json::json!(n)).await).as_deref(),
+                    Some("node"),
+                    "{site}: the node's connection, request {n}"
+                );
+            }
+            for (_, _, draining) in reservations {
+                draining.abort();
+            }
         }
     }
 }
