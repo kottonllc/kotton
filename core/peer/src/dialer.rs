@@ -98,6 +98,9 @@ enum Proves {
     /// One key in hand, for every dial: the operator's credential, and `operator`, the person
     /// whose store keeps it, whose relay keys as that relay's operator its dials present.
     KeyInHand { key: Box<ed25519_dalek::SigningKey>, operator: String },
+    /// One key in hand, for `person`'s dials alone: the device key of `person`, whose relay keys
+    /// its dials present, as a dial for that person does.
+    PersonKeyInHand { key: Box<ed25519_dalek::SigningKey>, person: String },
 }
 
 impl Dialer {
@@ -126,6 +129,19 @@ impl Dialer {
         events: Arc<kotton_diag::EventBus>,
     ) -> Self {
         Self::proving(Proves::KeyInHand { key: Box::new(key), operator: operator.to_string() }, reachability, events)
+    }
+
+    /// A dialer with `person`'s device key in hand, which every dial proves and which asks no
+    /// source. It dials for `person` alone: a dial for anyone else is refused before any address
+    /// is dialled. Where a relay carries its dial, it presents what a dial for `person` presents
+    /// ([`Self::for_people`]), never what an operator's dial does.
+    pub fn for_person_with_key_in_hand(
+        key: ed25519_dalek::SigningKey,
+        person: &str,
+        reachability: Arc<crate::Reachability>,
+        events: Arc<kotton_diag::EventBus>,
+    ) -> Self {
+        Self::proving(Proves::PersonKeyInHand { key: Box::new(key), person: person.to_string() }, reachability, events)
     }
 
     fn proving(proves: Proves, reachability: Arc<crate::Reachability>, events: Arc<kotton_diag::EventBus>) -> Self {
@@ -332,6 +348,12 @@ impl DialKey<'_> {
 fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
     match &rt.proves {
         Proves::KeyInHand { key, .. } => Ok(DialKey::InHand(key)),
+        Proves::PersonKeyInHand { key, person } => {
+            if person != user_id {
+                anyhow::bail!("this dialer holds the device key of another person, so nothing is dialled");
+            }
+            Ok(DialKey::InHand(key))
+        }
         Proves::People(keys) => {
             let now = rt.reachability.now();
             rt.reachability.drop_ended(now);
@@ -352,20 +374,20 @@ fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
 ///
 /// At the relay a peer named, the key that peer handed `user_id` over and nothing else — never a
 /// key this device holds, whatever relay key the peer named beside the address
-/// ([`crate::relay_keys::RelayKeyring::present_for_peer`]); none where it handed none. A dial for
-/// a person, at this device's own relay by its own record however the peer spelled it, or at a
-/// relay that person operates by their own credential, presents the key that person holds there,
-/// at any tier, the key that opens included, since a dial opens and does not stand, and what the
-/// peer handed them only where they hold none: that person's key, and no other's
-/// ([`crate::relay_keys::RelayKeyring::at_supplied_address`]). A dial with an operator's
-/// credential in hand presents the key its operator keeps for a relay their credential names, at
-/// the address it names, and what was handed anywhere else, the relay this device stands at
-/// included ([`crate::relay_keys::RelayKeyring::dialing_supplied_address`]); what it was handed
-/// is what that operator's own dials with the credential were handed, kept under the operator
-/// apart from what their dials for people were handed, and not under the empty pool the dial
-/// names on the wire ([`crate::relay_keys::RelayKeyring::handed_on_a_dial_in_hand`]). No dial
-/// presents a
-/// key chosen across the people this device holds.
+/// ([`crate::relay_keys::RelayKeyring::present_for_peer`]); none where it handed none. A dial for a
+/// person, at this device's own relay by its own record however the peer spelled it, or at a relay
+/// that person operates by their own credential, presents the key that person holds there, at any
+/// tier, the key that opens included, since a dial opens and does not stand, and what the peer
+/// handed them only where they hold none: that person's key, and no other's
+/// ([`crate::relay_keys::RelayKeyring::at_supplied_address`]); a dial with that person's key in
+/// hand presents as a dial for them does. A dial with an operator's credential in hand presents the
+/// key its operator keeps for a relay their credential names, at the address it names, and what was
+/// handed anywhere else, the relay this device stands at included
+/// ([`crate::relay_keys::RelayKeyring::dialing_supplied_address`]); what it was handed is what that
+/// operator's own dials with the credential were handed, kept under the operator apart from what
+/// their dials for people were handed, and not under the empty pool the dial names on the wire
+/// ([`crate::relay_keys::RelayKeyring::handed_on_a_dial_in_hand`]). No dial presents a key chosen
+/// across the people this device holds.
 fn presenting_on_a_relayed_dial(
     rt: &Dialer,
     node: &PairedNode,
@@ -378,12 +400,12 @@ fn presenting_on_a_relayed_dial(
     // people, or the operator's dials with the credential in hand, never the empty pool the
     // latter names on the wire.
     let handed = node.relay_url.as_deref().and_then(|url| match &rt.proves {
-        Proves::People(_) => keys.present_for_peer(user_id, &node.public_key, url),
+        Proves::People(_) | Proves::PersonKeyInHand { .. } => keys.present_for_peer(user_id, &node.public_key, url),
         Proves::KeyInHand { operator, .. } => keys.handed_on_a_dial_in_hand(operator, &node.public_key, url),
     });
     let dialing = peer_relay(node, config);
     match &rt.proves {
-        Proves::People(_) => {
+        Proves::People(_) | Proves::PersonKeyInHand { .. } => {
             let own = crate::relay_keys::relay_id(nat.relay_key.as_deref());
             keys.at_supplied_address(user_id, dialing, handed, &nat.relay_url, own.as_ref())
         }
@@ -1751,6 +1773,42 @@ mod whose_relay_key_a_dial_presents {
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
         );
         assert_eq!(presenting_on_a_relayed_dial(&lees, &at_own, "", &nat, &config), None, "a dial with a key in hand presented a key another person holds");
+    }
+
+    /// **A dial with a key in hand for a person presents that person's relay key.** This device
+    /// stands at relay `R`, where Sam holds an invite; a node that names this relay handed a dial
+    /// with Sam's credential in hand another key there. A dial with Sam's device key in hand, at
+    /// this device's own relay, presents the key Sam holds, as Sam's dial for people does; an
+    /// operator's dial with Sam's credential there presents what it was handed. It proves the
+    /// key in hand, and dials for Sam alone.
+    #[test]
+    fn a_dial_with_a_key_in_hand_for_a_person_presents_that_persons_relay_key() {
+        let nat = crate::nat::NatNetworkConfig { relay_url: OWN.into(), relay_key: Some(hex::encode(R)), ..Default::default() };
+        let reach = Arc::new(crate::Reachability::new(nat.clone()));
+        let config = NatConfig::from(&nat);
+        let ring = reach.relay_keys();
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        let at_own = naming(8, OWN);
+        let admission = RelayAdmission { present: kotton_wire::ipc::SecretText::new(k(5).to_text()), offer: None };
+        ring.learn_on_a_dial_in_hand("sam", &at_own.public_key, OWN, &R, Some(&admission));
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[14; 32]);
+        let sams = Dialer::for_person_with_key_in_hand(
+            key.clone(),
+            "sam",
+            Arc::clone(&reach),
+            Arc::new(kotton_diag::EventBus::with_default_capacity()),
+        );
+        let for_people = Dialer::for_people(Arc::new(NoKeys), Arc::clone(&reach), Arc::new(kotton_diag::EventBus::with_default_capacity()));
+        assert_eq!(presenting_on_a_relayed_dial(&for_people, &at_own, "sam", &nat, &config), Some(k(1)), "the control: sam's dial for people");
+        assert_eq!(presenting_on_a_relayed_dial(&in_hand(&reach, "sam", 11), &at_own, "", &nat, &config), Some(k(5)), "the control: an operator's dial with sam's credential");
+        assert_eq!(
+            presenting_on_a_relayed_dial(&sams, &at_own, "sam", &nat, &config),
+            Some(k(1)),
+            "a dial with sam's key in hand did not present the key sam holds at this device's own relay"
+        );
+        assert_eq!(dial_key(&sams, "sam").unwrap().key().to_bytes(), key.to_bytes(), "the key in hand is proved");
+        assert!(dial_key(&sams, "jo").is_err(), "a dial for another person was not refused");
     }
 
     /// A dialer with `operator`'s credential in hand.
