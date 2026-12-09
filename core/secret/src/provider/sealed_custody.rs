@@ -117,9 +117,11 @@ pub struct SealedCustody {
     /// request. A set: one identity has one pending end, however many reads met
     /// it and however often it unlocked between them.
     ///
-    /// Locked only while the write lock of `unlocked` is held, so a removal
-    /// from that map and its entry here are one step to every other caller:
-    /// no sweep falls between them, and each end enters once.
+    /// Changed only while the write lock of `unlocked` is held, and read only
+    /// while one of its locks is ([`Self::ending`] reads it under the read
+    /// lock), so a removal from that map and its entry here are one step to
+    /// every other caller: no asking and no taking of an end falls between
+    /// them, and each end enters once.
     ended: Mutex<BTreeSet<String>>,
     /// The platform's own store — keychain, DPAPI, Secret Service.
     platform: Arc<dyn SecretsStore + Send + Sync>,

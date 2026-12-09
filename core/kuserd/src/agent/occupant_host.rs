@@ -283,6 +283,12 @@ impl DaemonOccupantHost<'_> {
         user_id: &str,
         credential: &str,
     ) -> Result<String, RunnerAuthError> {
+        // The person's lock and files are found by their name: a name
+        // `validate_user_id` refuses is refused before either is reached, as at
+        // every door that takes a person's lock.
+        if let Err(e) = device_users::validate_user_id(user_id) {
+            return Err(RunnerAuthError::Daemon { message: e.to_string() });
+        }
         let token =
             match lock_policy::try_unlock_with_pin(self.base, user_id, credential, self.sessions) {
                 Ok(lock_policy::PinAttempt::Unlocked(token)) => token,

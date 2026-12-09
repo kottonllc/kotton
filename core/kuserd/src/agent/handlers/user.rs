@@ -196,18 +196,24 @@ pub(crate) async fn logout_user(
 /// The daemon keeps no copy. The phrase is derived, committed to the KEL as a
 /// **growth** of the recovery set, used to seal recovery copies of the random
 /// roots, and returned — after which it exists only wherever the person put it.
+///
+/// The call into `core/device` reads the person's identity key and appends to
+/// their key log, so it runs under the person's lock, from before it is made
+/// until it returns: an addition and a rotation, an unlock, a close, a
+/// recovery, a credential set, a hardware binding or a removal of the same
+/// person run one at a time, and the key log names one identity key when each
+/// returns. The lock is let go before the copy is handed to the person's
+/// nodes, so no node's answer delays anything of the person's.
 pub(crate) async fn add_recovery_phrase(
     runtime: &DeviceRuntime,
+    gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
 ) -> io::Result<UserResponse> {
-    match kotton_device::users::commands::add_recovery_phrase(
-        runtime.base_dir(),
-        runtime.secrets(),
-        &user_id,
-    )
-    .await
-    {
+    let held = gates.hold(&user_id).await;
+    let added = kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), &user_id).await;
+    drop(held);
+    match added {
         Ok(recovery_key) => {
             let copies_delivered_to = deliver_recovery_copy(runtime, db, &user_id).await;
             Ok(UserResponse::RecoveryPhraseAdded {
@@ -445,8 +451,8 @@ pub(crate) async fn recover(
 
 /// `RotateIdentity`. The call into `core/device` runs under the person's lock,
 /// from before it is made until it returns: a rotation and an unlock, a close,
-/// a recovery, a credential set, a hardware binding, a removal or another
-/// rotation of the same person run one at a time, so the sealed copy, the key
+/// a recovery, a credential set, a hardware binding, an added recovery phrase,
+/// a removal or another rotation of the same person run one at a time, so the sealed copy, the key
 /// log and what custody holds name one identity key when each returns. It arms
 /// nothing.
 pub(crate) async fn rotate_identity(

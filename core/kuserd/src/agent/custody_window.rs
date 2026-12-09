@@ -10,17 +10,19 @@
 //! same two steps `lock_as_a_restart_would` takes in the suite to model a
 //! restart: drop the roots, reload the store cold, install it.
 //!
-//! The window is armed by a credential and by nothing else: `UnlockWithPin`
-//! and `SetLockPolicy` re-arm it with [`window_secs`], and a read never does
-//! (expiry is absolute, not sliding).
+//! The window is armed by a credential and by nothing else: `UnlockWithPin`,
+//! `SetLockPolicy` and `Recover` re-arm it with [`window_secs`], and a read
+//! never does (expiry is absolute, not sliding).
 //!
 //! ## One person at a time
 //!
 //! Each person has a lock of their own, the daemon's ([`PersonGates`]). Every
 //! close of a person ([`close_expired`], [`lock_now`], [`answered_after_close`])
 //! and every door that opens them ([`open_person`]), seals for them, recovers,
-//! rotates or removes them takes that person's lock and holds it across what it
-//! restores, adopts, installs and arms. So a close and an unlock of one person
+//! rotates, adds a recovery phrase for or removes them takes that person's lock
+//! and holds it across what it restores, adopts, appends, installs and arms.
+//! Every such door refuses a name `validate_user_id` refuses before it takes a
+//! lock or reads a file, so one person has one name and one lock. So a close and an unlock of one person
 //! run one at a time, in the order they took the lock, and one person's unlock
 //! delays nobody else's close. The lock is taken before any lock of custody,
 //! and never while one is held; no task holds two people's locks at once.
@@ -139,6 +141,12 @@ impl PersonGates {
         }
     }
 
+    /// Whether a lock has been made for `user_id` and not gone with them.
+    #[cfg(test)]
+    pub(crate) fn has_lock_for(&self, user_id: &str) -> bool {
+        self.gates.lock().unwrap().contains_key(user_id)
+    }
+
     /// Where a case holds a call: compiled for tests only ([`holds`]).
     #[cfg(test)]
     pub(crate) async fn at(&self, point: &'static str, user_id: &str) {
@@ -178,6 +186,8 @@ pub struct Residence<'a> {
     pub gates: &'a PersonGates,
 }
 
+/// Start the sweep ([`sweep`]) on the daemon's clock: a tick every
+/// [`sweep_interval`], each carrying the time it was read.
 pub fn spawn(
     runtime: Arc<DeviceRuntime>,
     users: UserRegistry,
@@ -186,21 +196,87 @@ pub fn spawn(
     event_log_tasks: EventLogTasks,
     gates: PersonGates,
 ) {
+    let (tick, ticks) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(sweep_interval()).await;
-            close_expired(
-                &runtime,
-                &users,
-                &user_dbs,
-                &record_stores,
-                &event_log_tasks,
-                &gates,
-                now_secs(),
-            )
-            .await;
+            if tick.send(now_secs()).await.is_err() {
+                return;
+            }
         }
     });
+    let resident = Resident { runtime, users, user_dbs, record_stores, event_log_tasks, gates };
+    tokio::spawn(sweep(resident, ticks));
+}
+
+/// What a close changes beside custody, owned, for a task of its own.
+#[derive(Clone)]
+struct Resident {
+    runtime: Arc<DeviceRuntime>,
+    users: UserRegistry,
+    user_dbs: UserDbMap,
+    record_stores: RecordStores,
+    event_log_tasks: EventLogTasks,
+    gates: PersonGates,
+}
+
+impl Resident {
+    fn residence(&self) -> Residence<'_> {
+        Residence {
+            runtime: &self.runtime,
+            users: &self.users,
+            user_dbs: &self.user_dbs,
+            record_stores: &self.record_stores,
+            event_log_tasks: &self.event_log_tasks,
+            gates: &self.gates,
+        }
+    }
+}
+
+/// **The sweep.** At each tick, a time from the clock, custody is asked who is
+/// ending by it, and a close of each is started in a task of its own
+/// ([`close_person`]). The sweep goes on to the next tick without waiting for
+/// any close it started, so a close that waits on its person's lock — behind an
+/// unlock, a recovery or a rotation of that person — delays nobody else's close,
+/// in this tick or a later one.
+///
+/// A person is given at most one waiting close: one the sweep named while an
+/// earlier close of theirs has not returned is not given a second, and that
+/// earlier close, once it has their lock, takes whatever end they have by then.
+async fn sweep(resident: Resident, mut ticks: tokio::sync::mpsc::Receiver<i64>) {
+    let closing: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
+    while let Some(now) = ticks.recv().await {
+        drop(start_closes(&resident, &closing, now));
+    }
+}
+
+/// One tick of the sweep: a close started for each person ending by `now` who
+/// has none waiting. Returns the closes started; the sweep does not wait on
+/// them.
+fn start_closes(
+    resident: &Resident,
+    closing: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    now: i64,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut started = Vec::new();
+    for user_id in resident.runtime.custody().ending(now) {
+        if !closing.lock().unwrap().insert(user_id.clone()) {
+            continue;
+        }
+        let (resident, closing) = (resident.clone(), Arc::clone(closing));
+        started.push(tokio::spawn(async move {
+            /// Takes the person off the set when their close returns or unwinds.
+            struct Closed(Arc<std::sync::Mutex<std::collections::HashSet<String>>>, String);
+            impl Drop for Closed {
+                fn drop(&mut self) {
+                    self.0.lock().unwrap().remove(&self.1);
+                }
+            }
+            let _closed = Closed(closing, user_id.clone());
+            close_person(resident.residence(), &user_id, End::Due(now)).await;
+        }));
+    }
+    started
 }
 
 /// One pass: custody is asked who is ending by `now` — every identity whose
@@ -215,6 +291,10 @@ pub fn spawn(
 /// run side by side, each in a task of its own holding one person's lock, and
 /// the pass returns when each has: one person's close waits on nobody else's
 /// unlock.
+///
+/// For a caller that wants the pass's answer
+/// (`DeviceDaemon::close_expired_custody`). The daemon's own timer does not
+/// wait on a pass: its [`sweep`] starts each tick's closes and goes on.
 ///
 /// The rebuild is what makes the close real. Without it the roots are gone
 /// and every read still succeeds, because the store derived what it needed
@@ -231,26 +311,19 @@ pub async fn close_expired(
     let ending = runtime.custody().ending(now);
     #[cfg(test)]
     gates.at(holds::PASS_ASKED, "").await;
+    let resident = Resident {
+        runtime: Arc::clone(runtime),
+        users: users.clone(),
+        user_dbs: Arc::clone(user_dbs),
+        record_stores: record_stores.clone(),
+        event_log_tasks: Arc::clone(event_log_tasks),
+        gates: gates.clone(),
+    };
     let mut closes = tokio::task::JoinSet::new();
     for user_id in ending {
-        let (runtime, users, user_dbs, record_stores, event_log_tasks, gates) = (
-            Arc::clone(runtime),
-            users.clone(),
-            Arc::clone(user_dbs),
-            record_stores.clone(),
-            Arc::clone(event_log_tasks),
-            gates.clone(),
-        );
+        let resident = resident.clone();
         closes.spawn(async move {
-            let residence = Residence {
-                runtime: &runtime,
-                users: &users,
-                user_dbs: &user_dbs,
-                record_stores: &record_stores,
-                event_log_tasks: &event_log_tasks,
-                gates: &gates,
-            };
-            close_person(residence, &user_id, End::Due(now)).await.then_some(user_id)
+            close_person(resident.residence(), &user_id, End::Due(now)).await.then_some(user_id)
         });
     }
     let mut closed = Vec::new();
@@ -546,9 +619,12 @@ async fn rekey_resident_store(
 
 /// Replace the resident store with one loaded as a cold daemon would load
 /// it — no key — and install it. Called only by a close, under the person's
-/// lock and after their roots are gone, so the reload resolves nothing.
+/// lock and after their roots are gone. What is installed is read, not
+/// assumed: only a store that holds no key (`sealing_keys()` is `None`) is
+/// installed, whatever the reload resolved.
 ///
-/// Where the reload fails, the store found is taken out of the registry and
+/// Where the reload fails, or comes back holding a key, the store found is
+/// taken out of the registry and
 /// the person's entry beside their lock says a close dropped it: when this
 /// returns the daemon holds no keyed store for the person either way, a request
 /// for them is answered as for a person who is not loaded, and their next
@@ -562,11 +638,19 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
     #[cfg(test)]
     held.at(holds::CLOSE_RELOAD).await;
     match runtime.reload_user_runtime(user_id).await {
-        Ok(cold) => {
+        Ok(cold) if cold.sealing_keys().is_none() => {
             users.insert(user_id.to_string(), cold);
             tracing::info!(
                 user_id,
                 "this identity's vault is locked until its passphrase opens it again"
+            );
+        }
+        Ok(_) => {
+            users.remove(user_id);
+            held.person.dropped = true;
+            tracing::warn!(
+                user_id,
+                "custody closed but the reloaded store holds a key; it is dropped rather than installed"
             );
         }
         Err(e) => {
@@ -1327,6 +1411,12 @@ mod tests {
             assert!(ctx.users.get("alice").is_none(), "no store is resident for her, keyed or not");
             assert!(!log_runs(ctx, "alice"), "her event log is stopped");
             assert!(ctx.user_dbs.read().unwrap().get("alice").is_none(), "agent.db is forgotten");
+            assert!(
+                ctx.record_stores
+                    .get_or_open(ctx.runtime.base_dir(), "alice", ctx.runtime.secrets())
+                    .is_err(),
+                "the record store is forgotten, and does not open again with no key"
+            );
         }
 
         /// **A close whose reload fails leaves no keyed store.** Alice is open;
@@ -1353,6 +1443,43 @@ mod tests {
             assert!(lock_now(ctx.residence(), "alice").await, "the lock on request closes her");
             dropped(&ctx);
             unloadable.put_back();
+
+            unlocked_ok(&send(&ctx, &conn(), unlock_request("alice")).await);
+            open(&ctx, "alice");
+        }
+
+        /// **A close installs only a store with no key.** Alice's close is held
+        /// before its reload, and custody is made to hold her roots again
+        /// there, so the reload comes back holding a key: the close installs
+        /// nothing, the registry holds no store for her, and her next unlock
+        /// loads her store again, keyed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_close_installs_only_a_store_with_no_key() {
+            let temp = tempfile::tempdir().unwrap();
+            let daemon = alice_open(temp.path()).await;
+            let ctx = daemon.agent_context();
+            let roots: Vec<(String, String)> = super::repair::roots("alice")
+                .into_iter()
+                .map(|label| {
+                    let root = ctx.runtime.custody().held(&label).expect("custody holds her roots").0;
+                    (label, root)
+                })
+                .collect();
+
+            let reload = ctx.gates.holds.hold(holds::CLOSE_RELOAD, "alice");
+            let mut lock = spawn_lock(&ctx, "alice");
+            reached(&reload, &mut lock).await;
+            for (label, root) in &roots {
+                ctx.runtime.secrets().set_secret(label, root).unwrap();
+                ctx.runtime.custody().adopt_root(label).unwrap();
+            }
+            assert!(ctx.runtime.custody().is_unlocked_for("alice"), "precondition: custody holds her roots again");
+
+            reload.release();
+            assert!(lock.await.unwrap(), "the lock closed her");
+            assert!(ctx.users.get("alice").is_none(), "a store that came back keyed is not installed");
+            assert!(ctx.runtime.custody().lock_identity("alice"), "custody lets go of the roots the case gave it");
+            dropped(&ctx);
 
             unlocked_ok(&send(&ctx, &conn(), unlock_request("alice")).await);
             open(&ctx, "alice");
@@ -1489,6 +1616,59 @@ mod tests {
             restore.release();
             unlocked_ok(&alices.await.unwrap());
             assert_eq!(sweep.await.unwrap(), vec!["bob".to_string()], "the pass names bob, and not alice, who reopened");
+            open(&ctx, "alice");
+            closed(&ctx, "bob");
+        }
+
+        /// **The sweep closes one person while another's close waits.** A read
+        /// meets alice's end, and her unlock is held inside its restore, holding
+        /// her lock. The sweep's tick names her, and her close waits on her
+        /// lock. Bob's window ends; at the next tick the sweep closes bob while
+        /// alice's close still waits, and gives alice no second close. Released,
+        /// alice is open and bob is closed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_sweep_closes_one_person_while_anothers_close_waits() {
+            let temp = tempfile::tempdir().unwrap();
+            let daemon = alice_and_bob_open(temp.path()).await;
+            let ctx = daemon.agent_context();
+            past_her_deadline_and_read(&ctx);
+            let restore = ctx.gates.holds.hold(holds::RESTORE, "alice");
+            let mut alices = spawn_unlock(&ctx, "alice");
+            reached(&restore, &mut alices).await;
+
+            let (tick, ticks) = tokio::sync::mpsc::channel(1);
+            let resident = Resident {
+                runtime: Arc::clone(&ctx.runtime),
+                users: ctx.users.clone(),
+                user_dbs: Arc::clone(&ctx.user_dbs),
+                record_stores: ctx.record_stores.clone(),
+                event_log_tasks: Arc::clone(&ctx.event_log_tasks),
+                gates: ctx.gates.clone(),
+            };
+            let sweeping = tokio::spawn(sweep(resident, ticks));
+            let alices_close = waits(&ctx, "alice") + 1;
+            tick.send(now_secs()).await.unwrap();
+            ctx.gates.holds.waited_on("alice", alices_close).await;
+
+            let now = now_secs();
+            assert!(ctx.runtime.custody().set_open_until("bob", now - 1));
+            tick.send(now).await.unwrap();
+            let bob_closed = async {
+                while keyed(&ctx, "bob") || log_runs(&ctx, "bob") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            assert!(
+                tokio::time::timeout(Duration::from_secs(30), bob_closed).await.is_ok(),
+                "the sweep closes bob while alice's close waits on her lock"
+            );
+            assert_eq!(waits(&ctx, "alice"), alices_close, "alice is given no second close");
+            assert!(!alices.is_finished(), "alice's unlock is still held");
+
+            restore.release();
+            unlocked_ok(&alices.await.unwrap());
+            drop(tick);
+            sweeping.await.unwrap();
             open(&ctx, "alice");
             closed(&ctx, "bob");
         }
@@ -1651,24 +1831,25 @@ mod tests {
             }
         }
 
-        /// **A rotation and its person's other doors run one at a time.** Alice
-        /// is open with a sealed copy. Her rotation is held after it stages its
-        /// sealed copy and appends to her key log, before it settles the copy —
-        /// at the platform store's delete it passes through after the append. A
-        /// lock on request, an unlock and a credential set for alice do not
-        /// return while it is held. Released, each returns, in the order each
-        /// took her lock: the sealed copy opens to the key the key log installs,
-        /// and custody holds that key.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_rotation_and_its_persons_other_doors_run_one_at_a_time() {
-            let temp = tempfile::tempdir().unwrap();
+        /// Alice open with a sealed copy and a recovery phrase, and her rotation
+        /// held after it stages its sealed copy and appends to her key log,
+        /// before it settles the copy — at the platform store's delete it
+        /// passes through after the append.
+        struct HeldRotation {
+            daemon: DeviceDaemon,
+            alices: Conn,
+            rotation: JoinHandle<UserResponse>,
+            release: std::sync::mpsc::Sender<()>,
+        }
+
+        async fn a_held_rotation(base: &Path) -> HeldRotation {
             let (release, released) = std::sync::mpsc::channel();
             let platform = Arc::new(HoldsADelete {
                 reached: Some(tokio::sync::watch::channel(false).0),
                 release: std::sync::Mutex::new(Some(released)),
                 ..Default::default()
             });
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), platform.clone()).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(base, platform.clone()).await;
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -1692,6 +1873,41 @@ mod tests {
                 held = reached.wait_for(|r| *r) => { held.unwrap(); }
                 returned = &mut rotation => panic!("the rotation returned before it was held: {returned:?}"),
             }
+            HeldRotation { daemon, alices, rotation, release }
+        }
+
+        /// The sealed copy opens under `credential` to the key the key log,
+        /// replayed, installs, and custody holds that key: the three name one
+        /// identity key.
+        fn one_identity_key(ctx: &AgentContext, credential: &str) {
+            let sealed = kotton_identity::provisioning::open_vault_under(ctx.runtime.as_ref(), "alice", credential)
+                .expect("the sealed copy opens under the credential set last");
+            assert!(
+                kotton_identity::provisioning::key_log_installs(ctx.runtime.base_dir(), "alice", &sealed.identity_key)
+                    .expect("the key log replays"),
+                "the sealed copy holds the key the key log installs"
+            );
+            let label = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
+            assert_eq!(
+                ctx.runtime.custody().held(&label).map(|(root, _)| root),
+                Some(hex::encode(sealed.identity_key)),
+                "custody holds that key"
+            );
+        }
+
+        /// **A rotation and its person's other doors run one at a time.** Alice
+        /// is open with a sealed copy. Her rotation is held after it stages its
+        /// sealed copy and appends to her key log, before it settles the copy —
+        /// at the platform store's delete it passes through after the append. A
+        /// lock on request, an unlock and a credential set for alice do not
+        /// return while it is held. Released, each returns, in the order each
+        /// took her lock: the sealed copy opens to the key the key log installs,
+        /// and custody holds that key.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_rotation_and_its_persons_other_doors_run_one_at_a_time() {
+            let temp = tempfile::tempdir().unwrap();
+            let HeldRotation { daemon, alices, rotation, release } = a_held_rotation(temp.path()).await;
+            let ctx = daemon.agent_context();
 
             let lock = waits_and_has_not_returned(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await;
             let unlock = waits_and_has_not_returned(&ctx, "alice", "the unlock", || spawn_unlock(&ctx, "alice")).await;
@@ -1715,19 +1931,34 @@ mod tests {
             let set = credential.await.unwrap();
             assert!(matches!(set, UserResponse::LockPolicySet), "the credential is set: {set:?}");
 
-            let sealed = kotton_identity::provisioning::open_vault_under(ctx.runtime.as_ref(), "alice", NEW_PASSPHRASE)
-                .expect("the sealed copy opens under the credential set last");
-            assert!(
-                kotton_identity::provisioning::key_log_installs(ctx.runtime.base_dir(), "alice", &sealed.identity_key)
-                    .unwrap(),
-                "the sealed copy holds the key the key log installs"
-            );
-            let label = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
-            assert_eq!(
-                ctx.runtime.custody().held(&label).map(|(root, _)| root),
-                Some(hex::encode(sealed.identity_key)),
-                "custody holds that key"
-            );
+            one_identity_key(&ctx, NEW_PASSPHRASE);
+            open(&ctx, "alice");
+        }
+
+        /// **An added recovery phrase and a rotation run one at a time.** Alice's
+        /// rotation is held after it appends to her key log, before it settles
+        /// her sealed copy. A recovery phrase added for alice does not return
+        /// while it is held. Released, both return: the key log replays, and the
+        /// sealed copy, the key log and custody name one identity key.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_added_recovery_phrase_and_a_rotation_run_one_at_a_time() {
+            let temp = tempfile::tempdir().unwrap();
+            let HeldRotation { daemon, alices, rotation, release } = a_held_rotation(temp.path()).await;
+            let ctx = daemon.agent_context();
+
+            let added = waits_and_has_not_returned(&ctx, "alice", "the added recovery phrase", || {
+                spawn_send(&ctx, &alices, UserRequest::AddRecoveryPhrase { user_id: "alice".into() })
+            })
+            .await;
+            assert!(!rotation.is_finished(), "the rotation is held");
+
+            release.send(()).unwrap();
+            let rotated = rotation.await.unwrap();
+            assert!(matches!(rotated, UserResponse::IdentityRotated { .. }), "the rotation lands: {rotated:?}");
+            let added = added.await.unwrap();
+            assert!(matches!(added, UserResponse::RecoveryPhraseAdded { .. }), "the phrase is added: {added:?}");
+
+            one_identity_key(&ctx, PASSPHRASE);
             open(&ctx, "alice");
         }
 

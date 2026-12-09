@@ -831,6 +831,16 @@ fn request_entry(
     entry
 }
 
+/// The refusal a door that takes a person's lock gives a name
+/// `validate_user_id` refuses, before it takes the lock or reads a file: a
+/// person's lock and files are found by their name, so one person has one name
+/// and one lock wherever the daemon runs. `None` for a name it accepts.
+fn not_a_user_id(user_id: &str) -> Option<UserResponse> {
+    crate::device_users::validate_user_id(user_id)
+        .err()
+        .map(|e| UserResponse::Error { message: e.to_string() })
+}
+
 /// The verb's answer, once [`request_entry`] has passed it.
 ///
 /// `session_user` is what the gate handed on: `Some` for every verb that
@@ -919,9 +929,15 @@ async fn answer_request(
             .await
         }
         UserRequest::AddRecoveryPhrase { user_id } => {
-            handlers::user::add_recovery_phrase(runtime, db, user_id).await
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
+            handlers::user::add_recovery_phrase(runtime, gates, db, user_id).await
         }
         UserRequest::LogoutUser { user_id } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // Ordering matters on Windows, where an open file blocks the
             // directory delete logout ends with. Every holder of a handle to
             // users/{id}/ has to let go, innermost first:
@@ -992,6 +1008,9 @@ async fn answer_request(
             recovery_key,
             credential,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             handlers::user::rotate_identity(
                 runtime,
                 gates,
@@ -1007,6 +1026,9 @@ async fn answer_request(
             passphrase,
             vault_line,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             let resp =
                 handlers::user::recover(
                     runtime,
@@ -2473,6 +2495,9 @@ async fn answer_request(
             auto_lock_minutes,
             pin,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // Any credential-bearing mode seals the vault, not just `Pin`. When
             // `Passphrase` was added this read `matches!(mode, Pin)`, which
             // would have set a passphrase that authenticated correctly while
@@ -2585,6 +2610,9 @@ async fn answer_request(
             })
         }
         UserRequest::GetUnlockState { user_id } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // The session half is *this connection's*: a token names one user,
             // so "a live session for `user_id`" is "this connection's live
             // session is theirs". Read through `live_session` so an expired
@@ -2631,6 +2659,9 @@ async fn answer_request(
             })
         }
         UserRequest::LockCustody { user_id } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             custody_window::lock_now(ctx.residence(), &user_id).await;
             Ok(UserResponse::CustodyLocked)
         }
@@ -2667,6 +2698,9 @@ async fn answer_request(
             user_id,
             credential,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // The binding seals the person's roots under the bound key and
             // adopts them: under the person's lock, as every seal is.
             let _held = gates.hold(&user_id).await;
@@ -2680,6 +2714,9 @@ async fn answer_request(
             }
         }
         UserRequest::UnlockWithPin { user_id, pin, repair } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // Clear any stale session on this connection first, but carry its
             // trust-origin across the unlock — the transport is the same
             // connection. Default Local if there was no prior session (PIN unlock is
@@ -3600,3 +3637,7 @@ mod write_wake_tests;
 #[cfg(test)]
 #[path = "principal_choice_tests.rs"]
 mod principal_choice_tests;
+
+#[cfg(test)]
+#[path = "person_name_tests.rs"]
+mod person_name_tests;
