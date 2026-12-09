@@ -2,9 +2,10 @@
 //! The people who stand on this device, and the source a dialer asks for a person's key.
 //!
 //! The daemons name people, not keys: [`DeviceRuntime::person_stands`],
-//! [`DeviceRuntime::person_leaves`] and [`DeviceRuntime::person_window_moved`] read a person's
-//! device key through `core/identity` and hand it to `core/peer`, and the node's own standing
-//! is given its handler by [`DeviceRuntime::stand_node`].
+//! [`DeviceRuntime::person_registers`], [`DeviceRuntime::person_leaves`] and
+//! [`DeviceRuntime::person_window_moved`] read a person's device key through `core/identity` and
+//! hand it to `core/peer`; a person's registered standing is given its handler by
+//! [`DeviceRuntime::person_served`], and the node's own by [`DeviceRuntime::stand_node`].
 //!
 //! `core/peer` is handed a source of device keys ([`kotton_peer::DeviceKeys`]) and asks it at
 //! each dial for the person a connect names; it keeps no key between dials. The source here
@@ -12,29 +13,29 @@
 //! sees changes while no person stands. That answer is the one place the device key type is
 //! built from the machine's key.
 //!
-//! **Two reads of one person's key are applied in the order they were made, and no person's
-//! read waits on another's.** `person_stands`, `person_window_moved` and `person_leaves` each
-//! hold the person's own lock of the runtime's (`standing_reads`, one for each person, made at
-//! their first call and kept) from before the read to after the change of the table it makes,
-//! so no other of the three falls between a read and its change for that person; in `core/peer`
-//! the comparison of the key read with the standing's and the change it decides are one hold of
-//! the table's write lock ([`kotton_peer::reachability::Reachability::person_read_again`]).
-//! The map of locks is held only to find or make a person's entry, and is let go before that
-//! entry is taken. The locks cannot deadlock: a call holds one person's lock and takes no
-//! other's; what is done under it reads custody and changes the table, and never adopts, writes
-//! or seals a key; the host's call (`device_key_moved`), which takes it, arrives at the end of
-//! an adoption, made by a caller that does not hold it; and nothing that holds the table's lock
-//! takes it.
+//! **Two reads of one person's key are applied in the order they were made, and no person's read
+//! waits on another's.** `person_stands`, `person_registers`, `person_window_moved` and
+//! `person_leaves` each hold the person's own lock of the runtime's (`standing_reads`, one for each
+//! person, made at their first call and kept) from before the read to after the change of the table
+//! it makes, so no other of the four falls between a read and its change for that person; in
+//! `core/peer` the comparison of the key read with the standing's and the change it decides are one
+//! hold of the table's write lock ([`kotton_peer::reachability::Reachability::person_read_again`]).
+//! The map of locks is held only to find or make a person's entry, and is let go before that entry
+//! is taken. The locks cannot deadlock: a call holds one person's lock and takes no other's; what
+//! is done under it reads custody and changes the table, and never adopts, writes or seals a key;
+//! the host's call (`device_key_moved`), which takes it, arrives at the end of an adoption, made by
+//! a caller that does not hold it; and nothing that holds the table's lock takes it.
 
 use crate::runtime::DeviceRuntime;
 use kotton_device_key::{DeviceKey, Ends, Held};
 use kotton_peer::PeerHandler;
 
 impl DeviceRuntime {
-    /// Stand `user_id` on this device's doors, served by `handler`: their key is read through
-    /// `core/identity` ([`kotton_identity::provisioning::read_device_key`]), handed to
-    /// `core/peer` with the time the read gave, and served. Where they stand already, their
-    /// standing is replaced.
+    /// Stand `user_id` on this device's doors, served by `handler`: their standing is
+    /// registered ([`Self::person_registers`]) and served ([`Self::person_served`]), both under
+    /// their lock. Where they stand already under the key read, their standing keeps its place
+    /// and takes the time read, and is given `handler` under a new identity; under another key
+    /// it is replaced.
     ///
     /// `false` where no key is read for them or its time has passed, and an error where the
     /// read fails or another standing answers under the same Montgomery form, or the key read
@@ -43,7 +44,41 @@ impl DeviceRuntime {
     pub fn person_stands(&self, user_id: &str, handler: PeerHandler) -> anyhow::Result<bool> {
         let lock = self.reads_of(user_id);
         let _one_step = one_step(&lock);
-        let stood = match self.read_under_lock(user_id) {
+        match self.register(user_id) {
+            Ok(true) => Ok(self.reachability.serve_person(user_id, handler)),
+            refused => refused,
+        }
+    }
+
+    /// Read `user_id`'s key through `core/identity`
+    /// ([`kotton_identity::provisioning::read_device_key`]) and register their standing under it
+    /// with the time the read gave, as one step under their lock. A standing registered is in no
+    /// door and holds no reservation until it is served ([`Self::person_served`]), so a caller can
+    /// fill its set and admission between the two.
+    /// Where they stand already under the key read, their standing is kept: its identity, its
+    /// handler, its connections and its reservations, and it takes the time read. Under another
+    /// key it is replaced.
+    ///
+    /// Answers whether a key was read and registered: `false` where no key is read for them or
+    /// its time has passed, and an error where the read fails or another standing answers under
+    /// the same Montgomery form, or the key read has a time and the listener's timer cannot run;
+    /// in each of these the person stands on nothing when it returns.
+    pub fn person_registers(&self, user_id: &str) -> anyhow::Result<bool> {
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
+        self.register(user_id)
+    }
+
+    /// Give `user_id`'s registered standing the handler that serves a connection admitted under
+    /// it, under a new identity: from then on it is in the kept door and holds its reservations.
+    /// `false` where they do not stand.
+    pub fn person_served(&self, user_id: &str, handler: PeerHandler) -> bool {
+        self.reachability.serve_person(user_id, handler)
+    }
+
+    /// [`Self::person_registers`]'s work, `user_id`'s lock held.
+    fn register(&self, user_id: &str) -> anyhow::Result<bool> {
+        let registered = match self.read_under_lock(user_id) {
             Ok(Some(held)) => self
                 .reachability
                 .stand_person(user_id, held)
@@ -51,13 +86,10 @@ impl DeviceRuntime {
             Ok(None) => Ok(false),
             Err(e) => Err(e),
         };
-        match stood {
-            Ok(true) => Ok(self.reachability.serve_person(user_id, handler)),
-            refused => {
-                self.reachability.withdraw_person(user_id);
-                refused
-            }
+        if !matches!(registered, Ok(true)) {
+            self.reachability.withdraw_person(user_id);
         }
+        registered
     }
 
     /// Let `user_id`'s standing go: their doors, reservations and introduced listeners end, and
@@ -470,6 +502,93 @@ mod tests {
         assert_eq!(came_while_held, vec!["alice".to_string()], "a second read of alice came to the point while the first was held");
         assert_eq!(came(), vec!["alice".to_string(), "alice".to_string()], "the second read came after the first");
         assert!(rt.person_standing("alice").is_some(), "alice stands, read twice");
+    }
+
+    /// Poll `read` until it answers, for up to five seconds.
+    async fn until<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..500 {
+            if let Some(t) = read() {
+                return t;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}: not within five seconds");
+    }
+
+    /// **A registered standing is in no door until served.** At a runtime that stands at a relay,
+    /// avery's key is read and their standing registered, and a key put in their set: the kept
+    /// door holds no key of theirs, and no reservation is wanted for them, read at a reconcile
+    /// woken after the set was filled. Once they are served, the kept door holds their key and
+    /// their reservations are wanted.
+    #[tokio::test]
+    async fn a_registered_standing_is_in_no_door_until_served() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::RuntimeConfig::default();
+        config.nat.relay_url = "ws://127.0.0.1:9".into();
+        let rt = std::sync::Arc::new(
+            DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, std::sync::Arc::new(kotton_secret::MemorySecrets::new()))
+                .await
+                .unwrap(),
+        );
+        let peer = kotton_crypto::ed25519::VerifyingKey::from_bytes(&ed25519_dalek::SigningKey::from_bytes(&[70; 32]).verifying_key().to_bytes()).unwrap();
+        rt.node_set().write().unwrap().insert(peer);
+        rt.stand_node(answering("the node's"));
+        rt.start_relay_reservations();
+        let wanted = || rt.reachability.relay_readout().reservations_wanted;
+        let one = until("the node's reservations are wanted", || (wanted() > 0).then(wanted)).await;
+
+        kotton_identity::provisioning::store_device_key(&*rt, "avery", &kotton_identity::provisioning::make_device_key()).unwrap();
+        assert!(rt.person_registers("avery").unwrap(), "a key was read and registered");
+        rt.reachability.set_of_person("avery").unwrap().write().unwrap().insert(peer);
+        let public = rt.person_standing("avery").unwrap().public;
+        let door_keys = || (rt.reachability.doors())().keys();
+        assert!(!door_keys().contains(&public), "registered: the kept door holds avery's key");
+        // A second served standing, beside, wakes a reconcile that reads avery's filled set.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        rt.reachability.stand_node(other.clone()).unwrap();
+        rt.reachability.set_of(&other.verifying_key().to_bytes()).unwrap().write().unwrap().insert(peer);
+        assert!(rt.reachability.serve_standing(&other.verifying_key().to_bytes(), answering("another")));
+        let two = until("the second standing's reservations are wanted", || (wanted() > one).then(wanted)).await;
+        assert_eq!(two, 2 * one, "registered: a reservation is wanted for avery");
+
+        assert!(rt.person_served("avery", answering("avery's")));
+        assert!(door_keys().contains(&public), "served: the kept door holds avery's key");
+        let three = until("avery's reservations are wanted", || (wanted() > two).then(wanted)).await;
+        assert_eq!(three, 3 * one, "served: avery's reservations");
+    }
+
+    /// **Registering a person who stands under the same key keeps their standing.** Alice
+    /// stands, served, with a time; her window is moved and she is registered again under the
+    /// key she stands under: the identity is the same, a connection admitted before (named by
+    /// her key and that identity) is still given its handler, and the time is the one read. Bob
+    /// stands with no sealed copy; he is given another key and registered again: the identity
+    /// is another, and a connection admitted before is given no handler.
+    #[tokio::test]
+    async fn registering_a_person_who_stands_under_the_same_key_keeps_their_standing() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(rt.person_stands_under_a_new_key("alice", Some(PASSPHRASE), answering("alice's")).await.unwrap());
+        let before = rt.person_standing("alice").unwrap();
+        let until = before.until().expect("a time") - 600;
+        assert!(rt.custody().set_open_until("alice", until));
+
+        assert!(rt.person_registers("alice").unwrap());
+        let after = rt.person_standing("alice").unwrap();
+        assert_eq!(after.id, before.id, "the standing is the one it was");
+        assert_eq!(after.public, before.public);
+        assert_eq!(after.until(), Some(until), "the time read");
+        assert!(rt.reachability.handler_for(&before.public, Some(before.id)).is_some(), "a connection admitted before is given its handler");
+        assert_eq!(served_by(&rt, "alice").await, Some(serde_json::to_vec("alice's").unwrap()));
+
+        assert!(rt.person_stands_under_a_new_key("bob", None, answering("bob's")).await.unwrap());
+        let before = rt.person_standing("bob").unwrap();
+        kotton_identity::provisioning::store_device_key(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        assert!(rt.person_registers("bob").unwrap());
+        let after = rt.person_standing("bob").unwrap();
+        assert_ne!(after.public, before.public, "the other key");
+        assert_ne!(after.id, before.id, "under another key the identity is another");
+        assert!(rt.reachability.handler_for(&before.public, Some(before.id)).is_none(), "a connection admitted before is given no handler");
     }
 
     /// **The source answers the machine's key for any person named, with no sealed copy.**

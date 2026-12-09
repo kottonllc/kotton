@@ -707,8 +707,11 @@ impl Reachability {
     /// doors answer under its Montgomery form, as a node's do under its own key. The key is the
     /// standing's one copy; what is made from the standing shares it.
     ///
-    /// Where `person` stands already, their standing is replaced in one change of the table:
-    /// the later standing takes the earlier one's place in the order, its live set, its
+    /// Where `person` stands already under the key `held` carries, their standing is kept: its
+    /// identity, its handler, its connections and its reservations, and it takes the time `held`
+    /// carries, as [`person_read_again`](Self::person_read_again) moves it; no door is built
+    /// again. Where they stand under another key, their standing is replaced in one change of the
+    /// table: the later standing takes the earlier one's place in the order, its live set, its
     /// admission and its handler, under an identity of its own; the kept door is built once, so
     /// no read of it holds both or neither; the earlier standing's reservations end at the
     /// reconcile the change wakes, and the later one's are made. Where `person` does not stand,
@@ -731,6 +734,15 @@ impl Reachability {
         let id = self.fresh_id();
         let mut table = self.standings.table.write().unwrap();
         let at = table.standings.iter().position(|s| s.holds.person() == Some(person));
+        if let Some(at) = at.filter(|&at| table.standings[at].public() == key.public_bytes()) {
+            if let Holds::Person { ends: kept, .. } = &mut table.standings[at].holds {
+                *kept = ends;
+            }
+            table.reckon();
+            drop(table);
+            self.standings.moved_only();
+            return Ok(true);
+        }
         put_person(&mut table, at, id, person, key, ends)?;
         table.rebuild();
         drop(table);
