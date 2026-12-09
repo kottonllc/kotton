@@ -313,8 +313,7 @@ impl DeviceRuntime {
 
         // Load (or create + persist) the device's operational signing key. This
         // is the stable, device-level identity that authenticates operational
-        // peer connections — stable across restarts, unlike a per-process
-        // ephemeral key.
+        // peer connections, kept across restarts.
         let machine_key = load_or_create_machine_key(secrets.as_ref())?;
 
         // Seed reachability from the boot config before `config` is moved. A
@@ -479,7 +478,7 @@ impl DeviceRuntime {
     // readers would have to live in this crate. Naming them here is what lets those readers sit
     // outside it — and it narrows what they can reach: a caller asks for the
     // mount locks, not for the machine.
-    /// The device's operational Ed25519 signing key.
+    /// The machine's operational Ed25519 signing key.
     pub fn machine_key(&self) -> &ed25519_dalek::SigningKey {
         &self.machine_key
     }
@@ -586,7 +585,7 @@ impl DeviceRuntime {
         self.shelves.as_ref()
     }
 
-    /// Bytes of the device's ephemeral Ed25519 verifying key.
+    /// Bytes of the machine's Ed25519 verifying key.
     ///
     /// This is the public key the remote peer must store in `PairedNode.public_key`
     /// so that it admits this device at the handshake.

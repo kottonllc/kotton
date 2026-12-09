@@ -239,10 +239,10 @@ mod tests {
         let admitted = kotton_crypto::ed25519::VerifyingKey::from_bytes(&dialer.verifying_key().to_bytes()).unwrap();
         rt.stand_node(tagged("node"));
         rt.node_set().write().unwrap().insert(admitted);
+        let node = rt.reachability.standing_keys()[0];
         assert!(rt.person_stands_under_a_new_key("avery", None, tagged("avery")).await.unwrap());
         rt.reachability.set_of_person("avery").unwrap().write().unwrap().insert(admitted);
         let person = rt.person_standing("avery").unwrap().public;
-        let node = rt.machine_key().verifying_key().to_bytes();
 
         let listener = Arc::new(rt.reachability.bind_peer_listener(0).await.unwrap());
         let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());

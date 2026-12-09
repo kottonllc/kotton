@@ -234,11 +234,11 @@ async fn an_operator_adds_and_removes_a_person_through_the_occupant_host_under_t
     assert_eq!(remove.subject, ana_did);
     // Neither act, nor any other, was taken under the machine keychain's shared
     // operator key: nothing here ever minted it.
-    let machine_key = env
+    let operator_key = env
         .secrets
         .get_secret(&kotton_common::crypto::kdf_labels::device_operator_key())
         .unwrap();
-    assert!(machine_key.is_none(), "the shared machine key was minted");
+    assert!(operator_key.is_none(), "the shared machine key was minted");
     drop(env);
 }
 

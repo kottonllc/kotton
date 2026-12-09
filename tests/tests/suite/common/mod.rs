@@ -28,6 +28,7 @@ pub mod bins;
 pub mod s3;
 pub mod relay;
 pub mod cli;
+pub mod tapping_relay;
 
 /// Where a test daemon's socket goes.
 ///

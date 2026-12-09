@@ -199,7 +199,8 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let rt = runtime(&temp).await;
-        let node = Whom::Node(rt.machine_key().verifying_key().to_bytes());
+        let node = rt.introducer().whom().clone();
+        assert!(matches!(node, Whom::Node(_)), "the node's introducer");
         for person in ["alice", "carol"] {
             assert!(Arc::ptr_eq(&rt.set_for(person).unwrap(), &rt.node_set()), "{person}: the node's set");
             rt.admission_for(person).unwrap().tips.write().unwrap().insert(person.into(), kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[3; 32]), &[]));
