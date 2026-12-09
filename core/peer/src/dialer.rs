@@ -98,9 +98,10 @@ enum Proves {
     /// One key in hand, for every dial: the operator's credential, and `operator`, the person
     /// whose store keeps it, whose relay keys as that relay's operator its dials present.
     KeyInHand { key: Box<ed25519_dalek::SigningKey>, operator: String },
-    /// One key in hand, for `person`'s dials alone: the device key of `person`, whose relay keys
-    /// its dials present, as a dial for that person does.
-    PersonKeyInHand { key: Box<ed25519_dalek::SigningKey>, person: String },
+    /// One key in hand, for `person`'s dials alone: the device key of `person`, shared with its
+    /// holder, whose relay keys its dials present, as a dial for that person does. Every clone of
+    /// the dialer holds the one copy, and none holds bytes of its own.
+    PersonKeyInHand { key: Arc<kotton_device_key::DeviceKey>, person: String },
 }
 
 impl Dialer {
@@ -131,17 +132,18 @@ impl Dialer {
         Self::proving(Proves::KeyInHand { key: Box::new(key), operator: operator.to_string() }, reachability, events)
     }
 
-    /// A dialer with `person`'s device key in hand, which every dial proves and which asks no
-    /// source. It dials for `person` alone: a dial for anyone else is refused before any address
-    /// is dialled. Where a relay carries its dial, it presents what a dial for `person` presents
-    /// ([`Self::for_people`]), never what an operator's dial does.
+    /// A dialer with `person`'s device key in hand, shared with its holder, which every dial
+    /// proves and which asks no source. It dials for `person` alone: a dial for anyone else is
+    /// refused before any address is dialled. Where a relay carries its dial, it presents what a
+    /// dial for `person` presents ([`Self::for_people`]), never what an operator's dial does. It
+    /// is bound by no time: it proves the key until its holder lets it go.
     pub fn for_person_with_key_in_hand(
-        key: ed25519_dalek::SigningKey,
+        key: Arc<kotton_device_key::DeviceKey>,
         person: &str,
         reachability: Arc<crate::Reachability>,
         events: Arc<kotton_diag::EventBus>,
     ) -> Self {
-        Self::proving(Proves::PersonKeyInHand { key: Box::new(key), person: person.to_string() }, reachability, events)
+        Self::proving(Proves::PersonKeyInHand { key, person: person.to_string() }, reachability, events)
     }
 
     fn proving(proves: Proves, reachability: Arc<crate::Reachability>, events: Arc<kotton_diag::EventBus>) -> Self {
@@ -352,7 +354,7 @@ fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
             if person != user_id {
                 anyhow::bail!("this dialer holds the device key of another person, so nothing is dialled");
             }
-            Ok(DialKey::InHand(key))
+            Ok(DialKey::InHand(key.signing_key()))
         }
         Proves::People(keys) => {
             let now = rt.reachability.now();
@@ -1779,8 +1781,9 @@ mod whose_relay_key_a_dial_presents {
     /// stands at relay `R`, where Sam holds an invite; a node that names this relay handed a dial
     /// with Sam's credential in hand another key there. A dial with Sam's device key in hand, at
     /// this device's own relay, presents the key Sam holds, as Sam's dial for people does; an
-    /// operator's dial with Sam's credential there presents what it was handed. It proves the
-    /// key in hand, and dials for Sam alone.
+    /// operator's dial with Sam's credential there presents what it was handed. It dials for Sam
+    /// alone, and proves the one copy of the key its holder shares: so does each clone of it,
+    /// and none holds the key once let go.
     #[test]
     fn a_dial_with_a_key_in_hand_for_a_person_presents_that_persons_relay_key() {
         let nat = crate::nat::NatNetworkConfig { relay_url: OWN.into(), relay_key: Some(hex::encode(R)), ..Default::default() };
@@ -1792,9 +1795,9 @@ mod whose_relay_key_a_dial_presents {
         let admission = RelayAdmission { present: kotton_wire::ipc::SecretText::new(k(5).to_text()), offer: None };
         ring.learn_on_a_dial_in_hand("sam", &at_own.public_key, OWN, &R, Some(&admission));
 
-        let key = ed25519_dalek::SigningKey::from_bytes(&[14; 32]);
+        let key = Arc::new(kotton_device_key::DeviceKey::from_bytes(&[14; 32]));
         let sams = Dialer::for_person_with_key_in_hand(
-            key.clone(),
+            Arc::clone(&key),
             "sam",
             Arc::clone(&reach),
             Arc::new(kotton_diag::EventBus::with_default_capacity()),
@@ -1807,8 +1810,21 @@ mod whose_relay_key_a_dial_presents {
             Some(k(1)),
             "a dial with sam's key in hand did not present the key sam holds at this device's own relay"
         );
-        assert_eq!(dial_key(&sams, "sam").unwrap().key().to_bytes(), key.to_bytes(), "the key in hand is proved");
+        assert!(
+            std::ptr::eq(dial_key(&sams, "sam").unwrap().key(), key.signing_key()),
+            "the dial did not prove the one copy of the key its holder shares"
+        );
         assert!(dial_key(&sams, "jo").is_err(), "a dial for another person was not refused");
+
+        assert_eq!(Arc::strong_count(&key), 2, "the dialer does not hold the key its holder shares");
+        let redial = sams.clone();
+        assert_eq!(Arc::strong_count(&key), 3, "a clone of the dialer does not hold the one copy");
+        assert!(
+            std::ptr::eq(dial_key(&redial, "sam").unwrap().key(), key.signing_key()),
+            "a clone's dial proved a copy of its own"
+        );
+        drop((sams, redial));
+        assert_eq!(Arc::strong_count(&key), 1, "a dialer let go still holds the key");
     }
 
     /// A dialer with `operator`'s credential in hand.

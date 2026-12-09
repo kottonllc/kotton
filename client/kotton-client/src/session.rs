@@ -168,9 +168,10 @@ pub struct UnlockState {
 impl UnlockState {
     /// The session and vault lines of `whoami`, as label/value pairs, each
     /// value carrying its own remedy, and a line for whether the person's other
-    /// devices are answered here where the daemon says ([`Self::standing`]). One rendering for both surfaces, so the
-    /// CLI and the shell cannot disagree about what "logged in" means —
-    /// which was the report (`TASK-three-things-are-called-being-logged-in`).
+    /// devices are answered here where the daemon says ([`Self::standing`]).
+    /// One rendering for both surfaces, so the CLI and the shell cannot disagree
+    /// about what "logged in" means — which was the report
+    /// (`TASK-three-things-are-called-being-logged-in`).
     pub fn readout(&self, user_id: &str, now: i64) -> Vec<(String, String)> {
         let left = |until: i64| format_wait(until.saturating_sub(now).max(0) as u64);
         let session = match (self.session_live, self.session_until) {

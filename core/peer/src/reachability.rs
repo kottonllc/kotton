@@ -896,11 +896,10 @@ impl Reachability {
     }
 
     /// Remove the node's standing under `key`: the kept door is built again without it, a
-    /// connection admitted under it and not yet served is served by no handler, and its
-    /// reservations end at the reconcile the change wakes, with the tasks answering their
-    /// circuits. A connection already given its handler keeps it until it closes. `false` where
-    /// no node's standing was under it; a person's leaves by its person
-    /// ([`withdraw_person`](Self::withdraw_person)).
+    /// connection admitted under it is given no handler at its next request and is let go, and
+    /// its reservations end at the reconcile the change wakes, with the tasks answering their
+    /// circuits. A request being served when it leaves finishes. `false` where no node's standing
+    /// was under it; a person's leaves by its person ([`withdraw_person`](Self::withdraw_person)).
     pub fn withdraw(&self, key: &[u8; 32]) -> bool {
         self.withdraw_where(|s| s.is_node_under(key))
     }
