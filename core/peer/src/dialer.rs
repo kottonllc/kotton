@@ -777,6 +777,20 @@ mod tests {
         }
     }
 
+    /// A vault's answer to `NodeRelay`: the relay at `url`, by its key `relay`,
+    /// and the key that opens there, with no `offer`.
+    fn opens_answer(url: &str, relay: &[u8; 32]) -> UserResponse {
+        UserResponse::NodeRelayResult {
+            relay_url: Some(url.to_owned()),
+            relay_key: Some(hex::encode(relay)),
+            admission: Some(kotton_wire::rendezvous::RelayAdmission {
+                present: kotton_wire::ipc::SecretText::new(kotton_net::rendezvous::AdmissionKey::from_bytes([7; 32]).to_text()),
+                offer: None,
+            }),
+            opens_held: false,
+        }
+    }
+
     /// The peer the connect dialled, handed in as the caller read it: a row
     /// that says `full`.
     fn dialled_as_full() -> PairedNode {
@@ -847,7 +861,9 @@ mod tests {
     /// learned. The operator's dialler, `Dialer::with_key_in_hand`, which asks none and names the
     /// empty pool, records the relay for its connect and holds no key for anyone: not under the
     /// operator's name, and nothing under the node's; and its operator's dials for people read no
-    /// relay from it.
+    /// relay from it. Answered with the key that opens and no `offer`, the operator's dial keeps
+    /// that key for its operator's next dial in hand to the node, and nothing under the node's
+    /// name, for a dial for people, or as a key held.
     #[tokio::test]
     async fn a_dialler_with_no_question_learns_no_offer_and_learns_the_relay() {
         let (url, relay) = a_relay().await;
@@ -871,6 +887,17 @@ mod tests {
             assert_eq!(keys.relay_of(name, &node, &url), None, "a dial for people under {name:?} reads the relay a dial in hand learned");
         }
         assert_eq!(storage.learned_relay(), Some(url.as_str()));
+
+        let operators = dialer(&key(4));
+        connected(&operators, Arc::new(Answers(opens_answer(&url, &relay))), None, dialled_as_full(), "").await;
+        let keys = operators.reachability.relay_keys();
+        let opens = kotton_net::rendezvous::AdmissionKey::from_bytes([7; 32]);
+        assert_eq!(keys.handed_on_a_dial_in_hand("lee", &node, &url), Some(opens), "the key handed was not kept for the operator's dial in hand");
+        for name in ["lee", crate::relay_keys::THE_NODE] {
+            assert_eq!(keys.present_for(name, &relay), None, "a key was held under {name:?}");
+            assert_eq!(keys.present_for_peer(name, &node, &url), None, "a dial for people under {name:?} reads what a dial in hand was handed");
+        }
+        assert_eq!(keys.handed_on_a_dial_in_hand(crate::relay_keys::THE_NODE, &node, &url), None, "the key handed was kept under the node's name");
     }
 
     /// A relay that forwards both ways and keeps a copy of everything.
