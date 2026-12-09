@@ -366,6 +366,20 @@ pub struct RelayKeyring {
     /// ([`Self::present_for_peer`]) — the reach rule: *mine*, and any key this person holds as their
     /// own, is never selected by anything a peer said.
     reached_by: Arc<RwLock<HashMap<Reach, PeerRelay>>>,
+    /// The same, for the dials made with an operator's credential in hand: what
+    /// each paired node told one of those dials, kept per (operator, node) apart
+    /// from what it told that person's dials for people. A dial of one kind
+    /// presents nothing the other kind was handed
+    /// ([`Self::handed_on_a_dial_in_hand`]). In memory only.
+    reached_in_hand: Arc<RwLock<HashMap<Reach, PeerRelay>>>,
+}
+
+/// Which kind of dial a node's answer came to, and so which record keeps it: a
+/// dial for a person, or a dial with an operator's credential in hand.
+#[derive(Clone, Copy)]
+enum DialKind {
+    ForPeople,
+    InHand,
 }
 
 /// One node's answer about where it reserves, as [`RelayKeyring::learn_proven`] kept it.
@@ -434,12 +448,18 @@ impl std::fmt::Debug for RelayKeyring {
     }
 }
 
-/// The choice behind [`RelayKeyring::at_supplied_address`] and
-/// [`RelayKeyring::dialing_supplied_address`]: at this device's own relay by
-/// its own record — the relay it stands at, `own_url` and `own_relay`, or a
-/// relay its person operates at the address their credential names,
-/// `operated` — `own` of its key before what was `handed`; anywhere else, what
-/// was `handed` and nothing of this device's.
+/// A node's answer, where it may be acted on: one that carries an `offer` is
+/// a false answer unless the node `offers` ([`offers_from`]), and teaches no key.
+fn honest(admission: Option<&RelayAdmission>, offers: bool) -> Option<&RelayAdmission> {
+    admission.filter(|a| {
+        let honest = a.offer.is_none() || offers;
+        if !honest {
+            tracing::warn!("a paired node that is no full device of this person's offered a relay key; nothing learned");
+        }
+        honest
+    })
+}
+
 /// Whether the relay at `url` proved `relay`, its key held: what makes a paired
 /// node's word on where it reserves safe to act on ([`RelayKeyring::learn_proven`]).
 async fn proved_at(url: &str, relay: &RelayId) -> bool {
@@ -452,6 +472,12 @@ async fn proved_at(url: &str, relay: &RelayId) -> bool {
     }
 }
 
+/// The choice behind [`RelayKeyring::at_supplied_address`] and
+/// [`RelayKeyring::dialing_supplied_address`]: at this device's own relay by
+/// its own record — the relay it stands at, `own_url` and `own_relay`, or a
+/// relay its person operates at the address their credential names,
+/// `operated` — `own` of its key before what was `handed`; anywhere else, what
+/// was `handed` and nothing of this device's.
 fn supplied(
     dialing: &str,
     handed: Option<AdmissionKey>,
@@ -655,12 +681,13 @@ impl RelayKeyring {
     /// credential in hand, **once the relay at `url` has proved `relay`**, as
     /// [`Self::learn_proven`] has it: the relay and the key handed, kept for the
     /// dials `operator` makes with the credential to that node
-    /// ([`Self::present_for_peer`] under `operator`) and for nothing else. No key
+    /// ([`Self::handed_on_a_dial_in_hand`]) and for nothing else, apart from what
+    /// that node told `operator`'s dials for people. No key
     /// is held from it: what such a dial is handed is never a key any stand,
     /// meeting or other person's dial presents, and nothing is kept under
     /// [`THE_NODE`], the pool the dial names on the wire. No `offer` is learned
     /// from it, and an answer that carries one teaches no key.
-    pub async fn learn_proven_on_a_dial_in_hand(
+    pub(crate) async fn learn_proven_on_a_dial_in_hand(
         &self,
         operator: &str,
         node: &[u8; 32],
@@ -684,7 +711,7 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) {
-        self.reached(operator, node, false, url, relay, admission);
+        self.reached(DialKind::InHand, operator, node, url, relay, honest(admission, false));
     }
 
     /// [`Self::learn_proven`]'s second half, once the proof holds. What the key
@@ -719,7 +746,7 @@ impl RelayKeyring {
         relay: &RelayId,
         admission: Option<&RelayAdmission>,
     ) {
-        let Some((admission, present)) = self.reached(user, node, offers, url, relay, admission) else { return };
+        let Some((admission, present)) = self.reached(DialKind::ForPeople, user, node, url, relay, honest(admission, offers)) else { return };
         if offers {
             let offer = admission.offer.as_ref().and_then(|o| AdmissionKey::parse(o.expose()));
             self.hand(user, node, relay, present, offer);
@@ -729,25 +756,20 @@ impl RelayKeyring {
     }
 
     /// Record that `node` reserves at `relay`, at `url`, and the key it handed
-    /// `user` there, for `user`'s next dial to it ([`Self::present_for_peer`]):
+    /// `user` there, for `user`'s next dial of the same `kind` to it
+    /// ([`Self::present_for_peer`], [`Self::handed_on_a_dial_in_hand`]):
     /// [`Self::learn`]'s first half, and all that a dial with a key in hand
-    /// keeps. Answers the admission and its key, where one is learned.
+    /// keeps. `admission` is what [`honest`] lets through. Answers the
+    /// admission and its key, where one is learned.
     fn reached<'a>(
         &self,
+        kind: DialKind,
         user: &str,
         node: &[u8; 32],
-        offers: bool,
         url: &str,
         relay: &RelayId,
         admission: Option<&'a RelayAdmission>,
     ) -> Option<(&'a RelayAdmission, AdmissionKey)> {
-        let admission = admission.filter(|a| {
-            let honest = a.offer.is_none() || offers;
-            if !honest {
-                tracing::warn!("a paired node that is no full device of this person's offered a relay key; nothing learned");
-            }
-            honest
-        });
         let present = admission.and_then(|a| {
             let k = AdmissionKey::parse(a.present.expose());
             if k.is_none() {
@@ -755,7 +777,7 @@ impl RelayKeyring {
             }
             k
         });
-        self.reached_by.write().unwrap().insert(
+        self.answers(kind).write().unwrap().insert(
             (user.to_string(), *node),
             PeerRelay { relay: *relay, url: url.to_string(), handed: present.clone() },
         );
@@ -885,7 +907,7 @@ impl RelayKeyring {
     /// `dialing` is the address it named with it. A readout: nothing presents a
     /// key through this.
     pub fn relay_of(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<RelayId> {
-        self.peer(user, node, dialing).map(|p| p.relay)
+        self.peer(DialKind::ForPeople, user, node, dialing).map(|p| p.relay)
     }
 
     /// The address `node` last told `user` it reserves at, once the relay there
@@ -908,7 +930,15 @@ impl RelayKeyring {
     /// person's own relay proves that relay's key). A node that handed no key,
     /// or an address it did not name, gets none.
     pub fn present_for_peer(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
-        self.peer(user, node, dialing).and_then(|p| p.handed)
+        self.peer(DialKind::ForPeople, user, node, dialing).and_then(|p| p.handed)
+    }
+
+    /// [`Self::present_for_peer`] for a dial with `operator`'s credential in
+    /// hand: the key `node` handed one of those dials with its answer
+    /// ([`Self::learn_proven_on_a_dial_in_hand`]), and nothing `node` told
+    /// `operator`'s dials for people.
+    pub fn handed_on_a_dial_in_hand(&self, operator: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
+        self.peer(DialKind::InHand, operator, node, dialing).and_then(|p| p.handed)
     }
 
     /// **The one choice of what to present at an address a peer or a contact
@@ -966,8 +996,16 @@ impl RelayKeyring {
         supplied(dialing, handed, "", None, self.operated_at(operator, dialing), |r| self.at(operator, r).present)
     }
 
-    fn peer(&self, user: &str, node: &[u8; 32], dialing: &str) -> Option<PeerRelay> {
-        self.reached_by
+    /// The record that keeps what a node told dials of `kind`.
+    fn answers(&self, kind: DialKind) -> &RwLock<HashMap<Reach, PeerRelay>> {
+        match kind {
+            DialKind::ForPeople => &self.reached_by,
+            DialKind::InHand => &self.reached_in_hand,
+        }
+    }
+
+    fn peer(&self, kind: DialKind, user: &str, node: &[u8; 32], dialing: &str) -> Option<PeerRelay> {
+        self.answers(kind)
             .read()
             .unwrap()
             .get(&(user.to_string(), *node))
