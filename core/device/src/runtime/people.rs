@@ -12,16 +12,19 @@
 //! sees changes while no person stands. That answer is the one place the device key type is
 //! built from the machine's key.
 //!
-//! **Two reads of one person's key are applied in the order they were made.** `person_stands`,
-//! `person_window_moved` and `person_leaves` each hold one lock of the runtime's
-//! (`standing_reads`) from before the read to after the change of the table it makes, so no
-//! other of the three falls between a read and its change, for any person; in `core/peer` the
-//! comparison of the key read with the standing's and the change it decides are one hold of
+//! **Two reads of one person's key are applied in the order they were made, and no person's
+//! read waits on another's.** `person_stands`, `person_window_moved` and `person_leaves` each
+//! hold the person's own lock of the runtime's (`standing_reads`, one for each person, made at
+//! their first call and kept) from before the read to after the change of the table it makes,
+//! so no other of the three falls between a read and its change for that person; in `core/peer`
+//! the comparison of the key read with the standing's and the change it decides are one hold of
 //! the table's write lock ([`kotton_peer::reachability::Reachability::person_read_again`]).
-//! The lock cannot deadlock: what is done under it reads custody and changes the table, and
-//! never adopts, writes or seals a key; the host's call (`device_key_moved`), which takes it,
-//! arrives at the end of an adoption, made by a caller that does not hold it; and nothing that
-//! holds the table's lock takes it.
+//! The map of locks is held only to find or make a person's entry, and is let go before that
+//! entry is taken. The locks cannot deadlock: a call holds one person's lock and takes no
+//! other's; what is done under it reads custody and changes the table, and never adopts, writes
+//! or seals a key; the host's call (`device_key_moved`), which takes it, arrives at the end of
+//! an adoption, made by a caller that does not hold it; and nothing that holds the table's lock
+//! takes it.
 
 use crate::runtime::DeviceRuntime;
 use kotton_device_key::{DeviceKey, Ends, Held};
@@ -38,8 +41,9 @@ impl DeviceRuntime {
     /// has a time and the listener's timer cannot run: in each of these the person stands on
     /// nothing when it returns, whatever standing they had before the call is withdrawn.
     pub fn person_stands(&self, user_id: &str, handler: PeerHandler) -> anyhow::Result<bool> {
-        let _one_step = self.one_step();
-        let stood = match kotton_identity::provisioning::read_device_key(self, user_id) {
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
+        let stood = match self.read_under_lock(user_id) {
             Ok(Some(held)) => self
                 .reachability
                 .stand_person(user_id, held)
@@ -59,7 +63,8 @@ impl DeviceRuntime {
     /// Let `user_id`'s standing go: their doors, reservations and introduced listeners end, and
     /// their key leaves `core/peer`. `false` where they did not stand.
     pub fn person_leaves(&self, user_id: &str) -> bool {
-        let _one_step = self.one_step();
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
         self.reachability.withdraw_person(user_id)
     }
 
@@ -69,11 +74,12 @@ impl DeviceRuntime {
     /// is another key the standing is replaced; where nothing is read, or the read fails, the
     /// standing is dropped. Nothing where `user_id` does not stand.
     pub fn person_window_moved(&self, user_id: &str) {
-        let _one_step = self.one_step();
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
         if !self.reachability.people().iter().any(|p| p == user_id) {
             return;
         }
-        let read = match kotton_identity::provisioning::read_device_key(self, user_id) {
+        let read = match self.read_under_lock(user_id) {
             Ok(read) => read,
             Err(_) => {
                 tracing::warn!(user_id, "a person's device key could not be read again; their standing is let go");
@@ -86,11 +92,25 @@ impl DeviceRuntime {
         }
     }
 
-    /// The one step a read of a person's key and the change of the table it makes are
-    /// (the module doc says what holds it). A panic while it was held poisoned nothing it
-    /// guards, which is the table's own, so a poisoned lock is taken as it is.
-    fn one_step(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.standing_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// `user_id`'s own lock of the one step a read of their key and the change of the table it
+    /// makes are (the module doc says what holds it), made at their first call and kept. The
+    /// map is let go before the lock it answers is taken.
+    fn reads_of(&self, user_id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+        let known = self.standing_reads.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(user_id).cloned();
+        match known {
+            Some(lock) => lock,
+            None => {
+                let mut locks = self.standing_reads.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::sync::Arc::clone(locks.entry(user_id.to_string()).or_default())
+            }
+        }
+    }
+
+    /// Read `user_id`'s device key, their lock held ([`kotton_identity::provisioning::read_device_key`]).
+    fn read_under_lock(&self, user_id: &str) -> anyhow::Result<Option<Held>> {
+        #[cfg(test)]
+        self.read_holds.reached(user_id);
+        kotton_identity::provisioning::read_device_key(self, user_id)
     }
 
     /// Give the node's own standing, under this machine's key, the handler that serves a
@@ -103,6 +123,59 @@ impl DeviceRuntime {
     /// Whether the node's own standing has been given a handler ([`Self::stand_node`]).
     pub fn node_is_served(&self) -> bool {
         self.reachability.is_served(&self.machine_key.verifying_key().to_bytes())
+    }
+}
+
+/// One person's step held: a panic while it was held poisoned nothing it guards, which is the
+/// table's own, so a poisoned lock is taken as it is.
+fn one_step(lock: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where a test holds one person's read: once their lock is taken and before their key is read.
+/// Compiled for this crate's tests only; nothing else reaches it.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReadHolds {
+    /// The person whose next read is held, and its hold.
+    next: std::sync::Mutex<Option<(String, ReadHold)>>,
+    /// Each person whose read came to the point, in the order they came.
+    came: std::sync::Mutex<Vec<String>>,
+}
+
+/// A read held at the point: the signal that it is held there, and its release.
+#[cfg(test)]
+type ReadHold = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+impl ReadHolds {
+    /// Hold `person`'s next read at the point. The first receiver answers when it is held there;
+    /// sending on the second lets it go on.
+    pub(crate) fn hold_next_read_of(&self, person: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at) = std::sync::mpsc::channel();
+        let (go, release) = std::sync::mpsc::channel();
+        *self.next.lock().unwrap() = Some((person.to_string(), (reached, release)));
+        (at, go)
+    }
+
+    /// Each person whose read came to the point, in order.
+    pub(crate) fn came(&self) -> Vec<String> {
+        self.came.lock().unwrap().clone()
+    }
+
+    fn reached(&self, person: &str) {
+        self.came.lock().unwrap().push(person.to_string());
+        let held = {
+            let mut next = self.next.lock().unwrap();
+            match next.as_ref() {
+                Some((p, _)) if p == person => next.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, (reached, release))) = held {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
     }
 }
 
@@ -351,6 +424,52 @@ mod tests {
         }
         assert!(matches!(rt.person_standing("alice").unwrap().ends, Ends::NoSealedCopy));
         assert!(matches!(rt.person_standing("bob").unwrap().ends, Ends::Until(_)));
+    }
+
+    /// **One person's read does not hold another's leaving.** Alice's read is held, her lock
+    /// taken and her key not yet read; Bob's `person_leaves` returns meanwhile. A second read of
+    /// Alice's waits on the first: it does not come to the point while the first is held there,
+    /// and comes once it is let go, so two reads of one person are applied in the order made.
+    #[tokio::test]
+    async fn one_persons_read_does_not_hold_anothers_leaving() {
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let rt = std::sync::Arc::new(runtime(&temp).await);
+        assert!(rt.person_stands_under_a_new_key("alice", None, answering("alice's")).await.unwrap());
+        assert!(rt.person_stands_under_a_new_key("bob", None, answering("bob's")).await.unwrap());
+
+        let before = rt.read_holds.came().len();
+        let came = || rt.read_holds.came()[before..].to_vec();
+        let (held, release) = rt.read_holds.hold_next_read_of("alice");
+        let first = std::thread::spawn({
+            let rt = std::sync::Arc::clone(&rt);
+            move || rt.person_window_moved("alice")
+        });
+        held.recv_timeout(Duration::from_secs(5)).expect("alice's read is held at the point");
+
+        let (left, leaving) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let rt = std::sync::Arc::clone(&rt);
+            move || {
+                let _ = left.send(rt.person_leaves("bob"));
+            }
+        });
+        let bob_left = leaving.recv_timeout(Duration::from_secs(5));
+        let second = std::thread::spawn({
+            let rt = std::sync::Arc::clone(&rt);
+            move || rt.person_window_moved("alice")
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let came_while_held = came();
+        release.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+
+        assert_eq!(bob_left, Ok(true), "bob's leaving waited on alice's read");
+        assert!(rt.person_standing("bob").is_none());
+        assert_eq!(came_while_held, vec!["alice".to_string()], "a second read of alice came to the point while the first was held");
+        assert_eq!(came(), vec!["alice".to_string(), "alice".to_string()], "the second read came after the first");
+        assert!(rt.person_standing("alice").is_some(), "alice stands, read twice");
     }
 
     /// **The source answers the machine's key for any person named, with no sealed copy.**
