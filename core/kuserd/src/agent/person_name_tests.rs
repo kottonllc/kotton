@@ -204,3 +204,112 @@ async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_
         "and her store is keyed"
     );
 }
+
+/// The first frame of a streamed door's answer to `request`, on a connection
+/// with no session, as the door gives it.
+async fn first_frame(ctx: &super::super::AgentContext, request: UserRequest) -> UserResponse {
+    let (changes, _) = tokio::sync::broadcast::channel(16);
+    let (_watching, watcher) = tokio::sync::watch::channel(kotton_sync::engine::FsWatchState::Watching);
+    let vfs = super::super::streamed::VfsWatchSource { changes: &changes, watcher: &watcher };
+    let conn: super::super::streamed::ConnSession = Arc::new(Mutex::new(None));
+    let mut frames = super::super::streamed::answer(ctx, &request, &conn, vfs)
+        .await
+        .expect("answered as a stream")
+        .expect("the door answers");
+    tokio::time::timeout(std::time::Duration::from_secs(30), frames.recv())
+        .await
+        .expect("the door answers within the bound")
+        .expect("the door gives a frame")
+}
+
+/// Whether the device's list of people names `user_id` exactly.
+fn on_the_list(base: &Path, user_id: &str) -> bool {
+    kotton_device::registry::load_users(&base.join("system"))
+        .unwrap()
+        .users
+        .iter()
+        .any(|u| u.user_id == user_id)
+}
+
+/// **A person on the device under a name the rule refuses is removed, and
+/// nobody comes onto it under such a name.** `Alice` is registered by the
+/// device's runtime directly, a route no door offers. The removal door, handed
+/// her name as the gate hands a verb on, removes her: her directory and her
+/// entry in the device's list are gone, and so is her lock. A name the rule
+/// refuses that the list does not hold, `Bob`, is refused by the removal with
+/// the rule's message. A join and an invite under `Bob` are refused with the
+/// rule's message, and nothing is written under it: no `users/Bob`, no entry
+/// in either list, no lock, and the platform's store is asked nothing.
+#[tokio::test]
+async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_one() {
+    let temp = a_base();
+    let base = temp.path();
+    let platform = Arc::new(Recording::default());
+    let runtime = DeviceRuntime::new_with_secrets(
+        base.to_path_buf(),
+        kotton_device::config::RuntimeConfig::default(),
+        platform.clone(),
+    )
+    .await
+    .unwrap();
+    runtime.create_user(SPELLED, PASSPHRASE).await.expect("the runtime registers the spelling");
+    drop(runtime);
+    assert!(on_the_list(base, SPELLED), "precondition: the device's list names {SPELLED}");
+    assert!(base.join("users").join(SPELLED).exists(), "precondition: {SPELLED} has a directory");
+    #[cfg(unix)]
+    let endpoint = kotton_sys::ipc::IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
+    #[cfg(windows)]
+    let endpoint = kotton_sys::ipc::IpcEndpoint::NamedPipe(format!("kotton-test-{}", uuid::Uuid::new_v4().simple()));
+    let daemon = super::super::DeviceDaemon::new_with_base_secrets_and_relay(
+        base.to_path_buf(),
+        endpoint,
+        platform.clone(),
+        kotton_device::config::db::RelayChoice::None,
+    )
+    .await
+    .expect("the daemon boots");
+    let ctx = daemon.agent_context();
+    let rule = |name: &str| crate::device_users::validate_user_id(name).expect_err("the rule refuses it").to_string();
+    let conn = Arc::new(Mutex::new(None));
+    let removal = |user_id: &str| {
+        (
+            UserRequest::LogoutUser { user_id: user_id.into() },
+            Some(SessionUser { user: user_id.to_owned(), token: "handed".to_owned() }),
+        )
+    };
+
+    let (request, handed) = removal(SPELLED);
+    let removed = answer_request(&ctx, request, Caller::anonymous(), conn.clone(), handed).await.unwrap();
+    assert!(matches!(removed, UserResponse::UserLoggedOut), "{SPELLED} is removed: {removed:?}");
+    assert!(!on_the_list(base, SPELLED), "the device's list no longer names {SPELLED}");
+    assert!(!base.join("users").join(SPELLED).exists(), "{SPELLED}'s directory is gone");
+    assert!(!ctx.gates.has_lock_for(SPELLED), "and so is her lock");
+
+    const UNHELD: &str = "Bob";
+    let (request, handed) = removal(UNHELD);
+    match answer_request(&ctx, request, Caller::anonymous(), conn.clone(), handed).await.unwrap() {
+        UserResponse::Error { message } => assert_eq!(message, rule(UNHELD), "the removal refuses {UNHELD} by the rule"),
+        other => panic!("the removal refuses {UNHELD} by the rule: {other:?}"),
+    }
+
+    platform.asked.lock().unwrap().clear();
+    let joins = [
+        UserRequest::DeviceJoin { user_id: UNHELD.into(), code: SecretText::new("not-a-code"), as_name: None },
+        UserRequest::DeviceInvite { user_id: UNHELD.into(), ttl_seconds: 60, as_name: None },
+    ];
+    for request in joins {
+        let door = request.variant_name();
+        match first_frame(&ctx, request).await {
+            UserResponse::Error { message } => assert_eq!(message, rule(UNHELD), "{door} refuses {UNHELD} by the rule"),
+            other => panic!("{door} refuses {UNHELD} by the rule: {other:?}"),
+        }
+    }
+    assert!(!base.join("users").join(UNHELD).exists(), "nothing is written under users/{UNHELD}");
+    assert!(!on_the_list(base, UNHELD), "the device's list does not name {UNHELD}");
+    assert!(
+        !crate::device_users::user_exists(base, UNHELD).unwrap(),
+        "nor does the daemon's own list of people"
+    );
+    assert!(!ctx.gates.has_lock_for(UNHELD), "no lock is made for {UNHELD}");
+    assert_eq!(platform.asked_under(UNHELD), Vec::<String>::new(), "the platform's store is asked nothing under it");
+}

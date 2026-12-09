@@ -834,11 +834,21 @@ fn request_entry(
 /// The refusal a door that takes a person's lock gives a name
 /// `validate_user_id` refuses, before it takes the lock or reads a file: a
 /// person's lock and files are found by their name, so one person has one name
-/// and one lock wherever the daemon runs. `None` for a name it accepts.
-fn not_a_user_id(user_id: &str) -> Option<UserResponse> {
+/// and one lock wherever the daemon runs. `None` for a name it accepts. The
+/// doors that bring a person onto the device (`DeviceInvite`, `DeviceJoin`)
+/// give the same refusal, so no person comes to be here under such a name.
+pub(super) fn not_a_user_id(user_id: &str) -> Option<UserResponse> {
     crate::device_users::validate_user_id(user_id)
         .err()
         .map(|e| UserResponse::Error { message: e.to_string() })
+}
+
+/// Whether the device's list of people (`system/users.json`) names `user_id`,
+/// byte for byte, with no folding of case. A list that cannot be read names
+/// nobody.
+fn registered_exactly(base: &Path, user_id: &str) -> bool {
+    kotton_device::registry::load_users(&base.join("system"))
+        .is_ok_and(|registry| registry.users.iter().any(|u| u.user_id == user_id))
 }
 
 /// The verb's answer, once [`request_entry`] has passed it.
@@ -935,8 +945,15 @@ async fn answer_request(
             handlers::user::add_recovery_phrase(runtime, gates, db, user_id).await
         }
         UserRequest::LogoutUser { user_id } => {
+            // A person the device's list names exactly is removed whatever the
+            // rule says of the name: the door that takes a person off the
+            // device takes off whoever is on it. Any other name the rule
+            // refuses is refused here, before the lock, and the list is the
+            // only file read for it.
             if let Some(refused) = not_a_user_id(&user_id) {
-                return Ok(refused);
+                if !registered_exactly(base, &user_id) {
+                    return Ok(refused);
+                }
             }
             // Ordering matters on Windows, where an open file blocks the
             // directory delete logout ends with. Every holder of a handle to

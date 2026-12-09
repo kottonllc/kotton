@@ -21,11 +21,17 @@
 //! and every door that opens them ([`open_person`]), seals for them, recovers,
 //! rotates, adds a recovery phrase for or removes them takes that person's lock
 //! and holds it across what it restores, adopts, appends, installs and arms.
-//! Every such door refuses a name `validate_user_id` refuses before it takes a
-//! lock or reads a file, so one person has one name and one lock. So a close and an unlock of one person
-//! run one at a time, in the order they took the lock, and one person's unlock
-//! delays nobody else's close. The lock is taken before any lock of custody,
-//! and never while one is held; no task holds two people's locks at once.
+//! So a close and an unlock of one person run one at a time, in the order they
+//! took the lock, and one person's unlock delays nobody else's close. The lock
+//! is taken before any lock of custody, and never while one is held; no task
+//! holds two people's locks at once.
+//!
+//! A lock is found by a person's name, so one person has one name and one
+//! lock: every such door refuses a name `validate_user_id` refuses before it
+//! takes a lock or reads a file, and so do the doors that bring a person onto
+//! the device (`DeviceInvite`, `DeviceJoin`). The removal alone also takes a
+//! name the device's list holds exactly, so a person on the device under
+//! another kind of name can still be taken off it.
 
 use crate::db::user_db::{UserDbMap, UserDbSlot};
 use crate::event_log::{stop_user_log, EventLogTasks};
@@ -240,9 +246,11 @@ impl Resident {
 /// unlock, a recovery or a rotation of that person — delays nobody else's close,
 /// in this tick or a later one.
 ///
-/// A person is given at most one waiting close: one the sweep named while an
-/// earlier close of theirs has not returned is not given a second, and that
-/// earlier close, once it has their lock, takes whatever end they have by then.
+/// A person is given at most one waiting close: one the sweep names while an
+/// earlier close of theirs has not returned is not given a second. That
+/// earlier close, once it has their lock, takes an end due by its own tick's
+/// time, or one a read has met; an end that comes later is named by the first
+/// tick after that close returns and the person is off the set.
 async fn sweep(resident: Resident, mut ticks: tokio::sync::mpsc::Receiver<i64>) {
     let closing: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
     while let Some(now) = ticks.recv().await {
@@ -263,6 +271,8 @@ fn start_closes(
         if !closing.lock().unwrap().insert(user_id.clone()) {
             continue;
         }
+        #[cfg(test)]
+        resident.gates.holds.close_started(&user_id);
         let (resident, closing) = (resident.clone(), Arc::clone(closing));
         started.push(tokio::spawn(async move {
             /// Takes the person off the set when their close returns or unwinds.
@@ -778,6 +788,7 @@ pub(crate) mod holds {
         armed: Mutex<HashMap<(&'static str, String), Arc<Hold>>>,
         waits: Mutex<HashMap<String, usize>>,
         waited: tokio::sync::Notify,
+        started: Mutex<HashMap<String, usize>>,
     }
 
     impl Holds {
@@ -800,6 +811,16 @@ pub(crate) mod holds {
         pub(super) fn waits(&self, user_id: &str) {
             *self.waits.lock().unwrap().entry(user_id.to_owned()).or_default() += 1;
             self.waited.notify_waiters();
+        }
+
+        pub(super) fn close_started(&self, user_id: &str) {
+            *self.started.lock().unwrap().entry(user_id.to_owned()).or_default() += 1;
+        }
+
+        /// How many closes the sweep has started for `user_id`, counted when
+        /// it puts them on its set, before it returns from the tick.
+        pub fn closes_started(&self, user_id: &str) -> usize {
+            self.started.lock().unwrap().get(user_id).copied().unwrap_or(0)
         }
 
         /// How many calls in all have waited on `user_id`'s lock.
@@ -1649,6 +1670,7 @@ mod tests {
             let alices_close = waits(&ctx, "alice") + 1;
             tick.send(now_secs()).await.unwrap();
             ctx.gates.holds.waited_on("alice", alices_close).await;
+            assert_eq!(ctx.gates.holds.closes_started("alice"), 1, "the first tick starts one close for alice");
 
             let now = now_secs();
             assert!(ctx.runtime.custody().set_open_until("bob", now - 1));
@@ -1662,7 +1684,10 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(30), bob_closed).await.is_ok(),
                 "the sweep closes bob while alice's close waits on her lock"
             );
-            assert_eq!(waits(&ctx, "alice"), alices_close, "alice is given no second close");
+            // Bob is closed, so the second tick's start of closes has returned,
+            // and alice, named before bob, was read against the set first.
+            assert_eq!(ctx.gates.holds.closes_started("alice"), 1, "alice is given no second close");
+            assert_eq!(waits(&ctx, "alice"), alices_close, "and nothing else waits on her lock");
             assert!(!alices.is_finished(), "alice's unlock is still held");
 
             restore.release();
