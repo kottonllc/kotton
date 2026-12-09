@@ -2673,6 +2673,7 @@ async fn answer_request(
                 session_live: session.is_some(),
                 session_until: session.and_then(|s| s.expires_at),
                 custody,
+                standing: None,
             })
         }
         UserRequest::LockCustody { user_id } => {

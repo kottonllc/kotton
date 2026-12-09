@@ -299,6 +299,10 @@ pub enum UserResponse {
         session_until: Option<i64>,
         /// Whether the user's operational roots are held, and until when.
         custody: crate::ipc::CustodyState,
+        /// Whether the user is answered on this device's doors, and until when. Absent where
+        /// the daemon does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standing: Option<crate::ipc::StandingState>,
     },
     /// The user's vault is now bound to this device's hardware.
     DeviceBound {
