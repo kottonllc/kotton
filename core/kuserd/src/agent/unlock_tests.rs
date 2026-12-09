@@ -185,6 +185,7 @@ async fn the_lock_screen_door_that_cannot_read_the_roots_refuses_and_keeps_no_se
         &ctx.ceremonies,
         &ctx.user_dbs,
         &ctx.event_log_tasks,
+        &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
         &ctx.surface_proxy,

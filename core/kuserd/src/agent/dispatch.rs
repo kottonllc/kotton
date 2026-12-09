@@ -831,6 +831,26 @@ fn request_entry(
     entry
 }
 
+/// The refusal a door that takes a person's lock gives a name
+/// `validate_user_id` refuses, before it takes the lock or reads a file: a
+/// person's lock and files are found by their name, so one person has one name
+/// and one lock wherever the daemon runs. `None` for a name it accepts. The
+/// doors that bring a person onto the device (`DeviceInvite`, `DeviceJoin`)
+/// give the same refusal, so no person comes to be here under such a name.
+pub(super) fn not_a_user_id(user_id: &str) -> Option<UserResponse> {
+    crate::device_users::validate_user_id(user_id)
+        .err()
+        .map(|e| UserResponse::Error { message: e.to_string() })
+}
+
+/// Whether the device's list of people (`system/users.json`) names `user_id`,
+/// byte for byte, with no folding of case. A list that cannot be read names
+/// nobody.
+fn registered_exactly(base: &Path, user_id: &str) -> bool {
+    kotton_device::registry::load_users(&base.join("system"))
+        .is_ok_and(|registry| registry.users.iter().any(|u| u.user_id == user_id))
+}
+
 /// The verb's answer, once [`request_entry`] has passed it.
 ///
 /// `session_user` is what the gate handed on: `Some` for every verb that
@@ -858,6 +878,7 @@ async fn answer_request(
         device_db,
         user_dbs,
         event_log_tasks,
+        gates,
         base,
         started_at,
         sessions,
@@ -918,9 +939,22 @@ async fn answer_request(
             .await
         }
         UserRequest::AddRecoveryPhrase { user_id } => {
-            handlers::user::add_recovery_phrase(runtime, db, user_id).await
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
+            handlers::user::add_recovery_phrase(runtime, gates, db, user_id).await
         }
         UserRequest::LogoutUser { user_id } => {
+            // A person the device's list names exactly is removed whatever the
+            // rule says of the name: the door that takes a person off the
+            // device takes off whoever is on it. Any other name the rule
+            // refuses is refused here, before the lock, and the list is the
+            // only file read for it.
+            if let Some(refused) = not_a_user_id(&user_id) {
+                if !registered_exactly(base, &user_id) {
+                    return Ok(refused);
+                }
+            }
             // Ordering matters on Windows, where an open file blocks the
             // directory delete logout ends with. Every holder of a handle to
             // users/{id}/ has to let go, innermost first:
@@ -932,6 +966,14 @@ async fn answer_request(
             //   3. the pool cache, which closes the pool itself.
             //
             // Then logout does its disk work against a directory nobody holds.
+            //
+            // A removal is a close first: under the person's lock, their end
+            // is taken from custody — held roots and an end a read met alike —
+            // so no pass names a person who is gone, and no close or unlock
+            // that was waiting installs a store for them. Their lock goes with
+            // them.
+            let held = gates.hold(&user_id).await;
+            runtime.custody().lock_identity(&user_id);
             crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
             record_stores.remove(&user_id);
             users.remove(&user_id);
@@ -940,6 +982,7 @@ async fn answer_request(
             // The directory is gone (or the attempt failed); either way the
             // name is free to be opened again, so the marker comes off.
             crate::db::user_db::release(user_dbs, &user_id);
+            held.remove();
             // This user no longer contributes to the allowlist, so their peers
             // stop being admitted (a contribution is present only while its
             // user is). Rebuilt from whoever remains rather than
@@ -982,8 +1025,12 @@ async fn answer_request(
             recovery_key,
             credential,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             handlers::user::rotate_identity(
                 runtime,
+                gates,
                 user_id,
                 recovery_key.expose().to_owned(),
                 credential.map(|c| c.expose().to_owned()),
@@ -996,10 +1043,14 @@ async fn answer_request(
             passphrase,
             vault_line,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             let resp =
                 handlers::user::recover(
                     runtime,
                     users,
+                    gates,
                     db,
                     user_id.clone(),
                     recovery_key.expose().to_owned(),
@@ -2321,6 +2372,7 @@ async fn answer_request(
                 ceremonies,
                 user_dbs,
                 event_log_tasks,
+                gates,
                 device_db,
                 connected_peers,
                 surface_proxy,
@@ -2372,6 +2424,7 @@ async fn answer_request(
                 ceremonies,
                 user_dbs,
                 event_log_tasks,
+                gates,
                 device_db,
                 connected_peers,
                 surface_proxy,
@@ -2459,6 +2512,9 @@ async fn answer_request(
             auto_lock_minutes,
             pin,
         } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // Any credential-bearing mode seals the vault, not just `Pin`. When
             // `Passphrase` was added this read `matches!(mode, Pin)`, which
             // would have set a passphrase that authenticated correctly while
@@ -2497,6 +2553,10 @@ async fn answer_request(
                     })
                 }
             };
+            // From the seal to the arm, under the person's lock: the seal adopts
+            // the roots it seals, and no close or unlock of this person falls
+            // between the seal, the record and the window it arms.
+            let held = gates.hold(&user_id).await;
             // Keep the at-rest vault in sync with the credential: sealing the
             // three operational roots under the same secret lets a later
             // `UnlockWithPin` restore them after keychain loss.
@@ -2535,7 +2595,7 @@ async fn answer_request(
             // have changed the window's length: arm it now, from the policy
             // just written, rather than leaving the default that adoption
             // applied.
-            custody_window::arm(runtime.as_ref(), base, &user_id);
+            custody_window::arm(&held, runtime.as_ref(), base);
             Ok(UserResponse::LockPolicySet)
         }
         UserRequest::GetLockPolicy { user_id } => match lock_policy::load(base, &user_id) {
@@ -2567,6 +2627,9 @@ async fn answer_request(
             })
         }
         UserRequest::GetUnlockState { user_id } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // The session half is *this connection's*: a token names one user,
             // so "a live session for `user_id`" is "this connection's live
             // session is theirs". Read through `live_session` so an expired
@@ -2582,37 +2645,30 @@ async fn answer_request(
             // The custody half is the user's, whoever asks. Three states, in
             // the order that makes the third honest: held in memory with an
             // end; nothing held anywhere; or held by the platform keychain with
-            // no end, which is readable and is not what "open" promises. It is
-            // answered after the close it reports: an end this read meets is
-            // closed, its stores rebuilt cold, before the answer is given.
-            let custody = custody_window::answered_after_close(
-                runtime,
-                users,
-                user_dbs,
-                record_stores,
-                event_log_tasks,
-                || match runtime.custody().open_until(&user_id) {
-                    Some(until) => kotton_wire::ipc::CustodyState::Open { until },
-                    None => {
-                        let in_platform = runtime
-                            .secrets()
-                            .get_secret(
-                                &kotton_common::crypto::kdf_labels::master_secret_keychain_key(
-                                    &user_id,
-                                ),
-                            )
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        if in_platform {
-                            kotton_wire::ipc::CustodyState::InPlatformStore
-                        } else {
-                            kotton_wire::ipc::CustodyState::Locked
-                        }
+            // no end, which is readable and is not what "open" promises. The
+            // window is read under the person's lock and answered after the
+            // close it reports: an end this read meets is closed, its stores
+            // rebuilt cold, before the answer is given. The platform's store is
+            // read after the lock is let go, so a store slow to answer delays
+            // this answer and no close of the person.
+            let custody = match custody_window::answered_after_close(ctx.residence(), &user_id).await {
+                Some(until) => kotton_wire::ipc::CustodyState::Open { until },
+                None => {
+                    #[cfg(test)]
+                    gates.at(custody_window::holds::PLATFORM_READ, &user_id).await;
+                    let in_platform = runtime
+                        .secrets()
+                        .get_secret(&kotton_common::crypto::kdf_labels::master_secret_keychain_key(&user_id))
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if in_platform {
+                        kotton_wire::ipc::CustodyState::InPlatformStore
+                    } else {
+                        kotton_wire::ipc::CustodyState::Locked
                     }
-                },
-            )
-            .await;
+                }
+            };
             Ok(UserResponse::UnlockState {
                 session_live: session.is_some(),
                 session_until: session.and_then(|s| s.expires_at),
@@ -2620,15 +2676,10 @@ async fn answer_request(
             })
         }
         UserRequest::LockCustody { user_id } => {
-            custody_window::lock_now(
-                runtime,
-                users,
-                user_dbs,
-                record_stores,
-                event_log_tasks,
-                &user_id,
-            )
-            .await;
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
+            custody_window::lock_now(ctx.residence(), &user_id).await;
             Ok(UserResponse::CustodyLocked)
         }
         UserRequest::ContactAdd {
@@ -2663,15 +2714,26 @@ async fn answer_request(
         UserRequest::BindDeviceHardware {
             user_id,
             credential,
-        } => match runtime.bind_device(&user_id, credential.expose()).await {
-            Ok(()) => Ok(UserResponse::DeviceBound {
-                backend: "TPM".to_string(),
-            }),
-            Err(e) => Ok(UserResponse::Error {
-                message: e.to_string(),
-            }),
-        },
+        } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
+            // The binding seals the person's roots under the bound key and
+            // adopts them: under the person's lock, as every seal is.
+            let _held = gates.hold(&user_id).await;
+            match runtime.bind_device(&user_id, credential.expose()).await {
+                Ok(()) => Ok(UserResponse::DeviceBound {
+                    backend: "TPM".to_string(),
+                }),
+                Err(e) => Ok(UserResponse::Error {
+                    message: e.to_string(),
+                }),
+            }
+        }
         UserRequest::UnlockWithPin { user_id, pin, repair } => {
+            if let Some(refused) = not_a_user_id(&user_id) {
+                return Ok(refused);
+            }
             // Clear any stale session on this connection first, but carry its
             // trust-origin across the unlock — the transport is the same
             // connection. Default Local if there was no prior session (PIN unlock is
@@ -2692,61 +2754,38 @@ async fn answer_request(
             }
             match lock_policy::try_unlock_with_pin(base, &user_id, pin.expose(), sessions) {
                 Ok(lock_policy::PinAttempt::Unlocked(token)) => {
-                    // If the operational roots are absent (cold start / keychain
-                    // loss), restore them from the PIN-sealed vault.
-                    // The one check both doors make
-                    // (`custody_window::restore_roots_if_absent`). A store that
-                    // could not say whether it holds the roots, or a sealed copy
-                    // that does not open under the passphrase the record
-                    // accepted, refuses the unlock, and the session just opened
-                    // is closed again.
-                    //
-                    // With `repair`, the owner asked for more than a restore: a
-                    // root the store could not read is written from the vault,
-                    // one that read is compared with it, and a mismatch refuses
-                    // (`custody_window::repair_roots_from_vault`). It runs here,
-                    // after `try_unlock_with_pin` has counted and accepted the
-                    // credential, so a repair answers to every guard an unlock
-                    // does and is not an uncounted way to try a passphrase.
-                    let restored = if repair {
-                        custody_window::repair_roots_from_vault(runtime.as_ref(), &user_id, pin.expose())
-                            .await
-                            .map(Some)
-                    } else {
-                        custody_window::restore_roots_if_absent(runtime.as_ref(), &user_id, pin.expose())
-                            .await
-                            .map(|()| None)
-                    };
-                    let repaired = match restored {
-                        Ok(repaired) => repaired,
-                        Err(e) => {
-                            sessions.write().unwrap().remove(&token);
-                            return Ok(UserResponse::Error { message: e.to_string() });
-                        }
-                    };
-                    // The roots are back, and that is not the same as the account
-                    // being open: a `UserStore` binds its CEK at load time, so
-                    // the resident store may still be keyless. Rebuild and swap
-                    // — the same two steps `users::pairing` takes when an
-                    // enrollment delivers a CEK after startup,
-                    // and the same function the lock screen's door calls, so the
-                    // two doors cannot disagree (`custody_window::rekey_resident_store`).
-                    custody_window::rekey_resident_store(
-                        runtime.as_ref(),
-                        users,
-                        user_dbs,
-                        event_log_tasks,
-                        base,
-                        &user_id,
-                    )
-                    .await;
-                    // The credential re-arms the custody window — whether the
-                    // roots were just restored (adoption armed the default)
-                    // or were already held (the window was wherever the last
-                    // credential left it). A person who has just unlocked
-                    // should not meet a vault that closes before the session
-                    // they were just given does.
-                    custody_window::arm(runtime.as_ref(), base, &user_id);
+                    // The credential is counted and the session made; the rest
+                    // is the one function both doors call
+                    // (`custody_window::open_person`), under the person's lock:
+                    // the roots restored where the store does not hold them, or,
+                    // with `repair`, repaired from the vault — a root the store
+                    // could not read written from it, one that read compared
+                    // with it, and a mismatch refused — and then the resident
+                    // store rebuilt with the key. A store that could not say
+                    // whether it holds the roots, or a sealed copy that does not
+                    // open under the passphrase the record accepted, refuses the
+                    // unlock, and the session just opened is closed again. The
+                    // repair runs after `try_unlock_with_pin` has counted and
+                    // accepted the credential, so it answers to every guard an
+                    // unlock does and is not an uncounted way to try a
+                    // passphrase.
+                    let (held, repaired) =
+                        match custody_window::open_person(ctx.residence(), base, &user_id, pin.expose(), repair).await {
+                            Ok(opened) => opened,
+                            Err(e) => {
+                                sessions.write().unwrap().remove(&token);
+                                return Ok(UserResponse::Error { message: e.to_string() });
+                            }
+                        };
+                    // The credential re-arms the custody window, in the section
+                    // the unlock holds, after its rebuild — whether the roots
+                    // were just restored (adoption armed the default) or were
+                    // already held (the window was wherever the last credential
+                    // left it). A person who has just unlocked should not meet a
+                    // vault that closes before the session they were just given
+                    // does.
+                    custody_window::arm(&held, runtime.as_ref(), base);
+                    drop(held);
                     *conn_session.lock().unwrap() = Some(ConnSessionData {
                         token: token.clone(),
                         scope: None,
@@ -3615,3 +3654,7 @@ mod write_wake_tests;
 #[cfg(test)]
 #[path = "principal_choice_tests.rs"]
 mod principal_choice_tests;
+
+#[cfg(test)]
+#[path = "person_name_tests.rs"]
+mod person_name_tests;

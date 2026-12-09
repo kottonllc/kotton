@@ -81,6 +81,7 @@ async fn the_host_opens_a_channel_message_from_another_member_and_a_share_to_its
         &ctx.ceremonies,
         &ctx.user_dbs,
         &ctx.event_log_tasks,
+        &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
         &ctx.surface_proxy,

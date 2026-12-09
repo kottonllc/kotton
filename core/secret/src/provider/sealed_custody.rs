@@ -50,12 +50,14 @@
 //!
 //! What closes here is what this process holds. A `UserStore` binds its keys at
 //! load time, so the daemon must also rebuild that store when custody closes —
-//! `kuserd::agent::custody_window` does, for every identity the sweep names —
+//! `kuserd::agent::custody_window` does, for every identity whose end it takes —
 //! and a sidecar handed a key at spawn is bounded by its process, as its token
 //! is. An end is the same event whichever part of the daemon meets the deadline
-//! first: an end a read meets is kept until the sweep takes it, so the sweep
-//! names each end once, and a lock on request takes a pending end as it takes a
-//! held one.
+//! first: an end a read meets is kept until it is taken. [`SealedCustody::ending`]
+//! answers who is ending and takes nothing; the daemon takes one person's end at a
+//! time ([`SealedCustody::take_end`], or [`SealedCustody::lock_identity`] on
+//! request) under that person's own lock, the lock its rebuild is made under, so
+//! each end is taken once and closed by whoever took it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
@@ -110,12 +112,16 @@ pub struct SealedCustody {
     /// The deadline lives in the same entry as the roots (`Held`), so an
     /// identity cannot be resident without one.
     unlocked: RwLock<HashMap<String, Held>>,
-    /// Identities whose window a read found closed and removed, not yet named
-    /// to the sweep or taken by a lock on request.
+    /// Identities whose window a read found closed and removed, not yet taken
+    /// by the daemon's close ([`SealedCustody::take_end`]) or by a lock on
+    /// request. A set: one identity has one pending end, however many reads met
+    /// it and however often it unlocked between them.
     ///
-    /// Locked only while the write lock of `unlocked` is held, so a removal
-    /// from that map and its entry here are one step to every other caller:
-    /// no sweep falls between them, and each end enters once.
+    /// Changed only while the write lock of `unlocked` is held, and read only
+    /// while one of its locks is ([`Self::ending`] reads it under the read
+    /// lock), so a removal from that map and its entry here are one step to
+    /// every other caller: no asking and no taking of an end falls between
+    /// them, and each end enters once.
     ended: Mutex<BTreeSet<String>>,
     /// The platform's own store — keychain, DPAPI, Secret Service.
     platform: Arc<dyn SecretsStore + Send + Sync>,
@@ -184,8 +190,8 @@ impl SealedCustody {
     /// someone else is still logged in.
     ///
     /// Returns whether anything was held, or whether a read had already met
-    /// this identity's deadline and the sweep has not yet named it: the end is
-    /// taken here, so the caller closes it and the sweep does not name it again.
+    /// this identity's deadline and no one has taken that end: the end is taken
+    /// here, so the caller closes it and [`Self::ending`] does not name it again.
     pub fn lock_identity(&self, user_id: &str) -> bool {
         let mut g = self.unlocked.write().unwrap();
         let held = g.remove(user_id).is_some();
@@ -193,7 +199,8 @@ impl SealedCustody {
         held || pending
     }
 
-    /// Drop every unlocked root, re-locking this process.
+    /// Drop every unlocked root, re-locking this process, and every end a read
+    /// met: nothing is left held, and nothing is left ending.
     ///
     /// What daemon exit means implicitly. Roots that were adopted are
     /// recoverable only from the vault, with the daily credential.
@@ -230,7 +237,7 @@ impl SealedCustody {
     /// the label: a root read here is a root custody holds, with its end.
     ///
     /// An owner past its deadline is dropped on the way past by the same step
-    /// every read here takes, so the end is the sweep's to name as any other
+    /// every read here takes, so the end is the daemon's to take as any other
     /// read's is, and nothing is answered. An identity whose end a read has met
     /// is not held, until an unlock adopts its roots again.
     pub fn held(&self, label: &str) -> Option<(String, i64)> {
@@ -281,42 +288,64 @@ impl SealedCustody {
         }
     }
 
-    /// Drop every identity whose window has closed by `now`, and name every
-    /// end since the last sweep: those it drops, and those a read met first.
+    /// Who is ending by `now`, taking nothing: every identity held past its
+    /// window, and every end a read met that no one has taken, but for an
+    /// identity held and open again at `now`. Sorted, and no identity twice.
     ///
-    /// Reads already refuse an expired identity, so this changes no answer;
-    /// it exists so the daemon can do the work that follows a close — rebuild
-    /// the `UserStore` that bound the keys at load time — and log it, on a
-    /// timer rather than on whichever request happens to arrive next. Each end
-    /// is named once: an end a read met is kept in `ended` until this takes it.
-    /// A pending end whose identity is held and live at `now` is dropped, not
-    /// named — the person has unlocked again, the stores were never rebuilt,
-    /// and their keys are the ones the unlock restored, so there is nothing to
-    /// close. The answer is sorted and holds no identity twice.
-    pub fn sweep_expired(&self, now: i64) -> Vec<String> {
-        let mut g = self.unlocked.write().unwrap();
-        let mut closed: BTreeSet<String> = g
+    /// Reads already refuse an expired identity, so this changes no answer; it
+    /// exists so the daemon can do the work that follows a close — rebuild the
+    /// `UserStore` that bound the keys at load time — and log it, on a timer
+    /// rather than on whichever request happens to arrive next. It takes
+    /// nothing, because the daemon takes each end under that person's own lock
+    /// ([`Self::take_end`]), the lock the rebuild that follows is made under.
+    pub fn ending(&self, now: i64) -> Vec<String> {
+        let g = self.unlocked.read().unwrap();
+        let mut ending: BTreeSet<String> = g
             .iter()
             .filter(|(_, h)| !h.live(now))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &closed {
-            g.remove(id);
+        ending.extend(
+            self.ended
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| !g.get(*id).is_some_and(|h| h.live(now)))
+                .cloned(),
+        );
+        ending.into_iter().collect()
+    }
+
+    /// Take this identity's end, if it has one by `now`: drop it if it is held
+    /// past its window, or take the end a read met first. Answers whether an end
+    /// was taken, so the caller closes it and nothing names it again.
+    ///
+    /// An identity held and open at `now` answers `false`, and an end a read
+    /// met before it is dropped, not named: the person has unlocked again, and
+    /// their keys are the ones the unlock restored, so there is nothing to
+    /// close. One end is taken once, whoever met it.
+    pub fn take_end(&self, user_id: &str, now: i64) -> bool {
+        let mut g = self.unlocked.write().unwrap();
+        let pending = self.ended.lock().unwrap().remove(user_id);
+        match g.get(user_id) {
+            Some(h) if h.live(now) => false,
+            Some(_) => {
+                g.remove(user_id);
+                true
+            }
+            None => pending,
         }
-        let pending = std::mem::take(&mut *self.ended.lock().unwrap());
-        closed.extend(pending.into_iter().filter(|id| !g.get(id).is_some_and(|h| h.live(now))));
-        closed.into_iter().collect()
     }
 
     /// Drop this identity if its window has closed by `now`, and keep the end
-    /// for the sweep.
+    /// for the daemon's close.
     ///
     /// Read-check first, so the common case — a live identity — never takes
     /// the write lock; re-checked under it, since another thread may have
     /// re-armed the window between the two acquisitions. Only the removal
     /// under the write lock records the end, in the same step, so a read that
     /// finds nothing held, or something still live, records nothing, and the
-    /// sweep names the end once whoever met it first.
+    /// end is taken once whoever met it first.
     fn evict_if_expired(&self, user_id: &str, now: i64) {
         {
             let g = self.unlocked.read().unwrap();
@@ -405,6 +434,16 @@ impl SecretsStore for SealedCustody {
 mod tests {
     use super::*;
     use crate::MemorySecrets;
+
+    /// What the daemon's pass does with custody: ask who is ending, then take
+    /// each end, one person at a time, and answer whose were taken.
+    fn sweep(custody: &SealedCustody, now: i64) -> Vec<String> {
+        custody
+            .ending(now)
+            .into_iter()
+            .filter(|id| custody.take_end(id, now))
+            .collect()
+    }
 
     fn custody() -> (Arc<dyn SecretsStore + Send + Sync>, SealedCustody) {
         let platform: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
@@ -694,12 +733,12 @@ mod tests {
         let now = now_secs();
         assert!(custody.set_open_until("avery", now - 1));
 
-        let closed = custody.sweep_expired(now);
+        let closed = sweep(&custody, now);
 
         assert_eq!(closed, vec!["avery".to_string()]);
         assert!(!custody.is_unlocked_for("avery"));
         assert!(custody.is_unlocked_for("sam"));
-        assert!(custody.sweep_expired(now).is_empty(), "nothing left to close");
+        assert!(sweep(&custody, now).is_empty(), "nothing left to close");
     }
 
     /// Adopt avery's root, move her deadline into the past, and return the
@@ -720,8 +759,8 @@ mod tests {
 
         assert_eq!(custody.get_secret(&avery).unwrap(), None, "the read meets the deadline");
 
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
-        assert!(custody.sweep_expired(now).is_empty(), "named once");
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
+        assert!(sweep(&custody, now).is_empty(), "named once");
     }
 
     #[test]
@@ -731,8 +770,8 @@ mod tests {
 
         custody.set_secret(&avery, "ab".repeat(32).as_str()).unwrap();
 
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
-        assert!(custody.sweep_expired(now).is_empty(), "named once");
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
+        assert!(sweep(&custody, now).is_empty(), "named once");
     }
 
     #[test]
@@ -742,8 +781,8 @@ mod tests {
 
         assert_eq!(custody.open_until("avery"), None, "the readout meets the deadline");
 
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
-        assert!(custody.sweep_expired(now).is_empty(), "named once");
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
+        assert!(sweep(&custody, now).is_empty(), "named once");
     }
 
     /// The second read finds nothing held and records nothing: one end, one name.
@@ -755,7 +794,7 @@ mod tests {
         custody.get_secret(&avery).unwrap();
         assert_eq!(custody.open_until("avery"), None);
 
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
     }
 
     /// A lock on request takes an end a read met as it takes a held identity,
@@ -767,7 +806,7 @@ mod tests {
         custody.get_secret(&avery).unwrap();
 
         assert!(custody.lock_identity("avery"), "the end is the lock's to close");
-        assert!(custody.sweep_expired(now).is_empty(), "and is not named again");
+        assert!(sweep(&custody, now).is_empty(), "and is not named again");
         assert!(!custody.lock_identity("avery"), "nothing is left to take");
     }
 
@@ -784,13 +823,13 @@ mod tests {
         custody.set_secret(&avery, "aa".repeat(32).as_str()).unwrap();
         custody.adopt_root(&avery).unwrap();
 
-        assert!(custody.sweep_expired(now_secs()).is_empty(), "an open person is not closed");
+        assert!(sweep(&custody, now_secs()).is_empty(), "an open person is not closed");
         assert_eq!(custody.get_secret(&avery).unwrap(), Some("aa".repeat(32)));
 
         let now = now_secs();
         assert!(custody.set_open_until("avery", now - 1));
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
-        assert!(custody.sweep_expired(now).is_empty(), "named once");
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
+        assert!(sweep(&custody, now).is_empty(), "named once");
     }
 
     /// One person's end met by a read names nobody else.
@@ -801,7 +840,7 @@ mod tests {
         let sam = adopt_for(&custody, "sam", "bb");
         custody.get_secret(&avery).unwrap();
 
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
         assert_eq!(custody.get_secret(&sam).unwrap(), Some("bb".repeat(32)));
         assert!(!custody.lock_identity("nobody"));
     }
@@ -870,7 +909,7 @@ mod tests {
             "precondition: a read through the store falls through to the platform's copy"
         );
         assert_eq!(custody.held(&label), None, "and held still answers nothing");
-        assert_eq!(custody.sweep_expired(now), vec!["avery".to_string()]);
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()]);
     }
 
     /// An end a read met is pending; the person unlocks again; `held` answers
@@ -891,8 +930,76 @@ mod tests {
         assert!(custody.set_open_until("avery", until));
 
         assert_eq!(custody.held(&label), Some(("d2".repeat(32), until)));
-        assert!(custody.sweep_expired(now_secs()).is_empty(), "an open person is not closed");
+        assert!(sweep(&custody, now_secs()).is_empty(), "an open person is not closed");
         assert_eq!(custody.held(&label), Some(("d2".repeat(32), until)));
+    }
+
+    // ── A pending end is one end, taken for one person ──────────────────────
+
+    /// **`lock` leaves no pending end**: after a read met avery's deadline,
+    /// `lock` re-locks the process, and nobody is ending after it.
+    #[test]
+    fn lock_leaves_no_pending_end() {
+        let (_platform, custody) = custody();
+        let (avery, now) = avery_past_her_deadline(&custody);
+        assert_eq!(custody.get_secret(&avery).unwrap(), None, "the read meets the deadline");
+        assert_eq!(custody.ending(now), vec!["avery".to_string()], "precondition: her end is pending");
+
+        custody.lock();
+
+        assert!(custody.ending(now).is_empty(), "nobody is ending after `lock`");
+        assert!(sweep(&custody, now).is_empty(), "and a sweep names nobody");
+    }
+
+    /// **A second end before the sweep is named once**: a read meets avery's
+    /// end, she unlocks, a read meets her next end, and one sweep names her
+    /// once, and nothing is left ending after it.
+    #[test]
+    fn a_second_end_before_the_sweep_is_named_once() {
+        let (_platform, custody) = custody();
+        let (avery, _) = avery_past_her_deadline(&custody);
+        assert_eq!(custody.get_secret(&avery).unwrap(), None, "the first end is met");
+
+        // `unlock_with_pin`: the restored root is stored, then adopted.
+        custody.set_secret(&avery, "aa".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&avery).unwrap();
+        let now = now_secs();
+        assert!(custody.set_open_until("avery", now - 1));
+        assert_eq!(custody.open_until("avery"), None, "the second end is met");
+
+        assert_eq!(custody.ending(now), vec!["avery".to_string()], "named once");
+        assert_eq!(sweep(&custody, now), vec!["avery".to_string()], "and taken once");
+        assert!(custody.ending(now).is_empty(), "nothing is left ending");
+        assert!(!custody.take_end("avery", now), "nothing is left to take");
+    }
+
+    /// **An end is taken for one person**: of two people past their deadlines,
+    /// taking one's leaves the other's to be answered as ending; a person held
+    /// and open is answered `false`, and their pending end is not named after.
+    #[test]
+    fn an_end_is_taken_for_one_person() {
+        let (_platform, custody) = custody();
+        let (_avery, now) = avery_past_her_deadline(&custody);
+        adopt_for(&custody, "sam", "bb");
+        assert!(custody.set_open_until("sam", now - 1));
+        assert_eq!(custody.ending(now), vec!["avery".to_string(), "sam".to_string()]);
+
+        assert!(custody.take_end("avery", now), "avery's end is taken");
+        assert_eq!(custody.ending(now), vec!["sam".to_string()], "sam's is still to be answered");
+        assert!(custody.take_end("sam", now), "and is taken in turn");
+        assert!(custody.ending(now).is_empty());
+
+        // Lee: a read meets her end, she unlocks again, and she is open.
+        let lee = adopt_for(&custody, "lee", "cc");
+        assert!(custody.set_open_until("lee", now - 1));
+        assert_eq!(custody.get_secret(&lee).unwrap(), None, "the read meets her end");
+        custody.set_secret(&lee, "cc".repeat(32).as_str()).unwrap();
+        custody.adopt_root(&lee).unwrap();
+        let now = now_secs();
+        assert!(!custody.take_end("lee", now), "a person held and open has no end to take");
+        assert!(custody.is_unlocked_for("lee"), "and stays open");
+        assert!(custody.ending(now).is_empty(), "her earlier end is not named after");
+        assert!(!custody.ended.lock().unwrap().iter().any(|id| id == "lee"), "nor kept for a later pass");
     }
 
     /// Nothing held: `held` never asks the platform, which holds the label.

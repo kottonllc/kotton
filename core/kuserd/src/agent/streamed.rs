@@ -313,6 +313,12 @@ fn opening<'a>(
             ttl_seconds,
             as_name,
         } => Box::pin(async move {
+            // A person comes onto the device under the name the invite names,
+            // so a name the rule refuses is refused first, before anything is
+            // written, registered or dialled under it.
+            if let Some(refused) = super::dispatch::not_a_user_id(user_id) {
+                return Ok(one_frame(refused));
+            }
             // An invite meets at this device's relay, and where a device sets
             // one is its own verb, so this is where its absence is refused;
             // the ceremony is handed the URL checked here and reads none of
@@ -345,19 +351,28 @@ fn opening<'a>(
             user_id,
             code,
             as_name,
-        } => Box::pin(pairing::handle_device_join(
-            Arc::clone(&ctx.runtime),
-            residency(),
-            Arc::clone(&ctx.db),
-            Arc::clone(&ctx.device_db),
-            Arc::clone(&ctx.sessions),
-            Arc::clone(&ctx.paired_keys),
-            Arc::clone(&ctx.pending_confirms),
-            user_id.clone(),
-            code.expose().to_owned(),
-            as_name.clone(),
-            pairing::JoinPolicy::Any,
-        )),
+        } => Box::pin(async move {
+            // A person comes onto the device under the name the join names,
+            // so a name the rule refuses is refused first, before anything is
+            // written, registered or dialled under it.
+            if let Some(refused) = super::dispatch::not_a_user_id(user_id) {
+                return Ok(one_frame(refused));
+            }
+            pairing::handle_device_join(
+                Arc::clone(&ctx.runtime),
+                residency(),
+                Arc::clone(&ctx.db),
+                Arc::clone(&ctx.device_db),
+                Arc::clone(&ctx.sessions),
+                Arc::clone(&ctx.paired_keys),
+                Arc::clone(&ctx.pending_confirms),
+                user_id.clone(),
+                code.expose().to_owned(),
+                as_name.clone(),
+                pairing::JoinPolicy::Any,
+            )
+            .await
+        }),
         // The operator opens a desk and waits for a browser to pair.
         // `Local`-tier, so the gate is what makes this connection the human at
         // the screen: a browser with an unknown key is admitted only while a

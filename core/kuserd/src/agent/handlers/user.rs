@@ -196,18 +196,24 @@ pub(crate) async fn logout_user(
 /// The daemon keeps no copy. The phrase is derived, committed to the KEL as a
 /// **growth** of the recovery set, used to seal recovery copies of the random
 /// roots, and returned — after which it exists only wherever the person put it.
+///
+/// The call into `core/device` reads the person's identity key and appends to
+/// their key log, so it runs under the person's lock, from before it is made
+/// until it returns: an addition and a rotation, an unlock, a close, a
+/// recovery, a credential set, a hardware binding or a removal of the same
+/// person run one at a time, and the key log names one identity key when each
+/// returns. The lock is let go before the copy is handed to the person's
+/// nodes, so no node's answer delays anything of the person's.
 pub(crate) async fn add_recovery_phrase(
     runtime: &DeviceRuntime,
+    gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
 ) -> io::Result<UserResponse> {
-    match kotton_device::users::commands::add_recovery_phrase(
-        runtime.base_dir(),
-        runtime.secrets(),
-        &user_id,
-    )
-    .await
-    {
+    let held = gates.hold(&user_id).await;
+    let added = kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), &user_id).await;
+    drop(held);
+    match added {
         Ok(recovery_key) => {
             let copies_delivered_to = deliver_recovery_copy(runtime, db, &user_id).await;
             Ok(UserResponse::RecoveryPhraseAdded {
@@ -370,23 +376,35 @@ pub(crate) async fn login_with_recovery_key(
 /// the drive recorded after the proof and the node taken back on a refusal, in
 /// this one request for every door; this is the daemon's part — the registry it
 /// hands over, the event it publishes, the response it shapes.
+///
+/// Under the person's lock from the call into `core/device` to the arm: that
+/// call seals the roots, adopts them and installs the store it reloads with
+/// them, so no close or unlock of the person falls between that install and
+/// the window it arms. The lock is the door's, not `core/device`'s.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover(
     runtime: &DeviceRuntime,
     users: &crate::residency::UserRegistry,
+    gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
     recovery_key: String,
     passphrase: String,
     vault_line: String,
 ) -> io::Result<UserResponse> {
-    match kotton_device::users::recover::recover(runtime, users, db, &user_id, &recovery_key, &passphrase, &vault_line)
-        .await
-    {
+    let held = gates.hold(&user_id).await;
+    let recovered =
+        kotton_device::users::recover::recover(runtime, users, db, &user_id, &recovery_key, &passphrase, &vault_line)
+            .await;
+    #[cfg(test)]
+    gates.at(crate::agent::custody_window::holds::RECOVER_INSTALLED, &user_id).await;
+    match recovered {
         Ok(done) => {
             // The roots were sealed under the new passphrase and taken into
             // custody; arm the window from the policy just written, as
             // `SetLockPolicy` does, rather than the default adoption applied.
-            crate::agent::custody_window::arm(runtime, runtime.base_dir(), &user_id);
+            crate::agent::custody_window::arm(&held, runtime, runtime.base_dir());
+            drop(held);
             let _ = device_users::register(runtime.base_dir(), &user_id, &done.did, None);
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
@@ -431,16 +449,25 @@ pub(crate) async fn recover(
     }
 }
 
+/// `RotateIdentity`. The call into `core/device` runs under the person's lock,
+/// from before it is made until it returns: a rotation and an unlock, a close,
+/// a recovery, a credential set, a hardware binding, an added recovery phrase,
+/// a removal or another rotation of the same person run one at a time, so the sealed copy, the key
+/// log and what custody holds name one identity key when each returns. It arms
+/// nothing.
 pub(crate) async fn rotate_identity(
     runtime: &DeviceRuntime,
+    gates: &crate::agent::custody_window::PersonGates,
     user_id: String,
     recovery_key: String,
     credential: Option<String>,
 ) -> io::Result<UserResponse> {
-    match runtime
+    let held = gates.hold(&user_id).await;
+    let rotated = runtime
         .rotate_identity_via_mnemonic(&user_id, &recovery_key, credential.as_deref())
-        .await
-    {
+        .await;
+    drop(held);
+    match rotated {
         Ok(new_key_hex) => {
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
