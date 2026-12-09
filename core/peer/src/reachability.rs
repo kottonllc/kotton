@@ -931,6 +931,11 @@ impl Reachability {
         }
     }
 
+    /// Whether the node has been told it holds people ([`holds_people`](Self::holds_people)).
+    pub fn is_told_it_holds_people(&self) -> bool {
+        self.standings.read().pads.is_some()
+    }
+
     /// The Ed25519 key of each standing registered, in the order they were.
     pub fn standing_keys(&self) -> Vec<[u8; 32]> {
         self.standings.read().standings.iter().map(Standing::public).collect()

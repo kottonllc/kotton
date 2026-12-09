@@ -159,6 +159,12 @@ pub struct Introducer {
 }
 
 impl Introducer {
+    /// The standing this introducer opens listeners for, for a test.
+    #[cfg(test)]
+    pub(crate) fn whom(&self) -> &Whom {
+        &self.whom
+    }
+
     /// Open a listener for `peer_key`, hearing only `expect`, for this introducer's standing,
     /// and serve its one session ([`DeviceRuntime::open_introduction`]).
     pub async fn open(
@@ -191,6 +197,19 @@ impl DeviceRuntime {
             introductions: Arc::clone(&self.introductions),
             whom: Whom::Node(self.machine_key.verifying_key().to_bytes()),
         }
+    }
+
+    /// Lend the verb that opens an introduced listener for `user_id`'s standing, as
+    /// [`Self::set_for`] answers their set: at a node told it holds people, for their standing,
+    /// registered or served, and `None` where they do not stand; at a node not told, the node's
+    /// own ([`Self::introducer`]). A listener it opens is opened only while that standing is
+    /// served.
+    pub fn introducer_for(&self, user_id: &str) -> Option<Introducer> {
+        if !self.reachability.is_told_it_holds_people() {
+            return Some(self.introducer());
+        }
+        self.reachability.person_standing(user_id)?;
+        Some(Introducer { introductions: Arc::clone(&self.introductions), whom: Whom::Person(user_id.to_string()) })
     }
 
     /// Open a listener for `peer_key`, hearing only `expect`, for the node's own standing, and

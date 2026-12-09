@@ -105,6 +105,30 @@ impl DeviceRuntime {
         self.reachability.admission_of(&self.machine_key.verifying_key().to_bytes()).unwrap_or_default()
     }
 
+    /// The live set of `user_id`'s standing, for the daemon to seed from that person's records
+    /// and keep current. At a node told it holds people
+    /// ([`Reachability::holds_people`](kotton_peer::Reachability::holds_people)), the set of their
+    /// standing, registered or served, and `None` where they do not stand; at a node not told, the
+    /// node's own ([`node_set`](Self::node_set)), whoever is named.
+    pub fn set_for(&self, user_id: &str) -> Option<Arc<RwLock<HashSet<VerifyingKey>>>> {
+        if self.reachability.is_told_it_holds_people() {
+            self.reachability.set_of_person(user_id)
+        } else {
+            Some(self.node_set())
+        }
+    }
+
+    /// The live admission of `user_id`'s standing, as [`set_for`](Self::set_for) answers their
+    /// set: theirs at a node told it holds people, `None` where they do not stand there, and the
+    /// node's own ([`node_admission`](Self::node_admission)) at a node not told. Cloning shares.
+    pub fn admission_for(&self, user_id: &str) -> Option<kotton_net::transport::Admission> {
+        if self.reachability.is_told_it_holds_people() {
+            self.reachability.admission_of_person(user_id)
+        } else {
+            Some(self.node_admission())
+        }
+    }
+
     /// Live-apply a reachability config change (e.g. a runtime `relay set`) — no
     /// restart. See [`Reachability::reconfigure`](kotton_peer::Reachability::reconfigure).
     ///
@@ -114,5 +138,73 @@ impl DeviceRuntime {
         let applied = self.reachability.reconfigure(nat).await;
         self.reach_changed.notify_one();
         applied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotton_peer::reachability::Whom;
+
+    fn key(n: u8) -> VerifyingKey {
+        VerifyingKey::from_bytes(&ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()).unwrap()
+    }
+
+    fn handler() -> kotton_peer::PeerHandler {
+        kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ())
+    }
+
+    async fn runtime(temp: &tempfile::TempDir) -> DeviceRuntime {
+        DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// **A person's set is their standing's, and nobody else's.** At a runtime told it holds
+    /// people, where alice stands served and bob registered and not served: a key put in alice's
+    /// set is in neither bob's nor the node's; bob's set and admission are his standing's; carol,
+    /// who does not stand, has none, and is lent no introducer. At a runtime not told, each read
+    /// answers the node's, whoever is named.
+    #[tokio::test]
+    async fn a_persons_set_is_their_standings_and_nobody_elses() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        rt.reachability.holds_people();
+        assert!(rt.person_stands_under_a_new_key("alice", None, handler()).await.unwrap());
+        kotton_identity::provisioning::store_device_key(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        assert!(rt.person_registers("bob").unwrap());
+
+        let alices = rt.set_for("alice").expect("alice stands");
+        alices.write().unwrap().insert(key(1));
+        assert!(Arc::ptr_eq(&alices, &rt.reachability.set_of_person("alice").unwrap()), "alice's standing's set");
+        let bobs = rt.set_for("bob").expect("bob is registered");
+        assert!(Arc::ptr_eq(&bobs, &rt.reachability.set_of_person("bob").unwrap()), "bob's standing's set");
+        assert!(!bobs.read().unwrap().contains(&key(1)), "alice's key is in bob's set");
+        assert!(!rt.node_set().read().unwrap().contains(&key(1)), "alice's key is in the node's set");
+        assert!(rt.set_for("carol").is_none(), "carol does not stand");
+
+        rt.admission_for("alice").unwrap().tips.write().unwrap().insert("alice's".into(), kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[2; 32]), &[]));
+        assert_eq!(rt.reachability.admission_of_person("alice").unwrap().tips.read().unwrap().len(), 1, "alice's standing's admission");
+        assert!(rt.admission_for("bob").unwrap().tips.read().unwrap().is_empty(), "alice's admission is bob's");
+        assert!(rt.node_admission().tips.read().unwrap().is_empty(), "alice's admission is the node's");
+        assert!(rt.admission_for("carol").is_none(), "carol does not stand");
+
+        assert_eq!(rt.introducer_for("alice").map(|i| i.whom().clone()), Some(Whom::Person("alice".into())));
+        assert_eq!(rt.introducer_for("bob").map(|i| i.whom().clone()), Some(Whom::Person("bob".into())));
+        assert!(rt.introducer_for("carol").is_none(), "carol does not stand");
+
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        let node = Whom::Node(rt.machine_key().verifying_key().to_bytes());
+        for person in ["alice", "carol"] {
+            assert!(Arc::ptr_eq(&rt.set_for(person).unwrap(), &rt.node_set()), "{person}: the node's set");
+            rt.admission_for(person).unwrap().tips.write().unwrap().insert(person.into(), kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[3; 32]), &[]));
+            assert!(rt.node_admission().tips.read().unwrap().contains_key(person), "{person}: the node's admission");
+            assert_eq!(rt.introducer_for(person).map(|i| i.whom().clone()), Some(node.clone()), "{person}: the node's introducer");
+        }
     }
 }

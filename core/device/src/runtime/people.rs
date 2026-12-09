@@ -54,7 +54,7 @@ impl DeviceRuntime {
     /// ([`kotton_identity::provisioning::read_device_key`]) and register their standing under it
     /// with the time the read gave, as one step under their lock. A standing registered is in no
     /// door and holds no reservation until it is served ([`Self::person_served`]), so a caller can
-    /// fill its set and admission between the two.
+    /// fill its set and admission between the two ([`Self::set_for`], [`Self::admission_for`]).
     /// Where they stand already under the key read, their standing is kept: its identity, its
     /// handler, its connections and its reservations, and it takes the time read. Under another
     /// key it is replaced.
