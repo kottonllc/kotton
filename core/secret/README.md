@@ -57,13 +57,15 @@ are kept in this process's memory and not as plaintext in the keychain:
   operation. It is called only once a sealed copy exists, or a restart would lose the key.
 - Roots are held grouped by the identity that owns them (the owner is read from the label,
   never searched for), so `lock_identity(user_id)` drops one person's roots and no one
-  else's; `lock()` drops all of them.
+  else's; `lock()` drops all of them, and every end a read met with them.
 - Every identity held has a deadline: `DEFAULT_WINDOW_SECS`, twelve hours, until the person
-  sets their own. A fresh credential re-arms it (`set_open_until`), a read past it reads as
-  locked, and `sweep_expired` names the identities whose window closed so the daemon can
-  rebuild their stores. An end a read meets first is kept until the sweep takes it, so the
-  sweep names every end once, whoever met it; `lock_identity` takes a pending end as it takes
-  a held one.
+  sets their own. A fresh credential re-arms it (`set_open_until`), and a read past it reads as
+  locked. `ending(now)` answers who is ending — held past the window, or met by a read — and
+  takes nothing; `take_end(user_id, now)` takes one person's end, so the daemon takes each end
+  under that person's own lock, the lock their store's rebuild is made under. An end a read
+  meets first is kept until it is taken, once, whoever met it: one person has one pending end,
+  and a person held and open again has none to take. `lock_identity` takes a pending end as it
+  takes a held one.
 - A read looks in memory first and then in the platform store; anything that is not a root
   passes straight through.
 

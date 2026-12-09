@@ -271,6 +271,7 @@ impl DeviceDaemon {
             &self.ceremonies,
             &self.user_dbs,
             &self.event_log_tasks,
+            &self.gates,
             &self.device_db,
             &self.connected_peers,
             &self.surface_proxy,

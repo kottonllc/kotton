@@ -183,6 +183,9 @@ pub struct DaemonOccupantHost<'a> {
     /// The live per-account event-log tasks, because an unlock at this door
     /// starts the account's log again (`custody_window::rekey_resident_store`).
     pub event_log_tasks: &'a crate::event_log::EventLogTasks,
+    /// Each person's lock, the daemon's, because an unlock at this door is made
+    /// under the person's (`custody_window::open_person`).
+    pub gates: &'a super::custody_window::PersonGates,
     /// The long-lived ceremony registry.
     ///
     /// Not built from this host's borrows: a ceremony outlives the call that
@@ -300,32 +303,31 @@ impl DaemonOccupantHost<'_> {
                 }
             };
 
-        // The roots back from the vault when the store does not hold them — the
-        // one check both doors make (`custody_window::restore_roots_if_absent`).
-        // A store that could not say whether it holds them, or a sealed copy
-        // that does not open under the passphrase the record accepted, refuses
-        // the unlock, and the session just opened is closed again: nothing past
-        // here can read a key the store cannot.
-        if let Err(e) = super::custody_window::restore_roots_if_absent(self.runtime, user_id, credential).await {
-            self.sessions.write().unwrap().remove(&token);
-            return Err(RunnerAuthError::Daemon { message: e.to_string() });
+        // The one function both doors call (`custody_window::open_person`),
+        // under the person's lock: the roots back from the vault when the store
+        // does not hold them, then the resident store rebuilt with the key the
+        // unlock restored. A store that could not say whether it holds them, or
+        // a sealed copy that does not open under the passphrase the record
+        // accepted, refuses the unlock, and the session just opened is closed
+        // again: nothing past here can read a key the store cannot. Without the
+        // rebuild the relaunch that follows lands on a desk over a store that
+        // refuses every read — no roots, and a Networking notice saying the
+        // node holds no key. This door arms nothing.
+        let residence = super::custody_window::Residence {
+            runtime: self.runtime,
+            users: self.users,
+            user_dbs: self.user_dbs,
+            record_stores: self.record_stores,
+            event_log_tasks: self.event_log_tasks,
+            gates: self.gates,
+        };
+        match super::custody_window::open_person(residence, self.base, user_id, credential, false).await {
+            Ok((held, _)) => drop(held),
+            Err(e) => {
+                self.sessions.write().unwrap().remove(&token);
+                return Err(RunnerAuthError::Daemon { message: e.to_string() });
+            }
         }
-        // **And the resident store is rebuilt with the key the unlock restored.**
-        // The IPC arm does this, and so must this door: the daemon loaded this
-        // person keyless at boot, the passphrase was right, the relaunch that
-        // follows is for a named person, and without the rebuild it lands on a
-        // desk over a store that refuses every read — no roots, and a
-        // Networking notice saying the node holds no key. One function for both
-        // doors, so neither can be fixed alone.
-        super::custody_window::rekey_resident_store(
-            self.runtime,
-            self.users,
-            self.user_dbs,
-            self.event_log_tasks,
-            self.base,
-            user_id,
-        )
-        .await;
         // The credential opened a session for this user, which is the whole of
         // what [`Self::unlocked_as`] reports. Recorded here rather than in each
         // verb because both doors — `unlock`, which resolves the one registered
@@ -1703,6 +1705,7 @@ pub fn occupant_host<'a>(
     ceremonies: &'a super::ceremony::Ceremonies,
     user_dbs: &'a crate::db::user_db::UserDbMap,
     event_log_tasks: &'a crate::event_log::EventLogTasks,
+    gates: &'a super::custody_window::PersonGates,
     // kdeviced's configuration pool and the live connected-peer set — **taken
     // here and never stored**, because what the host holds is the projection
     // built from them and not the two of them. One place knows the shape.
@@ -1721,6 +1724,7 @@ pub fn occupant_host<'a>(
         base,
         user_dbs,
         event_log_tasks,
+        gates,
         db,
         record_stores,
         ceremonies,

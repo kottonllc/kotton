@@ -84,6 +84,9 @@ pub struct Ceremonies {
     /// `device_db` below is: an occupant host built here can take an unlock,
     /// and an unlock starts the account's log again. Not used here.
     pub event_log_tasks: crate::event_log::EventLogTasks,
+    /// Each person's lock, the daemon's, carried for the same reason: an unlock
+    /// at an occupant host built here is made under the person's. Not used here.
+    pub gates: crate::agent::custody_window::PersonGates,
     /// kdeviced's configuration pool and the live connected-peer set, carried
     /// for one reason: a pairing frame builds an occupant host to push to, and
     /// that host needs the read-only machine projection like every other one.
@@ -135,6 +138,7 @@ impl Ceremonies {
         secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync>,
         user_dbs: crate::db::user_db::UserDbMap,
         event_log_tasks: crate::event_log::EventLogTasks,
+        gates: crate::agent::custody_window::PersonGates,
         device_db: Arc<SqlitePool>,
         connected_peers: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
         browsers: crate::agent::browser_channel::BrowserAdmissions,
@@ -157,6 +161,7 @@ impl Ceremonies {
             secrets,
             user_dbs,
             event_log_tasks,
+            gates,
             device_db,
             connected_peers,
             browsers,
@@ -362,6 +367,7 @@ impl Ceremonies {
             self,
             &self.user_dbs,
             &self.event_log_tasks,
+            &self.gates,
             &self.device_db,
             &self.connected_peers,
             &self.surface,

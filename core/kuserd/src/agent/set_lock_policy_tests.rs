@@ -230,6 +230,7 @@ async fn a_passphrase_sealed_but_not_recorded_opens_no_session_once_the_keys_are
         &ctx.ceremonies,
         &ctx.user_dbs,
         &ctx.event_log_tasks,
+        &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
         &ctx.surface_proxy,

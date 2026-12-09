@@ -232,6 +232,11 @@ pub(super) struct AgentContext {
     pub(super) device_db: Arc<SqlitePool>,
     pub(super) user_dbs: crate::db::user_db::UserDbMap,
     pub(super) event_log_tasks: crate::event_log::EventLogTasks,
+    /// Each person's lock, the daemon's (`custody_window::PersonGates`): every
+    /// close of a person and every door that opens, seals for, recovers,
+    /// rotates or removes them takes theirs. Handed to every holder as the
+    /// registry is, so two daemons in one process share none.
+    pub(super) gates: custody_window::PersonGates,
     pub(super) base: PathBuf,
     pub(super) started_at: Instant,
     pub(super) sessions: sessions::SessionMap,
@@ -275,6 +280,20 @@ pub(super) struct AgentContext {
     pub(super) runner: PathBuf,
 }
 
+impl AgentContext {
+    /// What a close or an unlock changes beside custody, borrowed for one call.
+    pub(super) fn residence(&self) -> custody_window::Residence<'_> {
+        custody_window::Residence {
+            runtime: &self.runtime,
+            users: &self.users,
+            user_dbs: &self.user_dbs,
+            record_stores: &self.record_stores,
+            event_log_tasks: &self.event_log_tasks,
+            gates: &self.gates,
+        }
+    }
+}
+
 /// Who a daemon serves and who supervises it: the one person it is
 /// for, and where their machine's `kdeviced` listens. See
 /// [`DeviceDaemon::new_supervised`].
@@ -314,6 +333,8 @@ pub struct DeviceDaemon {
     /// Live per-user event-log tasks. Held so logout can stop a user's log
     /// before closing the pool that log writes through.
     event_log_tasks: crate::event_log::EventLogTasks,
+    /// Each person's lock. See [`AgentContext::gates`].
+    gates: custody_window::PersonGates,
     /// The device log's task. Held for the same reason the per-user handles are:
     /// it owns a clone of `db`, so shutdown has to stop it before closing that
     /// pool, or the log writes into a closed one.
@@ -809,6 +830,9 @@ impl DeviceDaemon {
             Arc::new(RwLock::new(HashMap::new()));
         let browser_channels: browser_channel::BrowserChannels =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        // Each person's lock, one set for this daemon: the ceremony registry's
+        // occupant hosts take the same locks every other door does.
+        let gates = custody_window::PersonGates::default();
         let ceremonies = ceremony::Ceremonies::new(
             Arc::clone(&runtime),
             users.clone(),
@@ -826,6 +850,7 @@ impl DeviceDaemon {
             runtime.secrets_arc(),
             Arc::clone(&user_dbs),
             Arc::clone(&event_log_tasks),
+            gates.clone(),
             Arc::clone(&device_db),
             Arc::clone(&connected_peers),
             browser_channel::BrowserAdmissions::new(
@@ -846,6 +871,7 @@ impl DeviceDaemon {
             device_db,
             user_dbs,
             event_log_tasks,
+            gates,
             base,
             started_at: Instant::now(),
             sessions,
@@ -1127,6 +1153,9 @@ impl DeviceDaemon {
             Arc::new(RwLock::new(HashMap::new()));
         let browser_channels: browser_channel::BrowserChannels =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        // Each person's lock, one set for this daemon: the ceremony registry's
+        // occupant hosts take the same locks every other door does.
+        let gates = custody_window::PersonGates::default();
         let ceremonies = ceremony::Ceremonies::new(
             Arc::clone(&runtime),
             users.clone(),
@@ -1144,6 +1173,7 @@ impl DeviceDaemon {
             runtime.secrets_arc(),
             Arc::clone(&user_dbs),
             Arc::clone(&event_log_tasks),
+            gates.clone(),
             Arc::clone(&device_db),
             Arc::clone(&connected_peers),
             browser_channel::BrowserAdmissions::new(
@@ -1164,6 +1194,7 @@ impl DeviceDaemon {
             device_db,
             user_dbs,
             event_log_tasks,
+            gates,
             base,
             started_at: Instant::now(),
             // The hoisted maps, not fresh ones: the ceremony registry above was
@@ -1239,6 +1270,7 @@ impl DeviceDaemon {
             &self.user_dbs,
             &self.record_stores,
             &self.event_log_tasks,
+            &self.gates,
             now,
         )
         .await
@@ -1422,6 +1454,7 @@ impl DeviceDaemon {
             this.user_dbs.clone(),
             this.record_stores.clone(),
             Arc::clone(&this.event_log_tasks),
+            this.gates.clone(),
         );
         // The vault's doors: topped up and picked up on a timer.
         vault_doors::spawn(
@@ -1808,6 +1841,7 @@ impl DeviceDaemon {
             device_db: Arc::clone(&this.device_db),
             user_dbs: Arc::clone(&this.user_dbs),
             event_log_tasks: Arc::clone(&this.event_log_tasks),
+            gates: this.gates.clone(),
             base: this.base.clone(),
             started_at: this.started_at,
             sessions: Arc::clone(&this.sessions),
