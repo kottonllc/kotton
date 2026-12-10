@@ -1388,8 +1388,9 @@ impl DeviceDaemon {
         //
         // The device's one standing, under its key, is served by one handler:
         // whatever is admitted under it, at the peer listener, a reservation or a
-        // carrier's link or an introduction, is served by it.
-        this.runtime.stand_node(this.build_peer_handler());
+        // carrier's link or an introduction, is served by it. A listener started
+        // before `serve` gave it already, and keeps it.
+        this.serve_node_unless_served();
         if let Some(port) = this.runtime.config().peer_listen_port {
             this.runtime
                 .start_peer_listener(port)
@@ -2070,10 +2071,19 @@ impl DeviceDaemon {
     /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
     /// the runtime crate stays free of a direct SQLite dep.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
+        self.serve_node_unless_served();
+        self.runtime.start_peer_listener(port).await
+    }
+
+    /// Give the device's standing its handler ([`Self::build_peer_handler`]) where it has none.
+    /// A handler already given is kept, and with it the standing and every connection admitted
+    /// under it: giving one again would make the standing another, which serves none of them.
+    /// Every start of the device's doors asks here, so which of them comes first is not what
+    /// holds it.
+    fn serve_node_unless_served(self: &Arc<Self>) {
         if !self.runtime.node_is_served() {
             self.runtime.stand_node(self.build_peer_handler());
         }
-        self.runtime.start_peer_listener(port).await
     }
 }
 
