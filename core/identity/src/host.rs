@@ -22,11 +22,18 @@
 //!   operation. Handing over the custody handle would have offered every
 //!   credential-gated operation to code that wanted one of them.
 //!
+//! A person's device key is reached the same way: custody's three calls for its
+//! entry ([`ProvisioningHost::read_device_key_root`],
+//! [`ProvisioningHost::keep_device_key_root`],
+//! [`ProvisioningHost::adopt_device_key_root`]), each taking that one label, and
+//! no general read of a root from memory, which provisioning has no use for.
+//!
 //! That is the distinction RFC-0080 draws between the withdrawn `UserHandle`
 //! trait and the `MemberStore` inversion: **a trait that relocates a reach is
 //! not worth having; one that shrinks it is.**
 
 use anyhow::Result;
+use kotton_secret::ReadsFrom;
 use kotton_sys::secret::{DeviceBinding, SecretsStore};
 use std::path::Path;
 
@@ -79,11 +86,28 @@ pub trait ProvisioningHost: Send + Sync {
     /// copy be purged from platform storage afterwards.
     fn adopt_root(&self, label: &str) -> Result<bool>;
 
-    /// A root memory custody holds, with the time custody stops holding it, in
-    /// one read: `None` where custody does not hold it, or holds it no longer.
-    /// Never read from the platform's store, whatever that store holds — the
-    /// read a person's device key takes where they have a sealed copy here.
-    fn held(&self, label: &str) -> Option<(String, i64)>;
+    /// A person's device key, as custody's own read of it answers
+    /// (`SealedCustody::read_device_key_root`): its text kept under `label`, with
+    /// the time custody stops holding it where memory holds it; where memory holds
+    /// none, nothing for [`ReadsFrom::Memory`] whatever the platform's store holds,
+    /// and the platform's store's text with no time for
+    /// [`ReadsFrom::MemoryThenPlatform`]. `label` is that key's label exactly, or
+    /// the call is an error, and so is a store that cannot answer.
+    ///
+    /// The host offers no general read of a root from memory: this is the entry's
+    /// one read, and the key's type is made from its text by provisioning alone.
+    fn read_device_key_root(&self, label: &str, from: ReadsFrom) -> Result<Option<(String, Option<i64>)>>;
+
+    /// Keep `value` as a person's device key under `label`, through custody's own
+    /// write of it (`SealedCustody::keep_device_key_root`): replaced in memory
+    /// where custody holds it, written to the platform's store otherwise.
+    fn keep_device_key_root(&self, label: &str, value: &str) -> Result<()>;
+
+    /// Take a person's device key into memory custody and remove the platform's
+    /// copy, through custody's own adoption of it
+    /// (`SealedCustody::adopt_device_key_root`), returning whether a copy was
+    /// removed. [`Self::adopt_root`] refuses that label.
+    fn adopt_device_key_root(&self, label: &str) -> Result<bool>;
 
     /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
     /// sealed copy seals is done, whichever way it ended, held or not. Called once for the

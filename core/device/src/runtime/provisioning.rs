@@ -56,8 +56,20 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         Ok(self.custody().adopt_root(label)?)
     }
 
-    fn held(&self, label: &str) -> Option<(String, i64)> {
-        self.custody().held(label)
+    fn read_device_key_root(
+        &self,
+        label: &str,
+        from: kotton_secret::ReadsFrom,
+    ) -> anyhow::Result<Option<(String, Option<i64>)>> {
+        Ok(self.custody().read_device_key_root(label, from)?)
+    }
+
+    fn keep_device_key_root(&self, label: &str, value: &str) -> anyhow::Result<()> {
+        Ok(self.custody().keep_device_key_root(label, value)?)
+    }
+
+    fn adopt_device_key_root(&self, label: &str) -> anyhow::Result<bool> {
+        Ok(self.custody().adopt_device_key_root(label)?)
     }
 
     fn device_key_moved(&self, user_id: &str) {
