@@ -35,7 +35,7 @@ async fn devices_at(vault: &RunningVault, user: &str) -> u32 {
 /// What the vault answers `device`, dialling it under its own key, for `alice`'s capacity.
 async fn capacity_as(device: &RunningDevice, vault: &VaultIdentity) -> Result<UserResponse, String> {
     let request = serde_json::to_vec(&VaultPeerRequest::VaultCapacity { user_id: USER.into() }).unwrap();
-    try_ask_the_vault_as(device, vault, request).await
+    crate::vault::try_ask_the_vault_for(&device.daemon.runtime(), USER, vault, request).await
 }
 
 /// Whether the vault answered as to a device it admits for `alice`.
@@ -102,15 +102,18 @@ async fn a_device_its_admitter_introduces_reaches_the_persons_drive_until_revoke
 /// drive refuses it and keeps refusing C.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_not_introduced_under_the_identity_is_refused_at_the_drive() {
-    use ed25519_dalek::Signer as _;
     init_crypto();
     let vault = spawn_vault("vault").await;
     let (a, _client_a, drive) = a_person_with_a_drive(&vault).await;
-    let c = spawn_device("device C").await;
-    let mut client_c = connect_when_ready(&c.ipc, "client C").await;
-    let (c_did, c_key_hex) = client_c.get_node_identity().await.expect("C's identity");
+    // C's key: a device's key no join of alice's ever announced.
+    let c = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let c_key_hex = hex::encode(c.verifying_key().to_bytes());
+    let c_did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&c.verifying_key().to_bytes()).unwrap().to_string();
+    let capacity = serde_json::to_vec(&VaultPeerRequest::VaultCapacity { user_id: USER.into() }).unwrap();
+    let no_offer = kotton_net::transport::CircuitOffer::default();
+    let c_asks = || crate::vault::try_ask_the_vault_with(&c, &no_offer, &drive, capacity.clone());
 
-    let refused = capacity_as(&c, &drive).await;
+    let refused = c_asks().await;
     assert!(!admitted(&refused), "a key nobody introduced was admitted: {refused:?}");
     // Refused at the handshake, before any rule of the vault's is read: C's
     // key is on no allowlist and offers no key events, so the exchange ends at
@@ -132,8 +135,7 @@ async fn a_key_not_introduced_under_the_identity_is_refused_at_the_drive() {
         public_key: hex::decode(&c_key_hex).unwrap().try_into().unwrap(),
         said_at_ms: 1,
     };
-    let not_the_identity = kotton_peer::daemon::nodes::load_device_operational_key(&*a.secrets).expect("A's device key");
-    let signature = not_the_identity.sign(&change.signed_bytes(USER)).to_bytes().to_vec();
+    let signature = a.daemon.runtime().sign_as_device_of(USER, &change.signed_bytes(USER)).expect("A's key of the person's reads").to_vec();
     let request = serde_json::to_vec(&VaultPeerRequest::TenantDevice { user_id: USER.into(), change, signature }).unwrap();
     let answer = try_ask_the_vault_as(&a, &drive, request).await.expect("A reaches the drive");
     match answer {
@@ -141,7 +143,7 @@ async fn a_key_not_introduced_under_the_identity_is_refused_at_the_drive() {
         other => panic!("an admit not signed under the identity was taken: {other:?}"),
     }
     assert_eq!(devices_at(&vault, USER).await, 1, "nobody was added");
-    assert!(!admitted(&capacity_as(&c, &drive).await), "C is still refused");
+    assert!(!admitted(&c_asks().await), "C is still refused");
 }
 
 
@@ -383,9 +385,8 @@ async fn a_join_the_joiner_refuses_leaves_no_row_on_the_issuer_and_no_admission_
     let vault = spawn_vault("vault").await;
     let (_a, mut client_a, drive) = a_person_with_a_drive(&vault).await;
     let b = spawn_device("device B").await;
-    let mut client_b = connect_when_ready(&b.ipc, "client B").await;
-    let (_, b_key_hex) = client_b.get_node_identity().await.expect("B's identity");
-    let b_key: [u8; 32] = hex::decode(&b_key_hex).unwrap().try_into().unwrap();
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let rows_before = client_a.list_nodes(USER).await.expect("A's rows");
     // As an earlier build could have stored it: no writer of this build puts
     // a DID beside a key it does not name (kottonllc/kotton#597, 27A).
     let other = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
@@ -402,10 +403,12 @@ async fn a_join_the_joiner_refuses_leaves_no_row_on_the_issuer_and_no_admission_
     assert!(issuer.contains("nothing to revoke") && issuer.contains("This device was not joined"), "{issuer}");
 
     let rows = client_a.list_nodes(USER).await.expect("A's rows");
-    assert!(
-        rows.iter().all(|n| n.public_key != b_key),
+    assert_eq!(
+        rows.iter().map(|n| n.public_key).collect::<Vec<_>>(),
+        rows_before.iter().map(|n| n.public_key).collect::<Vec<_>>(),
         "A keeps a row for the device that refused the join: {rows:?}"
     );
+    assert!(b.daemon.runtime().device_public_key(USER).is_none(), "B kept the key its refused join announced");
     assert_eq!(devices_at(&vault, USER).await, 1, "the drive was told of the device that refused the join");
     assert!(!admitted(&capacity_as(&b, &drive).await), "the drive admits the device that refused the join");
     assert!(b.daemon.drives(USER).await.expect("B's drives").is_empty(), "B recorded the drive it refused");

@@ -568,7 +568,7 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::CircuitOffer;
-    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
+    use kotton_peer::nat::DirectDial;
     use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::UserResponse;
@@ -591,10 +591,9 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
     let a_pub: [u8; 32] = hex::decode(a_key_hex).unwrap().try_into().unwrap();
     let a_addr: std::net::SocketAddr = format!("127.0.0.1:{}", peer_port(&a.daemon.runtime())).parse().unwrap();
 
-    // B dials as itself: its operational key, A's direct address.
-    let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
+    // B dials as alice's device: her key on B, A's direct address.
     let offer = CircuitOffer::default();
-    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+    let conn = match b.daemon.runtime().dial_directly_as("alice", &offer, a_pub, a_addr).await.expect("alice's key reads on B") {
         DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
@@ -641,7 +640,7 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::CircuitOffer;
-    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
+    use kotton_peer::nat::DirectDial;
     use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{UserRequest, UserResponse};
@@ -669,9 +668,8 @@ async fn a_live_record_insert_from_a_paired_peer_leaves_no_record_on_the_device(
     let a_pub: [u8; 32] = hex::decode(a_key_hex).unwrap().try_into().unwrap();
     let a_addr: std::net::SocketAddr = format!("127.0.0.1:{}", peer_port(&a.daemon.runtime())).parse().unwrap();
 
-    let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
     let offer = CircuitOffer::default();
-    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+    let conn = match b.daemon.runtime().dial_directly_as("alice", &offer, a_pub, a_addr).await.expect("alice's key reads on B") {
         DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
@@ -719,7 +717,7 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
     use crate::common::{enroll_streamed_as, init_crypto, peer_port};
     use crate::vault::spawn_device;
     use kotton_net::transport::CircuitOffer;
-    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
+    use kotton_peer::nat::DirectDial;
     use kotton_peer::{DirectChannel, PeerChannel as _};
     use kotton_schemas::membership::Posture;
     use kotton_wire::ipc::{PeerRequest, UserResponse};
@@ -740,9 +738,8 @@ async fn a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no
     let a_pub: [u8; 32] = hex::decode(a_key_hex).unwrap().try_into().unwrap();
     let a_addr: std::net::SocketAddr = format!("127.0.0.1:{}", peer_port(&a.daemon.runtime())).parse().unwrap();
 
-    let b_key = kotton_peer::daemon::nodes::load_device_operational_key(&*b.secrets).expect("B's device key");
     let offer = CircuitOffer::default();
-    let conn = match direct_dial(&b_key, &offer, a_pub, Some(a_addr), &NatConfig::default(), None).await {
+    let conn = match b.daemon.runtime().dial_directly_as("alice", &offer, a_pub, a_addr).await.expect("alice's key reads on B") {
         DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens A's peer acceptor directly: {other:?}"),
     };
@@ -946,7 +943,7 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
         .create_user("alice", crate::common::TEST_PASSPHRASE)
         .await
         .expect("create_user on A");
-    let (mut client_a, _client_b, _node_b) =
+    let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, "alice", "device-a", "device-b", Posture::Full).await;
     let (_, a_key_hex) = client_a.get_node_identity().await.expect("A's identity");
     let a_pub: [u8; 32] = hex::decode(a_key_hex).unwrap().try_into().unwrap();
@@ -997,13 +994,20 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     assert_eq!(keys.relay_of("alice", &a_pub, &relay_url), Some(relay_id), "the relay is still learned");
     assert_eq!(conn.learned_relay(), Some(relay_url.as_str()));
 
-    // No row: A pairs B for carol, and B keeps no row for A under carol.
-    let b_pub = b_rt.machine_key_bytes();
+    // No row: carol stands on both, A pairs B's key of hers for her, and B keeps no row for A
+    // under her.
+    client_a.create_user("carol", crate::common::TEST_PASSPHRASE).await.expect("carol on A");
+    client_b.create_user("carol", crate::common::TEST_PASSPHRASE).await.expect("carol on B");
+    let a_carol = a_rt.person_standing("carol").expect("carol stands on A").public;
+    let b_carol = b_rt.person_standing("carol").expect("carol stands on B").public;
+    let b_carol = kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_carol).unwrap();
     let a_db = a.daemon.machine_db();
-    network_db::insert_paired_node(&a_db, "b-for-carol", "carol", &kotton_crypto::ed25519::VerifyingKey::from_bytes(&b_pub).unwrap(), "[]", 0, Some("full"))
+    network_db::insert_paired_node(&a_db, "b-for-carol", "carol", &b_carol, "[]", 0, Some("full"))
         .await
         .expect("A pairs B for carol");
+    a_rt.set_for("carol").expect("carol's set on A").write().unwrap().insert(b_carol);
     reach.relay_keys().hold_as_operator("carol", &relay_id, Some(&relay_url), key(5), Some(key(6)));
+    let dial = kotton_wire::peer::PairedNode { public_key: a_carol, ..dial };
     let conn = b_rt.dialer().connect(dial.clone(), "carol").await.expect("B dials A for carol");
     // The control: A's answer for carol carries the offer.
     match conn.send_sealed(SealedVerb::NodeRelay { user_id: "carol".into() }).await.expect("A answers") {
@@ -1012,6 +1016,6 @@ async fn a_dial_learns_an_offer_only_where_the_persons_rows_say_full() {
     }
     assert_eq!(keys.present_for("carol", &relay_id), None, "mine was learned from a node carol has no row for");
     assert_eq!(keys.offer_for("carol", &relay_id), None, "an offer was learned from a node carol has no row for");
-    assert_eq!(keys.relay_of("carol", &a_pub, &relay_url), Some(relay_id), "the relay is learned with no row");
+    assert_eq!(keys.relay_of("carol", &a_carol, &relay_url), Some(relay_id), "the relay is learned with no row");
     assert_eq!(conn.learned_relay(), Some(relay_url.as_str()));
 }

@@ -530,9 +530,11 @@ pub struct HeldBy {
 /// (`pins::devices`): what a sentence naming a holding device reads.
 type Names = Arc<Vec<([u8; 32], String)>>;
 
-/// The person's devices as `store` lists them, this one among them.
-async fn device_names(runtime: &DeviceRuntime, store: &UserStore) -> Names {
-    Arc::new(pins::devices(store, &runtime.machine_public_key()).await)
+/// The person's devices as `store` lists them, this one among them under `user_id`'s device
+/// key here. None where that key does not read: a sentence then names each holder as the
+/// vault said it.
+async fn device_names(runtime: &DeviceRuntime, store: &UserStore, user_id: &str) -> Names {
+    Arc::new(pins::devices(store, runtime.device_public_key(user_id).as_ref()).await)
 }
 
 /// The device whose key `did` names, under this device's name for it: `this
@@ -567,14 +569,14 @@ enum Held<'a> {
 
 impl HeldBy {
     /// The holding device, under this device's name for it ([`named_in`]).
-    async fn named(&self, runtime: &DeviceRuntime, store: &UserStore) -> String {
-        named_in(&device_names(runtime, store).await, &self.device_did)
+    async fn named(&self, runtime: &DeviceRuntime, store: &UserStore, user_id: &str) -> String {
+        named_in(&device_names(runtime, store, user_id).await, &self.device_did)
     }
 
     /// The sentence a verb refused by it says, for what it found `held` at
     /// `vault` ([`Self::sentence`]).
-    async fn said(&self, runtime: &DeviceRuntime, store: &UserStore, held: Held<'_>, vault: &str) -> String {
-        self.sentence(&self.named(runtime, store).await, held, vault)
+    async fn said(&self, runtime: &DeviceRuntime, store: &UserStore, user_id: &str, held: Held<'_>, vault: &str) -> String {
+        self.sentence(&self.named(runtime, store, user_id).await, held, vault)
     }
 
     /// The words of [`Self::said`], `holder` the holding device as [`named_in`]
@@ -739,12 +741,12 @@ async fn take_making(
     holds: &Holds,
 ) -> io::Result<Result<Option<Arc<Leased>>, String>> {
     let Some(vault) = making_vault(db, user_id).await? else { return Ok(Ok(None)) };
-    match Leased::take(runtime, &device_names(runtime, store).await, &vault.node, user_id, Holding::Making).await? {
+    match Leased::take(runtime, &device_names(runtime, store, user_id).await, &vault.node, user_id, Holding::Making).await? {
         Ok(making) => {
             holds.keep(&making);
             Ok(Ok(Some(making)))
         }
-        Err(held) => Ok(Err(held.said(runtime, store, Held::Making, &vault.node.id).await)),
+        Err(held) => Ok(Err(held.said(runtime, store, user_id, Held::Making, &vault.node.id).await)),
     }
 }
 
@@ -784,9 +786,11 @@ fn describe(drive: &Drive, sizes: &HashMap<([u8; 32], String), u64>, pins: &pins
 }
 
 /// What a drive's descriptors need of the whole-keeper claims, read once per
-/// verb.
+/// verb: with no row for this device where no device key of the person's reads here
+/// ([`pins::Read::now`]).
 async fn pins_now(runtime: &DeviceRuntime, records: &SqliteRecordStore, store: &UserStore, db: &SqlitePool, user_id: &str) -> io::Result<pins::Read> {
-    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, &runtime.machine_public_key()).await
+    let me = runtime.device_public_key(user_id);
+    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, me.as_ref()).await
 }
 
 /// The name of the lock a drive is held under on this device while a verb
@@ -957,7 +961,7 @@ async fn create_holding(
     let sealed_name = SealedName { name: name.clone(), id }.seal(store, &tree, true)?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
-        UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store).await, user_id, Holding::Drive(drive), lease)),
+        UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return refused(format!("drive create: the vault '{}' refused: {}", vault.node.id, quoted_cut(&message))),
         other => return refused(format!("drive create: the vault answered {}", unasked(&other))),
     }
@@ -1051,7 +1055,7 @@ async fn make_first_holding(
     let tree = drive.tree();
     let sealed_name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string() }.seal(store, &tree, true)?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
-        UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store).await, user_id, Holding::Drive(drive), lease)),
+        UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the vault '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
         other => return Err(io::Error::other(format!("the vault '{}' answered {}", vault.node.id, unasked(&other)))),
     }
@@ -1646,7 +1650,7 @@ async fn move_holding(
     // #143).
     #[cfg(feature = "test-support")]
     runtime.test_hooks.move_listed().await;
-    let names = device_names(runtime, store).await;
+    let names = device_names(runtime, store, user_id).await;
     if !seen.unanswered.is_empty() {
         return refused(format!(
             "drive move: {} did not answer, so where every copy of '{name}' is cannot be told; try again when it does",
@@ -1725,7 +1729,7 @@ async fn move_holding(
                 Ok(Err(held)) => {
                     return refused(format!(
                         "drive move: {}",
-                        held.said(runtime, store, Held::Moving(name), &dest.node.id).await
+                        held.said(runtime, store, user_id, Held::Moving(name), &dest.node.id).await
                     ))
                 }
                 Err(e) => return refused(format!("drive move: '{name}' could not be held on '{}' to finish its move ({e}); try again", dest.node.id)),
@@ -1777,7 +1781,7 @@ async fn move_holding(
         Ok(Err(held)) => {
             return refused(format!(
                 "drive move: {}",
-                held.said(runtime, store, Held::Moving(name), &source_vault.node.id).await
+                held.said(runtime, store, user_id, Held::Moving(name), &source_vault.node.id).await
             ))
         }
         Err(e) => {
@@ -1811,7 +1815,7 @@ async fn move_holding(
             Ok(Err(held)) => {
                 return refused(format!(
                     "drive move: {}",
-                    held.said(runtime, store, Held::AtDestination(name), &dest.node.id).await
+                    held.said(runtime, store, user_id, Held::AtDestination(name), &dest.node.id).await
                 ))
             }
             // Gone since it was listed, or the vault did not answer: the
@@ -1964,7 +1968,7 @@ async fn settle_copies(
     holds: &Holds,
 ) -> io::Result<SettledCopies> {
     let bus = runtime.event_bus();
-    let names = device_names(runtime, store).await;
+    let names = device_names(runtime, store, user_id).await;
     let mut settled = SettledCopies { refused: Vec::new(), from: String::new(), left: None };
     let mut left = Vec::new();
     for copy in copies {
@@ -1982,7 +1986,7 @@ async fn settle_copies(
                 held
             }
             Ok(Err(held)) => {
-                left.push(format!("{} holds the copy on '{}' now, for {}s more", held.named(runtime, store).await, vault.node.id, held.for_secs));
+                left.push(format!("{} holds the copy on '{}' now, for {}s more", held.named(runtime, store, user_id).await, vault.node.id, held.for_secs));
                 continue;
             }
             Err(e) => {

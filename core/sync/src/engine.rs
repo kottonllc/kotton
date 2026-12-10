@@ -129,7 +129,6 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
-use kotton_ed25519::VerifyingKey;
 use std::time::Instant;
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::time::{Duration, interval};
@@ -281,11 +280,6 @@ pub struct SyncEngine {
     running: Arc<Mutex<HashSet<SyncTarget>>>,
     /// Wakes the background loop (from non-async contexts such as the VFS watcher).
     notify: Arc<Notify>,
-    /// Live allowlist, read by the peer listener's handshake — reprojected from
-    /// membership after each sync pass, so a member admitted on another of the
-    /// user's nodes (pulled in by the pass) is admitted here without a restart
-    /// (RFC-0024 computed view).
-    paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     /// When each user's mount was last maintained (monotonic, for the due test).
     last_maintenance: Arc<Mutex<HashMap<String, Instant>>>,
     /// The same event in wall-clock seconds, for reporting it to a human.
@@ -312,7 +306,6 @@ impl SyncEngine {
         db: Arc<SqlitePool>,
         runtime: Arc<DeviceRuntime>,
         resources: Arc<dyn crate::SyncHost>,
-        paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
@@ -322,7 +315,6 @@ impl SyncEngine {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashSet::new())),
             notify: Arc::new(Notify::new()),
-            paired_keys,
             last_sync_at: Arc::new(RwLock::new(HashMap::new())),
             last_maintenance: Arc::new(Mutex::new(HashMap::new())),
             last_maintenance_secs: Arc::new(Mutex::new(HashMap::new())),
@@ -592,7 +584,7 @@ impl SyncEngine {
 
             for (key, target) in &to_spawn {
                 let _permit = engine.semaphore.acquire().await.ok();
-                match sync_drive_with_outcome(&engine.db, &engine.runtime, &*engine.resources, &engine.paired_keys, &key.0, target)
+                match sync_drive_with_outcome(&engine.db, &engine.runtime, &*engine.resources, &key.0, target)
                     .await
                 {
                     Ok(o) => {
@@ -1005,7 +997,7 @@ impl SyncEngine {
                 }
                 running.insert(key.clone());
             }
-            match sync_drive_with_outcome(&self.db, &self.runtime, &*self.resources, &self.paired_keys, user_id, target).await {
+            match sync_drive_with_outcome(&self.db, &self.runtime, &*self.resources, user_id, target).await {
                 Ok(o) => {
                     self.mark_synced(user_id);
                     *self.last_activity.lock().unwrap() = Instant::now();
@@ -1144,7 +1136,6 @@ async fn sync_drive_with_outcome(
     db: &Arc<SqlitePool>,
     runtime: &Arc<DeviceRuntime>,
     resources: &dyn crate::SyncHost,
-    paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
     user_id: &str,
     target: &DriveTarget,
 ) -> Result<SyncOutcome, String> {
@@ -1246,11 +1237,13 @@ async fn sync_drive_with_outcome(
     }
 
     // The pass may have pulled new membership records; reproject them into the
-    // live allowlist and the drive record, so a device or a drive admitted on
-    // another of the person's devices is known here without a restart.
-    // Additive and best-effort.
+    // person's live set and the drive record, so a device or a drive admitted on
+    // another of the person's devices is known here without a restart. The set is
+    // their standing's ([`DeviceRuntime::set_for`]); where they do not stand, the
+    // rows are written and seed it when they next do. Additive and best-effort.
     if let Some(store) = resources.user_store(user_id) {
-        kotton_peer::daemon::nodes::project_membership_into_allowlist(store.as_ref(), db, paired_keys, user_id).await;
+        let set = runtime.set_for(user_id).unwrap_or_default();
+        kotton_peer::daemon::nodes::project_membership_into_allowlist(store.as_ref(), db, &set, user_id).await;
     }
 
     Ok(SyncOutcome {
@@ -1435,7 +1428,16 @@ async fn keep_for(
     if mount != "local" {
         return None;
     }
-    let me = runtime.machine_did();
+    // This device, among the person's, by their device key here; a person with none that
+    // reads has no name here to keep or claim under, and the pass keeps everything.
+    let Some(me) = runtime.device_did_of(user_id) else {
+        tracing::warn!(
+            user_id,
+            "sync: this device holds no device key of this person's that reads, so it is named among \
+             their devices by nothing; this pass keeps everything and claims nothing"
+        );
+        return None;
+    };
     let Some(machine_db) = resources.machine_db() else {
         tracing::warn!(user_id, "sync: this device's database is not open, so its pin settings do not read; this pass keeps everything");
         return None;
@@ -1973,7 +1975,6 @@ mod maintenance_tests {
             Arc::clone(&db),
             Arc::clone(&rt),
             Arc::clone(&resources) as Arc<dyn crate::SyncHost>,
-            rt.node_set(),
         );
         (dir, rt, engine, resources)
     }

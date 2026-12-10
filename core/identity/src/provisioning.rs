@@ -452,6 +452,14 @@ fn device_key_label(user_id: &str) -> String {
     format!("kotton:device_key:{user_id}")
 }
 
+/// Let go of `user_id`'s device key on this device, in memory custody and in the platform's
+/// store, and of nothing else custody holds of them: a person whose unlock stays open and
+/// whose key no longer reads, as an adoption that leaves none held leaves them. For cases.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
+    Ok(rt.secrets().delete_secret(&device_key_label(user_id))?)
+}
+
 /// A new device key for a person, from the system's randomness. Nothing else of
 /// the person's is used to make it, so it is none of their other roots.
 pub fn make_device_key() -> DeviceKey {
@@ -497,14 +505,29 @@ pub fn store_device_key(rt: &dyn ProvisioningHost, user_id: &str, key: &DeviceKe
 /// Bytes that are not a 32-byte key, and a store that cannot answer, are
 /// errors, never "no key".
 pub fn read_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<Held>> {
+    read_device_key_under(rt.base_dir(), user_id, &|label, from| rt.read_device_key_root(label, from))
+}
+
+/// Custody's read of one root: the text it holds under a label, with the time it is held
+/// until, as [`ProvisioningHost::read_device_key_root`] answers it.
+pub type RootRead<'a> = dyn Fn(&str, ReadsFrom) -> Result<Option<(String, Option<i64>)>> + 'a;
+
+/// [`read_device_key`], for a holder of custody's one read of the key that is not a whole
+/// [`ProvisioningHost`]: `base_dir` is the device's, and `read_root` is
+/// [`ProvisioningHost::read_device_key_root`] exactly. The same read, by the same rule, in
+/// the same one place: a person with a sealed copy under `base_dir` is read from memory alone.
+pub fn read_device_key_under(
+    base_dir: &Path,
+    user_id: &str,
+    read_root: &RootRead<'_>,
+) -> Result<Option<Held>> {
     let label = device_key_label(user_id);
-    let from = if pin_is_set(&rt.base_dir().join("users").join(user_id)) {
+    let from = if pin_is_set(&base_dir.join("users").join(user_id)) {
         ReadsFrom::Memory
     } else {
         ReadsFrom::MemoryThenPlatform
     };
-    let (text, ends) = match rt
-        .read_device_key_root(&label, from)
+    let (text, ends) = match read_root(&label, from)
         .map_err(|e| anyhow!("could not read {label} from custody: {e}"))?
     {
         Some((text, Some(until))) => (zeroize::Zeroizing::new(text), Ends::Until(until)),
@@ -1712,9 +1735,6 @@ mod credential_ladder_tests {
         fn device_fingerprint(&self) -> &str {
             "fp-test"
         }
-        fn device_did(&self) -> &str {
-            "did:key:test"
-        }
         fn shelves(&self) -> &dyn kotton_sys::store::Shelves {
             unreachable!("the credential ladder opens no store")
         }
@@ -1986,9 +2006,6 @@ mod device_key_tests {
         }
         fn device_fingerprint(&self) -> &str {
             "fp-test"
-        }
-        fn device_did(&self) -> &str {
-            "did:key:test"
         }
         fn shelves(&self) -> &dyn kotton_sys::store::Shelves {
             unreachable!("the device key opens no store")

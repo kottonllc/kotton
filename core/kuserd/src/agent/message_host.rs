@@ -144,15 +144,18 @@ impl MessageHost for DaemonMessageHost<'_> {
         first.map_err(&failed)
     }
 
-    /// Signed with this device's key, which the messaging domain never holds —
-    /// it is handed an acknowledgement, and nothing else can be signed here.
+    /// Signed under `user_id`'s device key on this device, which the messaging
+    /// domain never holds — it is handed an acknowledgement, and nothing else
+    /// can be signed here (`DeviceRuntime::sign_delivery_ack_for`). `None` where
+    /// no key of theirs reads.
     fn sign_delivery_ack(
         &self,
+        user_id: &str,
         message_id: &str,
         from_did: &str,
         to_did: &str,
-    ) -> kotton_wire::ipc::DeliveryAck {
-        kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, self.runtime.machine_key())
+    ) -> Option<kotton_wire::ipc::DeliveryAck> {
+        self.runtime.sign_delivery_ack_for(user_id, message_id, from_did, to_did)
     }
 
     async fn contact_reach_note(

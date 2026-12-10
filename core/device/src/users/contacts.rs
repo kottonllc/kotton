@@ -460,7 +460,6 @@ mod a_meeting_presents_tests {
                 Arc::clone(&db),
                 Default::default(),
                 Default::default(),
-                Default::default(),
                 person.to_string(),
                 60,
                 None,

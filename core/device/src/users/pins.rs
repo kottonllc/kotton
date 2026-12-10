@@ -442,7 +442,7 @@ pub async fn claim(registry: &RwLock<SchemaRegistry>, records: &SqliteRecordStor
 }
 
 /// The person's devices whose claims count, by key and name: this device, by
-/// the key it presents (`me`), and every own device of theirs that holds the
+/// the key it presents (`me`), where one of the person's reads here, and every own device of theirs that holds the
 /// data keys (`Posture::Full`) in the membership set. A device removed is no
 /// member, so its claims count for nothing — which is how a removed device
 /// stops keeping anything whole.
@@ -455,7 +455,10 @@ pub async fn claim(registry: &RwLock<SchemaRegistry>, records: &SqliteRecordStor
 /// member is under it, by the first the set lists, in the order the mount
 /// keeps the set's objects. Its DID as stored is read only as the name shown
 /// where the member has no label.
-pub async fn devices(store: &UserStore, me: &VerifyingKey) -> Vec<([u8; 32], String)> {
+///
+/// With no `me` (no device key of the person's reads here) this device is named by nothing
+/// and is no row: the set's own devices are listed as the set holds them.
+pub async fn devices(store: &UserStore, me: Option<&VerifyingKey>) -> Vec<([u8; 32], String)> {
     use kotton_peer::membership::Membership as _;
     match store.list_members().await {
         Ok(members) => devices_among(members, me),
@@ -467,8 +470,8 @@ pub async fn devices(store: &UserStore, me: &VerifyingKey) -> Vec<([u8; 32], Str
 }
 
 /// [`devices`], of `members` as the set listed them.
-fn devices_among(members: Vec<kotton_schemas::membership::Member>, me: &VerifyingKey) -> Vec<([u8; 32], String)> {
-    let mut out = vec![(*me.as_bytes(), THIS_DEVICE.to_string())];
+fn devices_among(members: Vec<kotton_schemas::membership::Member>, me: Option<&VerifyingKey>) -> Vec<([u8; 32], String)> {
+    let mut out: Vec<([u8; 32], String)> = me.map(|me| (*me.as_bytes(), THIS_DEVICE.to_string())).into_iter().collect();
     let mut own: Vec<_> = members
         .into_iter()
         .filter(|m| matches!(m.role, Role::OwnDevice) && matches!(m.posture, None | Some(Posture::Full)))
@@ -657,15 +660,21 @@ impl Read {
     /// Read them, for this device `me`, by the key it presents, moving any of
     /// this device's settings kotton #155 left in the drive into its own
     /// database first ([`migrate`]).
+    ///
+    /// With no `me`, where no device key of the person's reads here, they are read all the
+    /// same: this device's own settings, every claim, and the set's devices, with no row for
+    /// this device and nothing moved, since a move writes under this device's name.
     pub async fn now(
         registry: &RwLock<SchemaRegistry>,
         records: &SqliteRecordStore,
         store: &UserStore,
         db: &SqlitePool,
         user_id: &str,
-        me: &VerifyingKey,
+        me: Option<&VerifyingKey>,
     ) -> io::Result<Self> {
-        migrate(registry, records, db, user_id, &did_of(me)).await?;
+        if let Some(me) = me {
+            migrate(registry, records, db, user_id, &did_of(me)).await?;
+        }
         Ok(Self { settings: settings(db, user_id).await?, claims: claims(registry, records).await?, devices: devices(store, me).await })
     }
 
@@ -789,7 +798,7 @@ pub async fn set(
         return Ok(Err(e.to_string()));
     }
     claim(registry, records, &settings(db, user_id).await?, &me_did).await?;
-    Ok(Ok(Read::now(registry, records, store, db, user_id, me).await?.readout(db, user_id).await?))
+    Ok(Ok(Read::now(registry, records, store, db, user_id, Some(me)).await?.readout(db, user_id).await?))
 }
 
 #[cfg(test)]
@@ -941,7 +950,7 @@ mod tests {
         store_as_spelled_otherwise(&f.store, &me, "this desk").await;
         let spelled = store_as_spelled_otherwise(&f.store, &laptop, "laptop").await;
 
-        let found = devices(&f.store, &me).await;
+        let found = devices(&f.store, Some(&me)).await;
         assert_eq!(
             found,
             [(*me.as_bytes(), THIS_DEVICE.to_string()), (*laptop.as_bytes(), "laptop".to_string())],
@@ -957,7 +966,7 @@ mod tests {
 
         let again = kotton_schemas::membership::Member { did: did_of(&laptop), label: Some("laptop again".into()), ..spelled.clone() };
         f.store.write_member(&again).await.unwrap();
-        let found = devices(&f.store, &me).await;
+        let found = devices(&f.store, Some(&me)).await;
         assert_eq!(found.iter().filter(|(k, _)| k == laptop.as_bytes()).count(), 1, "one key was listed as two devices: {found:?}");
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(
@@ -976,7 +985,7 @@ mod tests {
             [vec![spelled.clone()], others.clone(), vec![again.clone()]].concat(),
             [vec![again.clone()], others.clone(), vec![spelled.clone()]].concat(),
         ] {
-            let named = devices_among(listed.clone(), &me);
+            let named = devices_among(listed.clone(), Some(&me));
             assert_eq!(
                 named,
                 [(*me.as_bytes(), THIS_DEVICE.to_string()), (*laptop.as_bytes(), "laptop again".to_string())],
@@ -985,11 +994,11 @@ mod tests {
             );
         }
         let none_under_its_did_key = [others.clone(), vec![spelled.clone()]].concat();
-        assert_eq!(devices_among(none_under_its_did_key, &me)[1].1, "not did:example:laptop", "with none under its did:key, the first listed");
+        assert_eq!(devices_among(none_under_its_did_key, Some(&me))[1].1, "not did:example:laptop", "with none under its did:key, the first listed");
 
         Record::new(&f.rt.schema_registry, &f.records).insert(CLAIM_NSID, claims[0].to_record()).await.unwrap();
         claim(&f.rt.schema_registry, &f.records, &[], &did_of(&me)).await.unwrap();
-        let status = Read::now(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", &me).await.unwrap().status(&f.db, "alice", None).await.unwrap();
+        let status = Read::now(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", Some(&me)).await.unwrap().status(&f.db, "alice", None).await.unwrap();
         let personal = status.drives.iter().find(|d| d.name == FIRST_DRIVE_NAME).expect("personal is not in the status");
         let mut whole = personal.pinned_whole.clone();
         whole.sort();

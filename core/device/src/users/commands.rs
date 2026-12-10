@@ -156,11 +156,18 @@ pub async fn create_user(
         cek: generate_cek()?,           // cryptographically-random 32 bytes
         device_key: None,
     };
+    // The person's device key on this device: made with the roots, from the system's
+    // randomness, and none of them nor the machine's key. Kept through custody's own write of
+    // it after the roots, so the seal below takes it into the first sealed copy with them and
+    // purges the platform's copy.
+    let device_key = kotton_identity::provisioning::make_device_key();
     let inception = kotton_crypto::kel_verify::build_fresh_inception(
         &ed25519_dalek::SigningKey::from_bytes(&roots.identity_key),
     );
     let did = inception.aid.to_string();
     store_operational_roots(rt.secrets(), user_id, &roots);
+    kotton_identity::provisioning::store_device_key(rt, user_id, &device_key)?;
+    drop(device_key);
     // Use the stable device-level fingerprint (not per-user).
     let device_fingerprint = rt.device_fingerprint().to_string();
 
@@ -207,7 +214,7 @@ pub async fn create_user(
         // rolling `UserKeys::new(Some(cek))` here dropped the log key — the very
         // "a call site builds a runtime with a key missing" slip that
         // `resolve_user_keys` exists to prevent.
-        resolve_user_keys(rt.secrets(), user_id, rt.device_did())?,
+        resolve_user_keys(rt.secrets(), user_id, history_writer(rt, user_id)?.as_deref())?,
     )?;
 
     let device_info = DeviceInfo {
@@ -637,7 +644,14 @@ pub(crate) async fn load_users_on_startup(
         // transient; the next unlock's `rekey_resident_store` rebuilds this
         // store with the roots it restores. Skipping the user instead left no
         // resident store for any unlock to rekey until the daemon restarted.
-        let keys = match resolve_user_keys(rt.secrets(), &user_record.user_id, rt.device_did()) {
+        let writer = match history_writer(rt, &user_record.user_id) {
+            Ok(writer) => writer,
+            Err(e) => {
+                tracing::warn!(user_id = %user_record.user_id, "the device key could not be read: {e:#}");
+                None
+            }
+        };
+        let keys = match resolve_user_keys(rt.secrets(), &user_record.user_id, writer.as_deref()) {
             Ok(keys) => keys,
             Err(e) => {
                 tracing::warn!(
@@ -647,6 +661,16 @@ pub(crate) async fn load_users_on_startup(
                 UserKeys::new(None)
             }
         };
+        // A person whose content key reads here and whose device key does not holds no device
+        // key on this device: an identity made before device keys, or one a login with a
+        // recovery key brought here. Said once, at load.
+        if keys.cek.is_some() && writer.is_none() {
+            tracing::warn!(
+                user_id = %user_record.user_id,
+                "this device holds no device key of this person's: they are answered by nobody here, \
+                 dial nobody and write no history until `kotton id recover` gives them one"
+            );
+        }
         match load_user_store(
             rt.shelves(),
             &user_record.user_id,
@@ -709,21 +733,36 @@ const RECOVERY_CONTEST_MIN_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// A root the store could not read is an error, not a key the user lacks: a
 /// runtime built keyless over it would read as locked, and one created over it
 /// would carry no CEK for data that has one.
+///
+/// `device_did` is the `did:key` of the person's device key on this device
+/// ([`history_writer`]), which writes their history; with none, the store
+/// appends no history.
 pub(crate) fn resolve_user_keys(
     secrets: &(dyn SecretsStore + Send + Sync),
     user_id: &str,
-    device_did: &str,
+    device_did: Option<&str>,
 ) -> Result<UserKeys> {
     let keys = UserKeys::new(resolve_operational_cek(secrets, user_id)?);
     // History is db-domain, so it needs `master_secret` rather than the CEK. A
     // node that holds the CEK but not `master_secret` — a blind storage node, a
     // FROST-joined device — therefore packs and reads objects but appends no
     // history, which is the correct behaviour rather than a degradation: it
-    // could not open a segment it wrote.
-    Ok(match resolve_master_secret(secrets, user_id)? {
-        Some(ms) => keys.with_log(device_did, &ms),
-        None => keys,
+    // could not open a segment it wrote. Nor does a person whose device key does
+    // not read here: their history is written under that key's name or not at all.
+    Ok(match (resolve_master_secret(secrets, user_id)?, device_did) {
+        (Some(ms), Some(writer)) => keys.with_log(writer, &ms),
+        _ => keys,
     })
+}
+
+/// The `did:key` of `user_id`'s device key on this device, as `core/identity`
+/// reads it ([`kotton_identity::provisioning::read_device_key`]): the writer of
+/// their store's history. `None` where no key of theirs reads, and an error
+/// where the read fails.
+pub(crate) fn history_writer(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<String>> {
+    Ok(kotton_identity::provisioning::read_device_key(rt, user_id)?
+        .and_then(|held| held.key.verifying_key().ok())
+        .map(|public| kotton_crypto::DidKeyMethod::from_public_key(&public).to_string()))
 }
 
 /// Give this identity a recovery phrase — the "set up recovery" action.

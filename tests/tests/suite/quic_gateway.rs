@@ -256,7 +256,9 @@ async fn the_gateway_is_never_handed_a_key() {
     let mut env = TestEnv::spawn().await;
     env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
 
-    let door = kotton_peer::daemon::nodes::load_device_operational_key(&*env.secrets).expect("the device's key");
+    // The public half of the key the person stands under at the door. The case never holds
+    // its secret forms: the device's runtime answers whether bytes hold any of the four.
+    let door = env.daemon.runtime().person_standing(USER).expect("the person stands under their device key").public;
     let paired = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     env.daemon
         .insert_paired_node(
@@ -271,7 +273,7 @@ async fn the_gateway_is_never_handed_a_key() {
     let link = kotton_net::transport::RelayedConnection::dial(
         dial,
         &paired,
-        &door.verifying_key().to_bytes(),
+        &door,
         &kotton_net::transport::CircuitOffer::default(),
     )
     .await
@@ -303,11 +305,14 @@ async fn the_gateway_is_never_handed_a_key() {
         }
         text.extend_from_slice(&serde_json::to_vec(frame).unwrap());
     }
-    for (whose, key) in [("the device's", &door), ("the dial's", &paired)] {
-        for (form, bytes) in ["seed", "Ed25519 public", "X25519 public", "X25519 secret"].iter().zip(forms_of(key)) {
-            assert!(!holds(&raw, &bytes), "{whose} {form} key was written on the link");
-            assert!(!holds(&text, hex::encode(bytes).as_bytes()), "{whose} {form} key was handed as hex");
-        }
+    let device = env.daemon.runtime();
+    assert!(device.holds_a_form_of_the_key_of(USER, &door), "the device's key reads, so the search below can find it");
+    assert!(!device.holds_a_form_of_the_key_of(USER, &raw), "a form of the device's key was written on the link");
+    assert!(!device.holds_a_form_of_the_key_of(USER, &text), "a form of the device's key was handed in a frame");
+    let dial_forms = ["seed", "Ed25519 public", "X25519 public", "X25519 secret"].into_iter().zip(forms_of(&paired));
+    for (form, bytes) in dial_forms {
+        assert!(!holds(&raw, &bytes), "the dial's {form} key was written on the link");
+        assert!(!holds(&text, hex::encode(bytes).as_bytes()), "the dial's {form} key was handed as hex");
     }
 
     let mut carrier = auth_client(&env.endpoint, &env.carrier_token, None).await;

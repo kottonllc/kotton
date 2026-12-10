@@ -48,7 +48,7 @@ pub async fn current_note<S: Membership + ?Sized>(
         }
     }
     let members = store.list_members().await.map_err(io::Error::other)?;
-    let devices = device_keys(runtime, &members);
+    let devices = device_keys(runtime, user_id, &members);
     let others = OtherDevices::of(runtime, user_id, &members);
     let held = store.read_own_reach_note().await.map_err(io::Error::other)?;
     // Carried from only when the person's own key sealed it: the store is
@@ -90,13 +90,13 @@ impl OtherDevices {
     /// Read from the person's members — the set every device of theirs holds —
     /// and what each of those devices last told this one.
     pub fn of(runtime: &DeviceRuntime, user_id: &str, members: &[Member]) -> Self {
-        let this = runtime.machine_key_bytes();
+        let this = runtime.device_public_key(user_id).map(|k| *k.as_bytes());
         let keys = runtime.reachability().relay_keys();
         let mut others = Self::default();
         for m in members.iter().filter(|m| {
             m.role == Role::OwnDevice
                 && matches!(m.posture, None | Some(Posture::Full))
-                && m.public_key != this
+                && Some(m.public_key) != this
         }) {
             others.any = true;
             others.told.extend(keys.told_relay(user_id, &m.public_key));
@@ -200,14 +200,15 @@ pub fn relays_held(runtime: &DeviceRuntime, user_id: &str, now: u64) -> Vec<Rela
         .collect()
 }
 
-/// This device's key and every own device in the person's membership set, hex,
-/// sorted so the same set always reads the same.
-fn device_keys(runtime: &DeviceRuntime, members: &[Member]) -> Vec<String> {
+/// The person's device key on this device and every own device in their membership set,
+/// hex, sorted so the same set always reads the same. This device is named by `user_id`'s
+/// device key where it reads, and not at all where it does not.
+fn device_keys(runtime: &DeviceRuntime, user_id: &str, members: &[Member]) -> Vec<String> {
     let mut keys: Vec<String> = members
         .iter()
         .filter(|m| m.role == Role::OwnDevice)
         .map(|m| hex::encode(m.public_key))
-        .chain(std::iter::once(hex::encode(runtime.machine_key_bytes())))
+        .chain(runtime.device_public_key(user_id).map(|k| hex::encode(k.as_bytes())))
         .collect();
     keys.sort();
     keys.dedup();
@@ -590,6 +591,7 @@ mod tests {
             },
         )
         .unwrap();
+        kotton_identity::provisioning::store_device_key(&runtime, USER, &kotton_identity::provisioning::make_device_key()).unwrap();
         runtime.reconfigure_network(nat).await.unwrap();
         runtime
     }
@@ -606,7 +608,7 @@ mod tests {
     /// The own-device member for `device`, named by its key's derivation, as
     /// every writer of an own-device member names it.
     fn member(device: &DeviceRuntime, name: &str, posture: Option<Posture>) -> Member {
-        let public_key = device.machine_key_bytes();
+        let public_key = *device.device_public_key(USER).expect("the person's device key").as_bytes();
         Member {
             did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&public_key).unwrap().to_string(),
             public_key,
@@ -723,7 +725,7 @@ mod tests {
         let desktop_node = kotton_wire::peer::PairedNode {
             id: "desktop".into(),
             device_did: kotton_wire::did::Did::new("key", "desktop"),
-            public_key: desktop.machine_key_bytes(),
+            public_key: *desktop.device_public_key(USER).expect("the person's device key").as_bytes(),
             paired_at: 0,
             addresses: vec![],
             relay_url: Some(third.clone()),

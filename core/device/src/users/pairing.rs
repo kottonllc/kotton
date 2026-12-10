@@ -116,7 +116,6 @@ use kotton_peer::daemon::nodes::{
     json_err,
     NotRecorded,
     PersonsRows,
-    load_device_operational_key,
     load_signing_key,
     record_own_device_member,
     resolve_data_keys,
@@ -133,6 +132,7 @@ use kotton_peer::pairing::{
 use kotton_peer::relay_keys::{relay_id, StandsAs};
 use crate::users::DeviceUsers as _;
 use crate::DeviceRuntime;
+use crate::runtime::people::CeremonyEnd;
 use kotton_schemas::membership::Posture;
 use kotton_common::crypto::kdf_labels;
 use sqlx::SqlitePool;
@@ -186,11 +186,15 @@ pub async fn finalize_joined_node(
     users: &dyn crate::users::residency::Residency,
     db: &Arc<SqlitePool>,
     sessions: &sessions::SessionMap,
-    paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
     user_id: &str,
     warm_key: &SigningKey,
+    device_key: Option<&kotton_device_key::DeviceKey>,
     joined: kotton_peer::pairing::JoinedNode,
 ) -> io::Result<UserResponse> {
+    // The set the joiner admits the issuer from: its person's standing's where they stand, the
+    // node's at a node not told it holds people, and otherwise one shared with no door, so
+    // the issuer is admitted from its row once the person comes to stand.
+    let paired_keys = &runtime.set_for(user_id).unwrap_or_default();
     // Adopt the did:kel AID as this device's user identity (the joiner
     // cannot reconstruct the AID itself). Blind / did:key-only enrollment carries
     // no KEL — fall back to the preserved root DID. Compute it from the delivered
@@ -263,7 +267,9 @@ pub async fn finalize_joined_node(
     // root — the tip it will verify against, and the recovery authorities a
     // phrase-only device can claim. Learned here, at the moment the
     // chain arrives, so the listener that is already up sees it without a restart.
-    runtime.node_admission().learn_chain(&joined.kel);
+    if let Some(admission) = runtime.admission_for(user_id) {
+        admission.learn_chain(&joined.kel);
+    }
     if let Some(bundle) = joined.recovery_bundle.as_deref() {
         kotton_identity::provisioning::write_recovery_bundle_raw(
             runtime.base_dir(),
@@ -354,6 +360,14 @@ pub async fn finalize_joined_node(
                  keeps what this one wrote."
             ),
         });
+    }
+
+    // The device key made for this join, kept now that nothing of it is refused and before
+    // the reload below, which builds the store whose history it writes. A join whose person
+    // held a key here, and a node's, keep nothing.
+    if let Some(key) = device_key {
+        kotton_identity::provisioning::store_device_key(runtime, user_id, key)
+            .map_err(|e| io::Error::other(format!("keep the device key: {e}")))?;
     }
 
     // Completing the join cryptographically authenticates this device (it proved
@@ -468,6 +482,45 @@ pub(crate) async fn answer_the_issuer(
     }
 }
 
+/// What a ceremony's stream is told where the person who opened it left this device's doors
+/// before it ended ([`unless_they_leave`]).
+pub(crate) const ENDED_WHEN_YOU_LEFT: &str =
+    "This ceremony ended when your unlock on this device closed: it holds none of your keys now, and \
+     proves nothing for you. Nothing more was handed over; unlock and start it again";
+
+/// Run `ceremony`, the task of a ceremony a person opened, until it ends or `ends` comes. Where
+/// they leave first, the ceremony is dropped with every key it held, before its stream is told
+/// so ([`ENDED_WHEN_YOU_LEFT`]); from then on it answers and proves nothing.
+async fn unless_they_leave(
+    ends: CeremonyEnd,
+    tx: mpsc::Sender<UserResponse>,
+    ceremony: impl std::future::Future<Output = ()>,
+) {
+    let left = tokio::select! {
+        () = ceremony => false,
+        () = ends.comes() => true,
+    };
+    if left {
+        tracing::info!("a ceremony ended when the person who opened it left");
+        let _ = tx.send(UserResponse::PairFailed { reason: ENDED_WHEN_YOU_LEFT.to_string() }).await;
+    }
+}
+
+/// The device key of `user_id`, who issues: the key their ceremony proves and their new
+/// device or node records, with the ceremony's end, which comes when they leave
+/// ([`DeviceRuntime::key_for_a_ceremony`]). Refused where it does not read here, before
+/// anything is opened or dialled.
+fn issuing_key(runtime: &DeviceRuntime, user_id: &str) -> io::Result<(kotton_device_key::DeviceKey, CeremonyEnd)> {
+    match runtime.key_for_a_ceremony(user_id) {
+        Ok(Some(opened)) => Ok(opened),
+        Ok(None) => Err(io::Error::other(
+            "this device holds no device key of yours it can read: unlock first (`kotton id unlock`); \
+             an identity with none here is given one by `kotton id recover`. Nothing was opened",
+        )),
+        Err(e) => Err(io::Error::other(format!("your device key could not be read here ({e}); nothing was opened"))),
+    }
+}
+
 /// Issuer side of the streamed `device add` ceremony. Opens a bootstrap
 /// listener, streams `PairAdvertising` (with the interim connection code) →
 /// `PairShowCode` → `PairAwaitingPeer` → `PairTransferring` → `PairingComplete` |
@@ -494,7 +547,7 @@ pub async fn handle_device_add(
         None => crate::config::ops::resolve_device_name(&device_db).await,
     };
     let identity_key = load_signing_key(&user_id, secrets)?;
-    let op_key = load_device_operational_key(secrets)?;
+    let (op_key, ends) = issuing_key(&runtime, &user_id)?;
     // A `Full` enrollment must hand over the whole data domain; enrolling one
     // with a partial capability would produce a device that reads files but is
     // silently absent from record sync. Fail the ceremony instead.
@@ -558,7 +611,7 @@ pub async fn handle_device_add(
     // Owned handle for the ceremony task: `Arc`-backed, so this is the same
     // residency map the daemon holds, not a snapshot of it.
     let users: Arc<dyn crate::users::residency::Residency> = Arc::clone(&users);
-    tokio::spawn(async move {
+    tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
         // Hold the mDNS offer for the ceremony's lifetime; dropping it withdraws.
         let _mdns_offer = mdns_offer;
         if tx
@@ -576,7 +629,7 @@ pub async fn handle_device_add(
         // `StreamingConfirmer::unless_abandoned`.
         let Some(result) = confirmer.unless_abandoned(run_enroll_issuer_committed(
             &identity_key,
-            &op_key,
+            op_key.signing_key(),
             sid,
             data_keys,
             posture,
@@ -652,7 +705,7 @@ pub async fn handle_device_add(
             }
         };
         let _ = tx.send(frame).await;
-    });
+    }));
     Ok(rx)
 }
 
@@ -681,7 +734,7 @@ pub async fn handle_gateway_enroll(
     let secrets = runtime.secrets();
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
     let identity_key = load_signing_key(&user_id, secrets)?;
-    let op_key = load_device_operational_key(secrets)?;
+    let (op_key, ends) = issuing_key(&runtime, &user_id)?;
     let relay_url = runtime.reachability().nat().relay_url;
     if relay_url.is_empty() {
         return Err(io::Error::other(
@@ -696,7 +749,7 @@ pub async fn handle_gateway_enroll(
     };
 
     let (tx, rx) = mpsc::channel::<UserResponse>(16);
-    tokio::spawn(async move {
+    tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
         if tx.send(UserResponse::PairConnecting).await.is_err() {
             return;
         }
@@ -706,7 +759,7 @@ pub async fn handle_gateway_enroll(
         // `StreamingConfirmer::unless_abandoned`.
         let Some(result) = confirmer.unless_abandoned(run_enroll_issuer_dialing(
             &identity_key,
-            &op_key,
+            op_key.signing_key(),
             sid,
             addr,
             &self_name,
@@ -769,7 +822,7 @@ pub async fn handle_gateway_enroll(
             }
         };
         let _ = tx.send(frame).await;
-    });
+    }));
     Ok(rx)
 }
 
@@ -800,14 +853,17 @@ pub async fn handle_device_join(
     db: Arc<SqlitePool>,
     device_db: Arc<SqlitePool>,
     sessions: sessions::SessionMap,
-    paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     pending: PendingConfirms,
     user_id: String,
     code: String,
     as_name: Option<String>,
     policy: JoinPolicy,
+    stands: StandsAs,
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
-    let node_key = load_device_operational_key(runtime.secrets())?;
+    // Who joins: their key is announced and proved, and a key made for them is kept only
+    // where the join completes. Refused here, before anything is dialled, where it cannot be
+    // read and must be.
+    let (join_key, ends) = runtime.key_a_join_announces(&stands).map_err(io::Error::other)?;
     let warm_key = SigningKey::generate(&mut rand::rngs::OsRng);
     // This device announces its OWN name to the issuer; `--as` overrides the
     // persisted device name for this ceremony only.
@@ -888,7 +944,7 @@ pub async fn handle_device_join(
     // Owned handle for the ceremony task: `Arc`-backed, so this is the same
     // residency map the daemon holds, not a snapshot of it.
     let users: Arc<dyn crate::users::residency::Residency> = Arc::clone(&users);
-    tokio::spawn(async move {
+    tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
         if tx.send(UserResponse::PairConnecting).await.is_err() {
             return;
         }
@@ -898,7 +954,7 @@ pub async fn handle_device_join(
         // Ended with its stream until the person's yes (#436); see
         // `StreamingConfirmer::unless_abandoned`.
         let Some(result) = confirmer.unless_abandoned(run_enroll_join_committed(
-            &node_key,
+            join_key.signing_key(),
             &warm_key,
             sid,
             &candidates,
@@ -933,9 +989,9 @@ pub async fn handle_device_join(
                     &runtime, &*users,
                     &db,
                     &sessions,
-                    &paired_keys,
                     &user_id,
                     &warm_key,
+                    join_key.to_keep(),
                     joined,
                 )
                 .await
@@ -955,7 +1011,7 @@ pub async fn handle_device_join(
             }
         };
         let _ = tx.send(frame).await;
-    });
+    }));
     Ok(rx)
 }
 
@@ -1196,7 +1252,7 @@ pub async fn handle_device_admit(
     let secrets = runtime.secrets();
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
     let identity_key = load_signing_key(&user_id, secrets)?;
-    let op_key = load_device_operational_key(secrets)?;
+    let (op_key, ends) = issuing_key(&runtime, &user_id)?;
     let issuer_kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), &user_id)
         .unwrap_or_default();
     let issuer_recovery_bundle =
@@ -1214,7 +1270,7 @@ pub async fn handle_device_admit(
         .map(|inv| relay_offered(&inv.relay_addresses, inv.relay_key));
 
     let (tx, rx) = mpsc::channel::<UserResponse>(16);
-    tokio::spawn(async move {
+    tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
         if tx.send(UserResponse::PairConnecting).await.is_err() {
             return;
         }
@@ -1236,7 +1292,7 @@ pub async fn handle_device_admit(
                     &inv.invite,
                     inv.relay_key,
                     &identity_key,
-                    &op_key,
+                    op_key.signing_key(),
                     &self_name,
                     runtime.peer_listen_addr(),
                     &own_relay_url,
@@ -1253,7 +1309,7 @@ pub async fn handle_device_admit(
             AdmitCode::Dial(sid, addr) => {
                 run_enroll_issuer_dialing(
                     &identity_key,
-                    &op_key,
+                    op_key.signing_key(),
                     *sid,
                     *addr,
                     &self_name,
@@ -1333,7 +1389,7 @@ pub async fn handle_device_admit(
             }
         };
         let _ = tx.send(frame).await;
-    });
+    }));
     Ok(rx)
 }
 
@@ -1640,7 +1696,6 @@ pub async fn handle_device_invite(
     db: Arc<SqlitePool>,
     device_db: Arc<SqlitePool>,
     sessions: sessions::SessionMap,
-    paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
     pending: PendingConfirms,
     user_id: String,
     ttl_seconds: u64,
@@ -1650,7 +1705,9 @@ pub async fn handle_device_invite(
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     use kotton_peer::pairing::run_enroll_join_relayed;
 
-    let node_key = load_device_operational_key(runtime.secrets())?;
+    // As a join by code: the key of who joins, refused before anything is minted where it
+    // cannot be read and must be.
+    let (join_key, ends) = runtime.key_a_join_announces(&stands).map_err(io::Error::other)?;
     let warm_key = SigningKey::generate(&mut rand::rngs::OsRng);
     let self_name = match as_name {
         Some(n) => n,
@@ -1671,7 +1728,7 @@ pub async fn handle_device_invite(
     // The code is made first: an invite whose relay is at no address a code can name is
     // refused before anything is reserved.
     let code = invite
-        .code_for(node_key.verifying_key().to_bytes(), relay_key)
+        .code_for(join_key.signing_key().verifying_key().to_bytes(), relay_key)
         .map_err(|e| io::Error::other(format!("the invite names its relay by an address that is none: {e}")))?
         .to_text();
     let admission = runtime.reachability().presenting_at_own_relay_for(&stands).into_key();
@@ -1687,7 +1744,7 @@ pub async fn handle_device_invite(
     let peer_listen_addr = runtime.announced_peer_addr();
 
     let (tx, rx) = mpsc::channel::<UserResponse>(16);
-    tokio::spawn(async move {
+    tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
         if tx
             .send(UserResponse::PairAdvertising { code: kotton_wire::ipc::SecretText::new(code), expires_at })
             .await
@@ -1702,7 +1759,7 @@ pub async fn handle_device_invite(
             &invite,
             reserved,
             &warm_key,
-            &node_key,
+            join_key.signing_key(),
             ttl_seconds,
             &self_name,
             peer_listen_addr,
@@ -1729,7 +1786,7 @@ pub async fn handle_device_invite(
             Ok((joined, answer)) => {
                 let _ = tx.send(UserResponse::PairTransferring).await;
                 let outcome = match finalize_joined_node(
-                    &runtime, &*users, &db, &sessions, &paired_keys, &user_id, &warm_key, joined,
+                    &runtime, &*users, &db, &sessions, &user_id, &warm_key, join_key.to_keep(), joined,
                 )
                 .await
                 {
@@ -1748,7 +1805,7 @@ pub async fn handle_device_invite(
             }
         };
         let _ = tx.send(frame).await;
-    });
+    }));
     Ok(rx)
 }
 
@@ -2175,9 +2232,9 @@ mod handed_drive_tests {
             &NobodyResident,
             db,
             &Default::default(),
-            &Arc::new(RwLock::new(HashSet::new())),
             "alice",
             &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            None,
             joined,
         )
         .await
@@ -2537,18 +2594,22 @@ mod handed_drive_tests {
         .unwrap();
         let files_before = files_under(base);
         let sessions: kotton_session::service::tokens::SessionMap = Default::default();
-        let paired_keys = Arc::new(RwLock::new(HashSet::new()));
+        let made = kotton_identity::provisioning::make_device_key();
         let answer = super::finalize_joined_node(
             &runtime,
             &NobodyResident,
             db,
             &sessions,
-            &paired_keys,
             "alice",
             &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            Some(&made),
             a_join_carrying_keys(&issuer),
         )
         .await;
+        assert!(
+            kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().is_none(),
+            "a refused join kept the device key made for it"
+        );
 
         for label in delivered_secrets() {
             assert_eq!(runtime.secrets().get_secret(&label).unwrap(), None, "a refused join kept {label}");
@@ -2556,7 +2617,7 @@ mod handed_drive_tests {
         assert_eq!(files_under(base), files_before, "a refused join wrote its key log or its user");
         assert_eq!(stored_rows(db, "alice").await, rows_before, "a refused join changed a row");
         assert_eq!(drive_records(db).await, drives_before, "a refused join recorded a drive");
-        assert!(paired_keys.read().unwrap().is_empty(), "a refused join allowed the issuer's key");
+        assert!(runtime.node_set().read().unwrap().is_empty(), "a refused join allowed the issuer's key");
         assert!(sessions.read().unwrap().is_empty(), "a refused join minted a session");
         let failed = answer.as_ref().err().map(ToString::to_string);
         assert!(failed.is_none(), "a refused join was said as a failure, not a refusal: {failed:?}");
@@ -2649,9 +2710,9 @@ mod handed_drive_tests {
             &NobodyResident,
             &free_db,
             &Default::default(),
-            &Arc::new(RwLock::new(HashSet::new())),
             "alice",
             &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            None,
             a_join_carrying_keys(&a_node("issuer", 1)),
         )
         .await
@@ -2664,6 +2725,50 @@ mod handed_drive_tests {
             files_under(free.path()).iter().any(|p| p.to_string_lossy().contains("alice")),
             "the join under a free name provisioned no user where this test looks"
         );
+    }
+
+    /// **A joined store opens with its history writer.** The store a join installs for its
+    /// person is built after the device key made for the join is kept, so it writes history
+    /// under that key's `did:key`.
+    #[tokio::test]
+    async fn a_joined_store_opens_with_its_history_writer() {
+        #[derive(Default)]
+        struct Installed(std::sync::Mutex<Vec<Arc<UserStore>>>);
+        impl crate::users::residency::Residency for Installed {
+            fn insert(&self, _: String, store: Arc<UserStore>) {
+                self.0.lock().unwrap().push(store);
+            }
+            fn get(&self, _: &str) -> Option<Arc<UserStore>> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let runtime = crate::runtime::DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let made = kotton_identity::provisioning::make_device_key();
+        let installed = Installed::default();
+        let answer = super::finalize_joined_node(
+            &runtime,
+            &installed,
+            &db,
+            &Default::default(),
+            "alice",
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            Some(&made),
+            a_join_carrying_keys(&a_node("issuer", 1)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(answer, UserResponse::PairingComplete { .. }), "the join: {answer:?}");
+        let made_did = kotton_crypto::DidKeyMethod::from_public_key(&made.verifying_key().unwrap()).to_string();
+        let last = installed.0.lock().unwrap().last().cloned().expect("the join installed a store");
+        assert_eq!(last.history_writer(), Some(made_did.as_str()), "the joined store writes no history under its key");
     }
 
     /// **A handed drive is written under its key's derivation**, with the
@@ -3620,6 +3725,9 @@ mod ends_with_its_stream_tests {
             .await
             .unwrap(),
         );
+        // Alice's device key here, which the admit proves.
+        kotton_identity::provisioning::store_device_key(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[5u8; 32]))
+            .unwrap();
         let db = Arc::new(crate::db::open_machine_db(temp.path().join("agent.db")).await.unwrap());
         let paired_keys = Arc::new(RwLock::new(HashSet::new()));
         let pending: PendingConfirms = Default::default();
@@ -3670,8 +3778,7 @@ mod refused_before_handing_tests {
     use kotton_sys::secret::SecretsStore as _;
     use kotton_wire::ipc::UserResponse;
     use sqlx::SqlitePool;
-    use std::collections::HashSet;
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
     use std::time::Duration;
 
     struct NobodyResident;
@@ -3688,7 +3795,6 @@ mod refused_before_handing_tests {
         secrets: Arc<kotton_secret::MemorySecrets>,
         runtime: Arc<crate::runtime::DeviceRuntime>,
         db: Arc<SqlitePool>,
-        paired_keys: Arc<RwLock<HashSet<kotton_crypto::ed25519::VerifyingKey>>>,
         pending: PendingConfirms,
     }
 
@@ -3713,8 +3819,12 @@ mod refused_before_handing_tests {
             .await
             .unwrap(),
         );
+        // Alice's device key here, made from `op` so the key a ceremony proves is [`op_key`]'s:
+        // the key the issuer proves, and the key a join by alice announces.
+        kotton_identity::provisioning::store_device_key(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[op; 32]))
+            .unwrap();
         let db = Arc::new(crate::db::open_machine_db(base.path().join("agent.db")).await.unwrap());
-        Side { base, secrets, runtime, db, paired_keys: Default::default(), pending: Default::default() }
+        Side { base, secrets, runtime, db, pending: Default::default() }
     }
 
     /// The key a device holding operational key `op` proves in a ceremony.
@@ -3807,7 +3917,7 @@ mod refused_before_handing_tests {
             Arc::new(NobodyResident),
             Arc::clone(&issuer.db),
             Arc::clone(&issuer.db),
-            Arc::clone(&issuer.paired_keys),
+            issuer.runtime.node_set(),
             Arc::clone(&issuer.pending),
             "alice".into(),
             Some("laptop".into()),
@@ -3827,12 +3937,12 @@ mod refused_before_handing_tests {
             Arc::clone(&joiner.db),
             Arc::clone(&joiner.db),
             sessions.clone(),
-            Arc::clone(&joiner.paired_keys),
             Arc::clone(&joiner.pending),
             "alice".into(),
             code,
             Some("phone".into()),
             JoinPolicy::Any,
+            kotton_peer::relay_keys::StandsAs::Person("alice".into()),
         )
         .await
         .expect("the join starts");
@@ -3856,7 +3966,7 @@ mod refused_before_handing_tests {
         assert_eq!(issuer.secrets.get_secret(&kdf_labels::frost_share("alice")).unwrap(), None, "the issuer kept a share");
         assert_eq!(issuer.secrets.get_secret(&kdf_labels::frost_pubkey_package("alice")).unwrap(), None, "the issuer kept a group key");
         assert_eq!(rows(&issuer).await, issuer_rows, "the issuer changed a row");
-        assert!(issuer.paired_keys.read().unwrap().is_empty(), "the issuer allowed the joiner");
+        assert!(issuer.runtime.node_set().read().unwrap().is_empty(), "the issuer allowed the joiner");
 
         for label in [
             kdf_labels::frost_share("alice"),
@@ -3870,8 +3980,131 @@ mod refused_before_handing_tests {
         }
         assert_eq!(files_under(joiner.base.path()), joiner_files, "the joiner wrote a file");
         assert_eq!(rows(&joiner).await, "[]", "the joiner wrote a row");
-        assert!(joiner.paired_keys.read().unwrap().is_empty(), "the joiner allowed the issuer");
+        assert!(joiner.runtime.node_set().read().unwrap().is_empty(), "the joiner allowed the issuer");
         assert!(sessions.read().unwrap().is_empty(), "the joiner minted a session");
+    }
+
+    /// A `device add` by alice on `side`, for sixty seconds.
+    async fn an_add(side: &Side) -> tokio::sync::mpsc::Receiver<UserResponse> {
+        handle_device_add(
+            Arc::clone(&side.runtime),
+            Arc::new(NobodyResident),
+            Arc::clone(&side.db),
+            Arc::clone(&side.db),
+            side.runtime.node_set(),
+            Arc::clone(&side.pending),
+            "alice".into(),
+            Some("laptop".into()),
+            60,
+            0,
+            Posture::Full,
+        )
+        .await
+        .expect("the add starts")
+    }
+
+    /// A `device join` by alice on `side`, to `code`.
+    async fn a_join(side: &Side, code: String, sessions: &kotton_session::service::tokens::SessionMap) -> tokio::sync::mpsc::Receiver<UserResponse> {
+        handle_device_join(
+            Arc::clone(&side.runtime),
+            Arc::new(NobodyResident),
+            Arc::clone(&side.db),
+            Arc::clone(&side.db),
+            sessions.clone(),
+            Arc::clone(&side.pending),
+            "alice".into(),
+            code,
+            Some("phone".into()),
+            JoinPolicy::Any,
+            kotton_peer::relay_keys::StandsAs::Person("alice".into()),
+        )
+        .await
+        .expect("the join starts")
+    }
+
+    /// What a ceremony's stream says to its end, with nothing answered.
+    async fn said_unanswered(mut stream: tokio::sync::mpsc::Receiver<UserResponse>) -> Vec<UserResponse> {
+        let mut frames = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(60), stream.recv()).await.expect("the ceremony stalled") {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// **A ceremony ends when the person who opened it leaves, and proves nothing after.** An
+    /// add whose person leaves before anyone dials it ends, its stream told so in those words,
+    /// and a join to the code it advertised is never shown six digits and keeps nothing. A join
+    /// whose person leaves while its six digits wait ends the same way and is never handed
+    /// anything. Neither side keeps a share, a row or an allowed key.
+    #[tokio::test]
+    async fn a_ceremony_ends_when_its_person_leaves_and_proves_nothing_after() {
+        let ended = super::ENDED_WHEN_YOU_LEFT;
+        let sessions: kotton_session::service::tokens::SessionMap = Default::default();
+
+        let issuer = a_side(5, Some(4)).await;
+        let issuer_rows = rows(&issuer).await;
+        let (code_tx, code_rx) = tokio::sync::oneshot::channel();
+        let issuer_side = tokio::spawn(said(an_add(&issuer).await, Arc::clone(&issuer.pending), Some(code_tx)));
+        let code = code_rx.await.expect("the add advertised a code");
+        issuer.runtime.person_leaves("alice");
+        let issuer_said = issuer_side.await.unwrap();
+        assert_eq!(failed(&issuer_said), ended, "{issuer_said:?}");
+        assert!(!issuer_said.iter().any(|f| matches!(f, UserResponse::PairShowCode { .. })), "{issuer_said:?}");
+
+        let joiner = a_side(8, None).await;
+        let joiner_files = files_under(joiner.base.path());
+        let joiner_said = said_unanswered(a_join(&joiner, code, &sessions).await).await;
+        failed(&joiner_said);
+        assert!(
+            !joiner_said.iter().any(|f| matches!(f, UserResponse::PairShowCode { .. })),
+            "a join to a ceremony that ended was shown six digits: {joiner_said:?}"
+        );
+        assert_eq!(files_under(joiner.base.path()), joiner_files, "the joiner wrote a file");
+
+        // The joiner's side: alice leaves while the six digits wait on both sides.
+        let issuer_again = a_side(6, Some(3)).await;
+        let joiner_again = a_side(9, None).await;
+        let mut add = an_add(&issuer_again).await;
+        let code = loop {
+            match add.recv().await.expect("the add advertised a code") {
+                UserResponse::PairAdvertising { code, .. } => break code.expose().to_string(),
+                _ => continue,
+            }
+        };
+        let mut join = a_join(&joiner_again, code, &sessions).await;
+        let mut joiner_said = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(60), join.recv())
+                .await
+                .expect("the join stalled")
+                .expect("the join showed six digits before it ended");
+            let shown = matches!(frame, UserResponse::PairShowCode { .. });
+            joiner_said.push(frame);
+            if shown {
+                break;
+            }
+        }
+        joiner_again.runtime.person_leaves("alice");
+        joiner_said.extend(said_unanswered(join).await);
+        assert_eq!(failed(&joiner_said), ended, "{joiner_said:?}");
+        issuer_again.runtime.person_leaves("alice");
+        let issuer_said = said_unanswered(add).await;
+        failed(&issuer_said);
+
+        for side in [&issuer, &issuer_again] {
+            assert_eq!(side.secrets.get_secret(&kdf_labels::frost_share("alice")).unwrap(), None, "the issuer kept a share");
+            assert!(side.runtime.node_set().read().unwrap().is_empty(), "the issuer allowed a joiner");
+        }
+        assert_eq!(rows(&issuer).await, issuer_rows, "the issuer changed a row");
+        assert_eq!(rows(&issuer_again).await, issuer_rows, "the issuer changed a row");
+        for side in [&joiner, &joiner_again] {
+            for label in [kdf_labels::frost_share("alice"), kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")] {
+                assert_eq!(side.secrets.get_secret(&label).unwrap(), None, "a joiner kept {label}");
+            }
+            assert_eq!(rows(side).await, "[]", "a joiner wrote a row");
+            assert!(side.runtime.node_set().read().unwrap().is_empty(), "a joiner allowed the issuer");
+        }
+        assert!(sessions.read().unwrap().is_empty(), "a joiner minted a session");
     }
 
     /// The sentence a ceremony's stream ended refused with.
@@ -3903,7 +4136,7 @@ mod refused_before_handing_tests {
             Arc::new(NobodyResident),
             Arc::clone(&issuer.db),
             Arc::clone(&issuer.db),
-            Arc::clone(&issuer.paired_keys),
+            issuer.runtime.node_set(),
             Arc::clone(&issuer.pending),
             "alice".into(),
             Some("laptop".into()),
@@ -3923,12 +4156,12 @@ mod refused_before_handing_tests {
             Arc::clone(&joiner.db),
             Arc::clone(&joiner.db),
             sessions.clone(),
-            Arc::clone(&joiner.paired_keys),
             Arc::clone(&joiner.pending),
             "alice".into(),
             code,
             Some("phone".into()),
             JoinPolicy::Any,
+            kotton_peer::relay_keys::StandsAs::Person("alice".into()),
         )
         .await
         .expect("the join starts");
@@ -3950,7 +4183,7 @@ mod refused_before_handing_tests {
         );
         assert!(!here.contains(held), "the admitting device was told the identity that holds the name: {here}");
         assert_eq!(rows(&issuer).await, issuer_rows, "the issuer changed a row");
-        assert!(issuer.paired_keys.read().unwrap().is_empty(), "the issuer allowed the joiner");
+        assert!(issuer.runtime.node_set().read().unwrap().is_empty(), "the issuer allowed the joiner");
 
         for label in [
             kdf_labels::frost_share("alice"),
@@ -3964,7 +4197,7 @@ mod refused_before_handing_tests {
         }
         assert_eq!(files_under(joiner.base.path()), joiner_files, "the joiner wrote a file");
         assert_eq!(rows(&joiner).await, "[]", "the joiner wrote a row");
-        assert!(joiner.paired_keys.read().unwrap().is_empty(), "the joiner allowed the issuer");
+        assert!(joiner.runtime.node_set().read().unwrap().is_empty(), "the joiner allowed the issuer");
         assert!(sessions.read().unwrap().is_empty(), "the joiner minted a session");
     }
 
@@ -4005,7 +4238,7 @@ mod refused_before_handing_tests {
             Arc::new(NobodyResident),
             Arc::clone(&issuer.db),
             Arc::clone(&issuer.db),
-            Arc::clone(&issuer.paired_keys),
+            issuer.runtime.node_set(),
             Arc::clone(&issuer.pending),
             "alice".into(),
             kotton_peer::pairing::encode_connection_code(&sid, dial),
@@ -4028,6 +4261,6 @@ mod refused_before_handing_tests {
         assert_eq!(rows(&issuer).await, issuer_rows, "the admit changed a row");
         let drives: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drives").fetch_one(issuer.db.as_ref()).await.unwrap();
         assert_eq!(drives, 0, "the admit recorded a drive");
-        assert!(issuer.paired_keys.read().unwrap().is_empty(), "the admit allowed the vault");
+        assert!(issuer.runtime.node_set().read().unwrap().is_empty(), "the admit allowed the vault");
     }
 }

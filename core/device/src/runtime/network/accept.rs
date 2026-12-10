@@ -120,14 +120,57 @@ mod tests {
         rt.stand_node(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
         assert!(rt.node_is_served());
         assert_eq!(rt.reachability.standing_keys(), vec![key], "the node's standing, and no other");
-        // The source the device's dialer asks answers the machine's key for any person named,
-        // with no sealed copy.
-        let source = crate::runtime::people::MachineKeyForEveryone::new(rt.machine_key().clone());
-        for person in ["alice", "bob"] {
-            let held = kotton_peer::DeviceKeys::device_key_of(&source, person).expect("a key for any person");
-            assert_eq!(held.key.public_bytes(), key, "{person}");
-            assert_eq!(held.ends, kotton_device_key::Ends::NoSealedCopy, "{person}");
-        }
+    }
+
+    /// **A device that holds people stands as nobody**: a runtime told it holds people holds no
+    /// standing; its listener reads a dial to the machine's key and admits nothing; `stand_node`
+    /// gives nothing a handler there; and once a person stands, the one standing is theirs,
+    /// under their own key, and none is under the machine's.
+    #[tokio::test]
+    async fn a_device_that_holds_people_stands_as_nobody() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            DeviceRuntime::new_with_secrets(
+                temp.path().to_path_buf(),
+                RuntimeConfig::default(),
+                Arc::new(kotton_secret::MemorySecrets::new()),
+            )
+            .await
+            .unwrap(),
+        );
+        let machine = rt.machine_key().verifying_key().to_bytes();
+        rt.reachability.holds_people();
+        assert!(rt.reachability.standing_keys().is_empty(), "a node that holds people holds no node's standing");
+        let served = || kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ());
+        rt.stand_node(served());
+        assert!(!rt.node_is_served(), "the node's standing was given a handler");
+        assert!(rt.reachability.standing_keys().is_empty(), "stand_node stood the node");
+
+        let listener = Arc::new(rt.reachability.bind_peer_listener(0).await.unwrap());
+        let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+        let accept = rt.spawn_door_accept_loop(Arc::clone(&listener), Serving::ByStanding);
+        let dialer = ed25519_dalek::SigningKey::from_bytes(&[123; 32]);
+        let dialled = kotton_net::transport::quic::connection::dial(
+            at,
+            &dialer,
+            &machine,
+            &CircuitOffer::default(),
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .map_err(DialEnded::into_error);
+        assert!(dialled.is_err(), "a dial to the machine's key was admitted at a node that holds people");
+
+        assert!(rt.person_stands_under_a_new_key("alice", None, served()).await.unwrap());
+        let alice = rt.person_standing("alice").expect("alice stands").public;
+        assert_eq!(rt.reachability.standing_keys(), vec![alice], "the one standing is the person's");
+        assert_ne!(alice, machine, "no standing is under the machine's key");
+        rt.stand_node(served());
+        assert_eq!(rt.reachability.standing_keys(), vec![alice], "stand_node stood the node beside a person");
+        listener.close();
+        accept.abort();
     }
 
     /// **Each connection is served by the handler of the standing that answered it, as the peer

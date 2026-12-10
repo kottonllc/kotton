@@ -54,9 +54,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
 
-/// Who a peer is to a person: the paired-node rows, the live allowlist a
-/// proof-admitted peer is written into, and the identity chains
-/// ([`Chains`]) — never the keychain.
+/// Who a peer is to a person: the paired-node rows, the live set of that
+/// person's standing a proof-admitted peer is written into, and the identity
+/// chains with that standing's admission ([`Chains`]) — never the keychain, and
+/// nothing of another person's standing.
 pub(super) struct Standing {
     db: Arc<SqlitePool>,
     paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,

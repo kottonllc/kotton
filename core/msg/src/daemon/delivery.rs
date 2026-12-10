@@ -193,7 +193,7 @@ async fn deliver(
                 file_if_whole(host, user_id, contact_did, range, None).await;
                 ContactResponse::Delivered {
                     stored,
-                    ack: Some(host.sign_delivery_ack(&sealed.ephemeral_pub, &own, contact_did)),
+                    ack: host.sign_delivery_ack(user_id, &sealed.ephemeral_pub, &own, contact_did),
                 }
             }
             Err(NotTaken::Again(reason)) => refused(reason),
@@ -244,7 +244,7 @@ async fn deliver(
     // This device signs for what it holds — the first copy and every copy
     // after it alike, so a sender whose last answer went missing is answered
     // again rather than retrying for ever.
-    let signed = || Some(host.sign_delivery_ack(&sealed.ephemeral_pub, &own, contact_did));
+    let signed = || host.sign_delivery_ack(user_id, &sealed.ephemeral_pub, &own, contact_did);
     match file_message(host, user_id, contact_did, &inner, &sealed).await {
         Filing::Stored => ContactResponse::Delivered { stored: true, ack: signed() },
         Filing::Held => ContactResponse::Delivered { stored: false, ack: signed() },
@@ -1321,8 +1321,8 @@ mod reach_note_tests {
         async fn deliver_on(&self, _: &str, _: &str, _: &outbox::Path, _: &ContactRequest) -> Result<ContactResponse, String> {
             unreachable!("no path to Alice is ever named in these tests")
         }
-        fn sign_delivery_ack(&self, message_id: &str, from_did: &str, to_did: &str) -> kotton_wire::ipc::DeliveryAck {
-            kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &SigningKey::from_bytes(&[20; 32]))
+        fn sign_delivery_ack(&self, _: &str, message_id: &str, from_did: &str, to_did: &str) -> Option<kotton_wire::ipc::DeliveryAck> {
+            Some(kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &SigningKey::from_bytes(&[20; 32])))
         }
         async fn contact_reach_note(&self, _: &str, _: &str) -> Option<ReachNote> {
             None
@@ -1628,8 +1628,8 @@ mod rotation_tests {
         async fn deliver_on(&self, _: &str, _: &str, _: &outbox::Path, _: &kotton_wire::ipc::ContactRequest) -> Result<ContactResponse, String> {
             unreachable!("no path to Alice is ever named in these tests")
         }
-        fn sign_delivery_ack(&self, message_id: &str, from_did: &str, to_did: &str) -> kotton_wire::ipc::DeliveryAck {
-            kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &SigningKey::from_bytes(&[20; 32]))
+        fn sign_delivery_ack(&self, _: &str, message_id: &str, from_did: &str, to_did: &str) -> Option<kotton_wire::ipc::DeliveryAck> {
+            Some(kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &SigningKey::from_bytes(&[20; 32])))
         }
         async fn contact_reach_note(&self, _: &str, _: &str) -> Option<ReachNote> {
             self.note.lock().unwrap().clone()

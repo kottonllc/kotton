@@ -50,9 +50,6 @@ pub trait ProvisioningHost: Send + Sync {
     /// created or newly bound user gets.
     fn device_fingerprint(&self) -> &str;
 
-    /// The DID this machine signs as, used to scope a user's key labels.
-    fn device_did(&self) -> &str;
-
     /// The shelves this node's mounts rest on (RFC-0084 V5): a directory
     /// through the host filesystem on a device, a bucket on a rented vault.
     /// The node's configuration, decided once; provisioning builds every

@@ -112,10 +112,15 @@ impl RunningDevice {
 }
 
 pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
+    spawn_device_at(label, kotton_device::config::db::RelayChoice::None).await
+}
+
+/// [`spawn_device`], told `relay` as its relay: a device that stands where a case reads it.
+pub(crate) async fn spawn_device_at(label: &str, relay: kotton_device::config::db::RelayChoice) -> RunningDevice {
     let base = tempfile::tempdir().expect("device base");
     let ipc = unique_ipc();
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-    // No relay, stated to this daemon. A bare device here has never wanted one,
+    // Its relay, stated to this daemon: none for a bare device, which has never wanted one,
     // and reading `KOTTON_RELAY_URL` for it meant picking up whatever another
     // test had set process-wide in the same window
     // (`TASK-a-process-global-relay-url-is-shared-by-tests-that-run-in-parallel`).
@@ -123,7 +128,7 @@ pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
         base.path().to_owned(),
         ipc.clone(),
         Arc::clone(&secrets),
-        kotton_device::config::db::RelayChoice::None,
+        relay,
     )
     .await
     .expect("device daemon");
@@ -784,9 +789,8 @@ async fn files_the_engine_syncs_rest_at_the_vault_only_in_packs() {
 /// variant at either decoder (kotton #239).
 #[tokio::test]
 async fn a_vault_answers_its_verbs_and_nothing_else() {
-    use ed25519_dalek::SigningKey;
     use kotton_net::transport::CircuitOffer;
-    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
+    use kotton_peer::nat::DirectDial;
     use kotton_peer::{DirectChannel, PeerChannel as _};
 
     init_crypto();
@@ -810,25 +814,15 @@ async fn a_vault_answers_its_verbs_and_nothing_else() {
     assert_eq!(quota, None);
 
     // Over the peer transport, as the paired device itself: the same absence.
-    // The dial is the device's own — its operational key, a direct address —
-    // and the request rides one bidirectional stream, as every peer verb does.
-    let key: SigningKey =
-        kotton_peer::daemon::nodes::load_device_operational_key(&*device.secrets).expect("device key");
+    // The dial is alice's device's — her key on it, a direct address — and
+    // the request rides one bidirectional stream, as every peer verb does.
     let vault_pub: [u8; 32] = hex::decode(&identity.pubkey_hex)
         .unwrap()
         .try_into()
         .unwrap();
     let offer = CircuitOffer::default();
-    let conn = match direct_dial(
-        &key,
-        &offer,
-        vault_pub,
-        Some(identity.op_addr),
-        &NatConfig::default(),
-        None,
-    )
-    .await
-    {
+    let dialled = device.daemon.runtime().dial_directly_as("alice", &offer, vault_pub, identity.op_addr).await;
+    let conn = match dialled.expect("alice's key reads on her device") {
         DirectDial::Direct(c) => *c,
         other => panic!("the paired device's key opens the vault directly: {other:?}"),
     };
@@ -1040,8 +1034,8 @@ async fn set_quota_at_the_door(ipc: &IpcEndpoint, user: &str, quota: u64) -> (u6
     }
 }
 
-/// Send `request` to the vault over the peer transport as `device` itself —
-/// its operational key, the vault's direct address — and read the answer.
+/// Send `request` to the vault over the peer transport as `device`'s one
+/// person — their key on it, the vault's direct address — and read the answer.
 /// `request` is raw JSON so a test can send what a device's wire cannot build.
 async fn ask_the_vault_as(device: &RunningDevice, vault: &VaultIdentity, request: Vec<u8>) -> UserResponse {
     try_ask_the_vault_as(device, vault, request)
@@ -1056,8 +1050,24 @@ pub(crate) async fn try_ask_the_vault_as(
     vault: &VaultIdentity,
     request: Vec<u8>,
 ) -> Result<UserResponse, String> {
-    let key = kotton_peer::daemon::nodes::load_device_operational_key(&*device.secrets).expect("device key");
-    try_ask_the_vault_with(&key, &kotton_net::transport::CircuitOffer::default(), vault, request).await
+    let people: Vec<String> = device.daemon.users().all().into_iter().map(|(person, _)| person).collect();
+    let [person] = people.as_slice() else { panic!("a device asks the vault for its one person: {people:?}") };
+    try_ask_the_vault_for(&device.daemon.runtime(), person, vault, request).await
+}
+
+/// What the vault answers `request`, dialled directly as `person`'s device on `device`: the
+/// key their standing proves, read on that device as a dial reads it.
+pub(crate) async fn try_ask_the_vault_for(
+    device: &kotton_device::DeviceRuntime,
+    person: &str,
+    vault: &VaultIdentity,
+    request: Vec<u8>,
+) -> Result<UserResponse, String> {
+    let offer = kotton_net::transport::CircuitOffer::default();
+    let vault_pub: [u8; 32] = hex::decode(&vault.pubkey_hex).unwrap().try_into().unwrap();
+    let dialled = device.dial_directly_as(person, &offer, vault_pub, vault.op_addr).await;
+    let conn = dialled.ok_or_else(|| format!("{person}'s key does not read on the device"))?;
+    answer_on(conn, request).await
 }
 
 /// What [`try_ask_the_vault_with`] puts first on an error that is the vault's
@@ -1085,17 +1095,23 @@ impl kotton_net::transport::MakesClaim for AuthorityClaim {
 /// claim, say, as a phrase-only device does — and send `request`. `Err` is a
 /// refusal at the handshake or on the stream; a refusal at the handshake starts
 /// [`REFUSED_AT_THE_HANDSHAKE`].
-async fn try_ask_the_vault_with(
+pub(crate) async fn try_ask_the_vault_with(
     key: &ed25519_dalek::SigningKey,
     offer: &kotton_net::transport::CircuitOffer,
     vault: &VaultIdentity,
     request: Vec<u8>,
 ) -> Result<UserResponse, String> {
-    use kotton_peer::nat::{direct_dial, DirectDial, NatConfig};
-    use kotton_peer::{DirectChannel, PeerChannel as _};
+    use kotton_peer::nat::{direct_dial, NatConfig};
 
     let vault_pub: [u8; 32] = hex::decode(&vault.pubkey_hex).unwrap().try_into().unwrap();
-    let conn = match direct_dial(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await {
+    answer_on(direct_dial(key, offer, vault_pub, Some(vault.op_addr), &NatConfig::default(), None).await, request).await
+}
+
+/// The vault's answer to `request` on the connection a direct dial gave, or why there is none.
+async fn answer_on(dialled: kotton_peer::nat::DirectDial, request: Vec<u8>) -> Result<UserResponse, String> {
+    use kotton_peer::nat::DirectDial;
+    use kotton_peer::{DirectChannel, PeerChannel as _};
+    let conn = match dialled {
         DirectDial::Direct(c) => *c,
         DirectDial::Answered(e @ kotton_sys::net::TransportError::NotAdmitted) => {
             return Err(format!("{REFUSED_AT_THE_HANDSHAKE}: {e}"))
@@ -3067,11 +3083,9 @@ async fn a_vault_told_a_new_relay_stands_there_and_its_tenant_follows_with_nothi
     assert_eq!(bx.vault.vault.runtime().reachability().nat().relay_url, bx.relay_url, "a refused set moved nothing");
 
     // A tenant's device cannot say it.
-    let sams_key = kotton_peer::daemon::nodes::load_device_operational_key(sam.env.runtime.secrets()).expect("sam's key");
-    let offer = kotton_net::transport::CircuitOffer::default();
-    let said = try_ask_the_vault_with(
-        &sams_key,
-        &offer,
+    let said = try_ask_the_vault_for(
+        &sam.env.runtime,
+        "sam",
         &vault,
         serde_json::to_vec(&VaultPeerRequest::StandAt { relays: vec![stand(second_id)] }).unwrap(),
     )
@@ -4110,7 +4124,7 @@ pub(crate) async fn tenants_at_the_door(ipc: &IpcEndpoint) -> Vec<kotton_wire::i
 /// Every file under a tenant's directory with its bytes, and — on a bucket —
 /// every object under their prefix with its bytes: what "untouched" is
 /// compared against.
-fn holdings(
+pub(crate) fn holdings(
     base: &std::path::Path,
     user: &str,
     bucket: Option<&crate::common::s3::S3Server>,
@@ -5950,10 +5964,8 @@ async fn a_relays_enrol_takes_the_vaults_word_that_it_keeps_a_person_with_no_dev
     let secrets = desk.runtime.secrets();
     let identity = kotton_peer::daemon::nodes::load_signing_key("lee", secrets).expect("lee's identity is held here");
     let signature = identity.sign(&change.signed_bytes("lee")).to_bytes().to_vec();
-    let device_key = kotton_peer::daemon::nodes::load_device_operational_key(secrets).expect("the desktop's key");
     let request = serde_json::to_vec(&VaultPeerRequest::TenantDevice { user_id: "lee".into(), change, signature }).unwrap();
-    let offer = kotton_net::transport::CircuitOffer::default();
-    let withdrawn = try_ask_the_vault_with(&device_key, &offer, &identity_of(&vault).await, request).await;
+    let withdrawn = try_ask_the_vault_for(&desk.runtime, "lee", &identity_of(&vault).await, request).await;
     assert!(matches!(withdrawn, Ok(UserResponse::Ok)), "the withdrawal was not taken: {withdrawn:?}");
     let left = tenants_at_the_door(&vault.ipc).await;
     assert!(

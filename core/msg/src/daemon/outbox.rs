@@ -957,7 +957,7 @@ pub fn ack_envelope(
         channel: None,
         grant: None,
         reach: None,
-        ack: Some(host.sign_delivery_ack(message_id, own_did, sender_did)),
+        ack: host.sign_delivery_ack(user_id, message_id, own_did, sender_did),
         kel: Vec::new(),
         share: None,
         range: None,
@@ -1256,8 +1256,8 @@ mod tests {
             }
             Err(format!("nothing of {}'s is awake at {path}", peer.did))
         }
-        fn sign_delivery_ack(&self, message_id: &str, from_did: &str, to_did: &str) -> DeliveryAck {
-            kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &self.signs_with)
+        fn sign_delivery_ack(&self, _: &str, message_id: &str, from_did: &str, to_did: &str) -> Option<DeliveryAck> {
+            Some(kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &self.signs_with))
         }
         async fn contact_reach_note(&self, _: &str, contact_did: &str) -> Option<ReachNote> {
             (contact_did == self.peer().did).then(|| self.peer().note())
@@ -3019,14 +3019,14 @@ mod tests {
         assert!(alice.outbox.lock().unwrap().iter().any(|e| e.id == unread), "an entry that does not read was taken out by a pass");
 
         // The manifest signed for: it goes, and the range that does not read stays.
-        let ack = bob.sign_delivery_ack(&manifest, bob.did, alice.did);
+        let ack = bob.sign_delivery_ack("u", &manifest, bob.did, alice.did).unwrap();
         assert_eq!(take_ack(alice.as_ref(), "u", bob.did, &manifest, &ack).await, Ok(true));
         let left: Vec<String> = alice.outbox.lock().unwrap().iter().map(|e| e.id.clone()).collect();
         assert_eq!(left, vec![unread.clone()], "the manifest's signature took out an entry that does not read");
         assert!(alice.outbox_holds("u", &unread).await.unwrap());
 
         // A signature for it is an error; nothing is kept signed for under its id.
-        let ack = bob.sign_delivery_ack(&unread, bob.did, alice.did);
+        let ack = bob.sign_delivery_ack("u", &unread, bob.did, alice.did).unwrap();
         assert!(take_ack(alice.as_ref(), "u", bob.did, &unread, &ack).await.is_err());
         assert!(alice.outbox_holds("u", &unread).await.unwrap(), "its own signature took out an entry that does not read");
         assert!(!alice.signed.lock().unwrap().iter().any(|s| s.id == unread), "kept as signed for");

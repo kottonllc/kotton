@@ -168,3 +168,66 @@ pub(crate) async fn tapping_carrier(reports: Reports) -> (String, [u8; 32], Arc<
     });
     (url, key, tap)
 }
+
+/// What a tapping relay that holds read on one connection: every byte, and the plaintext of the
+/// one ask it opened, a stand's.
+#[derive(Default, Clone)]
+pub(crate) struct Held {
+    pub(crate) read: Vec<u8>,
+    pub(crate) opened: Vec<u8>,
+}
+
+/// A relay that holds, written for the cases that read what a relay is told by a device standing
+/// there: it answers its channel under an Ed25519 key of its own, as a relay does, opens the one
+/// ask, answers a stand that it stands, and holds the channel until the device ends it, sending
+/// nothing more. It records, per connection, everything it read and the ask it opened ([`Held`]);
+/// it checks no signature or tag, so a stand is recorded whatever it carries. Its URL, its key,
+/// and the record.
+pub(crate) async fn tapping_holder() -> (String, [u8; 32], Arc<Mutex<Vec<Arc<Mutex<Held>>>>>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let sk = random_key();
+    let key = sk.verifying_key().to_bytes();
+    let record: Arc<Mutex<Vec<Arc<Mutex<Held>>>>> = Arc::default();
+    let r = Arc::clone(&record);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let (record, sk) = (Arc::clone(&r), sk.clone());
+            tokio::spawn(async move {
+                let static_key = kotton_crypto::x25519::ed25519_priv_to_x25519(&sk);
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                let tap = Arc::new(Tap::default());
+                let held = Arc::new(Mutex::new(Held::default()));
+                record.lock().unwrap().push(Arc::clone(&held));
+                let mut s = Tapped { inner: WsByteStream::new(ws), tap: Arc::clone(&tap) };
+                let keep = |held: &Mutex<Held>| held.lock().unwrap().read = tap.read.lock().unwrap().clone();
+                let mut version = [0u8; 1];
+                if s.read_exact(&mut version).await.is_err() {
+                    return keep(&held);
+                }
+                let Some(first) = frame(&mut s).await else { return keep(&held) };
+                let Ok((mut rc, second)) = RelayChannel::answer(&static_key, version[0], &first) else { return keep(&held) };
+                if s.write_all(&second).await.is_err() || s.flush().await.is_err() {
+                    return keep(&held);
+                }
+                let Some(body) = frame(&mut s).await else { return keep(&held) };
+                let Ok(ask) = rc.channel().open(&body) else { return keep(&held) };
+                held.lock().unwrap().opened = ask.clone();
+                keep(&held);
+                if kotton_wire::relay::Stand::decode(&ask).is_err() {
+                    return;
+                }
+                let Ok(out) = rc.channel().seal(&Answer::Stands.encode()) else { return };
+                if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+                let mut rest = [0u8; 1024];
+                while matches!(s.read(&mut rest).await, Ok(n) if n > 0) {
+                    keep(&held);
+                }
+                keep(&held);
+            });
+        }
+    });
+    (url, key, record)
+}

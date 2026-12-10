@@ -146,6 +146,23 @@ impl Dialer {
         Self::proving(Proves::PersonKeyInHand { key, person: person.to_string() }, reachability, events)
     }
 
+    /// The public half of the key a dial for `user_id` proves, read as a dial reads it, and
+    /// `None` where the dial is refused before any address is dialled. Compiled for cases alone,
+    /// which ask what a dialer some caller built proves.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn proves_for(&self, user_id: &str) -> Option<[u8; 32]> {
+        dial_key(self, user_id).ok().map(|key| key.key().verifying_key().to_bytes())
+    }
+
+    /// The relay key a dial for `user_id` to `node` presents where a relay carries it
+    /// ([`presenting_on_a_relayed_dial`]), under the live reachability config. Compiled for
+    /// cases alone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn presents_on_a_relayed_dial_to(&self, node: &PairedNode, user_id: &str) -> Option<kotton_net::rendezvous::AdmissionKey> {
+        let nat = self.reachability.nat();
+        presenting_on_a_relayed_dial(self, node, user_id, &nat, &NatConfig::from(&nat))
+    }
+
     fn proving(proves: Proves, reachability: Arc<crate::Reachability>, events: Arc<kotton_diag::EventBus>) -> Self {
         Self {
             proves,

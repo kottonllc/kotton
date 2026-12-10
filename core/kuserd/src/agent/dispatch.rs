@@ -884,7 +884,7 @@ async fn answer_request(
         sessions,
         gateway_tokens,
         principal_sessions,
-        paired_keys,
+        stands,
         sync_engine,
         live_instances,
         revoked_sessions,
@@ -935,6 +935,7 @@ async fn answer_request(
                     display_name: None,
                 },
                 sessions,
+                stands,
             )
             .await
         }
@@ -970,10 +971,15 @@ async fn answer_request(
             // A removal is a close first: under the person's lock, their end
             // is taken from custody — held roots and an end a read met alike —
             // so no pass names a person who is gone, and no close or unlock
-            // that was waiting installs a store for them. Their lock goes with
-            // them.
+            // that was waiting installs a store for them, and they leave their
+            // standing at once, before anything of theirs is stopped, removed
+            // or deleted. Their lock goes with them, and so, last, does the
+            // lock a read of their key and its change of the table share.
             let held = gates.hold(&user_id).await;
             runtime.custody().lock_identity(&user_id);
+            runtime.person_leaves(&user_id);
+            #[cfg(test)]
+            gates.at(custody_window::holds::REMOVAL_STOPPING, &user_id).await;
             crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
             record_stores.remove(&user_id);
             users.remove(&user_id);
@@ -982,27 +988,10 @@ async fn answer_request(
             // The directory is gone (or the attempt failed); either way the
             // name is free to be opened again, so the marker comes off.
             crate::db::user_db::release(user_dbs, &user_id);
+            runtime.person_removed(&user_id);
             held.remove();
-            // This user no longer contributes to the allowlist, so their peers
-            // stop being admitted (a contribution is present only while its
-            // user is). Rebuilt from whoever remains rather than
-            // subtracted, so a key two users both paired survives the departure
-            // of one of them.
-            // Resolve here: `peer` is handed stores, never the registry.
-            let resolved: Vec<(
-                String,
-                std::sync::Arc<dyn kotton_peer::membership::MemberStore>,
-            )> = users
-                .all()
-                .into_iter()
-                .map(|(id, rt)| {
-                    (
-                        id,
-                        rt as std::sync::Arc<dyn kotton_peer::membership::MemberStore>,
-                    )
-                })
-                .collect();
-            kotton_peer::daemon::nodes::reproject_allowlist(&resolved, db, paired_keys).await;
+            // Their peers stopped being admitted when they left: each person's
+            // set is their own standing's, and went with it.
             result
         }
         UserRequest::LoginWithRecoveryKey {
@@ -1052,6 +1041,7 @@ async fn answer_request(
                     users,
                     gates,
                     db,
+                    stands,
                     user_id.clone(),
                     recovery_key.expose().to_owned(),
                     passphrase.expose().to_owned(),
@@ -1527,9 +1517,10 @@ async fn answer_request(
             peer_pubkey_hex,
             peer_addr,
         } => {
+            // The person's set, where they stand; the row seeds it when they next do.
             kotton_peer::daemon::nodes::peer_add(
                 db,
-                paired_keys,
+                &runtime.set_for(&user_id).unwrap_or_default(),
                 user_id,
                 label,
                 peer_did,
@@ -1539,16 +1530,28 @@ async fn answer_request(
             .await
         }
         UserRequest::GetNodeIdentity => {
-            // One key, two spellings: the DID is derived from the same public
-            // key the `signing_pubkey_hex` beside it carries, so `peer identity`
-            // here and `peer list` on the device that paired this node agree.
-            let device_did = runtime.machine_did();
-            let pubkey_bytes = runtime.machine_key_bytes();
-            let signing_pubkey_hex = hex::encode(pubkey_bytes);
-            Ok(UserResponse::NodeIdentity {
-                device_did,
-                signing_pubkey_hex,
-            })
+            // This device, for the person the session names: their device key
+            // here, the key a device of theirs pairs. One key, two spellings:
+            // the DID is derived from the same public key the
+            // `signing_pubkey_hex` beside it carries, so `peer identity` here
+            // and `peer list` on the device that paired this one agree. A node
+            // that holds people names itself by no key of its own. The verb asks
+            // for no session at the gate, so the connection's own is read here.
+            let token = conn_session.lock().unwrap().as_ref().map(|s| s.token.clone());
+            let Some(person) = token.and_then(|token| sessions::live_user(sessions, &token)) else {
+                return Ok(UserResponse::Error {
+                    message: "this device is named to a peer by the device key of the person signed in, \
+                              and no one is signed in on this connection"
+                        .to_string(),
+                });
+            };
+            match runtime.device_public_key(&person) {
+                Some(key) => Ok(UserResponse::NodeIdentity {
+                    device_did: kotton_crypto::DidKeyMethod::from_public_key(&key).to_string(),
+                    signing_pubkey_hex: hex::encode(key.as_bytes()),
+                }),
+                None => Ok(UserResponse::Error { message: kotton_device::users::NO_DEVICE_KEY.to_string() }),
+            }
         }
         // A device's sync rules, each for one of its person's drives
         // (`drive_rules`): the drive record is the machine database's, the
@@ -1612,7 +1615,9 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let me = runtime.machine_public_key();
+            let Some(me) = runtime.device_public_key(&user_id) else {
+                return Ok(UserResponse::Error { message: kotton_device::users::NO_DEVICE_KEY.to_string() });
+            };
             match kotton_device::users::pins::set(&runtime.schema_registry, &records, &store, db, &user_id, &me, &scope, value).await? {
                 Ok(pins) => {
                     if value == Some(kotton_wire::ipc::PinValue::Whole) {
@@ -1629,7 +1634,10 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.machine_public_key()).await?;
+            // A read: answered where no device key of theirs reads here, with this device named
+            // by nothing; only what writes or signs under the key is refused.
+            let me = runtime.device_public_key(&user_id);
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
             Ok(UserResponse::Pins { pins: read.readout(db, &user_id).await? })
         }
         UserRequest::Status { user_id } => {
@@ -1637,7 +1645,10 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &runtime.machine_public_key()).await?;
+            // A read: answered where no device key of theirs reads here, with this device named
+            // by nothing; only what writes or signs under the key is refused.
+            let me = runtime.device_public_key(&user_id);
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
             let mut status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
             // How many outbox entries this device could not read, counted as
             // the outbox is listed now; not said when it cannot be listed, and
@@ -2562,8 +2573,10 @@ async fn answer_request(
             // `UnlockWithPin` restore them after keychain loss.
             // Changing the credential re-seals, which is what makes it
             // changeable rather than merely re-hashed.
+            let mut sealed = false;
             if seals_vault {
                 if let Some(credential) = pin.as_ref().map(|p| p.expose()) {
+                    sealed = true;
                     if let Err(e) = runtime.set_user_pin(&user_id, credential).await {
                         tracing::warn!(user_id = %user_id, "passphrase not set: vault seal failed: {e:#}");
                         return Ok(UserResponse::Error {
@@ -2591,11 +2604,16 @@ async fn answer_request(
                     ),
                 });
             }
-            // A credential was just presented, and the policy it came with may
-            // have changed the window's length: arm it now, from the policy
-            // just written, rather than leaving the default that adoption
-            // applied.
-            custody_window::arm(&held, runtime.as_ref(), base);
+            // Where a credential was given and sealed under, the policy it came
+            // with may have changed the window's length: arm it now, from the
+            // policy just written, rather than leaving the default that
+            // adoption applied. A policy given no credential only narrows the
+            // window: to the new policy's where that is earlier, never later.
+            if sealed {
+                custody_window::arm(&held, runtime.as_ref(), base);
+            } else {
+                custody_window::narrow(&held, runtime.as_ref(), base);
+            }
             Ok(UserResponse::LockPolicySet)
         }
         UserRequest::GetLockPolicy { user_id } => match lock_policy::load(base, &user_id) {
@@ -2651,7 +2669,8 @@ async fn answer_request(
             // rebuilt cold, before the answer is given. The platform's store is
             // read after the lock is let go, so a store slow to answer delays
             // this answer and no close of the person.
-            let custody = match custody_window::answered_after_close(ctx.residence(), &user_id).await {
+            let (open_until, standing) = custody_window::answered_after_close(ctx.residence(), &user_id).await;
+            let custody = match open_until {
                 Some(until) => kotton_wire::ipc::CustodyState::Open { until },
                 None => {
                     #[cfg(test)]
@@ -2673,7 +2692,7 @@ async fn answer_request(
                 session_live: session.is_some(),
                 session_until: session.and_then(|s| s.expires_at),
                 custody,
-                standing: None,
+                standing: Some(standing),
             })
         }
         UserRequest::LockCustody { user_id } => {
@@ -2769,7 +2788,11 @@ async fn answer_request(
                     // repair runs after `try_unlock_with_pin` has counted and
                     // accepted the credential, so it answers to every guard an
                     // unlock does and is not an uncounted way to try a
-                    // passphrase.
+                    // passphrase. The same function then arms the window the
+                    // person's policy sets, in the section it holds, and has
+                    // the person stand: a person who has just unlocked meets
+                    // neither a vault nor a standing that ends before the
+                    // session they were just given does.
                     let (held, repaired) =
                         match custody_window::open_person(ctx.residence(), base, &user_id, pin.expose(), repair).await {
                             Ok(opened) => opened,
@@ -2778,14 +2801,6 @@ async fn answer_request(
                                 return Ok(UserResponse::Error { message: e.to_string() });
                             }
                         };
-                    // The credential re-arms the custody window, in the section
-                    // the unlock holds, after its rebuild — whether the roots
-                    // were just restored (adoption armed the default) or were
-                    // already held (the window was wherever the last credential
-                    // left it). A person who has just unlocked should not meet a
-                    // vault that closes before the session they were just given
-                    // does.
-                    custody_window::arm(&held, runtime.as_ref(), base);
                     drop(held);
                     *conn_session.lock().unwrap() = Some(ConnSessionData {
                         token: token.clone(),
