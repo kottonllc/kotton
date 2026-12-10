@@ -1449,6 +1449,44 @@ async fn a_test_daemons_token_never_reaches_the_machine_wide_cache() {
     );
 }
 
+/// The values a file of the vault's holds, each apart: a JSON file's byte arrays and strings,
+/// a text file's tokens, or a binary file whole; and with each string, what it decodes to as hex,
+/// as a `did:key` or as a `did:kel`. A window of one value never runs into the next, so the form
+/// a file is written in (its field names, its punctuation) is no value.
+fn values_of(bytes: &[u8]) -> Vec<Vec<u8>> {
+    fn decoded(text: &str, out: &mut Vec<Vec<u8>>) {
+        out.push(text.as_bytes().to_vec());
+        let bare = text.strip_prefix("did:kel:").unwrap_or(text);
+        if let Ok(raw) = hex::decode(bare) {
+            out.push(raw);
+        }
+        if let Some(key) = kotton_wire::did::Did::parse(text).ok().and_then(|did| kotton_crypto::DidKeyMethod::to_public_key(&did).ok()) {
+            out.push(key.as_bytes().to_vec());
+        }
+    }
+    fn walk(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
+        match value {
+            serde_json::Value::Array(items) if !items.is_empty() && items.iter().all(|i| i.as_u64().is_some_and(|n| n < 256)) => {
+                out.push(items.iter().map(|i| i.as_u64().unwrap() as u8).collect());
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| walk(i, out)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|v| walk(v, out)),
+            serde_json::Value::String(text) => decoded(text, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        walk(&json, &mut out);
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        let token = |c: char| c.is_ascii_alphanumeric() || "+/=_:.-".contains(c);
+        text.split(|c: char| !token(c)).filter(|t| !t.is_empty()).for_each(|t| decoded(t, &mut out));
+    } else {
+        out.push(bytes.to_vec());
+    }
+    out
+}
+
 /// **Two people on one machine share no key a vault or a relay sees.** Avery and Sam are on
 /// one daemon, which stands at one tapping relay; each pairs a second device of their own through
 /// the ceremony and enrols one vault. Each stands under a device key of their own, made at their
@@ -1457,9 +1495,10 @@ async fn a_test_daemons_token_never_reaches_the_machine_wide_cache() {
 /// them the machine's. At the relay, each person stands at the doors their own laptop dials them
 /// at, as the laptop works them out, and no stand is the other's. Of everything the relay
 /// recorded, no 32-byte value, as bytes or as hex, is in both people's part, but the relay's own
-/// key and the vault's, which the case names and excludes; and in the relay's record and in the
-/// vault's state read whole, every file under its base, the machine's key and its fingerprint,
-/// in any form, are nowhere.
+/// key and the vault's, which the case names and excludes; nor of the vault's state, where each
+/// person's part is their tenant's tree, but those two and the root every identity with no
+/// recovery set commits to; and in the relay's record and in the vault's state read whole, every
+/// file under its base, the machine's key and its fingerprint, in any form, are nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
     use crate::common::tapping_relay::{tapping_holder, Held};
@@ -1603,6 +1642,36 @@ async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
             }
         }
     }
+    // Each person's part of the vault's state is their tenant's tree, `users/<them>/`, read
+    // whole, by value: each byte array and string of a JSON file, each token of a text file, a
+    // binary file whole, and what a hex string, a `did:key` or a `did:kel` decodes to. No 32-byte
+    // value of one part is in the other, as bytes or as hex, but the vault's key, the relay's,
+    // and the root every identity with no recovery set commits to, a constant that names nobody.
+    // The files outside the tenants' trees hold both and are searched whole below.
+    let tenant = |user: &str| -> Vec<Vec<u8>> {
+        crate::vault::holdings(&vault.base_path, user, None).values().flat_map(|bytes| values_of(bytes)).collect()
+    };
+    let (averys_tree, sams_tree) = (tenant(AVERY), tenant(SAM));
+    assert!(!averys_tree.is_empty() && !sams_tree.is_empty(), "the premise: each tenant's tree holds something");
+    let empty_set = kotton_crypto::kel_verify::empty_recovery_root();
+    let windows_of = |values: &[Vec<u8>]| -> std::collections::HashSet<[u8; 32]> {
+        values
+            .iter()
+            .flat_map(|value| value.windows(32))
+            .map(|w| <[u8; 32]>::try_from(w).unwrap())
+            .filter(|w| *w != relay_key && *w != vaults && *w != empty_set)
+            .collect()
+    };
+    let shared: Vec<_> = windows_of(&averys_tree).intersection(&windows_of(&sams_tree)).map(hex::encode).collect();
+    assert!(shared.is_empty(), "a 32-byte value is in both tenants' trees at the vault: {shared:?}");
+    for (one, other) in [(&averys_tree, &sams_tree), (&sams_tree, &averys_tree)] {
+        let other = as_text(other);
+        assert!(
+            windows_of(one).iter().all(|w| other.iter().all(|text| !text.contains(&hex::encode(w)))),
+            "a 32-byte value of one tenant's is in the other's tree as hex"
+        );
+    }
+
     let averys_did = kotton_crypto::DidKeyMethod::from_public_key(&key(averys)).to_string();
     assert!(
         holds(&vaults_state, &averys) || holds(&vaults_state, hex::encode(averys).as_bytes()) || holds(&vaults_state, averys_did.as_bytes()),

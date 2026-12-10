@@ -4124,7 +4124,7 @@ pub(crate) async fn tenants_at_the_door(ipc: &IpcEndpoint) -> Vec<kotton_wire::i
 /// Every file under a tenant's directory with its bytes, and — on a bucket —
 /// every object under their prefix with its bytes: what "untouched" is
 /// compared against.
-fn holdings(
+pub(crate) fn holdings(
     base: &std::path::Path,
     user: &str,
     bucket: Option<&crate::common::s3::S3Server>,
