@@ -1368,6 +1368,57 @@ pub fn peer_port(runtime: &kotton_device::DeviceRuntime) -> u16 {
     runtime.peer_listen_addr().expect("the peer listener has bound").port()
 }
 
+/// A connection admitted under `runtime`'s own standing, dialled by a peer paired there for it.
+///
+/// The connection is held at a listener of the case's own, bound at `runtime`'s table, so the
+/// case can ask the table what serves it ([`kotton_peer::Reachability::handler_for`]), as the
+/// daemon's accept loop asks at admission and as each request of a connection may. That
+/// listener is where `peer_listen_addr` reads from here on, so a case that wants the daemon's
+/// own port reads it first. Held: the dialled half, the admitted half and that listener.
+pub struct AdmittedUnderTheNode {
+    pub admitted: kotton_net::transport::quic::QuicChannel,
+    _dialled: kotton_net::transport::quic::QuicChannel,
+    listener: kotton_net::transport::quic::QuicDoorListener,
+}
+
+impl AdmittedUnderTheNode {
+    pub async fn dial(runtime: &kotton_device::DeviceRuntime) -> Self {
+        use kotton_net::transport::{quic::connection::dial, CircuitOffer, DialEnded};
+        let peer = ed25519_dalek::SigningKey::from_bytes(&[87; 32]);
+        runtime
+            .node_set()
+            .write()
+            .unwrap()
+            .insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&peer.verifying_key().to_bytes()).unwrap());
+        let listener = runtime.reachability().bind_peer_listener(0).await.expect("the case's listener binds");
+        let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+        let responder = runtime.machine_key().verifying_key().to_bytes();
+        let offer = CircuitOffer::default();
+        let (dialled, admitted) =
+            tokio::join!(dial(at, &peer, &responder, &offer, None, Duration::from_secs(5)), listener.accept());
+        AdmittedUnderTheNode {
+            _dialled: dialled.map_err(DialEnded::into_error).expect("the paired peer is admitted"),
+            admitted: admitted.expect("admitted at the case's listener"),
+            listener,
+        }
+    }
+
+    /// Whether the table serves the connection now: the handler of the standing that admitted
+    /// it, where that standing is still the one registered and has one.
+    pub fn is_served(&self, runtime: &kotton_device::DeviceRuntime) -> bool {
+        runtime
+            .reachability()
+            .handler_for(&self.admitted.answered_under(), self.admitted.answered_by())
+            .is_some()
+    }
+}
+
+impl Drop for AdmittedUnderTheNode {
+    fn drop(&mut self) {
+        self.listener.close();
+    }
+}
+
 // ── Spawning the fixture binaries ────────────────────────────────────────────
 
 /// Path to the compiled `kotton-mock-runner`, or a failure that names every binary the

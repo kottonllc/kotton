@@ -159,3 +159,42 @@ async fn a_relay_introduces_two_devices_and_they_go_direct() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// **A listener started before the device serves keeps its standing and the connections it
+/// admitted** (#876), as A's is above. The listener gives the device's standing its handler;
+/// `serve` gives it only where none is given, so a connection admitted between the two is
+/// still served once the device serves, by the standing that admitted it.
+#[tokio::test]
+async fn a_connection_admitted_before_the_device_serves_is_served_after() {
+    use kotton_secret::MemorySecrets;
+    use kotton_sys::secret::SecretsStore;
+    use kuserd::DeviceDaemon;
+    use std::sync::Arc;
+
+    let base = tempfile::tempdir().expect("device base");
+    let ipc = unique_ipc();
+    let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
+    let daemon = Arc::new(
+        DeviceDaemon::new_with_base_secrets_and_relay(
+            base.path().to_owned(),
+            ipc.clone(),
+            secrets,
+            kotton_device::config::db::RelayChoice::None,
+        )
+        .await
+        .expect("device daemon"),
+    );
+    daemon.start_peer_listener_background(0).await.expect("the device's peer listener");
+    let runtime = daemon.runtime();
+    let before = crate::common::AdmittedUnderTheNode::dial(&runtime).await;
+    assert!(before.is_served(&runtime), "the control: served before the device serves");
+
+    let running = Arc::clone(&daemon);
+    let task = tokio::spawn(async move { running.run().await });
+    wait_for_daemon(&ipc, "device").await;
+    assert!(before.is_served(&runtime), "admitted before the device served: served by nothing after");
+
+    drop(before);
+    task.abort();
+    let _ = task.await;
+}

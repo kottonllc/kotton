@@ -777,6 +777,36 @@ async fn files_the_engine_syncs_rest_at_the_vault_only_in_packs() {
     }
 }
 
+/// **A listener started before the vault serves keeps its standing and the connections it
+/// admitted** (#876). The listener gives the vault's standing its handler; `serve` gives it
+/// only where none is given, so a connection admitted between the two is still served once
+/// the vault serves, by the standing that admitted it.
+#[tokio::test]
+async fn a_connection_admitted_before_the_vault_serves_is_served_after() {
+    init_crypto();
+    let base = tempfile::tempdir().expect("vault base");
+    let ipc = unique_ipc();
+    let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
+    let _creator = crate::common::create_vault(base.path(), secrets.as_ref()).await;
+    let vault = Arc::new(
+        Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), secrets, kvaultd::shelf::local())
+            .await
+            .expect("vault"),
+    );
+    vault.start_peer_listener_background(0).await.expect("vault peer listener");
+    let before = crate::common::AdmittedUnderTheNode::dial(vault.runtime()).await;
+    assert!(before.is_served(vault.runtime()), "the control: served before the vault serves");
+
+    let task = tokio::spawn(Arc::clone(&vault).run());
+    wait_for_daemon(&ipc, "vault").await;
+    assert!(before.is_served(vault.runtime()), "admitted before the vault served: served by nothing after");
+
+    drop(before);
+    task.abort();
+    let _ = task.await;
+    vault.shutdown().await;
+}
+
 /// A vault answers its verbs and nothing else — at its door, and over the
 /// authenticated peer transport a paired device dials. The plaintext verbs are
 /// not refused by a check; they are absent: the door decodes `VaultRequest` and

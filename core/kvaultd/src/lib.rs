@@ -321,10 +321,19 @@ impl Vault {
     /// standing has no handler yet it is given one; a handler already given is kept, so the
     /// listener and the reservations are served by one.
     pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
+        self.serve_node_unless_served();
+        self.peer.runtime.start_peer_listener(port).await
+    }
+
+    /// Give the vault's standing its handler ([`Self::peer_handler`]) where it has none. A
+    /// handler already given is kept, and with it the standing and every connection admitted
+    /// under it: giving one again would make the standing another, which serves none of them.
+    /// Every start of the vault's doors asks here, so which of them comes first is not what
+    /// holds it.
+    fn serve_node_unless_served(&self) {
         if !self.peer.runtime.node_is_served() {
             self.peer.runtime.stand_node(self.peer_handler());
         }
-        self.peer.runtime.start_peer_listener(port).await
     }
 
     /// The vault's verbs, as the handler every door serves. It holds the
@@ -362,8 +371,9 @@ impl Vault {
         // when every device of theirs is asleep (RFC-0084, "the vault holds a
         // reservation"); the device-side handler answers its verbs there too.
         // The vault's one standing, under its key, is served by one handler, at the
-        // relay and at the peer listener alike.
-        self.peer.runtime.stand_node(self.peer_handler());
+        // relay and at the peer listener alike: a listener started before `serve`
+        // gave it already, and keeps it.
+        self.serve_node_unless_served();
         self.peer.runtime.start_relay_reservations();
         // Carry what each person's outbox handed here, while no device of
         // theirs is awake to try it.
