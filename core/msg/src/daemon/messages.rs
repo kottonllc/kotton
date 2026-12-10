@@ -135,14 +135,16 @@ pub trait MessageHost: Send + Sync {
         request: &ContactRequest,
     ) -> Result<ContactResponse, String>;
 
-    /// This device signs for `message_id`, which `from_did` (a person on this
-    /// device) received from `to_did`
-    /// (`TASK-a-message-stays-in-the-outbox-until-one-of-their-devices-signs-for-it`).
+    /// This device signs for `message_id`, which `from_did` (`user_id`, a person
+    /// on this device) received from `to_did`
+    /// (`TASK-a-message-stays-in-the-outbox-until-one-of-their-devices-signs-for-it`),
+    /// under that person's device key here. `None` where none of theirs reads:
+    /// the message is answered unsigned for, and the sender's outbox keeps it.
     ///
     /// The host signs and the domain never holds the device key: what it gets
     /// is an acknowledgement, under the acknowledgement's own domain tag, and
     /// nothing else can be signed through this.
-    fn sign_delivery_ack(&self, message_id: &str, from_did: &str, to_did: &str) -> DeliveryAck;
+    fn sign_delivery_ack(&self, user_id: &str, message_id: &str, from_did: &str, to_did: &str) -> Option<DeliveryAck>;
 
     /// The reach note `user_id`'s card holds for `contact_did` — the note that
     /// person signed, believed under the key pairing authenticated. Its device
@@ -4249,8 +4251,8 @@ pub(crate) mod test_node {
             }
             Err("nothing travels in these tests".to_string())
         }
-        fn sign_delivery_ack(&self, message_id: &str, from_did: &str, to_did: &str) -> DeliveryAck {
-            kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &self.key)
+        fn sign_delivery_ack(&self, _: &str, message_id: &str, from_did: &str, to_did: &str) -> Option<DeliveryAck> {
+            Some(kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, &self.key))
         }
         async fn contact_reach_note(&self, _: &str, did: &str) -> Option<ReachNote> {
             if !self.contacts.iter().any(|(d, _)| d == did) {

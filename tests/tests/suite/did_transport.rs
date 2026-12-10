@@ -389,7 +389,7 @@ async fn every_refusal_reads_the_same() {
 
     let mut env = crate::common::TestEnv::spawn().await;
     env.client.create_user("owner", crate::common::TEST_PASSPHRASE).await.expect("create_user");
-    let door = kotton_peer::daemon::nodes::load_device_operational_key(&*env.secrets).expect("the device's key");
+    let door = env.daemon.runtime().person_standing("owner").expect("the owner stands under their device key").public;
     env.daemon
         .insert_paired_node(
             "owner",
@@ -400,7 +400,7 @@ async fn every_refusal_reads_the_same() {
         .expect("the admitted key, paired");
     let gateway = crate::common::a_gateway(&env).await;
     let at_the_gateway = plain_at(gateway.addr);
-    reads_the_same("the gateway's door", &at_the_gateway, door.verifying_key().to_bytes(), &admitted, &stranger).await;
+    reads_the_same("the gateway's door", &at_the_gateway, door, &admitted, &stranger).await;
 }
 
 /// A door reached at `addr` whose listener is not this process's: only the stream is read.

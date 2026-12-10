@@ -28,10 +28,6 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         crate::runtime::DeviceRuntime::device_fingerprint(self)
     }
 
-    fn device_did(&self) -> &str {
-        crate::runtime::DeviceRuntime::device_did(self)
-    }
-
     fn shelves(&self) -> &dyn kotton_sys::store::Shelves {
         crate::runtime::DeviceRuntime::shelves(self)
     }

@@ -43,8 +43,10 @@
 //! in the door when one leaves, or gives its place up to one that stood before it and is served
 //! after it. At a node that holds people
 //! the kept door is padded ([`Door::padded`]), so a first frame there costs [`MAX_DOOR_KEYS`]
-//! trials whatever the table holds. A device holds one standing today, under its operational
-//! key.
+//! trials whatever the table holds. A node that holds no people (a vault) holds one standing,
+//! its own, under its operational key; a node told it holds people
+//! ([`Reachability::holds_people`]) holds none of its own, and one standing for each person
+//! who stands there, under that person's device key.
 //!
 //! A standing is of one of two kinds, by type. A node's own stands under its bare key, with no
 //! person and no time ([`Reachability::stand_node`]); it is asked for by its key. A person's
@@ -631,13 +633,11 @@ impl Reachability {
     /// — a person's for a contact's spoken code and an invite minted for them, the
     /// node's for a vault's invite. Nothing where `who` holds no key that stands
     /// there, or this device recorded no key for its relay (the keyring is by the
-    /// relay's key and never its address, `crate::relay_keys`). A meeting is never
-    /// the machine's pick, which is a node's own standing's: told it, it presents
-    /// nothing. Said when the relay refuses it
-    /// ([`crate::relay_keys::RefusedAtTheRelay`]).
+    /// relay's key and never its address, `crate::relay_keys`). Said when the relay
+    /// refuses it ([`crate::relay_keys::RefusedAtTheRelay`]).
     pub fn presenting_at_own_relay_for(&self, who: &crate::relay_keys::StandsAs) -> crate::relay_keys::Presenting {
         let relay = relay_id(self.nat.read().unwrap().relay_key.as_deref());
-        let held = relay.zip(who.name()).and_then(|(r, name)| self.relay_keys.standing_key(name, &r));
+        let held = relay.and_then(|r| self.relay_keys.standing_key(who.name(), &r));
         crate::relay_keys::Presenting::held(held)
     }
 
@@ -922,11 +922,27 @@ impl Reachability {
     /// from now on is padded ([`Door::padded`]), so a first frame at the peer listener or a
     /// carrier's link costs [`MAX_DOOR_KEYS`] trials whatever the table holds. A reservation's
     /// door and a contact's are not built from the table and are not padded.
+    ///
+    /// A node's own standing that has no handler when it is told is withdrawn in the same
+    /// change of the table: a node that holds people stands as each of them, and as nobody
+    /// where nobody stands. One already served is kept, and is withdrawn by its key.
     pub fn holds_people(&self) {
-        let mut table = self.standings.table.write().unwrap();
-        if table.pads.is_none() {
-            table.pads = Some(Pads::new());
-            table.rebuild();
+        let changed = {
+            let mut table = self.standings.table.write().unwrap();
+            let before = table.standings.len();
+            table.standings.retain(|s| s.holds.person().is_some() || s.handler.is_some());
+            let withdrew = table.standings.len() != before;
+            let padded = table.pads.is_none();
+            if padded {
+                table.pads = Some(Pads::new());
+            }
+            if withdrew || padded {
+                table.rebuild();
+            }
+            withdrew
+        };
+        if changed {
+            self.standings.changed();
         }
     }
 
@@ -1304,14 +1320,11 @@ impl Reachability {
     }
 
     /// The reservations the table's standings want held at `relays` at `now` ([`wanted_of`]),
-    /// each standing as whose standing it is: read with whether the node was told it holds
-    /// people, under one read of the table. The copy of the table is not kept past it.
+    /// each standing as whose standing it is, read under one read of the table. The copy of
+    /// the table is not kept past it.
     fn standings_wanted(&self, relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)], now: u64) -> Vec<Wanted> {
-        let (standings, holds_people): (Vec<Standing>, bool) = {
-            let table = self.standings.read();
-            (table.standings.clone(), table.pads.is_some())
-        };
-        wanted_of(&standings, relays, now, &self.standings, holds_people)
+        let standings: Vec<Standing> = self.standings.read().standings.clone();
+        wanted_of(&standings, relays, now, &self.standings)
     }
 
     /// The reservations the contacts' doors and the doors held for another want held at
@@ -1418,16 +1431,13 @@ impl Reachability {
 /// identity, so a standing registered again, or given another handler, wants reservations of its
 /// own, and one the change did not touch wants the ones it held.
 ///
-/// Each stands as whose standing it is ([`StandsAs`]): a person's as that person; the node's
-/// own as the node, at a node not told it `holds_people` ([`Reachability::holds_people`]), and
-/// at one that was, as the machine's pick, which the node's own standing there has until it
-/// has a person.
+/// Each stands as whose standing it is ([`StandsAs`]): a person's as that person, and the
+/// node's own as the node, wherever it stands.
 fn wanted_of(
     standings: &[Standing],
     relays: &[(String, KeyOnRecord, Arc<RelayAddresses>)],
     now: u64,
     table: &Standings,
-    holds_people: bool,
 ) -> Vec<Wanted> {
     let mut desired = Vec::new();
     for standing in standings {
@@ -1436,7 +1446,6 @@ fn wanted_of(
         }
         let stands_as = match &standing.holds {
             Holds::Person { person, .. } => StandsAs::Person(person.clone()),
-            Holds::Node(_) if holds_people => StandsAs::TheMachinesPick,
             Holds::Node(_) => StandsAs::Node,
         };
         let peers: Vec<[u8; 32]> = standing.set.read().unwrap().iter().map(|k| *k.as_bytes()).collect();
@@ -2003,14 +2012,13 @@ where
 /// holds there that stands, read at every attempt, so a key held or rotated while the loop waited
 /// is the one presented: a person's own ([`RelayKeyring::standing_key`]), and none where they
 /// hold none, which a relay that admits anyone admits and a narrowed relay refuses, so they do
-/// not stand there; the node's, held under [`crate::relay_keys::THE_NODE`], and no person's;
-/// and for the node's own standing at a node that holds people, the one stand that still does,
-/// the machine's pick ([`RelayKeyring::present_at`]). Never the key that opens.
+/// not stand there; and the node's, held under [`crate::relay_keys::THE_NODE`], and no
+/// person's. Never the key that opens, and never a key chosen across the people a node holds.
 ///
 /// Where the relay answers that stand not admitted — inside its channel, and no other failure —
 /// once more under each other key a device last handed `who` for that relay, where `who` held
-/// the key refused, and nothing handed to anyone else ([`RelayKeyring::to_try_at`]; for the
-/// machine's pick, what was handed each person who held it), newest handed first, one stand
+/// the key refused, and nothing handed to anyone else ([`RelayKeyring::to_try_at`]), newest
+/// handed first, one stand
 /// for each key however many were handed it, stopping at the first it admits, which is then
 /// held in place of the key refused by the one it was handed to, where they still hold that key
 /// ([`RelayKeyring::admitted`]). A stand that fails short of the relay's answer ends the stands
@@ -2024,10 +2032,7 @@ where
     F: FnMut(Option<AdmissionKey>) -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
 {
-    let held = relay.and_then(|r| match who.name() {
-        Some(name) => keys.standing_key(name, &r).map(|(key, _)| key),
-        None => keys.present_at(&r),
-    });
+    let held = relay.and_then(|r| keys.standing_key(who.name(), &r).map(|(key, _)| key));
     let refused = match stand(held.clone()).await {
         Err(e) if e.refused() => e,
         other => return other,
@@ -2252,6 +2257,41 @@ pub(crate) mod tests {
 
     const R: RelayId = [1u8; 32];
     const URL: &str = "http://r:7700";
+
+    /// **A person's reservation presents that person's relay key.** Two people stand at one
+    /// relay, each holding a key of their own there; every reservation made for each person's
+    /// standing stands as that person, and its stand presents that person's key and never the
+    /// other's.
+    #[tokio::test]
+    async fn a_persons_reservation_presents_that_persons_relay_key() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        for (person, n, peer) in [("alice", 221u8, 223u8), ("bob", 222, 224)] {
+            let held = Held { key: DeviceKey::from_bytes(&[n; 32]), ends: Ends::NoSealedCopy };
+            assert!(device.stand_person(person, held).unwrap(), "{person} stands");
+            assert!(device.serve_person(person, link_tests::echoing()));
+            let peer = SigningKey::from_bytes(&[peer; 32]).verifying_key().to_bytes();
+            device.set_of_person(person).unwrap().write().unwrap().insert(VerifyingKey::from_bytes(&peer).unwrap());
+        }
+        let keys = device.relay_keys();
+        keys.hold_as_operator("alice", &R, Some(URL), k(1), Some(k(2)));
+        keys.hold_as_operator("bob", &R, Some(URL), k(3), Some(k(4)));
+        let standings = device.standings.read().standings.clone();
+        let relays = vec![(URL.to_string(), KeyOnRecord::Held(R), Arc::new(RelayAddresses::new(URL, Vec::new())))];
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
+        assert_eq!(wanted.len(), 4, "two handles for each person's one peer");
+
+        let relay = ARelay::reading(&[k(1), k(3)]);
+        for (person, theirs) in [("alice", k(1)), ("bob", k(3))] {
+            let id = device.person_standing(person).unwrap().id;
+            let its: Vec<&Wanted> = wanted.iter().filter(|w| w.standing == Some(id)).collect();
+            assert_eq!(its.len(), 2, "{person}: the reservations made for their standing");
+            for w in its {
+                assert_eq!(w.stands_as, StandsAs::Person(person.into()), "{person}: a reservation of theirs stands as another");
+                stand_at(&keys, Some(R), &w.stands_as, |key| relay.stand(key)).await.expect("admitted");
+                assert_eq!(relay.stands(), vec![Some(theirs.clone())], "{person}: their reservation presented another key");
+            }
+        }
+    }
 
     /// What one of the person's own full devices, `node`, hands for `relay`.
     fn handed(ring: &RelayKeyring, node: u8, relay: &RelayId, present: u8, offer: u8) {
@@ -2774,50 +2814,61 @@ pub(crate) mod tests {
         }
     }
 
-    /// **A node's standing where it holds people presents the machine's pick, and tries as it
-    /// always has.** The node, told it holds people, has its own standing and no person's. Sam,
-    /// Jo and Lu each stood here with the same invite; one of Sam's devices and one of Jo's each
-    /// handed the key the relay reads, one of Lu's a key it does not. The node's own standing stands as the machine's
-    /// pick: it presents the invite, the highest-ranked key that stands any of them holds; and,
-    /// refused, stands once under the key handed, which Sam and Jo each take with their own key
-    /// to pass on, sealed for each; Lu keeps the invite. This is the one stand that reads across
-    /// people.
+    /// **A node's own standing stands as the node at a node told it holds people.** The node is
+    /// told it holds people, and then its own standing is registered and served. Sam and Jo each
+    /// stood here with a key the relay reads; the node holds one of its own under the node's
+    /// name. Every reservation the node's standing wants stands as the node, and its stand
+    /// presents the node's key and no person's: the highest-ranked key the people here hold is
+    /// presented by no stand of the node's. Refused, it tries nothing handed to Sam or Jo.
     #[tokio::test]
-    async fn a_nodes_standing_where_it_holds_people_presents_the_machines_pick() {
+    async fn a_nodes_own_standing_stands_as_the_node_at_a_node_told_it_holds_people() {
         let key = SigningKey::from_bytes(&[62; 32]);
-        let device = standing(NatNetworkConfig::default(), key.clone());
+        let device = reachability(NatNetworkConfig::default());
         device.holds_people();
+        device.stand_node(key.clone()).unwrap();
         node_served(&device, &key);
         let ring = device.relay_keys();
-        let sealed = sealing(&ring);
-        for user in ["sam", "jo", "lu"] {
-            ring.hold_invited(user, &R, k(1), Some(k(2)));
-        }
+        ring.hold_invited("sam", &R, k(1), Some(k(2)));
+        ring.hold_as_operator("jo", &R, None, k(3), Some(k(4)));
         handed_to(&ring, "sam", 3, &R, 5, 6);
-        handed_to(&ring, "jo", 4, &R, 5, 7);
-        handed_to(&ring, "lu", 5, &R, 9, 10);
-        let relay = ARelay::reading(&[k(5)]);
+        ring.hold_invited(crate::relay_keys::THE_NODE, &R, k(7), Some(k(8)));
+        assert_eq!(ring.present_at(&R), Some(k(3)), "the highest-ranked key held here is jo's");
 
         let wanted = device.standings_wanted(&at_r(), rendezvous::unix_now());
         assert!(!wanted.is_empty(), "the node's standing is not wanted");
-        assert!(wanted.iter().all(|w| w.stands_as == StandsAs::TheMachinesPick), "the node's standing does not stand as the machine's pick");
-        stand_at(&ring, Some(R), &wanted[0].stands_as, |key| relay.stand(key)).await.expect("the key handed is admitted");
-        assert_eq!(relay.stands(), vec![Some(k(1)), Some(k(5))], "not one stand under the invite and one under the key handed");
-        for (user, offer) in [("sam", 6), ("jo", 7)] {
-            assert_eq!(
-                (ring.at(user, &R).present, ring.offer_for(user, &R)),
-                (Some((k(5), Tier::Invited)), Some(k(offer))),
-                "{user} does not hold the pair the relay admitted"
-            );
+        let relay = ARelay::reading(&[k(1), k(3), k(7)]);
+        for w in &wanted {
+            assert_eq!(w.stands_as, StandsAs::Node, "a reservation of the node's own standing stands as another");
+            assert_eq!(first_presented(&device, w, &relay).await, Some(k(7)), "the node's standing presented a key held under a person's name");
         }
-        assert_eq!((ring.at("lu", &R).present, ring.offer_for("lu", &R)), (Some((k(1), Tier::Invited)), Some(k(2))), "lu's key changed");
-        let mut sealed = sealed.lock().unwrap().clone();
-        sealed.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            sealed,
-            vec![("jo".to_string(), R, k(1), k(5), Some(k(7))), ("sam".to_string(), R, k(1), k(5), Some(k(6)))],
-            "each one handed the key is not sealed holding the pair, or someone else is"
-        );
+        let refusing = ARelay::reading(&[k(5)]);
+        assert!(stand_at(&ring, Some(R), &StandsAs::Node, |key| refusing.stand(key)).await.is_err(), "the node stood under a key handed to a person");
+        assert_eq!(refusing.stands(), vec![Some(k(7))], "the node's refused stand tried a key handed to a person");
+    }
+
+    /// **Two people's labels for one hour share none.** Sam and Jo stand on one node, each with
+    /// the same paired device in their set. The labels the reservations of Sam's standing are
+    /// wanted under and the labels of Jo's, for the same hour at the same relay, share none: each
+    /// is derived from the key that person stands under.
+    #[tokio::test]
+    async fn two_peoples_labels_for_one_hour_share_none() {
+        let device = Reachability::new(NatNetworkConfig::default());
+        device.holds_people();
+        person_stands(&device, "sam", 31);
+        person_stands(&device, "jo", 32);
+        let now = rendezvous::unix_now();
+        let labels = |whose: &str| -> HashSet<[u8; 32]> {
+            let id = device.person_standing(whose).expect("stands").id;
+            device
+                .standings_wanted(&at_r(), now)
+                .iter()
+                .filter(|w| w.standing == Some(id))
+                .map(|w| w.reservation_key.verifying_key().to_bytes())
+                .collect()
+        };
+        let (sams, jos) = (labels("sam"), labels("jo"));
+        assert!(!sams.is_empty() && !jos.is_empty(), "a standing wants no reservation");
+        assert!(sams.is_disjoint(&jos), "two people's labels for one hour share one");
     }
 
     /// A relay's addresses as a test dials them: what each answers a stand, and every stand
@@ -3608,7 +3659,7 @@ mod link_tests {
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
         let now = rendezvous::unix_now();
-        let wanted = wanted_of(&standings, &relays, now, &device.standings, false);
+        let wanted = wanted_of(&standings, &relays, now, &device.standings);
         assert_eq!(wanted.len(), 4, "two handles for each standing's one peer");
 
         for (key, peer, other_peer, tag) in [(&first, &first_peer, &second_peer, "first"), (&second, &second_peer, &first_peer, "second")] {
@@ -3678,6 +3729,49 @@ mod link_tests {
         assert!(device.withdraw(&replacing.verifying_key().to_bytes()));
         until("the let-go standing's reservations end", || tasks_of(&device, replacing_id).is_empty().then_some(())).await;
         unchanged("let go");
+    }
+
+    /// **One person's leaving ends their reservations and no other person's.** Sam and Jo each
+    /// stand, served, at a relay, each with their own paired device. Sam leaves: every reservation
+    /// of Sam's standing ends at one reconcile (the first read that finds any of Sam's tasks gone
+    /// finds all of them gone), and Jo's standing keeps its identity and the very tasks that held
+    /// its reservations. Sam stands again, and Sam's reservations are made at the reconcile that
+    /// stand wakes, still leaving Jo's tasks as they were.
+    #[tokio::test]
+    async fn one_persons_leaving_ends_their_reservations_and_no_other_persons() {
+        let (sams_peer, jos_peer) = (SigningKey::from_bytes(&[193; 32]), SigningKey::from_bytes(&[194; 32]));
+        let device = at_a_silent_relay();
+        device.holds_people();
+        person_served(&device, "sam", 195, Ends::NoSealedCopy, "sam's", &sams_peer);
+        person_served(&device, "jo", 196, Ends::NoSealedCopy, "jo's", &jos_peer);
+        device.spawn_relay_listener();
+        let id = |who: &str| device.person_standing(who).expect("stands").id;
+        let (sam, jo) = (id("sam"), id("jo"));
+        let sams = until("sam's reservations", || {
+            let held = tasks_of(&device, sam);
+            (held.len() == 2).then_some(held)
+        })
+        .await;
+        let jos = until("jo's reservations", || {
+            let held = tasks_of(&device, jo);
+            (held.len() == 2).then_some(held)
+        })
+        .await;
+
+        assert!(device.withdraw_person("sam"));
+        let left = until("a change of sam's reservations", || {
+            let now = tasks_of(&device, sam);
+            (now != sams).then_some(now)
+        })
+        .await;
+        assert!(left.is_empty(), "sam's reservations did not end together: {} of 2 were left", left.len());
+        assert_eq!(id("jo"), jo, "jo's standing took another identity");
+        assert_eq!(tasks_of(&device, jo), jos, "jo's reservation tasks were ended or made again");
+
+        person_served(&device, "sam", 195, Ends::NoSealedCopy, "sam's", &sams_peer);
+        let again = id("sam");
+        until("sam's reservations made again", || (tasks_of(&device, again).len() == 2).then_some(())).await;
+        assert_eq!(tasks_of(&device, jo), jos, "sam's coming to stand ended or made again jo's reservation tasks");
     }
 
     /// **One standing replaced by another**: the earlier one's reservations end and the later
@@ -3772,7 +3866,7 @@ mod link_tests {
         let ninth = &keys[MAX_DOOR_KEYS];
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
         assert!(
             wanted.iter().any(|w| w.responder.key().verifying_key() == ninth.verifying_key()),
             "the ninth holds its reservations"
@@ -3790,7 +3884,7 @@ mod link_tests {
     ) -> (Arc<Door>, tokio::sync::mpsc::Sender<RelayedConnection<tokio::io::DuplexStream>>, tokio::task::JoinHandle<()>) {
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let w = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false)
+        let w = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings)
             .into_iter()
             .find(|w| w.responder.key().verifying_key() == key.verifying_key())
             .expect("a reservation for the standing");
@@ -4100,7 +4194,7 @@ mod link_tests {
         assert!(standing_people(&device).is_empty(), "the hand-out let the standing go");
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
         assert!(
             wanted.iter().all(|w| w.responder.key().verifying_key() == node.verifying_key()),
             "a reconcile lists a reservation for the standing that left"
@@ -4307,7 +4401,7 @@ mod link_tests {
         };
         let standings = device.standings.read().standings.clone();
         let relays = vec![("ws://a-relay".to_string(), KeyOnRecord::None, Arc::new(RelayAddresses::new("ws://a-relay", Vec::new())))];
-        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings, false);
+        let wanted = wanted_of(&standings, &relays, rendezvous::unix_now(), &device.standings);
         assert_eq!(wanted.len(), 2);
         for w in &wanted {
             assert!(matches!(&w.responder, Responder::Person(k) if Arc::ptr_eq(k, &copy)), "a reservation's key is the standing's copy");
@@ -4503,5 +4597,44 @@ mod link_tests {
                 draining.abort();
             }
         }
+    }
+
+    /// **A listener holding two people's keys answers each under their own.** One listener,
+    /// two people standing, each with a device of their own admitted. Each person's device is
+    /// admitted under that person's key and served by that person's handler, at the listener
+    /// and on a link; the same device dialling the other person's key is asked and closed on.
+    /// The two standings admit from two sets and two admissions: what one learns, by a key
+    /// added or a chain learned, the other does not hold.
+    #[tokio::test]
+    async fn a_listener_holding_two_peoples_keys_answers_each_under_their_own() {
+        use kotton_net::transport::DialEnded;
+        let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
+        let (alices_device, bobs_device) = (bare(201), bare(202));
+        person_served(&device, "alice", 203, Ends::NoSealedCopy, "alice", &alices_device);
+        person_served(&device, "bob", 204, Ends::NoSealedCopy, "bob", &bobs_device);
+        let listener = Arc::new(device.bind_peer_listener(0).await.expect("the listener binds"));
+        let addr = listener.local_addr();
+        let _serving = serving(Arc::clone(&device), Arc::clone(&listener));
+
+        for (person, own, theirs, others) in [("alice", &alices_device, bare(203), bare(204)), ("bob", &bobs_device, bare(204), bare(203))] {
+            let at_listener = ask_at_listener(addr, own, &theirs).await.expect("admitted at the listener");
+            assert_eq!(at_listener["served_by"], person, "{person}'s device at the listener: {at_listener}");
+            let on_link = ask_on_a_link(&device, own, &theirs).await.expect("admitted on a link");
+            assert_eq!(on_link["served_by"], person, "{person}'s device on a link: {on_link}");
+            assert!(
+                matches!(ask_at_listener(addr, own, &others).await, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+                "{person}'s device was admitted under the other person's key at the listener"
+            );
+            assert!(
+                matches!(ask_on_a_link(&device, own, &others).await, Err(DialEnded::Answered(TransportError::NotAdmitted))),
+                "{person}'s device was admitted under the other person's key on a link"
+            );
+        }
+
+        let (alices, bobs) = (device.admission_of_person("alice").unwrap(), device.admission_of_person("bob").unwrap());
+        assert!(!Arc::ptr_eq(&alices.tips, &bobs.tips), "the two standings learn chains into one map");
+        assert!(!Arc::ptr_eq(&alices.admitted, &bobs.admitted), "the two standings admit by proof into one map");
+        assert!(!Arc::ptr_eq(&device.set_of_person("alice").unwrap(), &device.set_of_person("bob").unwrap()), "one set for both");
+        listener.close();
     }
 }

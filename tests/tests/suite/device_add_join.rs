@@ -558,14 +558,14 @@ async fn a_stranger_who_reaches_the_pairing_socket_learns_no_key() {
     init_crypto();
     let mut env = crate::common::TestEnv::spawn().await;
     env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
-    let device = kotton_peer::daemon::nodes::load_device_operational_key(&*env.secrets).expect("the device's key");
+    let device = env.daemon.runtime().person_standing("alice").expect("alice stands under her device key").public;
     let chain = kotton_identity::kel_store::load_chain(&env.base_dir, "alice").expect("the identity's chain");
     let identity = chain.last().expect("an inception").key_state.group_key;
     let forms = |key: [u8; 32]| {
         let public = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
         [key, kotton_crypto::x25519::ed25519_pub_to_x25519(&public).to_bytes()]
     };
-    let keys: Vec<(&str, [u8; 32])> = forms(device.verifying_key().to_bytes())
+    let keys: Vec<(&str, [u8; 32])> = forms(device)
         .into_iter()
         .map(|f| ("the device's key", f))
         .chain(forms(identity).into_iter().map(|f| ("the identity's key", f)))

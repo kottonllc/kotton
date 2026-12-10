@@ -30,6 +30,7 @@ pub(crate) struct NewIdentity {
     pub display_name: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_user(
     runtime: &DeviceRuntime,
     users: &crate::residency::UserRegistry,
@@ -38,6 +39,7 @@ pub(crate) async fn create_user(
     base: &std::path::Path,
     new: NewIdentity,
     sessions: &sessions::SessionMap,
+    stands: &crate::agent::standing::Stands,
 ) -> io::Result<UserResponse> {
     let NewIdentity {
         user_id,
@@ -77,6 +79,9 @@ pub(crate) async fn create_user(
                 None => None,
             };
             users.insert(user_id.clone(), user_rt);
+            // The store installed, the person stands under the device key the create made,
+            // for the window their create opened.
+            stands.stands(&user_id).await;
             let _ = device_users::register(base, &user_id, &result.did, copied.as_deref());
             let token = uuid::Uuid::new_v4().to_string();
             sessions::insert(sessions, token.clone(), user_id.clone());
@@ -387,6 +392,7 @@ pub(crate) async fn recover(
     users: &crate::residency::UserRegistry,
     gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
+    stands: &crate::agent::standing::Stands,
     user_id: String,
     recovery_key: String,
     passphrase: String,
@@ -404,6 +410,9 @@ pub(crate) async fn recover(
             // custody; arm the window from the policy just written, as
             // `SetLockPolicy` does, rather than the default adoption applied.
             crate::agent::custody_window::arm(&held, runtime, runtime.base_dir());
+            // Then, under the same lock, the person stands under the device key the recovery
+            // made: where they stood under another, that standing is replaced, and one is left.
+            stands.stands(&user_id).await;
             drop(held);
             let _ = device_users::register(runtime.base_dir(), &user_id, &done.did, None);
             let _ = runtime.event_bus().publish(

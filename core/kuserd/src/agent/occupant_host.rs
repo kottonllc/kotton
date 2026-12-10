@@ -318,7 +318,9 @@ impl DaemonOccupantHost<'_> {
         // again: nothing past here can read a key the store cannot. Without the
         // rebuild the relaunch that follows lands on a desk over a store that
         // refuses every read — no roots, and a Networking notice saying the
-        // node holds no key. This door arms nothing.
+        // node holds no key. The same function arms the window the person's
+        // policy sets and has the person stand, so an unlock here reaches them
+        // as an unlock at the other door does.
         let residence = super::custody_window::Residence {
             runtime: self.runtime,
             users: self.users,
@@ -326,6 +328,7 @@ impl DaemonOccupantHost<'_> {
             record_stores: self.record_stores,
             event_log_tasks: self.event_log_tasks,
             gates: self.gates,
+            stands: &self.ceremonies.stands,
         };
         match super::custody_window::open_person(residence, self.base, user_id, credential, false).await {
             Ok((held, _)) => drop(held),
@@ -400,9 +403,10 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // recognise it, and offering to revoke your own device without saying
         // so is the kind of surprise Article IV exists to prevent.
         //
-        // The operational key's DID: it is what the ceremony recorded on the
-        // other device, so it is the string a row in `nodes` can equal.
-        let this_did = self.runtime.machine_did();
+        // The DID of the person's device key here: it is what the ceremony
+        // recorded on the other device, so it is the string a row in `nodes`
+        // can equal. Where no key of theirs reads, no row is this device's.
+        let this_did = self.runtime.device_did_of(&user_id);
 
         // The name comes from the membership record, which is the only store
         // holding one a person chose. Not from `paired_nodes.id`, which four
@@ -435,7 +439,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
                     && m.posture == Some(kotton_schemas::membership::Posture::Full)
             });
             devices.push(RunnerPairedDevice {
-                is_this_device: did == this_did,
+                is_this_device: this_did.as_deref() == Some(did.as_str()),
                 name: member.and_then(|m| m.label),
                 did,
                 paired_at: n.paired_at,
@@ -1268,6 +1272,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
                 display_name,
             },
             self.sessions,
+            &self.ceremonies.stands,
         )
         .await
         .map_err(|e| RunnerAuthError::Daemon {

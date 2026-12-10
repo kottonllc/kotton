@@ -43,7 +43,7 @@ async fn alice_at(base: &Path) -> (DeviceDaemon, String) {
 }
 
 /// `request` served at the door as `from`.
-async fn served(handler: &PeerHandler, from: &Peer, request: &PeerRequest) -> UserResponse {
+async fn served(handler: &kotton_peer::PeerHandler, from: &Peer, request: &PeerRequest) -> UserResponse {
     let answer = handler.serve(from.clone(), serde_json::to_vec(request).unwrap()).await;
     serde_json::from_slice(&answer).expect("the door answers a response")
 }
@@ -64,7 +64,7 @@ fn is_claim_refusal(response: &UserResponse) -> bool {
 async fn a_claimant_is_served_its_own_recovery_fetch_and_nothing_else() {
     let temp = tempfile::tempdir().unwrap();
     let (daemon, aid) = alice_at(temp.path()).await;
-    let handler = Arc::new(daemon).build_peer_handler();
+    let handler = daemon.peer_handler_for("alice").expect("alice stands once unlocked");
     let fetch = PeerRequest::RecoveryFetch { user_id: "alice".into() };
 
     let own = Peer::Claim { aid: aid.clone() };

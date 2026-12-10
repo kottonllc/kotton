@@ -90,8 +90,10 @@ impl DeviceRuntime {
     ///
     /// The same set the peer listener's door and each reservation's door admit from under that
     /// standing ([`Reachability::set_of`](kotton_peer::Reachability::set_of)). The node stands
-    /// from its start and nothing withdraws it; were it ever not to stand, this is a set of its
-    /// own, shared with no standing, which admits nobody.
+    /// from its start until it is told it holds people
+    /// ([`Reachability::holds_people`](kotton_peer::Reachability::holds_people)), which withdraws
+    /// it; where it does not stand, this is a set of its own, shared with no standing, which
+    /// admits nobody.
     pub fn node_set(&self) -> Arc<RwLock<HashSet<VerifyingKey>>> {
         self.reachability.set_of(&self.machine_key.verifying_key().to_bytes()).unwrap_or_default()
     }
@@ -126,6 +128,17 @@ impl DeviceRuntime {
             self.reachability.admission_of_person(user_id)
         } else {
             Some(self.node_admission())
+        }
+    }
+
+    /// The live admission of the pool `user_id` names: [`admission_for`](Self::admission_for)
+    /// the person named, and for a request to the node as a whole (`None`) the node's own at
+    /// a node not told it holds people and none at one told.
+    pub fn admission_of_pool(&self, user_id: Option<&str>) -> Option<kotton_net::transport::Admission> {
+        match user_id {
+            Some(user_id) => self.admission_for(user_id),
+            None if self.reachability.is_told_it_holds_people() => None,
+            None => Some(self.node_admission()),
         }
     }
 

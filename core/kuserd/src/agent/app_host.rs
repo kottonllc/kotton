@@ -1016,7 +1016,6 @@ mod tests {
             db,
             Arc::clone(&runtime),
             resources,
-            runtime.node_set(),
         );
         let tree = super::DaemonPersonalTree {
             user_id: store.user_id().to_string(),

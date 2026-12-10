@@ -76,10 +76,13 @@ impl Chains {
         Self { base, admission }
     }
 
-    /// The runtime's own: its base directory and its live admission table (a
-    /// clone of [`Admission`] shares the maps).
-    pub fn of(runtime: &DeviceRuntime) -> Self {
-        Self::new(runtime.base_dir().clone(), runtime.node_admission())
+    /// The runtime's, for the pool `user_id` names: its base directory and the live
+    /// admission table of that pool ([`DeviceRuntime::admission_of_pool`]; a clone of
+    /// [`Admission`] shares the maps). For a person who does not stand at a node that holds
+    /// people, an admission shared with no door: what is learned there is learned again from
+    /// their chain when they stand.
+    pub fn of(runtime: &DeviceRuntime, user_id: Option<&str>) -> Self {
+        Self::new(runtime.base_dir().clone(), runtime.admission_of_pool(user_id).unwrap_or_default())
     }
 
     /// The identity `user_id` is registered as ([`aid_for_user`]).
@@ -149,7 +152,7 @@ pub fn adopt_chain_extension(
     user_id: &str,
     events: &[KelEvent],
 ) -> io::Result<()> {
-    Chains::of(runtime).adopt(user_id, events)
+    Chains::of(runtime, Some(user_id)).adopt(user_id, events)
 }
 
 /// Rule 4: write the handshake's verdict down.
@@ -169,7 +172,7 @@ pub async fn persist_admitted(
     aid: &str,
     events: &[KelEvent],
 ) -> io::Result<String> {
-    persist_admitted_in(&Chains::of(runtime), db, paired_keys, peer_key, aid, events).await
+    persist_admitted_in(&Chains::of(runtime, None), db, paired_keys, peer_key, aid, events).await
 }
 
 /// [`persist_admitted`], on the chains alone ([`Chains`]).
@@ -265,7 +268,7 @@ pub async fn peer_standing(
     peer: &Peer,
     user_id: Option<&str>,
 ) -> io::Result<PeerStanding> {
-    peer_standing_in(&Chains::of(runtime), db, paired_keys, peer, user_id).await
+    peer_standing_in(&Chains::of(runtime, user_id), db, paired_keys, peer, user_id).await
 }
 
 /// [`peer_standing`], on the chains alone ([`Chains`]): what a caller that holds

@@ -173,12 +173,14 @@ async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<Han
                 Arc::clone(&peer.db),
                 Arc::clone(&ctx.device_db),
                 Arc::clone(&ctx.sessions),
-                peer.runtime.node_set(),
                 Arc::clone(&ctx.pending_confirms),
                 user_id,
                 code.expose().to_owned(),
                 as_name,
                 JoinPolicy::BlindOnly,
+                // A vault joins as itself: it announces and proves its own key, whichever
+                // tenant the join is for, and keeps no person's key.
+                kotton_peer::relay_keys::StandsAs::Node,
             )
             .await
             .map(HandlerOutput::Stream)
@@ -427,14 +429,13 @@ pub async fn mint_invite(
         Arc::clone(&peer.db),
         Arc::clone(&ctx.device_db),
         Arc::clone(&ctx.sessions),
-        peer.runtime.node_set(),
         Arc::clone(&ctx.pending_confirms),
         user_id,
         ttl_seconds,
         as_name,
         JoinPolicy::BlindOnly,
-        // A vault stands as itself: the invite's reservation presents the key held
-        // under the vault's own name, whichever tenant the invite is for.
+        // A vault stands as itself: it announces its own key, and the invite's reservation
+        // presents the key held under the vault's own name, whichever tenant the invite is for.
         kotton_peer::relay_keys::StandsAs::Node,
     )
     .await
@@ -987,5 +988,48 @@ pub(crate) mod tests {
         assert!(minted.is_err(), "a relay that refuses this vault minted the invite");
         let presented = stands.lock().unwrap().clone();
         assert_eq!(presented.first(), Some(&Some(key(10))), "the invite did not present the vault's key: {:?}", presented.iter().map(|k| k.as_ref().map(|k| k == &key(20))).collect::<Vec<_>>());
+    }
+
+    /// **A vault stands under its own key from its start and admits each tenant's devices under
+    /// it.** Its listener's one standing is the node's, under the vault's key, admitting from
+    /// the set the vault keeps for every tenant; no person stands here. A device of each of two
+    /// tenants, once admitted, is answered under the vault's key, and a key no tenant pairs is
+    /// asked and closed on.
+    #[tokio::test]
+    async fn a_vault_stands_under_its_own_key_and_admits_each_tenants_devices_under_it() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        let base = crate::instance::tests::a_state_dir();
+        let (_door_dir, door) = a_door();
+        let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
+        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        let vault = Arc::new(crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets).await.expect("a vault"));
+        vault.start_peer_listener_background(0).await.expect("the listener binds");
+        let runtime = &vault.peer.runtime;
+        let own = runtime.machine_key_bytes();
+        assert!(runtime.reachability().people().is_empty(), "a person stands at a vault");
+        assert!(runtime.node_is_served(), "the vault's standing has no handler");
+        let set = runtime.reachability().set_of(&own).expect("a standing under the vault's own key");
+        assert!(Arc::ptr_eq(&set, &runtime.node_set()), "the vault's standing admits from another set");
+
+        let (pats, sams, strangers) = (ed25519_dalek::SigningKey::from_bytes(&[71; 32]), ed25519_dalek::SigningKey::from_bytes(&[72; 32]), ed25519_dalek::SigningKey::from_bytes(&[73; 32]));
+        for device in [&pats, &sams] {
+            runtime.node_set().write().unwrap().insert(kotton_crypto::ed25519::VerifyingKey::from_bytes(&device.verifying_key().to_bytes()).unwrap());
+        }
+        let addr = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), runtime.peer_listen_addr().expect("bound").port());
+        let dial = |device: &ed25519_dalek::SigningKey| {
+            let device = device.clone();
+            async move {
+                kotton_net::transport::quic::connection::dial(addr, &device, &own, &CircuitOffer::default(), None, std::time::Duration::from_secs(5))
+                    .await
+                    .map(drop)
+            }
+        };
+        for (whose, device) in [("pat's", &pats), ("sam's", &sams)] {
+            assert!(dial(device).await.is_ok(), "{whose} device was not admitted under the vault's key");
+        }
+        assert!(
+            matches!(dial(&strangers).await, Err(DialEnded::Answered(kotton_sys::net::TransportError::NotAdmitted))),
+            "a key no tenant pairs was admitted"
+        );
     }
 }

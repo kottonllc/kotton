@@ -223,7 +223,7 @@ fn opening<'a>(
             residency(),
             Arc::clone(&ctx.db),
             Arc::clone(&ctx.device_db),
-            Arc::clone(&ctx.paired_keys),
+            ctx.runtime.set_for(user_id).unwrap_or_default(),
             Arc::clone(&ctx.pending_confirms),
             user_id.clone(),
             code.expose().to_owned(),
@@ -240,7 +240,7 @@ fn opening<'a>(
             residency(),
             Arc::clone(&ctx.db),
             Arc::clone(&ctx.device_db),
-            Arc::clone(&ctx.paired_keys),
+            ctx.runtime.set_for(user_id).unwrap_or_default(),
             Arc::clone(&ctx.pending_confirms),
             user_id.clone(),
             as_name.clone(),
@@ -298,7 +298,7 @@ fn opening<'a>(
                 residency(),
                 Arc::clone(&ctx.db),
                 Arc::clone(&ctx.device_db),
-                Arc::clone(&ctx.paired_keys),
+                ctx.runtime.set_for(user_id).unwrap_or_default(),
                 Arc::clone(&ctx.pending_confirms),
                 user_id.clone(),
                 code.expose().to_owned(),
@@ -336,16 +336,17 @@ fn opening<'a>(
                 Arc::clone(&ctx.db),
                 Arc::clone(&ctx.device_db),
                 Arc::clone(&ctx.sessions),
-                Arc::clone(&ctx.paired_keys),
                 Arc::clone(&ctx.pending_confirms),
                 user_id.clone(),
                 *ttl_seconds,
                 as_name.clone(),
                 pairing::JoinPolicy::Any,
-                // The invite's reservation presents the relay key of the person it is for.
+                // The person the invite is for joins: their device key is announced, and the
+                // invite's reservation presents their relay key.
                 kotton_peer::relay_keys::StandsAs::Person(user_id.clone()),
             )
             .await
+            .map(|rx| standing_at_the_end(ctx.stands.clone(), user_id.clone(), rx))
         }),
         UserRequest::DeviceJoin {
             user_id,
@@ -364,14 +365,16 @@ fn opening<'a>(
                 Arc::clone(&ctx.db),
                 Arc::clone(&ctx.device_db),
                 Arc::clone(&ctx.sessions),
-                Arc::clone(&ctx.paired_keys),
                 Arc::clone(&ctx.pending_confirms),
                 user_id.clone(),
                 code.expose().to_owned(),
                 as_name.clone(),
                 pairing::JoinPolicy::Any,
+                // The person the join names joins, under their own device key here.
+                kotton_peer::relay_keys::StandsAs::Person(user_id.clone()),
             )
             .await
+            .map(|rx| standing_at_the_end(ctx.stands.clone(), user_id.clone(), rx))
         }),
         // The operator opens a desk and waits for a browser to pair.
         // `Local`-tier, so the gate is what makes this connection the human at
@@ -460,6 +463,34 @@ fn opening<'a>(
         })))),
         _ => return None,
     }))
+}
+
+/// A join's frames, passed on as they come, with its person standing once it completes: the
+/// stand (`standing::stands`) is made after the join installed the reloaded store and before
+/// `PairingComplete` is passed on. A stream its caller drops is dropped here at once, so the
+/// ceremony sees it end as it would without this.
+fn standing_at_the_end(
+    stands: super::standing::Stands,
+    user_id: String,
+    mut frames: mpsc::Receiver<UserResponse>,
+) -> mpsc::Receiver<UserResponse> {
+    let (tx, out) = mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                _ = tx.closed() => return,
+                frame = frames.recv() => frame,
+            };
+            let Some(frame) = frame else { return };
+            if matches!(frame, UserResponse::PairingComplete { .. }) {
+                stands.stands(&user_id).await;
+            }
+            if tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    out
 }
 
 #[cfg(test)]
@@ -1259,7 +1290,12 @@ mod tests {
         let dir = a_dir();
         let daemon = Arc::new(a_daemon(dir.path()).await);
         let ctx = daemon.agent_context();
-        daemon.runtime.stand_node(daemon.build_peer_handler());
+        // A person stands, so the door has a standing served and opens a link.
+        assert!(daemon
+            .runtime
+            .person_stands_under_a_new_key("alice", None, kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
+            .await
+            .unwrap());
         sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
         let links = Arc::clone(&ctx.carrier_links);
         let endpoint = an_endpoint(dir.path(), "door.sock");
@@ -1355,10 +1391,15 @@ mod tests {
         let dir = a_dir();
         let daemon = a_daemon(dir.path()).await;
         let door = (daemon.runtime.reachability().doors())();
+        assert!(door.keys().is_empty(), "a daemon with nobody standing holds no key in its door");
         assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
-        daemon.runtime.stand_node(kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+        assert!(daemon
+            .runtime
+            .person_stands_under_a_new_key("alice", None, kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
+            .await
+            .unwrap());
         let door = (daemon.runtime.reachability().doors())();
-        assert_eq!(door.keys().len(), 1, "the daemon's one standing, served");
+        assert_eq!(door.keys().len(), 1, "the one person standing, served");
         assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
     }
 }

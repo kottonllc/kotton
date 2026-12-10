@@ -20,11 +20,9 @@
 //! key offered on, in a person's reach note and to their other devices, is the key
 //! that opens and no other ([`RelayKeys::offer`]).
 //!
-//! **Whose key, and the one stand that reads across people** ([`StandsAs`]). No
-//! stand, meeting or dial presents a key chosen across the people a node holds,
-//! but one: the node's own standing at a node that holds people, which has no
-//! person of its own yet, presents the highest-ranked key that stands any person
-//! there holds ([`RelayKeyring::present_at`], [`StandsAs::TheMachinesPick`]).
+//! **Whose key** ([`StandsAs`]). No stand, meeting or dial presents a key chosen
+//! across the people a node holds: a person's presents the key that person holds,
+//! and a node's own standing presents the node's, wherever it stands.
 //!
 //! **Where the keys come from, and nothing else puts them here:**
 //!
@@ -147,7 +145,7 @@ pub struct RelayKeys {
 /// dial there reads it.
 pub const THE_NODE: &str = "";
 
-/// Whose relay key a stand or a meeting presents: there are three answers and no
+/// Whose relay key a stand or a meeting presents: there are two answers and no
 /// other. Each reads the key that stands, never the key that opens
 /// ([`RelayKeyring::standing_key`]); after a refusal a stand tries only what was
 /// handed to the one it stands as ([`RelayKeyring::to_try_at`]).
@@ -156,24 +154,19 @@ pub enum StandsAs {
     /// A person: a person's standing, each of their contacts' doors, and their
     /// meetings. They present the key they hold, and none where they hold none.
     Person(String),
-    /// The node itself, under [`THE_NODE`]: the standing of a node that holds no
-    /// people (a vault), every door it holds for another, and its invites. No key
-    /// held under a person's name is read.
+    /// The node itself, under [`THE_NODE`]: a node's own standing, wherever it
+    /// stands, every door it holds for another, and a vault's invites. No key held
+    /// under a person's name is read.
     Node,
-    /// The highest-ranked key that stands any person on the node holds for the
-    /// relay ([`RelayKeyring::present_at`]): the node's own standing at a node that
-    /// holds people, which has no person of its own yet, and nothing else.
-    TheMachinesPick,
 }
 
 impl StandsAs {
     /// The name the keyring holds this one's keys under: the person's, or
-    /// [`THE_NODE`]; none for the machine's pick, which is read across every name.
-    pub fn name(&self) -> Option<&str> {
+    /// [`THE_NODE`].
+    pub fn name(&self) -> &str {
         match self {
-            StandsAs::Person(person) => Some(person),
-            StandsAs::Node => Some(THE_NODE),
-            StandsAs::TheMachinesPick => None,
+            StandsAs::Person(person) => person,
+            StandsAs::Node => THE_NODE,
         }
     }
 }
@@ -517,15 +510,18 @@ fn slot(user: &str, relay: &RelayId) -> (String, RelayId) {
 }
 
 impl RelayKeyring {
-    /// The machine's pick at `relay`: the highest-ranked key that stands any
-    /// person here holds for it. Never the key that opens alone, which the relay
-    /// does not let stand. Read by one stand and nothing else: the node's own
-    /// standing at a node that holds people ([`StandsAs::TheMachinesPick`]).
+    /// The highest-ranked key that stands any person here holds for `relay`.
+    /// Never the key that opens alone, which the relay does not let stand. No
+    /// stand, meeting or dial reads it: compiled for cases alone, which read
+    /// through it what is held across the people here.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn present_at(&self, relay: &RelayId) -> Option<AdmissionKey> {
         self.presented_at(relay).map(|(key, _)| key)
     }
 
-    /// [`Self::present_at`], with the tier of the key it chose.
+    /// [`Self::present_at`], with the tier of the key it chose. Compiled for
+    /// cases alone.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn presented_at(&self, relay: &RelayId) -> Option<(AdmissionKey, Tier)> {
         self.held
             .read()
@@ -824,12 +820,6 @@ impl RelayKeyring {
     /// handed is one trial, with the key to pass on of the pair handed last of
     /// the two; its admission is theirs alone ([`Self::admitted`]).
     ///
-    /// For the machine's pick ([`StandsAs::TheMachinesPick`]), which presented a
-    /// key some person here holds, the pairs of each person on this machine who
-    /// holds `refused` there, person by person, and a key handed to several of
-    /// them is one trial, for each of them: one stand under it, and the admission
-    /// is theirs alike.
-    ///
     /// None where `refused` is *mine* this device keeps for the relay it
     /// operates, which is never replaced so, and none where nothing was
     /// presented.
@@ -838,7 +828,7 @@ impl RelayKeyring {
         let held = self.held.read().unwrap();
         let mut whose: Vec<&String> = held
             .iter()
-            .filter(|((u, r), _)| r == relay && who.name().is_none_or(|name| u == name))
+            .filter(|((u, r), _)| r == relay && u == who.name())
             .filter(|(_, k)| matches!(&k.present, Some((key, t)) if key == refused && *t > Tier::Opens && *t != Tier::KeptMine))
             .map(|((user, _), _)| user)
             .collect();
@@ -861,9 +851,8 @@ impl RelayKeyring {
     }
 
     /// The relay admitted `trial` to a stand after refusing the key held
-    /// there. For each one the trial is theirs — the one the stand was for, or
-    /// for the machine's pick each who held the refused key and was handed this
-    /// one ([`Self::to_try_at`]) — where that one's slot still holds the
+    /// there. For each one the trial is theirs — the one the stand was for
+    /// ([`Self::to_try_at`]) — where that one's slot still holds the
     /// refused key — compared, and then replaced, under one hold of the
     /// keyring — the keeper seals the pair in that key's place
     /// ([`Self::seal_admitted_with`]), and the person holds it in place of that

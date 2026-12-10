@@ -74,12 +74,12 @@ pub struct DeviceRuntime {
 
     /// The device's operational Ed25519 signing key.
     ///
-    /// The key this device's handshake answers under at the peer listener and
-    /// at its doors, and proves on every dial. Loaded from — or
-    /// created and persisted to — the secrets store on startup
-    /// ([`load_or_create_machine_key`]), so the operational identity is
-    /// **stable across restarts**. Binding it to the user's root via a
-    /// `WarmKeyDelegation` is not built.
+    /// The node's own key: what a node that holds no people (a vault) answers
+    /// under at its peer listener and its doors, and proves on its dials. A node
+    /// told it holds people stands under it for nobody and dials under it for
+    /// nobody; each person stands and dials under their own device key. Loaded
+    /// from — or created and persisted to — the secrets store on startup
+    /// ([`load_or_create_machine_key`]), so it is **stable across restarts**.
     pub(crate) machine_key: ed25519_dalek::SigningKey,
 
     // Network infrastructure
@@ -318,8 +318,9 @@ impl DeviceRuntime {
 
         // Seed reachability from the boot config before `config` is moved. A
         // runtime `relay set` moves it on from there without a restart.
-        // It holds one standing, under the device's operational key: the key its doors answer
-        // under today, with a live set and an admission of its own.
+        // It holds the node's own standing, under the operational key, with a live set and an
+        // admission of its own, until it is told it holds people
+        // (`Reachability::holds_people`), which withdraws it while it is unserved.
         let reachability = Arc::new(Reachability::new(config.nat.clone()));
         reachability
             .stand_node(machine_key.clone())
@@ -433,28 +434,35 @@ impl DeviceRuntime {
     }
 
 
-    /// Connect to a peer and return the non-erased [`KottonPeerObjectStorage`].
-    ///
-    /// Use this when the caller needs to send IPC-level notifications
-    /// (e.g. `SyncAvailable`, `RecordSyncAvailable`) in addition to
-    /// regular object-storage operations.
-    /// What this machine needs in order to dial a peer, as one value.
-    ///
-    /// Built on demand: the three parts are cheap (`Arc` clones and a key copy),
-    /// and naming them is what lets dialing live in `peer`, where its return
-    /// type lives.
-    /// A dialer for people: each dial asks this device's source for the key of
-    /// the person the connect names ([`people::MachineKeyForEveryone`], which
-    /// answers this machine's key for every person).
-    /// It asks what a key is to the person a connect names of the question
-    /// this runtime was built with; a runtime built with none hands out a
-    /// dialler that reads every node as one the person has no row for.
+    /// A dialer for people, built on demand from `Arc` clones: each dial asks this device's
+    /// source for the device key of the person the connect names ([`people::PeoplesKeys`]),
+    /// and is refused before any address is dialled where none reads for them. It asks what a
+    /// key is to the person a connect names of the question this runtime was built with; a
+    /// runtime built with none hands out a dialer that reads every node as one the person has
+    /// no row for.
     pub fn dialer(&self) -> kotton_peer::dialer::Dialer {
-        let dialer = kotton_peer::dialer::Dialer::for_people(
-            Arc::new(people::MachineKeyForEveryone::new(self.machine_key.clone())),
+        self.asking(kotton_peer::dialer::Dialer::for_people(
+            Arc::new(self.peoples_keys()),
             Arc::clone(&self.reachability),
             Arc::clone(&self.event_bus),
-        );
+        ))
+    }
+
+    /// A dialer that proves `key` for `user_id` alone, for a step that holds a person's key
+    /// before custody does (a recovery): a dial for another person is refused, and where a
+    /// relay carries a dial it presents what a dial for `user_id` presents. It holds the key
+    /// for as long as it is held, so the step that builds it drops it before it returns.
+    pub fn dialer_with_key_in_hand(&self, key: Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
+        self.asking(kotton_peer::dialer::Dialer::for_person_with_key_in_hand(
+            key,
+            user_id,
+            Arc::clone(&self.reachability),
+            Arc::clone(&self.event_bus),
+        ))
+    }
+
+    /// `dialer`, asking what a key is of the question this runtime was built with, if any.
+    fn asking(&self, dialer: kotton_peer::dialer::Dialer) -> kotton_peer::dialer::Dialer {
         match &self.what_key_is {
             Some(asked) => dialer.asking(Arc::clone(asked)),
             None => dialer,
@@ -478,7 +486,8 @@ impl DeviceRuntime {
     // readers would have to live in this crate. Naming them here is what lets those readers sit
     // outside it — and it narrows what they can reach: a caller asks for the
     // mount locks, not for the machine.
-    /// The machine's operational Ed25519 signing key.
+    /// The machine's operational Ed25519 signing key: the node's own, which a node that
+    /// holds people presents to no peer.
     pub fn machine_key(&self) -> &ed25519_dalek::SigningKey {
         &self.machine_key
     }
@@ -585,10 +594,9 @@ impl DeviceRuntime {
         self.shelves.as_ref()
     }
 
-    /// Bytes of the machine's Ed25519 verifying key.
-    ///
-    /// This is the public key the remote peer must store in `PairedNode.public_key`
-    /// so that it admits this device at the handshake.
+    /// Bytes of the machine's Ed25519 verifying key: the node's own. A peer
+    /// pairs a vault under it; a person's device is paired under that person's
+    /// device key, never this one.
     pub fn machine_key_bytes(&self) -> [u8; 32] {
         self.machine_key.verifying_key().to_bytes()
     }
@@ -596,22 +604,20 @@ impl DeviceRuntime {
     /// The routing fingerprint from `device/identity.json`, as a DID — **the
     /// scope of this device's key labels**, and nothing else.
     ///
-    /// It is not `PairedNode.device_did` on the remote peer, nor the argument to
-    /// `remote_add`, in the sense that matters: the key behind it was generated
-    /// once and its private half discarded, so the DID names a key nobody can present, and a peer that
-    /// records it cannot check it against anything. What *is* checked is the
-    /// operational key, and the DID of that key is [`Self::machine_did`].
-    /// This one survives because `resolve_user_keys` derives a label from it;
-    /// changing it re-keys every existing install. A node identity that is two
-    /// keys is a debt, named here.
+    /// It is a name, and nothing is keyed by it: the key behind it was
+    /// generated once and its private half discarded, so it names a key nobody
+    /// can present. No store's keys are built from it and no store's history is
+    /// written under it; a person's store is written under the `did:key` of
+    /// their device key ([`Self::device_did_of`]).
     pub fn device_did(&self) -> &str {
         &self.device_fingerprint
     }
 
     /// The DID of the key this node presents: `did:key:` over the operational
     /// signing key, the same string a peer derives from the key this node
-    /// proves in the handshake. This is what `GetNodeIdentity` answers, what
-    /// the pairing ceremony records, and what a person writes down.
+    /// proves in the handshake: what a vault is named by. A node that holds
+    /// people names itself to a peer by each person's device key instead
+    /// ([`Self::device_did_of`]).
     pub fn machine_did(&self) -> String {
         kotton_crypto::DidKeyMethod::from_public_key(&self.machine_public_key()).to_string()
     }

@@ -6,13 +6,17 @@
 //! daemon's half: the window's length is the person's lock policy, not the
 //! primitive's default, and a `UserStore` binds its CEK when it is loaded — so
 //! a store built while custody was open keeps reading after custody closes
-//! unless something rebuilds it. The sweep here does both, on a timer, the
-//! same two steps `lock_as_a_restart_would` takes in the suite to model a
-//! restart: drop the roots, reload the store cold, install it.
+//! unless something rebuilds it. A close here does both, and has the person
+//! leave their standing between the two: their end taken from custody, their
+//! standing let go, their store reloaded cold and installed. The sweep closes on
+//! a timer, a lock on request closes at once, and the suite's
+//! `lock_as_a_restart_would` closes through the daemon's own close.
 //!
-//! The window is armed by a credential and by nothing else: `UnlockWithPin`,
-//! `SetLockPolicy` and `Recover` re-arm it with [`window_secs`], and a read
-//! never does (expiry is absolute, not sliding).
+//! The window is armed by a credential and by nothing else: an unlock at either
+//! door ([`open_person`]) and a recovery arm it with [`window_secs`], and so does
+//! a change of lock policy that seals under a credential it was given; a change
+//! given none only narrows it ([`narrow`]), and a read never moves it (expiry is
+//! absolute, not sliding). A person's standing takes the window as its time.
 //!
 //! ## One person at a time
 //!
@@ -29,8 +33,8 @@
 //! A lock is found by a person's name, so one person has one name and one
 //! lock: every such door refuses a name `validate_user_id` refuses before it
 //! takes a lock or reads a file, and so do the doors that bring a person onto
-//! the device (`DeviceInvite`, `DeviceJoin`). The removal alone also takes a
-//! name the device's list holds exactly, so a person on the device under
+//! the device (`DeviceInvite`, `DeviceJoin`). The removal's own check also takes
+//! a name the device's list holds exactly, so a person on the device under
 //! another kind of name can still be taken off it.
 
 use crate::db::user_db::{UserDbMap, UserDbSlot};
@@ -63,6 +67,10 @@ pub fn window_secs(policy: &LockPolicy) -> i64 {
 /// has been presented. Returns the new deadline, or `None` if nothing is held —
 /// a window is a property of held roots, never a promise to hold them.
 ///
+/// Called only where the request verified or set the person's credential: an
+/// unlock ([`open_person`]), a recovery, and a change of lock policy that seals
+/// under a credential it was given. A request given none narrows ([`narrow`]).
+///
 /// Handed the person's lock, so it is armed only inside a section that holds
 /// it: the window and the time of the person's standing move together, and no
 /// close of that person falls between them.
@@ -77,6 +85,28 @@ pub fn arm(held: &PersonHeld, runtime: &DeviceRuntime, base: &Path) -> Option<i6
     let armed = runtime.custody().set_open_until(user_id, until);
     runtime.person_window_moved(user_id);
     armed.then_some(until)
+}
+
+/// Narrow the held person's window to their policy's, for a request that changed
+/// the policy and was given no credential: the deadline moves to the earlier of
+/// the one custody holds and the one the policy sets from now, and never later.
+/// Returns the deadline custody holds after it, or `None` if nothing is held.
+///
+/// Where it moved, the person's standing takes it as its time
+/// (`DeviceRuntime::person_window_moved`), under the lock it is handed, as
+/// [`arm`]'s does. No request without the credential has a person reached for
+/// longer.
+pub fn narrow(held: &PersonHeld, runtime: &DeviceRuntime, base: &Path) -> Option<i64> {
+    let user_id = held.user_id();
+    let policy = kotton_session::lock_policy::load(base, user_id).unwrap_or_default();
+    let current = runtime.custody().open_until(user_id)?;
+    let proposed = now_secs() + window_secs(&policy);
+    if proposed >= current {
+        return Some(current);
+    }
+    let moved = runtime.custody().set_open_until(user_id, proposed);
+    runtime.person_window_moved(user_id);
+    moved.then_some(proposed)
 }
 
 /// How often expired identities are closed. A minute: the deadline is enforced
@@ -190,6 +220,8 @@ pub struct Residence<'a> {
     pub record_stores: &'a RecordStores,
     pub event_log_tasks: &'a EventLogTasks,
     pub gates: &'a PersonGates,
+    /// How a person comes to stand, for an unlock ([`open_person`]).
+    pub stands: &'a super::standing::Stands,
 }
 
 /// Start the sweep ([`sweep`]) on the daemon's clock: a tick every
@@ -201,6 +233,7 @@ pub fn spawn(
     record_stores: RecordStores,
     event_log_tasks: EventLogTasks,
     gates: PersonGates,
+    stands: super::standing::Stands,
 ) {
     let (tick, ticks) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
@@ -211,7 +244,7 @@ pub fn spawn(
             }
         }
     });
-    let resident = Resident { runtime, users, user_dbs, record_stores, event_log_tasks, gates };
+    let resident = Resident { runtime, users, user_dbs, record_stores, event_log_tasks, gates, stands };
     tokio::spawn(sweep(resident, ticks));
 }
 
@@ -224,6 +257,7 @@ struct Resident {
     record_stores: RecordStores,
     event_log_tasks: EventLogTasks,
     gates: PersonGates,
+    stands: super::standing::Stands,
 }
 
 impl Resident {
@@ -235,6 +269,7 @@ impl Resident {
             record_stores: &self.record_stores,
             event_log_tasks: &self.event_log_tasks,
             gates: &self.gates,
+            stands: &self.stands,
         }
     }
 }
@@ -328,6 +363,8 @@ pub async fn close_expired(
         record_stores: record_stores.clone(),
         event_log_tasks: Arc::clone(event_log_tasks),
         gates: gates.clone(),
+        // A close stands nobody.
+        stands: super::standing::Stands::default(),
     };
     let mut closes = tokio::task::JoinSet::new();
     for user_id in ending {
@@ -361,12 +398,16 @@ enum End {
 
 /// **A close, one function for every door that closes a person.** Takes the
 /// person's lock, takes their end from custody under it, and only where there
-/// was an end rebuilds the resident store with no key ([`rebuild_cold`]) and
-/// forgets what the account had open ([`forget_open_databases`]). Returns
-/// whether there was an end to close.
+/// was an end has them leave their standing (`DeviceRuntime::person_leaves`),
+/// with no wait between the two, then rebuilds the resident store with no key
+/// ([`rebuild_cold`]) and forgets what the account had open
+/// ([`forget_open_databases`]). Returns whether there was an end to close.
 ///
-/// When it returns, the daemon holds no keyed store for the person: the store
-/// resident is one with no key, or there is none.
+/// When it returns, the daemon holds no keyed store for the person and the
+/// person stands on nothing, whether or not the listener's own clock had met
+/// their time: the store resident is one with no key, or there is none. A close
+/// that took no end (a person with no sealed copy, or one already closed)
+/// changes no standing.
 async fn close_person(residence: Residence<'_>, user_id: &str, end: End) -> bool {
     let mut held = residence.gates.hold(user_id).await;
     close_held(&mut held, residence, end).await
@@ -382,6 +423,7 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
         End::OnRequest => custody.lock_identity(user_id),
     };
     if taken {
+        residence.runtime.person_leaves(user_id);
         match end {
             End::Due(_) => tracing::info!(user_id, "custody window closed"),
             End::OnRequest => tracing::info!(user_id, "custody closed on request"),
@@ -401,8 +443,9 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
 /// Locking an already-locked identity is routine and changes nothing.
 ///
 /// **Under the person's lock, in this order:** the lock is taken, the person's
-/// roots and any pending end are taken from custody, then the store is rebuilt
-/// cold and the open databases forgotten, and the lock is let go. So a lock
+/// roots and any pending end are taken from custody, the person leaves their
+/// standing, then the store is rebuilt cold and the open databases forgotten,
+/// and the lock is let go. So a lock
 /// asked for while the person's unlock is under way waits for that unlock to
 /// finish and then closes what it opened, and an unlock asked for while this
 /// close is under way waits for it and then opens the person again: custody and
@@ -426,14 +469,22 @@ pub async fn lock_now(residence: Residence<'_>, user_id: &str) -> bool {
 ///
 /// The platform's store is read by the caller after this returns, outside the
 /// lock: a store that is slow to answer delays this answer and no close.
-pub async fn answered_after_close(residence: Residence<'_>, user_id: &str) -> Option<i64> {
+///
+/// Beside it, whether the person stands and until when, read from the table in
+/// the same held section after that close, so a person whose end the read met is
+/// told they stand on nothing.
+pub async fn answered_after_close(
+    residence: Residence<'_>,
+    user_id: &str,
+) -> (Option<i64>, kotton_wire::ipc::StandingState) {
     let mut held = residence.gates.hold(user_id).await;
     let open_until = residence.runtime.custody().open_until(user_id);
     #[cfg(test)]
     held.at(holds::STATE_READ).await;
     close_held(&mut held, residence, End::Due(now_secs())).await;
+    let standing = residence.runtime.standing_state(user_id);
     drop(held);
-    open_until
+    (open_until, standing)
 }
 
 /// **The third step of a close: forget every database handle the account opened
@@ -483,18 +534,24 @@ async fn forget_open_databases(
 }
 
 /// **An unlock, one function for both doors that open a person**: the
-/// `UnlockWithPin` arm and the lock screen's `open_session`. Takes the person's
-/// lock and, under it, restores the roots where the store does not hold them
+/// `UnlockWithPin` arm and the lock screen's `open_session`, each of which has
+/// verified the credential before it calls. Takes the person's lock and, under
+/// it, restores the roots where the store does not hold them
 /// ([`restore_roots_if_absent`]) — or, with `repair`, repairs them from the vault
-/// ([`repair_roots_from_vault`]) — and then rebuilds the resident store with the
-/// key ([`rekey_resident_store`]). The vault's key derivation runs under the
-/// lock, so a close of the same person waits for this unlock to finish and then
-/// closes what it opened; it delays no other person.
+/// ([`repair_roots_from_vault`]) — rebuilds the resident store with the key
+/// ([`rekey_resident_store`]), arms the window from the person's policy
+/// ([`arm`]) and then has the person stand (`standing::stands`). The vault's key
+/// derivation runs under the lock, so a close of the same person waits for this
+/// unlock to finish and then closes what it opened; it delays no other person.
+///
+/// So a standing's first time is the armed window's, and a second unlock of a
+/// person who stands keeps their standing, its connections and its
+/// reservations, with the time the window now has. An unlock that leaves no
+/// device key readable answers as before and the person does not stand.
 ///
 /// The credential is counted, and the session made, by the door before this is
 /// called, and the door removes the session where this refuses. Returns the
-/// lock, still held, so a door that arms the window does so in the same held
-/// section, after the rebuild ([`arm`]), and the labels a repair wrote.
+/// lock, still held, and the labels a repair wrote.
 pub async fn open_person(
     residence: Residence<'_>,
     base: &Path,
@@ -520,6 +577,8 @@ pub async fn open_person(
         base,
     )
     .await;
+    arm(&held, residence.runtime, base);
+    residence.stands.stands(user_id).await;
     Ok((held, repaired))
 }
 
@@ -763,6 +822,10 @@ pub(crate) mod holds {
     pub const PLATFORM_READ: &str = "platform-read";
     /// A recovery, after its install and before it arms.
     pub const RECOVER_INSTALLED: &str = "recover-installed";
+    /// A stand, after its registration and before its seed.
+    pub const STAND_SEEDING: &str = "stand-seeding";
+    /// A removal, before anything of the person's is stopped or removed.
+    pub const REMOVAL_STOPPING: &str = "removal-stopping";
 
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
@@ -955,11 +1018,26 @@ mod tests {
             .await
             .expect("a credential that opens the vault repairs the entry it seals");
 
-        assert_eq!(written, vec![master.clone()], "the repair reports what it wrote");
+        // The person's device key, sealed beside the roots, is held in memory alone: the lock
+        // took it, so it reads nowhere and is written too, through custody's own call.
+        let (of_the_roots, besides): (Vec<String>, Vec<String>) =
+            written.iter().cloned().partition(|label| roots("alice").contains(label));
+        assert_eq!(of_the_roots, vec![master.clone()], "the repair reports what it wrote");
+        assert_eq!(besides.len(), 1, "the repair wrote the device key and nothing else: {besides:?}");
+        let touched = keychain.written.lock().unwrap().clone();
         assert_eq!(
-            *keychain.written.lock().unwrap(),
-            vec![master.clone()],
-            "only the entry that could not be read was written"
+            touched.iter().filter(|label| roots("alice").contains(label)).collect::<Vec<_>>(),
+            vec![&master],
+            "only the root that could not be read was written"
+        );
+        assert!(
+            touched.iter().all(|label| roots("alice").contains(label) || *label == besides[0]),
+            "an entry the repair names nowhere was touched: {touched:?}"
+        );
+        assert_eq!(
+            kotton_sys::SecretsStore::get_secret(&keychain.inner, &besides[0]).unwrap(),
+            None,
+            "the device key of a person with a sealed copy rests in memory, not on the platform"
         );
         let vault_master: [u8; 32] = hex::decode(&vault[0].1).unwrap().try_into().unwrap();
         assert_eq!(
@@ -1665,6 +1743,7 @@ mod tests {
                 record_stores: ctx.record_stores.clone(),
                 event_log_tasks: Arc::clone(&ctx.event_log_tasks),
                 gates: ctx.gates.clone(),
+                stands: ctx.stands.clone(),
             };
             let sweeping = tokio::spawn(sweep(resident, ticks));
             let alices_close = waits(&ctx, "alice") + 1;

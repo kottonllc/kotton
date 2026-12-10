@@ -54,7 +54,7 @@ mod record_tests;
 
 use std::time::SystemTime;
 use crate::registry::{ComponentVersions, UserRecord};
-use self::commands::{resolve_user_keys, create_user_store, load_user_store};
+use self::commands::{history_writer, resolve_user_keys, create_user_store, load_user_store};
 use kotton_store::runtime::user::UserStore;
 use kotton_peer::membership::Membership as _;
 use crate::registry as storage;
@@ -415,7 +415,7 @@ impl DeviceUsers for DeviceRuntime {
         // Stand up the runtime with the delivered operational CEK: `new` builds the
         // encrypted local backend, `save` persists config.toml so later loads work.
         let user_dir = self.base_dir().join("users").join(user_id);
-        let keys = resolve_user_keys(self.secrets(), user_id, self.device_did())?;
+        let keys = resolve_user_keys(self.secrets(), user_id, history_writer(self, user_id)?.as_deref())?;
         let user_runtime = create_user_store(self.shelves(), user_id, did, user_dir, keys)
             .context("build joined user runtime")?;
         user_runtime.save_config().context("persist joined user config")?;
@@ -435,7 +435,7 @@ impl DeviceUsers for DeviceRuntime {
             .ok_or_else(|| anyhow!("user '{user_id}' not found in registry"))?;
 
         let user_dir = self.base_dir().join("users").join(user_id);
-        let keys = resolve_user_keys(self.secrets(), user_id, self.device_did())?;
+        let keys = resolve_user_keys(self.secrets(), user_id, history_writer(self, user_id)?.as_deref())?;
         let user_runtime =
             load_user_store(self.shelves(), user_id, &user_record.did, user_dir, keys)
                 .await

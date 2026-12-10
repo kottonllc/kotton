@@ -209,7 +209,9 @@ impl Ceremonies {
             Arc::new(self.users.clone()) as Arc<dyn kotton_device::users::residency::Residency>,
             Arc::clone(&self.db),
             Arc::clone(&self.device_db),
-            Arc::clone(&self.paired_keys),
+            // The set of the person who admits, where they stand; the row this writes seeds it
+            // when they next stand where they do not.
+            self.runtime.set_for(&user_id).unwrap_or_default(),
             self.pending_confirms.clone(),
             user_id.clone(),
             invite,

@@ -328,15 +328,21 @@ async fn the_unlock_arm_repairs_from_the_vault_and_reports_what_it_wrote() {
     .await
     .unwrap();
     match &resp {
-        UserResponse::UnlockOk { repaired, .. } => assert_eq!(
-            repaired.as_deref(),
-            Some(&[
-                kdf_labels::master_secret_keychain_key("alice"),
-                kdf_labels::identity_signing_key("alice"),
-                kdf_labels::operational_cek("alice"),
-            ][..]),
-            "the absent roots are written from the vault, and named"
-        ),
+        UserResponse::UnlockOk { repaired, .. } => {
+            let repaired = repaired.as_deref().expect("a repair names what it wrote");
+            assert_eq!(
+                repaired.get(..3),
+                Some(&[
+                    kdf_labels::master_secret_keychain_key("alice"),
+                    kdf_labels::identity_signing_key("alice"),
+                    kdf_labels::operational_cek("alice"),
+                ][..]),
+                "the absent roots are written from the vault, and named"
+            );
+            // And her device key, sealed beside them and held in memory alone, which the
+            // restart lost with them.
+            assert_eq!(repaired.len(), 4, "the device key is written, and nothing else: {repaired:?}");
+        }
         other => panic!("a repair with the owner's credential opens the account: {other:?}"),
     }
     assert!(

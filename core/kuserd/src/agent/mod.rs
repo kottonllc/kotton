@@ -14,8 +14,7 @@ use kotton_device::DeviceRuntime;
 use kotton_diag::service::spawn_subscriber_task;
 use kotton_diag::service::EventScope;
 use kotton_ipc::{ChannelAcceptor, HandlerOutput, PeerUsers};
-use kotton_peer::door::{Peer, PeerDoor};
-use kotton_peer::PeerHandler;
+use kotton_peer::door::Peer;
 use kotton_schemas::AppManifest;
 use kotton_session::service::tokens as sessions;
 use kotton_sys::ipc::IpcEndpoint;
@@ -66,6 +65,7 @@ mod read_mark_host;
 mod record_access;
 mod sealed_read;
 mod sidecar_token;
+pub mod standing;
 mod streamed;
 mod vault_doors;
 pub use protocol::{UserRequest, UserResponse};
@@ -242,7 +242,8 @@ pub(super) struct AgentContext {
     pub(super) sessions: sessions::SessionMap,
     pub(super) gateway_tokens: Arc<RwLock<HashSet<String>>>,
     pub(super) principal_sessions: Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>>,
-    pub(super) paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
+    /// How a person comes to stand (`standing::stands`), bound to this daemon's context.
+    pub(super) stands: standing::Stands,
     pub(super) sync_engine: Arc<kotton_sync::engine::SyncEngine>,
     pub(super) live_instances:
         Arc<tokio::sync::Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
@@ -290,6 +291,7 @@ impl AgentContext {
             record_stores: &self.record_stores,
             event_log_tasks: &self.event_log_tasks,
             gates: &self.gates,
+            stands: &self.stands,
         }
     }
 }
@@ -371,12 +373,12 @@ pub struct DeviceDaemon {
     /// a compromised gateway inherits the principals currently connected rather
     /// than the whole account.
     principal_sessions: Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>>,
-    /// Live allowlist â€” raw Ed25519 verifying-key bytes for every paired peer.
-    ///
-    /// Seeded from `paired_nodes` at startup; updated in-place when a node is
-    /// inserted (`insert_paired_node`) or revoked (`NodeRevoke`).  Passed to the
-    /// doors, which read it at every handshake.
-    paired_keys: Arc<RwLock<HashSet<VerifyingKey>>>,
+    /// How a person comes to stand (`standing::stands`): one handle, shared by
+    /// every holder, bound to [`Self::standing_context`] once the daemon is built.
+    stands: standing::Stands,
+    /// The context [`Self::stands`] is bound to, held here so the handle's weak
+    /// reference reaches it for the daemon's life.
+    standing_context: std::sync::OnceLock<Arc<AgentContext>>,
     /// Parked SAS confirmations for the streamed pairing ceremony.
     ///
     /// Maps a ceremony token → the oneshot a `PairConfirmCode` request fires with
@@ -741,37 +743,13 @@ impl DeviceDaemon {
                 }),
             ));
 
-        // â”€â”€ Step 7: seed paired_keys from DB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        // Any error loading keys is non-fatal: worst case is an empty allowlist
-        // (no peers can connect until the daemon restarts with a fresh DB).
-        // One allowlist, owned by the runtime's reachability handle: the set the
-        // handshake admits from is the set the reservations stand for, and a
-        // second copy would drift the day one was updated and the other was not.
-        //
-        // Built per loaded user, never across all of them: the allowlist is the
-        // union of per-user contributions, present while the contributing daemon
-        // runs. Seeding across every user admits a
-        // locked user's peer, who then completes the handshake and fails on
-        // keys — saying "the machine is up and your user is not available",
-        // which is the one sentence that section exists to unsay.
-        // A node that holds people: every door built from its standings hands the responder a
-        // door's bound in trials, whatever the table holds.
+        // A node that holds people, told so before anything is served: it holds
+        // no node's standing from now on, and every door built from its standings
+        // hands the responder a door's bound in trials, whatever the table holds.
+        // Each person's standing has a set and an admission of its own, seeded
+        // from that person's rows and chain alone when they come to stand
+        // (`standing::stands`); nothing is seeded across people.
         runtime.reachability().holds_people();
-        let paired_keys = runtime.node_set();
-        {
-            let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
-                .all()
-                .into_iter()
-                .map(|(id, rt)| (id, rt as Arc<dyn kotton_peer::membership::MemberStore>))
-                .collect();
-            kotton_peer::daemon::nodes::reproject_allowlist(&resolved, &db, &paired_keys).await;
-            // The same per-loaded-user rule for what the listener can admit on
-            // proof: the identity tips and recovery authorities this node holds.
-            // A locked user's identity is not admittable while its user is not,
-            // for the reason given above.
-            let user_ids: Vec<String> = resolved.iter().map(|(id, _)| id.clone()).collect();
-            kotton_device::users::admission::reproject(&base, &user_ids, &runtime.node_admission());
-        }
 
         // â”€â”€ Step 8: seed revoked session IDs from DB â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         let revoked_sessions = Arc::new(RwLock::new(revoked_ids));
@@ -794,7 +772,6 @@ impl DeviceDaemon {
             Arc::clone(&db),
             Arc::clone(&runtime),
             Arc::clone(&sync_resources),
-            Arc::clone(&paired_keys),
         );
         // A record write wakes a pass by its schema, not by the file changing, and one landing
         // during a pass is followed by one more (kotton #450).
@@ -833,6 +810,9 @@ impl DeviceDaemon {
         // Each person's lock, one set for this daemon: the ceremony registry's
         // occupant hosts take the same locks every other door does.
         let gates = custody_window::PersonGates::default();
+        // How a person comes to stand: one handle for this daemon, bound to its
+        // context once the daemon is built (`Self::bind_stands`).
+        let stands = standing::Stands::default();
         let ceremonies = ceremony::Ceremonies::new(
             Arc::clone(&runtime),
             users.clone(),
@@ -841,7 +821,7 @@ impl DeviceDaemon {
             Arc::clone(&db),
             record_stores.clone(),
             Arc::clone(&infer_proxy),
-            Arc::clone(&paired_keys),
+            stands.clone(),
             Arc::clone(&pending_confirms),
             Arc::clone(&live_instances),
             Arc::clone(runtime.event_bus()),
@@ -860,7 +840,7 @@ impl DeviceDaemon {
             ),
             sync_engine.hand_over_signal(),
         );
-        Ok(Self {
+        let daemon = Self {
             ceremonies,
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
@@ -877,7 +857,8 @@ impl DeviceDaemon {
             sessions,
             gateway_tokens: Arc::new(RwLock::new(HashSet::new())),
             principal_sessions,
-            paired_keys,
+            stands,
+            standing_context: std::sync::OnceLock::new(),
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
@@ -918,7 +899,9 @@ impl DeviceDaemon {
             runner: runner_from_environment(),
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
-        })
+        };
+        daemon.bind_stands();
+        Ok(daemon)
     }
 
     /// Like [`new_with_base`] but injects a custom secrets store.
@@ -1076,28 +1059,13 @@ impl DeviceDaemon {
                 }),
             ));
 
-        // One allowlist, owned by the runtime's reachability handle: the set the
-        // handshake admits from is the set the reservations stand for, and a
-        // second copy would drift the day one was updated and the other was not.
-        //
-        // Built per loaded user, never across all of them: the allowlist is the
-        // union of per-user contributions, present while the contributing daemon
-        // runs. Seeding across every user admits a
-        // locked user's peer, who then completes the handshake and fails on
-        // keys — saying "the machine is up and your user is not available",
-        // which is the one sentence that section exists to unsay.
-        // A node that holds people: every door built from its standings hands the responder a
-        // door's bound in trials, whatever the table holds.
+        // A node that holds people, told so before anything is served: it holds
+        // no node's standing from now on, and every door built from its standings
+        // hands the responder a door's bound in trials, whatever the table holds.
+        // Each person's standing has a set and an admission of its own, seeded
+        // from that person's rows and chain alone when they come to stand
+        // (`standing::stands`); nothing is seeded across people.
         runtime.reachability().holds_people();
-        let paired_keys = runtime.node_set();
-        {
-            let resolved: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = users
-                .all()
-                .into_iter()
-                .map(|(id, rt)| (id, rt as Arc<dyn kotton_peer::membership::MemberStore>))
-                .collect();
-            kotton_peer::daemon::nodes::reproject_allowlist(&resolved, &db, &paired_keys).await;
-        }
 
         let revoked_sessions = Arc::new(RwLock::new(revoked_ids));
 
@@ -1118,7 +1086,6 @@ impl DeviceDaemon {
             Arc::clone(&db),
             Arc::clone(&runtime),
             Arc::clone(&sync_resources),
-            Arc::clone(&paired_keys),
         );
         // A record write wakes a pass by its schema, not by the file changing, and one landing
         // during a pass is followed by one more (kotton #450).
@@ -1156,6 +1123,9 @@ impl DeviceDaemon {
         // Each person's lock, one set for this daemon: the ceremony registry's
         // occupant hosts take the same locks every other door does.
         let gates = custody_window::PersonGates::default();
+        // How a person comes to stand: one handle for this daemon, bound to its
+        // context once the daemon is built (`Self::bind_stands`).
+        let stands = standing::Stands::default();
         let ceremonies = ceremony::Ceremonies::new(
             Arc::clone(&runtime),
             users.clone(),
@@ -1164,7 +1134,7 @@ impl DeviceDaemon {
             Arc::clone(&db),
             record_stores.clone(),
             Arc::clone(&infer_proxy),
-            Arc::clone(&paired_keys),
+            stands.clone(),
             Arc::clone(&pending_confirms),
             Arc::clone(&live_instances),
             Arc::clone(runtime.event_bus()),
@@ -1183,7 +1153,7 @@ impl DeviceDaemon {
             ),
             sync_engine.hand_over_signal(),
         );
-        Ok(Self {
+        let daemon = Self {
             ceremonies,
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
@@ -1203,7 +1173,8 @@ impl DeviceDaemon {
             sessions,
             gateway_tokens: Arc::new(RwLock::new(HashSet::new())),
             principal_sessions,
-            paired_keys,
+            stands,
+            standing_context: std::sync::OnceLock::new(),
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             browser_channels,
@@ -1244,7 +1215,9 @@ impl DeviceDaemon {
             runner: runner_from_environment(),
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
-        })
+        };
+        daemon.bind_stands();
+        Ok(daemon)
     }
 
     /// Run the daemon, and close what it holds when serving ends.
@@ -1274,6 +1247,24 @@ impl DeviceDaemon {
             now,
         )
         .await
+    }
+
+    /// Close `user_id`'s custody now, as a lock on request does
+    /// ([`custody_window::lock_now`]): under their lock, their roots are taken from custody,
+    /// they leave their standing, and their stores are rebuilt with no key and forgotten. The
+    /// state a restart leaves them in, for a caller that cannot restart the process. Returns
+    /// whether anything was held.
+    pub async fn lock_custody(&self, user_id: &str) -> bool {
+        let residence = custody_window::Residence {
+            runtime: &self.runtime,
+            users: &self.users,
+            user_dbs: &self.user_dbs,
+            record_stores: &self.record_stores,
+            event_log_tasks: &self.event_log_tasks,
+            gates: &self.gates,
+            stands: &self.stands,
+        };
+        custody_window::lock_now(residence, user_id).await
     }
 
     /// Drop this user's open databases — the cached `agent.db` pool and the open
@@ -1330,7 +1321,13 @@ impl DeviceDaemon {
     /// await is how the ordering silently degrades back into the race it
     /// replaces.
     pub async fn shutdown(&self) {
-        // Producers first: background accept tasks would otherwise keep handing
+        // Every person leaves first, before anything is stopped or closed: no
+        // door, reservation or introduced listener answers under a person's key
+        // while their stores close beneath it. No person's lock is held here.
+        for person in self.runtime.reachability().people() {
+            self.runtime.person_leaves(&person);
+        }
+        // Producers next: background accept tasks would otherwise keep handing
         // work to stores being closed underneath them.
         if let Err(e) = self.runtime.shutdown().await {
             // "Runtime not started" is the ordinary answer when `run` failed
@@ -1386,10 +1383,9 @@ impl DeviceDaemon {
         // inbound path for exactly those machines, and a contact's mailbox
         // is one of them, so they start either way.
         //
-        // The device's one standing, under its key, is served by one handler:
-        // whatever is admitted under it, at the peer listener, a reservation or a
-        // carrier's link or an introduction, is served by it.
-        this.runtime.stand_node(this.build_peer_handler());
+        // Each resident stands where their key reads, before the listener is
+        // bound and before the sweep starts.
+        this.stand_residents().await;
         if let Some(port) = this.runtime.config().peer_listen_port {
             this.runtime
                 .start_peer_listener(port)
@@ -1455,6 +1451,7 @@ impl DeviceDaemon {
             this.record_stores.clone(),
             Arc::clone(&this.event_log_tasks),
             this.gates.clone(),
+            this.stands.clone(),
         );
         // The vault's doors: topped up and picked up on a timer.
         vault_doors::spawn(
@@ -1847,7 +1844,7 @@ impl DeviceDaemon {
             sessions: Arc::clone(&this.sessions),
             gateway_tokens: Arc::clone(&this.gateway_tokens),
             principal_sessions: Arc::clone(&this.principal_sessions),
-            paired_keys: Arc::clone(&this.paired_keys),
+            stands: this.stands.clone(),
             sync_engine: Arc::clone(&this.sync_engine),
             live_instances: Arc::clone(&this.live_instances),
             revoked_sessions: Arc::clone(&this.revoked_sessions),
@@ -1949,8 +1946,11 @@ impl DeviceDaemon {
         let id = uuid::Uuid::new_v4().to_string();
         let addresses_json = serde_json::to_string(&[addr]).map_err(io::Error::other)?;
         kotton_peer::daemon::db::insert_paired_node(&self.db, &id, user_id, &key, &addresses_json, now, None).await?;
-        // Update the live allowlist so the peer can connect immediately.
-        self.paired_keys.write().unwrap().insert(key);
+        // The person's live set, where they stand, so the peer can connect
+        // immediately; where they do not, the row seeds it when they next stand.
+        if let Some(set) = self.runtime.set_for(user_id) {
+            set.write().unwrap().insert(key);
+        }
         // A new node may be a vault that should hold this user's doors;
         // the same wake the contact registry listens for.
         self.runtime.contacts_changed().notify_one();
@@ -1988,92 +1988,38 @@ impl DeviceDaemon {
         ids
     }
 
-    /// Build the peer door: a [`PeerDoor`] of [`PeerRequest`].
+    /// Start the QUIC peer listener on `port` ([`DeviceRuntime::start_peer_listener`]).
     ///
-    /// Each inbound request decodes as a `PeerRequest` — the verbs a paired
-    /// peer may ask on its own standing, and none of the local door's — and is
-    /// served through [`serve_peer_request`]. A door verb fails at the decoder:
-    /// it is no request on this wire (kotton #231).
-    fn build_peer_handler(self: &Arc<Self>) -> PeerHandler {
-        // What a peer's request is served with on its own standing: one handle
-        // per thing a peer verb does, and not the machine. No record store, no
-        // sync host, no sync engine, no `DeviceRuntime` among `PeerContext`'s
-        // field types (kotton #222, #242); two handles hold the keychain, and
-        // what keeps them to their labels is their methods (`PeerContext`'s doc,
-        // kotton #256). The guest lookup holds neither it nor the base
-        // directory (kotton #262).
-        let chains = kotton_device::users::admission::Chains::of(&self.runtime);
-        let peer = Arc::new(PeerContext {
-            standing: peer_reach::Standing::new(
-                Arc::clone(&self.db),
-                self.runtime.node_set(),
-                chains.clone(),
-            ),
-            // A read-only view of the open map: a guest lookup reads a
-            // database the daemon already opened, holds nothing one opens
-            // from, and cannot write the map (kotton #262).
-            guests: peer_reach::GuestSessions::new(
-                crate::db::user_db::OpenAgentDbs::of(&self.user_dbs),
-                Arc::clone(&self.revoked_sessions),
-            ),
-            stores: file_host::PeerStoreHost::new(
-                Arc::clone(self.runtime.event_bus()),
-                self.runtime.secrets_arc(),
-                self.users.clone(),
-            ),
-            relay: peer_reach::NodeRelay::new(Arc::clone(self.runtime.reachability())),
-            introducer: self.runtime.introducer(),
-            recovery: peer_reach::Recovery::new(self.base.clone(), chains),
-            db: Arc::clone(&self.db),
-            sync_wake: self.sync_engine.waker(),
-            // One shared participant for the lifetime of this handler: a
-            // distributed-signing round-1 stashes its secret nonces here and
-            // the matching round-2 (a later, separate peer request) consumes
-            // them. Every listener that clones this handler's Arc shares it.
-            // Compiled for tests only, with the round it answers.
-            #[cfg(feature = "test-support")]
-            signer: peer_reach::FrostSigner::new(
-                self.runtime.secrets_arc(),
-                Arc::new(kotton_org::frost_signing::FrostParticipant::new()),
-            ),
-            // Reassembly buffers for chunked sealed writes, shared for the
-            // handler's lifetime — a large object's chunks arrive as separate
-            // peer requests and accumulate here until complete, the same shape
-            // as the FROST participant's cross-request state above.
-            sealed_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        });
-        // A gateway's frames are dispatched as the browser behind it, under the
-        // session its admission minted: the person's own verbs, with the whole
-        // agent's reach. Held for that path alone ([`handle_gateway_request`]),
-        // which only a key the named person pairs as their gateway enters.
-        let gateway = Arc::new(self.agent_context());
-        PeerDoor::<PeerRequest, UserResponse>::serving(
-            move |from, request| {
-                let peer = Arc::clone(&peer);
-                let gateway = Arc::clone(&gateway);
-                async move { serve_peer_request(&peer, &gateway, &from, request).await }
-            },
-            |e| UserResponse::Error {
-                message: format!("invalid peer request: {e}"),
-            },
-        )
+    /// It answers under the standings the table holds: the people who stand
+    /// here (`standing::stands`), each served by their own handler. It stands
+    /// nobody itself; with nobody standing it is bound and answers no one.
+    pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
+        self.runtime.start_peer_listener(port).await
     }
 
-    /// Start the QUIC peer listener on `port`.
-    ///
-    /// The allowlist is the runtime's own — `self.paired_keys` is a handle to
-    /// the same set, seeded from the DB at startup and kept live as nodes are
-    /// added and revoked.  Where the device's standing has no handler yet, gives it the peer
-    /// door ([`Self::build_peer_handler`]) over the [`PeerContext`] (and, for a gateway's
-    /// frames, the agent); a handler already given is kept, so the listener, the reservations
-    /// and every other door of the standing are served by one. Then delegates to
-    /// [`DeviceRuntime::start_peer_listener`].  The daemon holds the `db` handle;
-    /// the runtime crate stays free of a direct SQLite dep.
-    pub async fn start_peer_listener_background(self: &Arc<Self>, port: u16) -> anyhow::Result<()> {
-        if !self.runtime.node_is_served() {
-            self.runtime.stand_node(self.build_peer_handler());
+    /// The handler `user_id`'s standing is given (`standing::handler_for`), built again, for a
+    /// case that serves a request at it directly. `None` where they do not stand.
+    #[cfg(test)]
+    pub(crate) fn peer_handler_for(&self, user_id: &str) -> Option<kotton_peer::PeerHandler> {
+        standing::handler_for(self.standing_context.get()?, user_id)
+    }
+
+    /// Have each resident person whose device key reads stand under it, served by a handler of
+    /// their own (`standing::stands`): what a start does before its listener is bound and its
+    /// sweep starts. At start custody holds nothing in memory, so nobody with a sealed copy
+    /// stands until their unlock; a person with none here (a device that joined) stands from
+    /// now. The machine's key stands for nobody: this node holds people, and no node's standing.
+    async fn stand_residents(&self) {
+        for (user_id, _) in self.users.all() {
+            self.stands.stands(&user_id).await;
         }
-        self.runtime.start_peer_listener(port).await
+    }
+
+    /// Bind [`Self::stands`] to this daemon's context, held for the daemon's life.
+    fn bind_stands(&self) {
+        let ctx = Arc::new(self.agent_context());
+        self.stands.bind(&ctx);
+        let _ = self.standing_context.set(ctx);
     }
 }
 
@@ -2104,6 +2050,9 @@ impl DeviceDaemon {
 /// base directory (`UserStore::base_dir`). That `stores` opens no record store
 /// is its methods' discipline (kotton #256).
 ///
+/// - `person` — the one person this context serves, whose standing the handler is
+///   given to: every handle below reads that person's set, admission, chain and
+///   standing, and a request naming another is refused first.
 /// - `standing` — who the peer is to a person: the paired-node rows, the live
 ///   allowlist, and the identity chains a proof-admitted peer is replayed
 ///   against (`Chains`: the base directory's chains and the admission table,
@@ -2137,6 +2086,9 @@ impl DeviceDaemon {
 /// resident stores (kotton #256). In a daemon's build no field here reads the
 /// person's FROST share on a peer's request.
 pub(super) struct PeerContext {
+    /// The person whose standing this handler serves: a request that names another is
+    /// refused before anything of theirs is read ([`serve_peer_request`]).
+    person: UserId,
     standing: peer_reach::Standing,
     guests: peer_reach::GuestSessions,
     stores: file_host::PeerStoreHost,
@@ -2171,6 +2123,12 @@ async fn serve_peer_request(
 ) -> UserResponse {
     use kotton_crypto::did::DidKeyMethod;
     use kotton_wire::did::Did;
+    // A handler serves one person's standing: a request that names anyone else is refused
+    // here, before any row, chain or store of theirs is read, in the words a key with no row
+    // is answered. A request that names no one is refused below, by the parse that finds so.
+    if named(&request).is_ok_and(|named| named != peer.person) {
+        return UserResponse::Error { message: "peer not authorized for this user".to_string() };
+    }
     let peer_did = match from {
         Peer::Key(did) => did.as_str(),
         Peer::Claim { .. } => return serve_claim_request(peer, from, request).await,
@@ -2320,6 +2278,31 @@ async fn peer_ask(
     pk: Option<&[u8; 32]>,
     request: &PeerRequest,
 ) -> Result<PeerAsk, String> {
+    let user_id = named(request)?;
+    let gateway = match pk {
+        Some(pk) => kotton_peer::daemon::db::paired_posture_for_user(db, pk, user_id.as_str())
+            .await
+            .map_err(|e| format!("authorization check failed: {e}"))?
+            .flatten()
+            .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str()),
+        None => false,
+    };
+    if gateway {
+        return Ok(PeerAsk::Gateway(user_id));
+    }
+    if matches!(request, PeerRequest::BrowserFrame { .. }) {
+        return Err(format!(
+            "BrowserFrame over a peer connection is the verb of a gateway '{user_id}' pairs, \
+             and '{user_id}' does not pair this key as one"
+        ));
+    }
+    Ok(PeerAsk::Person(user_id))
+}
+
+/// The person a peer's request names, parsed once: everything below — a row, a chain, a
+/// database, a keychain label, a path — is reached with a `UserId`, never the wire's string
+/// (kotton #262). `Err` is the refusal to send back.
+fn named(request: &PeerRequest) -> Result<UserId, String> {
     let user_id = match request {
         PeerRequest::ReadFile { user_id, .. }
         | PeerRequest::WriteFile { user_id, .. }
@@ -2342,29 +2325,7 @@ async fn peer_ask(
                 .to_string())
         }
     };
-    // The one parse of the name the request carries: everything below — a
-    // row, a chain, a database, a keychain label, a path — is reached with a
-    // `UserId`, never the wire's string (kotton #262).
-    let user_id = UserId::parse(user_id)
-        .map_err(|e| format!("the request names {user_id:?}, which is not a user id: {e}"))?;
-    let gateway = match pk {
-        Some(pk) => kotton_peer::daemon::db::paired_posture_for_user(db, pk, user_id.as_str())
-            .await
-            .map_err(|e| format!("authorization check failed: {e}"))?
-            .flatten()
-            .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str()),
-        None => false,
-    };
-    if gateway {
-        return Ok(PeerAsk::Gateway(user_id));
-    }
-    if matches!(request, PeerRequest::BrowserFrame { .. }) {
-        return Err(format!(
-            "BrowserFrame over a peer connection is the verb of a gateway '{user_id}' pairs, \
-             and '{user_id}' does not pair this key as one"
-        ));
-    }
-    Ok(PeerAsk::Person(user_id))
+    UserId::parse(user_id).map_err(|e| format!("the request names {user_id:?}, which is not a user id: {e}"))
 }
 
 /// Whether the peer asking `NodeRelay` for `user_id` is one of that person's
@@ -2526,6 +2487,8 @@ async fn handle_peer_request(
     request: PeerRequest,
 ) -> UserResponse {
     let PeerContext {
+        // Refused before here where another person is named ([`serve_peer_request`]).
+        person: _,
         standing: standing_of,
         guests,
         stores,
@@ -4281,6 +4244,9 @@ mod peer_key_tests;
 
 #[cfg(test)]
 mod claim_request_tests;
+
+#[cfg(test)]
+mod standing_tests;
 
 #[cfg(test)]
 mod co_member_tests;

@@ -460,8 +460,8 @@ async fn hardware_is_not_used_until_the_user_opts_in() {
     )
     .expect("parse vault");
     assert_eq!(
-        vault["version"], 1,
-        "an un-bound vault must stay version 1 even on a machine with a TPM"
+        vault["version"], 3,
+        "an un-bound vault holding the person's device key is version 3, not bound, even on a machine with a TPM"
     );
     assert!(
         !dir.path().join("users").join(&user).join("device_binding.bin").exists(),

@@ -1448,3 +1448,76 @@ async fn a_test_daemons_token_never_reaches_the_machine_wide_cache() {
         "a client connected to a named endpoint must not write the shared cache"
     );
 }
+
+/// **Two people on one machine share no key a vault or a relay sees.** Avery and Sam are on
+/// one daemon; each pairs a second device of their own through the ceremony and enrols one
+/// vault. Each stands under a device key of their own, made at their create, which is neither
+/// the other's nor the machine's; each one's paired device is admitted under that person's
+/// standing alone; and the vault admits the two under two keys, neither of them the machine's.
+/// The machine's key and its fingerprint, in any form, name neither person anywhere a peer
+/// reads them: in the keys a peer pairs, or in the labels a relay would read for the
+/// machine's key and either paired device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
+    use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto, TEST_PASSPHRASE};
+    use crate::vault::{enrol_vault, spawn_device, spawn_vault};
+    use kotton_schemas::membership::Posture;
+    init_crypto();
+
+    let machine = spawn_device("the shared machine").await;
+    let (avery_second, sam_second) = (spawn_device("avery's laptop").await, spawn_device("sam's laptop").await);
+    let mut avery = connect_when_ready(&machine.ipc, "avery").await;
+    avery.create_user(AVERY, TEST_PASSPHRASE).await.expect("avery");
+    let mut sam = connect_when_ready(&machine.ipc, "sam").await;
+    sam.create_user(SAM, TEST_PASSPHRASE).await.expect("sam");
+    let (avery, _, _) = enroll_streamed_as(
+        avery,
+        connect_when_ready(&avery_second.ipc, "avery's laptop").await,
+        AVERY,
+        "desk",
+        "laptop",
+        Posture::Full,
+    )
+    .await;
+    let (sam, _, _) =
+        enroll_streamed_as(sam, connect_when_ready(&sam_second.ipc, "sam's laptop").await, SAM, "desk", "laptop", Posture::Full).await;
+    let vault = spawn_vault("the household's vault").await;
+    let _avery = enrol_vault(avery, &vault, AVERY, "vault").await;
+    let _sam = enrol_vault(sam, &vault, SAM, "vault").await;
+
+    let here = machine.daemon.runtime();
+    let stands = |runtime: &kotton_device::DeviceRuntime, person: &str| {
+        runtime.person_standing(person).unwrap_or_else(|| panic!("{person} stands")).public
+    };
+    let (averys, sams) = (stands(&here, AVERY), stands(&here, SAM));
+    let (averys_laptop, sams_laptop) = (stands(&avery_second.daemon.runtime(), AVERY), stands(&sam_second.daemon.runtime(), SAM));
+    let machines = here.machine_key_bytes();
+    assert_ne!(averys, sams, "two people on one machine stand under one key");
+    assert!(averys != machines && sams != machines, "a person stands under the machine's key");
+
+    let key = |bytes: [u8; 32]| kotton_crypto::ed25519::VerifyingKey::from_bytes(&bytes).unwrap();
+    let admits = |person: &str, device: [u8; 32]| here.set_for(person).expect("they stand").read().unwrap().contains(&key(device));
+    assert!(admits(AVERY, averys_laptop) && !admits(SAM, averys_laptop), "avery's laptop is admitted under another's standing");
+    assert!(admits(SAM, sams_laptop) && !admits(AVERY, sams_laptop), "sam's laptop is admitted under another's standing");
+
+    let at_the_vault = vault.vault.runtime().node_set();
+    let at_the_vault = at_the_vault.read().unwrap();
+    assert!(at_the_vault.contains(&key(averys)) && at_the_vault.contains(&key(sams)), "the vault admits each under their own key");
+    assert!(!at_the_vault.contains(&key(machines)), "the vault admits the machine's key");
+
+    // Where a relay would read a label made from the machine's key for either laptop, there
+    // is none: each person's labels are made under their own key.
+    let fingerprint = here.device_did().to_string();
+    let named = |bytes: &[u8]| {
+        let hex = hex::encode(bytes);
+        [averys, sams, averys_laptop, sams_laptop].iter().any(|k| k.as_slice() == bytes || hex::encode(k) == hex)
+    };
+    assert!(!named(&machines), "the machine's key names a person");
+    assert!(![averys, sams].iter().any(|k| hex::encode(k) == fingerprint), "the machine's fingerprint names a person");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for laptop in [averys_laptop, sams_laptop] {
+        for handle in kotton_peer::rendezvous::reservation_handles(here.machine_key(), &laptop, now) {
+            assert!(!named(&handle.signing_key.verifying_key().to_bytes()), "a label under the machine's key names a person");
+        }
+    }
+}

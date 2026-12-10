@@ -560,17 +560,19 @@ async fn file_written_on_one_device_syncs_to_a_joined_device() {
     wait_for_daemon(&ipc_n, "daemon N").await;
 
     let mut client_e = connect_when_ready(&ipc_e, "client_e").await;
-    let mut client_n = connect_when_ready(&ipc_n, "client_n").await;
+    let client_n = connect_when_ready(&ipc_n, "client_n").await;
 
     // E creates the identity; N joins it (Full → gets the CEK + a usable runtime).
     client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user E");
-    let (did_n_dev, pubkey_n_hex) = client_n.get_node_identity().await.expect("N node identity");
     // E keeps the person's things on a drive, enrolled before N joins so the
     // join introduces N to it: N receives E's writes by way of the drive.
     let (client_e, _drive) = crate::drive_sync::a_drive_for(client_e, "device-e", "alice").await;
 
     let (mut client_e, mut client_n, node_n) =
         enroll_streamed(client_e, client_n, "alice", "device-n", Posture::Full).await;
+    // N names itself by alice's device key, which N's join made: before the join
+    // N holds no person, and so no key to name.
+    let (did_n_dev, pubkey_n_hex) = client_n.get_node_identity().await.expect("N node identity");
 
     // `peer identity` on N and `peer list` on E name N by the same key
     // (`TASK-a-node-identity-is-two-keys-pretending-to-be-one`). Until

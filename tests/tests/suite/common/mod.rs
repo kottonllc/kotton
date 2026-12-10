@@ -667,12 +667,13 @@ impl TestEnv {
     ///
     /// ## Why this models a restart rather than faking one
     ///
-    /// Each step is the product's own mechanism, not a stub. `SealedCustody` holds
-    /// the operational roots in this process's memory and nowhere else (RFC-0053
-    /// step 4) — losing them on exit is the design, and the durable copy is the
-    /// vault sealed under the daily credential. `lock_identity` is that loss
-    /// without the exit. The reload then rebuilds the store with whatever CEK
-    /// resolves now, which is none, and residency installs it (RFC-0080 step 6).
+    /// It is the daemon's own close, not a stub: the close a lock on request makes
+    /// (`DeviceDaemon::lock_custody`). `SealedCustody` holds the person's keys in
+    /// this process's memory and nowhere else — losing them on exit is the design,
+    /// and the durable copy is the one sealed under the daily credential. The close
+    /// takes them from custody under the person's lock, the person leaves their
+    /// standing, their store is rebuilt with no key and installed, and every keyed
+    /// handle the daemon had open for them is forgotten.
     ///
     /// What it does **not** model is a real process restart, so it cannot catch
     /// anything that depends on the process itself going away. One test that does
@@ -707,30 +708,11 @@ impl TestEnv {
 /// (`TASK-a-locked-node-reports-no-co-signers-rather-than-that-it-is-locked`
 /// is the first caller that needed it outside a `TestEnv`.)
 pub async fn lock_as_a_restart_would(daemon: &DeviceDaemon, user_id: &str) {
-    let runtime = daemon.runtime();
     assert!(
-        runtime.custody().lock_identity(user_id),
-        "'{user_id}' held no operational roots in memory custody, so locking \
-         them models nothing — the state under test was never set up"
+        daemon.lock_custody(user_id).await,
+        "'{user_id}' held nothing in memory custody, so locking them models nothing \
+         — the state under test was never set up"
     );
-    let cold = kotton_device::users::DeviceUsers::reload_user_runtime(runtime.as_ref(), user_id)
-        .await
-        .expect("rebuild the resident user as a cold daemon would load it");
-    daemon.users().insert(user_id.to_string(), cold);
-
-    // **And the rest of a restart.** The two lines above are the object store's; the
-    // `agent.db` pool and the `records.db` store are cached separately, keyed and open,
-    // and a read that finds them there never asks whether a key still resolves. A
-    // process that had really restarted would hold none of them.
-    //
-    // Measured twice. 2026-09-17: without the `agent.db` half, `app_list` answered
-    // with both bundled apps *after* this helper ran, so a test asserting a locked
-    // machine cannot name its own shell passed while asserting nothing. 2026-09-25:
-    // without the `records.db` half, the inbox and the unread count answered the same
-    // way. Same shape as the two mistakes this doc already warns about, one cache
-    // further out each time — which is the argument for a test that restarts a real
-    // process (`TASK-the-suite-never-restarts-a-daemon`) rather than another warning.
-    daemon.evict_open_databases(user_id).await;
 }
 
 /// A threshold signature over `message` that `daemon` coordinates for `user_id` with
