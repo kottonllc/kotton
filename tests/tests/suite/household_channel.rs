@@ -1449,10 +1449,11 @@ async fn a_test_daemons_token_never_reaches_the_machine_wide_cache() {
     );
 }
 
-/// The values a file of the vault's holds, each apart: a JSON file's byte arrays and strings,
-/// a text file's tokens, or a binary file whole; and with each string, what it decodes to as hex,
-/// as a `did:key` or as a `did:kel`. A window of one value never runs into the next, so the form
-/// a file is written in (its field names, its punctuation) is no value.
+/// The values a file or column of the vault's holds, each apart: JSON's byte arrays and strings,
+/// text's tokens (text being UTF-8 with no control character but whitespace), or bytes whole;
+/// and with each string, what it decodes to as hex, as a `did:key` or as a `did:kel`. A window
+/// of one value never runs into the next, so the form a file is written in (its field names,
+/// its punctuation) is no value.
 fn values_of(bytes: &[u8]) -> Vec<Vec<u8>> {
     fn decoded(text: &str, out: &mut Vec<Vec<u8>>) {
         out.push(text.as_bytes().to_vec());
@@ -1478,7 +1479,7 @@ fn values_of(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) {
         walk(&json, &mut out);
-    } else if let Ok(text) = std::str::from_utf8(bytes) {
+    } else if let Some(text) = std::str::from_utf8(bytes).ok().filter(|t| t.chars().all(|c| !c.is_control() || c.is_whitespace())) {
         let token = |c: char| c.is_ascii_alphanumeric() || "+/=_:.-".contains(c);
         text.split(|c: char| !token(c)).filter(|t| !t.is_empty()).for_each(|t| decoded(t, &mut out));
     } else {
@@ -1496,8 +1497,8 @@ fn values_of(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// at, as the laptop works them out, and no stand is the other's. Of everything the relay
 /// recorded, no 32-byte value, as bytes or as hex, is in both people's part, but the relay's own
 /// key and the vault's, which the case names and excludes; nor of the vault's state, where each
-/// person's part is their tenant's tree, but those two and the root every identity with no
-/// recovery set commits to; and in the relay's record and in the vault's state read whole, every
+/// person's part is their tenant's tree, their rows of the vault's database and their entry of its
+/// list of tenants, but those two and the root every identity with no recovery set commits to; and in the relay's record and in the vault's state read whole, every
 /// file under its base, the machine's key and its fingerprint, in any form, are nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
@@ -1643,16 +1644,68 @@ async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
         }
     }
     // Each person's part of the vault's state is their tenant's tree, `users/<them>/`, read
-    // whole, by value: each byte array and string of a JSON file, each token of a text file, a
-    // binary file whole, and what a hex string, a `did:key` or a `did:kel` decodes to. No 32-byte
-    // value of one part is in the other, as bytes or as hex, but the vault's key, the relay's,
-    // and the root every identity with no recovery set commits to, a constant that names nobody.
-    // The files outside the tenants' trees hold both and are searched whole below.
+    // whole; their rows in every table of `system/agent.db` that names a tenant (`user_id`); and
+    // their entry of `system/users.json`. All by value: each byte array and string of a JSON
+    // file or column, each token of a text file or column, a binary file or column whole, and
+    // what a hex string, a `did:key` or a `did:kel` decodes to. No 32-byte value of one part is
+    // in the other, as bytes or as hex, but the vault's key, the relay's, and the root every
+    // identity with no recovery set commits to, a constant that names nobody. A table that names
+    // no tenant, and the vault's own files (`instance.lock`, `device/identity.json`,
+    // `system/device.db`), are searched whole below.
     let tenant = |user: &str| -> Vec<Vec<u8>> {
         crate::vault::holdings(&vault.base_path, user, None).values().flat_map(|bytes| values_of(bytes)).collect()
     };
-    let (averys_tree, sams_tree) = (tenant(AVERY), tenant(SAM));
-    assert!(!averys_tree.is_empty() && !sams_tree.is_empty(), "the premise: each tenant's tree holds something");
+    let (mut averys_at_vault, mut sams_at_vault) = (tenant(AVERY), tenant(SAM));
+    assert!(!averys_at_vault.is_empty() && !sams_at_vault.is_empty(), "the premise: each tenant's tree holds something");
+    let (mut averys_rows, mut sams_rows) = (0usize, 0usize);
+    {
+        use sqlx::Row as _;
+        let db = vault.base_path.join("system").join("agent.db");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db.display())).await.expect("the vault's database opens to read");
+        let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for table in tables {
+            let columns: Vec<String> = sqlx::query(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<String, _>(0))
+                .collect();
+            if !columns.iter().any(|c| c == "user_id") {
+                continue;
+            }
+            let read = columns.iter().map(|c| format!("CAST(\"{c}\" AS BLOB)")).collect::<Vec<_>>().join(", ");
+            for row in sqlx::query(&format!("SELECT user_id, {read} FROM \"{table}\"")).fetch_all(&pool).await.unwrap() {
+                let whose: String = row.get(0);
+                let (part, rows) = match whose.as_str() {
+                    w if w == AVERY => (&mut averys_at_vault, &mut averys_rows),
+                    w if w == SAM => (&mut sams_at_vault, &mut sams_rows),
+                    other => panic!("the vault keeps a row of {table} for {other}, who is neither person"),
+                };
+                *rows += 1;
+                for at in 1..=columns.len() {
+                    if let Some(value) = row.get::<Option<Vec<u8>>, _>(at) {
+                        part.extend(values_of(&value));
+                    }
+                }
+            }
+        }
+        pool.close().await;
+    }
+    assert!(averys_rows > 0 && sams_rows > 0, "the premise: the vault's database keeps rows of each tenant");
+    let people: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(vault.base_path.join("system").join("users.json")).unwrap()).unwrap();
+    for entry in people["users"].as_array().expect("the vault's users.json lists its tenants") {
+        let part = match entry["user_id"].as_str() {
+            Some(w) if w == AVERY => &mut averys_at_vault,
+            Some(w) if w == SAM => &mut sams_at_vault,
+            other => panic!("the vault's users.json lists {other:?}, who is neither person"),
+        };
+        part.extend(values_of(&serde_json::to_vec(entry).unwrap()));
+    }
     let empty_set = kotton_crypto::kel_verify::empty_recovery_root();
     let windows_of = |values: &[Vec<u8>]| -> std::collections::HashSet<[u8; 32]> {
         values
@@ -1662,13 +1715,13 @@ async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
             .filter(|w| *w != relay_key && *w != vaults && *w != empty_set)
             .collect()
     };
-    let shared: Vec<_> = windows_of(&averys_tree).intersection(&windows_of(&sams_tree)).map(hex::encode).collect();
-    assert!(shared.is_empty(), "a 32-byte value is in both tenants' trees at the vault: {shared:?}");
-    for (one, other) in [(&averys_tree, &sams_tree), (&sams_tree, &averys_tree)] {
+    let shared: Vec<_> = windows_of(&averys_at_vault).intersection(&windows_of(&sams_at_vault)).map(hex::encode).collect();
+    assert!(shared.is_empty(), "a 32-byte value is in both tenants' parts at the vault: {shared:?}");
+    for (one, other) in [(&averys_at_vault, &sams_at_vault), (&sams_at_vault, &averys_at_vault)] {
         let other = as_text(other);
         assert!(
             windows_of(one).iter().all(|w| other.iter().all(|text| !text.contains(&hex::encode(w)))),
-            "a 32-byte value of one tenant's is in the other's tree as hex"
+            "a 32-byte value of one tenant's is in the other's part as hex"
         );
     }
 
