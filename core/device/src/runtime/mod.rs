@@ -108,6 +108,10 @@ pub struct DeviceRuntime {
     /// no person's read waits on another's (`runtime::people`).
     pub(crate) standing_reads: StandingReads,
 
+    /// The ceremonies people opened here that hold a key of theirs, each ended when its person
+    /// leaves (`runtime::people`, `CeremonyEnd`).
+    pub(crate) ceremonies: people::Ceremonies,
+
     /// Where a test holds one person's read, once their lock is taken and before their key is
     /// read (`runtime::people`). Compiled for this crate's tests only.
     #[cfg(test)]
@@ -344,6 +348,7 @@ impl DeviceRuntime {
             local_door: Default::default(),
             introductions,
             standing_reads: RwLock::new(HashMap::new()),
+            ceremonies: Default::default(),
             #[cfg(test)]
             read_holds: Default::default(),
             device_routing: Arc::new(RwLock::new(HashMap::new())),

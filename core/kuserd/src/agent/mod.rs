@@ -2300,8 +2300,8 @@ async fn peer_ask(
 }
 
 /// The person a peer's request names, parsed once: everything below — a row, a chain, a
-/// database, a keychain label, a path — is reached with a `UserId`, never the wire's string
-/// (kotton #262). `Err` is the refusal to send back.
+/// database, a keychain label, a path — is reached with a `UserId`, never the wire's string.
+/// `Err` is the refusal to send back.
 fn named(request: &PeerRequest) -> Result<UserId, String> {
     let user_id = match request {
         PeerRequest::ReadFile { user_id, .. }

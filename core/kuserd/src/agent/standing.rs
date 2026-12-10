@@ -51,7 +51,8 @@ impl Stands {
 /// they did not stand, build their handler, seed their set and admission from their rows and
 /// chain alone, and only then serve it. Where they stood already under the key read, their
 /// standing is seeded again and keeps its handler. `false`, leaving them standing on nothing,
-/// where no key is read for them or the read or the registration fails.
+/// where no key is read for them, the read or the registration fails, or no handler can be
+/// built for them: such a standing is withdrawn (`DeviceRuntime::person_leaves`).
 pub(super) async fn stands(ctx: &Arc<AgentContext>, user_id: &str) -> bool {
     let runtime = &ctx.runtime;
     match runtime.person_registers(user_id) {
@@ -70,7 +71,13 @@ pub(super) async fn stands(ctx: &Arc<AgentContext>, user_id: &str) -> bool {
     }
     match handler_for(ctx, user_id) {
         Some(handler) => runtime.person_served(user_id, handler),
-        None => false,
+        None => {
+            // Registered and served nothing would hold their doors and reservations for no
+            // one: the standing is withdrawn, and they stand on nothing.
+            tracing::warn!(user_id, "no handler could be built for a person's standing; it is withdrawn");
+            runtime.person_leaves(user_id);
+            false
+        }
     }
 }
 
@@ -97,9 +104,10 @@ async fn seed(ctx: &AgentContext, user_id: &str) {
 ///
 /// What a peer's request is served with on its own standing: one handle per thing a peer verb
 /// does, and not the machine. No record store, no sync host, no sync engine, no
-/// `DeviceRuntime` among `PeerContext`'s field types (kotton #222, #242); two handles hold the
-/// keychain, and what keeps them to their labels is their methods (`PeerContext`'s doc, kotton
-/// #256). The guest lookup holds neither it nor the base directory (kotton #262).
+/// `DeviceRuntime` among `PeerContext`'s field types, as the decision that a peer is served
+/// with handles and not the machine settles; two handles hold the keychain, and what keeps them
+/// to their labels is their methods (`PeerContext`'s doc). The guest lookup holds neither it
+/// nor the base directory, as the decision that a guest lookup opens nothing settles.
 pub(super) fn handler_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option<PeerHandler> {
     let peer = peer_context_for(ctx, user_id)?;
     // A gateway's frames are dispatched as the browser behind it, under the session its
@@ -128,7 +136,7 @@ pub(super) fn peer_context_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option
         person,
         standing: peer_reach::Standing::new(Arc::clone(&ctx.db), set, chains.clone()),
         // A read-only view of the open map: a guest lookup reads a database the daemon
-        // already opened, holds nothing one opens from, and cannot write the map (kotton #262).
+        // already opened, holds nothing one opens from, and cannot write the map.
         guests: peer_reach::GuestSessions::new(
             crate::db::user_db::OpenAgentDbs::of(&ctx.user_dbs),
             Arc::clone(&ctx.revoked_sessions),

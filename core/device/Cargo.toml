@@ -9,7 +9,7 @@ description = "The machine's own authority — device identity and node configur
 [features]
 # `DeviceRuntime::test_hooks`: pauses a test sets to order two devices' verbs
 # (kotton #143). The integration suite turns it on; no daemon's build does.
-test-support = ["kotton-identity/test-support"]
+test-support = ["kotton-identity/test-support", "dep:zeroize"]
 
 [dependencies]
 anyhow = "1.0"
@@ -66,6 +66,9 @@ semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = "0.4"
+# `DeviceRuntime::holds_a_form_of_the_key_of`, a test-support predicate: the
+# key's secret forms it derives to compare are wiped when it returns.
+zeroize = { version = "1", optional = true }
 
 # Identity-drift warnings when the crypto library tag changes.
 tracing = { workspace = true }
@@ -77,6 +80,7 @@ kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 # `UserStore::history_writer`, for a case of the writer a joined store opens with.
 kotton-store = { path = "../store", features = ["test-support"] }
 tempfile = "3.8"
+zeroize = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # A relay written for a test: it completes the relay's channel under a key it is given, as
 # `kotton-relay` does, so a relay is proved by its channel. Both are already in the tree.

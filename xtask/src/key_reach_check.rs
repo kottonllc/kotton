@@ -91,7 +91,9 @@ pub const ROWS: &[Row] = &[
     // in `core/peer`, handed from one to the other in `core/device`, and kept by custody in
     // `core/secret`, which answers it through three calls of its own and names nothing else of
     // the row. Its label is made in `core/identity` alone, and spelled nowhere else. A dialer
-    // that holds a person's key in hand is built in the three alone.
+    // that holds a person's key in hand is built in the three alone, and so is the read that
+    // hands the key's label to a read its caller supplies (`read_device_key_under`, its
+    // `RootRead`), and the cases' own deletion of the key (`forget_device_key`).
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -107,6 +109,9 @@ pub const ROWS: &[Row] = &[
             "keep_device_key_root",
             "adopt_device_key_root",
             "for_person_with_key_in_hand",
+            "read_device_key_under",
+            "RootRead",
+            "forget_device_key",
         ],
         keepers: &[(
             "core/secret",
@@ -602,6 +607,9 @@ mod tests {
             "keep_device_key_root",
             "adopt_device_key_root",
             "for_person_with_key_in_hand",
+            "read_device_key_under",
+            "RootRead",
+            "forget_device_key",
         ] {
             let dir = tree();
             put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));

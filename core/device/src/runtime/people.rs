@@ -16,6 +16,12 @@
 //! same source, so a person is dialled for and stood under one key by one read. No device key is
 //! built from the machine's key.
 //!
+//! **No ceremony holds a person's keys past their unlock.** A ceremony a person opens here reads
+//! their device key and opens its end in one step under their lock
+//! ([`DeviceRuntime::key_for_a_ceremony`], [`DeviceRuntime::key_a_join_announces`]), and their
+//! leaving ([`DeviceRuntime::person_leaves`]) ends it: the ceremony is dropped with every key it
+//! held, and proves nothing after.
+//!
 //! **Two reads of one person's key are applied in the order they were made, and no person's read
 //! waits on another's.** `person_stands`, `person_registers`, `person_window_moved` and
 //! `person_leaves` each hold the person's own lock of the runtime's (`standing_reads`, one for each
@@ -25,7 +31,8 @@
 //! hold of the table's write lock ([`kotton_peer::reachability::Reachability::person_read_again`]).
 //! The map of locks is held only to find or make a person's entry, and is let go before that entry
 //! is taken. The locks cannot deadlock: a call holds one person's lock and takes no other's; what
-//! is done under it reads custody and changes the table, and never adopts, writes or seals a key;
+//! is done under it reads custody, changes the table and opens or ends the person's ceremonies
+//! (whose map is held for that alone), and never adopts, writes or seals a key;
 //! the host's call (`device_key_moved`), which takes it, arrives at the end of an adoption, made by
 //! a caller that does not hold it; and nothing that holds the table's lock takes it.
 
@@ -123,11 +130,31 @@ impl DeviceRuntime {
     }
 
     /// Let `user_id`'s standing go: their doors, reservations and introduced listeners end, and
-    /// their key leaves `core/peer`. `false` where they did not stand.
+    /// their key leaves `core/peer`. Every ceremony they opened here ends with it
+    /// ([`CeremonyEnd`]), and with it each key of theirs the ceremony held. `false` where they
+    /// did not stand.
     pub fn person_leaves(&self, user_id: &str) -> bool {
         let lock = self.reads_of(user_id);
         let _one_step = one_step(&lock);
+        self.ceremonies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(user_id);
         self.reachability.withdraw_person(user_id)
+    }
+
+    /// `user_id`'s device key as it reads now, for a ceremony they open here, with that
+    /// ceremony's end: read under their lock and opened in the same step, so a ceremony that
+    /// read their key is one their leaving ends ([`Self::person_leaves`]). `None` where no key
+    /// is read for them, and an error where the read fails.
+    pub(crate) fn key_for_a_ceremony(&self, user_id: &str) -> anyhow::Result<Option<(DeviceKey, CeremonyEnd)>> {
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
+        Ok(self.read_under_lock(user_id)?.map(|held| (held.key, self.ceremony_opened_by(user_id))))
+    }
+
+    /// The end of a ceremony `user_id` opens now, their lock held: it comes when they leave.
+    fn ceremony_opened_by(&self, user_id: &str) -> CeremonyEnd {
+        let mut open = self.ceremonies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ends = open.entry(user_id.to_string()).or_insert_with(|| tokio::sync::watch::channel(()).0);
+        CeremonyEnd(Some(ends.subscribe()))
     }
 
     /// Read `user_id`'s key again, now that the window custody holds it for has moved or what
@@ -276,20 +303,56 @@ impl DeviceRuntime {
     /// credential to seal another under; where none reads and they have a sealed copy here, a
     /// refusal that says to unlock first; where none reads and they have none, a key made for
     /// them, kept only where the join completes. For the node: its own key.
-    pub(crate) fn key_a_join_announces(&self, stands: &kotton_peer::relay_keys::StandsAs) -> Result<JoinKey, String> {
+    ///
+    /// A person's join is a ceremony they open here: its end comes when they leave
+    /// ([`Self::person_leaves`]), read and opened in one step under their lock as
+    /// [`Self::key_for_a_ceremony`] is. The node's join has an end that never comes.
+    pub(crate) fn key_a_join_announces(
+        &self,
+        stands: &kotton_peer::relay_keys::StandsAs,
+    ) -> Result<(JoinKey, CeremonyEnd), String> {
         let user_id = match stands {
-            kotton_peer::relay_keys::StandsAs::Node => return Ok(JoinKey::Node(self.machine_key.clone())),
+            kotton_peer::relay_keys::StandsAs::Node => return Ok((JoinKey::Node(self.machine_key.clone()), CeremonyEnd(None))),
             kotton_peer::relay_keys::StandsAs::Person(user_id) => user_id,
         };
-        match self.peoples_keys().read(user_id) {
-            Ok(Some(held)) => Ok(JoinKey::Held(held.key)),
-            Ok(None) if kotton_identity::provisioning::pin_is_set(&self.base_dir.join("users").join(user_id)) => Err(
-                "this device holds a sealed copy of your identity and no device key of yours it can read: \
-                 unlock first (`kotton id unlock`), then join again; nothing was dialled"
-                    .to_string(),
-            ),
-            Ok(None) => Ok(JoinKey::Made(kotton_identity::provisioning::make_device_key())),
-            Err(e) => Err(format!("your device key could not be read here ({e}); nothing was dialled")),
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
+        let key = match self.read_under_lock(user_id) {
+            Ok(Some(held)) => JoinKey::Held(held.key),
+            Ok(None) if kotton_identity::provisioning::pin_is_set(&self.base_dir.join("users").join(user_id)) => {
+                return Err(NO_KEY_TO_JOIN_UNDER.to_string())
+            }
+            Ok(None) => JoinKey::Made(kotton_identity::provisioning::make_device_key()),
+            Err(e) => return Err(format!("your device key could not be read here ({e}); nothing was dialled")),
+        };
+        Ok((key, self.ceremony_opened_by(user_id)))
+    }
+}
+
+/// A join's refusal where the person's identity is sealed on this device and no device key of
+/// theirs reads: what is missing is the device key, which a join cannot make for an identity
+/// sealed here, and an unlock reads; an identity open with none is given one by a recovery.
+pub(crate) const NO_KEY_TO_JOIN_UNDER: &str =
+    "this device holds no device key of yours it can read, and a join makes none for an identity sealed \
+     here: unlock first (`kotton id unlock`); an identity open here with none is given one by \
+     `kotton id recover`. Then join again; nothing was dialled";
+
+/// The ceremonies people opened on this device, by person ([`CeremonyEnd`]): the one sender
+/// whose receivers are their ends, dropped when the person leaves.
+pub(crate) type Ceremonies = std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<()>>>;
+
+/// The end of a ceremony a person opened here, which holds a key of theirs: it comes when they
+/// leave this device's doors ([`DeviceRuntime::person_leaves`]) at a close, a removal or the
+/// daemon's shutdown, so no ceremony holds their device key, identity key or data keys past
+/// their unlock. The end of the node's own join never comes.
+pub(crate) struct CeremonyEnd(Option<tokio::sync::watch::Receiver<()>>);
+
+impl CeremonyEnd {
+    /// Wait for the end: when the person who opened the ceremony has left, or never.
+    pub(crate) async fn comes(mut self) {
+        match &mut self.0 {
+            Some(ends) => while ends.changed().await.is_ok() {},
+            None => std::future::pending().await,
         }
     }
 }
@@ -413,6 +476,29 @@ impl DeviceRuntime {
     pub fn sign_as_device_of(&self, user_id: &str, bytes: &[u8]) -> Option<[u8; 64]> {
         use ed25519_dalek::Signer as _;
         Some(self.live_key_of(user_id)?.signing_key().sign(bytes).to_bytes())
+    }
+
+    /// Whether `bytes` hold `user_id`'s device key as it reads now in any of its forms: its
+    /// seed, its public key in its Ed25519 and Montgomery forms, or its Montgomery secret, each
+    /// as bytes or as hex. `false` where the key does not read. Compiled for cases alone, which
+    /// ask what left the device and hold no key of the person's.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holds_a_form_of_the_key_of(&self, user_id: &str, bytes: &[u8]) -> bool {
+        let Some(key) = self.live_key_of(user_id) else {
+            return false;
+        };
+        let signing = key.signing_key();
+        let public = kotton_crypto::ed25519::VerifyingKey::from_bytes(&signing.verifying_key().to_bytes())
+            .expect("an Ed25519 key's public half");
+        let forms = zeroize::Zeroizing::new([
+            signing.to_bytes(),
+            *public.as_bytes(),
+            kotton_crypto::x25519::ed25519_pub_to_x25519(&public).to_bytes(),
+            kotton_crypto::x25519::ed25519_priv_to_x25519(signing).to_bytes(),
+        ]);
+        let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        let holds_hex = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        forms.iter().any(|form| holds(form) || holds_hex(zeroize::Zeroizing::new(hex::encode(form)).as_bytes()))
     }
 }
 
@@ -817,7 +903,8 @@ mod tests {
     /// no device key here is made one, which is not the machine's, and it is kept by nothing
     /// until the join completes. A person whose key reads announces that key, and the device
     /// still holds that one key. A person with a sealed copy whose key does not read is
-    /// refused, told to unlock first and that nothing was dialled.
+    /// refused, told that no device key of theirs reads, to unlock first, and that nothing was
+    /// dialled.
     #[tokio::test]
     async fn what_a_join_announces() {
         use kotton_peer::relay_keys::StandsAs;
@@ -825,18 +912,18 @@ mod tests {
         let rt = runtime(&temp).await;
         let public = |key: &JoinKey| key.signing_key().verifying_key().to_bytes();
 
-        let node = rt.key_a_join_announces(&StandsAs::Node).unwrap();
+        let (node, _) = rt.key_a_join_announces(&StandsAs::Node).unwrap();
         assert!(matches!(node, JoinKey::Node(_)), "a vault's join announces the node's key");
         assert_eq!(public(&node), rt.machine_key_bytes());
 
-        let made = rt.key_a_join_announces(&StandsAs::Person("carol".into())).unwrap();
+        let (made, _) = rt.key_a_join_announces(&StandsAs::Person("carol".into())).unwrap();
         assert!(matches!(made, JoinKey::Made(_)), "a person with no key here is made one");
         assert_ne!(public(&made), rt.machine_key_bytes(), "a person's join announced the machine's key");
         assert!(rt.peoples_keys().read("carol").unwrap().is_none(), "a key made for a join was kept before it completed");
 
         assert!(rt.person_stands_under_a_new_key("alice", None, answering("alice's")).await.unwrap());
         let alices = rt.reachability.person_standing("alice").unwrap().public;
-        let held = rt.key_a_join_announces(&StandsAs::Person("alice".into())).unwrap();
+        let (held, _) = rt.key_a_join_announces(&StandsAs::Person("alice".into())).unwrap();
         assert!(matches!(held, JoinKey::Held(_)), "a person whose key reads announces it");
         assert_eq!(public(&held), alices);
         assert!(held.to_keep().is_none(), "a key that reads is kept again");
@@ -845,6 +932,7 @@ mod tests {
         rt.create_user("bob", PASSPHRASE).await.unwrap();
         assert!(rt.custody().lock_identity("bob"));
         let refused = rt.key_a_join_announces(&StandsAs::Person("bob".into())).err().expect("a locked person's join is refused");
+        assert!(refused.starts_with("this device holds no device key of yours it can read"), "{refused}");
         assert!(refused.contains("unlock first") && refused.contains("nothing was dialled"), "{refused}");
     }
 

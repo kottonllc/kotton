@@ -433,3 +433,28 @@ async fn a_person_whose_key_does_not_read_reads_and_does_not_pin() {
         "pin: {pin:?}"
     );
 }
+
+/// **A standing no handler can be built for is withdrawn.** A person whose key reads here and
+/// whose name the daemon's peer verbs do not read as a person's is registered under their key,
+/// and no handler can be built for them: the stand answers `false`, and they stand on nothing,
+/// in no door and holding no reservation, rather than registered and served nothing.
+#[tokio::test]
+async fn a_standing_no_handler_is_built_for_is_withdrawn() {
+    let temp = a_base();
+    let secrets: Arc<dyn SecretsStore> =
+        Arc::new(KeepsEverything(kotton_secret::MemorySecrets::default(), |label| label.ends_with(":Zed")));
+    let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), RuntimeConfig::default(), secrets.clone())
+        .await
+        .unwrap();
+    runtime.create_user("Zed", PASSPHRASE).await.unwrap();
+    assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "Zed").unwrap(), "the premise: no sealed copy");
+    drop(runtime);
+    let daemon = booted(temp.path(), secrets).await;
+    let shared = Arc::new(daemon.agent_context());
+    assert!(crate::device_users::UserId::parse("Zed").is_err(), "the premise: no handler can be built for Zed");
+    assert!(shared.runtime.device_public_key("Zed").is_some(), "the premise: Zed's key reads here");
+
+    assert!(!standing::stands(&shared, "Zed").await, "a standing with no handler was answered as standing");
+    assert_eq!(shared.runtime.standing_state("Zed"), StandingState::NotStanding, "Zed is left registered and unserved");
+    assert!(!shared.runtime.reachability().people().iter().any(|p| p == "Zed"), "Zed is in the table");
+}
