@@ -52,6 +52,14 @@ pub mod models;
 #[cfg(test)]
 mod record_tests;
 
+/// What a verb that needs the person's device key on this device answers where none of theirs
+/// reads here: a pin, a keep-whole, the device's name to a peer. Such a verb writes, signs or
+/// names under that key, so it is refused; a read is answered with this device named by
+/// nothing.
+pub const NO_DEVICE_KEY: &str = "this device holds no device key of yours it can read, so it is named among your \
+     devices by nothing: unlock first (`kotton id unlock`); an identity with none here is given one by \
+     `kotton id recover`";
+
 use std::time::SystemTime;
 use crate::registry::{ComponentVersions, UserRecord};
 use self::commands::{history_writer, resolve_user_keys, create_user_store, load_user_store};

@@ -534,10 +534,7 @@ type Names = Arc<Vec<([u8; 32], String)>>;
 /// key here. None where that key does not read: a sentence then names each holder as the
 /// vault said it.
 async fn device_names(runtime: &DeviceRuntime, store: &UserStore, user_id: &str) -> Names {
-    match runtime.device_public_key(user_id) {
-        Some(me) => Arc::new(pins::devices(store, &me).await),
-        None => Arc::new(Vec::new()),
-    }
+    Arc::new(pins::devices(store, runtime.device_public_key(user_id).as_ref()).await)
 }
 
 /// The device whose key `did` names, under this device's name for it: `this
@@ -788,17 +785,12 @@ fn describe(drive: &Drive, sizes: &HashMap<([u8; 32], String), u64>, pins: &pins
     }
 }
 
-/// Why a verb that names this device among a person's devices is refused: no device key of
-/// theirs reads here, so there is no name of this device's to read or write a claim under.
-pub(crate) const NO_DEVICE_KEY: &str = "this device holds no device key of yours it can read, so it is named \
-     among your devices by nothing: unlock first (`kotton id unlock`); an identity with none here is given one \
-     by `kotton id recover`";
-
 /// What a drive's descriptors need of the whole-keeper claims, read once per
-/// verb.
+/// verb: with no row for this device where no device key of the person's reads here
+/// ([`pins::Read::now`]).
 async fn pins_now(runtime: &DeviceRuntime, records: &SqliteRecordStore, store: &UserStore, db: &SqlitePool, user_id: &str) -> io::Result<pins::Read> {
-    let me = runtime.device_public_key(user_id).ok_or_else(|| io::Error::other(NO_DEVICE_KEY))?;
-    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, &me).await
+    let me = runtime.device_public_key(user_id);
+    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, me.as_ref()).await
 }
 
 /// The name of the lock a drive is held under on this device while a verb

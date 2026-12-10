@@ -112,10 +112,15 @@ impl RunningDevice {
 }
 
 pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
+    spawn_device_at(label, kotton_device::config::db::RelayChoice::None).await
+}
+
+/// [`spawn_device`], told `relay` as its relay: a device that stands where a case reads it.
+pub(crate) async fn spawn_device_at(label: &str, relay: kotton_device::config::db::RelayChoice) -> RunningDevice {
     let base = tempfile::tempdir().expect("device base");
     let ipc = unique_ipc();
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-    // No relay, stated to this daemon. A bare device here has never wanted one,
+    // Its relay, stated to this daemon: none for a bare device, which has never wanted one,
     // and reading `KOTTON_RELAY_URL` for it meant picking up whatever another
     // test had set process-wide in the same window
     // (`TASK-a-process-global-relay-url-is-shared-by-tests-that-run-in-parallel`).
@@ -123,7 +128,7 @@ pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
         base.path().to_owned(),
         ipc.clone(),
         Arc::clone(&secrets),
-        kotton_device::config::db::RelayChoice::None,
+        relay,
     )
     .await
     .expect("device daemon");

@@ -646,12 +646,6 @@ impl SessionUser {
 /// The gate hands every such verb its user ([`Entry::Session`]) or refuses it,
 /// so `None` here is a verb asking for a user the gate did not hand it: an error
 /// for the door to frame, never a fallback to another user.
-/// What a verb that names this device among a person's devices answers where no device key of
-/// theirs reads here: it is named by nothing, so nothing is read or written under its name.
-const NO_DEVICE_KEY: &str = "this device holds no device key of yours it can read, so it is named among your \
-     devices by nothing: unlock first (`kotton id unlock`); an identity with none here is given one by \
-     `kotton id recover`";
-
 fn handed(session_user: &Option<SessionUser>) -> io::Result<&SessionUser> {
     session_user
         .as_ref()
@@ -1556,7 +1550,7 @@ async fn answer_request(
                     device_did: kotton_crypto::DidKeyMethod::from_public_key(&key).to_string(),
                     signing_pubkey_hex: hex::encode(key.as_bytes()),
                 }),
-                None => Ok(UserResponse::Error { message: NO_DEVICE_KEY.to_string() }),
+                None => Ok(UserResponse::Error { message: kotton_device::users::NO_DEVICE_KEY.to_string() }),
             }
         }
         // A device's sync rules, each for one of its person's drives
@@ -1622,7 +1616,7 @@ async fn answer_request(
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
             let Some(me) = runtime.device_public_key(&user_id) else {
-                return Ok(UserResponse::Error { message: NO_DEVICE_KEY.to_string() });
+                return Ok(UserResponse::Error { message: kotton_device::users::NO_DEVICE_KEY.to_string() });
             };
             match kotton_device::users::pins::set(&runtime.schema_registry, &records, &store, db, &user_id, &me, &scope, value).await? {
                 Ok(pins) => {
@@ -1640,10 +1634,10 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let Some(me) = runtime.device_public_key(&user_id) else {
-                return Ok(UserResponse::Error { message: NO_DEVICE_KEY.to_string() });
-            };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &me).await?;
+            // A read: answered where no device key of theirs reads here, with this device named
+            // by nothing; only what writes or signs under the key is refused.
+            let me = runtime.device_public_key(&user_id);
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
             Ok(UserResponse::Pins { pins: read.readout(db, &user_id).await? })
         }
         UserRequest::Status { user_id } => {
@@ -1651,10 +1645,10 @@ async fn answer_request(
                 Ok(both) => both,
                 Err(message) => return Ok(UserResponse::Error { message }),
             };
-            let Some(me) = runtime.device_public_key(&user_id) else {
-                return Ok(UserResponse::Error { message: NO_DEVICE_KEY.to_string() });
-            };
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, &me).await?;
+            // A read: answered where no device key of theirs reads here, with this device named
+            // by nothing; only what writes or signs under the key is refused.
+            let me = runtime.device_public_key(&user_id);
+            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
             let mut status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
             // How many outbox entries this device could not read, counted as
             // the outbox is listed now; not said when it cannot be listed, and

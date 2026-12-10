@@ -9,7 +9,7 @@ description = "The machine's own authority — device identity and node configur
 [features]
 # `DeviceRuntime::test_hooks`: pauses a test sets to order two devices' verbs
 # (kotton #143). The integration suite turns it on; no daemon's build does.
-test-support = []
+test-support = ["kotton-identity/test-support"]
 
 [dependencies]
 anyhow = "1.0"
@@ -74,6 +74,8 @@ tracing = { workspace = true }
 workspace-hack = { path = "../../tools/workspace-hack" }
 # `DidKeyMethod::spelled_otherwise`, for a row stored under another spelling of its key's DID.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
+# `UserStore::history_writer`, for a case of the writer a joined store opens with.
+kotton-store = { path = "../store", features = ["test-support"] }
 tempfile = "3.8"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # A relay written for a test: it completes the relay's channel under a key it is given, as

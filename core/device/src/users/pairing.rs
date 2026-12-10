@@ -2701,6 +2701,50 @@ mod handed_drive_tests {
         );
     }
 
+    /// **A joined store opens with its history writer.** The store a join installs for its
+    /// person is built after the device key made for the join is kept, so it writes history
+    /// under that key's `did:key`.
+    #[tokio::test]
+    async fn a_joined_store_opens_with_its_history_writer() {
+        #[derive(Default)]
+        struct Installed(std::sync::Mutex<Vec<Arc<UserStore>>>);
+        impl crate::users::residency::Residency for Installed {
+            fn insert(&self, _: String, store: Arc<UserStore>) {
+                self.0.lock().unwrap().push(store);
+            }
+            fn get(&self, _: &str) -> Option<Arc<UserStore>> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let runtime = crate::runtime::DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let made = kotton_identity::provisioning::make_device_key();
+        let installed = Installed::default();
+        let answer = super::finalize_joined_node(
+            &runtime,
+            &installed,
+            &db,
+            &Default::default(),
+            "alice",
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            Some(&made),
+            a_join_carrying_keys(&a_node("issuer", 1)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(answer, UserResponse::PairingComplete { .. }), "the join: {answer:?}");
+        let made_did = kotton_crypto::DidKeyMethod::from_public_key(&made.verifying_key().unwrap()).to_string();
+        let last = installed.0.lock().unwrap().last().cloned().expect("the join installed a store");
+        assert_eq!(last.history_writer(), Some(made_did.as_str()), "the joined store writes no history under its key");
+    }
+
     /// **A handed drive is written under its key's derivation**, with the
     /// address and relay it was handed with.
     #[tokio::test]

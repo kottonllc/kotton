@@ -226,6 +226,14 @@ impl DeviceRuntime {
         self.reachability.serve_standing(&self.machine_key.verifying_key().to_bytes(), handler);
     }
 
+    /// Let go of `user_id`'s device key here and of nothing else, leaving their unlock as it is
+    /// and their standing as the table holds it ([`kotton_identity::provisioning::forget_device_key`]).
+    /// For cases.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_device_key_of(&self, user_id: &str) -> anyhow::Result<()> {
+        kotton_identity::provisioning::forget_device_key(self, user_id)
+    }
+
     /// Whether the node's own standing has been given a handler ([`Self::stand_node`]).
     pub fn node_is_served(&self) -> bool {
         self.reachability.is_served(&self.machine_key.verifying_key().to_bytes())
@@ -438,6 +446,19 @@ impl kotton_peer::DeviceKeys for PeoplesKeys {
             }
         }
     }
+}
+
+/// What `platform`, the store under `rt`'s custody, holds of `user_id`'s device key: read
+/// through `core/identity`'s one read, with every label it reads answered by `platform`
+/// alone and none by custody, which answers nothing for a device key's label. For cases.
+#[cfg(test)]
+pub(crate) fn on_the_platform(rt: &DeviceRuntime, platform: &kotton_secret::MemorySecrets, user_id: &str) -> Option<[u8; 32]> {
+    use kotton_sys::SecretsStore as _;
+    kotton_identity::provisioning::read_device_key_under(rt.base_dir(), user_id, &|label, _| {
+        Ok(platform.get_secret(label).map_err(|e| anyhow::anyhow!("{e}"))?.map(|value| (value, None)))
+    })
+    .unwrap()
+    .map(|held| held.key.public_bytes())
 }
 
 #[cfg(test)]
@@ -833,8 +854,14 @@ mod tests {
     #[tokio::test]
     async fn a_creates_sealed_copy_holds_a_device_key_of_the_persons_own() {
         let temp = tempfile::tempdir().unwrap();
-        let rt = runtime(&temp).await;
+        let platform = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        kotton_identity::provisioning::store_device_key(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        assert!(on_the_platform(&rt, &platform, "bob").is_some(), "the premise: the read past custody finds a key kept there");
         rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(on_the_platform(&rt, &platform, "alice").is_none(), "the platform's store holds a device key of hers");
         let roots = kotton_identity::provisioning::open_vault_under(&rt, "alice", PASSPHRASE).expect("the first sealed copy opens");
         let device_key = roots.device_key.expect("the sealed copy holds a device key");
         let public = kotton_device_key::DeviceKey::from_bytes(&device_key).public_bytes();
@@ -843,12 +870,8 @@ mod tests {
         }
         assert_ne!(public, rt.machine_key_bytes(), "the device key is the machine's key");
         assert_eq!(rt.device_public_key("alice").map(|key| *key.as_bytes()), Some(public), "the key that reads is the sealed one");
-        let on_the_platform = kotton_identity::provisioning::read_device_key_under(rt.base_dir(), "alice", &|label, _| {
-            Ok(rt.secrets().get_secret(label).map_err(|e| anyhow::anyhow!("{e}"))?.map(|value| (value, None)))
-        })
-        .unwrap();
-        assert!(on_the_platform.is_none(), "the platform's store holds a device key of hers");
     }
+
 
     /// **Two people on one device write history under two writers.** Each writer is the
     /// `did:key` of that person's device key here; neither is the machine's fingerprint; and a

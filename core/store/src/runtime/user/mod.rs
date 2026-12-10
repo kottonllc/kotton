@@ -230,6 +230,12 @@ impl UserStore {
         Ok((name, finished))
     }
 
+    /// The `did:key` this store writes its history under, where it writes any. For cases.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_writer(&self) -> Option<&str> {
+        self.ctx.log_identity().map(|log| log.writer_did.as_str())
+    }
+
     /// This user's DID.
     pub fn did(&self) -> &str {
         self.ctx.did()

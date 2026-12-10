@@ -685,6 +685,45 @@ mod tests {
         (rt, phrase)
     }
 
+    /// **A recovery that ends before its rotation keeps no key.** Words that prove nothing are
+    /// refused after the recovery made the key its dials prove and before its rotation: the
+    /// key that reads for the person is the one they held before.
+    #[tokio::test]
+    async fn a_recovery_that_ends_before_its_rotation_keeps_no_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, _phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let before = rt.device_public_key("alice").expect("the premise: her key from the create");
+        let pool = agent_db().await;
+        assert!(proved(&rt, &pool, NOT_THEIRS).await.is_err(), "words that prove nothing recovered");
+        assert_eq!(rt.device_public_key("alice"), Some(before), "a recovery that ended before its rotation kept its key");
+    }
+
+    /// **A recovery where the person stood leaves one standing**, under the key it made, and
+    /// **a recovered person's platform store holds no device key**: the key is in their
+    /// sealed copy and in memory custody alone.
+    #[tokio::test]
+    async fn a_recovery_where_the_person_stood_leaves_one_standing_and_no_key_on_the_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
+        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        rt.reachability.holds_people();
+        assert!(rt.person_registers("alice").unwrap(), "the premise: she stands");
+        let before = rt.person_standing("alice").unwrap().public;
+        let pool = agent_db().await;
+
+        proved(&rt, &pool, &phrase).await.unwrap();
+        assert!(rt.person_registers("alice").unwrap(), "she stands after the recovery");
+
+        let after = rt.device_public_key("alice").expect("the recovery's key reads");
+        assert_ne!(*after.as_bytes(), before, "the premise: the recovery made another key");
+        assert_eq!(rt.reachability.standing_keys(), vec![*after.as_bytes()], "one standing is left, under the key the recovery made");
+        assert_eq!(crate::runtime::people::on_the_platform(&rt, &platform, "alice"), None, "the platform's store holds her device key");
+    }
+
     async fn agent_db() -> Arc<SqlitePool> {
         let pool = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         crate::db::MIGRATOR.run(pool.as_ref()).await.unwrap();

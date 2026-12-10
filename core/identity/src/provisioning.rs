@@ -452,6 +452,14 @@ fn device_key_label(user_id: &str) -> String {
     format!("kotton:device_key:{user_id}")
 }
 
+/// Let go of `user_id`'s device key on this device, in memory custody and in the platform's
+/// store, and of nothing else custody holds of them: a person whose unlock stays open and
+/// whose key no longer reads, as an adoption that leaves none held leaves them. For cases.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
+    Ok(rt.secrets().delete_secret(&device_key_label(user_id))?)
+}
+
 /// A new device key for a person, from the system's randomness. Nothing else of
 /// the person's is used to make it, so it is none of their other roots.
 pub fn make_device_key() -> DeviceKey {

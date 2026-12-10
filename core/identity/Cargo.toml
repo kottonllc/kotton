@@ -5,6 +5,11 @@ edition = "2021"
 license.workspace = true
 publish = false
 
+[features]
+# `forget_device_key`: a person whose unlock is open and whose device key no longer reads,
+# for cases. No daemon's build turns it on.
+test-support = []
+
 [dependencies]
 kotton-common = { path = "../common" }
 kotton-crypto = { path = "../crypto" }

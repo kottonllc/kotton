@@ -101,12 +101,30 @@ async fn seed(ctx: &AgentContext, user_id: &str) {
 /// keychain, and what keeps them to their labels is their methods (`PeerContext`'s doc, kotton
 /// #256). The guest lookup holds neither it nor the base directory (kotton #262).
 pub(super) fn handler_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option<PeerHandler> {
+    let peer = peer_context_for(ctx, user_id)?;
+    // A gateway's frames are dispatched as the browser behind it, under the session its
+    // admission minted: the person's own verbs, with the whole agent's reach. Held for that
+    // path alone, which only a key the named person pairs as their gateway enters.
+    let gateway = Arc::clone(ctx);
+    Some(PeerDoor::<PeerRequest, UserResponse>::serving(
+        move |from, request| {
+            let peer = Arc::clone(&peer);
+            let gateway = Arc::clone(&gateway);
+            async move { serve_peer_request(&peer, &gateway, &from, request).await }
+        },
+        |e| UserResponse::Error { message: format!("invalid peer request: {e}") },
+    ))
+}
+
+/// The [`PeerContext`] [`handler_for`] serves `user_id`'s standing with: their set, admission,
+/// chain and standing, and no other person's. `None` where they do not stand.
+pub(super) fn peer_context_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option<Arc<PeerContext>> {
     let runtime = &ctx.runtime;
     let person = UserId::parse(user_id).ok()?;
     let set = runtime.set_for(user_id)?;
     let introducer = runtime.introducer_for(user_id)?;
     let chains = kotton_device::users::admission::Chains::of(runtime, Some(user_id));
-    let peer = Arc::new(PeerContext {
+    Some(Arc::new(PeerContext {
         person,
         standing: peer_reach::Standing::new(Arc::clone(&ctx.db), set, chains.clone()),
         // A read-only view of the open map: a guest lookup reads a database the daemon
@@ -135,17 +153,5 @@ pub(super) fn handler_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option<Peer
         ),
         // Reassembly buffers for chunked sealed writes, shared for the handler's lifetime.
         sealed_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-    });
-    // A gateway's frames are dispatched as the browser behind it, under the session its
-    // admission minted: the person's own verbs, with the whole agent's reach. Held for that
-    // path alone, which only a key the named person pairs as their gateway enters.
-    let gateway = Arc::clone(ctx);
-    Some(PeerDoor::<PeerRequest, UserResponse>::serving(
-        move |from, request| {
-            let peer = Arc::clone(&peer);
-            let gateway = Arc::clone(&gateway);
-            async move { serve_peer_request(&peer, &gateway, &from, request).await }
-        },
-        |e| UserResponse::Error { message: format!("invalid peer request: {e}") },
-    ))
+    }))
 }

@@ -1450,21 +1450,27 @@ async fn a_test_daemons_token_never_reaches_the_machine_wide_cache() {
 }
 
 /// **Two people on one machine share no key a vault or a relay sees.** Avery and Sam are on
-/// one daemon; each pairs a second device of their own through the ceremony and enrols one
-/// vault. Each stands under a device key of their own, made at their create, which is neither
-/// the other's nor the machine's; each one's paired device is admitted under that person's
-/// standing alone; and the vault admits the two under two keys, neither of them the machine's.
-/// The machine's key and its fingerprint, in any form, name neither person anywhere a peer
-/// reads them: in the keys a peer pairs, or in the labels a relay would read for the
-/// machine's key and either paired device.
+/// one daemon, which stands at one tapping relay; each pairs a second device of their own through
+/// the ceremony and enrols one vault. Each stands under a device key of their own, made at their
+/// create, which is neither the other's nor the machine's; each one's paired device is admitted
+/// under that person's standing alone; and the vault admits the two under two keys, neither of
+/// them the machine's. At the relay, each person stands at the doors their own laptop dials them
+/// at, as the laptop works them out, and no stand is the other's. Of everything the relay
+/// recorded, no 32-byte value, as bytes or as hex, is in both people's part, but the relay's own
+/// key and the vault's, which the case names and excludes; and in the relay's record and in the
+/// vault's state read whole, every file under its base, the machine's key and its fingerprint,
+/// in any form, are nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
+    use crate::common::tapping_relay::{tapping_holder, Held};
     use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto, TEST_PASSPHRASE};
-    use crate::vault::{enrol_vault, spawn_device, spawn_vault};
+    use crate::vault::{enrol_vault, spawn_device, spawn_device_at, spawn_vault};
     use kotton_schemas::membership::Posture;
     init_crypto();
 
-    let machine = spawn_device("the shared machine").await;
+    let (relay_at, relay_key, record) = tapping_holder().await;
+    let machine =
+        spawn_device_at("the shared machine", kotton_device::config::db::RelayChoice::Line(relay_at, relay_key)).await;
     let (avery_second, sam_second) = (spawn_device("avery's laptop").await, spawn_device("sam's laptop").await);
     let mut avery = connect_when_ready(&machine.ipc, "avery").await;
     avery.create_user(AVERY, TEST_PASSPHRASE).await.expect("avery");
@@ -1500,24 +1506,110 @@ async fn two_people_on_one_machine_share_no_key_a_vault_or_a_relay_sees() {
     assert!(admits(AVERY, averys_laptop) && !admits(SAM, averys_laptop), "avery's laptop is admitted under another's standing");
     assert!(admits(SAM, sams_laptop) && !admits(AVERY, sams_laptop), "sam's laptop is admitted under another's standing");
 
-    let at_the_vault = vault.vault.runtime().node_set();
-    let at_the_vault = at_the_vault.read().unwrap();
-    assert!(at_the_vault.contains(&key(averys)) && at_the_vault.contains(&key(sams)), "the vault admits each under their own key");
-    assert!(!at_the_vault.contains(&key(machines)), "the vault admits the machine's key");
+    {
+        let at_the_vault = vault.vault.runtime().node_set();
+        let at_the_vault = at_the_vault.read().unwrap();
+        assert!(at_the_vault.contains(&key(averys)) && at_the_vault.contains(&key(sams)), "the vault admits each under their own key");
+        assert!(!at_the_vault.contains(&key(machines)), "the vault admits the machine's key");
+    }
+    let vaults = vault.vault.runtime().machine_key_bytes();
 
-    // Where a relay would read a label made from the machine's key for either laptop, there
-    // is none: each person's labels are made under their own key.
-    let fingerprint = here.device_did().to_string();
-    let named = |bytes: &[u8]| {
-        let hex = hex::encode(bytes);
-        [averys, sams, averys_laptop, sams_laptop].iter().any(|k| k.as_slice() == bytes || hex::encode(k) == hex)
-    };
-    assert!(!named(&machines), "the machine's key names a person");
-    assert!(![averys, sams].iter().any(|k| hex::encode(k) == fingerprint), "the machine's fingerprint names a person");
+    // The doors each laptop dials its person at, as the laptop works them out; and what the relay
+    // recorded of each stand at one of them. A stand is the person's whose laptop dials its door.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    for laptop in [averys_laptop, sams_laptop] {
-        for handle in kotton_peer::rendezvous::reservation_handles(here.machine_key(), &laptop, now) {
-            assert!(!named(&handle.signing_key.verifying_key().to_bytes()), "a label under the machine's key names a person");
+    let averys_doors = avery_second.daemon.runtime().reachability().person_dials(AVERY, &averys, now);
+    let sams_doors = sam_second.daemon.runtime().reachability().person_dials(SAM, &sams, now);
+    assert!(!averys_doors.is_empty() && !sams_doors.is_empty(), "a laptop dials its person at no door");
+    let stood_at = |held: &Held| kotton_wire::relay::Stand::decode(&held.opened).ok().map(|stand| stand.label);
+    let parts = || {
+        let all: Vec<Held> = record.lock().unwrap().iter().map(|h| h.lock().unwrap().clone()).collect();
+        let of = |doors: &[[u8; 32]]| -> Vec<Held> {
+            all.iter().filter(|h| stood_at(h).is_some_and(|label| doors.contains(&label))).cloned().collect()
+        };
+        (of(&averys_doors), of(&sams_doors), all)
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (averys_part, sams_part, all) = loop {
+        let (a, s, all) = parts();
+        if (!a.is_empty() && !s.is_empty()) || tokio::time::Instant::now() > deadline {
+            break (a, s, all);
         }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(!averys_part.is_empty(), "the relay recorded no stand at a door avery's laptop dials her at");
+    assert!(!sams_part.is_empty(), "the relay recorded no stand at a door sam's laptop dials him at");
+    for (whose, part, others) in [("avery's", &averys_part, &sams_doors), ("sam's", &sams_part, &averys_doors)] {
+        assert!(part.iter().all(|h| !stood_at(h).is_some_and(|l| others.contains(&l))), "{whose} stand is at the other's door");
+    }
+
+    // No 32-byte value of one person's part is in the other's, as bytes or as hex: of what the
+    // relay read, and of each value in the stands it opened (the label, the signature and the
+    // tag, each apart, so no window joins the end of one to the form's fixed bytes after it). The
+    // relay's own key and the vault's are excluded. Each piece apart, so no window spans two.
+    let bytes_of = |part: &[Held]| -> Vec<Vec<u8>> {
+        part.iter()
+            .flat_map(|h| {
+                let mut pieces = vec![h.read.clone()];
+                if let Ok(stand) = kotton_wire::relay::Stand::decode(&h.opened) {
+                    pieces.extend([stand.label.to_vec(), stand.signature.to_vec()]);
+                    pieces.extend(stand.tag.map(|tag| tag.to_vec()));
+                }
+                pieces
+            })
+            .collect()
+    };
+    let (averys_bytes, sams_bytes) = (bytes_of(&averys_part), bytes_of(&sams_part));
+    let windows = |pieces: &[Vec<u8>]| -> std::collections::HashSet<[u8; 32]> {
+        pieces
+            .iter()
+            .flat_map(|bytes| bytes.windows(32))
+            .map(|w| <[u8; 32]>::try_from(w).unwrap())
+            .filter(|w| *w != relay_key && *w != vaults)
+            .collect()
+    };
+    let shared: Vec<_> = windows(&averys_bytes).intersection(&windows(&sams_bytes)).map(hex::encode).collect();
+    assert!(shared.is_empty(), "a 32-byte value is in both people's part of the relay's record: {shared:?}");
+    let as_text = |pieces: &[Vec<u8>]| pieces.iter().map(|p| String::from_utf8_lossy(p).to_lowercase()).collect::<Vec<_>>();
+    for (one, other) in [(&averys_bytes, &sams_bytes), (&sams_bytes, &averys_bytes)] {
+        let other = as_text(other);
+        assert!(
+            windows(one).iter().all(|w| other.iter().all(|text| !text.contains(&hex::encode(w)))),
+            "a 32-byte value of one person's is in the other's as hex"
+        );
+    }
+
+    // The machine's key and its fingerprint, in any form, in neither the relay's record nor the
+    // vault's state read whole.
+    let machine_did = kotton_crypto::DidKeyMethod::from_public_key(&key(machines)).to_string();
+    let montgomery = kotton_crypto::x25519::ed25519_pub_to_x25519(&key(machines)).to_bytes();
+    let forms: Vec<(&str, Vec<u8>)> = vec![
+        ("the machine's key", machines.to_vec()),
+        ("the machine's key, as hex", hex::encode(machines).into_bytes()),
+        ("the machine's key, Montgomery form", montgomery.to_vec()),
+        ("the machine's key, as a did:key", machine_did.clone().into_bytes()),
+        ("the machine's fingerprint", here.device_did().as_bytes().to_vec()),
+    ];
+    let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    let relayed: Vec<Vec<u8>> = all.iter().flat_map(|h| [h.read.clone(), h.opened.clone()]).collect();
+    let mut vaults_state = Vec::new();
+    let mut dirs = vec![vault.base_path.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                vaults_state.extend(bytes);
+            }
+        }
+    }
+    let averys_did = kotton_crypto::DidKeyMethod::from_public_key(&key(averys)).to_string();
+    assert!(
+        holds(&vaults_state, &averys) || holds(&vaults_state, hex::encode(averys).as_bytes()) || holds(&vaults_state, averys_did.as_bytes()),
+        "the vault's state read whole holds no form of avery's key, so a search of it shows nothing"
+    );
+    for (what, form) in &forms {
+        assert!(!relayed.iter().any(|piece| holds(piece, form)), "the relay's record holds {what}");
+        assert!(!holds(&vaults_state, form), "the vault's state holds {what}");
     }
 }

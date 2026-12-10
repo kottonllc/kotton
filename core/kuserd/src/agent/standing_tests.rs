@@ -57,6 +57,17 @@ async fn booted(base: &Path, secrets: Arc<dyn SecretsStore>) -> DeviceDaemon {
         .expect("the daemon boots")
 }
 
+/// The daemon's base, which holds its door. On Unix a directory under `/tmp` the case owns,
+/// so the socket's path fits whatever the system's temporary directory is; on Windows the
+/// door is a named pipe, and no socket joins the base.
+fn a_base() -> tempfile::TempDir {
+    #[cfg(unix)]
+    let base = tempfile::tempdir_in("/tmp");
+    #[cfg(windows)]
+    let base = tempfile::TempDir::new();
+    base.expect("the case's base is made")
+}
+
 fn memory() -> Arc<dyn SecretsStore> {
     Arc::new(kotton_secret::MemorySecrets::default())
 }
@@ -116,7 +127,7 @@ fn standing_id(ctx: &AgentContext, user_id: &str) -> Option<u64> {
 /// that joined keeps a person, stands from the start with no end.
 #[tokio::test]
 async fn nobody_with_a_sealed_copy_stands_at_start() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = alice_and_a_joined_bob_started(temp.path(), |_| true).await;
     let ctx = daemon.agent_context();
     assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "alice stands at start");
@@ -149,7 +160,7 @@ async fn alice_and_a_joined_bob_started(base: &Path, keeps: fn(&str) -> bool) ->
 #[tokio::test]
 async fn an_unlock_at_either_door_arms_and_stands() {
     for door in ["UnlockWithPin", "the lock screen"] {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = a_base();
         let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
         let ctx = daemon.agent_context();
         assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "at {door}: the premise");
@@ -178,7 +189,7 @@ async fn an_unlock_at_either_door_arms_and_stands() {
 /// that seals under a credential arms her window from its own length.
 #[tokio::test]
 async fn a_policy_given_no_credential_narrows_and_never_widens() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
     let ctx = daemon.agent_context();
     let conn = unlocked(&ctx, "alice").await;
@@ -213,20 +224,23 @@ async fn a_policy_given_no_credential_narrows_and_never_widens() {
 /// sealed copy here changes nothing of their standing.
 #[tokio::test]
 async fn a_lock_on_request_ends_the_standing() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = alice_and_a_joined_bob_started(temp.path(), |label| label.ends_with(":bob")).await;
     let ctx = daemon.agent_context();
     let conn = unlocked(&ctx, "alice").await;
     let held = ctx.runtime.person_standing("alice").expect("alice stands");
     let reach = Arc::clone(ctx.runtime.reachability());
+    let door = (reach.doors())();
 
     unlocked(&ctx, "alice").await;
     assert!(reach.handler_for(&held.public, Some(held.id)).is_some(), "a second unlock let a connection admitted before go");
+    assert!(Arc::ptr_eq(&door, &(reach.doors())()), "a second unlock built the kept door again");
 
     let locked = send(&ctx, &conn, UserRequest::LockCustody { user_id: "alice".into() }).await;
     assert!(matches!(locked, UserResponse::CustodyLocked), "the lock: {locked:?}");
     assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "she stands after the lock");
     assert!(reach.handler_for(&held.public, Some(held.id)).is_none(), "a connection held from before the lock is served");
+    assert!(!Arc::ptr_eq(&door, &(reach.doors())()), "the kept door after the lock is the one that answered under her key");
 
     // Bob with no sealed copy here stands with no end, and a lock asks nothing of it.
     assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NoEnd, "the premise");
@@ -243,7 +257,7 @@ async fn a_lock_on_request_ends_the_standing() {
 /// read, her standing's time passes with the listener running, and its timer lets her go.
 #[tokio::test]
 async fn the_clock_ends_the_standing_at_the_close() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
     let ctx = daemon.agent_context();
     unlocked(&ctx, "alice").await;
@@ -255,7 +269,7 @@ async fn the_clock_ends_the_standing_at_the_close() {
     assert_eq!(closed, vec!["alice".to_string()], "the pass closed her");
     assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "she stands when the pass returns");
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = Arc::new(created_then_booted(temp.path(), memory(), &["alice"]).await);
     let ctx = daemon.agent_context();
     daemon.start_peer_listener_background(0).await.expect("the listener binds");
@@ -274,7 +288,7 @@ async fn the_clock_ends_the_standing_at_the_close() {
 /// that device's key, and once she stands it does.
 #[tokio::test]
 async fn a_standing_is_first_in_a_door_with_its_rows() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
     let ctx = daemon.agent_context();
     let paired = ed25519_dalek::SigningKey::from_bytes(&[41; 32]);
@@ -302,7 +316,7 @@ async fn a_standing_is_first_in_a_door_with_its_rows() {
 /// the removal returns; after a shutdown the table holds no person.
 #[tokio::test]
 async fn a_removal_and_a_shutdown_let_go_first() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = created_then_booted(temp.path(), memory(), &["alice", "bob"]).await;
     let ctx = daemon.agent_context();
     let conn = unlocked(&ctx, "alice").await;
@@ -331,10 +345,11 @@ async fn a_removal_and_a_shutdown_let_go_first() {
 
 /// **Status says who is answered.** The daemon's unlock state carries the standing in each
 /// state a person reaches here: locked and not answered; open and answered until the window's
-/// end; kept with no sealed copy and answered with no end.
+/// end; open and not answered, read from the table and not from custody; kept with no sealed
+/// copy and answered with no end.
 #[tokio::test]
 async fn status_says_who_is_answered() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = a_base();
     let daemon = alice_and_a_joined_bob_started(temp.path(), |label| label.ends_with(":bob")).await;
     let ctx = daemon.agent_context();
     let state = |user: &'static str| {
@@ -350,5 +365,71 @@ async fn status_says_who_is_answered() {
     assert_eq!(state("alice").await, Some(StandingState::NotStanding), "locked");
     unlocked(&ctx, "alice").await;
     assert_eq!(state("alice").await, Some(StandingState::Until { until: open_until(&ctx, "alice") }), "open");
+    // She leaves the table while custody holds her open: what is answered is the table's.
+    ctx.runtime.person_leaves("alice");
+    assert!(ctx.runtime.custody().open_until("alice").is_some(), "the premise: custody holds her open");
+    assert_eq!(state("alice").await, Some(StandingState::NotStanding), "open, and not answered");
     assert_eq!(state("bob").await, Some(StandingState::NoEnd), "no sealed copy");
+}
+
+/// **A handler serves one person.** Alice and Bob each pair one device's key; a request to
+/// Alice's standing that names Bob is refused in the words a key with no row is answered,
+/// before any row of Bob's is read, though his own standing answers it.
+#[tokio::test]
+async fn a_handler_refuses_a_request_that_names_another_person() {
+    let temp = a_base();
+    let daemon = created_then_booted(temp.path(), memory(), &["alice", "bob"]).await;
+    let ctx = daemon.agent_context();
+    unlocked(&ctx, "alice").await;
+    unlocked(&ctx, "bob").await;
+    let device = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+    let device = VerifyingKey::from_bytes(&device.verifying_key().to_bytes()).unwrap();
+    for person in ["alice", "bob"] {
+        daemon.insert_paired_node(person, device, "127.0.0.1:9".parse().unwrap()).await.unwrap();
+    }
+    let from = kotton_peer::door::Peer::Key(kotton_crypto::did::DidKeyMethod::from_public_key(&device).to_string());
+    let naming_bob = || PeerRequest::ListFiles { user_id: "bob".into(), prefix: String::new() };
+    let shared = Arc::new(daemon.agent_context());
+    let alices = standing::peer_context_for(&shared, "alice").expect("alice stands");
+    let bobs = standing::peer_context_for(&shared, "bob").expect("bob stands");
+    let no_row = "peer not authorized for this user";
+    let at_bobs = serve_peer_request(&bobs, &ctx, &from, naming_bob()).await;
+    assert!(!matches!(&at_bobs, UserResponse::Error { message } if message == no_row), "the premise, bob's own standing: {at_bobs:?}");
+    let at_alices = serve_peer_request(&alices, &ctx, &from, naming_bob()).await;
+    assert!(
+        matches!(&at_alices, UserResponse::Error { message } if message == no_row),
+        "alice's standing answered a request naming bob: {at_alices:?}"
+    );
+}
+
+/// **A person whose key does not read reads, and does not pin.** Alice's unlock is open and
+/// her device key no longer reads here: `pin list`, `status` and `drive list` answer, with this
+/// device named by nothing, and `pin` is refused, since it writes under her key.
+#[tokio::test]
+async fn a_person_whose_key_does_not_read_reads_and_does_not_pin() {
+    use kotton_wire::ipc::{PinScope, PinValue};
+    let temp = a_base();
+    let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
+    let ctx = daemon.agent_context();
+    let conn = unlocked(&ctx, "alice").await;
+    ctx.runtime.forget_device_key_of("alice").unwrap();
+    assert!(ctx.runtime.device_public_key("alice").is_none(), "the premise: her key does not read");
+    assert!(ctx.runtime.custody().open_until("alice").is_some(), "the premise: her unlock is open");
+
+    let pins = send(&ctx, &conn, UserRequest::PinList { user_id: "alice".into() }).await;
+    assert!(matches!(pins, UserResponse::Pins { .. }), "pin list: {pins:?}");
+    let status = send(&ctx, &conn, UserRequest::Status { user_id: "alice".into() }).await;
+    assert!(matches!(status, UserResponse::Status { .. }), "status: {status:?}");
+    let drives = send(&ctx, &conn, UserRequest::DriveList { user_id: "alice".into() }).await;
+    assert!(matches!(drives, UserResponse::Drives { .. }), "drive list: {drives:?}");
+    let pin = send(
+        &ctx,
+        &conn,
+        UserRequest::PinSet { user_id: "alice".into(), scope: PinScope::Default, value: Some(PinValue::OnDemand) },
+    )
+    .await;
+    assert!(
+        matches!(&pin, UserResponse::Error { message } if message == kotton_device::users::NO_DEVICE_KEY),
+        "pin: {pin:?}"
+    );
 }

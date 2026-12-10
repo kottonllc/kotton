@@ -972,6 +972,26 @@ impl Reachability {
         })
     }
 
+    /// The doors `person`'s standing here dials `peer` at for the hour of `now` and the hour
+    /// before it, as a relay reads them: the labels `peer` stands under for this pair. Public
+    /// labels alone; the standing's key is not answered. Compiled for cases alone, which read
+    /// what a person's device dials against what a relay recorded.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn person_dials(&self, person: &str, peer: &[u8; 32], now: u64) -> Vec<[u8; 32]> {
+        let table = self.standings.read();
+        let Some(standing) = table.standings.iter().find(|s| s.holds.person() == Some(person)) else {
+            return Vec::new();
+        };
+        let epoch = kotton_crypto::epoch_at(now);
+        [Some(epoch), epoch.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|e| kotton_crypto::lookup_handle(standing.holds.signing(), peer, e).ok())
+            .filter_map(|did| kotton_crypto::DidKeyMethod::to_public_key(&did).ok())
+            .map(|key| *key.as_bytes())
+            .collect()
+    }
+
     /// The live set of the node's standing under `key`. Cloning shares: the doors and the
     /// reservations of that standing admit from it, and announce to it. `None` for a person's
     /// standing, whose set is asked for by its person ([`set_of_person`](Self::set_of_person)).
