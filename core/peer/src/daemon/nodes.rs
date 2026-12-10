@@ -1084,26 +1084,6 @@ pub fn load_signing_key(
     Ok(SigningKey::from_bytes(&key_bytes))
 }
 
-/// Load this **device's** operational signing key from the keychain.
-///
-/// Device-level (not per-user): the same key `DeviceRuntime` resolves at startup
-/// and the operational peer listener presents. Using it as the enrollment
-/// bootstrap identity makes the pubkey recorded in `paired_nodes` match what the
-/// peer's operational listener presents — so an enrolled node is dialable
-/// operationally. Persisted at daemon startup, so it is expected to be
-/// present.
-pub fn load_device_operational_key(secrets: &dyn SecretsStore) -> io::Result<SigningKey> {
-    let hex_key = secrets
-        .get_secret(&kdf_labels::device_operational_key())
-        .map_err(|e| io::Error::other(format!("keychain read failed: {e}")))?
-        .ok_or_else(|| io::Error::other("device operational key not found"))?;
-    let key_bytes: [u8; 32] = hex::decode(&hex_key)
-        .map_err(|e| io::Error::other(format!("invalid operational key hex: {e}")))?
-        .try_into()
-        .map_err(|_| io::Error::other("operational key must be 32 bytes"))?;
-    Ok(SigningKey::from_bytes(&key_bytes))
-}
-
 /// Load the raw `seed32` bytes from the OS keychain for `user_id`.
 ///
 /// Returns `None` if the secret is absent (blind relay or locked session).
