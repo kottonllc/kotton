@@ -52,6 +52,11 @@ use tokio::sync::Mutex;
 /// lock outlive any single writer. See [`DeviceRuntime::lock_mount`].
 pub type MountLocks = Arc<RwLock<HashMap<(String, String), Arc<Mutex<()>>>>>;
 
+/// One lock per person, keyed by their `user_id`, held across a read of their device key and
+/// the change of the table it makes (`runtime::people`). Shaped as [`MountLocks`]: an entry is
+/// made at a person's first read and kept, and a stale entry is an idle mutex.
+pub(crate) type StandingReads = RwLock<HashMap<String, Arc<std::sync::Mutex<()>>>>;
+
 pub struct DeviceRuntime {
     pub(crate) base_dir: PathBuf,
     pub(crate) config: RuntimeConfig,
@@ -98,9 +103,15 @@ pub struct DeviceRuntime {
     /// session one of the person's devices asked for, none otherwise.
     pub(crate) introductions: Arc<network::introduction::Introductions>,
 
-    /// Held across a read of a person's device key and the change of the table it makes, so
-    /// two reads are applied in the order they were made (`runtime::people`).
-    pub(crate) standing_reads: std::sync::Mutex<()>,
+    /// One lock for each person, held across a read of their device key and the change of the
+    /// table it makes, so two reads of one person are applied in the order they were made and
+    /// no person's read waits on another's (`runtime::people`).
+    pub(crate) standing_reads: StandingReads,
+
+    /// Where a test holds one person's read, once their lock is taken and before their key is
+    /// read (`runtime::people`). Compiled for this crate's tests only.
+    #[cfg(test)]
+    pub(crate) read_holds: people::ReadHolds,
 
     // Multi-user support
     pub(crate) device_routing: Arc<RwLock<HashMap<String, String>>>, // device_fingerprint → user_id
@@ -302,8 +313,7 @@ impl DeviceRuntime {
 
         // Load (or create + persist) the device's operational signing key. This
         // is the stable, device-level identity that authenticates operational
-        // peer connections — stable across restarts, unlike a per-process
-        // ephemeral key.
+        // peer connections, kept across restarts.
         let machine_key = load_or_create_machine_key(secrets.as_ref())?;
 
         // Seed reachability from the boot config before `config` is moved. A
@@ -332,7 +342,9 @@ impl DeviceRuntime {
             reachability,
             local_door: Default::default(),
             introductions,
-            standing_reads: std::sync::Mutex::new(()),
+            standing_reads: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            read_holds: Default::default(),
             device_routing: Arc::new(RwLock::new(HashMap::new())),
             mount_locks: Arc::new(RwLock::new(HashMap::new())),
             schema_registry: Arc::new(RwLock::new(SchemaRegistry::new())),
@@ -466,7 +478,7 @@ impl DeviceRuntime {
     // readers would have to live in this crate. Naming them here is what lets those readers sit
     // outside it — and it narrows what they can reach: a caller asks for the
     // mount locks, not for the machine.
-    /// The device's operational Ed25519 signing key.
+    /// The machine's operational Ed25519 signing key.
     pub fn machine_key(&self) -> &ed25519_dalek::SigningKey {
         &self.machine_key
     }
@@ -573,7 +585,7 @@ impl DeviceRuntime {
         self.shelves.as_ref()
     }
 
-    /// Bytes of the device's ephemeral Ed25519 verifying key.
+    /// Bytes of the machine's Ed25519 verifying key.
     ///
     /// This is the public key the remote peer must store in `PairedNode.public_key`
     /// so that it admits this device at the handshake.

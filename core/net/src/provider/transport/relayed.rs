@@ -754,6 +754,22 @@ where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Vec<u8>>,
     {
+        self.serve_one_request_or_end(|req| {
+            let answering = handler(req);
+            async move { Some(answering.await) }
+        })
+        .await
+    }
+
+    /// [`serve_one_request`](Self::serve_one_request), where `handler` may answer nothing: then
+    /// nothing is written, the link ends as one whose request ended before its answer does
+    /// ([`is_broken`](Self::is_broken); its stream is let go), and `Ok(false)` is returned, as
+    /// where the peer closed. A request read is always handed to `handler` whole first.
+    pub async fn serve_one_request_or_end<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+    {
         let mut carried = self.inner.lock().await;
         if carried.stream.is_none() {
             return Ok(false);
@@ -761,7 +777,11 @@ where
         let Some(req) = carried.read_message().await? else {
             return Ok(false);
         };
-        let resp = handler(req).await;
+        let Some(resp) = handler(req).await else {
+            self.broken.store(true, Ordering::SeqCst);
+            carried.stream = None;
+            return Ok(false);
+        };
         carried.send_parts(parts_of(&resp)?).await?;
         Ok(true)
     }
@@ -1399,6 +1419,41 @@ mod tests {
         let resp = conn.request(&long).await.unwrap();
         assert_eq!(&resp[..5], b"echo:");
         assert_eq!(&resp[5..], &long[..]);
+        server.await.unwrap();
+    }
+
+    /// **A handler that answers nothing writes nothing and ends the link**, on a relayed
+    /// channel: a request answered is served as by `serve_one_request`; the next, read whole
+    /// and handed to a handler that answers nothing, has nothing written for it, the door's side
+    /// answers `Ok(false)` with its link ended, and the dialer reads no answer.
+    #[tokio::test]
+    async fn a_handler_that_answers_nothing_writes_nothing_and_ends_the_link() {
+        let (door_io, dial_io) = tokio::io::duplex(64 * 1024);
+        let (door, conn) = joined(door_io, dial_io).await;
+        let server = tokio::spawn(async move {
+            let answered = door
+                .serve_one_request_or_end(|req| async move { Some([b"answer to ".as_slice(), &req].concat()) })
+                .await
+                .expect("served");
+            assert!(answered, "a handler that answers is served as by serve_one_request");
+            assert!(!door.is_broken(), "the link stands after an answer");
+            let handed = Arc::new(std::sync::Mutex::new(None));
+            let seen = Arc::clone(&handed);
+            let ended = door
+                .serve_one_request_or_end(|req| async move {
+                    *seen.lock().unwrap() = Some(req);
+                    None
+                })
+                .await
+                .expect("ended, not failed");
+            assert!(!ended, "a handler that answers nothing ends the link");
+            assert!(door.is_broken(), "the link is ended");
+            assert_eq!(handed.lock().unwrap().as_deref(), Some(b"second".as_slice()), "the request was read whole");
+            assert!(!door.serve_one_request_or_end(|_| async { Some(Vec::new()) }).await.unwrap(), "nothing more is read");
+        });
+        assert_eq!(conn.request(b"first").await.unwrap(), b"answer to first");
+        let second = conn.request(b"second").await;
+        assert!(second.is_err(), "the dialer read an answer where nothing was to be written: {second:?}");
         server.await.unwrap();
     }
 

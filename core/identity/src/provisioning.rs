@@ -1098,7 +1098,10 @@ pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
 /// removed) and one line is logged at `warn`. The person's key then reads as
 /// not held ([`read_device_key`] answers `None`), a rewrite without it is
 /// refused by the rule [`write_sealed`] holds, and the next unlock adopts it
-/// again.
+/// again. Where memory holds the key and the platform's store refused the
+/// delete of its own copy, the key is read from memory alone
+/// ([`read_device_key`]) and one line is logged at `warn`, naming the person
+/// and no key, as [`adopt_roots_into_memory`] says of the other roots.
 ///
 /// **Its host is told when it is done**, whichever way it ended: held, not
 /// held, or nothing to adopt ([`ProvisioningHost::device_key_moved`]). A host
@@ -1121,18 +1124,34 @@ fn adopt_device_key(rt: &dyn ProvisioningHost, user_id: &str, roots: &Operationa
         // says only which step failed.
         Err(_) => "the store refused its write",
         Ok(()) => {
-            // A refused adoption is caught by the read back below, which
-            // finds memory not holding the copy's value.
-            if let Ok(true) = rt.adopt_device_key_root(&label) {
-                tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage");
-            }
+            // An adoption that took nothing into memory is caught by the read back below,
+            // which finds memory not holding the copy's value. One that took it and was
+            // refused the platform's delete is said once memory is read to hold it.
+            let refused_delete = match rt.adopt_device_key_root(&label) {
+                Ok(true) => {
+                    tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage");
+                    false
+                }
+                Ok(false) => false,
+                Err(_) => true,
+            };
             let held = rt
                 .read_device_key_root(&label, ReadsFrom::Memory)
                 .ok()
                 .flatten()
                 .map(|(text, _)| zeroize::Zeroizing::new(text));
             match held {
-                Some(text) if text.as_str() == hex_key.as_str() => return,
+                Some(text) if text.as_str() == hex_key.as_str() => {
+                    if refused_delete {
+                        // The store's error text can name the label or a path, so the line
+                        // names the person and neither.
+                        tracing::warn!(
+                            user_id = %user_id,
+                            "the platform's store would not let go of its copy of a device key adopted into memory custody; the key is read from memory alone"
+                        );
+                    }
+                    return;
+                }
                 Some(_) => "memory read back a value other than the copy's",
                 None => "memory does not hold it",
             }
@@ -2086,6 +2105,76 @@ mod device_key_tests {
         read_device_key(host, USER)
             .unwrap()
             .map(|held| (held.key.signing_key().to_bytes(), held.ends))
+    }
+
+    /// One event said: its level and its fields, by name.
+    type Line = (tracing::Level, HashMap<String, String>);
+
+    /// Every event said while it is the subscriber.
+    #[derive(Clone, Default)]
+    struct Said(Arc<std::sync::Mutex<Vec<Line>>>);
+
+    impl tracing::Subscriber for Said {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(HashMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.insert(field.name().to_string(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(HashMap::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// **An adoption says where the platform's store would not let go.** The platform's store
+    /// refuses every delete; a credential is set, which seals the person's device key and adopts
+    /// it into memory custody. The key is held in memory, the read answers it from memory, and
+    /// one line is said at `warn` for that adoption, naming the person and neither the key nor
+    /// the label it is kept under.
+    #[tokio::test]
+    async fn an_adoption_says_where_the_platforms_store_would_not_let_go() {
+        const LINE: &str = "the platform's store would not let go of its copy of a device key adopted into memory custody; the key is read from memory alone";
+        let (_tmp, host) = host();
+        host.platform.refuse_deletes.store(true, Ordering::SeqCst);
+        let said = Said::default();
+        let key = {
+            let _guard = tracing::subscriber::set_default(said.clone());
+            sealed_with_a_device_key(&host).await
+        };
+        assert!(host.platform.get_secret(&label()).unwrap().is_some(), "precondition: the platform kept its copy");
+        assert_eq!(in_memory(&host), Some(hex::encode(key)), "the key is held in memory");
+        let until = host.custody.open_until(USER).expect("the unlock is open");
+        assert_eq!(read_bytes(&host), Some((key, Ends::Until(until))), "read from memory");
+
+        let lines: Vec<_> = said
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fields)| fields.get("message").is_some_and(|m| m == LINE))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 1, "the refusal was said once for the adoption: {lines:?}");
+        let (level, fields) = &lines[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert_eq!(fields.get("user_id").map(String::as_str), Some(USER), "the line names the person");
+        for value in fields.values() {
+            assert!(!value.contains(&hex::encode(key)), "the line names the key: {value}");
+            assert!(!value.contains(&label()), "the line names the label: {value}");
+            assert!(!value.contains("refused the delete"), "the line carries the store's error: {value}");
+        }
     }
 
     /// Of `make_device_key` only: a recovery's device key is its identity key.

@@ -362,6 +362,17 @@ impl QuicChannel {
     {
         self.inner.serve_one_request(handler).await
     }
+
+    /// [`serve_one_request`](Self::serve_one_request), where `handler` may answer nothing: then
+    /// nothing is written and the connection is ended, as one whose link ended is
+    /// ([`RelayedConnection::serve_one_request_or_end`]), and `Ok(false)` is returned.
+    pub async fn serve_one_request_or_end<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+    {
+        self.inner.serve_one_request_or_end(handler).await
+    }
 }
 
 /// Open a QUIC connection to `addr` under TLS that carries no identity, and its one stream,
@@ -638,4 +649,48 @@ async fn admit(incoming: quinn::Incoming, door: Arc<Door>, place: Place) -> Opti
     let stream = QuicStream::new(conn.clone(), send, recv);
     let inner = RelayedConnection::accept_by(stream, &door, place, first_by, admitted_by).await.ok()?;
     Some(QuicChannel { conn, inner })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::HeldKeys;
+    use ed25519_dalek::SigningKey;
+    use kotton_crypto::ed25519::VerifyingKey;
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+
+    /// **A handler that answers nothing writes nothing and ends the connection**, on a QUIC
+    /// channel: a request answered is served as by `serve_one_request`; the next is handed to a
+    /// handler that answers nothing, nothing is written for it, the listener's side answers
+    /// `Ok(false)` and its connection is closed, and the dialer reads no answer.
+    #[tokio::test]
+    async fn a_handler_that_answers_nothing_writes_nothing_and_ends_the_connection() {
+        let (door_key, dialer) = (SigningKey::from_bytes(&[90; 32]), SigningKey::from_bytes(&[91; 32]));
+        let set = HashSet::from([VerifyingKey::from_bytes(&dialer.verifying_key().to_bytes()).unwrap()]);
+        let door = Door::one(&door_key, Arc::new(HeldKeys::only(Arc::new(RwLock::new(set)))));
+        let listener = QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), fixed(door)).unwrap();
+        let (responder, offer) = (door_key.verifying_key().to_bytes(), CircuitOffer::default());
+        let (dialled, accepted) = tokio::join!(
+            dial(listener.local_addr(), &dialer, &responder, &offer, None, Duration::from_secs(5)),
+            listener.accept(),
+        );
+        let (conn, door) = (dialled.map_err(DialEnded::into_error).expect("admitted"), accepted.expect("accepted"));
+        let server = tokio::spawn(async move {
+            let answered = door
+                .serve_one_request_or_end(|req| async move { Some([b"answer to ".as_slice(), &req].concat()) })
+                .await
+                .expect("served");
+            assert!(answered, "a handler that answers is served as by serve_one_request");
+            assert!(!door.is_closed(), "the connection stands after an answer");
+            let ended = door.serve_one_request_or_end(|_| async { None }).await.expect("ended, not failed");
+            assert!(!ended, "a handler that answers nothing ends the connection");
+            assert!(door.is_closed(), "the connection is closed");
+        });
+        assert_eq!(conn.request(b"first").await.unwrap(), b"answer to first");
+        let second = conn.request(b"second").await;
+        assert!(second.is_err(), "the dialer read an answer where nothing was to be written: {second:?}");
+        server.await.unwrap();
+        listener.close();
+    }
 }

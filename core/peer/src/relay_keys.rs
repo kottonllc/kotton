@@ -937,7 +937,7 @@ impl RelayKeyring {
     /// hand: the key `node` handed one of those dials with its answer
     /// ([`Self::learn_proven_on_a_dial_in_hand`]), and nothing `node` told
     /// `operator`'s dials for people.
-    pub fn handed_on_a_dial_in_hand(&self, operator: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
+    pub(crate) fn handed_on_a_dial_in_hand(&self, operator: &str, node: &[u8; 32], dialing: &str) -> Option<AdmissionKey> {
         self.peer(DialKind::InHand, operator, node, dialing).and_then(|p| p.handed)
     }
 

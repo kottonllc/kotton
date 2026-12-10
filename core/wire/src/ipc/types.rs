@@ -103,6 +103,20 @@ pub enum CustodyState {
     InPlatformStore,
 }
 
+/// Whether a person is answered on this device's doors, and until when, as `GetUnlockState`
+/// reports it: whether their other devices reach them here.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StandingState {
+    /// Nothing on this device answers under a key of theirs.
+    NotStanding,
+    /// Answered until `until` (unix seconds), when their unlock ends unless a credential moves
+    /// it.
+    Until { until: i64 },
+    /// Answered with no end: no unlock bounds it.
+    NoEnd,
+}
+
 /// Direction for a sync operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SyncDirection {

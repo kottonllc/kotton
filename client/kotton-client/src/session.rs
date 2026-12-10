@@ -28,7 +28,7 @@
 use std::io;
 
 use super::{EphemeralSession, KottonClient, LockMode, UserRequest, UserResponse, session_cache};
-use kotton_wire::ipc::CustodyState;
+use kotton_wire::ipc::{CustodyState, StandingState};
 
 /// The `session` domain, bound to one user.
 ///
@@ -160,13 +160,18 @@ pub struct UnlockState {
     pub session_until: Option<i64>,
     /// Whether the user's vault is open, and until when.
     pub custody: CustodyState,
+    /// Whether the user is answered on this device's doors, and until when, where the daemon
+    /// says.
+    pub standing: Option<StandingState>,
 }
 
 impl UnlockState {
     /// The session and vault lines of `whoami`, as label/value pairs, each
-    /// value carrying its own remedy. One rendering for both surfaces, so the
-    /// CLI and the shell cannot disagree about what "logged in" means —
-    /// which was the report (`TASK-three-things-are-called-being-logged-in`).
+    /// value carrying its own remedy, and a line for whether the person's other
+    /// devices are answered here where the daemon says ([`Self::standing`]).
+    /// One rendering for both surfaces, so the CLI and the shell cannot disagree
+    /// about what "logged in" means — which was the report
+    /// (`TASK-three-things-are-called-being-logged-in`).
     pub fn readout(&self, user_id: &str, now: i64) -> Vec<(String, String)> {
         let left = |until: i64| format_wait(until.saturating_sub(now).max(0) as u64);
         let session = match (self.session_live, self.session_until) {
@@ -182,7 +187,25 @@ impl UnlockState {
                  `kotton id set-passphrase {user_id}`"
             ),
         };
-        vec![("session".to_string(), session), ("vault".to_string(), vault)]
+        let mut lines = vec![("session".to_string(), session), ("vault".to_string(), vault)];
+        if let Some(standing) = self.standing {
+            let answered = match (standing, &self.custody) {
+                (StandingState::Until { until }, _) => {
+                    format!("answered here for your other devices, ends in {}", left(until))
+                }
+                (StandingState::NoEnd, _) => "answered here for your other devices, with no unlock".to_string(),
+                (StandingState::NotStanding, CustodyState::Locked) => {
+                    format!("not answered here — run `kotton id unlock {user_id}`")
+                }
+                (StandingState::NotStanding, CustodyState::Open { .. } | CustodyState::InPlatformStore) => format!(
+                    "not answered here — this device holds no device key of yours it can read; unlock \
+                     again with `kotton id unlock {user_id}`, or, for an identity that holds none, run \
+                     `kotton id recover`"
+                ),
+            };
+            lines.push(("devices".to_string(), answered));
+        }
+        lines
     }
 }
 
@@ -304,10 +327,12 @@ impl KottonClient {
                 session_live,
                 session_until,
                 custody,
+                standing,
             } => Ok(UnlockState {
                 session_live,
                 session_until,
                 custody,
+                standing,
             }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
@@ -503,6 +528,57 @@ impl KottonClient {
             UserResponse::SessionEnded => Ok(()),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_000_000;
+
+    fn state(custody: CustodyState, standing: Option<StandingState>) -> UnlockState {
+        UnlockState { session_live: true, session_until: Some(NOW + 3600), custody, standing }
+    }
+
+    /// **The readout says who is answered, where it is told.** With the field present, a line
+    /// for the person's other devices follows the vault's: answered until a time; answered with
+    /// no unlock; not answered until an unlock, the vault locked; not answered for want of a
+    /// device key this device can read, the vault open or in the keychain, with both remedies.
+    /// With the field absent, the readout is the session's and the vault's lines alone, word for
+    /// word as before.
+    #[test]
+    fn the_readout_says_who_is_answered_where_it_is_told() {
+        let open = CustodyState::Open { until: NOW + 600 };
+        let devices = |s: &UnlockState| {
+            let lines = s.readout("alice", NOW);
+            assert_eq!(lines.len(), 3, "a line for the devices: {lines:?}");
+            assert_eq!(lines[0].0, "session");
+            assert_eq!(lines[1].0, "vault");
+            assert_eq!(lines[2].0, "devices");
+            lines[2].1.clone()
+        };
+        assert_eq!(devices(&state(open.clone(), Some(StandingState::Until { until: NOW + 600 }))), "answered here for your other devices, ends in 10m 0s");
+        assert_eq!(devices(&state(CustodyState::InPlatformStore, Some(StandingState::NoEnd))), "answered here for your other devices, with no unlock");
+        assert_eq!(devices(&state(CustodyState::Locked, Some(StandingState::NotStanding))), "not answered here — run `kotton id unlock alice`");
+        let unreadable = "not answered here — this device holds no device key of yours it can read; unlock again with \
+                          `kotton id unlock alice`, or, for an identity that holds none, run `kotton id recover`";
+        assert_eq!(devices(&state(open.clone(), Some(StandingState::NotStanding))), unreadable);
+        assert_eq!(devices(&state(CustodyState::InPlatformStore, Some(StandingState::NotStanding))), unreadable);
+
+        let as_before = |custody: CustodyState| {
+            let vault = match &custody {
+                CustodyState::Open { .. } => "open, locks in 10m 0s".to_string(),
+                CustodyState::Locked => "locked — run `kotton id unlock alice`".to_string(),
+                CustodyState::InPlatformStore => "open, in the keychain, with no passphrase to close it — set one with \
+                                                  `kotton id set-passphrase alice`"
+                    .to_string(),
+            };
+            vec![("session".to_string(), "yes, expires in 1h 0m".to_string()), ("vault".to_string(), vault)]
+        };
+        for custody in [open, CustodyState::Locked, CustodyState::InPlatformStore] {
+            assert_eq!(state(custody.clone(), None).readout("alice", NOW), as_before(custody), "the field absent");
         }
     }
 }

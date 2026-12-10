@@ -477,6 +477,8 @@ UnlockState
     session_live: bool
     session_until: Option<i64>
     custody: crate::ipc::CustodyState
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standing: Option<crate::ipc::StandingState>
 UserCreated
     did: String
     device_fingerprint: String

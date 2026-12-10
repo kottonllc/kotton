@@ -17,9 +17,9 @@ use std::sync::Arc;
 /// What serves a connection a door listener admitted.
 #[derive(Clone)]
 pub(crate) enum Serving {
-    /// The handler of the standing that admitted it ([`kotton_peer::Reachability::handler_for`]):
-    /// the peer listener. A connection whose standing is not the one registered now under its
-    /// key, or has no handler, is let go.
+    /// The handler of the standing that admitted it ([`kotton_peer::Reachability::handler_for`]),
+    /// asked at each request: the peer listener. A connection whose standing is not the one
+    /// registered now under its key, or has no handler, is let go.
     ByStanding,
     /// This one handler: a contact's door, a door of one standing that is not the device's.
     Handler(PeerHandler),
@@ -30,8 +30,12 @@ impl DeviceRuntime {
     /// behind its front on the local network.
     ///
     /// Each admitted connection is served on its own task, request by request, as the
-    /// peer the handshake named, until it closes or a request fails. The loop ends when
-    /// the listener closes or the returned handle is aborted.
+    /// peer the handshake named, until it closes or a request fails. Served by standing, the
+    /// table is asked for the connection's handler at each request, once the request is read
+    /// and before any of it is served; where it answers none (the standing left, was
+    /// registered again or was given another handler), nothing is written and the connection
+    /// is let go. A request already being served finishes. The loop ends when the listener
+    /// closes or the returned handle is aborted.
     pub(crate) fn spawn_door_accept_loop(
         self: &Arc<Self>,
         listener: Arc<QuicDoorListener>,
@@ -41,19 +45,33 @@ impl DeviceRuntime {
         tokio::spawn(async move {
             tracing::info!("door accept loop started");
             while let Some(conn) = listener.accept().await {
-                let handler = match &serving {
-                    Serving::ByStanding => match reachability.handler_for(&conn.answered_under(), conn.answered_by()) {
-                        Some(handler) => handler,
-                        None => continue,
-                    },
-                    Serving::Handler(handler) => handler.clone(),
-                };
+                // A connection whose standing serves nothing now is let go as it is admitted, as
+                // before; one that is served is asked about again at each request below.
+                if matches!(serving, Serving::ByStanding)
+                    && reachability.handler_for(&conn.answered_under(), conn.answered_by()).is_none()
+                {
+                    continue;
+                }
+                let (serving, reachability) = (serving.clone(), Arc::clone(&reachability));
                 tokio::spawn(async move {
+                    let (answered, by) = (conn.answered_under(), conn.answered_by());
                     loop {
-                        let h = handler.clone();
                         let peer = conn.peer().clone();
+                        // Asked once the request is read and before any of it is served.
+                        let handler_now = || match &serving {
+                            Serving::ByStanding => reachability.handler_for(&answered, by),
+                            Serving::Handler(handler) => Some(handler.clone()),
+                        };
                         match conn
-                            .serve_one_request(move |req| async move { h.serve(peer, req).await })
+                            .serve_one_request_or_end(move |req| {
+                                let handler = handler_now();
+                                async move {
+                                    match handler {
+                                        Some(h) => Some(h.serve(peer, req).await),
+                                        None => None,
+                                    }
+                                }
+                            })
                             .await
                         {
                             Ok(true) => {}
@@ -176,6 +194,98 @@ mod tests {
                 serde_json::json!([tag, named]),
                 "served by {tag}'s handler, as the peer the handshake named"
             );
+        }
+        listener.close();
+        accept.abort();
+    }
+
+    /// **A request on a connection admitted before its standing left is served nothing**, at the
+    /// peer listener: a connection admitted under a person's standing the case registers is
+    /// served; a request it makes is being served when the person leaves, and is answered; the
+    /// next request on it is given no handler, nothing is written, and the connection is let go.
+    /// A connection of the node's standing beside it is served request after request, before and
+    /// after.
+    #[tokio::test]
+    async fn a_request_on_a_connection_admitted_before_its_standing_left_is_served_nothing() {
+        use kotton_net::transport::{CircuitOffer, DialEnded};
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Arc::new(
+            DeviceRuntime::new_with_secrets(
+                temp.path().to_path_buf(),
+                RuntimeConfig::default(),
+                Arc::new(kotton_secret::MemorySecrets::new()),
+            )
+            .await
+            .unwrap(),
+        );
+        let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let tagged = |tag: &'static str| {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+                move |_, request| {
+                    let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+                    async move {
+                        if request == serde_json::json!("hold") {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        serde_json::json!(tag)
+                    }
+                },
+                serde_json::Value::String,
+            )
+        };
+        let dialer = ed25519_dalek::SigningKey::from_bytes(&[123; 32]);
+        let admitted = kotton_crypto::ed25519::VerifyingKey::from_bytes(&dialer.verifying_key().to_bytes()).unwrap();
+        rt.stand_node(tagged("node"));
+        rt.node_set().write().unwrap().insert(admitted);
+        let node = rt.reachability.standing_keys()[0];
+        assert!(rt.person_stands_under_a_new_key("avery", None, tagged("avery")).await.unwrap());
+        rt.reachability.set_of_person("avery").unwrap().write().unwrap().insert(admitted);
+        let person = rt.person_standing("avery").unwrap().public;
+
+        let listener = Arc::new(rt.reachability.bind_peer_listener(0).await.unwrap());
+        let at = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listener.local_addr().port());
+        let accept = rt.spawn_door_accept_loop(Arc::clone(&listener), Serving::ByStanding);
+        let connect = |responder: [u8; 32]| {
+            let dialer = dialer.clone();
+            async move {
+                let offer = CircuitOffer::default();
+                let conn = kotton_net::transport::quic::connection::dial(at, &dialer, &responder, &offer, None, std::time::Duration::from_secs(5))
+                    .await
+                    .map_err(DialEnded::into_error)
+                    .expect("admitted under its standing");
+                Arc::new(conn)
+            }
+        };
+        let ask = |conn: &Arc<kotton_net::transport::quic::QuicChannel>, what: serde_json::Value| {
+            let conn = Arc::clone(conn);
+            async move {
+                let bytes = serde_json::to_vec(&what).unwrap();
+                let asked = conn.request(&bytes);
+                let answer = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await.expect("an answer or an end");
+                answer.ok().map(|a| serde_json::from_slice::<serde_json::Value>(&a).unwrap())
+            }
+        };
+        let (theirs, nodes) = (connect(person).await, connect(node).await);
+
+        assert_eq!(ask(&theirs, serde_json::json!(1)).await, Some(serde_json::json!("avery")), "the control");
+        assert_eq!(ask(&nodes, serde_json::json!(1)).await, Some(serde_json::json!("node")), "the node's");
+        let held = tokio::spawn(ask(&theirs, serde_json::json!("hold")));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.expect("the request is being served");
+        assert!(rt.person_leaves("avery"));
+        release.notify_one();
+        assert_eq!(held.await.unwrap(), Some(serde_json::json!("avery")), "a request being served when the standing left is answered");
+        assert_eq!(ask(&theirs, serde_json::json!(2)).await, None, "a request after the standing left was answered");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !theirs.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection is let go");
+        for n in 2..5 {
+            assert_eq!(ask(&nodes, serde_json::json!(n)).await, Some(serde_json::json!("node")), "the node's connection, request {n}");
         }
         listener.close();
         accept.abort();
