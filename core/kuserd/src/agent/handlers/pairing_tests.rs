@@ -719,7 +719,9 @@ mod enrollment_tests {
         }
         assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "a refused revoke removed the member");
 
-        runtime.secrets().set_secret(&kdf_labels::identity_signing_key("alice"), &signing).unwrap();
+        // Held again as her sealed copy holds it: a general write of a root her entry does
+        // not hold goes to the platform's store, which no read of hers asks.
+        runtime.custody().take_from_copy(&kdf_labels::identity_signing_key("alice"), &signing).unwrap();
         match revoke().await.unwrap() {
             UserResponse::Error { message } => assert!(message.contains("still admits it: vault ("), "{message}"),
             other => panic!("a withdrawal no drive took answered {other:?}"),

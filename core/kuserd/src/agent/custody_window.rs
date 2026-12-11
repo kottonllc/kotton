@@ -70,6 +70,8 @@ pub fn window_secs(policy: &LockPolicy) -> i64 {
 /// Called only where the request verified or set the person's credential: an
 /// unlock ([`open_person`]), a recovery, and a change of lock policy that seals
 /// under a credential it was given. A request given none narrows ([`narrow`]).
+/// Its answer is not to be dropped unread: an unlock of a person with a sealed
+/// copy whose arm finds nothing held is refused ([`open_person`]).
 ///
 /// Handed the person's lock, so it is armed only inside a section that holds
 /// it: the window and the time of the person's standing move together, and no
@@ -78,6 +80,7 @@ pub fn window_secs(policy: &LockPolicy) -> i64 {
 /// The person's standing, where they stand, takes the window as its time,
 /// later or earlier (`DeviceRuntime::person_window_moved`), so a policy that
 /// shortens the window shortens how long they can be reached under it.
+#[must_use = "`None` is an unlock that holds nothing; say what the caller does with it"]
 pub fn arm(held: &PersonHeld, runtime: &DeviceRuntime, base: &Path) -> Option<i64> {
     let user_id = held.user_id();
     let policy = kotton_session::lock_policy::load(base, user_id).unwrap_or_default();
@@ -96,6 +99,7 @@ pub fn arm(held: &PersonHeld, runtime: &DeviceRuntime, base: &Path) -> Option<i6
 /// (`DeviceRuntime::person_window_moved`), under the lock it is handed, as
 /// [`arm`]'s does. No request without the credential has a person reached for
 /// longer.
+#[must_use = "`None` is a person who holds nothing; say what the caller does with it"]
 pub fn narrow(held: &PersonHeld, runtime: &DeviceRuntime, base: &Path) -> Option<i64> {
     let user_id = held.user_id();
     let policy = kotton_session::lock_policy::load(base, user_id).unwrap_or_default();
@@ -423,16 +427,26 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
         End::OnRequest => custody.lock_identity(user_id),
     };
     if taken {
-        residence.runtime.person_leaves(user_id);
         match end {
             End::Due(_) => tracing::info!(user_id, "custody window closed"),
             End::OnRequest => tracing::info!(user_id, "custody closed on request"),
         }
-        rebuild_cold(held, residence.runtime, residence.users).await;
-        forget_open_databases(residence.user_dbs, residence.record_stores, residence.event_log_tasks, user_id)
-            .await;
+        leave_and_close_stores(held, residence).await;
     }
     taken
+}
+
+/// The steps of a close after the end is taken, for a caller that holds the
+/// person's lock: the person leaves their standing (`DeviceRuntime::person_leaves`),
+/// the store resident for them is rebuilt with no key and read to hold none, or
+/// taken out of the registry ([`rebuild_cold`]), and their open databases are
+/// forgotten ([`forget_open_databases`]).
+async fn leave_and_close_stores(held: &mut PersonHeld, residence: Residence<'_>) {
+    let user_id = held.user_id.clone();
+    let user_id = user_id.as_str();
+    residence.runtime.person_leaves(user_id);
+    rebuild_cold(held, residence.runtime, residence.users).await;
+    forget_open_databases(residence.user_dbs, residence.record_stores, residence.event_log_tasks, user_id).await;
 }
 
 /// Close custody for one identity now, on request rather than on the clock
@@ -536,13 +550,24 @@ async fn forget_open_databases(
 /// **An unlock, one function for both doors that open a person**: the
 /// `UnlockWithPin` arm and the lock screen's `open_session`, each of which has
 /// verified the credential before it calls. Takes the person's lock and, under
-/// it, restores the roots where the store does not hold them
-/// ([`restore_roots_if_absent`]) — or, with `repair`, repairs them from the vault
-/// ([`repair_roots_from_vault`]) — rebuilds the resident store with the key
-/// ([`rekey_resident_store`]), arms the window from the person's policy
-/// ([`arm`]) and then has the person stand (`standing::stands`). The vault's key
-/// derivation runs under the lock, so a close of the same person waits for this
-/// unlock to finish and then closes what it opened; it delays no other person.
+/// it, restores the roots from the sealed copy where memory custody does not
+/// hold them ([`restore_roots_if_absent`]) — or, with `repair`, restores them and
+/// removes the platform's entries ([`repair_roots_from_vault`]) — rebuilds the
+/// resident store with the key ([`rekey_resident_store`]), arms the window from
+/// the person's policy ([`arm`]) and then has the person stand
+/// (`standing::stands`). The vault's key derivation runs under the lock, so a
+/// close of the same person waits for this unlock to finish and then closes what
+/// it opened; it delays no other person.
+///
+/// **It answers open only where custody holds the roots under a deadline.** For
+/// a person with a sealed copy on this device, an arm that finds nothing held
+/// refuses the unlock: under the lock, the person is closed by the steps of a
+/// close ([`leave_and_close_stores`]), made whether or not custody has an end to
+/// take, so they stand on nothing, the store resident for them holds no key or
+/// none is resident, and their open databases are forgotten; and the answer is an
+/// error that says the keys could not be held and to unlock again, naming no
+/// label and no value. A person with no sealed copy has no window to arm, and
+/// their unlock answers as it does where the arm answers a time.
 ///
 /// So a standing's first time is the armed window's, and a second unlock of a
 /// person who stands keeps their standing, its connections and its
@@ -551,7 +576,7 @@ async fn forget_open_databases(
 ///
 /// The credential is counted, and the session made, by the door before this is
 /// called, and the door removes the session where this refuses. Returns the
-/// lock, still held, and the labels a repair wrote.
+/// lock, still held, and the labels a repair restored and cleared.
 pub async fn open_person(
     residence: Residence<'_>,
     base: &Path,
@@ -577,7 +602,18 @@ pub async fn open_person(
         base,
     )
     .await;
-    arm(&held, residence.runtime, base);
+    #[cfg(test)]
+    held.at(holds::ARM).await;
+    let armed = arm(&held, residence.runtime, base);
+    if armed.is_none() && kotton_identity::provisioning::pin_is_set(&base.join("users").join(user_id)) {
+        residence.runtime.custody().lock_identity(user_id);
+        leave_and_close_stores(&mut held, residence).await;
+        tracing::warn!(user_id, "an unlock found no keys held to open; it is refused and the person closed");
+        return Err(std::io::Error::other(format!(
+            "the passphrase was right, but the keys of '{user_id}' could not be held for this unlock, \
+             so nothing was opened. Unlock again."
+        )));
+    }
     residence.stands.stands(user_id).await;
     Ok((held, repaired))
 }
@@ -619,7 +655,10 @@ pub async fn open_person(
 /// Rebuilds where the resident store holds no key, or where none is resident
 /// because a close dropped it ([`rebuild_cold`]), and nowhere else: unlocking an
 /// account that is already open does not churn a live handle, and a person this
-/// daemon never loaded is not made resident by an unlock. Returns whether the
+/// daemon never loaded is not made resident by an unlock. For a person with a
+/// sealed copy the store it loads is keyed by the roots memory custody holds,
+/// and by nothing the platform's store holds: custody reads such a person's
+/// roots from memory alone. Returns whether the
 /// store was rebuilt; a rebuild that failed is logged and the keyless store
 /// stays, or none, which is the case `app_launch`'s `keys_loaded` question
 /// exists for.
@@ -734,32 +773,48 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
     }
 }
 
-/// After a credential is proved: restore the operational roots from the vault
-/// when the store does not hold them. The one presence check both doors make,
-/// inside [`open_person`] and under the person's lock — the `UnlockWithPin` arm
-/// and the lock screen's `open_session` — so the two cannot disagree about what
-/// "absent" means.
+/// After a credential is proved: restore the operational roots from the sealed
+/// copy when memory custody does not hold them. The one presence check both
+/// doors make, inside [`open_person`] and under the person's lock — the
+/// `UnlockWithPin` arm and the lock screen's `open_session` — so the two cannot
+/// disagree about what "absent" means.
 ///
 /// A copy that does not open under the credential the record accepted is an
 /// error, and both doors close the session they opened: an unlock that
 /// restores no key is refused, not answered as open.
 ///
-/// "Absent" is the store answering that it holds no master secret. A store that
-/// could not answer is an error, and nothing is restored: the restore writes all
-/// three root labels, and an unreadable read taken for absent wrote them over
-/// the ones it could not read.
+/// For a person with a sealed copy on this device, "absent" is memory custody
+/// not holding each of the three roots the copy seals, read by `held`, which
+/// never asks the platform's store. Where any is absent the copy is opened and
+/// its three roots are taken into memory and nowhere else
+/// (`kotton_identity::provisioning::unlock_with_pin`): no root is read from the
+/// platform's store or written to it, so an entry there that reads, differs or
+/// cannot be read neither refuses the unlock nor is written over.
+///
+/// For a person with no sealed copy, "absent" is the store answering that it
+/// holds no master secret, and a store that could not answer is an error, with
+/// nothing restored.
 async fn restore_roots_if_absent(runtime: &DeviceRuntime, user_id: &str, credential: &str) -> std::io::Result<()> {
-    let label = kotton_common::crypto::kdf_labels::master_secret_keychain_key(user_id);
-    let roots_present = runtime
-        .secrets()
-        .get_secret(&label)
-        .map_err(|e| {
-            std::io::Error::other(format!(
-                "the credential was right, but {label} could not be read, so nothing was restored over it: {e}. \
-                 If it fails every time, `kotton id unlock {user_id} --repair` writes it back from your vault"
-            ))
-        })?
-        .is_some();
+    let roots_present = if kotton_identity::provisioning::pin_is_set(&runtime.base_dir().join("users").join(user_id)) {
+        [
+            kotton_common::crypto::kdf_labels::master_secret_keychain_key(user_id),
+            kotton_common::crypto::kdf_labels::identity_signing_key(user_id),
+            kotton_common::crypto::kdf_labels::operational_cek(user_id),
+        ]
+        .iter()
+        .all(|label| runtime.custody().held(label).is_some())
+    } else {
+        let label = kotton_common::crypto::kdf_labels::master_secret_keychain_key(user_id);
+        runtime
+            .secrets()
+            .get_secret(&label)
+            .map_err(|e| {
+                std::io::Error::other(format!(
+                    "the credential was right, but {label} could not be read, so nothing was restored over it: {e}"
+                ))
+            })?
+            .is_some()
+    };
     if !roots_present {
         // The passphrase matched the record, and the copy this device holds did
         // not open under it: the record and the copy disagree, and a session
@@ -778,23 +833,24 @@ async fn restore_roots_if_absent(runtime: &DeviceRuntime, user_id: &str, credent
     Ok(())
 }
 
-/// After a credential is proved, and only when the owner asked for it: repair
-/// the operational roots from the vault — write the ones the store could not
-/// read or does not hold, compare the ones it did read, and refuse on a
-/// mismatch, naming the label — the repair for a keychain entry that fails
-/// permanently.
+/// After a credential is proved, and only when the owner asked for it: the
+/// repair — restore the roots from the sealed copy into memory, delete the
+/// platform's entries of them, and answer a delete the store refuses
+/// (`kotton_identity::provisioning::repair_roots_from_vault`). It reads nothing
+/// from the platform's store.
 ///
-/// Returns the labels written. Reached only from [`open_person`] with `repair`
-/// set — the `UnlockWithPin` arm's — after `try_unlock_with_pin` has accepted
-/// the credential, so the repair answers to exactly the guards the unlock does,
-/// and under the person's lock, as the restore is.
+/// Returns the labels restored from the copy and cleared. Reached only from
+/// [`open_person`] with `repair` set — the `UnlockWithPin` arm's — after
+/// `try_unlock_with_pin` has accepted the credential, so the repair answers to
+/// exactly the guards the unlock does, and under the person's lock, as the
+/// restore is.
 async fn repair_roots_from_vault(
     runtime: &DeviceRuntime,
     user_id: &str,
     credential: &str,
 ) -> std::io::Result<Vec<String>> {
     kotton_identity::provisioning::repair_roots_from_vault(runtime, user_id, credential)
-        .map(|repair| repair.written)
+        .map(|repair| repair.restored)
         .map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
@@ -812,6 +868,8 @@ pub(crate) mod holds {
     pub const RESTORE: &str = "restore";
     /// An unlock's rebuild, before its reload.
     pub const REBUILD: &str = "rebuild";
+    /// An unlock, after its rebuild and before it arms.
+    pub const ARM: &str = "arm";
     /// A close's rebuild, before its reload.
     pub const CLOSE_RELOAD: &str = "close-reload";
     /// The pass, after asking custody who is ending, before any close.
@@ -910,8 +968,11 @@ mod tests {
 
     mod repair {
         use super::*;
+        use crate::agent::*;
         use kotton_common::crypto::kdf_labels;
-        use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
+        pub use kotton_sys::secret::SecretsStore;
+        pub use kotton_wire::ipc::UserResponse;
+        use kotton_sys::secret::{SecretsError, SecretsResult};
         use std::collections::HashSet;
         use std::sync::Mutex;
 
@@ -925,14 +986,31 @@ mod tests {
             ]
         }
 
+        /// The three root labels and the older seed's: every label of a person's
+        /// roots the platform's store may hold in the clear.
+        pub fn four(user: &str) -> [String; 4] {
+            let [master, identity, cek] = roots(user);
+            [master, identity, cek, kdf_labels::seed32_keychain_key(user)]
+        }
+
+        /// The label a person's device key is kept under, put together from its
+        /// parts, as the cases of `core/secret` spell it.
+        pub fn device_key(user: &str) -> String {
+            format!("{}:{}:{user}", "kotton", "device_key")
+        }
+
         /// A platform keychain whose `corrupt` entries fail every read until
         /// they are written — a keyring `BadEncoding`, which an overwrite
-        /// replaces — and which records every write and delete once `watching`.
+        /// replaces — that refuses the delete of every label in `undeletable`,
+        /// and that records every read, write and delete once `watching`. A case
+        /// reads it directly, through `inner`, and never through custody.
         #[derive(Default)]
         pub struct Keychain {
             pub inner: kotton_secret::MemorySecrets,
             pub corrupt: Mutex<HashSet<String>>,
+            pub undeletable: Mutex<HashSet<String>>,
             pub watching: std::sync::atomic::AtomicBool,
+            pub read: Mutex<Vec<String>>,
             pub written: Mutex<Vec<String>>,
             pub deleted: Mutex<Vec<String>>,
         }
@@ -940,9 +1018,35 @@ mod tests {
             fn watching(&self) -> bool {
                 self.watching.load(std::sync::atomic::Ordering::SeqCst)
             }
+
+            pub fn watch(&self) {
+                self.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            /// The root labels of `user`'s read, written or deleted while watched,
+            /// from `of`.
+            pub fn roots_in(of: &Mutex<Vec<String>>, user: &str) -> Vec<String> {
+                of.lock().unwrap().iter().filter(|label| four(user).contains(label)).cloned().collect()
+            }
+
+            /// What the store holds under each of `user`'s four root labels and
+            /// their device key's, read directly.
+            pub fn holds(&self, user: &str) -> Vec<(String, Option<String>)> {
+                four(user)
+                    .into_iter()
+                    .chain([device_key(user)])
+                    .map(|label| {
+                        let value = self.inner.get_secret(&label).unwrap();
+                        (label, value)
+                    })
+                    .collect()
+            }
         }
         impl SecretsStore for Keychain {
             fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+                if self.watching() {
+                    self.read.lock().unwrap().push(key.to_string());
+                }
                 if self.corrupt.lock().unwrap().contains(key) {
                     return Err(SecretsError::Storage(format!("{key}: BadEncoding")));
                 }
@@ -956,22 +1060,29 @@ mod tests {
                 self.inner.set_secret(key, value)
             }
             fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+                if self.undeletable.lock().unwrap().contains(key) {
+                    return Err(SecretsError::Storage("the keychain will not let go".into()));
+                }
                 if self.watching() {
                     self.deleted.lock().unwrap().push(key.to_string());
                 }
+                self.corrupt.lock().unwrap().remove(key);
                 self.inner.delete_secret(key)
             }
         }
 
-        /// Alice, created with a passphrase vault, then locked — out of memory
-        /// custody, as after a restart — with every root back in the platform
-        /// store at the value her vault seals, as an install that keeps them
-        /// there has them. Returns the runtime, the keychain, and the vault's
-        /// roots by label.
-        pub async fn alice_with_roots_on_the_platform(
-            base: &Path,
-        ) -> (DeviceRuntime, Arc<Keychain>, Vec<(String, String)>) {
-            let keychain = Arc::new(Keychain::default());
+        /// Alice created at `base` over `keychain` with a passphrase vault, the
+        /// process gone, and a daemon booted over the same keychain, as after a
+        /// restart: custody holds nothing of hers. Returns the daemon and the
+        /// three roots her copy seals, by label, as hex.
+        pub async fn alice_booted(base: &Path, keychain: &Arc<Keychain>) -> (DeviceDaemon, Vec<(String, String)>) {
+            let copy = alice_created(base, keychain).await;
+            (booted(base, keychain).await, copy)
+        }
+
+        /// Alice created at `base` over `keychain` with a passphrase vault, and
+        /// the process gone. Returns the three roots her copy seals.
+        pub async fn alice_created(base: &Path, keychain: &Arc<Keychain>) -> Vec<(String, String)> {
             let runtime = DeviceRuntime::new_with_secrets(
                 base.to_path_buf(),
                 kotton_device::config::RuntimeConfig::default(),
@@ -980,231 +1091,256 @@ mod tests {
             .await
             .unwrap();
             runtime.create_user("alice", PASSPHRASE).await.unwrap();
-            let vault: Vec<(String, String)> = roots("alice")
+            let sealed = kotton_identity::provisioning::open_vault_under(&runtime, "alice", PASSPHRASE).unwrap();
+            drop(runtime);
+            roots("alice")
                 .into_iter()
-                .map(|label| {
-                    let value = runtime.secrets().get_secret(&label).unwrap().expect("held after create");
-                    (label, value)
-                })
-                .collect();
-            assert!(runtime.custody().lock_identity("alice"));
-            for (label, value) in &vault {
-                keychain.inner.set_secret(label, value).unwrap();
+                .zip([sealed.master_secret, sealed.identity_key, sealed.cek])
+                .map(|(label, value)| (label, hex::encode(value)))
+                .collect()
+        }
+
+        /// A daemon booted at `base` over `keychain`, as a restart boots one.
+        pub async fn booted(base: &Path, keychain: &Arc<Keychain>) -> DeviceDaemon {
+            #[cfg(unix)]
+            let endpoint = IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
+            #[cfg(windows)]
+            let endpoint = IpcEndpoint::NamedPipe(format!("kotton-test-{}", uuid::Uuid::new_v4().simple()));
+            DeviceDaemon::new_with_base_secrets_and_relay(
+                base.to_path_buf(),
+                endpoint,
+                keychain.clone(),
+                RelayChoice::None,
+            )
+            .await
+            .expect("the daemon boots")
+        }
+
+        pub type Conn = Arc<std::sync::Mutex<Option<ConnSessionData>>>;
+
+        pub async fn unlock(ctx: &AgentContext, repair: bool) -> UserResponse {
+            let conn: Conn = Arc::new(std::sync::Mutex::new(None));
+            dispatch::handle_request(
+                ctx,
+                UserRequest::UnlockWithPin {
+                    user_id: "alice".into(),
+                    pin: kotton_wire::ipc::SecretText::new(PASSPHRASE),
+                    repair,
+                },
+                kotton_ipc::Caller::anonymous(),
+                conn,
+            )
+            .await
+            .unwrap()
+        }
+
+        pub fn sessions_of_alice(ctx: &AgentContext) -> usize {
+            ctx.sessions.read().unwrap().values().filter(|s| s.user_id == "alice").count()
+        }
+
+        /// Custody holds each of `copy`'s roots, with its value, under a deadline.
+        pub fn holds_the_copy(ctx: &AgentContext, copy: &[(String, String)], when: &str) {
+            let until = ctx.runtime.custody().open_until("alice").unwrap_or_else(|| panic!("{when}: she is not open"));
+            for (label, value) in copy {
+                assert_eq!(
+                    ctx.runtime.custody().held(label),
+                    Some((value.clone(), until)),
+                    "{when}: custody does not hold the copy's {label} under her deadline"
+                );
             }
-            (runtime, keychain, vault)
         }
     }
 
-    /// **A root entry that fails every read is repaired from the vault, and
-    /// nothing else is written.** `master_secret` fails every read while the
-    /// identity key and the CEK read; the repair writes `master_secret` alone,
-    /// from the vault, and the next `resolve_master_secret` answers the vault's
-    /// value. The labels that read keep their values: the custody purge that
-    /// follows every unlock moves them into memory, it does not lose them.
+    /// **A repair opens from the copy and leaves the platform holding none of the
+    /// roots.** The platform's store holds a master secret that fails every read,
+    /// an identity key that matches the copy, a content key and a seed. After
+    /// `UnlockWithPin` with `repair`: alice is open until a time, custody holds
+    /// the copy's three values, the store holds no entry under any of the four
+    /// labels, no root label was written to it and none read from it, and the
+    /// answer names the three and her device key's.
     #[tokio::test]
-    async fn a_root_entry_that_fails_every_read_is_repaired_from_the_vault_and_nothing_else_is_written() {
+    async fn a_repair_opens_from_the_copy_and_leaves_the_platform_holding_none_of_the_roots() {
         use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let (runtime, keychain, vault) = alice_with_roots_on_the_platform(temp.path()).await;
-        let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key("alice");
+        let keychain = Arc::new(Keychain::default());
+        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+        let ctx = daemon.agent_context();
+        let [master, identity, cek, seed] = four("alice");
+        keychain.inner.set_secret(&master, &"0a".repeat(32)).unwrap();
         keychain.corrupt.lock().unwrap().insert(master.clone());
-        assert!(
-            kotton_identity::provisioning::resolve_master_secret(runtime.secrets(), "alice").is_err(),
-            "the entry fails every read before the repair"
-        );
-        keychain.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+        keychain.inner.set_secret(&identity, &copy[1].1).unwrap();
+        keychain.inner.set_secret(&cek, &"0c".repeat(32)).unwrap();
+        keychain.inner.set_secret(&seed, &"0d".repeat(32)).unwrap();
+        keychain.watch();
 
-        let written = repair_roots_from_vault(&runtime, "alice", PASSPHRASE)
-            .await
-            .expect("a credential that opens the vault repairs the entry it seals");
+        let resp = unlock(&ctx, true).await;
 
-        // The person's device key, sealed beside the roots, is held in memory alone: the lock
-        // took it, so it reads nowhere and is written too, through custody's own call.
-        let (of_the_roots, besides): (Vec<String>, Vec<String>) =
-            written.iter().cloned().partition(|label| roots("alice").contains(label));
-        assert_eq!(of_the_roots, vec![master.clone()], "the repair reports what it wrote");
-        assert_eq!(besides.len(), 1, "the repair wrote the device key and nothing else: {besides:?}");
-        let touched = keychain.written.lock().unwrap().clone();
-        assert_eq!(
-            touched.iter().filter(|label| roots("alice").contains(label)).collect::<Vec<_>>(),
-            vec![&master],
-            "only the root that could not be read was written"
-        );
-        assert!(
-            touched.iter().all(|label| roots("alice").contains(label) || *label == besides[0]),
-            "an entry the repair names nowhere was touched: {touched:?}"
-        );
-        assert_eq!(
-            kotton_sys::SecretsStore::get_secret(&keychain.inner, &besides[0]).unwrap(),
-            None,
-            "the device key of a person with a sealed copy rests in memory, not on the platform"
-        );
-        let vault_master: [u8; 32] = hex::decode(&vault[0].1).unwrap().try_into().unwrap();
-        assert_eq!(
-            kotton_identity::provisioning::resolve_master_secret(runtime.secrets(), "alice").unwrap(),
-            Some(vault_master),
-            "the next read answers the vault's value"
-        );
-        for (label, value) in &vault {
-            assert_eq!(
-                runtime.secrets().get_secret(label).unwrap().as_deref(),
-                Some(value.as_str()),
-                "{label} still answers the vault's value"
-            );
+        let repaired = match resp {
+            UserResponse::UnlockOk { repaired: Some(repaired), .. } => repaired,
+            other => panic!("the repair opens her: {other:?}"),
+        };
+        holds_the_copy(&ctx, &copy, "after the repair");
+        for label in four("alice") {
+            assert_eq!(keychain.inner.get_secret(&label).unwrap(), None, "the platform still holds {label}");
         }
+        assert_eq!(Keychain::roots_in(&keychain.written, "alice"), Vec::<String>::new(), "a root was written to the platform");
+        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
+        assert_eq!(repaired, vec![master, identity, cek, device_key("alice")], "the repair names what it restored and cleared");
     }
 
-    /// **A vault the key log does not install refuses the repair, and nothing is
-    /// written** — the state a rotation that crashed leaves: the key log moved
-    /// to a new identity key, the live vault still seals the old one, and the
-    /// staged vault that would have carried the new one does not open. Writing
-    /// the stale vault's roots into the entry that could not be read would
-    /// replace what may be the only copy of the key the chain admits.
+    /// **An entry that reads and differs is removed, and the copy's value is
+    /// held.** The repair is not refused: the platform's content key, which reads
+    /// and is not the copy's, is gone, and custody holds the copy's.
     #[tokio::test]
-    async fn a_vault_the_key_log_does_not_install_refuses_the_repair_and_writes_nothing() {
+    async fn an_entry_that_reads_and_differs_is_removed_and_the_copys_value_is_held() {
         use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let (runtime, keychain, _vault) = alice_with_roots_on_the_platform(temp.path()).await;
-        // The live vault re-sealed around an identity key the key log never
-        // installed — it is behind the log — and a staged vault that does not open.
-        let live = kotton_identity::provisioning::open_vault_under(&runtime, "alice", PASSPHRASE).unwrap();
-        let stale = kotton_crypto::OperationalRoots { identity_key: [9u8; 32], ..live };
-        let sealed = kotton_crypto::seal_vault(PASSPHRASE, &stale, None).unwrap();
-        let dir = temp.path().join("users").join("alice");
-        std::fs::write(
-            dir.join(kotton_identity::provisioning::VAULT_FILE),
-            serde_json::to_string(&sealed).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(dir.join(kotton_identity::provisioning::STAGED_VAULT_FILE), b"not a vault").unwrap();
-        let identity = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
-        keychain.corrupt.lock().unwrap().insert(identity.clone());
-        keychain.watching.store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let err = repair_roots_from_vault(&runtime, "alice", PASSPHRASE)
-            .await
-            .expect_err("a vault the key log does not install must refuse the repair");
-
-        assert!(err.to_string().contains("key log"), "the refusal says why: {err}");
-        assert_eq!(*keychain.written.lock().unwrap(), Vec::<String>::new(), "nothing was written");
-        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "nothing was deleted");
-    }
-
-    /// **A key log that cannot be read refuses the repair, and nothing is
-    /// written**: the vault cannot be shown current, so it is not written into
-    /// an entry that could not be read.
-    #[tokio::test]
-    async fn a_key_log_that_cannot_be_read_refuses_the_repair_and_writes_nothing() {
-        use repair::*;
-        let temp = tempfile::tempdir().unwrap();
-        let (runtime, keychain, _vault) = alice_with_roots_on_the_platform(temp.path()).await;
-        let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
-        assert!(kel.exists(), "alice's key log is where the test expects it");
-        std::fs::write(&kel, b"not a key log").unwrap();
-        let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key("alice");
-        keychain.corrupt.lock().unwrap().insert(master);
-        keychain.watching.store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let err = repair_roots_from_vault(&runtime, "alice", PASSPHRASE)
-            .await
-            .expect_err("a key log that cannot be read must refuse the repair");
-
-        assert!(err.to_string().contains("could not be read"), "the refusal says why: {err}");
-        assert_eq!(*keychain.written.lock().unwrap(), Vec::<String>::new(), "nothing was written");
-        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "nothing was deleted");
-    }
-
-    /// **A root that reads and does not hold what the vault seals refuses the
-    /// repair, naming the label, and nothing is written** — not even the entry
-    /// that could not be read. A store that disagrees with the vault is not one
-    /// the vault may be written into.
-    #[tokio::test]
-    async fn a_root_that_reads_and_differs_from_the_vault_refuses_the_repair_naming_it_and_writes_nothing() {
-        use kotton_sys::secret::SecretsStore as _;
-        use repair::*;
-        let temp = tempfile::tempdir().unwrap();
-        let (runtime, keychain, _vault) = alice_with_roots_on_the_platform(temp.path()).await;
-        let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key("alice");
+        let keychain = Arc::new(Keychain::default());
+        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+        let ctx = daemon.agent_context();
         let cek = kotton_common::crypto::kdf_labels::operational_cek("alice");
         keychain.inner.set_secret(&cek, &hex::encode([7u8; 32])).unwrap();
-        keychain.corrupt.lock().unwrap().insert(master.clone());
-        keychain.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+        keychain.watch();
 
-        let err = repair_roots_from_vault(&runtime, "alice", PASSPHRASE)
-            .await
-            .expect_err("a root that differs from the vault must refuse the repair");
+        let resp = unlock(&ctx, true).await;
 
-        assert!(err.to_string().contains(&cek), "the refusal names the label: {err}");
-        assert_eq!(*keychain.written.lock().unwrap(), Vec::<String>::new(), "nothing was written");
-        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "nothing was deleted");
-        assert_eq!(
-            keychain.inner.get_secret(&cek).unwrap(),
-            Some(hex::encode([7u8; 32])),
-            "the differing entry keeps its value"
-        );
+        assert!(matches!(resp, UserResponse::UnlockOk { repaired: Some(_), .. }), "the repair opens her: {resp:?}");
+        assert_eq!(keychain.inner.get_secret(&cek).unwrap(), None, "the differing entry is gone");
+        holds_the_copy(&ctx, &copy, "after the repair");
+        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
     }
 
-    /// **A credential proved over a store that cannot read the master secret
-    /// refuses, and restores nothing over it.** Taking the unreadable read for
-    /// "absent" ran the vault restore, whose `store_operational_roots` writes all
-    /// three root labels — a write under the label it could not read.
+    /// A copy re-sealed around an identity key alice's key log never installed —
+    /// it is behind the log — with a staged copy beside it that does not open, and
+    /// every root of hers in the platform's store at other values.
+    fn a_copy_behind_the_key_log(runtime: &DeviceRuntime, keychain: &repair::Keychain) {
+        use kotton_sys::secret::SecretsStore as _;
+        let dir = runtime.base_dir().join("users").join("alice");
+        let live = kotton_identity::provisioning::open_vault_under(runtime, "alice", repair::PASSPHRASE).unwrap();
+        let stale = kotton_crypto::OperationalRoots { identity_key: [9u8; 32], ..live };
+        let sealed = kotton_crypto::seal_vault(repair::PASSPHRASE, &stale, None).unwrap();
+        std::fs::write(dir.join(kotton_identity::provisioning::VAULT_FILE), serde_json::to_string(&sealed).unwrap())
+            .unwrap();
+        std::fs::write(dir.join(kotton_identity::provisioning::STAGED_VAULT_FILE), b"not a vault").unwrap();
+        for (label, byte) in repair::four("alice").iter().zip(["1a", "1b", "1c", "1d"]) {
+            keychain.inner.set_secret(label, &byte.repeat(32)).unwrap();
+        }
+    }
+
+    /// What is told where the key log does not show the copy current: nothing was
+    /// deleted, and what to do, by name.
+    fn told_what_brings_the_copy_up_to_date(message: &str) {
+        assert!(message.contains("nothing was deleted"), "the refusal says nothing was deleted: {message}");
+        assert!(message.contains("kotton id recover alice"), "the refusal names what to do: {message}");
+    }
+
+    /// **A vault the key log does not install refuses the repair, and deletes
+    /// nothing** — the state a rotation that crashed leaves: the key log moved
+    /// to a new identity key, the live copy still seals the old one, and the
+    /// staged copy that would have carried the new one does not open. The
+    /// platform's store is byte for byte as it was, memory holds nothing of hers,
+    /// the session the door made is gone, and she is told what brings the copy
+    /// up to date. A plain unlock after it opens her from the copy and also
+    /// deletes nothing.
     #[tokio::test]
-    async fn a_master_secret_the_store_cannot_read_is_not_restored_over() {
-        use kotton_common::crypto::kdf_labels;
-        use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Mutex;
-
-        const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
-
-        /// The master secret's read fails once `broken` is set; root writes
-        /// after that are recorded.
-        #[derive(Default)]
-        struct MasterUnreadable {
-            inner: kotton_secret::MemorySecrets,
-            broken: AtomicBool,
-            written: Mutex<Vec<String>>,
-        }
-        impl SecretsStore for MasterUnreadable {
-            fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
-                if self.broken.load(Ordering::SeqCst) && key == kdf_labels::master_secret_keychain_key("alice") {
-                    return Err(SecretsError::Storage("the keychain did not answer".into()));
-                }
-                self.inner.get_secret(key)
-            }
-            fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-                if self.broken.load(Ordering::SeqCst) {
-                    self.written.lock().unwrap().push(key.to_string());
-                }
-                self.inner.set_secret(key, value)
-            }
-            fn delete_secret(&self, key: &str) -> SecretsResult<()> {
-                self.inner.delete_secret(key)
-            }
-        }
-
+    async fn a_vault_the_key_log_does_not_install_refuses_the_repair_and_deletes_nothing() {
+        use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let platform = Arc::new(MasterUnreadable::default());
-        let runtime = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            kotton_device::config::RuntimeConfig::default(),
-            platform.clone(),
-        )
-        .await
-        .unwrap();
-        runtime.create_user("alice", PASSPHRASE).await.unwrap();
-        // Out of memory custody, so the read reaches the platform, and failing there.
-        assert!(runtime.custody().lock_identity("alice"));
-        platform.broken.store(true, Ordering::SeqCst);
+        let keychain = Arc::new(Keychain::default());
+        let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+        let ctx = daemon.agent_context();
+        a_copy_behind_the_key_log(&ctx.runtime, &keychain);
+        let before = keychain.holds("alice");
+        keychain.watch();
 
-        let refused = restore_roots_if_absent(&runtime, "alice", PASSPHRASE).await;
-        let err = refused.expect_err("an unreadable master secret must refuse the restore");
-        assert!(err.to_string().contains("the keychain did not answer"), "the read's error is named: {err}");
+        match unlock(&ctx, true).await {
+            UserResponse::Error { message } => told_what_brings_the_copy_up_to_date(&message),
+            other => panic!("a copy the key log does not install must refuse the repair: {other:?}"),
+        }
+        assert_eq!(keychain.holds("alice"), before, "the repair changed the platform's store");
+        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "the repair deleted");
+        assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
+        assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
+
+        let resp = unlock(&ctx, false).await;
+        assert!(matches!(resp, UserResponse::UnlockOk { .. }), "a plain unlock opens her from the copy: {resp:?}");
         assert_eq!(
-            *platform.written.lock().unwrap(),
+            Keychain::roots_in(&keychain.deleted, "alice"),
             Vec::<String>::new(),
-            "a root was restored over a master secret the store could not read"
+            "the plain unlock deleted a root"
         );
+        assert_eq!(&keychain.holds("alice")[..4], &before[..4], "the plain unlock changed the platform's roots");
+        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
+    }
+
+    /// **A key log that cannot be read refuses the repair, and deletes nothing**:
+    /// the copy cannot be shown current, so nothing is deleted on its word.
+    #[tokio::test]
+    async fn a_key_log_that_cannot_be_read_refuses_the_repair_and_deletes_nothing() {
+        use repair::*;
+        let temp = tempfile::tempdir().unwrap();
+        let keychain = Arc::new(Keychain::default());
+        let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+        let ctx = daemon.agent_context();
+        let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
+        assert!(kel.exists(), "alice's key log is where the case expects it");
+        std::fs::write(&kel, b"not a key log").unwrap();
+        for (label, byte) in four("alice").iter().zip(["1a", "1b", "1c", "1d"]) {
+            keychain.inner.set_secret(label, &byte.repeat(32)).unwrap();
+        }
+        let before = keychain.holds("alice");
+        keychain.watch();
+
+        match unlock(&ctx, true).await {
+            UserResponse::Error { message } => {
+                assert!(message.contains("could not be read"), "the refusal says why: {message}");
+                told_what_brings_the_copy_up_to_date(&message);
+            }
+            other => panic!("a key log that cannot be read must refuse the repair: {other:?}"),
+        }
+        assert_eq!(keychain.holds("alice"), before, "the repair changed the platform's store");
+        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "the repair deleted");
+        assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
+        assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
+    }
+
+    /// **A repair the store will not delete for is answered, and takes nothing.**
+    /// The platform's store refuses the delete of her content key's label: the
+    /// repair answers an error that names that label and the labels cleared
+    /// before it, memory holds nothing of hers, the session is gone and she does
+    /// not stand. A plain unlock after it opens her.
+    #[tokio::test]
+    async fn a_repair_the_store_will_not_delete_for_is_answered_and_takes_nothing() {
+        use repair::*;
+        let temp = tempfile::tempdir().unwrap();
+        let keychain = Arc::new(Keychain::default());
+        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+        let ctx = daemon.agent_context();
+        let [master, identity, cek, _] = four("alice");
+        keychain.inner.set_secret(&cek, &"0c".repeat(32)).unwrap();
+        keychain.undeletable.lock().unwrap().insert(cek.clone());
+
+        match unlock(&ctx, true).await {
+            UserResponse::Error { message } => {
+                assert!(message.contains(&format!("would not delete {cek}")), "the refusal names the label: {message}");
+                assert!(
+                    message.contains(&format!("already cleared: {master}, {identity}")),
+                    "the refusal names the labels cleared before it: {message}"
+                );
+            }
+            other => panic!("a delete the store refuses must be the repair's answer: {other:?}"),
+        }
+        assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
+        assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
+        assert_eq!(
+            ctx.runtime.standing_state("alice"),
+            kotton_wire::ipc::StandingState::NotStanding,
+            "she stands after a refused repair"
+        );
+
+        let resp = unlock(&ctx, false).await;
+        assert!(matches!(resp, UserResponse::UnlockOk { .. }), "a plain unlock opens her: {resp:?}");
+        holds_the_copy(&ctx, &copy, "after the plain unlock");
     }
 
     /// **A copy that does not open under the credential refuses the restore.**
@@ -1569,8 +1705,7 @@ mod tests {
             let mut lock = spawn_lock(&ctx, "alice");
             reached(&reload, &mut lock).await;
             for (label, root) in &roots {
-                ctx.runtime.secrets().set_secret(label, root).unwrap();
-                ctx.runtime.custody().adopt_root(label).unwrap();
+                ctx.runtime.custody().take_from_copy(label, root).unwrap();
             }
             assert!(ctx.runtime.custody().is_unlocked_for("alice"), "precondition: custody holds her roots again");
 
@@ -2211,5 +2346,271 @@ mod tests {
         assert_eq!(window_secs(&policy), DEFAULT_WINDOW_SECS);
         policy.auto_lock_minutes = 30;
         assert_eq!(window_secs(&policy), 30 * 60);
+    }
+
+    /// A person with a sealed copy is opened from that copy: their store is keyed
+    /// only while custody holds their roots under an end.
+    mod from_the_copy {
+        use super::repair::*;
+        use super::*;
+        use crate::agent::*;
+        use kotton_app::daemon::apps::OccupantHost as _;
+        use kotton_wire::ipc::{CustodyState, StandingState};
+
+        /// Every root of alice's her copy seals, in the platform's store in the
+        /// clear, as a keychain that kept them holds them.
+        fn her_roots_on_the_platform(keychain: &Keychain, copy: &[(String, String)]) {
+            for (label, value) in copy {
+                keychain.inner.set_secret(label, value).unwrap();
+            }
+        }
+
+        async fn unlock_state(ctx: &AgentContext) -> (CustodyState, Option<StandingState>) {
+            let conn: Conn = Arc::new(std::sync::Mutex::new(None));
+            match dispatch::handle_request(
+                ctx,
+                UserRequest::GetUnlockState { user_id: "alice".into() },
+                kotton_ipc::Caller::anonymous(),
+                conn,
+            )
+            .await
+            .unwrap()
+            {
+                UserResponse::UnlockState { custody, standing, .. } => (custody, standing),
+                other => panic!("the unlock state is answered: {other:?}"),
+            }
+        }
+
+        fn keyed(ctx: &AgentContext) -> bool {
+            ctx.users.get("alice").is_some_and(|s| s.sealing_keys().is_some())
+        }
+
+        async fn agent_db_opens(ctx: &AgentContext) -> bool {
+            crate::db::user_db::user_agent_db(
+                &ctx.user_dbs,
+                ctx.runtime.base_dir(),
+                ctx.runtime.secrets(),
+                "alice",
+                &ctx.runtime.schema_registry,
+            )
+            .await
+            .is_ok()
+        }
+
+        fn record_store_opens(ctx: &AgentContext) -> bool {
+            ctx.record_stores.get_or_open(ctx.runtime.base_dir(), "alice", ctx.runtime.secrets()).is_ok()
+        }
+
+        /// **Nobody with a sealed copy is keyed at start.** A daemon booted over a
+        /// platform store that holds alice's three roots in the clear, alice
+        /// created earlier with a passphrase: her resident store holds no key,
+        /// `agent.db` and her record store do not open, her unlock state is
+        /// `Locked` and she does not stand. She unlocks: open until a time, keyed,
+        /// standing until that time, and the platform's store holds none of the
+        /// three.
+        #[tokio::test]
+        async fn nobody_with_a_sealed_copy_is_keyed_at_start() {
+            let temp = tempfile::tempdir().unwrap();
+            let keychain = Arc::new(Keychain::default());
+            let copy = alice_created(temp.path(), &keychain).await;
+            her_roots_on_the_platform(&keychain, &copy);
+            let daemon = booted(temp.path(), &keychain).await;
+            let ctx = daemon.agent_context();
+
+            assert!(ctx.users.get("alice").is_some(), "she is resident");
+            assert!(!keyed(&ctx), "her store is keyed at start from the platform's store");
+            assert!(!agent_db_opens(&ctx).await, "agent.db opens at start");
+            assert!(!record_store_opens(&ctx), "her record store opens at start");
+            assert_eq!(
+                unlock_state(&ctx).await,
+                (CustodyState::Locked, Some(StandingState::NotStanding)),
+                "her unlock state at start"
+            );
+
+            let resp = unlock(&ctx, false).await;
+            assert!(matches!(resp, UserResponse::UnlockOk { .. }), "she unlocks: {resp:?}");
+            let until = ctx.runtime.custody().open_until("alice").expect("open until a time");
+            assert_eq!(
+                unlock_state(&ctx).await,
+                (CustodyState::Open { until }, Some(StandingState::Until { until })),
+                "her unlock state after the unlock"
+            );
+            assert!(keyed(&ctx), "her store is keyed after the unlock");
+            for (label, _) in &copy {
+                assert_eq!(keychain.inner.get_secret(label).unwrap(), None, "the platform still holds {label}");
+            }
+        }
+
+        /// **An unlock restores from the copy, whatever the platform holds.** In a
+        /// run for each: the platform holds nothing of hers; it holds her three
+        /// roots; it holds other values under them; its master secret's entry
+        /// fails every read. In each the unlock answers open, custody holds the
+        /// copy's values under a deadline, and no root label was written to the
+        /// platform during the unlock, the entry that cannot be read included. In
+        /// a second run, memory holds her master secret and not her content key:
+        /// the unlock restores, and all three are held.
+        #[tokio::test]
+        async fn an_unlock_restores_from_the_copy_whatever_the_platform_holds() {
+            for run in ["nothing", "her roots", "other values", "an unreadable master secret"] {
+                let temp = tempfile::tempdir().unwrap();
+                let keychain = Arc::new(Keychain::default());
+                let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+                let ctx = daemon.agent_context();
+                match run {
+                    "her roots" => her_roots_on_the_platform(&keychain, &copy),
+                    "other values" => {
+                        for (label, _) in &copy {
+                            keychain.inner.set_secret(label, &"0e".repeat(32)).unwrap();
+                        }
+                    }
+                    "an unreadable master secret" => {
+                        her_roots_on_the_platform(&keychain, &copy);
+                        keychain.corrupt.lock().unwrap().insert(copy[0].0.clone());
+                    }
+                    _ => {}
+                }
+                keychain.watch();
+
+                let resp = unlock(&ctx, false).await;
+
+                assert!(matches!(resp, UserResponse::UnlockOk { .. }), "where the platform holds {run}: {resp:?}");
+                holds_the_copy(&ctx, &copy, &format!("where the platform holds {run}"));
+                assert_eq!(
+                    Keychain::roots_in(&keychain.written, "alice"),
+                    Vec::<String>::new(),
+                    "where the platform holds {run}: a root was written to it"
+                );
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let keychain = Arc::new(Keychain::default());
+            let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+            let ctx = daemon.agent_context();
+            ctx.runtime.custody().take_from_copy(&copy[0].0, &copy[0].1).unwrap();
+            assert!(ctx.runtime.custody().held(&copy[2].0).is_none(), "the premise: her content key is not held");
+
+            let resp = unlock(&ctx, false).await;
+
+            assert!(matches!(resp, UserResponse::UnlockOk { .. }), "with her master secret held: {resp:?}");
+            holds_the_copy(&ctx, &copy, "with her master secret held before the unlock");
+        }
+
+        /// One unlock of alice at `door`, by a task of its own: `Ok` where it
+        /// opens, and its refusal's words where it does not.
+        fn spawn_unlock_at(ctx: &AgentContext, door: &'static str) -> tokio::task::JoinHandle<Result<(), String>> {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                match door {
+                    "UnlockWithPin" => match unlock(&ctx, false).await {
+                        UserResponse::UnlockOk { .. } => Ok(()),
+                        UserResponse::Error { message } => Err(message),
+                        other => panic!("at {door}: {other:?}"),
+                    },
+                    _ => {
+                        let host = occupant_host::occupant_host(
+                            &ctx.runtime,
+                            &ctx.users,
+                            &ctx.sessions,
+                            &ctx.base,
+                            &ctx.db,
+                            &ctx.record_stores,
+                            &ctx.ceremonies,
+                            &ctx.user_dbs,
+                            &ctx.event_log_tasks,
+                            &ctx.gates,
+                            &ctx.device_db,
+                            &ctx.connected_peers,
+                            &ctx.surface_proxy,
+                            ctx.browser_admissions(),
+                        );
+                        host.unlock_with_pin("alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
+                    }
+                }
+            })
+        }
+
+        /// **An unlock whose arm finds nothing held is refused**, at `UnlockWithPin`.
+        /// Alice's unlock is held between its rebuild and its arm, and the case
+        /// takes her roots from custody there. Released, the unlock answers an
+        /// error, the session it made is gone, her resident store holds no key,
+        /// her databases are forgotten and she does not stand. Then she unlocks
+        /// again and is open.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_unlock_whose_arm_finds_nothing_held_is_refused() {
+            refused_at("UnlockWithPin").await;
+        }
+
+        /// The same, in its own run, at the lock screen's door.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_unlock_whose_arm_finds_nothing_held_is_refused_at_the_lock_screen() {
+            refused_at("the lock screen").await;
+        }
+
+        async fn refused_at(door: &'static str) {
+            {
+                let temp = tempfile::tempdir().unwrap();
+                let keychain = Arc::new(Keychain::default());
+                let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+                let ctx = daemon.agent_context();
+                let arm = ctx.gates.holds.hold(holds::ARM, "alice");
+                let mut task = spawn_unlock_at(&ctx, door);
+                tokio::select! {
+                    () = arm.reached() => {}
+                    returned = &mut task => panic!("at {door}: the unlock returned before its arm: {returned:?}"),
+                }
+                assert!(keyed(&ctx), "at {door}: the premise: her store was rebuilt with the key");
+                assert!(ctx.runtime.custody().lock_identity("alice"), "at {door}: the premise: her roots were held");
+
+                arm.release();
+                let refused = task.await.unwrap();
+
+                let message = refused.expect_err(&format!("at {door}: an unlock that holds nothing answered open"));
+                assert!(message.contains("could not be held"), "at {door}: the refusal says why: {message}");
+                assert!(message.contains("Unlock again"), "at {door}: the refusal says what to do: {message}");
+                assert!(!keyed(&ctx), "at {door}: a keyed store is left resident");
+                assert!(ctx.user_dbs.read().unwrap().get("alice").is_none(), "at {door}: agent.db is left open");
+                assert!(!ctx.event_log_tasks.lock().unwrap().contains_key("alice"), "at {door}: her event log runs");
+                assert_eq!(sessions_of_alice(&ctx), 0, "at {door}: the session the door made is left");
+                assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "at {door}: she stands");
+
+                let resp = unlock(&ctx, false).await;
+                assert!(matches!(resp, UserResponse::UnlockOk { .. }), "at {door}: she unlocks again: {resp:?}");
+                holds_the_copy(&ctx, &copy, &format!("at {door}, unlocked again"));
+                assert!(keyed(&ctx), "at {door}: her store is keyed again");
+            }
+        }
+
+        /// **A person opened from the copy is closed by the clock and on
+        /// request.** Alice, her roots in the platform's store, unlocked: a lock
+        /// on request answers that something was held, and her store is resident
+        /// with no key, installed and not dropped. Unlocked again, with her
+        /// deadline then set in the past, a pass names her and closes her the
+        /// same way.
+        #[tokio::test]
+        async fn a_person_opened_from_the_copy_is_closed_by_the_clock_and_on_request() {
+            let temp = tempfile::tempdir().unwrap();
+            let keychain = Arc::new(Keychain::default());
+            let copy = alice_created(temp.path(), &keychain).await;
+            her_roots_on_the_platform(&keychain, &copy);
+            let daemon = booted(temp.path(), &keychain).await;
+            let ctx = daemon.agent_context();
+            let installed_with_no_key = |when: &str| {
+                let resident = ctx.users.get("alice").unwrap_or_else(|| panic!("{when}: her store was dropped, not installed"));
+                assert!(resident.sealing_keys().is_none(), "{when}: her store holds a key");
+                assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "{when}: she stands");
+            };
+
+            assert!(matches!(unlock(&ctx, false).await, UserResponse::UnlockOk { .. }));
+            assert!(keyed(&ctx), "the premise: her store is keyed");
+            assert!(lock_now(ctx.residence(), "alice").await, "the lock on request found nothing held");
+            installed_with_no_key("after the lock on request");
+
+            assert!(matches!(unlock(&ctx, false).await, UserResponse::UnlockOk { .. }));
+            assert!(keyed(&ctx), "the premise: her store is keyed again");
+            let now = now_secs();
+            assert!(ctx.runtime.custody().set_open_until("alice", now - 1));
+            assert_eq!(super::an_end_a_read_met::pass(&ctx, now).await, vec!["alice".to_string()], "the pass names her");
+            installed_with_no_key("after the pass");
+        }
     }
 }

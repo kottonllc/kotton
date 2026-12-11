@@ -18,9 +18,11 @@
 //!
 //! - [`ProvisioningHost::principal`] replaces `config()`. Every call site read
 //!   exactly one field off that config, so the trait names the field.
-//! - [`ProvisioningHost::adopt_root`] replaces `custody()`. One call site, one
-//!   operation. Handing over the custody handle would have offered every
-//!   credential-gated operation to code that wanted one of them.
+//! - [`ProvisioningHost::take_from_copy`] and
+//!   [`ProvisioningHost::clear_on_platform`] replace `custody()`: the two
+//!   operations a seal, an unlock and a repair make, and no other. Handing over
+//!   the custody handle would have offered every credential-gated operation to
+//!   code that wanted two of them.
 //!
 //! A person's device key is reached the same way: custody's three calls for its
 //! entry ([`ProvisioningHost::read_device_key_root`],
@@ -77,11 +79,20 @@ pub trait ProvisioningHost: Send + Sync {
     /// Replace the whole table, used once at startup from the persisted file.
     fn restore_device_routes(&self, routes: std::collections::HashMap<String, String>);
 
-    /// Take custody of a root secret, returning whether anything moved.
-    ///
-    /// Sealing a root under this device's custody is what lets the plaintext
-    /// copy be purged from platform storage afterwards.
-    fn adopt_root(&self, label: &str) -> Result<bool>;
+    /// Hold `value` as the root `label` names in memory custody, as a sealed copy
+    /// just written or just opened seals it (`SealedCustody::take_from_copy`):
+    /// under the owner's window, or the default where none is open, with
+    /// nothing read and nothing written to the platform's store. Called with the
+    /// roots a sealed copy seals and no others. Refuses a label that is not a
+    /// root and one that reads as a person's device key's.
+    fn take_from_copy(&self, label: &str, value: &str) -> Result<()>;
+
+    /// Delete the platform's entry under the root `label` names, asking the
+    /// platform for nothing and leaving memory as it was
+    /// (`SealedCustody::clear_on_platform`); the store's error where it refuses
+    /// the delete. Refuses a label that is not a root and one that reads as a
+    /// person's device key's.
+    fn clear_on_platform(&self, label: &str) -> Result<()>;
 
     /// A person's device key, as custody's own read of it answers
     /// (`SealedCustody::read_device_key_root`): its text kept under `label`, with
@@ -103,7 +114,8 @@ pub trait ProvisioningHost: Send + Sync {
     /// Take a person's device key into memory custody and remove the platform's
     /// copy, through custody's own adoption of it
     /// (`SealedCustody::adopt_device_key_root`), returning whether a copy was
-    /// removed. [`Self::adopt_root`] refuses that label.
+    /// removed. [`Self::take_from_copy`] and [`Self::clear_on_platform`] refuse
+    /// that label.
     fn adopt_device_key_root(&self, label: &str) -> Result<bool>;
 
     /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a

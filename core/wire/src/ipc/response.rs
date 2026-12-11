@@ -253,8 +253,8 @@ pub enum UserResponse {
     UnlockOk {
         session_token: crate::ipc::SecretText,
         /// What a repair did: `Some` with the root labels an unlock with
-        /// `repair` wrote from the vault — empty when every root read and
-        /// matched — and `None` when no repair ran: a plain unlock, or a daemon
+        /// `repair` restored from the sealed copy and had the platform's store
+        /// delete, and `None` when no repair ran: a plain unlock, or a daemon
         /// that predates `repair` and ignored it. Labels only, never a value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repaired: Option<Vec<String>>,

@@ -96,11 +96,11 @@ pub enum IdCommand {
     Unlock {
         /// Username / identity ID
         username: String,
-        /// Repair your keys from your vault while unlocking: a key this device
-        /// cannot read, or does not hold, is written back from the vault your
-        /// passphrase opens. A key that reads is checked against the vault and
-        /// never written over — if one differs, nothing is written and the
-        /// refusal names it.
+        /// Unlock from your vault and have this device's platform store delete
+        /// its copies of your keys, and be told whether it did: the keys are
+        /// restored from the vault your passphrase opens, nothing is read from
+        /// the platform's store, and a delete it refuses is answered, naming
+        /// the key.
         #[arg(long)]
         repair: bool,
     },
@@ -397,20 +397,20 @@ impl IdCommand {
                 };
                 match unlock {
                     PinUnlock::Unlocked if *repair => match repaired {
-                        Some(labels) if labels.is_empty() => println!(
-                            "✓ Unlocked '{username}' — every key read and matched your vault; nothing was repaired"
-                        ),
                         Some(labels) => {
-                            println!("✓ Repaired from your vault and unlocked '{username}':");
+                            println!(
+                                "✓ Unlocked '{username}' from your vault; this device's platform store was \
+                                 asked to delete its copy of each of these, and said it did:"
+                            );
                             for label in &labels {
                                 println!("    {label}");
                             }
                         }
                         // A daemon that predates `--repair` ignores it and
-                        // answers a plain unlock: say that, not that keys matched.
+                        // answers a plain unlock: say that, not that keys were cleared.
                         None => println!(
                             "✓ Unlocked '{username}' — but this device's daemon did not run a repair \
-                             (it predates `--repair`), so nothing was checked against your vault"
+                             (it predates `--repair`), so its platform store was not asked to delete anything"
                         ),
                     },
                     PinUnlock::Unlocked => println!("✓ Unlocked '{}'", username),

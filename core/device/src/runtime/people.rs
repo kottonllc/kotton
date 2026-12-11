@@ -344,7 +344,8 @@ pub(crate) type Ceremonies = std::sync::Mutex<std::collections::HashMap<String, 
 /// The end of a ceremony a person opened here, which holds a key of theirs: it comes when they
 /// leave this device's doors ([`DeviceRuntime::person_leaves`]) at a close, a removal or the
 /// daemon's shutdown, so no ceremony holds their device key, identity key or data keys past
-/// their unlock. The end of the node's own join never comes.
+/// their unlock. At the shutdown only the people the table holds as standing leave; a ceremony
+/// opened by anyone else ends with the process. The end of the node's own join never comes.
 pub(crate) struct CeremonyEnd(Option<tokio::sync::watch::Receiver<()>>);
 
 impl CeremonyEnd {

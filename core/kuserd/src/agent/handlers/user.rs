@@ -408,8 +408,10 @@ pub(crate) async fn recover(
         Ok(done) => {
             // The roots were sealed under the new passphrase and taken into
             // custody; arm the window from the policy just written, as
-            // `SetLockPolicy` does, rather than the default adoption applied.
-            crate::agent::custody_window::arm(&held, runtime, runtime.base_dir());
+            // `SetLockPolicy` does, rather than the default the take applied.
+            // Where nothing is held the arm answers `None` and the recovery
+            // answers as it does where it holds something.
+            let _ = crate::agent::custody_window::arm(&held, runtime, runtime.base_dir());
             // Then, under the same lock, the person stands under the device key the recovery
             // made: where they stood under another, that standing is replaced, and one is left.
             stands.stands(&user_id).await;

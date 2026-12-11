@@ -2324,10 +2324,11 @@ pub enum UserRequest {
     UnlockWithPin {
         user_id: String,
         pin: crate::ipc::vault_request::SecretText,
-        /// The owner asks, with the same credential, for the operational roots
-        /// to be **repaired** from the vault: a root the store could not read or
-        /// does not hold is written from it, a root that read is compared with
-        /// it, and a mismatch refuses naming the label
+        /// The owner asks, with the same credential, for the **repair**: the
+        /// operational roots restored from the sealed copy into memory, the
+        /// platform store's entries of them deleted, and a delete it refuses
+        /// answered as an error naming the label. Nothing is read from the
+        /// platform's store
         /// (`TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
         ///
         /// A field and not a verb of its own, on purpose: a repair is reachable

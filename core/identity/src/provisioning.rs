@@ -370,7 +370,11 @@ fn open_bundle(bundle: &RecoveryBundle, seed32: &[u8; 32]) -> Result<DataRoots> 
     })
 }
 
-/// Store the three operational roots into the OS keychain for the session.
+/// Store the three operational roots through the general write of the store:
+/// where custody holds a person's roots in memory they are replaced there, and
+/// otherwise they go to the platform's store. A create, a login by recovery key
+/// and a recovery write them so; an unlock and a seal never do, and take the
+/// roots a sealed copy seals into memory instead ([`take_roots_from_copy`]).
 ///
 /// Not the device key, which a sealed copy may carry: that is written and
 /// adopted by `adopt_device_key_from_copy`, through custody's own calls for its
@@ -395,10 +399,11 @@ pub fn store_operational_roots(
     );
 }
 
-/// Read the three operational roots back from the keychain (e.g. to seal the
-/// vault), with the person's device key where it is held: read as
-/// [`read_device_key`] reads it, so a person with a sealed copy here has it
-/// from memory custody alone.
+/// Read the three operational roots back through the general read (e.g. to seal
+/// the vault), with the person's device key where it is held: read as
+/// [`read_device_key`] reads it. So a person with a sealed copy here has all
+/// four from memory custody alone, and a person with none has them from memory,
+/// then the platform's store.
 pub fn load_operational_roots(rt: &dyn ProvisioningHost, user_id: &str) -> Result<OperationalRoots> {
     let secrets = rt.secrets();
     let get = |label: String| -> Result<[u8; 32]> {
@@ -816,15 +821,24 @@ pub async fn set_user_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -
 
 /// Seal the vault under `pin` against whatever binding is stored, then take
 /// the plaintext roots out of the platform's hands.
+///
+/// The roots taken into memory are the ones in hand, which are the ones the copy
+/// just written seals ([`take_roots_from_copy`]), and the platform's entries
+/// under the three root labels and the older seed's are then deleted
+/// ([`clear_roots_on_platform`]): no root is read from the platform's store once
+/// the copy is written. The key log is not asked, since what was sealed is what
+/// the device held. A delete the store refuses is logged at `warn`, naming the
+/// person and no label, and is not the seal's failure.
 fn seal_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<()> {
     let roots = seal_and_write(rt, user_id, pin)?;
 
     // The vault is now on disk, so a durable sealed copy of these roots exists —
     // which is the precondition for taking the plaintext out of the platform's
-    // hands (RFC-0053 step 4). Ordering is the whole safety argument: adopting
+    // hands (RFC-0053 step 4). Ordering is the whole safety argument: taking
     // before the write would leave the roots in memory only, and a restart would
     // be data loss rather than a re-lock.
-    adopt_roots_into_memory(rt, user_id);
+    take_roots_from_copy(rt, user_id, &roots)?;
+    clear_roots_on_platform(rt, user_id);
     adopt_device_key_from_copy(rt, user_id, &roots);
     Ok(())
 }
@@ -949,7 +963,9 @@ pub fn stage_rotated_vault(
 /// Whether the key log has committed to `identity_key`: its last event installs
 /// that key's verifying half. The one test that decides whether a staged vault
 /// is the vault or is nothing — asked by the rotation after its append, and by
-/// the unlock after a crash.
+/// the unlock after a crash — and whether the platform's entries of a person's
+/// roots may be deleted at an unlock and a repair: nothing is deleted unless it
+/// installs the identity key the copy seals.
 pub fn key_log_installs(base_dir: &Path, user_id: &str, identity_key: &[u8; 32]) -> Result<bool> {
     let public = ed25519_dalek::SigningKey::from_bytes(identity_key)
         .verifying_key()
@@ -1070,35 +1086,93 @@ pub fn settle_staged_vault(
     }
 }
 
-/// Move this user's operational roots into memory-only custody, purging the
-/// platform's plaintext copies.
-///
-/// Only ever called where a sealed vault demonstrably exists — just written
-/// ([`set_user_pin`]) or just opened ([`unlock_with_pin`]).
+/// The labels of `user_id`'s roots the platform's store may hold in the clear:
+/// the three a sealed copy seals, then the older seed's. Pre-RFC-0039 accounts
+/// still keep a seed there, and it derives all three of the others — leaving it
+/// behind would make clearing the others pointless.
+fn platform_root_labels(user_id: &str) -> [String; 4] {
+    [
+        kdf_labels::master_secret_keychain_key(user_id),
+        kdf_labels::identity_signing_key(user_id),
+        kdf_labels::operational_cek(user_id),
+        kdf_labels::seed32_keychain_key(user_id),
+    ]
+}
+
+/// The three roots `roots` seals, with their labels: what a sealed copy holds of
+/// `user_id`'s besides the device key.
+fn copy_roots(user_id: &str, roots: &OperationalRoots) -> [(String, zeroize::Zeroizing<String>); 3] {
+    [
+        (kdf_labels::master_secret_keychain_key(user_id), zeroize::Zeroizing::new(hex::encode(roots.master_secret))),
+        (kdf_labels::identity_signing_key(user_id), zeroize::Zeroizing::new(hex::encode(roots.identity_key))),
+        (kdf_labels::operational_cek(user_id), zeroize::Zeroizing::new(hex::encode(roots.cek))),
+    ]
+}
+
+/// Take the three roots a sealed copy seals, the copy just written or just
+/// opened, straight into `user_id`'s entry in memory custody
+/// ([`ProvisioningHost::take_from_copy`]): under their window, or the default
+/// where none is open. Nothing is read from the platform's store and nothing is
+/// written to it. Called only where a sealed copy of exactly these roots
+/// exists, or a restart would be data loss rather than a re-lock.
+fn take_roots_from_copy(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots) -> Result<()> {
+    for (label, value) in copy_roots(user_id, roots) {
+        rt.take_from_copy(&label, &value)
+            .map_err(|e| anyhow!("could not hold {label} in memory custody: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Delete the platform's entries under `user_id`'s three root labels and the
+/// older seed's ([`ProvisioningHost::clear_on_platform`]), asking the platform
+/// for nothing. Once the roots a sealed copy seals are held in memory.
 ///
 /// Failures are logged, not propagated: the caller's operation (setting a
 /// credential, unlocking) has already succeeded, and a keychain that refuses a
 /// delete should not turn that into an error the user cannot act on. It does
 /// mean a plaintext copy may survive on a platform store that misbehaves, so it
-/// is logged at `warn` rather than swallowed.
-pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
-    for label in [
-        kdf_labels::master_secret_keychain_key(user_id),
-        kdf_labels::identity_signing_key(user_id),
-        kdf_labels::operational_cek(user_id),
-        // Pre-RFC-0039 accounts still keep a seed here, and it derives all three
-        // of the above — leaving it behind would make purging the others
-        // pointless.
-        kdf_labels::seed32_keychain_key(user_id),
-    ] {
-        match rt.adopt_root(&label) {
-            Ok(true) => tracing::info!(user_id = %user_id, "purged plaintext {label} from platform storage"),
-            Ok(false) => {}
-            Err(e) => tracing::warn!(
+/// is logged at `warn`, naming the person and no label, rather than swallowed.
+/// No general read answers it for a person with a sealed copy. The repair is
+/// the verb that answers a refused delete ([`repair_roots_from_vault`]).
+fn clear_roots_on_platform(rt: &dyn ProvisioningHost, user_id: &str) {
+    for label in platform_root_labels(user_id) {
+        if rt.clear_on_platform(&label).is_err() {
+            // The store's error text can name the label or a path, so the line
+            // names the person and neither.
+            tracing::warn!(
                 user_id = %user_id,
-                "could not take {label} into memory-only custody: {e}"
-            ),
+                "the platform's store would not delete one of this person's roots; it is read by \
+                 nothing here, and `kotton id unlock {user_id} --repair` says which"
+            );
         }
+    }
+}
+
+/// What a person is told where the copy this device holds for them seals an
+/// identity key their key log does not install, or the key log cannot be read:
+/// nothing was deleted from the platform's store, and what brings the copy up to
+/// date.
+fn copy_behind_the_key_log(user_id: &str, why: &str) -> String {
+    format!(
+        "{why}, so nothing was deleted from this device's platform store and nothing there was \
+         read. Bring the copy up to date with your recovery phrase: `kotton id recover {user_id}`; \
+         the recovery seals a new copy and then deletes those entries"
+    )
+}
+
+/// Why the key log does not show the copy current, in the person's words, or
+/// `None` where it installs the identity key the copy seals.
+fn copy_not_shown_current(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots) -> Option<String> {
+    match key_log_installs(rt.base_dir(), user_id, &roots.identity_key) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "the copy of the keys this device holds for '{user_id}' seals an identity key its key log \
+             does not install"
+        )),
+        Err(e) => Some(format!(
+            "the key log for '{user_id}' could not be read ({e:#}), so the copy of the keys this device \
+             holds could not be shown current"
+        )),
     }
 }
 
@@ -1114,8 +1188,8 @@ pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
 /// own read, from memory alone ([`ProvisioningHost::read_device_key_root`]).
 ///
 /// **Its failure is not the caller's.** It runs once the caller's operation is
-/// durable (the copy written, or the three roots adopted), as
-/// [`adopt_roots_into_memory`] does, so it answers nothing. Where the store
+/// durable (the copy written, or the three roots taken into memory), as
+/// [`clear_roots_on_platform`] does, so it answers nothing. Where the store
 /// refuses the write, or memory reads back a value other than the copy's,
 /// nothing is left held under the label (a value that is not the copy's is
 /// removed) and one line is logged at `warn`. The person's key then reads as
@@ -1124,7 +1198,7 @@ pub fn adopt_roots_into_memory(rt: &dyn ProvisioningHost, user_id: &str) {
 /// again. Where memory holds the key and the platform's store refused the
 /// delete of its own copy, the key is read from memory alone
 /// ([`read_device_key`]) and one line is logged at `warn`, naming the person
-/// and no key, as [`adopt_roots_into_memory`] says of the other roots.
+/// and no key, as [`clear_roots_on_platform`] says of the other roots.
 ///
 /// **Its host is told when it is done**, whichever way it ended: held, not
 /// held, or nothing to adopt ([`ProvisioningHost::device_key_moved`]). A host
@@ -1187,11 +1261,24 @@ fn adopt_device_key(rt: &dyn ProvisioningHost, user_id: &str, roots: &Operationa
     );
 }
 
-/// Open the PIN vault and restore the operational roots to the secrets store.
+/// Open the PIN vault and restore the operational roots it seals into memory
+/// custody, and nowhere else.
 ///
-/// Use this on cold start when the secrets store doesn't have the entry yet —
-/// after a successful call, `get_or_create_record_store` can derive the DB key
-/// as usual.
+/// The copy is opened under `pin`, a rotation's staged copy settled, and the
+/// three roots the copy seals are taken straight into the person's entry in
+/// memory ([`take_roots_from_copy`]), under their window or the default where
+/// none is open. No root is read from the platform's store and none is written
+/// to it: an entry there that reads, differs or cannot be read neither refuses
+/// the unlock nor is written over, and what is held after it is what the copy
+/// seals.
+///
+/// Then, where the key log installs the identity key the copy seals, the
+/// platform's entries under the three root labels and the older seed's are
+/// deleted ([`clear_roots_on_platform`]); a delete the store refuses is logged
+/// at `warn` and is not the unlock's failure. Where the key log does not install
+/// it, or cannot be read, nothing is deleted, and the line at `warn` says what
+/// brings the copy up to date. The device key the copy seals is adopted last
+/// ([`adopt_device_key_from_copy`]).
 pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<()> {
     // The live vault first: it is what proves the credential, so a wrong one is
     // refused — and, on a counting binding, counted — once, not once per file.
@@ -1202,184 +1289,81 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
         roots = staged;
     }
 
-    // Restore the operational roots for this session. `store_operational_roots`
-    // writes through the custody layer, so on a device that already adopted them
-    // they land straight in memory; on one that has not, they land in the
-    // platform store and the adopt below takes them out of it.
-    store_operational_roots(rt.secrets(), user_id, &roots);
-
-    // We just opened the vault, so a durable sealed copy provably exists — the
-    // same precondition `set_user_pin` establishes by writing one. Without this,
-    // every unlock would re-deposit plaintext roots in the keychain and quietly
-    // undo the purge.
-    adopt_roots_into_memory(rt, user_id);
+    // We just opened the vault, so a durable sealed copy of these roots provably
+    // exists — the same precondition `set_user_pin` establishes by writing one.
+    take_roots_from_copy(rt, user_id, &roots)?;
+    match copy_not_shown_current(rt, user_id, &roots) {
+        None => clear_roots_on_platform(rt, user_id),
+        Some(why) => tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why)),
+    }
     adopt_device_key_from_copy(rt, user_id, &roots);
     Ok(())
 }
 
-/// What [`repair_roots_from_vault`] wrote: the labels it restored from the vault.
-/// Empty when every root read and matched — a repair with nothing to repair.
+/// What [`repair_roots_from_vault`] did: the labels it restored from the sealed
+/// copy and asked the platform's store to delete.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootsRepair {
-    pub written: Vec<String>,
+    pub restored: Vec<String>,
 }
 
-/// **Repair the operational roots from the vault the owner's credential opens**
-/// — the one verb that writes a root the store could not read
-/// (`TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
+/// **The repair: restore from the sealed copy, remove the platform's entries,
+/// and say whether the platform let go.** `kotton id unlock --repair` is for one
+/// thing: a person with a sealed copy on this device who wants the platform's
+/// store to hold nothing of their roots, and to be told so. It reads nothing
+/// from that store. In order:
 ///
-/// Every reader refuses a root it cannot read, and the unlock restores roots
-/// only when the store answers that it holds none, so an entry that fails every
-/// read — a keyring `BadEncoding`, a tampered entry — was refused at every door
-/// and never written: the key it might hold was kept, and the owner was locked
-/// out by it. This is the way out, and it is not an overwrite:
+/// 1. **The copy is opened** under `pin`, and a rotation staged by a crash is
+///    settled exactly as [`unlock_with_pin`] settles it.
+/// 2. **The key log must install the identity key the copy seals**
+///    ([`key_log_installs`] answering `Ok(true)`). Where it does not, or cannot
+///    be read, the repair answers an error that says what brings the copy up to
+///    date, with nothing deleted and nothing taken into memory.
+/// 3. **The platform's entry under each of the three root labels and the older
+///    seed's is deleted** ([`ProvisioningHost::clear_on_platform`]). A delete the
+///    store refuses is the repair's error: it names the label and the labels
+///    already cleared, and nothing is taken into memory.
+/// 4. **The copy's three roots are taken into memory**
+///    ([`take_roots_from_copy`]), and the device key the copy seals is adopted
+///    from it as an unlock adopts it ([`adopt_device_key_from_copy`]).
 ///
-/// 1. **The vault is read first**, under `pin`, and a rotation staged by a crash
-///    is settled exactly as [`unlock_with_pin`] settles it. Settling does not
-///    by itself make the vault current — it leaves a stale live vault in place
-///    when the staged one will not open, or when the key log cannot be read —
-///    so **the repair then requires the key log to install the vault's identity
-///    key** ([`key_log_installs`] answering `Ok(true)`), and refuses, writing
-///    nothing, when it does not or cannot be read. Only a vault the log agrees
-///    with may be written into an entry that could not be read: after a crashed
-///    rotation that entry may hold the key the chain admits. What this proves is
-///    the identity key's currency; the master secret and the CEK are trusted
-///    because the vault seals all three together.
-/// 2. **Every root label it could write is read**, and sorted: a store that
-///    answers *none*, or cannot answer, is to be written; a store that answers
-///    is compared with the vault, and **one that differs refuses the whole
-///    repair, naming the label, before anything is written.** An entry that
-///    reads and disagrees is not a failure this verb may resolve — it may be
-///    the newer key — so it is the owner's to look at, not ours to replace.
-/// 3. **Only the labels sorted to be written are written**, each write's error
-///    returned rather than dropped, and each read back: a store that still
-///    cannot read what it was just given is reported, not called repaired.
-/// 4. Then the roots are adopted into memory custody, as every unlock adopts
-///    them. That deletes the platform's plaintext copies — of labels that read
-///    only after they matched the vault, so nothing is lost: the value is held
-///    in memory and sealed in the vault that was just opened.
-///
-/// Returns the labels written; empty when every root read and matched.
+/// Returns the labels restored from the copy and cleared: the three, and the
+/// device key's where the copy seals one. So after a repair that answers `Ok`,
+/// the platform's store holds no entry under the person's master secret,
+/// identity key, content key or seed labels, whatever it held before, as far as
+/// its own answer to each delete says: none was written and none was read. A
+/// plain unlock leaves the same state and only logs where the store would not
+/// let go; the repair is the one that answers it.
 pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<RootsRepair> {
     let mut roots = open_vault_under(rt, user_id, pin)?;
     if let Some(staged) = settle_staged_vault(rt, user_id, pin, &roots) {
         roots = staged;
     }
-    match key_log_installs(rt.base_dir(), user_id, &roots.identity_key) {
-        Ok(true) => {}
-        Ok(false) => {
+    if let Some(why) = copy_not_shown_current(rt, user_id, &roots) {
+        return Err(anyhow!("{}; nothing was taken from the copy", copy_behind_the_key_log(user_id, &why)));
+    }
+    let mut cleared: Vec<String> = Vec::new();
+    for label in platform_root_labels(user_id) {
+        if let Err(e) = rt.clear_on_platform(&label) {
+            let so_far = if cleared.is_empty() {
+                "nothing was cleared before it".to_string()
+            } else {
+                format!("already cleared: {}", cleared.join(", "))
+            };
             return Err(anyhow!(
-                "the vault's identity key for '{user_id}' is not the one its key log installs — \
-                 a rotation may not have reached the vault — so nothing was written; an entry that \
-                 could not be read may hold the key the log admits"
-            ))
+                "this device's platform store would not delete {label}: {e}; {so_far}. Nothing was \
+                 taken from the copy; a plain unlock opens from it"
+            ));
         }
-        Err(e) => {
-            return Err(anyhow!(
-                "the key log for '{user_id}' could not be read, so the vault could not be shown \
-                 current and nothing was written: {e:#}"
-            ))
-        }
+        cleared.push(label);
     }
-    // Each root with the calls it is read and written by: the three through the
-    // store, the device key through custody's own calls for its entry, reading
-    // memory then the platform's store as the store's read does.
-    let mut labelled = vec![
-        Entry::Root(kdf_labels::master_secret_keychain_key(user_id), roots.master_secret),
-        Entry::Root(kdf_labels::identity_signing_key(user_id), roots.identity_key),
-        Entry::Root(kdf_labels::operational_cek(user_id), roots.cek),
-    ];
-    if let Some(device_key) = roots.device_key {
-        labelled.push(Entry::DeviceKey(device_key_label(user_id), device_key));
-    }
-
-    let mut to_write: Vec<&Entry> = Vec::new();
-    for root in &labelled {
-        let (label, sealed) = root.parts();
-        match root.read(rt) {
-            Ok(None) => to_write.push(root),
-            Err(e) => {
-                tracing::warn!(user_id = %user_id, "repair: {label} could not be read and will be written from the vault: {e}");
-                to_write.push(root);
-            }
-            Ok(Some(held)) => {
-                let matches = hex::decode(held.trim()).is_ok_and(|bytes| bytes.as_slice() == sealed.as_slice());
-                if !matches {
-                    return Err(anyhow!(
-                        "{label} reads, and does not hold what the vault seals for '{user_id}'; \
-                         nothing was written. An entry that reads is never written over by a repair \
-                         — it may hold a newer key than the vault"
-                    ));
-                }
-            }
-        }
-    }
-
-    // The writes are not one transaction: a store offers none. So a failure part
-    // way names what was already written, and the owner knows the state left.
-    let mut written: Vec<String> = Vec::new();
-    let so_far = |written: &[String]| {
-        if written.is_empty() {
-            "nothing else was written".to_string()
-        } else {
-            format!("already written from the vault: {}", written.join(", "))
-        }
-    };
-    for root in to_write {
-        let (label, sealed) = root.parts();
-        let hex_value = hex::encode(sealed);
-        if let Err(e) = root.write(rt, &hex_value) {
-            return Err(anyhow!("{label} could not be written from the vault: {e}; {}", so_far(&written)));
-        }
-        written.push(label.to_string());
-        let failed = match root.read(rt) {
-            Ok(Some(back)) if back == hex_value => None,
-            Ok(_) => Some(format!("{label} was written from the vault and does not read back as it")),
-            Err(e) => Some(format!("{label} was written from the vault and still cannot be read: {e}")),
-        };
-        if let Some(why) = failed {
-            return Err(anyhow!("{why}; {}", so_far(&written)));
-        }
-    }
-
-    adopt_roots_into_memory(rt, user_id);
+    take_roots_from_copy(rt, user_id, &roots)?;
     adopt_device_key_from_copy(rt, user_id, &roots);
-    Ok(RootsRepair { written })
-}
-
-/// One root [`repair_roots_from_vault`] reads and may write, with the value the
-/// vault seals for it.
-enum Entry {
-    /// One of the three, read and written through the store.
-    Root(String, [u8; 32]),
-    /// The person's device key, read and written through custody's own calls for
-    /// its entry.
-    DeviceKey(String, [u8; 32]),
-}
-
-impl Entry {
-    fn parts(&self) -> (&str, &[u8; 32]) {
-        match self {
-            Entry::Root(label, sealed) | Entry::DeviceKey(label, sealed) => (label, sealed),
-        }
+    let mut restored: Vec<String> = copy_roots(user_id, &roots).into_iter().map(|(label, _)| label).collect();
+    if roots.device_key.is_some() {
+        restored.push(device_key_label(user_id));
     }
-
-    /// What the store holds under the label: memory, then the platform's store.
-    fn read(&self, rt: &dyn ProvisioningHost) -> Result<Option<String>> {
-        match self {
-            Entry::Root(label, _) => Ok(rt.secrets().get_secret(label)?),
-            Entry::DeviceKey(label, _) => Ok(rt
-                .read_device_key_root(label, ReadsFrom::MemoryThenPlatform)?
-                .map(|(text, _)| text)),
-        }
-    }
-
-    fn write(&self, rt: &dyn ProvisioningHost, value: &str) -> Result<()> {
-        match self {
-            Entry::Root(label, _) => Ok(rt.secrets().set_secret(label, value)?),
-            Entry::DeviceKey(label, _) => rt.keep_device_key_root(label, value),
-        }
-    }
+    Ok(RootsRepair { restored })
 }
 
 /// Open this user's vault under `pin` and return the roots it seals, **without**
@@ -1744,8 +1728,12 @@ mod credential_ladder_tests {
         fn register_device(&self, _: String, _: String) {}
         fn unregister_user_devices(&self, _: &str) {}
         fn restore_device_routes(&self, _: HashMap<String, String>) {}
-        fn adopt_root(&self, _: &str) -> Result<bool> {
-            Ok(false)
+        /// Memory holds nothing here, and the roots stay in the one store.
+        fn take_from_copy(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn clear_on_platform(&self, _: &str) -> Result<()> {
+            Ok(())
         }
         /// Memory holds nothing here: the platform's store, where asked.
         fn read_device_key_root(&self, label: &str, from: ReadsFrom) -> Result<Option<(String, Option<i64>)>> {
@@ -1966,9 +1954,16 @@ mod device_key_tests {
         refuse_deletes: AtomicBool,
         /// Refuses every write of the device key's label while set.
         refuse_device_key_writes: AtomicBool,
+        /// Where the person's sealed copy is written, once a case watches for it.
+        copy: std::sync::Mutex<Option<std::path::PathBuf>>,
+        /// Each label read while the copy at `copy` exists, in order.
+        read_with_a_copy: std::sync::Mutex<Vec<String>>,
     }
     impl SecretsStore for Platform {
         fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+            if self.copy.lock().unwrap().as_ref().is_some_and(|copy| copy.exists()) {
+                self.read_with_a_copy.lock().unwrap().push(key.to_string());
+            }
             self.inner.get_secret(key)
         }
         fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
@@ -2016,8 +2011,11 @@ mod device_key_tests {
         fn register_device(&self, _: String, _: String) {}
         fn unregister_user_devices(&self, _: &str) {}
         fn restore_device_routes(&self, _: HashMap<String, String>) {}
-        fn adopt_root(&self, label: &str) -> Result<bool> {
-            Ok(self.custody.adopt_root(label)?)
+        fn take_from_copy(&self, label: &str, value: &str) -> Result<()> {
+            Ok(self.custody.take_from_copy(label, value)?)
+        }
+        fn clear_on_platform(&self, label: &str) -> Result<()> {
+            Ok(self.custody.clear_on_platform(label)?)
         }
         fn read_device_key_root(&self, label: &str, from: ReadsFrom) -> Result<Option<(String, Option<i64>)>> {
             Ok(self.custody.read_device_key_root(label, from)?)
@@ -2359,9 +2357,41 @@ mod device_key_tests {
 
         let repair = repair_roots_from_vault(&host, USER, PIN).unwrap();
 
-        assert_eq!(repair.written, vec![label()]);
+        assert_eq!(repair.restored.last(), Some(&label()), "the repair names the key it restored");
         assert_eq!(read_bytes(&host).map(|(k, _)| k), Some(key));
         assert_eq!(host.platform.get_secret(&label()).unwrap(), None, "adopted into memory");
+    }
+
+    /// **A seal takes the roots it sealed and asks the platform for none.** A
+    /// person with their roots in the platform's store sets a credential: from
+    /// the write of the copy on, the platform is asked for none of the four
+    /// labels, memory holds the three the copy seals, and the platform holds none
+    /// of the four.
+    #[tokio::test]
+    async fn a_seal_takes_the_roots_it_sealed_and_asks_the_platform_for_none() {
+        let (_tmp, host) = host();
+        let four = platform_root_labels(USER);
+        host.platform.inner.set_secret(&four[3], &"5e".repeat(32)).unwrap();
+        let before: Vec<Option<String>> = four[..3].iter().map(|l| host.platform.get_secret(l).unwrap()).collect();
+        assert!(before.iter().all(Option::is_some), "precondition: her roots are on the platform");
+        *host.platform.copy.lock().unwrap() = Some(user_file(&host, VAULT_FILE));
+
+        set_user_pin(&host, USER, PIN).await.unwrap();
+
+        let read: Vec<String> = host.platform.read_with_a_copy.lock().unwrap().clone();
+        assert!(
+            read.iter().all(|label| !four.contains(label)),
+            "the platform was asked for a root once the copy was written: {read:?}"
+        );
+        *host.platform.copy.lock().unwrap() = None;
+        for (label, value) in four[..3].iter().zip(&before) {
+            assert_eq!(host.custody.held(label).map(|(text, _)| text), value.clone(), "{label} is held in memory");
+        }
+        for label in &four {
+            assert_eq!(host.platform.inner.get_secret(label).unwrap(), None, "{label} is left on the platform");
+        }
+        let sealed = open_vault_under(&host, USER, PIN).unwrap();
+        assert_eq!(Some(hex::encode(sealed.master_secret)), before[0], "the copy seals what was held");
     }
 
     /// Removing the person removes the key from memory and from the platform's

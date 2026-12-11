@@ -464,13 +464,12 @@ impl KottonClient {
         Ok(self.unlock(user_id, pin, false).await?.0)
     }
 
-    /// Unlock as [`Self::unlock_with_pin`] does, and **repair** the operational
-    /// roots from the vault on the way: a root the device could not read or
-    /// does not hold is written from the vault, a root that read is compared
-    /// with it, and a mismatch refuses naming the label. Returns, beside the
-    /// unlock's answer, the labels written — `Some(empty)` when nothing needed
-    /// it, and `None` when the daemon ran no repair (one that predates `repair`
-    /// ignores the field and answers a plain unlock)
+    /// Unlock as [`Self::unlock_with_pin`] does, and **repair**: the operational
+    /// roots are restored from the sealed copy, the platform's store is asked to
+    /// delete its entries of them, and a delete it refuses is the answer's error,
+    /// naming the label. Returns, beside the unlock's answer, the labels restored
+    /// and cleared, and `None` when the daemon ran no repair (one that predates
+    /// `repair` ignores the field and answers a plain unlock)
     /// (`TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
     pub async fn unlock_repairing_roots(&mut self, user_id: &str, pin: &str) -> io::Result<(PinUnlock, Option<Vec<String>>)> {
         self.unlock(user_id, pin, true).await

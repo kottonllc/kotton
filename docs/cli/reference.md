@@ -390,7 +390,7 @@ Unlock this device's session with your daily passphrase
 
 ###### **Options:**
 
-* `--repair` — Repair your keys from your vault while unlocking: a key this device cannot read, or does not hold, is written back from the vault your passphrase opens. A key that reads is checked against the vault and never written over — if one differs, nothing is written and the refusal names it
+* `--repair` — Unlock from your vault and have this device's platform store delete its copies of your keys, and be told whether it did: the keys are restored from the vault your passphrase opens, nothing is read from the platform's store, and a delete it refuses is answered, naming the key
 
 
 

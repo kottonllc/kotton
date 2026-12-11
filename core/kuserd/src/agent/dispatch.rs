@@ -2609,11 +2609,13 @@ async fn answer_request(
             // policy just written, rather than leaving the default that
             // adoption applied. A policy given no credential only narrows the
             // window: to the new policy's where that is earlier, never later.
-            if sealed {
-                custody_window::arm(&held, runtime.as_ref(), base);
+            // Where nothing is held either answers `None`, and the change of
+            // policy answers as it does where something is.
+            let _ = if sealed {
+                custody_window::arm(&held, runtime.as_ref(), base)
             } else {
-                custody_window::narrow(&held, runtime.as_ref(), base);
-            }
+                custody_window::narrow(&held, runtime.as_ref(), base)
+            };
             Ok(UserResponse::LockPolicySet)
         }
         UserRequest::GetLockPolicy { user_id } => match lock_policy::load(base, &user_id) {
