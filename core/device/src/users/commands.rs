@@ -274,6 +274,34 @@ pub async fn create_user(
     ))
 }
 
+/// The person on this device whose key log commits `recovery_key` as an
+/// authority: the lookup a login by recovery key with no name makes, by itself, so
+/// a door can learn the name before it takes that person's lock and then make the
+/// login with the name, which checks the phrase against that name's log again. It
+/// reads the device's list of people and their key logs, and writes nothing.
+pub fn whose_log_commits(base_dir: &Path, recovery_key: &str) -> Result<String> {
+    let seed32 = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?;
+    let registry = storage::load_users(&base_dir.join("system"))?;
+    whose_log_commits_seed(base_dir, &registry, &seed32)
+}
+
+/// [`whose_log_commits`] for a phrase already turned into its seed: the first
+/// person on `registry` whose key log commits it.
+fn whose_log_commits_seed(base_dir: &Path, registry: &storage::UsersRegistry, seed32: &[u8; 32]) -> Result<String> {
+    registry
+        .users
+        .iter()
+        .find(|u| kel_store::load_chain(base_dir, &u.user_id).is_ok_and(|chain| phrase_holds_authority(&chain, seed32)))
+        .map(|u| u.user_id.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "No identity on this device has this recovery phrase as an authority. \
+                 If this device has never held the identity, its key history is not here \
+                 to check the phrase against yet."
+            )
+        })
+}
+
 /// Login with a recovery key (BIP39 mnemonic) on a new or existing device.
 ///
 /// **A phrase is checked against a key log, never taken on a name's word.** The
@@ -305,32 +333,6 @@ pub async fn create_user(
 /// re-resolving the user from the registry. `resident` is the caller's answer to
 /// "is the user the name names already live here?": the registry of live users is
 /// the daemon's, so only the caller can know.
-/// The person on this device whose key log commits `recovery_key` as an
-/// authority: the lookup a login by recovery key with no name makes, by itself, so
-/// a door can learn the name before it takes that person's lock and then make the
-/// login with the name, which checks the phrase against that name's log again. It
-/// reads the device's list of people and their key logs, and writes nothing.
-pub fn whose_log_commits(base_dir: &Path, recovery_key: &str) -> Result<String> {
-    let seed32 = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?;
-    let registry = storage::load_users(&base_dir.join("system"))?;
-    whose_log_commits_seed(base_dir, &registry, &seed32)
-}
-
-fn whose_log_commits_seed(base_dir: &Path, registry: &storage::UsersRegistry, seed32: &[u8; 32]) -> Result<String> {
-    registry
-        .users
-        .iter()
-        .find(|u| kel_store::load_chain(base_dir, &u.user_id).is_ok_and(|chain| phrase_holds_authority(&chain, seed32)))
-        .map(|u| u.user_id.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "No identity on this device has this recovery phrase as an authority. \
-                 If this device has never held the identity, its key history is not here \
-                 to check the phrase against yet."
-            )
-        })
-}
-
 pub async fn login_with_recovery_key(
     rt: &dyn ProvisioningHost,
     recovery_key: &str,

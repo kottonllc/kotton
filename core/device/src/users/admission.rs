@@ -95,15 +95,27 @@ impl Chains {
     }
 
     /// [`adopt_chain_extension`], on the chains alone. The read, the replay and the
-    /// write are one call of the key log's own writer (`kel_store::extend`), under the
-    /// log's own lock and no lock of a person's: the events offered past the log's head
-    /// are appended and the whole replayed, an event it holds is a no-op, and another
-    /// event at a sequence it holds refuses the adoption with nothing written. So a
-    /// peer's adoption and a rotation, an added recovery phrase or a join of the same
-    /// person run one at a time, and each finds the log the other left.
+    /// write are one call of the key log's own writer (`kel_store::extend_held`),
+    /// under the log's own lock and no lock of a person's: the events offered past the
+    /// log's head are appended and the whole replayed, an event it holds is a no-op,
+    /// and another event at a sequence it holds refuses the adoption with nothing
+    /// written. So a peer's adoption and a rotation, an added recovery phrase or a
+    /// join of the same person run one at a time, and each finds the log the other
+    /// left.
+    ///
+    /// An adoption extends only a log this node holds. Where it holds none for
+    /// `user_id`, decided under the log's own lock, nothing is written and nothing
+    /// is made, and events offered are refused: a peer never begins a person's log.
     pub fn adopt(&self, user_id: &str, events: &[KelEvent]) -> io::Result<()> {
-        let chain = kel_store::extend(&self.base, user_id, events)
-            .map_err(|e| io::Error::other(format!("offered events were not adopted: {e:#}")))?;
+        if events.is_empty() {
+            self.admission.learn_chain(&self.chain(user_id));
+            return Ok(());
+        }
+        let chain = kel_store::extend_held(&self.base, user_id, events)
+            .map_err(|e| io::Error::other(format!("offered events were not adopted: {e:#}")))?
+            .ok_or_else(|| {
+                io::Error::other("offered events were not adopted: this node holds no key log for the person; nothing was written")
+            })?;
         self.admission.learn_chain(&chain);
         Ok(())
     }
@@ -130,9 +142,14 @@ impl Chains {
 /// enrolling the node never meets this, because the copy rides the pairing payload
 /// beside a chain that already committed it.
 ///
-/// **Nothing is taken on the peer's word.** Only events past the stored tip are
-/// considered, and the result is replayed from the beginning: each event must be
-/// authorized by the key state its predecessor established. And what the index
+/// **Nothing is taken on the peer's word.** Only a log this node already holds is
+/// extended: where it holds none, nothing is written and the offer is refused. An
+/// offered event at a sequence the log holds is compared with the event held there,
+/// a no-op where it is that event and a refusal, with nothing written, where it is
+/// another; the events past the head are appended, and the result is replayed from
+/// the beginning: each event must be authorized by the key state its predecessor
+/// established. The read, the comparison, the replay and the write are one call
+/// under the key log's own lock ([`Chains::adopt`]). And what the index
 /// learns of an event is the set `kel_verify::committed_set` returns for it, the
 /// set that makes the commitment the event's signature covers, never a set it
 /// merely carries. A peer cannot insert an authority the identity did not sign
@@ -149,9 +166,10 @@ pub fn adopt_chain_extension(
 
 /// Rule 4: write the handshake's verdict down.
 ///
-/// Extends the stored chain with the events the device offered past this node's
-/// tip, replays the whole to be sure, records the device in `paired_nodes`, and
-/// projects it into the live allowlist. Returns the user the device now belongs to.
+/// Extends the chain this node holds with the events the device offered
+/// ([`Chains::adopt`], which begins no chain), replays the whole to be sure,
+/// records the device in `paired_nodes`, and projects it into the live
+/// allowlist. Returns the user the device now belongs to.
 ///
 /// The events were already verified by `admits_device` in the handshake; replaying
 /// again here is cheap and is what keeps a stored chain something this node can
@@ -479,5 +497,53 @@ mod one_writer_tests {
         assert!(adopted.is_err() || rotated.is_err(), "both were answered for one sequence: {log:?}");
         kotton_crypto::kel_verify::resolve_current_key(&log, &kotton_crypto::kel_verify::LocalArbiter, false)
             .expect("the log replays");
+    }
+
+    /// **An adoption begins no log.** The node holds no log for bob. A peer offers a
+    /// chain that replays against itself, from its inception: the adoption is refused,
+    /// and nothing is made for bob, no log, no lock file and no directory. In a second
+    /// run alice's log is held when an adoption is asked, and is gone by the time it
+    /// takes the log's lock (taken off while a writer that changes nothing held the
+    /// lock): the adoption, which decides under the lock, is refused and begins no log.
+    #[test]
+    fn an_adoption_begins_no_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let seed = [42u8; 32];
+        let group = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let krec0 = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+        let inception = build_inception(&group, &[krec0]);
+        let other = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[7u8; 32], 0));
+        let added = build_add_recovery(&inception, &[krec0, other], &group);
+        let offered = [inception.clone(), added];
+        kotton_crypto::kel_verify::resolve_current_key(&offered, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .expect("the offer replays against itself");
+
+        let chains = Chains::new(base.clone(), Admission::default());
+        let adopted = chains.adopt("bob", &offered);
+        assert!(adopted.is_err(), "an adoption began bob's log: {adopted:?}");
+        assert!(!base.join("users").join("bob").exists(), "the adoption made something for bob");
+
+        kel_store::extend(&base, "alice", std::slice::from_ref(&inception)).unwrap();
+        let log = base.join("users").join("alice").join("identity").join("kel.json");
+        assert!(log.exists(), "alice's log is where this case takes it off");
+        let held = holds::hold(&base, "alice");
+        let (b, i) = (base.clone(), inception.clone());
+        let unchanging = std::thread::spawn(move || kel_store::extend(&b, "alice", &[i]));
+        held.reached();
+        let waits = holds::waits_on(&base, "alice");
+        let chains = Chains::new(base.clone(), Admission::default());
+        let peer = offered.clone();
+        let adopting = std::thread::spawn(move || chains.adopt("alice", &peer));
+        assert!(
+            holds::waited_on(&base, "alice", waits + 1, || adopting.is_finished()),
+            "the adoption returned while another writer held the log's lock"
+        );
+        std::fs::remove_file(&log).unwrap();
+        held.release();
+        unchanging.join().unwrap().unwrap();
+        let adopted = adopting.join().unwrap();
+        assert!(adopted.is_err(), "an adoption began alice's log after it was taken off: {adopted:?}");
+        assert!(!log.exists(), "an adoption wrote a log the node no longer held");
     }
 }

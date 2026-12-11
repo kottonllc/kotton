@@ -475,9 +475,15 @@ pub(crate) async fn recover(
     // A recovery of a person this device holds is given their lock as every
     // door that acts on a person here is; a recovery onto a device that holds
     // nothing of them is given the lock of the name it brings on, whose entry
-    // goes with it where the list does not hold the name when it returns.
-    let arriving = !crate::agent::custody_window::registered_exactly(runtime.base_dir(), &user_id);
-    let taken = if arriving { gates.hold(&user_id).await } else { gates.hold_here(runtime.base_dir(), &user_id).await };
+    // goes with it where the list does not hold the name when it returns. A
+    // list that could not be read is neither: the recovery is refused and
+    // changes nothing.
+    use crate::agent::custody_window::{listed, Listed, Refused};
+    let taken = match listed(runtime.base_dir(), &user_id) {
+        Listed::No => gates.hold(&user_id).await,
+        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id).await,
+        Listed::Unread => Err(Refused::ListUnread),
+    };
     let held = match taken {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),

@@ -308,6 +308,10 @@ async fn an_enrolments_install_and_a_lock_run_one_at_a_time() {
     closed(&ctx, "alice");
 
     drop(unlocked(&ctx, "alice").await);
+    // Held before the close takes her end, not inside its reload: there custody holds
+    // her open, so a join that reloaded her store before taking her lock would reload it
+    // keyed, and install it keyed after the close. Inside the close's reload custody
+    // already holds nothing, and that join would reload a cold store and be seen by no read.
     let taking = ctx.gates.holds.hold(holds::CLOSE_TAKING, "alice");
     let mut locking = spawn_lock(&ctx, "alice");
     reached(&taking, &mut locking).await;
@@ -397,6 +401,9 @@ async fn a_door_makes_no_lock_for_a_name_the_device_does_not_hold() {
     assert_eq!(format!("{carols:?}"), format!("{alices:?}"), "carol's answer differs from a person here who is locked");
     assert_eq!(lock_on_request(ctx.residence(), "carol").await, Err(Refused::NotHere), "a lock on request for carol");
     assert!(!ctx.gates.has_lock_for("carol"), "a lock was made for a name the device does not hold");
+    let at_the_door = send(&ctx, &a_session_for(&ctx, "carol"), UserRequest::LockCustody { user_id: "carol".into() }).await;
+    assert!(matches!(at_the_door, UserResponse::CustodyLocked), "the lock on request's door for carol: {at_the_door:?}");
+    assert!(!ctx.gates.has_lock_for("carol"), "the lock on request's door made a lock for carol");
     assert!(!ctx.runtime.holds_a_read_lock_for("carol"), "an entry of the read locks was made for carol");
 
     let weak = UserRequest::CreateUser { user_id: "dave".into(), passphrase: SecretText::new("short") };
@@ -408,11 +415,14 @@ async fn a_door_makes_no_lock_for_a_name_the_device_does_not_hold() {
 /// **A call waiting behind a removal installs nothing and leaves no lock.** With alice's
 /// removal held before anything of hers is stopped, her unlock waits on her lock; released,
 /// the removal returns, the unlock is refused, no store is resident for her, the session the
-/// unlock made is gone and no lock exists for her name.
+/// unlock made is gone and no lock exists for her name. Then the clock's: bob is open and
+/// his window has passed; a pass of the clock names him, and with his removal held, the
+/// pass's close of him waits on his lock; released, the removal returns, the pass closes nothing of his, and no lock
+/// exists for his name.
 #[tokio::test]
 async fn a_call_waiting_behind_a_removal_installs_nothing_and_leaves_no_lock() {
     let temp = a_base();
-    let daemon = created_then_booted(temp.path(), &["alice"]).await;
+    let daemon = Arc::new(created_then_booted(temp.path(), &["alice", "bob"]).await);
     let ctx = daemon.agent_context();
     let alices = unlocked(&ctx, "alice").await;
 
@@ -431,4 +441,59 @@ async fn a_call_waiting_behind_a_removal_installs_nothing_and_leaves_no_lock() {
         "the session the unlock made outlived it"
     );
     assert!(!ctx.gates.has_lock_for("alice"), "a lock exists for her name");
+
+    let bobs = unlocked(&ctx, "bob").await;
+    let now = kotton_common::time::now_secs();
+    assert!(ctx.runtime.custody().set_open_until("bob", now - 1), "bob's window is set to have passed");
+    let asked = ctx.gates.holds.hold(holds::PASS_ASKED, "");
+    let mut passing = {
+        let daemon = Arc::clone(&daemon);
+        tokio::spawn(async move { daemon.close_expired_custody(now).await })
+    };
+    reached(&asked, &mut passing).await;
+    let stopping = ctx.gates.holds.hold(holds::REMOVAL_STOPPING, "bob");
+    let mut removing = spawn_send(&ctx, &bobs, removal("bob"));
+    reached(&stopping, &mut removing).await;
+    let n = waits(&ctx, "bob") + 1;
+    asked.release();
+    tokio::select! {
+        () = ctx.gates.holds.waited_on("bob", n) => {}
+        returned = &mut passing => panic!("the clock's pass returned while bob's removal was held: {returned:?}"),
+    }
+    assert!(!passing.is_finished(), "the clock's pass returned while bob's removal was held");
+    stopping.release();
+    let removed = removing.await.unwrap();
+    assert!(matches!(removed, UserResponse::UserLoggedOut), "bob's removal: {removed:?}");
+    let closed_by_the_pass = passing.await.unwrap();
+    assert!(closed_by_the_pass.is_empty(), "the pass behind bob's removal closed something: {closed_by_the_pass:?}");
+    assert!(ctx.users.get("bob").is_none(), "a store is resident for bob");
+    assert!(!ctx.gates.has_lock_for("bob"), "a lock exists for bob's name after the clock's pass");
+}
+
+/// **A list that cannot be read skips no close and changes nothing else.** Alice is open,
+/// and the device's list of people is made unreadable. Her removal is refused, saying the
+/// list could not be read, and changes nothing: she is still open and on the list. A lock
+/// on request for her closes her: custody holds nothing of hers and no keyed store is
+/// resident for her. The list read again, she is on it.
+#[tokio::test]
+async fn a_list_that_cannot_be_read_skips_no_close_and_changes_nothing_else() {
+    let temp = a_base();
+    let daemon = created_then_booted(temp.path(), &["alice"]).await;
+    let ctx = daemon.agent_context();
+    let alices = unlocked(&ctx, "alice").await;
+    let list = ctx.base.join("system").join("users.json");
+    let as_it_was = std::fs::read(&list).unwrap();
+    std::fs::write(&list, b"{").unwrap();
+
+    let refused = send(&ctx, &alices, removal("alice")).await;
+    let UserResponse::Error { message } = &refused else { panic!("the removal over an unread list: {refused:?}") };
+    assert!(message.contains("could not be read"), "the removal over an unread list: {message}");
+    assert!(ctx.runtime.custody().is_unlocked_for("alice"), "a removal refused closed alice");
+    assert!(keyed(&ctx, "alice"), "a removal refused took her store");
+
+    assert_eq!(lock_on_request(ctx.residence(), "alice").await, Ok(true), "a lock on request over an unread list");
+    closed(&ctx, "alice");
+
+    std::fs::write(&list, &as_it_was).unwrap();
+    assert!(custody_window::registered_exactly(&ctx.base, "alice"), "the device's list lost alice");
 }

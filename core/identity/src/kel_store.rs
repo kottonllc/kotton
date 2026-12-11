@@ -73,29 +73,44 @@ pub fn load_chain(base_dir: &Path, user_id: &str) -> Result<Vec<KelEvent>> {
 /// separate.
 ///
 /// Extends `user_id`'s log with `events`, by the rules above, and answers the log
-/// as it stands after: the events of a create, an added recovery phrase, a
-/// rotation, a join's delivered log and a peer's offered extension.
+/// as it stands after, beginning it where the device holds none: the events of a
+/// create, an added recovery phrase, a rotation and a join's delivered log. A
+/// peer's offered extension comes in by [`extend_held`], which begins no log.
 pub fn extend(base_dir: &Path, user_id: &str, events: &[KelEvent]) -> Result<Vec<KelEvent>> {
-    under_the_logs_lock(base_dir, user_id, |held| {
-        let mut chain = held.to_vec();
-        let mut appended = false;
-        for event in events {
-            match chain.iter().find(|e| e.seq == event.seq) {
-                Some(at) if at == event => {}
-                Some(_) => {
-                    anyhow::bail!(
-                        "the key log holds another event at sequence {}; nothing was written",
-                        event.seq
-                    )
-                }
-                None => {
-                    chain.push(event.clone());
-                    appended = true;
-                }
+    let chain = under_the_logs_lock(base_dir, user_id, Absent::Begin, |held| extended(held, events))?;
+    Ok(chain.unwrap_or_default())
+}
+
+/// [`extend`], for a log this device already holds: the adoption of the events a
+/// peer offers. Where the device holds no log for `user_id` nothing is written and
+/// nothing is made, no log, no directory and no lock file, and the answer is
+/// `None`: a peer extends a log, it never begins one. Whether the log is held is
+/// read again under the log's own lock in the same call, so a log removed while
+/// this waited is not begun again.
+pub fn extend_held(base_dir: &Path, user_id: &str, events: &[KelEvent]) -> Result<Option<Vec<KelEvent>>> {
+    under_the_logs_lock(base_dir, user_id, Absent::Decline, |held| extended(held, events))
+}
+
+/// What [`extend`] writes over `held`: `None` where every event is held already.
+fn extended(held: &[KelEvent], events: &[KelEvent]) -> Result<Option<Vec<KelEvent>>> {
+    let mut chain = held.to_vec();
+    let mut appended = false;
+    for event in events {
+        match chain.iter().find(|e| e.seq == event.seq) {
+            Some(at) if at == event => {}
+            Some(_) => {
+                anyhow::bail!(
+                    "the key log holds another event at sequence {}; nothing was written",
+                    event.seq
+                )
+            }
+            None => {
+                chain.push(event.clone());
+                appended = true;
             }
         }
-        Ok(appended.then_some(chain))
-    })
+    }
+    Ok(appended.then_some(chain))
 }
 
 /// Write `chain` as `user_id`'s whole log, by the rules of [`extend`]: refused
@@ -103,12 +118,22 @@ pub fn extend(base_dir: &Path, user_id: &str, events: &[KelEvent]) -> Result<Vec
 /// written. For the moment a device holds a log it did not build event by event:
 /// a recovery onto a device that fetched it (`RFC-0081`).
 pub fn write_whole(base_dir: &Path, user_id: &str, chain: &[KelEvent]) -> Result<Vec<KelEvent>> {
-    under_the_logs_lock(base_dir, user_id, |held| {
+    let written = under_the_logs_lock(base_dir, user_id, Absent::Begin, |held| {
         if held.len() > chain.len() || held != &chain[..held.len()] {
             anyhow::bail!("the key log held is not the beginning of the one offered; nothing was written");
         }
         Ok((chain.len() > held.len()).then(|| chain.to_vec()))
-    })
+    })?;
+    Ok(written.unwrap_or_default())
+}
+
+/// What a write does where the device holds no log for the person.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Absent {
+    /// Begin one: a create, a join and a recovery, whose ceremony is the authority.
+    Begin,
+    /// Write nothing and make nothing: an adoption of what a peer offers.
+    Decline,
 }
 
 /// Where the key log's own lock is taken: a file beside the log, never the log.
@@ -117,23 +142,42 @@ fn lock_path(base_dir: &Path, user_id: &str) -> PathBuf {
 }
 
 /// Read `user_id`'s log, ask `change` what to write, replay it and write it, all
-/// under the log's own lock. `change` answers `None` for nothing to write.
+/// under the log's own lock. `change` answers `None` for nothing to write. The
+/// answer is the log as it stands after, or `None` where `absent` is
+/// [`Absent::Decline`] and the device holds no log: then nothing was made.
 fn under_the_logs_lock(
     base_dir: &Path,
     user_id: &str,
+    absent: Absent,
     change: impl FnOnce(&[KelEvent]) -> Result<Option<Vec<KelEvent>>>,
-) -> Result<Vec<KelEvent>> {
+) -> Result<Option<Vec<KelEvent>>> {
     let path = kel_path(base_dir, user_id);
-    if let Some(parent) = path.parent() {
-        kotton_common::fs::create_dir_all_owner_only(parent)?;
-    }
     let lock_path = lock_path(base_dir, user_id);
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("open {lock_path:?}"))?;
+    let lock = match absent {
+        Absent::Begin => {
+            if let Some(parent) = path.parent() {
+                kotton_common::fs::create_dir_all_owner_only(parent)?;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| format!("open {lock_path:?}"))?
+        }
+        Absent::Decline => {
+            // No log, no lock file made: the lock file is made only beside a
+            // log, in the directory that holds it.
+            if !path.exists() {
+                return Ok(None);
+            }
+            match std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("open {lock_path:?}"))),
+            }
+        }
+    };
     // Waited for, not refused: another writer holds it for one read, one small
     // write and one rename. Let go when `lock` drops, after the rename.
     if lock.try_lock().is_err() {
@@ -141,21 +185,29 @@ fn under_the_logs_lock(
         holds::waits(&path);
         lock.lock().with_context(|| format!("lock {lock_path:?}"))?;
     }
+    // Read again under the lock: a log removed while this waited is not begun
+    // again by an adoption.
+    if absent == Absent::Decline && !path.exists() {
+        return Ok(None);
+    }
     let held = load_chain(base_dir, user_id)?;
     #[cfg(any(test, feature = "test-support"))]
     holds::at(&path);
     let Some(chain) = change(&held)? else {
-        return Ok(held);
+        return Ok(Some(held));
     };
     resolve_current_key(&chain, &LocalArbiter, false)
         .map_err(|e| anyhow::anyhow!("the key log would not replay ({e}); nothing was written"))?;
     write_file(&path, &chain)?;
-    Ok(chain)
+    Ok(Some(chain))
 }
 
 /// Write `chain` as `user_id`'s whole log, under the log's lock, with no rule of
-/// what it must extend: for a case that plants a log as it wants it. No writer of
-/// a person's log calls it; they come in by [`extend`] and [`write_whole`].
+/// what it must extend: for a case that plants a log as it wants it. Compiled for
+/// cases alone, so no daemon's build holds a write of a key log held to no rule;
+/// every writer of a person's log comes in by [`extend`], [`extend_held`] and
+/// [`write_whole`].
+#[cfg(any(test, feature = "test-support"))]
 pub fn save_chain(base_dir: &Path, user_id: &str, chain: &[KelEvent]) -> Result<()> {
     let path = kel_path(base_dir, user_id);
     if let Some(parent) = path.parent() {
@@ -497,7 +549,8 @@ mod tests {
         resolve_current_key(&held, &LocalArbiter, false).expect("the log replays");
 
         let bytes = std::fs::read(kel_path(&base, user)).unwrap();
-        extend(&base, user, std::slice::from_ref(&added)).expect("an event held is a no-op");
+        let again = extend(&base, user, std::slice::from_ref(&added));
+        assert!(again.is_ok(), "an event held is a no-op: {again:?}");
         assert_eq!(std::fs::read(kel_path(&base, user)).unwrap(), bytes, "an event held wrote the log again");
         assert!(extend(&base, user, std::slice::from_ref(&rotated)).is_err(), "another event at a held sequence was taken");
         assert!(

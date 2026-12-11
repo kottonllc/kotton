@@ -967,4 +967,33 @@ mod one_writer_of_a_tenants_key_log {
         kotton_crypto::kel_verify::resolve_current_key(&log, &kotton_crypto::kel_verify::LocalArbiter, false)
             .expect("the log replays");
     }
+
+    /// **A vault's adoption begins no log.** The vault holds no log for bob, a tenant
+    /// it keeps nothing of. The events offered with a recovery copy, a chain that
+    /// replays against itself from its inception, are refused through the adoption the
+    /// copy is kept with, and nothing is made for bob: no log, no lock file and no
+    /// directory.
+    #[tokio::test]
+    async fn a_vaults_adoption_begins_no_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let runtime = kotton_device::DeviceRuntime::new_with_secrets(
+            base.clone(),
+            kotton_device::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let seed = [42u8; 32];
+        let group = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let krec0 = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+        let inception = build_inception(&group, &[krec0]);
+        let other = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[7u8; 32], 0));
+        let offered = [inception.clone(), build_add_recovery(&inception, &[krec0, other], &group)];
+
+        let adopted = kotton_device::users::admission::adopt_chain_extension(&runtime, "bob", &offered);
+        assert!(adopted.is_err(), "a vault's adoption began bob's log: {adopted:?}");
+        assert!(kel_store::load_chain(&base, "bob").unwrap().is_empty(), "a log was written for bob");
+        assert!(!base.join("users").join("bob").exists(), "the adoption made something for bob");
+    }
 }

@@ -71,7 +71,8 @@ libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher-vendored-ope
 rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
-# `kel_store::holds`, for the case that holds an adoption of a key log inside its lock.
+# `kel_store::holds`, for the case that holds an adoption of a key log inside its lock, and
+# `kel_store::save_chain`, for the cases that plant a key log.
 kotton-identity = { path = "../identity", features = ["test-support"] }
 # Test-only: the signatures a strict check refuses, for the tests that hold each check.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }

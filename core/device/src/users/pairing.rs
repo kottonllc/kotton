@@ -2289,9 +2289,11 @@ mod handed_drive_tests {
                 None,
                 joined,
             )
-            .await
-            .unwrap();
-            assert!(matches!(answer, UserResponse::PairingComplete { .. }), "{join} join: {answer:?}");
+            .await;
+            assert!(
+                matches!(answer, Ok(UserResponse::PairingComplete { .. })),
+                "{join} join of a log the device holds: {answer:?}"
+            );
             left.push(std::fs::read(&log).expect("the join keeps the key log"));
         }
         assert_eq!(left[1], left[0], "the second join wrote the key log again");
