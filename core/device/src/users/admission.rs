@@ -121,8 +121,9 @@ impl Chains {
     }
 }
 
-/// Take the events a peer offered past this node's tip, replay the whole chain,
-/// and keep it — then project it into what this node will admit.
+/// Extend the key log this node already holds with the events a peer offered past its tip,
+/// replay the whole chain, and project it into what this node will admit. An adoption begins
+/// no log: where the node holds none, it answers Error and writes nothing.
 ///
 /// **A blind node's copy of an identity's chain has to track the identity's.**
 /// It is the only thing the node can check a recovery claim against
