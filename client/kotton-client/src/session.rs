@@ -204,8 +204,9 @@ impl UnlockState {
             lines.push((
                 "copy".to_string(),
                 format!(
-                    "{why}, so nothing of your keys is deleted from this device's platform store — bring \
-                     the copy up to date with your recovery phrase: `kotton id recover {user_id}`"
+                    "{why}, so this device's platform store is not asked to delete its entries of your \
+                     master secret, identity key and content key — bring the copy up to date with your \
+                     recovery phrase: `kotton id recover {user_id}`"
                 ),
             ));
         }
@@ -606,8 +607,8 @@ mod tests {
 
     /// **The readout says a copy that is not shown current, and what brings it up
     /// to date.** A copy behind the key log, and a key log that cannot be read,
-    /// each add a line after the vault's: that nothing of the person's keys is
-    /// deleted from the platform's store, and the recovery that brings the copy
+    /// each add a line after the vault's: that the platform's store is not asked
+    /// to delete its entries of the person's roots, and the recovery that brings the copy
     /// up to date, by name. A current copy, and no word on the copy, add none.
     #[test]
     fn the_readout_says_a_copy_not_shown_current_and_what_brings_it_up_to_date() {
@@ -621,7 +622,11 @@ mod tests {
             assert_eq!(lines.len(), 3, "a line for the copy: {lines:?}");
             assert_eq!(lines[2].0, "copy");
             assert!(lines[2].1.contains(why), "{copy:?}: {}", lines[2].1);
-            assert!(lines[2].1.contains("nothing of your keys is deleted"), "{copy:?}: {}", lines[2].1);
+            assert!(
+                lines[2].1.contains("not asked to delete its entries of your master secret"),
+                "{copy:?}: {}",
+                lines[2].1
+            );
             assert!(lines[2].1.contains("`kotton id recover alice`"), "{copy:?}: {}", lines[2].1);
         }
         for copy in [Some(CopyState::Current), None] {

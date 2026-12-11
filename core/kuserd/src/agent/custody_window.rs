@@ -1227,10 +1227,13 @@ mod tests {
         }
     }
 
-    /// What is told where the key log does not show the copy current: nothing was
-    /// deleted, and what to do, by name.
+    /// What is told where the key log does not show the copy current: the
+    /// platform was not asked to delete its root entries, and what to do, by name.
     fn told_what_brings_the_copy_up_to_date(message: &str) {
-        assert!(message.contains("nothing was deleted"), "the refusal says nothing was deleted: {message}");
+        assert!(
+            message.contains("platform store was not asked to delete"),
+            "the refusal says nothing was deleted: {message}"
+        );
         assert!(message.contains("kotton id recover alice"), "the refusal names what to do: {message}");
     }
 
@@ -1304,16 +1307,19 @@ mod tests {
         assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
     }
 
-    /// What `GetUnlockState` says of alice's copy, read with the platform's store
-    /// watched: nothing of hers is read from it for the answer.
-    async fn copy_said(ctx: &crate::agent::AgentContext, keychain: &repair::Keychain) -> Option<kotton_wire::ipc::CopyState> {
+    /// What `GetUnlockState` says of alice's copy on `conn`, read with the
+    /// platform's store watched: nothing of hers is read from it for the answer.
+    async fn copy_said(
+        ctx: &crate::agent::AgentContext,
+        keychain: &repair::Keychain,
+        conn: &repair::Conn,
+    ) -> Option<kotton_wire::ipc::CopyState> {
         keychain.watch();
-        let conn: repair::Conn = Arc::new(std::sync::Mutex::new(None));
         let said = match crate::agent::dispatch::handle_request(
             ctx,
             kotton_wire::ipc::UserRequest::GetUnlockState { user_id: "alice".into() },
             kotton_ipc::Caller::anonymous(),
-            conn,
+            conn.clone(),
         )
         .await
         .unwrap()
@@ -1334,7 +1340,8 @@ mod tests {
     /// after an unlock from a current copy; behind, after a plain unlock from a
     /// copy that seals an identity key the key log does not install; not shown
     /// current, after one where the key log cannot be read. Locked, it says
-    /// nothing of the copy. No answer reads a root from the platform's store.
+    /// nothing of the copy, and open, it says nothing to a connection with no
+    /// session of hers. No answer reads a root from the platform's store.
     #[tokio::test]
     async fn status_says_whether_the_copy_an_unlock_opened_from_is_the_one_the_key_log_installs() {
         use kotton_wire::ipc::CopyState;
@@ -1356,10 +1363,28 @@ mod tests {
                     std::fs::write(&kel, b"not a key log").unwrap();
                 }
             }
-            assert_eq!(copy_said(&ctx, &keychain).await, None, "{run}: locked, the copy is not said");
-            let resp = unlock(&ctx, false).await;
+            let hers: Conn = Arc::new(std::sync::Mutex::new(None));
+            let no_session: Conn = Arc::new(std::sync::Mutex::new(None));
+            assert_eq!(copy_said(&ctx, &keychain, &hers).await, None, "{run}: locked, the copy is not said");
+            let resp = crate::agent::dispatch::handle_request(
+                &ctx,
+                kotton_wire::ipc::UserRequest::UnlockWithPin {
+                    user_id: "alice".into(),
+                    pin: kotton_wire::ipc::SecretText::new(PASSPHRASE),
+                    repair: false,
+                },
+                kotton_ipc::Caller::anonymous(),
+                hers.clone(),
+            )
+            .await
+            .unwrap();
             assert!(matches!(resp, UserResponse::UnlockOk { .. }), "{run}: a plain unlock opens her: {resp:?}");
-            assert_eq!(copy_said(&ctx, &keychain).await, Some(want), "{run}: what status says of the copy");
+            assert_eq!(
+                copy_said(&ctx, &keychain, &no_session).await,
+                None,
+                "{run}: open, the copy is said to a connection with no session of hers"
+            );
+            assert_eq!(copy_said(&ctx, &keychain, &hers).await, Some(want), "{run}: what status says of the copy");
         }
     }
 

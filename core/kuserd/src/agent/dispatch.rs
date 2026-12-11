@@ -2693,10 +2693,12 @@ async fn answer_request(
             // While the keys are held, whether the copy they were opened from is
             // the one the key log installs: read from the identity key held in
             // memory against the key log, and nothing from the platform's store.
-            // Where it is not, an unlock deletes nothing of theirs there, and the
-            // person is told what brings the copy up to date.
+            // Where it is not, an unlock deletes none of their roots' entries
+            // there, and the person is told what brings the copy up to date. A
+            // statement about one person's keys, so answered as the session half
+            // is: only where this connection's live session is theirs.
             let copy = match custody {
-                kotton_wire::ipc::CustodyState::Open { .. } => {
+                kotton_wire::ipc::CustodyState::Open { .. } if session.is_some() => {
                     kotton_identity::provisioning::held_key_log_installs(runtime.as_ref(), &user_id).map(|installs| {
                         match installs {
                             Ok(true) => kotton_wire::ipc::CopyState::Current,

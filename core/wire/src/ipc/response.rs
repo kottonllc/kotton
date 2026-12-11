@@ -252,10 +252,15 @@ pub enum UserResponse {
     /// The PIN unlock succeeded; a fresh session token is ready.
     UnlockOk {
         session_token: crate::ipc::SecretText,
-        /// What a repair did: `Some` with the root labels an unlock with
-        /// `repair` restored from the sealed copy and had the platform's store
-        /// delete, and `None` when no repair ran: a plain unlock, or a daemon
-        /// that predates `repair` and ignored it. Labels only, never a value.
+        /// What a repair did: `Some` with the labels an unlock with `repair`
+        /// restored from the sealed copy, and `None` when no repair ran: a plain
+        /// unlock, or a daemon that predates `repair` and ignored it. The three
+        /// root labels come first; the platform's store was asked to delete its
+        /// entry under each, and under the older seed's label (not listed), and
+        /// said it did. The device key's label follows where the copy seals one:
+        /// that key is adopted as a plain unlock adopts it, and what the platform's
+        /// store answered of its own entry is not carried here. Labels only,
+        /// never a value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repaired: Option<Vec<String>>,
     },
@@ -304,9 +309,10 @@ pub enum UserResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing: Option<crate::ipc::StandingState>,
         /// Whether the sealed copy of the user's keys is the one their key log
-        /// installs, while those keys are held. Absent where nothing is held,
-        /// where the user has no sealed copy here, and where the daemon does not
-        /// say.
+        /// installs, while those keys are held. Answered only where this
+        /// connection's live session is the user's, as `session_live` is.
+        /// Absent where it is not, where nothing is held, where the user has no
+        /// sealed copy here, and where the daemon does not say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         copy: Option<crate::ipc::CopyState>,
     },

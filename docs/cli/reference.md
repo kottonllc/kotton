@@ -390,7 +390,7 @@ Unlock this device's session with your daily passphrase
 
 ###### **Options:**
 
-* `--repair` — Unlock from your vault and have this device's platform store delete its copies of your keys, and be told whether it did: the keys are restored from the vault your passphrase opens, nothing is read from the platform's store, and a delete it refuses is answered, naming the key
+* `--repair` — Unlock from your vault and have this device's platform store delete its copies of your root keys, and be told whether it did: the keys are restored from the vault your passphrase opens, no root key is read from the platform's store, and a delete it refuses is answered, naming the key. Your device key is restored as a plain unlock restores it
 
 
 

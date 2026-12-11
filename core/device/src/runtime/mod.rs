@@ -168,7 +168,8 @@ pub struct DeviceRuntime {
     pub test_hooks: test_hooks::TestHooks,
 
     /// The same object as [`Self::secrets`], typed, so the credential-gated
-    /// operations can reach `adopt_root` / `lock`.
+    /// operations can reach custody's own calls: `take_from_copy`,
+    /// `clear_on_platform`, the device key's three, and `lock`.
     ///
     /// Two handles to one store rather than two stores: every read still goes
     /// through `secrets`, and this only exposes the custody decisions that a
