@@ -53,8 +53,12 @@ chosen store exists and cannot be read.
 `SecretsStore`. It exists so that a user's operational roots, once a sealed vault holds them,
 are kept in this process's memory and not as plaintext in the keychain:
 
-- `adopt_root(label)` takes a root into memory and deletes the platform's copy, as one
-  operation. It is called only once a sealed copy exists, or a restart would lose the key.
+- Custody is built told who has a sealed copy on the device (`told_who_is_sealed`, a question
+  its host answers; `new` builds one without it). `take_from_copy(label, value)` holds the
+  root a sealed copy seals in memory, reading and writing nothing on the platform, and
+  `clear_on_platform(label)` deletes the platform's entry, reading nothing and leaving memory
+  as it was. They are called with the roots of a copy just written or opened, or a restart
+  would lose the key.
 - Roots are held grouped by the identity that owns them (the owner is read from the label,
   never searched for), so `lock_identity(user_id)` drops one person's roots and no one
   else's; `lock()` drops all of them, and every end a read met with them.
@@ -66,8 +70,10 @@ are kept in this process's memory and not as plaintext in the keychain:
   meets first is kept until it is taken, once, whoever met it: one person has one pending end,
   and a person held and open again has none to take. `lock_identity` takes a pending end as it
   takes a held one.
-- A read looks in memory first and then in the platform store; anything that is not a root
-  passes straight through.
+- A read of a root looks in memory, and then, for a person with no sealed copy on the device,
+  in the platform store. For a person with one it answers what memory holds and nothing where
+  memory holds none, without asking the platform store, whatever it holds. Anything that is
+  not a root passes straight through.
 - One root is held by name: a person's device key, kept under a label whose first segment is
   `device_key`, in its owner's entry beside their other roots and under their one deadline.
   Custody reads, writes and adopts it through three calls of its own on `SealedCustody`, each
@@ -77,7 +83,8 @@ are kept in this process's memory and not as plaintext in the keychain:
   crates entitled to the key, with this crate as the key's keeper. For a label that reads as
   that key's however it is spelled (`kdf_labels::reads_as_a_device_key`), the general read
   answers nothing and `held` answers `None`, asking neither memory nor the platform, and the
-  general write and `adopt_root` are refused with an error that names no label and no value;
+  general write, `take_from_copy` and `clear_on_platform` are refused with an error that names
+  no label and no value;
   the general delete removes it from both, as it removes any root. The platform's stores
   beneath are general stores, which keep that entry, for a person with no sealed copy, as
   they keep any other.

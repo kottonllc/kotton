@@ -654,7 +654,7 @@ pub(crate) async fn file_message(
     inner: &DmInner,
     sealed: &SealedDm,
 ) -> Filing {
-    let _filing = filing::once(user_id, &sealed.ephemeral_pub).await;
+    let filing = filing::once(user_id, &sealed.ephemeral_pub).await;
     match host
         .record_query(
             user_id,
@@ -747,11 +747,16 @@ pub(crate) async fn file_message(
     // A **leave notice**, filed now: kept in the channel like any message, and
     // the one remaining member the roster names rotates the channel to an epoch
     // that omits its author; every other member waits for that epoch
-    // ([`rotate_for_leave`]). Here, after the filing and under its `once`, so a
-    // second copy of the same notice — retried, or carried by the vault too —
-    // finds it [`Filing::Held`] above and rotates nothing. A rotation that does
-    // not happen does not unfile the notice: the leave is said, and any member
-    // holding the current key can still remove the leaver.
+    // ([`rotate_for_leave`]). Here, after the filing, by the one copy that
+    // filed it: a second copy of the same notice — retried, or carried by the
+    // vault too — finds it [`Filing::Held`] above and rotates nothing. Its
+    // `once` is let go first. The rotation hands the new epoch to each member's
+    // door, and the filing there takes a lock of the same set, one per process:
+    // held across the hand-off, a member whose grant meets the notice's lock
+    // waits on the elector, and the elector on their answer. A rotation that
+    // does not happen does not unfile the notice: the leave is said, and any
+    // member holding the current key can still remove the leaver.
+    drop(filing);
     if let Some(channel) = inner.channel.as_ref().filter(|_| inner.kind == LEAVE_TYPE) {
         match rotate_for_leave(host, user_id, &channel.channel_did, sender_did, channel.epoch).await {
             AfterLeave::Rotated(epoch) => {

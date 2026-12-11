@@ -27,10 +27,51 @@ static FILING: [Mutex<()>; STRIPES] = [const { Mutex::const_new(()) }; STRIPES];
 
 /// Hold the one lock `id` — a message's sealed ephemeral key, or a key-grant's
 /// — meets for `user_id`, from asking whether it is already filed until it is.
-pub(crate) async fn once(user_id: &str, id: &str) -> MutexGuard<'static, ()> {
+///
+/// No lock of this set is held across a hand-off to a door: the door's filing
+/// takes one of the same set, and where the two meet on one stripe each waits
+/// on the other. A leave notice's lock is let go before its rotation hands the
+/// new epoch out (`delivery::file_message`).
+pub(crate) async fn once(user_id: &str, id: &str) -> Once {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (user_id, id).hash(&mut h);
-    FILING[(h.finish() as usize) % STRIPES].lock().await
+    let guard = FILING[(h.finish() as usize) % STRIPES].lock().await;
+    #[cfg(test)]
+    HELD.lock().unwrap().push((user_id.to_string(), id.to_string()));
+    Once {
+        _guard: guard,
+        #[cfg(test)]
+        key: (user_id.to_string(), id.to_string()),
+    }
+}
+
+/// The lock [`once`] took, held until dropped.
+pub(crate) struct Once {
+    _guard: MutexGuard<'static, ()>,
+    #[cfg(test)]
+    key: (String, String),
+}
+
+/// Which ids [`once`] holds now, by person: the ids themselves, not their
+/// stripes, so another id on the same stripe is never taken for this one.
+#[cfg(test)]
+static HELD: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl Drop for Once {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap();
+        if let Some(at) = held.iter().position(|k| *k == self.key) {
+            held.remove(at);
+        }
+    }
+}
+
+/// The ids [`once`] holds for `user_id` now — for a test to see that a step
+/// runs with one let go.
+#[cfg(test)]
+pub(crate) fn ids_held(user_id: &str) -> Vec<String> {
+    HELD.lock().unwrap().iter().filter(|(u, _)| u == user_id).map(|(_, i)| i.clone()).collect()
 }
 
 /// The locks [`folder`] takes — a set apart from [`FILING`], because a share is
@@ -49,10 +90,10 @@ pub(crate) async fn folder(user_id: &str, dir: &str) -> MutexGuard<'static, ()> 
 }
 
 /// The locks [`outbox_entry`] takes — a set of their own. An entry's lock may be
-/// taken while a message's is held — a leave notice filed under its `once`
-/// rotates the channel, and the new roster takes copies out of the outbox
-/// (`outbox::drop_channel_copies`) — and never the other way round: nothing
-/// holding an entry's lock files a message.
+/// taken while a message's is held, and never the other way round: nothing
+/// holding an entry's lock files a message. A leave notice's rotation, which
+/// takes copies out of the outbox for the new roster
+/// (`outbox::drop_channel_copies`), runs once the notice's `once` is let go.
 static ENTRIES: [Mutex<()>; STRIPES] = [const { Mutex::const_new(()) }; STRIPES];
 
 /// Hold the one lock the outbox entry `id` of `user_id` meets: from asking

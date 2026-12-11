@@ -48,8 +48,12 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         crate::runtime::DeviceRuntime::restore_device_routes(self, routes)
     }
 
-    fn adopt_root(&self, label: &str) -> anyhow::Result<bool> {
-        Ok(self.custody().adopt_root(label)?)
+    fn take_from_copy(&self, label: &str, value: &str) -> anyhow::Result<()> {
+        Ok(self.custody().take_from_copy(label, value)?)
+    }
+
+    fn clear_on_platform(&self, label: &str) -> anyhow::Result<()> {
+        Ok(self.custody().clear_on_platform(label)?)
     }
 
     fn read_device_key_root(

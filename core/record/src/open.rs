@@ -81,10 +81,11 @@ pub struct Locked {
 /// a credential. `UnreadableStore` is recoverable only when the failure is
 /// transient (a locked keychain); a permanent failure of one entry — a keyring
 /// `BadEncoding`, a tampered entry — is refused at every door, a plain unlock
-/// included, and is repaired only by the owner's repair verb: `UnlockWithPin`
-/// with `repair` (`kotton id unlock <name> --repair`), which writes from the
-/// vault only an entry that could not be read or is absent, and refuses when one
-/// that read differs from the vault (`kotton_identity::provisioning::repair_roots_from_vault`,
+/// included. For a person with a sealed copy on the device no read reaches the
+/// platform's store, so neither arises from it: their keys are opened from the
+/// copy, and the owner's repair verb, `UnlockWithPin` with `repair`
+/// (`kotton id unlock <name> --repair`), restores from the copy and has the
+/// platform's store delete its entries (`kotton_identity::provisioning::repair_roots_from_vault`,
 /// `TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
 /// The lock screen does not offer it yet
 /// (`TASK-the-lock-screen-cannot-offer-the-repair-a-failing-keychain-entry-needs`).

@@ -606,6 +606,7 @@ mod tests {
     use kotton_store::runtime::user::UserStore;
     use kotton_wire::ipc::OperatedService;
     use kotton_wire::line::InstanceLine;
+    use kotton_common::crypto::kdf_labels;
 
     /// **An answer not asked for is said by its name and no field**: a
     /// re-pairing answered with something else names the answer, and says
@@ -722,6 +723,48 @@ mod tests {
         assert_ne!(*after.as_bytes(), before, "the premise: the recovery made another key");
         assert_eq!(rt.reachability.standing_keys(), vec![*after.as_bytes()], "one standing is left, under the key the recovery made");
         assert_eq!(crate::runtime::people::on_the_platform(&rt, &platform, "alice"), None, "the platform's store holds her device key");
+    }
+
+    /// **A recovery that brings the copy up to date is followed by the delete.**
+    /// Alice's copy seals an identity key her key log does not install, and the
+    /// platform's store holds her four root labels: an unlock opens her from the
+    /// copy and deletes none of them. The recovery that follows seals a copy the
+    /// key log installs, and then the platform's store holds none of the four.
+    #[tokio::test]
+    async fn a_recovery_that_brings_the_copy_up_to_date_is_followed_by_the_delete() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
+        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let live = open_vault_under(&rt, "alice", OLD_PASSPHRASE).unwrap();
+        let stale = kotton_crypto::OperationalRoots { identity_key: [9u8; 32], ..live };
+        let sealed = kotton_crypto::seal_vault(OLD_PASSPHRASE, &stale, None).unwrap();
+        std::fs::write(rt.base_dir().join("users").join("alice").join(VAULT_FILE), serde_json::to_string(&sealed).unwrap()).unwrap();
+        let four = [
+            kdf_labels::master_secret_keychain_key("alice"),
+            kdf_labels::identity_signing_key("alice"),
+            kdf_labels::operational_cek("alice"),
+            kdf_labels::seed32_keychain_key("alice"),
+        ];
+        for (label, byte) in four.iter().zip(["1a", "1b", "1c", "1d"]) {
+            platform.set_secret(label, &byte.repeat(32)).unwrap();
+        }
+        assert!(rt.custody().lock_identity("alice"));
+
+        rt.unlock_with_pin("alice", OLD_PASSPHRASE).await.expect("the unlock opens her from the copy");
+        for label in &four {
+            assert!(platform.get_secret(label).unwrap().is_some(), "the unlock deleted {label}");
+        }
+
+        let pool = agent_db().await;
+        proved(&rt, &pool, &phrase).await.unwrap();
+        for label in &four {
+            assert_eq!(platform.get_secret(label).unwrap(), None, "after the recovery the platform holds {label}");
+        }
     }
 
     async fn agent_db() -> Arc<SqlitePool> {

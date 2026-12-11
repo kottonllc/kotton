@@ -168,7 +168,8 @@ pub struct DeviceRuntime {
     pub test_hooks: test_hooks::TestHooks,
 
     /// The same object as [`Self::secrets`], typed, so the credential-gated
-    /// operations can reach `adopt_root` / `lock`.
+    /// operations can reach custody's own calls: `take_from_copy`,
+    /// `clear_on_platform`, the device key's three, and `lock`.
     ///
     /// Two handles to one store rather than two stores: every read still goes
     /// through `secrets`, and this only exposes the custody decisions that a
@@ -299,12 +300,17 @@ impl DeviceRuntime {
             .map_err(|e| anyhow::anyhow!("Invalid configuration: {}", e))?;
 
         // Every secrets read in this process goes through custody: operational
-        // roots the user has a sealed vault for are held
-        // in memory here and nowhere else, and everything else passes through
-        // to the platform. Wrapping at construction rather than at call sites
-        // is what makes it impossible to bypass — there is one store, and it
-        // is this one.
-        let custody = Arc::new(SealedCustody::new(secrets));
+        // roots the user has a sealed vault for are held in memory here and
+        // nowhere else, and everything else passes through to the platform.
+        // Custody is told who has a sealed copy on this device, by the one place
+        // that decides (`pin_is_set`), and reads such a person's roots from
+        // memory alone, whatever the platform's store holds. Wrapping at
+        // construction rather than at call sites is what makes it impossible to
+        // bypass — there is one store, and it is this one.
+        let users_dir = base_dir.join("users");
+        let custody = Arc::new(SealedCustody::told_who_is_sealed(secrets, move |owner| {
+            kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
+        }));
         let secrets: Arc<dyn SecretsStore + Send + Sync> = custody.clone();
 
         // Create event bus

@@ -479,6 +479,8 @@ UnlockState
     custody: crate::ipc::CustodyState
     #[serde(default, skip_serializing_if = "Option::is_none")]
     standing: Option<crate::ipc::StandingState>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<crate::ipc::CopyState>
 UserCreated
     did: String
     device_fingerprint: String

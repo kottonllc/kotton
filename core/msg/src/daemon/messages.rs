@@ -4076,6 +4076,9 @@ pub(crate) mod test_node {
         /// Every envelope this node handed to a contact's door, and whose:
         /// nothing travels, so a test hands each to the node it was for.
         pub handed: Mutex<Vec<(String, SealedDm)>>,
+        /// At each hand-off to a door, the ids this person's filing held then
+        /// ([`filing::ids_held`]).
+        pub filing_at_hand_off: Mutex<Vec<Vec<String>>>,
         /// This person's outbox: what waits for a device of its recipient's
         /// to sign for it — a streamed share's manifest and its ranges.
         pub outbox: Mutex<Vec<OutboxEntry>>,
@@ -4136,6 +4139,7 @@ pub(crate) mod test_node {
                 card_names: Mutex::new(Vec::new()),
                 tree: Mutex::new(Vec::new()),
                 handed: Mutex::new(Vec::new()),
+                filing_at_hand_off: Mutex::new(Vec::new()),
                 outbox: Mutex::new(Vec::new()),
                 outbox_reads: std::sync::atomic::AtomicUsize::new(0),
                 shelf: Mutex::new(Vec::new()),
@@ -4244,7 +4248,8 @@ pub(crate) mod test_node {
             Ok(vec![Path::new(())])
         }
         /// Kept, and not carried: what reaches a door is the test's to hand.
-        async fn deliver_on(&self, _: &str, contact_did: &str, _: &Path, request: &ContactRequest) -> Result<ContactResponse, String> {
+        async fn deliver_on(&self, user_id: &str, contact_did: &str, _: &Path, request: &ContactRequest) -> Result<ContactResponse, String> {
+            self.filing_at_hand_off.lock().unwrap().push(crate::daemon::filing::ids_held(user_id));
             self.handed.lock().unwrap().push((contact_did.to_string(), request.sealed().clone()));
             if self.takes.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(ContactResponse::Delivered { stored: true, ack: None });
@@ -5539,6 +5544,34 @@ mod tests_leave {
             assert_eq!(notices.len(), 1, "{}: the notice is kept in the channel", node.did);
             assert_eq!((notices[0]["from_did"].as_str(), notices[0]["channel_did"].as_str()), (Some(SAM), Some(CHANNEL)));
         }
+    }
+
+    /// The elector lets go of the notice's filing lock before it hands the new
+    /// epoch to anyone. The lock is one of a set shared by every filing in the
+    /// process, and the door the grant reaches files it under a lock of the
+    /// same set: held across the hand-off, the two meet on one stripe for some
+    /// pairs of ids, and each waits on the other until the path gives up.
+    ///
+    /// Red when the notice's lock is held through the rotation: the hand-off to
+    /// jordan sees it held.
+    #[tokio::test]
+    async fn the_elector_hands_out_the_new_epoch_with_the_notices_filing_lock_let_go() {
+        let (e3, e4) = (channel_key_generate(), channel_key_generate());
+        let (sam, avery) = (node(SAM, &e3, &e4), node(AVERY, &e3, &e4));
+        let handed = sam_leaves(&sam).await;
+        let notice = to(&handed, AVERY);
+
+        let answer = at_door(&avery, SAM, notice.clone()).await;
+        assert!(matches!(answer, ContactResponse::Delivered { stored: true, .. }), "{answer:?}");
+        assert_eq!(own_epochs(&avery), [3, 4, 5], "avery, the elector, rotates");
+        let grants_out: Vec<String> = avery.handed.lock().unwrap().iter().map(|(d, _)| d.clone()).collect();
+        assert_eq!(grants_out, [JORDAN], "the premise: the new epoch is handed to jordan");
+        let at_hand_off = avery.filing_at_hand_off.lock().unwrap().clone();
+        assert_eq!(at_hand_off.len(), 1);
+        assert!(
+            !at_hand_off[0].contains(&notice.ephemeral_pub),
+            "the notice's filing lock was held while the new epoch was handed to jordan"
+        );
     }
 
     /// **Clause (3).** A notice that waited at the vault is filed by the same

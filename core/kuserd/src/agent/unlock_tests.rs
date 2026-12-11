@@ -4,9 +4,10 @@
 //!
 //! A locked keychain is transient: the person unlocks it and their passphrase
 //! is right. So an unreadable read at boot loads the person keyless — loaded is
-//! not unlocked — and the next unlock makes them whole; and an
-//! unreadable read at an unlock refuses that unlock, closes the session it just
-//! opened, and writes nothing over the roots it could not read.
+//! not unlocked — and the next unlock makes them whole. For a person with a
+//! sealed copy on the device the keychain is not read for a root at all: an
+//! unlock opens them from the copy whatever the keychain answers, and writes no
+//! root to it.
 
 use super::*;
 use kotton_app::daemon::apps::OccupantHost as _;
@@ -135,12 +136,12 @@ async fn a_user_whose_keychain_is_locked_at_boot_is_whole_after_unlock() {
     );
 }
 
-/// **The `UnlockWithPin` arm refuses an unlock whose roots it cannot read, and
-/// closes the session it opened.** The credential was right, so
-/// `try_unlock_with_pin` has already issued a token; the read that follows fails,
-/// and the arm takes the token back and writes nothing.
+/// **The `UnlockWithPin` arm opens a person with a sealed copy from that copy
+/// while the keychain cannot be read, and writes no root to it.** The keychain
+/// is not asked for her roots: the copy is opened under the credential and its
+/// roots are held in memory.
 #[tokio::test]
-async fn the_unlock_arm_that_cannot_read_the_roots_refuses_and_keeps_no_session() {
+async fn the_unlock_arm_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     alice_created(temp.path(), &keychain).await;
@@ -156,20 +157,21 @@ async fn the_unlock_arm_that_cannot_read_the_roots_refuses_and_keeps_no_session(
     )
     .await
     .unwrap();
-    match &resp {
-        UserResponse::Error { message } => {
-            assert!(message.contains("the keychain did not answer"), "the read's error is named: {message}")
-        }
-        other => panic!("an unreadable keychain must refuse the unlock: {other:?}"),
-    }
-    assert_eq!(sessions_for(&ctx, "alice"), 0, "the session the credential opened was closed again");
-    assert_eq!(keychain.written(), Vec::<String>::new(), "no root was restored over the unreadable ones");
+    assert!(matches!(resp, UserResponse::UnlockOk { .. }), "the unlock opens from the copy: {resp:?}");
+    assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
+    assert_eq!(sessions_for(&ctx, "alice"), 1, "the session the credential opened is kept");
+    assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
 }
 
-/// **The lock screen's door refuses the same way** — `open_session`, reached
+/// The labels among `written` that are alice's roots.
+fn alices_roots(written: Vec<String>) -> Vec<String> {
+    written.into_iter().filter(|label| Keychain::is_alices_root(label)).collect()
+}
+
+/// **The lock screen's door opens the same way** — `open_session`, reached
 /// through `OccupantHost::unlock_with_pin`.
 #[tokio::test]
-async fn the_lock_screen_door_that_cannot_read_the_roots_refuses_and_keeps_no_session() {
+async fn the_lock_screen_door_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     alice_created(temp.path(), &keychain).await;
@@ -193,13 +195,10 @@ async fn the_lock_screen_door_that_cannot_read_the_roots_refuses_and_keeps_no_se
     );
 
     keychain.locked.store(true, Ordering::SeqCst);
-    let err = host
-        .unlock_with_pin("alice", PASSPHRASE)
-        .await
-        .expect_err("an unreadable keychain must refuse the unlock");
-    assert!(format!("{err:?}").contains("the keychain did not answer"), "the read's error is named: {err:?}");
-    assert_eq!(sessions_for(&ctx, "alice"), 0, "the session the credential opened was closed again");
-    assert_eq!(keychain.written(), Vec::<String>::new(), "no root was restored over the unreadable ones");
+    host.unlock_with_pin("alice", PASSPHRASE).await.expect("the unlock opens from the copy");
+    assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
+    assert_eq!(sessions_for(&ctx, "alice"), 1, "the session the credential opened is kept");
+    assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
 }
 
 /// What the compositor decides on when the shell starts: the user database the
@@ -214,9 +213,10 @@ async fn what_the_window_meets(ctx: &AgentContext) -> io::Error {
 
 /// **After a boot over a keychain that cannot be read, the window offers the
 /// unlock screen** — the error the compositor meets is `Locked`, not the
-/// "will not open, no credential fixes it" arm. A locked keychain is transient,
-/// and the screen is the only door a person at the machine has to the unlock
-/// that makes them whole.
+/// "will not open, no credential fixes it" arm. For a person with a sealed copy
+/// the keychain is not asked, so the reason is that no key is held; the screen
+/// is the only door a person at the machine has to the unlock that makes them
+/// whole.
 #[tokio::test]
 async fn after_a_locked_keychain_boot_the_window_offers_the_unlock_screen() {
     let temp = tempfile::tempdir().unwrap();
@@ -229,12 +229,13 @@ async fn after_a_locked_keychain_boot_the_window_offers_the_unlock_screen() {
     let e = what_the_window_meets(&ctx).await;
     let locked = kotton_record::open::Locked::in_error(&e);
     assert!(locked.is_some(), "an unreadable keychain must reach the unlock screen, not \"no shell can start\": {e}");
-    assert!(e.to_string().contains("the keychain did not answer"), "and say why: {e}");
+    assert!(e.to_string().contains("no key for 'alice'"), "and say why: {e}");
 }
 
 /// **A user database that is genuinely corrupt still takes the "will not open"
 /// path**: no unlock screen that could never succeed. The keychain answers and
-/// holds the roots; the file is not a database.
+/// holds the roots of a person with no sealed copy on the device, whose roots
+/// are read from it; the file is not a database.
 #[tokio::test]
 async fn a_corrupt_user_database_is_not_offered_the_unlock_screen() {
     let temp = tempfile::tempdir().unwrap();
@@ -248,8 +249,8 @@ async fn a_corrupt_user_database_is_not_offered_the_unlock_screen() {
         .await
         .unwrap();
         runtime.create_user("alice", PASSPHRASE).await.unwrap();
-        // The roots kept in the platform store, as an install without memory
-        // custody keeps them, so the key resolves at the next boot.
+        // The roots kept in the platform store and the sealed copy removed, as a
+        // device that joined keeps a person, so the key resolves at the next boot.
         for label in [
             kdf_labels::master_secret_keychain_key("alice"),
             kdf_labels::identity_signing_key("alice"),
@@ -258,6 +259,7 @@ async fn a_corrupt_user_database_is_not_offered_the_unlock_screen() {
             let value = runtime.secrets().get_secret(&label).unwrap().expect("held");
             keychain.inner.set_secret(&label, &value).unwrap();
         }
+        assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "alice").unwrap(), "her copy, the premise");
     }
     std::fs::write(temp.path().join("users").join("alice").join("agent.db"), b"not a database at all, ever").unwrap();
     let daemon = booted(temp.path(), &keychain).await;
@@ -306,13 +308,13 @@ async fn a_repair_without_the_owners_credential_is_refused_counted_and_writes_no
 }
 
 /// **The repair reaches the account through the unlock arm, and opens it.**
-/// After a restart the roots are in the vault and out of the store — absent, the
-/// case the verb writes as it writes an unreadable one. `UnlockWithPin` with
-/// `repair` and the right passphrase answers `UnlockOk` naming the labels it
-/// wrote, and the resident store is rebuilt with the restored key, exactly as a
-/// plain unlock leaves it.
+/// After a restart the roots are in the vault and out of memory. `UnlockWithPin`
+/// with `repair` and the right passphrase answers `UnlockOk` naming the labels it
+/// restored from the copy and cleared on the platform, the platform's store
+/// holds none of them, and the resident store is rebuilt with the restored key,
+/// exactly as a plain unlock leaves it.
 #[tokio::test]
-async fn the_unlock_arm_repairs_from_the_vault_and_reports_what_it_wrote() {
+async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_cleared() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     alice_created(temp.path(), &keychain).await;
@@ -337,11 +339,14 @@ async fn the_unlock_arm_repairs_from_the_vault_and_reports_what_it_wrote() {
                     kdf_labels::identity_signing_key("alice"),
                     kdf_labels::operational_cek("alice"),
                 ][..]),
-                "the absent roots are written from the vault, and named"
+                "the roots are restored from the copy and cleared, and named"
             );
             // And her device key, sealed beside them and held in memory alone, which the
             // restart lost with them.
-            assert_eq!(repaired.len(), 4, "the device key is written, and nothing else: {repaired:?}");
+            assert_eq!(repaired.len(), 4, "the device key is restored, and nothing else: {repaired:?}");
+            for label in &repaired[..3] {
+                assert_eq!(keychain.inner.get_secret(label).unwrap(), None, "the platform holds {label}");
+            }
         }
         other => panic!("a repair with the owner's credential opens the account: {other:?}"),
     }
