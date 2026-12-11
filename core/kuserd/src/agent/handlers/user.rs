@@ -30,10 +30,19 @@ pub(crate) struct NewIdentity {
     pub display_name: Option<String>,
 }
 
+/// `CreateUser`, and the window's create: one held section. The person's lock,
+/// of the name asked for, is taken before the call into `core/device` (which
+/// writes the roots, the identity label and the key log's first event, keeps the
+/// device key, and seals and adopts) and held until the store is installed, the
+/// person stands, their record is written and their event log runs: a create and
+/// a removal, an unlock or a close of one name run one at a time. Where the
+/// device's list does not hold the name when it returns, the lock's entry goes
+/// with it ([`crate::agent::custody_window::PersonHeld::arrived`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_user(
     runtime: &DeviceRuntime,
     users: &crate::residency::UserRegistry,
+    gates: &crate::agent::custody_window::PersonGates,
     user_dbs: &crate::db::user_db::UserDbMap,
     event_log_tasks: &crate::event_log::EventLogTasks,
     base: &std::path::Path,
@@ -51,7 +60,36 @@ pub(crate) async fn create_user(
             message: e.to_string(),
         });
     }
-    match runtime.create_user(&user_id, &passphrase).await {
+    let held = match gates.hold(&user_id).await {
+        Ok(held) => held,
+        Err(refused) => return Ok(refused.answer(&user_id)),
+    };
+    let created = runtime.create_user(&user_id, &passphrase).await;
+    let answered =
+        created_answer(runtime, users, gates, &held, user_dbs, event_log_tasks, base, &user_id, display_name, created, sessions, stands)
+            .await;
+    held.arrived(base);
+    answered
+}
+
+/// [`create_user`]'s answer, its section held.
+#[allow(clippy::too_many_arguments)]
+async fn created_answer(
+    runtime: &DeviceRuntime,
+    users: &crate::residency::UserRegistry,
+    #[cfg_attr(not(test), allow(unused_variables))] gates: &crate::agent::custody_window::PersonGates,
+    held: &crate::agent::custody_window::PersonHeld,
+    user_dbs: &crate::db::user_db::UserDbMap,
+    event_log_tasks: &crate::event_log::EventLogTasks,
+    base: &std::path::Path,
+    user_id: &str,
+    display_name: Option<String>,
+    created: anyhow::Result<(kotton_identity::provisioning::UserCreationResult, std::sync::Arc<kotton_store::runtime::user::UserStore>)>,
+    sessions: &sessions::SessionMap,
+    stands: &crate::agent::standing::Stands,
+) -> io::Result<UserResponse> {
+    let user_id = user_id.to_owned();
+    match created {
         // Creation hands back the runtime; making it resident is this handler's
         // call, because the registry is the daemon's.
         Ok((result, user_rt)) => {
@@ -78,7 +116,9 @@ pub(crate) async fn create_user(
                 },
                 None => None,
             };
-            users.insert(user_id.clone(), user_rt);
+            users.insert(held, user_rt);
+            #[cfg(test)]
+            gates.at(crate::agent::custody_window::holds::CREATE_INSTALLED, &user_id).await;
             // The store installed, the person stands under the device key the create made,
             // for the window their create opened.
             stands.stands(&user_id).await;
@@ -215,7 +255,10 @@ pub(crate) async fn add_recovery_phrase(
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
 ) -> io::Result<UserResponse> {
-    let held = gates.hold(&user_id).await;
+    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+        Ok(held) => held,
+        Err(refused) => return Ok(refused.answer(&user_id)),
+    };
     let added = kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), &user_id).await;
     drop(held);
     match added {
@@ -302,9 +345,22 @@ fn recovery_copy_taken(answer: UserResponse) -> Result<(), String> {
     }
 }
 
+/// `LoginWithRecoveryKey`: one held section. The person's lock is taken before
+/// the call into `core/device`, which writes the roots and the identity label,
+/// and held until the store is installed and the record written, so a login and
+/// a close, an unlock or a removal of the same person run one at a time. Where
+/// the request names nobody, `core/device` is first asked whose log on this
+/// device commits the phrase, by a call that reads and writes nothing else
+/// (`commands::whose_log_commits`); the lock of that name is taken and the login
+/// made with the name, which checks the phrase against that name's log again
+/// under it. A login for a name not yet on the device is given the lock of the
+/// name it brings on, and its entry goes with it where the list does not hold
+/// the name when it returns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn login_with_recovery_key(
     runtime: &DeviceRuntime,
     users: &crate::residency::UserRegistry,
+    gates: &crate::agent::custody_window::PersonGates,
     recovery_key: String,
     device_name: Option<String>,
     user_id: Option<String>,
@@ -322,21 +378,35 @@ pub(crate) async fn login_with_recovery_key(
             });
         }
     }
-    match runtime
-        .login_with_recovery_key(
-            &recovery_key,
-            user_id.as_deref(),
-            device_name,
-            user_id.as_deref().and_then(|u| users.get(u)),
-        )
-        .await
-    {
+    let name = match user_id {
+        Some(name) => Ok(name),
+        None => kotton_device::users::commands::whose_log_commits(runtime.base_dir(), &recovery_key),
+    };
+    let held = match &name {
+        Ok(name) => match gates.hold(name).await {
+            Ok(held) => Some(held),
+            Err(refused) => return Ok(refused.answer(name)),
+        },
+        Err(_) => None,
+    };
+    let logged_in = match &name {
+        Ok(name) => {
+            runtime
+                .login_with_recovery_key(&recovery_key, Some(name), device_name, users.get(name))
+                .await
+        }
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    };
+    let answered = match logged_in {
         Ok((uid, device_fingerprint, user_rt)) => {
+            // The login was made with the name the lock is of, so it answers
+            // that name.
+            let held = held.as_ref().expect("a login that succeeded was made under its person's lock");
             // Login hands back the runtime, so the DID comes from the handle we
             // were given rather than from a second lookup of the user we just
             // logged in.
             let did = user_rt.did().to_string();
-            users.insert(uid.clone(), user_rt);
+            users.insert(held, user_rt);
             // An identity arriving by recovery has no display name on this
             // device yet; the shell draws its fallbacks until one is set.
             let _ = device_users::register(runtime.base_dir(), &uid, &did, None);
@@ -372,7 +442,11 @@ pub(crate) async fn login_with_recovery_key(
                 message: e.to_string(),
             })
         }
+    };
+    if let Some(held) = held {
+        held.arrived(runtime.base_dir());
     }
+    answered
 }
 
 /// `Recover`: the verb that makes a cold `login`'s claim good, from the words
@@ -398,10 +472,34 @@ pub(crate) async fn recover(
     passphrase: String,
     vault_line: String,
 ) -> io::Result<UserResponse> {
-    let held = gates.hold(&user_id).await;
-    let recovered =
-        kotton_device::users::recover::recover(runtime, users, db, &user_id, &recovery_key, &passphrase, &vault_line)
-            .await;
+    // A recovery of a person this device holds is given their lock as every
+    // door that acts on a person here is; a recovery onto a device that holds
+    // nothing of them is given the lock of the name it brings on, whose entry
+    // goes with it where the list does not hold the name when it returns. A
+    // list that could not be read is neither: the recovery is refused and
+    // changes nothing.
+    use crate::agent::custody_window::{listed, Listed, Refused};
+    let taken = match listed(runtime.base_dir(), &user_id) {
+        Listed::No => gates.hold(&user_id).await,
+        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id).await,
+        Listed::Unread => Err(Refused::ListUnread),
+    };
+    let held = match taken {
+        Ok(held) => held,
+        Err(refused) => return Ok(refused.answer(&user_id)),
+    };
+    // Its install is made under the lock this door holds, lent to the host it
+    // hands over, which installs for this person and no other.
+    let recovered = kotton_device::users::recover::recover(
+        runtime,
+        &crate::residency::LentLock::new(users, &held),
+        db,
+        &user_id,
+        &recovery_key,
+        &passphrase,
+        &vault_line,
+    )
+    .await;
     #[cfg(test)]
     gates.at(crate::agent::custody_window::holds::RECOVER_INSTALLED, &user_id).await;
     match recovered {
@@ -415,7 +513,7 @@ pub(crate) async fn recover(
             // Then, under the same lock, the person stands under the device key the recovery
             // made: where they stood under another, that standing is replaced, and one is left.
             stands.stands(&user_id).await;
-            drop(held);
+            held.arrived(runtime.base_dir());
             let _ = device_users::register(runtime.base_dir(), &user_id, &done.did, None);
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
@@ -447,6 +545,7 @@ pub(crate) async fn recover(
             })
         }
         Err(e) => {
+            held.arrived(runtime.base_dir());
             let _ = runtime.event_bus().publish(Event::with_payload(
                 EventCategory::Auth,
                 EventLevel::Warn,
@@ -473,7 +572,10 @@ pub(crate) async fn rotate_identity(
     recovery_key: String,
     credential: Option<String>,
 ) -> io::Result<UserResponse> {
-    let held = gates.hold(&user_id).await;
+    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+        Ok(held) => held,
+        Err(refused) => return Ok(refused.answer(&user_id)),
+    };
     let rotated = runtime
         .rotate_identity_via_mnemonic(&user_id, &recovery_key, credential.as_deref())
         .await;

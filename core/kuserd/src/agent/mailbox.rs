@@ -609,7 +609,7 @@ mod tests {
                 reach: None,
             };
             store.write_member(&member).await.expect("the card is written");
-            users.insert(person.to_string(), store);
+            users.install_for_a_case(person.to_string(), store);
         }
         assert!(refresh(&runtime, &users, &RecordStores::new(), &mut Kept::default()).await, "a read failed");
 

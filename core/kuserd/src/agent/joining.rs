@@ -206,7 +206,8 @@ impl Ceremonies {
 
         let out = kotton_device::users::pairing::handle_device_admit(
             Arc::clone(&self.runtime),
-            Arc::new(self.users.clone()) as Arc<dyn kotton_device::users::residency::Residency>,
+            Arc::new(crate::residency::Installs::new(&self.users, &self.gates, self.runtime.base_dir()))
+                as Arc<dyn kotton_device::users::residency::Residency>,
             Arc::clone(&self.db),
             Arc::clone(&self.device_db),
             // The set of the person who admits, where they stand; the row this writes seeds it

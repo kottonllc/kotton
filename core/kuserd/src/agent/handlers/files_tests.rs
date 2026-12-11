@@ -46,7 +46,7 @@ mod reassembly_tests {
             .create_user("alice", TEST_PASSPHRASE)
             .await
             .expect("create_user");
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
         (dir, Arc::new(rt), users)
     }
 
@@ -774,7 +774,7 @@ mod pin_tests {
         )
         .unwrap();
         let users = UserRegistry::new();
-        users.insert("alice".to_string(), Arc::new(blind));
+        users.install_for_a_case("alice".to_string(), Arc::new(blind));
 
         let first = write(&rt, &users, "a/first", "aaaa").await;
         assert!(matches!(first, UserResponse::Ok), "the first write pins the mount: {first:?}");

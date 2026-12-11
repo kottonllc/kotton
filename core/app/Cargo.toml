@@ -47,6 +47,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # production, which is what the `Host` trait each of those files takes exists
 # to prevent.
 kotton-store = { path = "../store" }
+# Test-only: `kel_store::save_chain`, which plants a key log for a case and is compiled for
+# cases alone.
+kotton-identity = { path = "../identity", features = ["test-support"] }
 tempfile = "3.8"
 
 [lints]

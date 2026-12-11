@@ -843,13 +843,7 @@ pub(super) fn not_a_user_id(user_id: &str) -> Option<UserResponse> {
         .map(|e| UserResponse::Error { message: e.to_string() })
 }
 
-/// Whether the device's list of people (`system/users.json`) names `user_id`,
-/// byte for byte, with no folding of case. A list that cannot be read names
-/// nobody.
-fn registered_exactly(base: &Path, user_id: &str) -> bool {
-    kotton_device::registry::load_users(&base.join("system"))
-        .is_ok_and(|registry| registry.users.iter().any(|u| u.user_id == user_id))
-}
+use custody_window::registered_exactly;
 
 /// The verb's answer, once [`request_entry`] has passed it.
 ///
@@ -926,6 +920,7 @@ async fn answer_request(
             handlers::user::create_user(
                 runtime,
                 users,
+                gates,
                 user_dbs,
                 event_log_tasks,
                 base,
@@ -975,14 +970,17 @@ async fn answer_request(
             // standing at once, before anything of theirs is stopped, removed
             // or deleted. Their lock goes with them, and so, last, does the
             // lock a read of their key and its change of the table share.
-            let held = gates.hold(&user_id).await;
+            let held = match gates.hold_here(base, &user_id).await {
+                Ok(held) => held,
+                Err(refused) => return Ok(refused.answer(&user_id)),
+            };
             runtime.custody().lock_identity(&user_id);
             runtime.person_leaves(&user_id);
             #[cfg(test)]
             gates.at(custody_window::holds::REMOVAL_STOPPING, &user_id).await;
             crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
             record_stores.remove(&user_id);
-            users.remove(&user_id);
+            users.remove(&held);
             crate::db::user_db::evict(user_dbs, &user_id).await;
             let result = handlers::user::logout_user(runtime, user_id.clone(), sessions).await;
             // The directory is gone (or the attempt failed); either way the
@@ -1002,6 +1000,7 @@ async fn answer_request(
             handlers::user::login_with_recovery_key(
                 runtime,
                 users,
+                gates,
                 recovery_key.expose().to_owned(),
                 device_name,
                 user_id,
@@ -2567,7 +2566,10 @@ async fn answer_request(
             // From the seal to the arm, under the person's lock: the seal adopts
             // the roots it seals, and no close or unlock of this person falls
             // between the seal, the record and the window it arms.
-            let held = gates.hold(&user_id).await;
+            let held = match gates.hold_here(base, &user_id).await {
+                Ok(held) => held,
+                Err(refused) => return Ok(refused.answer(&user_id)),
+            };
             // Keep the at-rest vault in sync with the credential: sealing the
             // three operational roots under the same secret lets a later
             // `UnlockWithPin` restore them after keychain loss.
@@ -2671,7 +2673,10 @@ async fn answer_request(
             // rebuilt cold, before the answer is given. The platform's store is
             // read after the lock is let go, so a store slow to answer delays
             // this answer and no close of the person.
-            let (open_until, standing) = custody_window::answered_after_close(ctx.residence(), &user_id).await;
+            let (open_until, standing) = match custody_window::answered_after_close(ctx.residence(), &user_id).await {
+                Ok(answered) => answered,
+                Err(refused) => return Ok(refused.answer(&user_id)),
+            };
             let custody = match open_until {
                 Some(until) => kotton_wire::ipc::CustodyState::Open { until },
                 None => {
@@ -2721,8 +2726,12 @@ async fn answer_request(
             if let Some(refused) = not_a_user_id(&user_id) {
                 return Ok(refused);
             }
-            custody_window::lock_now(ctx.residence(), &user_id).await;
-            Ok(UserResponse::CustodyLocked)
+            // For a name the device does not hold no lock is made and nothing
+            // closed, and the answer is a locked person's, as for one here.
+            match custody_window::lock_on_request(ctx.residence(), &user_id).await {
+                Ok(_) | Err(custody_window::Refused::NotHere) => Ok(UserResponse::CustodyLocked),
+                Err(refused) => Ok(refused.answer(&user_id)),
+            }
         }
         UserRequest::ContactAdd {
             user_id,
@@ -2762,7 +2771,10 @@ async fn answer_request(
             }
             // The binding seals the person's roots under the bound key and
             // adopts them: under the person's lock, as every seal is.
-            let _held = gates.hold(&user_id).await;
+            let _held = match gates.hold_here(base, &user_id).await {
+                Ok(held) => held,
+                Err(refused) => return Ok(refused.answer(&user_id)),
+            };
             match runtime.bind_device(&user_id, credential.expose()).await {
                 Ok(()) => Ok(UserResponse::DeviceBound {
                     backend: "TPM".to_string(),

@@ -177,7 +177,7 @@ pub async fn create_user(
     // Persist the head of the user's KEL. Own-identity resolution
     // (grant issuance/verification via `KelResolver`) replays this locally — no
     // network — honoring the machine-count invariant.
-    kel_store::append_event(rt.base_dir(), user_id, &inception)?;
+    kel_store::extend(rt.base_dir(), user_id, std::slice::from_ref(&inception))?;
 
     // No recovery bundle here: there is no phrase yet to seal one under.
     // `add_recovery_phrase` writes it when a person sets recovery up.
@@ -274,6 +274,34 @@ pub async fn create_user(
     ))
 }
 
+/// The person on this device whose key log commits `recovery_key` as an
+/// authority: the lookup a login by recovery key with no name makes, by itself, so
+/// a door can learn the name before it takes that person's lock and then make the
+/// login with the name, which checks the phrase against that name's log again. It
+/// reads the device's list of people and their key logs, and writes nothing.
+pub fn whose_log_commits(base_dir: &Path, recovery_key: &str) -> Result<String> {
+    let seed32 = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?;
+    let registry = storage::load_users(&base_dir.join("system"))?;
+    whose_log_commits_seed(base_dir, &registry, &seed32)
+}
+
+/// [`whose_log_commits`] for a phrase already turned into its seed: the first
+/// person on `registry` whose key log commits it.
+fn whose_log_commits_seed(base_dir: &Path, registry: &storage::UsersRegistry, seed32: &[u8; 32]) -> Result<String> {
+    registry
+        .users
+        .iter()
+        .find(|u| kel_store::load_chain(base_dir, &u.user_id).is_ok_and(|chain| phrase_holds_authority(&chain, seed32)))
+        .map(|u| u.user_id.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "No identity on this device has this recovery phrase as an authority. \
+                 If this device has never held the identity, its key history is not here \
+                 to check the phrase against yet."
+            )
+        })
+}
+
 /// Login with a recovery key (BIP39 mnemonic) on a new or existing device.
 ///
 /// **A phrase is checked against a key log, never taken on a name's word.** The
@@ -321,21 +349,7 @@ pub async fn login_with_recovery_key(
     // no name, the local log that commits it.
     let user_id = match user_id_hint {
         Some(name) => name.to_string(),
-        None => registry
-            .users
-            .iter()
-            .find(|u| {
-                kel_store::load_chain(rt.base_dir(), &u.user_id)
-                    .is_ok_and(|chain| phrase_holds_authority(&chain, &seed32))
-            })
-            .map(|u| u.user_id.clone())
-            .ok_or_else(|| {
-                anyhow!(
-                    "No identity on this device has this recovery phrase as an authority. \
-                     If this device has never held the identity, its key history is not here \
-                     to check the phrase against yet."
-                )
-            })?,
+        None => whose_log_commits_seed(rt.base_dir(), &registry, &seed32)?,
     };
     let user_id = &user_id;
     let chain = kel_store::load_chain(rt.base_dir(), user_id)?;
@@ -848,7 +862,7 @@ pub async fn add_recovery_phrase(
     let sk = ed25519_dalek::SigningKey::from_bytes(&signing_bytes);
 
     let event = kotton_crypto::kel_verify::build_add_recovery(prev, &set, &sk);
-    kotton_identity::kel_store::append_event(base_dir, user_id, &event)?;
+    kotton_identity::kel_store::extend(base_dir, user_id, std::slice::from_ref(&event))?;
 
     // Seal recovery copies of the random roots under the new phrase. Until this
     // point the identity had no phrase, so there was nothing to seal them to.
@@ -1116,7 +1130,7 @@ pub async fn rotate_identity_to_key(
         .map_err(|e| anyhow!("keep the retiring identity key: {e}"))?;
     }
 
-    kotton_identity::kel_store::append_event(base_dir, user_id, &rotation)?;
+    kotton_identity::kel_store::extend(base_dir, user_id, std::slice::from_ref(&rotation))?;
 
     // Replace the operational identity key so all future signing uses the new key.
     // The AID (UserRecord.did) is unchanged — the identity is continuous.

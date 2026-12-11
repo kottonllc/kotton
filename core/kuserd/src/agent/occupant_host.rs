@@ -1263,6 +1263,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         let created = handlers::user::create_user(
             self.runtime,
             self.users,
+            self.gates,
             self.user_dbs,
             self.event_log_tasks,
             self.base,

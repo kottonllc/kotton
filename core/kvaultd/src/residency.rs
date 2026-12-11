@@ -40,14 +40,39 @@ impl Pools {
             .collect()
     }
 
+    /// Make `store` resident for `user_id`: the vault's own install, at its
+    /// start and for a pool it opens.
+    pub fn insert(&self, user_id: String, store: Arc<UserStore>) {
+        self.stores.write().unwrap().insert(user_id, store);
+    }
+
     pub fn remove(&self, user_id: &str) -> bool {
         self.stores.write().unwrap().remove(user_id).is_some()
     }
 }
 
+/// A vault answers a ceremony's installs with nothing held: it keeps no person's
+/// lock, holds no custody and opens nobody, so there is no unlock or close of a
+/// person here for an install to run beside. A store is made resident as it is
+/// handed, and a reload is run and installed in the order it is asked.
+#[async_trait::async_trait]
 impl Residency for Pools {
-    fn insert(&self, user_id: String, store: Arc<UserStore>) {
-        self.stores.write().unwrap().insert(user_id, store);
+    async fn install(&self, user_id: &str, store: Arc<UserStore>) -> std::io::Result<()> {
+        self.stores.write().unwrap().insert(user_id.to_string(), store);
+        Ok(())
+    }
+
+    async fn reload_and_install(
+        &self,
+        runtime: &kotton_device::DeviceRuntime,
+        user_id: &str,
+        first: kotton_device::users::residency::First<'_>,
+    ) -> std::io::Result<Arc<UserStore>> {
+        use kotton_device::users::DeviceUsers as _;
+        first()?;
+        let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+        self.stores.write().unwrap().insert(user_id.to_string(), Arc::clone(&store));
+        Ok(store)
     }
 
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {

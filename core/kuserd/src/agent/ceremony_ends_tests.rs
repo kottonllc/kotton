@@ -395,7 +395,7 @@ async fn the_ceremony_ended_and_admitted_nothing(
         ctx.pending_confirms.lock().await.is_empty(),
         "a confirmation is still parked for a ceremony whose stream closed"
     );
-    let alice = kotton_device::users::residency::Residency::get(&ctx.users, "alice").expect("alice is resident");
+    let alice = ctx.users.get("alice").expect("alice is resident");
     let contacts = alice.list_contacts().await.expect("alice's contacts read");
     assert!(contacts.is_empty(), "a contact was admitted after the ceremony's stream closed: {contacts:?}");
 }

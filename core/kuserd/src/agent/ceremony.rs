@@ -233,7 +233,7 @@ impl Ceremonies {
             Side::Start { label, ttl_seconds } => {
                 kotton_device::users::contacts::handle_contact_pair_start(
                     Arc::clone(&self.runtime),
-                    Arc::new(self.users.clone())
+                    Arc::new(crate::residency::Installs::new(&self.users, &self.gates, self.runtime.base_dir()))
                         as Arc<dyn kotton_device::users::residency::Residency>,
                     self.pending_confirms.clone(),
                     user_id.clone(),
@@ -245,7 +245,7 @@ impl Ceremonies {
             Side::Join { code, label } => {
                 kotton_device::users::contacts::handle_contact_pair_join(
                     Arc::clone(&self.runtime),
-                    Arc::new(self.users.clone())
+                    Arc::new(crate::residency::Installs::new(&self.users, &self.gates, self.runtime.base_dir()))
                         as Arc<dyn kotton_device::users::residency::Residency>,
                     self.pending_confirms.clone(),
                     user_id.clone(),

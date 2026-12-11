@@ -20,24 +20,89 @@
 //! `load_users` set this precedent before either of them — "Returns the loaded users;
 //! registering them is the caller's." This is that rule where the registering cannot
 //! wait until the end.
+//!
+//! ## What is held across an install
+//!
+//! A person's resident store is installed only under that person's lock, which is
+//! the host's: every writer of a person's store runs one at a time with that person's
+//! other doors (an unlock, a close, a removal), so when a close returns the person's
+//! resident store holds no key, and when a removal returns none is resident. A
+//! ceremony waits on the network and cannot hold that lock for its length, and
+//! `core/device` names no lock type and holds no lock of custody or of the table of
+//! standings when it calls here. So a ceremony asks for each install as one whole act
+//! the host answers under the person's lock: [`Residency::install`] makes a store it
+//! built resident, and [`Residency::reload_and_install`] runs a step of the
+//! ceremony's, reloads the person's store and makes it resident, in that order. The
+//! reload is inside the act because a store binds its key when it loads: a close
+//! that fell between a reload made outside the lock and its install would leave a
+//! keyed store resident for a person custody holds nothing of. The decision is
+//! "Every install, removal and reload of a person's store happens under that
+//! person's lock".
 
+use std::io;
 use std::sync::Arc;
 
 use kotton_store::runtime::user::UserStore;
 
+use crate::DeviceRuntime;
+
+/// A step a ceremony hands over to be run under the person's lock before the
+/// reload ([`Residency::reload_and_install`]). Not `async`, so nothing is waited on
+/// under the lock but the step's own writes, and it shows the host nothing: the
+/// host runs it and reads only whether it failed.
+pub type First<'a> = Box<dyn FnOnce() -> io::Result<()> + Send + 'a>;
+
 /// The host's live user map, as much of it as a ceremony needs.
 ///
-/// Deliberately two methods. A ceremony makes a user resident and reads one back;
+/// Deliberately three methods. A ceremony makes a user resident and reads one back;
 /// it never asks *which* users exist, and nothing here would let it — that is
 /// residency's own question, and residency is the daemon's.
+#[async_trait::async_trait]
 pub trait Residency: Send + Sync {
-    /// Make `store` the live handle for `user_id`, replacing any current one.
+    /// Make `store` the live handle for `user_id`, replacing any current one, as
+    /// one act under the person's lock where the host keeps one. A host refuses,
+    /// installing nothing, where it no longer holds the person.
+    async fn install(&self, user_id: &str, store: Arc<UserStore>) -> io::Result<()>;
+
+    /// Run `first`, reload `user_id`'s store through `runtime`, and make it the live
+    /// handle, in that order and as one act under the person's lock where the host
+    /// keeps one; answer the store installed. Nothing is reloaded or installed where
+    /// `first` fails, and nothing is installed where the host no longer holds the
+    /// person.
     ///
     /// Replacement is the point during enrollment: a re-join swaps in a
     /// CEK-refreshed handle, and in-flight requests holding the old `Arc` finish
     /// against it.
-    fn insert(&self, user_id: String, store: Arc<UserStore>);
+    async fn reload_and_install(
+        &self,
+        runtime: &DeviceRuntime,
+        user_id: &str,
+        first: First<'_>,
+    ) -> io::Result<Arc<UserStore>>;
 
     /// `user_id`'s live handle, or `None` when that user is not resident.
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>>;
+}
+
+/// A host that keeps nobody resident: it runs a ceremony's step and reloads, and
+/// installs nothing. For cases of a ceremony that asks for no store back.
+#[cfg(test)]
+pub(crate) struct NobodyResident;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Residency for NobodyResident {
+    async fn install(&self, _: &str, _: Arc<UserStore>) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn reload_and_install(&self, runtime: &DeviceRuntime, user_id: &str, first: First<'_>) -> io::Result<Arc<UserStore>> {
+        use crate::users::DeviceUsers as _;
+        first()?;
+        runtime.reload_user_runtime(user_id).await.map_err(io::Error::other)
+    }
+
+    fn get(&self, _: &str) -> Option<Arc<UserStore>> {
+        None
+    }
 }

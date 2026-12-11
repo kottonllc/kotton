@@ -70,7 +70,7 @@ mod b3_tests {
             .create_user("alice", TEST_PASSPHRASE)
             .await
             .expect("create_user");
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
         let rt = Arc::new(rt);
         let resources = crate::residency::DaemonUserResources::new(
             users,

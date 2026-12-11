@@ -11,7 +11,9 @@
 //! and a connection admitted under the old one would be served nothing.
 //!
 //! It is called at start for each resident, at an unlock (`custody_window::open_person`), at a
-//! create, at a join's end and at a recovery's end. Leaving is the close's, the removal's and the
+//! create, at a join's end and at a recovery's end, each under the person's lock but the start's,
+//! which is made before any door is served: an unlock's, a create's and a recovery's inside the
+//! section their door holds, a join's end taking it for itself ([`Stands::stands_under_lock`]). Leaving is the close's, the removal's and the
 //! shutdown's (`DeviceRuntime::person_leaves`).
 
 use super::{file_host, peer_reach, serve_peer_request, AgentContext, PeerContext};
@@ -33,6 +35,24 @@ impl Stands {
     /// Bind the daemon's context, once; a second bind is ignored.
     pub(super) fn bind(&self, ctx: &Arc<AgentContext>) {
         let _ = self.0.set(Arc::downgrade(ctx));
+    }
+
+    /// [`stands`] under the person's lock, taken here, for a stand made where no door's
+    /// section holds it: the stand at a join's end. Given only where the device holds the
+    /// person, so a stand and a removal of one person run one at a time, and a stand that
+    /// waited behind the removal stands nobody. `false`, standing nobody, where no lock is
+    /// given.
+    pub(crate) async fn stands_under_lock(&self, user_id: &str) -> bool {
+        let Some(ctx) = self.0.get().and_then(Weak::upgrade) else {
+            tracing::warn!(user_id, "a person was to stand before the daemon's context was bound; they stand on nothing");
+            return false;
+        };
+        let Ok(held) = ctx.gates.hold_here(&ctx.base, user_id).await else {
+            return false;
+        };
+        let stood = stands(&ctx, user_id).await;
+        drop(held);
+        stood
     }
 
     /// [`stands`], through the context bound.

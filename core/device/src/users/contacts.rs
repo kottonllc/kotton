@@ -384,9 +384,22 @@ mod a_meeting_presents_tests {
     #[derive(Default)]
     struct Lent(Mutex<Option<(String, Arc<UserStore>)>>);
 
+    #[async_trait::async_trait]
     impl crate::users::residency::Residency for Lent {
-        fn insert(&self, user_id: String, store: Arc<UserStore>) {
-            *self.0.lock().unwrap() = Some((user_id, store));
+        async fn install(&self, user_id: &str, store: Arc<UserStore>) -> std::io::Result<()> {
+            *self.0.lock().unwrap() = Some((user_id.to_string(), store));
+            Ok(())
+        }
+        async fn reload_and_install(
+            &self,
+            runtime: &DeviceRuntime,
+            user_id: &str,
+            first: crate::users::residency::First<'_>,
+        ) -> std::io::Result<Arc<UserStore>> {
+            first()?;
+            let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+            *self.0.lock().unwrap() = Some((user_id.to_string(), Arc::clone(&store)));
+            Ok(store)
         }
         fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
             self.0.lock().unwrap().as_ref().filter(|(lent, _)| lent == user_id).map(|(_, store)| Arc::clone(store))
@@ -437,7 +450,7 @@ mod a_meeting_presents_tests {
         let db = Arc::new(crate::db::open_machine_db(temp.path().join("agent.db")).await.unwrap());
 
         for (person, store, key, said) in [("alice", alice, k(1), "as its operator"), ("bob", bob, k(2), "as one of the people its operator invites")] {
-            crate::users::residency::Residency::insert(users.as_ref(), person.to_string(), store);
+            crate::users::residency::Residency::install(users.as_ref(), person, store).await.unwrap();
             let pending: kotton_peer::daemon::nodes::PendingConfirms = Default::default();
             let mut rx = super::handle_contact_pair_start(Arc::clone(&runtime), users.clone(), pending, person.to_string(), None, 60)
                 .await

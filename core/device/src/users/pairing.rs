@@ -256,13 +256,13 @@ pub async fn finalize_joined_node(
         .provision_joined_user(user_id, &user_did)
         .map_err(|e| io::Error::other(format!("provision joined user: {e}")))?
     {
-        users.insert(user_id.to_string(), user_rt);
+        users.install(user_id, user_rt).await?;
     }
-    // Now the identity + directory exist — store the delivered KEL.
-    for event in &joined.kel {
-        kotton_identity::kel_store::append_event(runtime.base_dir(), user_id, event)
-            .map_err(|e| io::Error::other(format!("store delivered KEL: {e}")))?;
-    }
+    // Now the identity + directory exist — store the delivered KEL, through the log's one
+    // writer: a log this device already holds is extended by what it lacks, and a second join
+    // with the same log writes no event twice.
+    kotton_identity::kel_store::extend(runtime.base_dir(), user_id, &joined.kel)
+        .map_err(|e| io::Error::other(format!("store delivered KEL: {e}")))?;
     // This node can now admit a device that proves control of the identity's
     // root — the tip it will verify against, and the recovery authorities a
     // phrase-only device can claim. Learned here, at the moment the
@@ -362,12 +362,26 @@ pub async fn finalize_joined_node(
         });
     }
 
-    // The device key made for this join, kept now that nothing of it is refused and before
-    // the reload below, which builds the store whose history it writes. A join whose person
-    // held a key here, and a node's, keep nothing.
-    if let Some(key) = device_key {
-        kotton_identity::provisioning::store_device_key(runtime, user_id, key)
-            .map_err(|e| io::Error::other(format!("keep the device key: {e}")))?;
+    // The device key made for this join is kept, the store reloaded so the delivered CEK
+    // applies at once, and the reloaded store installed: one act the host answers under the
+    // person's lock (`Residency::reload_and_install`), so no close, unlock or removal of
+    // the person falls between the reload and its install. The key is kept first, now that
+    // nothing of the join is refused, because the reload builds the store whose history it
+    // writes; a join whose person held a key here, and a node's, keep nothing. A key that
+    // could not be kept refuses the join; a reload that failed is best-effort (the CEK
+    // applies on the next load).
+    let mut key_kept = device_key.is_none();
+    let first: crate::users::residency::First<'_> = Box::new(|| {
+        if let Some(key) = device_key {
+            kotton_identity::provisioning::store_device_key(runtime, user_id, key)
+                .map_err(|e| io::Error::other(format!("keep the device key: {e}")))?;
+        }
+        key_kept = true;
+        Ok(())
+    });
+    let reloaded = users.reload_and_install(runtime, user_id, first).await;
+    if !key_kept {
+        return Err(reloaded.err().unwrap_or_else(|| io::Error::other("keep the device key")));
     }
 
     // Completing the join cryptographically authenticates this device (it proved
@@ -376,15 +390,13 @@ pub async fn finalize_joined_node(
     let token = Uuid::new_v4().to_string();
     sessions::insert(sessions, token.clone(), user_id.to_string());
 
-    // Live-refresh so the delivered CEK applies immediately; then record membership
-    // + wire sync/allowlist. Best-effort (applies on next load on failure).
-    match runtime.reload_user_runtime(user_id).await {
+    // Then record membership + wire sync/allowlist.
+    match reloaded {
         Ok(user_rt) => {
-            // The reload builds the refreshed runtime; swapping it in for the
-            // stale one is the daemon's act. In-flight
-            // requests holding the old handle finish against it.
-            let store = std::sync::Arc::clone(&user_rt);
-            users.insert(user_id.to_string(), user_rt);
+            // The reload built the refreshed runtime and the host swapped it in for
+            // the stale one. In-flight requests holding the old handle finish
+            // against it.
+            let store = user_rt;
             if keyless {
                 tracing::info!(
                     user_id,
@@ -2181,13 +2193,7 @@ mod handed_drive_tests {
         sqlx::query_scalar("SELECT COUNT(*) FROM drives").fetch_one(db.as_ref()).await.unwrap()
     }
 
-    struct NobodyResident;
-    impl crate::users::residency::Residency for NobodyResident {
-        fn insert(&self, _: String, _: Arc<UserStore>) {}
-        fn get(&self, _: &str) -> Option<Arc<UserStore>> {
-            None
-        }
-    }
+    use crate::users::residency::NobodyResident;
 
     /// Run the joiner's side of a join that hands `drives`, from the issuer
     /// `laptop`, on `db`, and say what it answered.
@@ -2239,6 +2245,62 @@ mod handed_drive_tests {
         )
         .await
         .unwrap()
+    }
+
+    /// **A second join leaves the key log as it was.** `finalize_joined_node` run twice
+    /// with the same delivered log, as a join made again is: the log the second leaves is
+    /// byte for byte the one the first left, and it replays. The delivered log comes in
+    /// by the key log's one writer, which takes an event it holds as a no-op.
+    #[tokio::test]
+    async fn a_second_join_leaves_the_key_log_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let runtime = crate::runtime::DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let kel = vec![kotton_crypto::kel_verify::build_user_inception(&[5u8; 32])];
+        let issuer = a_node("issuer", 1);
+        let log = temp.path().join("users").join("alice").join("identity").join("kel.json");
+        let mut left = Vec::new();
+        for join in ["the first", "the second"] {
+            let joined = kotton_peer::pairing::JoinedNode {
+                root_did: issuer.device_did.clone(),
+                peer: issuer.clone(),
+                frost_share: None,
+                warm_key_delegation: None,
+                data_keys: None,
+                pubkey_package: None,
+                kel: kel.clone(),
+                recovery_bundle: None,
+                gateway: None,
+                drives: Vec::new(),
+            };
+            let answer = super::finalize_joined_node(
+                &runtime,
+                &NobodyResident,
+                &db,
+                &Default::default(),
+                "alice",
+                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                None,
+                joined,
+            )
+            .await;
+            assert!(
+                matches!(answer, Ok(UserResponse::PairingComplete { .. })),
+                "{join} join of a log the device holds: {answer:?}"
+            );
+            left.push(std::fs::read(&log).expect("the join keeps the key log"));
+        }
+        assert_eq!(left[1], left[0], "the second join wrote the key log again");
+        let chain = kotton_identity::kel_store::load_chain(temp.path(), "alice").unwrap();
+        assert_eq!(chain, kel, "the key log is the one delivered");
+        kotton_crypto::kel_verify::resolve_current_key(&chain, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .expect("the key log replays");
     }
 
     /// A drive at a vault under `key`, its DID naming those bytes as did:key does.
@@ -2734,9 +2796,23 @@ mod handed_drive_tests {
     async fn a_joined_store_opens_with_its_history_writer() {
         #[derive(Default)]
         struct Installed(std::sync::Mutex<Vec<Arc<UserStore>>>);
+        #[async_trait::async_trait]
         impl crate::users::residency::Residency for Installed {
-            fn insert(&self, _: String, store: Arc<UserStore>) {
+            async fn install(&self, _: &str, store: Arc<UserStore>) -> std::io::Result<()> {
                 self.0.lock().unwrap().push(store);
+                Ok(())
+            }
+            async fn reload_and_install(
+                &self,
+                runtime: &crate::DeviceRuntime,
+                user_id: &str,
+                first: crate::users::residency::First<'_>,
+            ) -> std::io::Result<Arc<UserStore>> {
+                use crate::users::DeviceUsers as _;
+                first()?;
+                let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+                self.0.lock().unwrap().push(Arc::clone(&store));
+                Ok(store)
             }
             fn get(&self, _: &str) -> Option<Arc<UserStore>> {
                 None
@@ -3206,17 +3282,10 @@ mod admit_tests {
     #[tokio::test]
     async fn admit_refuses_every_posture_that_could_hold_keys() {
         use kotton_schemas::membership::Posture;
-        use kotton_store::runtime::user::UserStore;
         use std::collections::{HashMap, HashSet};
         use std::sync::{Arc, RwLock};
 
-        struct NobodyResident;
-        impl crate::users::residency::Residency for NobodyResident {
-            fn insert(&self, _: String, _: Arc<UserStore>) {}
-            fn get(&self, _: &str) -> Option<Arc<UserStore>> {
-                None
-            }
-        }
+        use crate::users::residency::NobodyResident;
 
         let temp = tempfile::tempdir().unwrap();
         let runtime = Arc::new(
@@ -3680,13 +3749,7 @@ mod ends_with_its_stream_tests {
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
 
-    struct NobodyResident;
-    impl crate::users::residency::Residency for NobodyResident {
-        fn insert(&self, _: String, _: Arc<kotton_store::runtime::user::UserStore>) {}
-        fn get(&self, _: &str) -> Option<Arc<kotton_store::runtime::user::UserStore>> {
-            None
-        }
-    }
+    use crate::users::residency::NobodyResident;
 
     /// **An admit ends when its stream closes, not at its own timeout (#436).**
     ///
@@ -3781,13 +3844,7 @@ mod refused_before_handing_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct NobodyResident;
-    impl crate::users::residency::Residency for NobodyResident {
-        fn insert(&self, _: String, _: Arc<kotton_store::runtime::user::UserStore>) {}
-        fn get(&self, _: &str) -> Option<Arc<kotton_store::runtime::user::UserStore>> {
-            None
-        }
-    }
+    use crate::users::residency::NobodyResident;
 
     /// One side of a ceremony: its state under a directory of its own.
     struct Side {
