@@ -28,7 +28,7 @@
 use std::io;
 
 use super::{EphemeralSession, KottonClient, LockMode, UserRequest, UserResponse, session_cache};
-use kotton_wire::ipc::{CustodyState, StandingState};
+use kotton_wire::ipc::{CopyState, CustodyState, StandingState};
 
 /// The `session` domain, bound to one user.
 ///
@@ -163,6 +163,9 @@ pub struct UnlockState {
     /// Whether the user is answered on this device's doors, and until when, where the daemon
     /// says.
     pub standing: Option<StandingState>,
+    /// Whether the sealed copy the vault opened from is the one the person's key
+    /// log installs, while it is open, where the daemon says.
+    pub copy: Option<CopyState>,
 }
 
 impl UnlockState {
@@ -188,6 +191,24 @@ impl UnlockState {
             ),
         };
         let mut lines = vec![("session".to_string(), session), ("vault".to_string(), vault)];
+        let behind = match self.copy {
+            Some(CopyState::BehindKeyLog) => Some(
+                "this device's copy of your keys seals an identity key your key log does not install",
+            ),
+            Some(CopyState::KeyLogUnreadable) => {
+                Some("your key log could not be read, so this device's copy of your keys could not be shown current")
+            }
+            Some(CopyState::Current) | None => None,
+        };
+        if let Some(why) = behind {
+            lines.push((
+                "copy".to_string(),
+                format!(
+                    "{why}, so nothing of your keys is deleted from this device's platform store — bring \
+                     the copy up to date with your recovery phrase: `kotton id recover {user_id}`"
+                ),
+            ));
+        }
         if let Some(standing) = self.standing {
             let answered = match (standing, &self.custody) {
                 (StandingState::Until { until }, _) => {
@@ -328,11 +349,13 @@ impl KottonClient {
                 session_until,
                 custody,
                 standing,
+                copy,
             } => Ok(UnlockState {
                 session_live,
                 session_until,
                 custody,
                 standing,
+                copy,
             }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
@@ -538,7 +561,7 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     fn state(custody: CustodyState, standing: Option<StandingState>) -> UnlockState {
-        UnlockState { session_live: true, session_until: Some(NOW + 3600), custody, standing }
+        UnlockState { session_live: true, session_until: Some(NOW + 3600), custody, standing, copy: None }
     }
 
     /// **The readout says who is answered, where it is told.** With the field present, a line
@@ -578,6 +601,31 @@ mod tests {
         };
         for custody in [open, CustodyState::Locked, CustodyState::InPlatformStore] {
             assert_eq!(state(custody.clone(), None).readout("alice", NOW), as_before(custody), "the field absent");
+        }
+    }
+
+    /// **The readout says a copy that is not shown current, and what brings it up
+    /// to date.** A copy behind the key log, and a key log that cannot be read,
+    /// each add a line after the vault's: that nothing of the person's keys is
+    /// deleted from the platform's store, and the recovery that brings the copy
+    /// up to date, by name. A current copy, and no word on the copy, add none.
+    #[test]
+    fn the_readout_says_a_copy_not_shown_current_and_what_brings_it_up_to_date() {
+        let open = CustodyState::Open { until: NOW + 600 };
+        let with = |copy: Option<CopyState>| UnlockState { copy, ..state(open.clone(), None) };
+        for (copy, why) in [
+            (CopyState::BehindKeyLog, "seals an identity key your key log does not install"),
+            (CopyState::KeyLogUnreadable, "your key log could not be read"),
+        ] {
+            let lines = with(Some(copy)).readout("alice", NOW);
+            assert_eq!(lines.len(), 3, "a line for the copy: {lines:?}");
+            assert_eq!(lines[2].0, "copy");
+            assert!(lines[2].1.contains(why), "{copy:?}: {}", lines[2].1);
+            assert!(lines[2].1.contains("nothing of your keys is deleted"), "{copy:?}: {}", lines[2].1);
+            assert!(lines[2].1.contains("`kotton id recover alice`"), "{copy:?}: {}", lines[2].1);
+        }
+        for copy in [Some(CopyState::Current), None] {
+            assert_eq!(with(copy).readout("alice", NOW).len(), 2, "{copy:?}: no line for the copy");
         }
     }
 }

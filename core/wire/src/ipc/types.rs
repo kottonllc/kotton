@@ -103,6 +103,23 @@ pub enum CustodyState {
     InPlatformStore,
 }
 
+/// Whether the sealed copy of a person's keys this device holds is the one their
+/// key log installs, as `GetUnlockState` reports it while those keys are held:
+/// read from the identity key held in memory against the key log, and nothing
+/// from the platform's store. Where it is not shown current, an unlock deletes
+/// nothing of theirs from the platform's store, and a recovery brings the copy up
+/// to date.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyState {
+    /// The key log installs the identity key the copy seals.
+    Current,
+    /// The copy seals an identity key the key log does not install.
+    BehindKeyLog,
+    /// The key log could not be read, so the copy could not be shown current.
+    KeyLogUnreadable,
+}
+
 /// Whether a person is answered on this device's doors, and until when, as `GetUnlockState`
 /// reports it: whether their other devices reach them here.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

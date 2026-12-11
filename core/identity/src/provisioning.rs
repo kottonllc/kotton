@@ -975,6 +975,23 @@ pub fn key_log_installs(base_dir: &Path, user_id: &str, identity_key: &[u8; 32])
         .is_some_and(|head| head.key_state.group_key == public))
 }
 
+/// Whether the key log installs the identity key custody holds for `user_id`,
+/// where they have a sealed copy on this device: the copy's, since for such a
+/// person custody holds what the copy sealed and nothing else. Read from memory
+/// alone ([`ProvisioningHost::secrets`]' general read, which answers a person
+/// with a sealed copy from memory) and the key log; the platform's store is not
+/// read. `None` where they have no sealed copy here, or custody holds no
+/// identity key of theirs; the key log's error where it cannot be read.
+pub fn held_key_log_installs(rt: &dyn ProvisioningHost, user_id: &str) -> Option<Result<bool>> {
+    if !pin_is_set(&rt.base_dir().join("users").join(user_id)) {
+        return None;
+    }
+    let text = zeroize::Zeroizing::new(rt.secrets().get_secret(&kdf_labels::identity_signing_key(user_id)).ok()??);
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(text.as_bytes(), key.as_mut()).ok()?;
+    Some(key_log_installs(rt.base_dir(), user_id, &key))
+}
+
 /// The second half: the rotation is appended, so the staged vault becomes the
 /// vault. One rename within the user's directory.
 pub fn commit_staged_vault(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {

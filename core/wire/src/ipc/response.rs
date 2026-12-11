@@ -303,6 +303,12 @@ pub enum UserResponse {
         /// the daemon does not say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing: Option<crate::ipc::StandingState>,
+        /// Whether the sealed copy of the user's keys is the one their key log
+        /// installs, while those keys are held. Absent where nothing is held,
+        /// where the user has no sealed copy here, and where the daemon does not
+        /// say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<crate::ipc::CopyState>,
     },
     /// The user's vault is now bound to this device's hardware.
     DeviceBound {

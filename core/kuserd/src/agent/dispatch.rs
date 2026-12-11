@@ -2690,11 +2690,29 @@ async fn answer_request(
                     }
                 }
             };
+            // While the keys are held, whether the copy they were opened from is
+            // the one the key log installs: read from the identity key held in
+            // memory against the key log, and nothing from the platform's store.
+            // Where it is not, an unlock deletes nothing of theirs there, and the
+            // person is told what brings the copy up to date.
+            let copy = match custody {
+                kotton_wire::ipc::CustodyState::Open { .. } => {
+                    kotton_identity::provisioning::held_key_log_installs(runtime.as_ref(), &user_id).map(|installs| {
+                        match installs {
+                            Ok(true) => kotton_wire::ipc::CopyState::Current,
+                            Ok(false) => kotton_wire::ipc::CopyState::BehindKeyLog,
+                            Err(_) => kotton_wire::ipc::CopyState::KeyLogUnreadable,
+                        }
+                    })
+                }
+                _ => None,
+            };
             Ok(UserResponse::UnlockState {
                 session_live: session.is_some(),
                 session_until: session.and_then(|s| s.expires_at),
                 custody,
                 standing: Some(standing),
+                copy,
             })
         }
         UserRequest::LockCustody { user_id } => {

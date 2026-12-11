@@ -1304,6 +1304,65 @@ mod tests {
         assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
     }
 
+    /// What `GetUnlockState` says of alice's copy, read with the platform's store
+    /// watched: nothing of hers is read from it for the answer.
+    async fn copy_said(ctx: &crate::agent::AgentContext, keychain: &repair::Keychain) -> Option<kotton_wire::ipc::CopyState> {
+        keychain.watch();
+        let conn: repair::Conn = Arc::new(std::sync::Mutex::new(None));
+        let said = match crate::agent::dispatch::handle_request(
+            ctx,
+            kotton_wire::ipc::UserRequest::GetUnlockState { user_id: "alice".into() },
+            kotton_ipc::Caller::anonymous(),
+            conn,
+        )
+        .await
+        .unwrap()
+        {
+            repair::UserResponse::UnlockState { copy, .. } => copy,
+            other => panic!("the unlock state: {other:?}"),
+        };
+        assert_eq!(
+            repair::Keychain::roots_in(&keychain.read, "alice"),
+            Vec::<String>::new(),
+            "the unlock state read a root from the platform"
+        );
+        said
+    }
+
+    /// **`status` says whether the copy an unlock opened from is the one the key
+    /// log installs**, from the identity key held against the key log: current
+    /// after an unlock from a current copy; behind, after a plain unlock from a
+    /// copy that seals an identity key the key log does not install; not shown
+    /// current, after one where the key log cannot be read. Locked, it says
+    /// nothing of the copy. No answer reads a root from the platform's store.
+    #[tokio::test]
+    async fn status_says_whether_the_copy_an_unlock_opened_from_is_the_one_the_key_log_installs() {
+        use kotton_wire::ipc::CopyState;
+        use repair::*;
+        for (run, want) in [
+            ("current", CopyState::Current),
+            ("behind the key log", CopyState::BehindKeyLog),
+            ("with a key log that cannot be read", CopyState::KeyLogUnreadable),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let keychain = Arc::new(Keychain::default());
+            let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+            let ctx = daemon.agent_context();
+            match want {
+                CopyState::Current => {}
+                CopyState::BehindKeyLog => a_copy_behind_the_key_log(&ctx.runtime, &keychain),
+                CopyState::KeyLogUnreadable => {
+                    let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
+                    std::fs::write(&kel, b"not a key log").unwrap();
+                }
+            }
+            assert_eq!(copy_said(&ctx, &keychain).await, None, "{run}: locked, the copy is not said");
+            let resp = unlock(&ctx, false).await;
+            assert!(matches!(resp, UserResponse::UnlockOk { .. }), "{run}: a plain unlock opens her: {resp:?}");
+            assert_eq!(copy_said(&ctx, &keychain).await, Some(want), "{run}: what status says of the copy");
+        }
+    }
+
     /// **A repair the store will not delete for is answered, and takes nothing.**
     /// The platform's store refuses the delete of her content key's label: the
     /// repair answers an error that names that label and the labels cleared
