@@ -23,18 +23,37 @@
 //! Each person has a lock of their own, the daemon's ([`PersonGates`]). Every
 //! close of a person ([`close_expired`], [`lock_now`], [`answered_after_close`])
 //! and every door that opens them ([`open_person`]), seals for them, recovers,
-//! rotates, adds a recovery phrase for or removes them takes that person's lock
-//! and holds it across what it restores, adopts, appends, installs and arms.
-//! So a close and an unlock of one person run one at a time, in the order they
-//! took the lock, and one person's unlock delays nobody else's close. The lock
-//! is taken before any lock of custody, and never while one is held; no task
-//! holds two people's locks at once.
+//! rotates, adds a recovery phrase for, creates, logs them in by recovery key,
+//! installs a join's store for, has them stand or removes them takes that
+//! person's lock and holds it across what it restores, adopts, appends,
+//! installs and arms. A person's resident store is installed and removed only
+//! by a holder of their lock (`UserRegistry::insert`, `UserRegistry::remove`),
+//! but at the daemon's start, before any door is served. So a close and an
+//! unlock of one person run one at a time, in the order they took the lock, and
+//! one person's unlock delays nobody else's close. A shutdown closes the locks
+//! first and then takes one person's at a time ([`PersonGates::close`]).
+//!
+//! ## The order of locks
+//!
+//! Outermost first: the person's lock (this module's); the key log's own lock
+//! (`kotton_identity::kel_store`); the lock a read of that person's key and its
+//! change of the table share (`core/device`'s `standing_reads`); custody's or
+//! the table's. None is taken while one further in is held, and no task holds
+//! two people's locks at once.
+//!
+//! ## Which name is given a lock
 //!
 //! A lock is found by a person's name, so one person has one name and one
 //! lock: every such door refuses a name `validate_user_id` refuses before it
 //! takes a lock or reads a file, and so do the doors that bring a person onto
-//! the device (`DeviceInvite`, `DeviceJoin`). The removal's own check also takes
-//! a name the device's list holds exactly, so a person on the device under
+//! the device (`DeviceInvite`, `DeviceJoin`). A door that acts on a person
+//! already here is given a lock only for a name the device's list holds byte
+//! for byte ([`PersonGates::hold_here`]); for any other name it makes no lock
+//! and no entry, and a door that reads a person's state answers as for a person
+//! here who is locked. A door that brings a person on is given the lock of the
+//! name it brings, and the entry goes with it where it returns with the list
+//! not holding the name ([`PersonHeld::arrived`]). The removal alone takes a
+//! name the list holds that the rule refuses, so a person on the device under
 //! another kind of name can still be taken off it.
 
 use crate::db::user_db::{UserDbMap, UserDbSlot};
@@ -134,9 +153,21 @@ fn sweep_interval() -> Duration {
 /// in one process share none, and nothing in `core/device`, `core/identity` or
 /// `core/peer` waits on it. A close and an unlock of one person take it in turn;
 /// a close of one person never waits on another's.
+///
+/// A lock is given only for a name the device holds, or for the name a door is
+/// bringing onto it. A door that acts on a person already here takes it with
+/// [`Self::hold_here`], which makes no lock and no entry for a name the device's
+/// list does not hold byte for byte ([`registered_exactly`]); a door that brings
+/// a person on takes it with [`Self::hold`] and hands it back with
+/// [`PersonHeld::arrived`], which takes the entry away where the list does not
+/// hold the name when the door returns. From the moment a shutdown begins
+/// ([`Self::close`]) no door is given a lock: a call that asks, and a call that
+/// was waiting when its turn comes, is answered [`Refused::ShuttingDown`].
 #[derive(Clone, Default)]
 pub struct PersonGates {
     gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Person>>>>>,
+    /// A shutdown has begun: no door is given a lock from now on.
+    closed: Arc<std::sync::atomic::AtomicBool>,
     /// Where a case holds a call at a named point ([`holds`]).
     #[cfg(test)]
     pub(crate) holds: Arc<holds::Holds>,
@@ -150,21 +181,94 @@ struct Person {
     /// the next unlock loads it ([`rekey_resident_store`]).
     dropped: bool,
     /// The person was removed while this lock was held. Their lock went with
-    /// them: whoever was waiting on it takes the lock the person's name has now.
+    /// them: whoever was waiting on it takes the lock the person's name has now,
+    /// where the name is given one.
     removed: bool,
 }
 
-/// A person's lock, held. Only [`PersonGates::hold`] makes one.
+/// A person's lock, held. Only [`PersonGates`] makes one.
 pub struct PersonHeld {
     user_id: String,
     person: tokio::sync::OwnedMutexGuard<Person>,
     gates: PersonGates,
 }
 
+/// Why a door was given no lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The device's list does not hold the name ([`PersonGates::hold_here`]).
+    NotHere,
+    /// The daemon is shutting down ([`PersonGates::close`]).
+    ShuttingDown,
+}
+
+impl Refused {
+    /// The answer a door gives where it was given no lock and so changed
+    /// nothing. A door that reads a person's state answers for a name the list
+    /// does not hold what it answers for a person here who is locked, and does
+    /// not come here; this is the answer of a door that would have changed
+    /// something.
+    pub fn answer(self, user_id: &str) -> kotton_wire::ipc::UserResponse {
+        kotton_wire::ipc::UserResponse::Error { message: self.message(user_id) }
+    }
+
+    /// What [`Self::answer`] says.
+    pub fn message(self, user_id: &str) -> String {
+        match self {
+            Self::NotHere => format!("nothing was changed: this device does not hold '{user_id}'"),
+            Self::ShuttingDown => "nothing was changed: the daemon is shutting down".to_string(),
+        }
+    }
+}
+
+/// Whether the device's list of people (`system/users.json`) names `user_id`,
+/// byte for byte, with no folding of case. A list that cannot be read names
+/// nobody.
+pub(crate) fn registered_exactly(base: &Path, user_id: &str) -> bool {
+    kotton_device::registry::load_users(&base.join("system"))
+        .is_ok_and(|registry| registry.users.iter().any(|u| u.user_id == user_id))
+}
+
 impl PersonGates {
-    /// Take `user_id`'s lock, waiting for whoever holds it.
-    pub async fn hold(&self, user_id: &str) -> PersonHeld {
+    /// Take `user_id`'s lock, waiting for whoever holds it: for a close, which
+    /// acts on a person custody names, and for a door that brings a person onto
+    /// the device, which hands the lock back with [`PersonHeld::arrived`].
+    /// Refused once a shutdown has begun, whether it began before this asked or
+    /// while it waited.
+    pub async fn hold(&self, user_id: &str) -> Result<PersonHeld, Refused> {
+        self.take(user_id, None, false).await
+    }
+
+    /// Take the lock of a person the device holds, for a door that acts on a
+    /// person already here. Given only where the device's list names `user_id`
+    /// byte for byte, read before the lock's entry is made and again once it is
+    /// held: for any other name no lock and no entry is made, and a call that
+    /// waited behind the removal of the person is given the name's next lock
+    /// only where the list holds the name again.
+    pub async fn hold_here(&self, base: &Path, user_id: &str) -> Result<PersonHeld, Refused> {
+        self.take(user_id, Some(base), false).await
+    }
+
+    /// Take `user_id`'s lock for the shutdown, which closes the locks first
+    /// ([`Self::close`]) and then takes one person's at a time.
+    pub(crate) async fn hold_at_shutdown(&self, user_id: &str) -> PersonHeld {
+        match self.take(user_id, None, true).await {
+            Ok(held) => held,
+            Err(_) => unreachable!("the shutdown's own take is not refused"),
+        }
+    }
+
+    async fn take(&self, user_id: &str, here: Option<&Path>, shutdown: bool) -> Result<PersonHeld, Refused> {
+        let closed = || !shutdown && self.closed.load(std::sync::atomic::Ordering::SeqCst);
         loop {
+            if closed() {
+                return Err(Refused::ShuttingDown);
+            }
+            if let Some(base) = here {
+                if !registered_exactly(base, user_id) {
+                    return Err(Refused::NotHere);
+                }
+            }
             let gate = Arc::clone(self.gates.lock().unwrap().entry(user_id.to_owned()).or_default());
             let person = match Arc::clone(&gate).try_lock_owned() {
                 Ok(person) => person,
@@ -177,8 +281,27 @@ impl PersonGates {
             if person.removed {
                 continue;
             }
-            return PersonHeld { user_id: user_id.to_owned(), person, gates: self.clone() };
+            let held = PersonHeld { user_id: user_id.to_owned(), person, gates: self.clone() };
+            if closed() {
+                return Err(Refused::ShuttingDown);
+            }
+            if let Some(base) = here {
+                if !registered_exactly(base, user_id) {
+                    held.remove();
+                    return Err(Refused::NotHere);
+                }
+            }
+            return Ok(held);
         }
+    }
+
+    /// A shutdown begins: from now on no door is given a person's lock, and a
+    /// call waiting on one is refused when its turn comes. A call that holds one
+    /// finishes. The names with a lock now, for the shutdown to take one at a
+    /// time.
+    pub(crate) fn close(&self) -> Vec<String> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.gates.lock().unwrap().keys().cloned().collect()
     }
 
     /// Whether a lock has been made for `user_id` and not gone with them.
@@ -207,8 +330,18 @@ impl PersonHeld {
         self.gates.gates.lock().unwrap().remove(&self.user_id);
     }
 
+    /// A door that brought a person on returns: where the device's list does
+    /// not hold the name, the lock's entry goes with the door, as a removal's
+    /// does; where it does, the lock is let go and stays the person's.
+    pub fn arrived(self, base: &Path) {
+        if !registered_exactly(base, &self.user_id) {
+            self.remove();
+        }
+    }
+
+    /// Where a case holds a call that holds this lock ([`holds`]).
     #[cfg(test)]
-    async fn at(&self, point: &'static str) {
+    pub(crate) async fn at(&self, point: &'static str) {
         self.gates.at(point, &self.user_id).await;
     }
 }
@@ -412,8 +545,13 @@ enum End {
 /// their time: the store resident is one with no key, or there is none. A close
 /// that took no end (a person with no sealed copy, or one already closed)
 /// changes no standing.
+///
+/// Once a shutdown has begun the person's lock is not given, and nothing is
+/// closed here: the shutdown takes each person off under their lock itself.
 async fn close_person(residence: Residence<'_>, user_id: &str, end: End) -> bool {
-    let mut held = residence.gates.hold(user_id).await;
+    let Ok(mut held) = residence.gates.hold(user_id).await else {
+        return false;
+    };
     close_held(&mut held, residence, end).await
 }
 
@@ -421,6 +559,8 @@ async fn close_person(residence: Residence<'_>, user_id: &str, end: End) -> bool
 async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -> bool {
     let user_id = held.user_id.clone();
     let user_id = user_id.as_str();
+    #[cfg(test)]
+    held.at(holds::CLOSE_TAKING).await;
     let custody = residence.runtime.custody();
     let taken = match end {
         End::Due(now) => custody.take_end(user_id, now),
@@ -468,6 +608,15 @@ pub async fn lock_now(residence: Residence<'_>, user_id: &str) -> bool {
     close_person(residence, user_id, End::OnRequest).await
 }
 
+/// [`lock_now`] for the door that asks it (`LockCustody`): given the person's
+/// lock only where the device holds them ([`PersonGates::hold_here`]). For a
+/// name the device does not hold it takes no lock and closes nothing, and the
+/// door answers as it does for a person here who is locked.
+pub async fn lock_on_request(residence: Residence<'_>, user_id: &str) -> Result<bool, Refused> {
+    let mut held = residence.gates.hold_here(residence.runtime.base_dir(), user_id).await?;
+    Ok(close_held(&mut held, residence, End::OnRequest).await)
+}
+
 /// Read when `user_id`'s custody closes, after the close that read reports, so
 /// what a person is told and what their stores hold agree. `Some` is *open*,
 /// until that time; `None` is not open, and the caller says why from the
@@ -487,18 +636,26 @@ pub async fn lock_now(residence: Residence<'_>, user_id: &str) -> bool {
 /// Beside it, whether the person stands and until when, read from the table in
 /// the same held section after that close, so a person whose end the read met is
 /// told they stand on nothing.
+///
+/// For a name the device does not hold no lock is taken and nothing is read or
+/// closed: the answer is a person who is locked and stands on nothing, what a
+/// person here who is locked is told.
 pub async fn answered_after_close(
     residence: Residence<'_>,
     user_id: &str,
-) -> (Option<i64>, kotton_wire::ipc::StandingState) {
-    let mut held = residence.gates.hold(user_id).await;
+) -> Result<(Option<i64>, kotton_wire::ipc::StandingState), Refused> {
+    let mut held = match residence.gates.hold_here(residence.runtime.base_dir(), user_id).await {
+        Ok(held) => held,
+        Err(Refused::NotHere) => return Ok((None, kotton_wire::ipc::StandingState::NotStanding)),
+        Err(refused) => return Err(refused),
+    };
     let open_until = residence.runtime.custody().open_until(user_id);
     #[cfg(test)]
     held.at(holds::STATE_READ).await;
     close_held(&mut held, residence, End::Due(now_secs())).await;
     let standing = residence.runtime.standing_state(user_id);
     drop(held);
-    (open_until, standing)
+    Ok((open_until, standing))
 }
 
 /// **The third step of a close: forget every database handle the account opened
@@ -584,7 +741,11 @@ pub async fn open_person(
     credential: &str,
     repair: bool,
 ) -> std::io::Result<(PersonHeld, Option<Vec<String>>)> {
-    let mut held = residence.gates.hold(user_id).await;
+    let mut held = residence
+        .gates
+        .hold_here(base, user_id)
+        .await
+        .map_err(|refused| std::io::Error::other(refused.message(user_id)))?;
     #[cfg(test)]
     held.at(holds::RESTORE).await;
     let repaired = if repair {
@@ -683,7 +844,7 @@ async fn rekey_resident_store(
     held.at(holds::REBUILD).await;
     match runtime.reload_user_runtime(user_id).await {
         Ok(fresh) => {
-            users.insert(user_id.to_string(), fresh);
+            users.insert(held, fresh);
             held.person.dropped = false;
             tracing::info!(
                 user_id,
@@ -747,14 +908,14 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
     held.at(holds::CLOSE_RELOAD).await;
     match runtime.reload_user_runtime(user_id).await {
         Ok(cold) if cold.sealing_keys().is_none() => {
-            users.insert(user_id.to_string(), cold);
+            users.insert(held, cold);
             tracing::info!(
                 user_id,
                 "this identity's vault is locked until its passphrase opens it again"
             );
         }
         Ok(_) => {
-            users.remove(user_id);
+            users.remove(held);
             held.person.dropped = true;
             tracing::warn!(
                 user_id,
@@ -762,7 +923,7 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
             );
         }
         Err(e) => {
-            users.remove(user_id);
+            users.remove(held);
             held.person.dropped = true;
             tracing::warn!(
                 user_id,
@@ -884,6 +1045,13 @@ pub(crate) mod holds {
     pub const STAND_SEEDING: &str = "stand-seeding";
     /// A removal, before anything of the person's is stopped or removed.
     pub const REMOVAL_STOPPING: &str = "removal-stopping";
+    /// A join's reload-and-install, holding the person's lock, before its step
+    /// and its reload.
+    pub const JOIN_RELOAD: &str = "join-reload";
+    /// A create, holding the person's lock, between its install and its stand.
+    pub const CREATE_INSTALLED: &str = "create-installed";
+    /// A close, holding the person's lock, before it takes their end.
+    pub const CLOSE_TAKING: &str = "close-taking";
 
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
@@ -2415,7 +2583,7 @@ mod tests {
         .record(temp.path(), "alice")
         .unwrap();
         let gates = PersonGates::default();
-        let held = gates.hold("alice").await;
+        let held = gates.hold("alice").await.unwrap();
         let armed = arm(&held, &runtime, temp.path()).expect("her roots are held");
 
         let after = runtime.person_standing("alice").expect("alice still stands");

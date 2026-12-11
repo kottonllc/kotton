@@ -24,8 +24,10 @@
 //! Two mechanical things:
 //!
 //! 1. **The `Residency` trait's shape.** It exists so a pairing ceremony can make a user
-//!    resident mid-flight. Two methods — `insert` and `get` — and an enumeration method
-//!    added here would hand `device` the registry back one call at a time.
+//!    resident mid-flight. Three methods — `install`, `reload_and_install` and `get` —
+//!    and no other: an enumeration method added here would hand `device` the registry
+//!    back one call at a time, and an `insert` put back would be an install a ceremony
+//!    makes outside the whole acts the host answers under the person's lock.
 //! 2. **No collection of user stores held in `device`.** A field of
 //!    `HashMap<_, Arc<UserStore>>` *is* the registry, whatever it is called. Local
 //!    bindings are exempt: the first run of this check flagged a test that builds one
@@ -41,7 +43,7 @@ use std::path::Path;
 /// The trait that lends residency to a ceremony, and the only shape it may have.
 const TRAIT_FILE: &str = "core/device/src/users/residency.rs";
 /// Exactly these, in any order. Adding one is the widening this refuses.
-const ALLOWED_METHODS: &[&str] = &["insert", "get"];
+const ALLOWED_METHODS: &[&str] = &["install", "reload_and_install", "get"];
 /// Where a registry would hide if one grew back.
 const DEVICE_SRC: &str = "core/device/src";
 
@@ -56,29 +58,7 @@ pub fn residency_check() {
         std::process::exit(1);
     };
 
-    // Method names declared in the trait body: `fn <name>(`.
-    let mut found: Vec<String> = Vec::new();
-    let mut in_trait = false;
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with("pub trait Residency") {
-            in_trait = true;
-            continue;
-        }
-        if in_trait && t == "}" {
-            break;
-        }
-        if in_trait {
-            if let Some(rest) = t
-                .strip_prefix("fn ")
-                .or_else(|| t.strip_prefix("async fn "))
-            {
-                if let Some(name) = rest.split('(').next() {
-                    found.push(name.trim().to_string());
-                }
-            }
-        }
-    }
+    let found = trait_methods(&src);
 
     if found.is_empty() {
         eprintln!(
@@ -90,15 +70,11 @@ pub fn residency_check() {
         std::process::exit(1);
     }
 
-    let mut extra: Vec<&String> = found
-        .iter()
-        .filter(|m| !ALLOWED_METHODS.contains(&m.as_str()))
-        .collect();
-    extra.sort();
+    let extra = beyond_allowed(&found);
 
     if !extra.is_empty() {
         eprintln!(
-            "residency-check: `Residency` gained {} method(s) beyond insert/get:\n",
+            "residency-check: `Residency` gained {} method(s) beyond install/reload_and_install/get:\n",
             extra.len()
         );
         for m in &extra {
@@ -168,6 +144,38 @@ pub fn residency_check() {
     );
 }
 
+/// Method names declared in the body of `pub trait Residency` in `src`: `fn <name>(`
+/// and `async fn <name>(`.
+fn trait_methods(src: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut in_trait = false;
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with("pub trait Residency") {
+            in_trait = true;
+            continue;
+        }
+        if in_trait && t == "}" {
+            break;
+        }
+        if in_trait {
+            if let Some(rest) = t.strip_prefix("fn ").or_else(|| t.strip_prefix("async fn ")) {
+                if let Some(name) = rest.split(['(', '<']).next() {
+                    found.push(name.trim().to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The methods of `found` that are not [`ALLOWED_METHODS`], sorted.
+fn beyond_allowed(found: &[String]) -> Vec<&String> {
+    let mut extra: Vec<&String> = found.iter().filter(|m| !ALLOWED_METHODS.contains(&m.as_str())).collect();
+    extra.sort();
+    extra
+}
+
 fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -179,5 +187,42 @@ fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trait_of(methods: &[&str]) -> String {
+        let mut src = String::from("pub trait Residency: Send + Sync {\n");
+        for m in methods {
+            src.push_str(&format!("    async fn {m}(&self, user_id: &str);\n"));
+        }
+        src.push_str("}\n");
+        src
+    }
+
+    /// The trait of three calls passes; a fourth, and `insert` put back, fail.
+    #[test]
+    fn the_trait_is_held_to_its_three_calls() {
+        let three = trait_methods(&trait_of(&["install", "reload_and_install", "get"]));
+        assert_eq!(three.len(), 3);
+        assert!(beyond_allowed(&three).is_empty(), "the three calls pass");
+        let fourth = trait_methods(&trait_of(&["install", "reload_and_install", "get", "ids"]));
+        assert_eq!(beyond_allowed(&fourth), vec![&"ids".to_string()], "a fourth call fails");
+        let insert = trait_methods(&trait_of(&["install", "reload_and_install", "get", "insert"]));
+        assert_eq!(beyond_allowed(&insert), vec![&"insert".to_string()], "`insert` put back fails");
+    }
+
+    /// The trait in the tree is the one the check reads, and it passes.
+    #[test]
+    fn the_trait_in_the_tree_passes() {
+        let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(TRAIT_FILE)).unwrap();
+        let found = trait_methods(&src);
+        let mut sorted = found.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["get", "install", "reload_and_install"]);
+        assert!(beyond_allowed(&found).is_empty());
     }
 }

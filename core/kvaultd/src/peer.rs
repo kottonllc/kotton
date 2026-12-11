@@ -910,3 +910,61 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod one_writer_of_a_tenants_key_log {
+    use kotton_crypto::kel_verify::{build_add_recovery, build_inception, kel_recovery_pubkey};
+    use kotton_identity::kel_store::{self, holds};
+    use std::sync::Arc;
+
+    /// **Two adoptions of one tenant's log from the same head leave one extension.** The
+    /// vault keeps alice's log at her inception. Two peers offer an event past it, each a
+    /// different one, through the adoption a recovery copy is kept with; the first is held
+    /// inside the key log's write and the second waits on the log's lock. After both, one
+    /// of the two extensions is in the log, the other was refused, and the log replays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_adoptions_of_one_tenants_log_from_the_same_head_leave_one_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let runtime = Arc::new(
+            kotton_device::DeviceRuntime::new_with_secrets(
+                base.clone(),
+                kotton_device::config::RuntimeConfig::default(),
+                Arc::new(kotton_secret::MemorySecrets::new()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed = [42u8; 32];
+        let group = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let krec0 = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+        let inception = build_inception(&group, &[krec0]);
+        let other = |s: u8| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[s; 32], 0));
+        let first = build_add_recovery(&inception, &[krec0, other(7)], &group);
+        let second = build_add_recovery(&inception, &[krec0, other(8)], &group);
+        kel_store::extend(&base, "alice", std::slice::from_ref(&inception)).unwrap();
+
+        let held = holds::hold(&base, "alice");
+        let adopt = |event: kotton_wire::kel::KelEvent| {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || kotton_device::users::admission::adopt_chain_extension(&runtime, "alice", &[event]))
+        };
+        let adopting = adopt(first.clone());
+        held.reached();
+        let waits = holds::waits_on(&base, "alice");
+        let waiting = adopt(second.clone());
+        assert!(
+            holds::waited_on(&base, "alice", waits + 1, || waiting.is_finished()),
+            "the second adoption returned while the first was held inside the key log's write"
+        );
+        held.release();
+        let answers = [adopting.join().unwrap(), waiting.join().unwrap()];
+        assert_eq!(answers.iter().filter(|a| a.is_ok()).count(), 1, "one adoption is answered: {answers:?}");
+
+        let log = kel_store::load_chain(&base, "alice").unwrap();
+        assert_eq!(log.len(), 2, "the log holds one extension: {log:?}");
+        assert!(log[1] == first || log[1] == second, "the extension is one of those offered");
+        kotton_crypto::kel_verify::resolve_current_key(&log, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .expect("the log replays");
+    }
+}

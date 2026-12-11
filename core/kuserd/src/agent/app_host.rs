@@ -874,7 +874,7 @@ mod tests {
         .unwrap();
         assert!(keyless.sealing_keys().is_none(), "the fixture holds no CEK");
         let users = crate::residency::UserRegistry::new();
-        users.insert("alice".to_string(), std::sync::Arc::new(keyless));
+        users.install_for_a_case("alice".to_string(), std::sync::Arc::new(keyless));
 
         let answer = super::roots_of(&users, "alice", AID);
         assert_eq!(answer, Err(kotton_wire::runner::RootsUnread::Locked));
@@ -904,7 +904,7 @@ mod tests {
         // …and something overwrites the sealed half with bytes that are not it.
         std::fs::write(RootSet::sealed_path(&user_dir), b"not an envelope").unwrap();
         let users = crate::residency::UserRegistry::new();
-        users.insert("alice".to_string(), std::sync::Arc::new(store));
+        users.install_for_a_case("alice".to_string(), std::sync::Arc::new(store));
 
         let answer = super::roots_of(&users, "alice", AID);
         assert_eq!(answer, Err(kotton_wire::runner::RootsUnread::IndexUnopenable));
@@ -931,7 +931,7 @@ mod tests {
         )
         .unwrap();
         let users = crate::residency::UserRegistry::new();
-        users.insert("alice".to_string(), std::sync::Arc::new(store));
+        users.install_for_a_case("alice".to_string(), std::sync::Arc::new(store));
 
         let roots = super::roots_of(&users, "alice", AID).expect("the index opens");
         assert_eq!(roots.len(), 1, "This PC, and the core root is not listed: {roots:?}");
@@ -999,7 +999,7 @@ mod tests {
         );
         let store = Arc::new(store);
         let users = crate::residency::UserRegistry::new();
-        users.insert(store.user_id().to_string(), Arc::clone(&store));
+        users.install_for_a_case(store.user_id().to_string(), Arc::clone(&store));
         let resources = crate::residency::DaemonUserResources::new(
             users,
             crate::residency::RecordStores::new(),

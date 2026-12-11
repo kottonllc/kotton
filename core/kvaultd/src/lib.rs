@@ -31,7 +31,6 @@ pub mod settings;
 pub mod shelf;
 pub mod tenancy;
 
-use kotton_device::users::residency::Residency as _;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::{DeviceRuntime, RuntimeConfig};
 use kotton_sys::ipc::IpcEndpoint;

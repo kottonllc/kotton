@@ -1544,7 +1544,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
     // **The rule.** Model the rekey having failed: the keyless store is back,
     // the session and the restored secret are not. The relaunch that follows
     // an unlock is for a named person, and it must not draw a desk over this.
-    daemon.users().insert("owner".to_owned(), std::sync::Arc::clone(&keyless));
+    daemon.users().install_for_a_case("owner".to_owned(), std::sync::Arc::clone(&keyless));
     let resp = daemon
         .launch_designated_shell("unlocked", Some("owner".to_owned()))
         .await
@@ -1568,7 +1568,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
 
     // **The cause, fixed.** With the keyed store resident the same launch is
     // the person's desk, with their mount.
-    daemon.users().insert("owner".to_owned(), keyed);
+    daemon.users().install_for_a_case("owner".to_owned(), keyed);
     let resp = daemon
         .launch_designated_shell("unlocked", Some("owner".to_owned()))
         .await

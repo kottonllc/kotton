@@ -680,7 +680,8 @@ impl DeviceDaemon {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
         {
-            users.insert(user_id, user_rt);
+            // At start, before any door is served: no lock (`install_at_start`).
+            users.install_at_start(user_id, user_rt);
         }
 
         // â”€â”€ Step 6: per-user databases; bundled apps + roles per user â”€â”€â”€â”€â”€â”€â”€â”€
@@ -1005,7 +1006,8 @@ impl DeviceDaemon {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
         {
-            users.insert(user_id, user_rt);
+            // At start, before any door is served: no lock (`install_at_start`).
+            users.install_at_start(user_id, user_rt);
         }
 
         // Per-user databases; bundled apps + roles per user.
@@ -1320,12 +1322,32 @@ impl DeviceDaemon {
     /// Deliberately not `Drop`: every step here awaits, and a `Drop` that cannot
     /// await is how the ordering silently degrades back into the race it
     /// replaces.
+    ///
+    /// **It closes the locks, then takes each person off under theirs.** From
+    /// the moment it begins no door is given a person's lock
+    /// (`PersonGates::close`): a call that asks is answered that the daemon is
+    /// shutting down and has changed nothing, and so is a call that was waiting
+    /// when its turn comes. A call that holds one finishes. Then the shutdown
+    /// takes one person's lock at a time: each person leaves under theirs before
+    /// the runtime stops, and each person's log is stopped and their stores
+    /// removed under theirs after it. No task holds two people's locks at once.
+    /// When it returns the registry holds no store and the table no person.
     pub async fn shutdown(&self) {
+        let locked = self.gates.close();
+        // Everyone the daemon could hold anything for: a person with a lock, a
+        // person who stands and a person resident. Read after the locks closed,
+        // so no door adds one; a call that holds a lock now finishes before the
+        // shutdown takes that person's.
+        let mut people: std::collections::BTreeSet<String> = locked.into_iter().collect();
+        people.extend(self.runtime.reachability().people());
+        people.extend(self.users.ids());
         // Every person leaves first, before anything is stopped or closed: no
         // door, reservation or introduced listener answers under a person's key
-        // while their stores close beneath it. No person's lock is held here.
-        for person in self.runtime.reachability().people() {
-            self.runtime.person_leaves(&person);
+        // while their stores close beneath it.
+        for person in &people {
+            let held = self.gates.hold_at_shutdown(person).await;
+            self.runtime.person_leaves(person);
+            drop(held);
         }
         // Producers next: background accept tasks would otherwise keep handing
         // work to stores being closed underneath them.
@@ -1335,13 +1357,16 @@ impl DeviceDaemon {
             tracing::debug!("runtime shutdown: {e}");
         }
 
-        for (user_id, _) in self.users.all() {
+        people.extend(self.users.ids());
+        for user_id in &people {
+            let held = self.gates.hold_at_shutdown(user_id).await;
             // Awaited, not merely aborted: `abort` only *requests* cancellation,
             // and the pool clone the task owns outlives the request.
-            crate::event_log::stop_user_log(&self.event_log_tasks, &user_id).await;
-            self.record_stores.remove(&user_id);
-            self.users.remove(&user_id);
-            crate::db::user_db::evict(&self.user_dbs, &user_id).await;
+            crate::event_log::stop_user_log(&self.event_log_tasks, user_id).await;
+            self.record_stores.remove(user_id);
+            self.users.remove(&held);
+            crate::db::user_db::evict(&self.user_dbs, user_id).await;
+            drop(held);
         }
 
         // The device log writes into `db`, so it stops before `db` closes — the
@@ -4247,6 +4272,9 @@ mod claim_request_tests;
 
 #[cfg(test)]
 mod standing_tests;
+
+#[cfg(test)]
+mod store_lock_tests;
 
 #[cfg(test)]
 mod co_member_tests;

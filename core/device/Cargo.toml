@@ -75,6 +75,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
+# `kel_store::holds`, for the cases that hold a write of a key log inside its lock.
+kotton-identity = { path = "../identity", features = ["test-support"] }
 # `DidKeyMethod::spelled_otherwise`, for a row stored under another spelling of its key's DID.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 # `UserStore::history_writer`, for a case of the writer a joined store opens with.

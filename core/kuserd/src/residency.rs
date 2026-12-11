@@ -29,6 +29,7 @@
 //! durable; this is live-in-this-process. The distinction is easy to lose — it
 //! was lost once during this very move — so the module name carries it.
 
+use crate::agent::custody_window::{PersonGates, PersonHeld};
 use anyhow::Result;
 use kotton_device::users::DeviceUsers as _;
 use kotton_record::SqliteRecordStore;
@@ -58,12 +59,40 @@ impl UserRegistry {
         Self::default()
     }
 
-    /// Add or replace a user's runtime.
+    /// Make `runtime` the resident store of the person whose lock `held` is,
+    /// replacing any current one.
+    ///
+    /// **Only a holder of the person's lock installs.** The lock is handed in,
+    /// held, and the store is installed for the person whose lock it is and no
+    /// other, so an install and a close, an unlock or a removal of the same
+    /// person run one at a time: when a close returns the person's resident
+    /// store holds no key, and when a removal returns none is resident, whatever
+    /// was asked beside them. The one install made without it is the start's
+    /// ([`Self::install_at_start`]).
     ///
     /// Returns nothing deliberately: the event a registration should publish
     /// belongs to whoever owns the event bus, and threading one in here would
     /// give the registry a dependency it does not otherwise need.
-    pub fn insert(&self, user_id: String, runtime: Arc<UserStore>) {
+    pub fn insert(&self, held: &PersonHeld, runtime: Arc<UserStore>) {
+        self.put(held.user_id().to_owned(), runtime);
+    }
+
+    /// Make `runtime` resident for `user_id` at the daemon's start, with no
+    /// lock: every such install is made before the listener is bound, before
+    /// the sweep is started and before any door is served, so no other call of
+    /// the person's can run beside it.
+    pub(crate) fn install_at_start(&self, user_id: String, runtime: Arc<UserStore>) {
+        self.put(user_id, runtime);
+    }
+
+    /// Make `runtime` resident for `user_id` with no lock, for a case that
+    /// builds a registry by hand. Compiled for cases alone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_for_a_case(&self, user_id: String, runtime: Arc<UserStore>) {
+        self.put(user_id, runtime);
+    }
+
+    fn put(&self, user_id: String, runtime: Arc<UserStore>) {
         if let Some(source) = self.packs.get() {
             runtime.lend_pack_source(Arc::clone(source));
         }
@@ -86,9 +115,11 @@ impl UserRegistry {
         self.runtimes.read().unwrap().get(user_id).cloned()
     }
 
-    /// Drop a user's runtime. `true` if one was loaded.
-    pub fn remove(&self, user_id: &str) -> bool {
-        self.runtimes.write().unwrap().remove(user_id).is_some()
+    /// Drop the resident store of the person whose lock `held` is. `true` if
+    /// one was loaded. Only a holder of the person's lock removes, as only one
+    /// installs ([`Self::insert`]).
+    pub fn remove(&self, held: &PersonHeld) -> bool {
+        self.runtimes.write().unwrap().remove(held.user_id()).is_some()
     }
 
     /// Which users are loaded.
@@ -229,13 +260,15 @@ mod tests {
         assert!(reg.all().is_empty());
     }
 
-    #[test]
-    fn removing_an_absent_user_is_false_rather_than_an_error() {
+    #[tokio::test]
+    async fn removing_an_absent_user_is_false_rather_than_an_error() {
         // Eviction runs on paths that cannot know whether the user was ever
         // loaded — deleting an account that never logged in on this device, for
         // one — so "not there" is an answer, not a failure.
         let reg = UserRegistry::new();
-        assert!(!reg.remove("alice"));
+        let gates = PersonGates::default();
+        let held = gates.hold("alice").await.unwrap();
+        assert!(!reg.remove(&held));
     }
 
     #[test]
@@ -448,22 +481,132 @@ impl kotton_sync::PeerLinks for DaemonUserResources {
     }
 }
 
-impl kotton_device::users::residency::Residency for UserRegistry {
-    /// Making a user resident in *this* daemon is what lays down their app
-    /// directory: this is the daemon that has apps, and every path by which a
-    /// user comes to be served here — created, unlocked, joined, loaded at
-    /// start — passes through this one call. Done where the store is built, in
-    /// `core/device`, it would make a vault link the app domain to create a
-    /// directory it would never use. Empty and locked
-    /// before the first install, as `apps_dir` says.
-    fn insert(&self, user_id: String, store: Arc<UserStore>) {
-        if let Err(e) = kotton_app::provision::apps_dir(store.base_dir()) {
-            tracing::error!(user_id = %user_id, "could not lay down the app directory: {e:#}");
-        }
-        UserRegistry::insert(self, user_id, store);
+/// **The host a ceremony is handed in this daemon.** It answers a ceremony's
+/// installs (`Residency`) as whole acts under the person's lock: each takes the
+/// lock of a person the device holds ([`PersonGates::hold_here`]) for the length
+/// of the act, and installs nothing where the device's list no longer holds the
+/// name or a shutdown has begun. A reload asked of it is made inside the act,
+/// after the step the ceremony handed over and before the install, so no close,
+/// unlock or removal of the person falls between the reload and its install. The
+/// decision is "Every install, removal and reload of a person's store happens
+/// under that person's lock". `core/device` names no lock and holds none when it
+/// asks.
+///
+/// Making a user resident in *this* daemon is what lays down their app
+/// directory: this is the daemon that has apps. Done where the store is built,
+/// in `core/device`, it would make a vault link the app domain to create a
+/// directory it would never use. Empty and locked before the first install, as
+/// `apps_dir` says.
+#[derive(Clone)]
+pub struct Installs {
+    users: UserRegistry,
+    gates: PersonGates,
+    base: std::path::PathBuf,
+}
+
+impl Installs {
+    /// The host for a ceremony of this daemon's: its registry, its locks, and the
+    /// directory its list of people is read from.
+    pub fn new(users: &UserRegistry, gates: &PersonGates, base: &Path) -> Self {
+        Self { users: users.clone(), gates: gates.clone(), base: base.to_path_buf() }
+    }
+
+    async fn held(&self, user_id: &str) -> std::io::Result<PersonHeld> {
+        self.gates
+            .hold_here(&self.base, user_id)
+            .await
+            .map_err(|refused| std::io::Error::other(refused.message(user_id)))
+    }
+}
+
+/// Lay down the app directory of the store about to be made resident.
+fn lay_down_apps(user_id: &str, store: &UserStore) {
+    if let Err(e) = kotton_app::provision::apps_dir(store.base_dir()) {
+        tracing::error!(user_id = %user_id, "could not lay down the app directory: {e:#}");
+    }
+}
+
+#[async_trait::async_trait]
+impl kotton_device::users::residency::Residency for Installs {
+    async fn install(&self, user_id: &str, store: Arc<UserStore>) -> std::io::Result<()> {
+        let held = self.held(user_id).await?;
+        lay_down_apps(user_id, &store);
+        self.users.insert(&held, store);
+        Ok(())
+    }
+
+    async fn reload_and_install(
+        &self,
+        runtime: &kotton_device::DeviceRuntime,
+        user_id: &str,
+        first: kotton_device::users::residency::First<'_>,
+    ) -> std::io::Result<Arc<UserStore>> {
+        let held = self.held(user_id).await?;
+        #[cfg(test)]
+        self.gates.at(crate::agent::custody_window::holds::JOIN_RELOAD, user_id).await;
+        first()?;
+        let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+        lay_down_apps(user_id, &store);
+        self.users.insert(&held, Arc::clone(&store));
+        Ok(store)
     }
 
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
-        UserRegistry::get(self, user_id)
+        self.users.get(user_id)
+    }
+}
+
+/// **The host a recovery is handed.** A recovery's door holds the person's lock
+/// across its whole call into `core/device`, so its install is made under that
+/// lock, lent here, and only for the person whose lock it is: an install for any
+/// other name is refused. Taking the lock again would wait on the door itself.
+pub struct LentLock<'a> {
+    users: &'a UserRegistry,
+    held: &'a PersonHeld,
+}
+
+impl<'a> LentLock<'a> {
+    /// The host for a recovery whose door holds `held`.
+    pub fn new(users: &'a UserRegistry, held: &'a PersonHeld) -> Self {
+        Self { users, held }
+    }
+
+    fn for_whom(&self, user_id: &str) -> std::io::Result<()> {
+        if user_id == self.held.user_id() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "nothing was installed: a recovery of '{}' installs for no one else",
+                self.held.user_id()
+            )))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl kotton_device::users::residency::Residency for LentLock<'_> {
+    async fn install(&self, user_id: &str, store: Arc<UserStore>) -> std::io::Result<()> {
+        self.for_whom(user_id)?;
+        lay_down_apps(user_id, &store);
+        self.users.insert(self.held, store);
+        Ok(())
+    }
+
+    async fn reload_and_install(
+        &self,
+        runtime: &kotton_device::DeviceRuntime,
+        user_id: &str,
+        first: kotton_device::users::residency::First<'_>,
+    ) -> std::io::Result<Arc<UserStore>> {
+        self.for_whom(user_id)?;
+        first()?;
+        let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+        lay_down_apps(user_id, &store);
+        self.users.insert(self.held, Arc::clone(&store));
+        Ok(store)
+    }
+
+    fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
+        self.users.get(user_id)
     }
 }

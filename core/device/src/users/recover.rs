@@ -79,7 +79,6 @@
 
 use crate::users::commands::{phrase_holds_authority, rotate_identity_to_key};
 use crate::users::residency::Residency;
-use crate::users::DeviceUsers as _;
 use crate::DeviceRuntime;
 use anyhow::{anyhow, Context, Result};
 use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
@@ -352,7 +351,7 @@ async fn prove_and_rotate(
                  '{user_id}'"
             ));
         }
-        kel_store::save_chain(base, user_id, &fetched)?;
+        kel_store::write_whole(base, user_id, &fetched)?;
         if let Some(bundle) = bundle.as_deref() {
             write_recovery_bundle_raw(base, user_id, bundle)?;
         }
@@ -440,11 +439,12 @@ async fn prove_and_rotate(
     })?;
 
     set_registry_did(base, user_id, &did)?;
-    let store = runtime
-        .reload_user_runtime(user_id)
+    // Reloaded with its keys and installed as one act of the host's, under the person's
+    // lock, which a recovery's door already holds and lends to it.
+    users
+        .reload_and_install(runtime, user_id, Box::new(|| Ok(())))
         .await
         .context("reopen the user's store with its keys")?;
-    users.insert(user_id.to_string(), store);
 
     // 5. Be admitted where the data is.
     let mut nodes_admitted = 0;
@@ -598,6 +598,7 @@ fn set_registry_did(base: &std::path::Path, user_id: &str, did: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::DeviceUsers as _;
     use crate::users::commands::{add_recovery_phrase, create_user};
     use kotton_identity::provisioning::{
         open_vault_under, stage_rotated_vault, STAGED_VAULT_FILE, VAULT_FILE,
@@ -666,8 +667,20 @@ mod tests {
     const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
 
     struct NobodyResident;
+    #[async_trait::async_trait]
     impl Residency for NobodyResident {
-        fn insert(&self, _: String, _: Arc<UserStore>) {}
+        async fn install(&self, _: &str, _: Arc<UserStore>) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn reload_and_install(
+            &self,
+            runtime: &DeviceRuntime,
+            user_id: &str,
+            first: crate::users::residency::First<'_>,
+        ) -> std::io::Result<Arc<UserStore>> {
+            first()?;
+            runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)
+        }
         fn get(&self, _: &str) -> Option<Arc<UserStore>> {
             None
         }

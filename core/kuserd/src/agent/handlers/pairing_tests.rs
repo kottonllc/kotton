@@ -227,7 +227,7 @@ mod enrollment_tests {
         .await
         .unwrap();
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
 
         let pubkey = SigningKey::from_bytes(&[4u8; 32])
             .verifying_key()
@@ -285,7 +285,7 @@ mod enrollment_tests {
         // Only alice is loaded. bob exists on the machine as paired_nodes rows,
         // exactly as a second user who is simply not unlocked right now.
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
 
         let alices_peer = SigningKey::from_bytes(&[11u8; 32])
             .verifying_key()
@@ -350,7 +350,7 @@ mod enrollment_tests {
         .await
         .unwrap();
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
 
         // A member is in the set but not yet in the live allowlist / paired_nodes —
         // exactly the state after a sync pass pulls a member admitted elsewhere.
@@ -443,7 +443,7 @@ mod enrollment_tests {
         .await
         .unwrap();
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
 
         // Bob, as contact pairing writes him: another person's identity key.
         let bob_key = SigningKey::from_bytes(&[9u8; 32])
@@ -519,7 +519,7 @@ mod enrollment_tests {
         .await
         .unwrap();
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
 
         // A paired node + its membership record + a live allowlist entry.
         let pubkey = SigningKey::from_bytes(&[5u8; 32])
@@ -595,7 +595,7 @@ mod enrollment_tests {
         .await
         .unwrap();
         let (_, alice_rt) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
         for (id, seed, posture) in [("laptop", 6u8, Posture::Full), ("vault", 9u8, Posture::BlindStorage)] {
             let key = SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes();
             network_db::insert_paired_node(&db, id, "alice", &VerifyingKey::from_bytes(&key).unwrap(), "[]", 0, Some(posture.as_str()))

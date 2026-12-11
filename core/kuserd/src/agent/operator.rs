@@ -4302,7 +4302,7 @@ mod tests {
         let store = std::sync::Arc::new(a_store(&temp));
         let runtime = a_runtime(&temp).await;
         let (users, stores) = (UserRegistry::new(), RecordStores::new());
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         for name in ["home", "attic"] {
             assert!(matches!(mint(&users, "lee", OperatedService::Vault, Some(name), None), UserResponse::OperatorMinted { .. }));
         }
@@ -4657,7 +4657,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), std::sync::Arc::clone(&store));
+        users.install_for_a_case("lee".to_string(), std::sync::Arc::clone(&store));
 
         let old = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
         let old_public = hex::encode(old.verifying_key().to_bytes());
@@ -4731,7 +4731,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), std::sync::Arc::clone(&store));
+        users.install_for_a_case("lee".to_string(), std::sync::Arc::clone(&store));
         let kept_texts = |store: &UserStore| -> Vec<String> {
             serde_json::from_slice(&kotton_store::runtime::private::read(store, KEPT).unwrap().unwrap()).unwrap()
         };
@@ -4858,7 +4858,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store);
+        users.install_for_a_case("lee".to_string(), store);
         let key = |answer| match answer {
             UserResponse::OperatorMinted { key, .. } => key,
             other => panic!("{other:?}"),
@@ -4880,7 +4880,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         let key = |answer| match answer {
             UserResponse::OperatorMinted { key, .. } => key,
             other => panic!("{other:?}"),
@@ -4938,7 +4938,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         for name in ["only_my_devices", "people_i_invite", "anyone", "only-my-devices", "people-i-invite"] {
             match mint(&users, "lee", OperatedService::Relay, Some(name), None) {
                 UserResponse::Error { message } => {
@@ -5070,7 +5070,7 @@ mod tests {
                 let temp = tempfile::tempdir().unwrap();
                 let store = std::sync::Arc::new(a_store(&temp));
                 let users = UserRegistry::new();
-                users.insert("lee".to_string(), store.clone());
+                users.install_for_a_case("lee".to_string(), store.clone());
                 match state {
                     "kept" => {
                         let vault = OperatorCredential {
@@ -5143,7 +5143,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         let names = |service| match held_of(&users, "lee", service) {
             UserResponse::OperatorHeld { names } => names,
             other => panic!("{other:?}"),
@@ -5240,7 +5240,7 @@ mod tests {
         let first = a_daemon();
         first.block_on(async {
             let users = UserRegistry::new();
-            users.insert("lee".into(), Arc::new(a_store(&temp)));
+            users.install_for_a_case("lee".into(), Arc::new(a_store(&temp)));
             let (silent, heard, _) = a_relay_at_loopback(&relay, false).await;
             let (owed, operator, set) = (owed(&users, long_ago), operator.clone(), set.clone());
             let said = tokio::spawn(async move { kotton_net::rendezvous::say_as_operator(&silent, &id, &operator, &set, owed).await });
@@ -5260,7 +5260,7 @@ mod tests {
 
         a_daemon().block_on(async {
             let users = UserRegistry::new();
-            users.insert("lee".into(), Arc::new(store));
+            users.install_for_a_case("lee".into(), Arc::new(store));
             let (url, asks, seconds) = a_relay_at_loopback(&relay, true).await;
             let began = std::time::Instant::now();
             let got = kotton_net::rendezvous::say_as_operator(&url, &id, &operator, &set, owed(&users, began)).await;
@@ -5298,7 +5298,7 @@ mod tests {
             let runtime = a_runtime(&temp).await;
             let users = UserRegistry::new();
             let store = Arc::new(a_store(&temp));
-            users.insert("lee".into(), Arc::clone(&store));
+            users.install_for_a_case("lee".into(), Arc::clone(&store));
             let (silent, heard, _) = a_relay_at_loopback(&relay, false).await;
             keep_credentials(&store, &[a_relay("gate", &silent, id)]).unwrap();
             let read = async {
@@ -5321,7 +5321,7 @@ mod tests {
             let runtime = a_runtime(&elsewhere).await;
             let users = UserRegistry::new();
             let store = Arc::new(a_store(&temp));
-            users.insert("lee".into(), Arc::clone(&store));
+            users.install_for_a_case("lee".into(), Arc::clone(&store));
             assert_eq!(reads_owed(&store).unwrap(), vec![hex::encode(id)], "no read is owed after the daemon stopped");
             let (url, asks, _) = a_relay_at_loopback(&relay, true).await;
             keep_credentials(&store, &[a_relay("gate", &url, id)]).unwrap();
@@ -5369,7 +5369,7 @@ mod tests {
         use kotton_net::rendezvous::OwedReads as _;
         let temp = tempfile::tempdir().unwrap();
         let users = UserRegistry::new();
-        users.insert("lee".into(), Arc::new(a_store(&temp)));
+        users.install_for_a_case("lee".into(), Arc::new(a_store(&temp)));
         spoil_reads_owed(&temp);
         let relay = ed25519_dalek::SigningKey::from_bytes(&[0x76; 32]);
         let id = relay.verifying_key().to_bytes();
@@ -5552,7 +5552,7 @@ mod tests {
         let store = std::sync::Arc::new(a_store(&temp));
         let runtime = a_runtime(&temp).await;
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store);
+        users.install_for_a_case("lee".to_string(), store);
         let record_stores = RecordStores::new();
         for (word, verb) in [("vault", OperatorVerb::Pools), ("relay", OperatorVerb::ReadRule)] {
             let said = match speak(&runtime, &users, &record_stores, "lee", "attic", verb).await {
@@ -5581,7 +5581,7 @@ mod tests {
         let store = std::sync::Arc::new(a_store(&temp));
         let runtime = a_runtime(&temp).await;
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         let nobody = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
@@ -5638,7 +5638,7 @@ mod tests {
             let store = std::sync::Arc::new(a_store(&temp));
             let runtime = a_runtime(&temp).await;
             let users = UserRegistry::new();
-            users.insert("lee".to_string(), store.clone());
+            users.install_for_a_case("lee".to_string(), store.clone());
             let attic = OperatorCredential { operates: Operates::Vault { vault: bytes, addr: Some(nobody) }, ..a_vault("attic") };
             let gate = a_relay("gate", &format!("http://{nobody}"), bytes);
             keep_credentials(&store, &[attic, gate]).unwrap();
@@ -5707,7 +5707,7 @@ mod tests {
             let store = std::sync::Arc::new(a_store(&temp));
             let runtime = a_runtime(&temp).await;
             let users = UserRegistry::new();
-            users.insert("lee".to_string(), store.clone());
+            users.install_for_a_case("lee".to_string(), store.clone());
             let vault = OperatorCredential { operates: Operates::Vault { vault: bytes, addr: Some(nobody) }, ..a_vault(name) };
             let relay = a_relay(name, &format!("http://{nobody}"), bytes);
             keep_credentials(&store, &[vault, relay]).unwrap();
@@ -5742,7 +5742,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let store = std::sync::Arc::new(a_store(&temp));
             let users = UserRegistry::new();
-            users.insert("lee".to_string(), store.clone());
+            users.install_for_a_case("lee".to_string(), store.clone());
             let vault = OperatorCredential {
                 operates: Operates::Vault { vault: [2u8; 32], addr: Some("192.0.2.1:7710".parse().unwrap()) },
                 ..a_vault(name)
@@ -5961,7 +5961,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(a_store(&temp));
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), store.clone());
+        users.install_for_a_case("lee".to_string(), store.clone());
         let key = |answer| match answer {
             UserResponse::OperatorMinted { name, key } => (name, key),
             other => panic!("{other:?}"),
@@ -6411,7 +6411,7 @@ mod tests {
         let stood = Stood { key: hex::encode(GATE), hint: GATE_URL.into() };
         keep_stands(&store, &[StandsAt { vault: hex::encode([2u8; 32]), relays: vec![stood], told_at: 1 }]).unwrap();
         let users = UserRegistry::new();
-        users.insert("lee".to_string(), Arc::clone(&store));
+        users.install_for_a_case("lee".to_string(), Arc::clone(&store));
         (store, runtime, users)
     }
 

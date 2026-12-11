@@ -9,7 +9,6 @@
 //! handshake proved.
 
 use crate::DeviceRuntime;
-use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
 use kotton_crypto::ed25519::VerifyingKey;
 use kotton_identity::kel_store;
 use kotton_net::transport::{Admission, Admitted};
@@ -95,23 +94,16 @@ impl Chains {
         kel_store::load_chain(&self.base, user_id).unwrap_or_default()
     }
 
-    /// [`adopt_chain_extension`], on the chains alone.
+    /// [`adopt_chain_extension`], on the chains alone. The read, the replay and the
+    /// write are one call of the key log's own writer (`kel_store::extend`), under the
+    /// log's own lock and no lock of a person's: the events offered past the log's head
+    /// are appended and the whole replayed, an event it holds is a no-op, and another
+    /// event at a sequence it holds refuses the adoption with nothing written. So a
+    /// peer's adoption and a rotation, an added recovery phrase or a join of the same
+    /// person run one at a time, and each finds the log the other left.
     pub fn adopt(&self, user_id: &str, events: &[KelEvent]) -> io::Result<()> {
-        let base = &self.base;
-        let mut chain = kel_store::load_chain(base, user_id).map_err(io::Error::other)?;
-        let tip_seq = chain.last().map(|e| e.seq).unwrap_or(0);
-        let mut extended = false;
-        for e in events {
-            if e.seq > tip_seq {
-                chain.push(e.clone());
-                extended = true;
-            }
-        }
-        if extended {
-            resolve_current_key(&chain, &LocalArbiter, false)
-                .map_err(|e| io::Error::other(format!("offered events do not replay: {e}")))?;
-            kel_store::save_chain(base, user_id, &chain).map_err(io::Error::other)?;
-        }
+        let chain = kel_store::extend(&self.base, user_id, events)
+            .map_err(|e| io::Error::other(format!("offered events were not adopted: {e:#}")))?;
         self.admission.learn_chain(&chain);
         Ok(())
     }
@@ -432,5 +424,60 @@ mod named_by_key_tests {
         assert_eq!(user, "alice");
         assert_eq!(rows(&db).await, before, "the row was changed");
         assert!(paired_keys.read().unwrap().contains(&k));
+    }
+}
+
+#[cfg(test)]
+mod one_writer_tests {
+    use super::*;
+    use kotton_crypto::kel_verify::{build_add_recovery, build_inception, build_mnemonic_rotation, kel_recovery_pubkey};
+    use kotton_identity::kel_store::holds;
+
+    /// **A peer-offered extension and a rotation keep both or refuse one.** Alice's log
+    /// holds her inception. A peer offers an event past its head, and its adoption is held
+    /// inside the key log's write; a rotation's write of its own event at the same
+    /// sequence waits on the log's lock, and does not return. After both, the log holds
+    /// every event either was answered for, and it replays: the adoption's, since it was
+    /// answered first, and the rotation is refused, since its event no longer extends the
+    /// log it finds.
+    #[test]
+    fn a_peer_offered_extension_and_a_rotation_keep_both_or_refuse_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        let seed = [42u8; 32];
+        let group = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let krec0 = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+        let inception = build_inception(&group, &[krec0]);
+        let other = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[7u8; 32], 0));
+        let offered = build_add_recovery(&inception, &[krec0, other], &group);
+        let rotation = build_mnemonic_rotation(&inception, &seed, 0, &ed25519_dalek::SigningKey::from_bytes(&[3; 32]), 0, &[krec0]);
+        kel_store::extend(&base, "alice", std::slice::from_ref(&inception)).unwrap();
+
+        let adoption = holds::hold(&base, "alice");
+        let chains = Chains::new(base.clone(), Admission::default());
+        let peer = offered.clone();
+        let adopting = std::thread::spawn(move || chains.adopt("alice", &[peer]));
+        adoption.reached();
+        let waits = holds::waits_on(&base, "alice");
+        let (b, r) = (base.clone(), rotation.clone());
+        let rotating = std::thread::spawn(move || kel_store::extend(&b, "alice", &[r]));
+        let waited = holds::waited_on(&base, "alice", waits + 1, || rotating.is_finished());
+        assert!(waited, "the rotation's write returned while the adoption was held inside the key log's write");
+        assert!(!rotating.is_finished(), "the rotation's write returned while the adoption was held");
+        adoption.release();
+        let adopted = adopting.join().unwrap();
+        let rotated = rotating.join().unwrap();
+
+        let log = kel_store::load_chain(&base, "alice").unwrap();
+        if adopted.is_ok() {
+            assert!(log.contains(&offered), "the adoption was answered and its event is not in the log");
+        }
+        if rotated.is_ok() {
+            assert!(log.contains(&rotation), "the rotation was answered and its event is not in the log");
+        }
+        assert!(adopted.is_ok() || rotated.is_ok(), "both were refused");
+        assert!(adopted.is_err() || rotated.is_err(), "both were answered for one sequence: {log:?}");
+        kotton_crypto::kel_verify::resolve_current_key(&log, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .expect("the log replays");
     }
 }

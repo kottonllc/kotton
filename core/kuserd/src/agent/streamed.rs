@@ -193,7 +193,7 @@ fn opening<'a>(
 ) -> Option<Opening<'a>> {
     use kotton_device::users::residency::Residency;
     use kotton_device::users::{contacts, pairing};
-    let residency = || Arc::new(ctx.users.clone()) as Arc<dyn Residency>;
+    let residency = || Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base)) as Arc<dyn Residency>;
     Some(Opening::Ready(match request {
         // The session user's events only (#393): built from the user the gate
         // read, never the device's bus and never a second read of the session.
@@ -467,7 +467,9 @@ fn opening<'a>(
 
 /// A join's frames, passed on as they come, with its person standing once it completes: the
 /// stand (`standing::stands`) is made after the join installed the reloaded store and before
-/// `PairingComplete` is passed on. A stream its caller drops is dropped here at once, so the
+/// `PairingComplete` is passed on, under the person's lock, which it takes for itself
+/// (`Stands::stands_under_lock`): a stand and a removal of one person run one at a time, and
+/// when a removal returns the person stands on nothing. A stream its caller drops is dropped here at once, so the
 /// ceremony sees it end as it would without this.
 fn standing_at_the_end(
     stands: super::standing::Stands,
@@ -483,7 +485,7 @@ fn standing_at_the_end(
             };
             let Some(frame) = frame else { return };
             if matches!(frame, UserResponse::PairingComplete { .. }) {
-                stands.stands(&user_id).await;
+                stands.stands_under_lock(&user_id).await;
             }
             if tx.send(frame).await.is_err() {
                 return;

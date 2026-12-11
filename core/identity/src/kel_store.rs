@@ -31,11 +31,30 @@ pub fn load_chain(base_dir: &Path, user_id: &str) -> Result<Vec<KelEvent>> {
     }
 }
 
-/// Append an event to the user's KEL chain (creating the file if needed). The
-/// caller is responsible for the event being a valid continuation; `resolve_*`
-/// validates the whole chain on read.
+/// **The key log's one writer.** Every write of a person's own key log comes in
+/// here ([`extend`], [`write_whole`]), and each takes an exclusive lock of the
+/// log's own, an advisory lock on a file beside it ([`lock_path`]), from before it
+/// reads the log to after its rename. So two writers that read the same head
+/// cannot both land: the second reads what the first wrote. And every write
+/// extends the log it finds, read under that lock:
 ///
-/// # Why this writes a temporary file and renames it
+/// - an event at a sequence the log already holds is a no-op where it is the event
+///   held, and refuses the write where it is another;
+/// - an event past the head is appended, the whole is replayed, and nothing is
+///   written where it does not replay;
+/// - a whole log written over one is refused unless the log held is its beginning.
+///
+/// A write refused leaves the file byte for byte as it was. The lock is the log's
+/// and no one else's: it is taken under a person's lock in the daemon or under
+/// none (a peer's request, a vault's adoption), and nothing is waited on under it
+/// but the file. It is advisory (`flock(2)` through `std::fs::File::lock`, as
+/// `core/secret`'s file store takes one), so it holds across two processes that
+/// share a base directory, and it is never taken on the log itself, which is
+/// replaced by a rename. The decision is "Every install, removal and reload of a
+/// person's store happens under that person's lock", whose widened line is that
+/// every writer of a person's key log runs one at a time.
+///
+/// # Why a write makes a temporary file and renames it
 ///
 /// The chain is one JSON array, so appending rewrites the whole file. A plain
 /// `write` to the live path truncates it first, and a crash — or a full disk —
@@ -43,39 +62,117 @@ pub fn load_chain(base_dir: &Path, user_id: &str) -> Result<Vec<KelEvent>> {
 /// parse. `load_chain` then returns an error, `resolve_current_key_for` cannot
 /// resolve, and the identity is gone.
 ///
-/// That is not a scale concern to be deferred. It is reachable at three events,
-/// the window is every `RotationAddRecovery` and every recovery, and the file is
-/// the *only* local record of the identity's key history — on a device that has
-/// lost the rest of its fleet, this file **is** the identity
-/// (`TASK-recovery-on-a-device-with-no-chain-has-nothing-to-verify-against` is
-/// the whole story of what it costs to be without it).
-///
 /// Write-then-rename makes the replacement atomic on POSIX: a reader sees either
 /// the old chain or the new one. The `sync_all` before the rename is what makes
 /// that true across a power loss rather than only across a process crash — a
-/// rename can otherwise reach the disk before the bytes it points at.
+/// rename can otherwise reach the disk before the bytes it points at. Reads take
+/// no lock, for that reason.
 ///
 /// This does **not** fix the O(n) rewrite. That is
 /// [`IDEA-the-key-log-has-no-answer-for-a-large-fleet`], and it is deliberately
-/// separate: the rewrite is a cost that grows, and this is a correctness bug that
-/// is already here. Fixing the format would fix both, and would need the ruling
-/// that record asks for first.
-pub fn append_event(base_dir: &Path, user_id: &str, event: &KelEvent) -> Result<()> {
-    let mut chain = load_chain(base_dir, user_id)?;
-    chain.push(event.clone());
-    save_chain(base_dir, user_id, &chain)
+/// separate.
+///
+/// Extends `user_id`'s log with `events`, by the rules above, and answers the log
+/// as it stands after: the events of a create, an added recovery phrase, a
+/// rotation, a join's delivered log and a peer's offered extension.
+pub fn extend(base_dir: &Path, user_id: &str, events: &[KelEvent]) -> Result<Vec<KelEvent>> {
+    under_the_logs_lock(base_dir, user_id, |held| {
+        let mut chain = held.to_vec();
+        let mut appended = false;
+        for event in events {
+            match chain.iter().find(|e| e.seq == event.seq) {
+                Some(at) if at == event => {}
+                Some(_) => {
+                    anyhow::bail!(
+                        "the key log holds another event at sequence {}; nothing was written",
+                        event.seq
+                    )
+                }
+                None => {
+                    chain.push(event.clone());
+                    appended = true;
+                }
+            }
+        }
+        Ok(appended.then_some(chain))
+    })
 }
 
-/// Adopt a whole chain, replacing whatever was stored.
-///
-/// For the two moments a device holds a chain it did not build event by event:
-/// enrolment, and recovery onto a device that fetched it (`RFC-0081`). The
-/// caller owns validity, as with [`append_event`] — replay it first.
+/// Write `chain` as `user_id`'s whole log, by the rules of [`extend`]: refused
+/// unless the log held is its beginning, and where it is longer, replayed and
+/// written. For the moment a device holds a log it did not build event by event:
+/// a recovery onto a device that fetched it (`RFC-0081`).
+pub fn write_whole(base_dir: &Path, user_id: &str, chain: &[KelEvent]) -> Result<Vec<KelEvent>> {
+    under_the_logs_lock(base_dir, user_id, |held| {
+        if held.len() > chain.len() || held != &chain[..held.len()] {
+            anyhow::bail!("the key log held is not the beginning of the one offered; nothing was written");
+        }
+        Ok((chain.len() > held.len()).then(|| chain.to_vec()))
+    })
+}
+
+/// Where the key log's own lock is taken: a file beside the log, never the log.
+fn lock_path(base_dir: &Path, user_id: &str) -> PathBuf {
+    kel_path(base_dir, user_id).with_extension("json.lock")
+}
+
+/// Read `user_id`'s log, ask `change` what to write, replay it and write it, all
+/// under the log's own lock. `change` answers `None` for nothing to write.
+fn under_the_logs_lock(
+    base_dir: &Path,
+    user_id: &str,
+    change: impl FnOnce(&[KelEvent]) -> Result<Option<Vec<KelEvent>>>,
+) -> Result<Vec<KelEvent>> {
+    let path = kel_path(base_dir, user_id);
+    if let Some(parent) = path.parent() {
+        kotton_common::fs::create_dir_all_owner_only(parent)?;
+    }
+    let lock_path = lock_path(base_dir, user_id);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open {lock_path:?}"))?;
+    // Waited for, not refused: another writer holds it for one read, one small
+    // write and one rename. Let go when `lock` drops, after the rename.
+    if lock.try_lock().is_err() {
+        #[cfg(any(test, feature = "test-support"))]
+        holds::waits(&path);
+        lock.lock().with_context(|| format!("lock {lock_path:?}"))?;
+    }
+    let held = load_chain(base_dir, user_id)?;
+    #[cfg(any(test, feature = "test-support"))]
+    holds::at(&path);
+    let Some(chain) = change(&held)? else {
+        return Ok(held);
+    };
+    resolve_current_key(&chain, &LocalArbiter, false)
+        .map_err(|e| anyhow::anyhow!("the key log would not replay ({e}); nothing was written"))?;
+    write_file(&path, &chain)?;
+    Ok(chain)
+}
+
+/// Write `chain` as `user_id`'s whole log, under the log's lock, with no rule of
+/// what it must extend: for a case that plants a log as it wants it. No writer of
+/// a person's log calls it; they come in by [`extend`] and [`write_whole`].
 pub fn save_chain(base_dir: &Path, user_id: &str, chain: &[KelEvent]) -> Result<()> {
     let path = kel_path(base_dir, user_id);
     if let Some(parent) = path.parent() {
         kotton_common::fs::create_dir_all_owner_only(parent)?;
     }
+    let lock_path = lock_path(base_dir, user_id);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open {lock_path:?}"))?;
+    lock.lock().with_context(|| format!("lock {lock_path:?}"))?;
+    write_file(&path, chain)
+}
+
+fn write_file(path: &Path, chain: &[KelEvent]) -> Result<()> {
     let json = serde_json::to_string_pretty(chain).context("serialise KEL")?;
 
     // Same directory as the target: `rename` is only atomic within a filesystem,
@@ -88,8 +185,105 @@ pub fn save_chain(base_dir: &Path, user_id: &str, chain: &[KelEvent]) -> Result<
             .with_context(|| format!("write {tmp:?}"))?;
         f.sync_all().with_context(|| format!("sync {tmp:?}"))?;
     }
-    std::fs::rename(&tmp, &path).with_context(|| format!("rename {tmp:?} -> {path:?}"))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {tmp:?} -> {path:?}"))?;
     Ok(())
+}
+
+/// Where a case holds a write of a key log between its read and its rename, and
+/// reads that another writer waited on the log's lock. Compiled for cases alone.
+#[cfg(any(test, feature = "test-support"))]
+pub mod holds {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct State {
+        reached: bool,
+        released: bool,
+    }
+
+    /// One hold: reached once by a writer, which then waits for its release.
+    #[derive(Default)]
+    pub struct Hold {
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    impl Hold {
+        /// Wait until a writer reaches the point.
+        pub fn reached(&self) {
+            let mut state = self.state.lock().unwrap();
+            while !state.reached {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        /// Let the writer go on.
+        pub fn release(&self) {
+            self.state.lock().unwrap().released = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct Holds {
+        armed: Mutex<HashMap<PathBuf, Arc<Hold>>>,
+        waits: Mutex<HashMap<PathBuf, usize>>,
+        waited: Condvar,
+    }
+
+    fn holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(Holds::default)
+    }
+
+    /// Hold the next write of `user_id`'s log under `base_dir` between its read
+    /// and its rename.
+    pub fn hold(base_dir: &Path, user_id: &str) -> Arc<Hold> {
+        let hold = Arc::new(Hold::default());
+        holds().armed.lock().unwrap().insert(super::kel_path(base_dir, user_id), Arc::clone(&hold));
+        hold
+    }
+
+    /// How many writers in all have waited on the lock of `user_id`'s log.
+    pub fn waits_on(base_dir: &Path, user_id: &str) -> usize {
+        holds().waits.lock().unwrap().get(&super::kel_path(base_dir, user_id)).copied().unwrap_or(0)
+    }
+
+    /// Wait until `n` writers in all have waited on the lock of `user_id`'s log,
+    /// or until `done` says the writer being watched has returned: answers
+    /// whether the wait came first.
+    pub fn waited_on(base_dir: &Path, user_id: &str, n: usize, done: impl Fn() -> bool) -> bool {
+        let path = super::kel_path(base_dir, user_id);
+        let mut waits = holds().waits.lock().unwrap();
+        loop {
+            if waits.get(&path).copied().unwrap_or(0) >= n {
+                return true;
+            }
+            if done() {
+                return false;
+            }
+            waits = holds().waited.wait_timeout(waits, std::time::Duration::from_millis(5)).unwrap().0;
+        }
+    }
+
+    pub(super) fn waits(path: &Path) {
+        *holds().waits.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
+        holds().waited.notify_all();
+    }
+
+    pub(super) fn at(path: &Path) {
+        let hold = holds().armed.lock().unwrap().remove(path);
+        if let Some(hold) = hold {
+            let mut state = hold.state.lock().unwrap();
+            state.reached = true;
+            hold.changed.notify_all();
+            while !state.released {
+                state = hold.changed.wait(state).unwrap();
+            }
+        }
+    }
 }
 
 // `recover_to_device_key` lived here from 2026-08-23 to 2026-08-24 and was removed as a
@@ -185,6 +379,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use kotton_crypto::kdf::derive_kel_recovery_key;
     use kotton_crypto::kel_verify::{build_inception, kel_recovery_pubkey};
+    use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
 
     #[test]
     fn append_load_resolve_round_trip() {
@@ -202,7 +397,7 @@ mod tests {
         let group = SigningKey::from_bytes(&[1u8; 32]);
         let krec0 = kel_recovery_pubkey(&derive_kel_recovery_key(&seed, 0));
         let inc = build_inception(&group, &[krec0]);
-        append_event(dir.path(), user, &inc).unwrap();
+        extend(dir.path(), user, std::slice::from_ref(&inc)).unwrap();
 
         // Load round-trips; resolve returns the inception's group key.
         let chain = load_chain(dir.path(), user).unwrap();
@@ -226,15 +421,16 @@ mod tests {
     /// file remains and the chain still parses after repeated appends.
     ///
     /// It cannot crash the process mid-write, so it pins what it can: that the
-    /// append is a rename rather than an in-place rewrite (no `.tmp` survives), and
-    /// that the visible file is always a complete chain.
+    /// write is a rename rather than an in-place rewrite (no `.tmp` survives), and
+    /// that the visible file is always a complete chain. The same event written
+    /// again is the event held, and a no-op.
     #[test]
     fn an_append_leaves_a_whole_chain_and_no_debris() {
         let dir = tempfile::tempdir().unwrap();
         let user = "alice";
         let inc = kotton_crypto::kel_verify::build_user_inception(&[1u8; 32]);
         for _ in 0..3 {
-            append_event(dir.path(), user, &inc).unwrap();
+            extend(dir.path(), user, std::slice::from_ref(&inc)).unwrap();
             // Always parses — never a partial array.
             let chain = load_chain(dir.path(), user).unwrap();
             assert!(!chain.is_empty());
@@ -242,6 +438,74 @@ mod tests {
             let tmp = kel_path(dir.path(), user).with_extension("json.tmp");
             assert!(!tmp.exists(), "a temporary chain file survived the append");
         }
-        assert_eq!(load_chain(dir.path(), user).unwrap().len(), 3);
+        assert_eq!(load_chain(dir.path(), user).unwrap().len(), 1);
     }
+
+    /// A log of an inception and the signing key and seed it was made under, and two
+    /// different events that each extend it at sequence 1: an added recovery set and a
+    /// rotation by the phrase.
+    fn a_log_and_two_extensions() -> (Vec<KelEvent>, KelEvent, KelEvent) {
+        let seed = [42u8; 32];
+        let group = SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let krec0 = kel_recovery_pubkey(&derive_kel_recovery_key(&seed, 0));
+        let inc = build_inception(&group, &[krec0]);
+        let other = kel_recovery_pubkey(&derive_kel_recovery_key(&[7u8; 32], 0));
+        let added = kotton_crypto::kel_verify::build_add_recovery(&inc, &[krec0, other], &group);
+        let rotated = kotton_crypto::kel_verify::build_mnemonic_rotation(
+            &inc,
+            &seed,
+            0,
+            &SigningKey::from_bytes(&[3u8; 32]),
+            0,
+            &[krec0],
+        );
+        (vec![inc], added, rotated)
+    }
+
+    /// **The key log has one writer, and every write extends the log it finds.** With
+    /// one writer held between its read and its rename, a second does not return; it
+    /// waits on the log's own lock. Released, the second finds the first's event and
+    /// its own, another event at the sequence the first wrote, is refused; the log
+    /// replays and holds the first's. Then an event held is a no-op, and another event
+    /// at a held sequence and a whole log the held one is not the beginning of are
+    /// refused, and the file is byte for byte as it was.
+    #[test]
+    fn the_key_log_has_one_writer_and_every_write_extends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let user = "alice";
+        let (start, added, rotated) = a_log_and_two_extensions();
+        extend(&base, user, &start).unwrap();
+
+        let first = holds::hold(&base, user);
+        let (b, a) = (base.clone(), added.clone());
+        let writing = std::thread::spawn(move || extend(&b, user, &[a]));
+        first.reached();
+        let waits = holds::waits_on(&base, user);
+        let (b, r) = (base.clone(), rotated.clone());
+        let second = std::thread::spawn(move || extend(&b, user, &[r]));
+        let waited = holds::waited_on(&base, user, waits + 1, || second.is_finished());
+        assert!(waited, "a second writer returned while the first was held between its read and its rename");
+        assert!(!second.is_finished(), "a second writer returned while the first was held");
+        first.release();
+        writing.join().unwrap().expect("the first writer's event lands");
+        let refused = second.join().unwrap();
+        assert!(refused.is_err(), "the second writer landed another event at the sequence the first wrote");
+
+        let held = load_chain(&base, user).unwrap();
+        assert_eq!(held, vec![start[0].clone(), added.clone()], "the log holds the first writer's event");
+        resolve_current_key(&held, &LocalArbiter, false).expect("the log replays");
+
+        let bytes = std::fs::read(kel_path(&base, user)).unwrap();
+        extend(&base, user, std::slice::from_ref(&added)).expect("an event held is a no-op");
+        assert_eq!(std::fs::read(kel_path(&base, user)).unwrap(), bytes, "an event held wrote the log again");
+        assert!(extend(&base, user, std::slice::from_ref(&rotated)).is_err(), "another event at a held sequence was taken");
+        assert!(
+            write_whole(&base, user, &[start[0].clone(), rotated]).is_err(),
+            "a whole log the held one is not the beginning of was taken"
+        );
+        assert!(write_whole(&base, user, &start).is_err(), "a whole log shorter than the one held was taken");
+        assert_eq!(std::fs::read(kel_path(&base, user)).unwrap(), bytes, "a refused write changed the log");
+    }
+
 }

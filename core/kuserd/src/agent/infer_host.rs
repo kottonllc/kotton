@@ -228,7 +228,7 @@ mod tests {
             .create_user("alice", TEST_PASSPHRASE)
             .await
             .expect("create_user");
-        users.insert("alice".to_string(), alice_rt);
+        users.install_for_a_case("alice".to_string(), alice_rt);
         (dir, Arc::new(rt), users, RecordStores::new())
     }
 
