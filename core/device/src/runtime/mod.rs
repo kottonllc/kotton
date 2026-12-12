@@ -179,8 +179,8 @@ pub struct DeviceRuntime {
     /// Custody's calls for a person's device key, the only ones
     /// ([`kotton_secret::DeviceKeyCalls`]), answered beside `custody` when it was
     /// built. Not public: reached from this runtime's `ProvisioningHost` impl,
-    /// whose four calls for the key are handed a token only `core/identity`'s
-    /// provisioning makes, and from its source of people's keys
+    /// whose four calls for the key are each handed a token only `core/identity`'s
+    /// provisioning makes (the read's own, and the other three's), and from its source of people's keys
     /// ([`people::PeoplesKeys`]), and from nowhere else.
     device_keys: Arc<kotton_secret::DeviceKeyCalls>,
 }

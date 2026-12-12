@@ -31,13 +31,19 @@
 //! [`ProvisioningHost::remove_device_key_root`]), each taking that one label, and
 //! no general read of a root from memory, which provisioning has no use for.
 //!
-//! **Those four are called from provisioning alone.** Each takes a token
-//! ([`FromProvisioning`]) that only `core/identity`'s provisioning can make: it
-//! has no public constructor and is not `Clone`, `Copy` or `Default`, and a host
-//! is handed it by reference and does nothing with it. No other module of this
-//! crate and no other crate can make one, so none can call the four through a
-//! host. On custody's side the calls are a handle's that the host keeps
-//! (`kotton_secret::DeviceKeyCalls`), which the token's crate cannot be named by.
+//! **The keep, the adoption and the removal are called from provisioning
+//! alone.** Each takes a token ([`FromProvisioning`]) that only `core/identity`'s
+//! provisioning can make: it has no public constructor and is not `Clone`, `Copy`
+//! or `Default`, a host is handed it by reference and does nothing with it, and
+//! provisioning hands it to those three calls and to nothing else. No other
+//! module of this crate and no other crate can make one, so none can call the
+//! three through a host. The read takes a token of its own
+//! ([`ReadFromProvisioning`]), made the same way, which the three do not accept.
+//! Provisioning also hands it to the read a caller gives
+//! [`crate::provisioning::read_device_key_under`]
+//! ([`crate::provisioning::RootRead`]), so that read can read a person's entry
+//! through a host, and only read it. On custody's side the calls are a handle's
+//! that the host keeps (`kotton_secret::DeviceKeyCalls`).
 //!
 //! That is the distinction RFC-0080 draws between the withdrawn `UserHandle`
 //! trait and the `MemberStore` inversion: **a trait that relocates a reach is
@@ -45,7 +51,7 @@
 
 use anyhow::Result;
 use kotton_secret::{DeviceKeyRoot, ReadsFrom};
-use crate::provisioning::FromProvisioning;
+use crate::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_sys::secret::{DeviceBinding, SecretsStore};
 use std::path::Path;
 
@@ -114,13 +120,14 @@ pub trait ProvisioningHost: Send + Sync {
     ///
     /// The host offers no general read of a root from memory: this is the entry's
     /// one read, and the key's type is made from what it answers by provisioning
-    /// alone. Called with a token only provisioning makes, which the host does
-    /// nothing with.
+    /// alone. Called with the read's token, which only provisioning makes and the
+    /// host does nothing with; the keep, the adoption and the removal do not
+    /// accept it.
     fn read_device_key_root(
         &self,
         label: &str,
         from: ReadsFrom,
-        token: &FromProvisioning,
+        token: &ReadFromProvisioning,
     ) -> Result<Option<DeviceKeyRoot>>;
 
     /// Keep `value` as a person's device key under `label`, through custody's own

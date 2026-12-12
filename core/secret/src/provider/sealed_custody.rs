@@ -617,10 +617,9 @@ impl SealedCustody {
     }
 
     /// Remove `label` from `owner`'s entry in memory, dropping an entry it leaves
-    /// with no roots, and delete it from the platform's store: the general delete
-    /// of a root once its label is decided, and
-    /// [`DeviceKeyCalls::remove_device_key_root`]'s.
-    fn remove_owned_root(&self, owner: &str, label: &str) -> SecretsResult<()> {
+    /// with no roots: the memory half of the general delete of a root once its
+    /// label is decided, and of [`DeviceKeyCalls::remove_device_key_root`].
+    fn drop_owned_root(&self, owner: &str, label: &str) {
         let mut unlocked = self.unlocked.write().unwrap();
         if let Some(held) = unlocked.get_mut(owner) {
             held.roots.remove(label);
@@ -630,7 +629,6 @@ impl SealedCustody {
                 unlocked.remove(owner);
             }
         }
-        self.platform.delete_secret(label)
     }
 }
 
@@ -706,11 +704,17 @@ impl DeviceKeyCalls {
     /// Remove a person's device key from its owner's entry in memory and from
     /// the platform's store, dropping an owner it leaves with no roots: the one
     /// removal of the entry, which the general delete refuses. The platform's
-    /// error where it refuses the delete; a store that held nothing under the
-    /// label answers as its delete does.
+    /// store is asked to delete the label only where it holds it, as the
+    /// adoption asks, so removing a person whose key memory alone holds, or who
+    /// has none, is not an error on a store whose delete of an absent label is
+    /// one. The platform's error where it refuses the read or the delete.
     pub fn remove_device_key_root(&self, label: &str) -> SecretsResult<()> {
         let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
-        self.custody.remove_owned_root(owner, label)
+        self.custody.drop_owned_root(owner, label);
+        if self.custody.platform.get_secret(label)?.is_some() {
+            self.custody.platform.delete_secret(label)?;
+        }
+        Ok(())
     }
 }
 
@@ -868,7 +872,10 @@ impl SecretsStore for SealedCustody {
             return Err(held_by_name());
         }
         match kdf_labels::root_owner(key) {
-            Some(owner) => self.remove_owned_root(owner, key),
+            Some(owner) => {
+                self.drop_owned_root(owner, key);
+                self.platform.delete_secret(key)
+            }
             None => self.platform.delete_secret(key),
         }
     }
@@ -1602,6 +1609,54 @@ mod tests {
             self.deleted.lock().unwrap().push(key.to_string());
             self.inner.delete_secret(key)
         }
+    }
+
+    /// A platform whose delete of a label it does not hold is an error, as the
+    /// operating system's keychain answers one; [`MemorySecrets`] answers it as
+    /// nothing done.
+    #[derive(Default)]
+    struct AbsentIsAnError {
+        inner: MemorySecrets,
+    }
+    impl SecretsStore for AbsentIsAnError {
+        fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+            self.inner.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+            self.inner.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+            if self.inner.get_secret(key)?.is_none() {
+                return Err(SecretsError::Storage("no entry under that label".into()));
+            }
+            self.inner.delete_secret(key)
+        }
+    }
+
+    /// **The named removal asks the platform to delete only what it holds.** On a
+    /// platform whose delete of an absent label is an error, removing a person
+    /// whose key memory alone holds (the adoption took the platform's copy), and
+    /// removing a person with no key, each succeed; a key the platform still
+    /// holds is deleted from it.
+    #[test]
+    fn the_named_removal_asks_the_platform_to_delete_only_what_it_holds() {
+        let platform = Arc::new(AbsentIsAnError::default());
+        let (custody, calls) = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
+
+        let avery = device_key("avery");
+        calls.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
+        assert!(calls.adopt_device_key_root(&avery).unwrap());
+        assert_eq!(platform.get_secret(&avery).unwrap(), None, "the premise: memory alone holds it");
+        calls.remove_device_key_root(&avery).expect("a key memory alone holds is removed");
+        assert!(!custody.is_unlocked_for("avery"));
+
+        calls.remove_device_key_root(&device_key("blake")).expect("a person with no key is removed");
+
+        let sam = device_key("sam");
+        calls.keep_device_key_root(&sam, &"b2".repeat(32)).unwrap();
+        assert!(platform.get_secret(&sam).unwrap().is_some(), "the premise: the platform holds it");
+        calls.remove_device_key_root(&sam).unwrap();
+        assert_eq!(platform.get_secret(&sam).unwrap(), None, "a key the platform held is deleted from it");
     }
 
     /// [`custody`], over a platform that counts its reads, with the handle that

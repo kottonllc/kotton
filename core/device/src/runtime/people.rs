@@ -510,7 +510,7 @@ impl DeviceRuntime {
 /// person with a sealed copy whose unlock is closed, the key with its time while it is open, and
 /// the key with no time ([`kotton_device_key::Ends::NoSealedCopy`]) for a person with no sealed
 /// copy here. It holds no key: each answer is read when `core/identity` asks for it, handed the
-/// token only its provisioning makes.
+/// read's token only its provisioning makes.
 pub(crate) struct PeoplesKeys {
     base_dir: std::path::PathBuf,
     device_keys: std::sync::Arc<kotton_secret::DeviceKeyCalls>,

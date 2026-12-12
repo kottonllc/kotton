@@ -435,7 +435,9 @@ fn load_operational_roots(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Op
 // [`ProvisioningHost::keep_device_key_root`],
 // [`ProvisioningHost::adopt_device_key_root`],
 // [`ProvisioningHost::remove_device_key_root`]) when it is handed a token only
-// this module makes ([`FromProvisioning`]); its general calls answer nothing for
+// this module makes: the read's own ([`ReadFromProvisioning`]), and the other
+// three's ([`FromProvisioning`]), which the read's does not stand in for. Its
+// general calls answer nothing for
 // the label and refuse a write, a delete or an adoption of it. Custody answers
 // the entry as a `DeviceKeyRoot`, which gives nothing away: it is asked whether
 // it holds a value, or opened once, in [`read_device_key_under`] alone. Where the
@@ -446,15 +448,14 @@ fn load_operational_roots(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Op
 // ([`remove_device_key`], [`remove_device_key_at_rest`]). It is in no recovery
 // copy.
 
-/// What a host's calls for a person's device key are handed: the proof that the
-/// call is made from this module. It has no size and no public constructor, and
-/// is not `Clone`, `Copy` or `Default`; it is made by a function private to this
-/// module and handed by reference, and a host does nothing with it. No other
-/// module of `core/identity` and no other crate can make one, so none can call
-/// [`ProvisioningHost::read_device_key_root`],
-/// [`ProvisioningHost::keep_device_key_root`],
-/// [`ProvisioningHost::adopt_device_key_root`] or
-/// [`ProvisioningHost::remove_device_key_root`] through a host.
+/// What a host's keep, adoption and removal of a person's device key are handed: the proof
+/// that the call is made from this module. It has no size and no public constructor, and is
+/// not `Clone`, `Copy` or `Default`; it is made by a function private to this module, handed
+/// by reference to the host's call and to nothing else, and a host does nothing with it. No
+/// other module of `core/identity` and no other crate can make one, so none can call
+/// [`ProvisioningHost::keep_device_key_root`], [`ProvisioningHost::adopt_device_key_root`] or
+/// [`ProvisioningHost::remove_device_key_root`] through a host. The read takes a token of its
+/// own ([`ReadFromProvisioning`]), which these three do not accept.
 ///
 /// # a_host_outside_provisioning_cannot_make_the_token
 ///
@@ -474,6 +475,60 @@ pub struct FromProvisioning {
 /// The token of [`FromProvisioning`], made here and nowhere else.
 fn from_provisioning() -> FromProvisioning {
     FromProvisioning { _made_here: () }
+}
+
+/// What a host's read of a person's device key is handed
+/// ([`ProvisioningHost::read_device_key_root`]), and what [`read_device_key_under`] hands the
+/// read it is given ([`RootRead`]): made, as [`FromProvisioning`] is, by a function private to
+/// this module, with no public constructor and none of `Clone`, `Copy` or `Default`. A read
+/// handed one can read the entry and do nothing else with it: the keep, the adoption and the
+/// removal take [`FromProvisioning`], which this is not.
+///
+/// # the_reads_token_opens_the_read_alone
+///
+/// ```no_run
+/// use kotton_identity::{host::ProvisioningHost, provisioning::ReadFromProvisioning};
+/// // The read takes it.
+/// fn read(rt: &dyn ProvisioningHost, token: &ReadFromProvisioning) {
+///     let _ = rt.read_device_key_root("x", kotton_secret::ReadsFrom::Memory, token);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use kotton_identity::{host::ProvisioningHost, provisioning::ReadFromProvisioning};
+/// // The keep does not.
+/// fn keep(rt: &dyn ProvisioningHost, token: &ReadFromProvisioning) {
+///     let _ = rt.keep_device_key_root("x", "y", token);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use kotton_identity::{host::ProvisioningHost, provisioning::ReadFromProvisioning};
+/// // Nor does the adoption.
+/// fn adopt(rt: &dyn ProvisioningHost, token: &ReadFromProvisioning) {
+///     let _ = rt.adopt_device_key_root("x", token);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use kotton_identity::{host::ProvisioningHost, provisioning::ReadFromProvisioning};
+/// // Nor does the removal.
+/// fn remove(rt: &dyn ProvisioningHost, token: &ReadFromProvisioning) {
+///     let _ = rt.remove_device_key_root("x", token);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// // Nor can a crate outside make one.
+/// let _token = kotton_identity::provisioning::ReadFromProvisioning { _made_here: () };
+/// ```
+pub struct ReadFromProvisioning {
+    _made_here: (),
+}
+
+/// The token of [`ReadFromProvisioning`], made here and nowhere else.
+fn read_from_provisioning() -> ReadFromProvisioning {
+    ReadFromProvisioning { _made_here: () }
 }
 
 /// The entry name of `user_id`'s device key on this device (lowercase-hex 32-byte Ed25519
@@ -576,14 +631,16 @@ pub fn read_device_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Optio
 }
 
 /// Custody's read of one root: what it holds under a label, with the time it is held until,
-/// as [`ProvisioningHost::read_device_key_root`] answers it, handed the token that call is.
-pub type RootRead<'a> = dyn Fn(&str, ReadsFrom, &FromProvisioning) -> Result<Option<DeviceKeyRoot>> + 'a;
+/// as [`ProvisioningHost::read_device_key_root`] answers it, handed the read's token
+/// ([`ReadFromProvisioning`]), which reaches that read and none of the other three.
+pub type RootRead<'a> = dyn Fn(&str, ReadsFrom, &ReadFromProvisioning) -> Result<Option<DeviceKeyRoot>> + 'a;
 
 /// [`read_device_key`], for a holder of custody's one read of the key that is not a whole
 /// [`ProvisioningHost`]: `base_dir` is the device's, and `read_root` is
 /// [`ProvisioningHost::read_device_key_root`] exactly. The same read, by the same rule, in
 /// the same one place: a person with a sealed copy under `base_dir` is read from memory alone.
-/// `read_root` is handed the token the host's read is, so it is asked to read only from here.
+/// `read_root` is handed the read's token, which the host's read takes and its keep, adoption
+/// and removal do not: what it is lent reads, and does nothing else.
 ///
 /// The one place a `DeviceKeyRoot` is opened (`DeviceKeyRoot::open_device_key_root`): the
 /// text it holds becomes the key's type here and nowhere else.
@@ -598,7 +655,7 @@ pub fn read_device_key_under(
     } else {
         ReadsFrom::MemoryThenPlatform
     };
-    let Some(root) = read_root(&label, from, &from_provisioning())
+    let Some(root) = read_root(&label, from, &read_from_provisioning())
         .map_err(|e| anyhow!("could not read {label} from custody: {e}"))?
     else {
         return Ok(None);
@@ -618,8 +675,6 @@ pub fn read_device_key_under(
     );
     Ok(Some(Held { key: DeviceKey::from_bytes(&key), ends }))
 }
-
-
 
 /// Delete all per-user keychain labels for `user_id` (best-effort). Kept in one
 /// place so a new secret can't be added without also being purged on removal —
@@ -647,7 +702,6 @@ pub fn delete_all_user_secrets(secrets: &dyn kotton_sys::secret::SecretsStore, u
     }
 }
 
-
 /// Remove every secret of `user_id`'s that `secrets`, the store of a device with no runtime,
 /// keeps: their device key by its own removal through custody ([`remove_device_key_at_rest`]),
 /// and then the list of their other labels ([`delete_all_user_secrets`]), which runs whether the
@@ -661,7 +715,6 @@ pub fn remove_person_secrets_at_rest(secrets: Arc<dyn SecretsStore + Send + Sync
     delete_all_user_secrets(secrets.as_ref(), user_id);
     removed
 }
-
 
 /// Delete the **device-level** keychain labels — the ones no user owns.
 ///
@@ -1153,7 +1206,7 @@ pub fn remove_sealed_copy(rt: &dyn ProvisioningHost, user_id: &str) -> Result<bo
 /// sealed copy of the key the log installs, and deleting it on a transient error
 /// would be the defect this exists to close.
 pub fn settle_staged_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, live: &ThreeRoots) -> bool {
-    settle_staged_copy(rt, user_id, pin, &live.identity_key).is_some()
+    settle_staged_copy(rt, user_id, pin, &live.identity_key).map(wipe).is_some()
 }
 
 /// [`settle_staged_vault`]'s work, given the identity key the live copy seals:
@@ -1364,7 +1417,7 @@ fn adopt_device_key(rt: &dyn ProvisioningHost, user_id: &str, roots: &Operationa
                 Err(_) => true,
             };
             // Asked whether memory holds the copy's value, never read out of it.
-            let held = rt.read_device_key_root(&label, ReadsFrom::Memory, &token).ok().flatten();
+            let held = rt.read_device_key_root(&label, ReadsFrom::Memory, &read_from_provisioning()).ok().flatten();
             match held {
                 Some(root) if root.holds(&hex_key) => {
                     if refused_delete {
@@ -1531,7 +1584,21 @@ impl zeroize::ZeroizeOnDrop for ThreeRoots {}
 /// custody.
 pub fn open_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<ThreeRoots> {
     let roots = open_whole_copy(rt, user_id, pin)?;
-    Ok(ThreeRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek })
+    let three = ThreeRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
+    wipe(roots);
+    Ok(three)
+}
+
+/// Zero the roots a sealed copy opened to, its device key included, where they are let go of
+/// rather than adopted: `OperationalRoots` is `core/crypto`'s and is not zeroed when dropped.
+fn wipe(mut roots: OperationalRoots) {
+    use zeroize::Zeroize as _;
+    roots.master_secret.zeroize();
+    roots.identity_key.zeroize();
+    roots.cek.zeroize();
+    if let Some(key) = roots.device_key.as_mut() {
+        key.zeroize();
+    }
 }
 
 /// [`open_vault_under`]'s open, answering the whole of what the copy seals, its
@@ -1907,7 +1974,7 @@ mod credential_ladder_tests {
             Ok(())
         }
         /// Memory holds nothing here: the platform's store, where asked.
-        fn read_device_key_root(&self, label: &str, from: ReadsFrom, _: &FromProvisioning) -> Result<Option<DeviceKeyRoot>> {
+        fn read_device_key_root(&self, label: &str, from: ReadsFrom, _: &ReadFromProvisioning) -> Result<Option<DeviceKeyRoot>> {
             Ok(self.calls.read_device_key_root(label, from)?)
         }
         fn keep_device_key_root(&self, label: &str, value: &str, _: &FromProvisioning) -> Result<()> {
@@ -2190,7 +2257,7 @@ mod device_key_tests {
         fn clear_on_platform(&self, label: &str) -> Result<()> {
             Ok(self.custody.clear_on_platform(label)?)
         }
-        fn read_device_key_root(&self, label: &str, from: ReadsFrom, _: &FromProvisioning) -> Result<Option<DeviceKeyRoot>> {
+        fn read_device_key_root(&self, label: &str, from: ReadsFrom, _: &ReadFromProvisioning) -> Result<Option<DeviceKeyRoot>> {
             Ok(self.calls.read_device_key_root(label, from)?)
         }
         fn keep_device_key_root(&self, label: &str, value: &str, _: &FromProvisioning) -> Result<()> {

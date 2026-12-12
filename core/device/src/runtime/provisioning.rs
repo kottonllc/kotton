@@ -13,9 +13,10 @@
 //!
 //! The four calls for a person's device key go to the runtime's own handle of
 //! custody's calls for it, which the runtime keeps private, and each is handed a
-//! token only `core/identity`'s provisioning makes, which it does nothing with.
+//! token only `core/identity`'s provisioning makes, which it does nothing with:
+//! the read its own, and the keep, the adoption and the removal another.
 
-use kotton_identity::provisioning::FromProvisioning;
+use kotton_identity::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_identity::ProvisioningHost;
 use kotton_sys::secret::SecretsStore;
 use std::path::Path;
@@ -65,7 +66,7 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         &self,
         label: &str,
         from: kotton_secret::ReadsFrom,
-        _: &FromProvisioning,
+        _: &ReadFromProvisioning,
     ) -> anyhow::Result<Option<kotton_secret::DeviceKeyRoot>> {
         Ok(self.device_keys.read_device_key_root(label, from)?)
     }
