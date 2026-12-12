@@ -121,7 +121,8 @@ fn told(kept: &HowKept, held: impl FnOnce() -> Result<Option<Held>, String>) -> 
             Ok(Some(held)) => {
                 how.push(format!(
                     "this device's own keys: there is no file of Kotton's for them ({WHERE}), and this install \
-                     holds {held}: it was made before the device's store. Nothing was moved and nothing was made"
+                     holds {held}: it was made before the device's store, or its store is gone. Nothing was moved \
+                     and nothing was made"
                 ));
                 way_on.push(kotton_secret::AN_EARLIER_INSTALLS_WAYS_ON.into());
             }
@@ -194,8 +195,11 @@ mod tests {
         let mut before = Vec::new();
         for held in [Held::People, Held::TheDevicesIdentity] {
             let told = told(&HowKept::Absent, || Ok(Some(held)));
-            assert!(says(&told, "made before the device's store") && says(&told, &held.to_string()), "{told:?}");
-            for way_on in ["the Kotton that made this install", "kotton device reset", "ends every identity"] {
+            assert!(
+                says(&told, "made before the device's store, or its store is gone") && says(&told, &held.to_string()),
+                "{told:?}"
+            );
+            for way_on in ["if an earlier Kotton made this install, it still runs it", "kotton device reset", "ends every identity"] {
                 assert!(told.way_on.iter().any(|l| l.contains(way_on)), "{way_on:?} is not said: {told:?}");
             }
             before.push(told);

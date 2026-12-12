@@ -85,10 +85,10 @@ A vault does not yet: `kvaultd` keeps its key in the store of its state director
   a person on `system/users.json`, a person's directory under `users/`, or the device's
   identity, `device/identity.json`), it makes one. A person's directory is a directory or a link
   to one (`is_a_persons_directory`), the one rule the making and a reset's listing share. Where
-  no file is and the install holds one of these, it was made before the device's store:
-  `MadeBeforeThis`, with nothing moved, nothing made and no earlier store read; the ways on are
-  the Kotton that made the install, which still runs it, or `kotton device reset`, which ends
-  every identity on the device. What does not read is never nothing (`WhoIsHereUnread`, naming
+  no file is and the install holds one of these, it was made before the device's store, or its
+  store is gone: `MadeBeforeThis`, with nothing moved, nothing made and no earlier store read;
+  the ways on are, if an earlier Kotton made the install, that Kotton, which still runs it, or
+  `kotton device reset`, which ends every identity on the device. What does not read is never nothing (`WhoIsHereUnread`, naming
   the file in the Kotton directory, with the way on). A store that is closed, newer or
   unreadable is that error. None is ever answered by making a store or a key.
 - **Owner-only on every platform, at creation.** Each write's file is made new beside the

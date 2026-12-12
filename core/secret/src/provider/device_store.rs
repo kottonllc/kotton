@@ -185,8 +185,8 @@ pub enum DeviceStoreError {
     /// the store may hold the write.
     Write { path: PathBuf, what: String },
     /// No store is at the path and the install holds what a store was made
-    /// for (`held`): it was made before the device's store. Nothing was moved
-    /// and nothing was made ([`the_devices_store`]).
+    /// for (`held`): it was made before the device's store, or its store is
+    /// gone. Nothing was moved and nothing was made ([`the_devices_store`]).
     MadeBeforeThis { path: PathBuf, held: Held },
     /// No store is at the path, and what the install holds could not be read,
     /// so nothing was made: what does not read is never nothing
@@ -240,8 +240,8 @@ impl std::fmt::Display for DeviceStoreError {
             Self::Write { path, what } => write!(f, "the device's store {} was not written: {what}", path.display()),
             Self::MadeBeforeThis { path, held } => write!(
                 f,
-                "this install holds {held} and no device's store at {}: it was made before the device's store. \
-                 Nothing was moved and nothing was made. {AN_EARLIER_INSTALLS_WAYS_ON}",
+                "this install holds {held} and no device's store at {}: it was made before the device's store, \
+                 or its store is gone. Nothing was moved and nothing was made. {AN_EARLIER_INSTALLS_WAYS_ON}",
                 path.display()
             ),
             Self::WhoIsHereUnread { path, what } => write!(
@@ -748,10 +748,12 @@ impl DeviceStore {
     }
 }
 
-/// The ways on from an install made before the device's store, as a refusal
-/// and `status` say them: nothing was moved, so the Kotton that made it still
-/// runs it; or a reset, which ends what the device keeps.
-pub const AN_EARLIER_INSTALLS_WAYS_ON: &str = "Two ways on: run the Kotton that made this install, which still \
+/// The ways on from an install made before the device's store, or whose store
+/// is gone, as a refusal and `status` say them. What is read cannot tell the
+/// two apart, so the first is said as a condition: if an earlier Kotton made
+/// the install, it still runs it, since nothing was moved. The second is a
+/// reset, which ends what the device keeps.
+pub const AN_EARLIER_INSTALLS_WAYS_ON: &str = "Two ways on: if an earlier Kotton made this install, it still \
      runs it, since nothing was moved; or `kotton device reset`, which ends every identity on this device and this \
      device's own keys, after listing which identities come back (only one with a recovery phrase set up does). \
      Carrying an earlier install over is not built yet";
@@ -769,7 +771,8 @@ pub const UNREAD_WAYS_ON: &str = "The way on: make that file readable by the acc
 ///   ([`what_this_install_holds`]), one is made ([`DeviceStore::make`]) and
 ///   answered. Another process making it first is the same answer.
 /// - Where no file is and the install holds what a store was made for, it was
-///   made before the device's store: [`DeviceStoreError::MadeBeforeThis`],
+///   made before the device's store, or its store is gone:
+///   [`DeviceStoreError::MadeBeforeThis`],
 ///   with nothing moved, nothing made and no earlier store read. Where what it
 ///   holds cannot be read, [`DeviceStoreError::WhoIsHereUnread`], and nothing
 ///   is made.
@@ -1079,7 +1082,8 @@ pub(crate) mod owner_only {
         if !owned_by_this_account(&lock)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "it is not owned by the account Kotton runs as, so it was not used",
+                "it is not owned by the account Kotton runs as, so it was not used; the lock holds nothing, and \
+                 removing system/device-store.lock in the Kotton directory is the way on",
             ));
         }
         Ok(lock)
@@ -2130,7 +2134,7 @@ mod tests {
                 "{setup}"
             );
             let said = answer.unwrap_err().to_string();
-            for way_on in ["the Kotton that made this install", "nothing was moved", "kotton device reset", "ends every identity"] {
+            for way_on in ["if an earlier Kotton made this install, it still runs it", "nothing was moved", "kotton device reset", "ends every identity"] {
                 assert!(said.contains(way_on), "{setup}: {way_on:?} is not said: {said}");
             }
             nothing_made(dir.path());

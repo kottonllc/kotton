@@ -405,7 +405,7 @@ fn not_admitted(e: impl std::fmt::Display, recover: bool, made_now: bool, did: &
     }
     let why = if made_now {
         "this machine's operator key was made just now, in the device's store, which held none, and kdeviced \
-         does not admit it: kdeviced has operators enrolled with another key. "
+         does not admit it. "
     } else {
         "this machine's operator key is not enrolled on this device. "
     };
@@ -728,14 +728,14 @@ mod tests {
     }
 
     /// **A key made just now and not admitted is told so, with the way on**:
-    /// kdeviced has operators enrolled with another key, so the person is told
-    /// to recover and enroll this machine's key, and why it is new. A kept key
+    /// kdeviced does not admit it, so the person is told to recover and enroll
+    /// this machine's key, and why it is new. A kept key
     /// not admitted is told as not enrolled; a recovery as failed alone.
     #[test]
     fn a_key_made_now_and_not_admitted_says_the_way_on() {
         let did = "did:key:z6Mk";
         let made = not_admitted("not an operator", false, true, did).to_string();
-        assert!(made.contains("made just now") && made.contains("operators enrolled with another key"), "{made}");
+        assert!(made.contains("made just now") && made.contains("does not admit it.") && !made.contains("enrolled with another key"), "{made}");
         assert!(made.contains("--recover") && made.contains("kctl sudoers add") && made.contains(did), "{made}");
         let kept = not_admitted("not an operator", false, false, did).to_string();
         assert!(!kept.contains("made just now") && kept.contains("not enrolled") && kept.contains("--recover"), "{kept}");

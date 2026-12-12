@@ -878,7 +878,7 @@ mod tests {
         std::fs::create_dir_all(base.join("users").join("avery")).unwrap();
         let answer = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await;
         let said = answer.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(said.contains("made before the device's store"), "the start answered {said:?}");
+        assert!(said.contains("made before the device's store, or its store is gone"), "the start answered {said:?}");
         assert!(said.contains("kotton device reset"), "the way on is not said: {said:?}");
         assert!(!base.join("system").exists(), "the refused start made system/");
         assert!(!base.join("device").exists(), "the refused start made the device's identity");
