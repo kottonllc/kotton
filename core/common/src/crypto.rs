@@ -529,6 +529,19 @@ pub mod kdf_labels {
         "kotton:device_operator_key".to_string()
     }
 
+    /// Whether `label` is one of the device's own entries, which the device's
+    /// store keeps and no other store does: the machine's key
+    /// ([`device_operational_key`]) and the operator key
+    /// ([`device_operator_key`]), each exactly as made, and nothing else.
+    ///
+    /// The device's entries are no person's: a label that carries a person's or
+    /// an organisation's name is never on this list, however near its spelling,
+    /// so the device's store names nobody. An entry joins the list in the change
+    /// that adds it.
+    pub fn is_the_devices(label: &str) -> bool {
+        label == device_operational_key() || label == device_operator_key()
+    }
+
     /// OS keychain entry name under which an org's Ed25519 private key scalar
     /// is stored.
     ///
@@ -687,6 +700,43 @@ mod tests {
             .chain(["Kotton:remote.alice.home".to_string(), "Kotton:extension/ext/credential/slot".to_string()])
         {
             assert!(!L::reads_as_a_device_key(&other), "{other}");
+        }
+    }
+
+    /// **The device's list names nobody.** Every label made with a person's or an
+    /// organisation's name, asked with several names, is not the device's; a
+    /// person's device key's label, made in `core/identity` and put together here
+    /// from its parts, is not either. The two device labels are, and no label made
+    /// without a name beside them is.
+    #[test]
+    fn no_label_that_takes_a_persons_name_is_the_devices() {
+        let devices = [L::device_operational_key(), L::device_operator_key()];
+        for label in &devices {
+            assert!(L::is_the_devices(label), "{label}");
+        }
+        let names = [
+            "avery",
+            "sam",
+            "did:kel:EabcXYZ",
+            "did:kel:org",
+            "device_operational_key",
+            "device_operator_key",
+            "kotton",
+            "x",
+        ];
+        for name in names {
+            let mut made: Vec<String> = every_label_made_here(name)
+                .into_iter()
+                .filter(|label| !devices.contains(label))
+                .collect();
+            made.push(format!("{}:{}:{name}", "kotton", "device_key"));
+            made.push(L::sealed_mount_domain("avery", name));
+            for label in made {
+                assert!(!L::is_the_devices(&label), "{label} takes a name and is not the device's");
+            }
+        }
+        for label in every_label_made_here("avery").into_iter().filter(|l| !devices.contains(l)) {
+            assert!(!L::is_the_devices(&label), "{label}");
         }
     }
 

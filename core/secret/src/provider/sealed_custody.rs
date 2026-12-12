@@ -28,6 +28,13 @@
 //! then the platform. A custody built without the question
 //! ([`SealedCustody::new`]) reads every root as memory, then the platform.
 //!
+//! **The device's entries are the device's store's.** Custody built over the
+//! device's store as well ([`SealedCustody::with_the_devices_store`]) reads,
+//! writes and deletes a label on the device's list — the machine's key and the
+//! operator key — at that store alone: never in memory, never at the other
+//! store, and a device's store that is not open is an error, never "holds
+//! none". [`SealedCustody::new`] builds custody without it.
+//!
 //! Roots come into memory from a sealed copy by [`SealedCustody::take_from_copy`],
 //! which takes the value it is handed and reads nothing, and the platform's
 //! entries go by [`SealedCustody::clear_on_platform`], which deletes and reads
@@ -97,6 +104,8 @@ use kotton_common::crypto::kdf_labels;
 use kotton_common::time::now_secs;
 use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
 
+use super::device_store::DeviceStore;
+
 /// How long custody stays open after a credential opens it, when the person has
 /// not set `auto_lock_minutes` (the "bounded, configurable window" of RFC-0066,
 /// which says it is the user's to set — this is what it is until they do).
@@ -160,6 +169,11 @@ pub struct SealedCustody {
     /// built custody ([`Self::told_who_is_sealed`]). `None` for a custody built
     /// without the question, which reads every root as memory, then the platform.
     sealed: Option<Box<HasSealedCopy>>,
+    /// The device's store, where custody is built over one
+    /// ([`Self::with_the_devices_store`]): every label on the device's list is
+    /// read, written and deleted there alone. `None` for a custody built
+    /// without it, where those labels go where every other label goes.
+    devices: Option<DeviceStore>,
 }
 
 /// The question custody is built with: has this person, named as a root's owner,
@@ -176,7 +190,24 @@ impl SealedCustody {
             ended: Mutex::new(BTreeSet::new()),
             platform,
             sealed: None,
+            devices: None,
         }
+    }
+
+    /// This custody, built over the device's store as well as the store it has:
+    /// a label on the device's list ([`kdf_labels::is_the_devices`]) is read,
+    /// written and deleted at `devices` alone. It is never taken into memory and
+    /// never asked of the other store, and where the device's store is absent,
+    /// closed, newer or unreadable the answer is that error, never "holds none".
+    /// Every other label goes where it goes without it.
+    pub fn with_the_devices_store(self, devices: DeviceStore) -> Self {
+        Self { devices: Some(devices), ..self }
+    }
+
+    /// The device's store, where `label` is on the device's list and custody is
+    /// built over one.
+    fn devices_store_for(&self, label: &str) -> Option<&DeviceStore> {
+        self.devices.as_ref().filter(|_| kdf_labels::is_the_devices(label))
     }
 
     /// Wrap `platform`, holding no roots yet, told who has a sealed copy on this
@@ -647,7 +678,13 @@ impl SecretsStore for SealedCustody {
     /// not read and the platform's store not asked: that entry is read by
     /// [`SealedCustody::read_device_key_root`] alone, and a store that holds
     /// nothing for a label is not an error.
+    ///
+    /// A label on the device's list, where custody is built over the device's
+    /// store, is that store's answer alone: what it holds, or why it is not open.
     fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+        if let Some(devices) = self.devices_store_for(key) {
+            return devices.get_secret(key);
+        }
         if kdf_labels::reads_as_a_device_key(key) {
             return Ok(None);
         }
@@ -671,7 +708,13 @@ impl SecretsStore for SealedCustody {
     /// reads as a person's device key's, and nothing is written to memory or to
     /// the platform's store: a write that was dropped would read as kept, and
     /// that entry is written by [`SealedCustody::keep_device_key_root`] alone.
+    ///
+    /// A label on the device's list, where custody is built over the device's
+    /// store, is written there alone.
     fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+        if let Some(devices) = self.devices_store_for(key) {
+            return devices.set_secret(key, value);
+        }
         if kdf_labels::reads_as_a_device_key(key) {
             return Err(held_by_name());
         }
@@ -685,7 +728,13 @@ impl SecretsStore for SealedCustody {
     ///
     /// A person's device key's label included: a delete answers no key and
     /// gives none, so the removal of a person keeps one list.
+    ///
+    /// A label on the device's list, where custody is built over the device's
+    /// store, is deleted there alone.
     fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+        if let Some(devices) = self.devices_store_for(key) {
+            return devices.delete_secret(key);
+        }
         if let Some(owner) = kdf_labels::root_owner(key) {
             let mut unlocked = self.unlocked.write().unwrap();
             if let Some(held) = unlocked.get_mut(owner) {
@@ -1852,5 +1901,132 @@ mod tests {
         assert_eq!(platform.deleted.lock().unwrap().len(), deleted, "nothing was deleted");
         assert_eq!(platform.inner.get_secret(&epoch).unwrap(), Some("7".into()));
         assert_eq!(platform.inner.get_secret(&key).unwrap(), Some("e1".repeat(32)));
+    }
+
+    /// A store over memory that records every call it is asked, with its label.
+    struct Counting {
+        inner: MemorySecrets,
+        calls: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl Counting {
+        fn holding(entries: &[(&str, &str)]) -> Arc<Self> {
+            let inner = MemorySecrets::new();
+            for (k, v) in entries {
+                inner.set_secret(k, v).unwrap();
+            }
+            Arc::new(Self { inner, calls: Mutex::new(Vec::new()) })
+        }
+
+        fn asked_of(&self, label: &str) -> Vec<&'static str> {
+            self.calls.lock().unwrap().iter().filter(|(_, l)| l == label).map(|(call, _)| *call).collect()
+        }
+    }
+
+    impl SecretsStore for Counting {
+        fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+            self.calls.lock().unwrap().push(("read", key.into()));
+            self.inner.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+            self.calls.lock().unwrap().push(("write", key.into()));
+            self.inner.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+            self.calls.lock().unwrap().push(("delete", key.into()));
+            self.inner.delete_secret(key)
+        }
+    }
+
+    /// **The device's entries are read at the device's store alone.** The other
+    /// store holds both under their labels; custody answers what the device's
+    /// store holds, the other store is asked nothing of either, memory holds
+    /// neither, and every other label still goes to the other store.
+    #[test]
+    fn a_label_of_the_devices_is_read_from_the_devices_store_and_never_from_the_other() {
+        let machine = kdf_labels::device_operational_key();
+        let operator = kdf_labels::device_operator_key();
+        let dir = tempfile::tempdir().unwrap();
+        let devices = DeviceStore::for_base_dir(dir.path());
+        devices.make().unwrap();
+        devices.set_secret(&machine, "the device's").unwrap();
+        let other = Counting::holding(&[(&machine, "the other's"), (&operator, "the other's")]);
+        let built = [
+            SealedCustody::new(other.clone()).with_the_devices_store(devices.clone()),
+            SealedCustody::told_who_is_sealed(other.clone(), |_| true).with_the_devices_store(devices.clone()),
+        ];
+        for custody in &built {
+            assert_eq!(custody.get_secret(&machine).map_err(|e| e.to_string()), Ok(Some("the device's".to_string())));
+            assert_eq!(custody.get_secret(&operator).map_err(|e| e.to_string()), Ok(None), "the device's store holds none");
+        }
+        let custody = &built[0];
+        custody.set_secret(&operator, "minted").unwrap();
+        assert_eq!(custody.get_secret(&operator).map_err(|e| e.to_string()), Ok(Some("minted".to_string())));
+        assert_eq!(devices.get_secret(&operator).map_err(|e| e.to_string()), Ok(Some("minted".to_string())));
+        custody.delete_secret(&machine).unwrap();
+        assert_eq!(devices.get_secret(&machine).map_err(|e| e.to_string()), Ok(None));
+        assert_eq!(custody.get_secret(&machine).map_err(|e| e.to_string()), Ok(None));
+
+        for label in [&machine, &operator] {
+            assert_eq!(other.asked_of(label), Vec::<&str>::new(), "the other store was asked of {label}");
+            assert_eq!(other.inner.get_secret(label).map_err(|e| e.to_string()), Ok(Some("the other's".to_string())));
+            assert!(custody.held(label).is_none());
+            assert!(custody.take_from_copy(label, "x").is_err(), "{label} was taken into memory");
+        }
+        assert!(!custody.is_unlocked(), "memory holds an entry of the device's");
+
+        // Every other label goes where it goes without the device's store.
+        let org = kdf_labels::org_signing_key("did:kel:org");
+        custody.set_secret(&org, "org").unwrap();
+        assert_eq!(custody.get_secret(&org).map_err(|e| e.to_string()), Ok(Some("org".to_string())));
+        assert_eq!(other.asked_of(&org), vec!["write", "read"]);
+    }
+
+    /// **A device's store that is not open is an error, never "holds none".**
+    /// Absent, closed, newer and unreadable: a read, a write and a delete
+    /// through custody each answer the store's error, the other store is asked
+    /// nothing, and nothing is made where the store is absent.
+    #[test]
+    fn a_devices_store_that_is_not_open_is_an_error_at_custody_not_an_empty_answer() {
+        use crate::provider::device_store::test_files::*;
+        let machine = kdf_labels::device_operational_key();
+        let operator = kdf_labels::device_operator_key();
+        let p = r#"{"kind":"file","id":"01010101010101010101010101010101","data":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"}"#;
+        let with_noise = |front: Vec<u8>| [front, vec![7u8; 60]].concat();
+        let closed = with_noise(front(&header(
+            &[TestPart { kind: "release", id: [4; 16], data: vec![] }],
+            b"",
+        )));
+        let newer = with_noise(front(
+            format!(r#"{{"format":2,"parts":[{p}],"ask":""}}"#).as_bytes(),
+        ));
+        for (case, bytes, says) in [
+            ("absent", None, "is not there"),
+            ("closed", Some(closed), "is closed"),
+            ("newer", Some(newer), "format 2"),
+            ("unreadable", Some(br#"{"kotton:device_operational_key":"hex"}"#.to_vec()), "does not read"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let devices = DeviceStore::for_base_dir(&base);
+            if let Some(bytes) = &bytes {
+                write(devices.path(), bytes);
+            }
+            let other = Counting::holding(&[(&machine, "the other's"), (&operator, "the other's")]);
+            let custody = SealedCustody::new(other.clone()).with_the_devices_store(devices.clone());
+            for label in [&machine, &operator] {
+                let read = custody.get_secret(label);
+                assert!(matches!(&read, Err(e) if e.to_string().contains(says)), "{case}: a read of {label} answered {read:?}");
+                let write = custody.set_secret(label, "x");
+                assert!(matches!(&write, Err(e) if e.to_string().contains(says)), "{case}: {write:?}");
+                let delete = custody.delete_secret(label);
+                assert!(matches!(&delete, Err(e) if e.to_string().contains(says)), "{case}: {delete:?}");
+                assert_eq!(other.asked_of(label), Vec::<&str>::new(), "{case}: the other store was asked");
+            }
+            match bytes {
+                None => assert!(!base.exists(), "an absent store was made"),
+                Some(bytes) => assert_eq!(std::fs::read(devices.path()).unwrap(), bytes, "{case}: written"),
+            }
+        }
     }
 }

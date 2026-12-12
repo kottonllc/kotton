@@ -47,6 +47,37 @@ chosen store exists and cannot be read.
   two installs on one machine keep separate entries. On Linux a kernel keyring that refuses
   this process is its own error, `SecretsError::KeyringRefused`.
 
+## The device's store: `DeviceStore`
+
+`DeviceStore` (`src/provider/device_store.rs`) is the store of what is the device's and no
+person's: the machine's key and the operator key, the two names on the device's list
+(`kdf_labels::is_the_devices` in `kotton-common`). **No process opens it yet**; every process
+still opens the store `secrets_for_base_dir` chooses.
+
+- **One file of Kotton's**, `system/device-store` under the base directory, beside an empty
+  lock, `system/device-store.lock`. It is format 1: the text `kotton-device-store` and a
+  newline, the header's length (four bytes, big-endian, at most 262 144), the header (one JSON
+  object of exactly `format`, `parts` and `ask`), a 24-byte nonce new at every write, and the
+  body sealed with XChaCha20-Poly1305 under a key HKDF-SHA256 makes from every part, in order,
+  with every byte before the nonce as associated data. Nothing of the machine goes into the
+  key. The module doc states the format whole.
+- **Parts.** A part's kind is 1 to 32 lowercase ASCII letters (`a` to `z`); a kind outside
+  that rule makes the store unreadable, not closed. A `file` part's data is exactly the 32
+  bytes the key is made from, so the file alone opens the store, and data of any other length
+  makes it unreadable; it is the only kind this build opens and makes. `tpm`, `passphrase`,
+  `release` and any other kind within the rule close the store, said by name.
+- **Five answers.** `open()` is open, or absent (nothing is made, not the directory and not
+  the lock), closed (with the kinds), newer (with the number) or unreadable (where and what
+  kind of break, never what is there). None is answered by making a key: `make()` is its own
+  call, writes one `file` part, an empty `ask` and an empty body, owner-only, and refuses where
+  any file is at the path.
+- **Reads and writes** take a name on the device's list alone. A read reads the file and takes
+  no lock; a write takes the lock, opens the file again, applies one change, carries every
+  entry it found and every byte before the nonce as it read them, and renames over.
+- **The keyless read**, `how_it_is_kept(path)`, answers absent, unreadable, newer, or the kinds
+  of the parts, whether something reads before the store opens (`ask` is not empty), and on
+  Unix whether anyone but the owner may read the file. It derives nothing and opens nothing.
+
 ## Custody: `SealedCustody`
 
 `SealedCustody` (`src/provider/sealed_custody.rs`) wraps an opened store and is itself a
@@ -88,6 +119,11 @@ are kept in this process's memory and not as plaintext in the keychain:
   the general delete removes it from both, as it removes any root. The platform's stores
   beneath are general stores, which keep that entry, for a person with no sealed copy, as
   they keep any other.
+
+Custody can be built over the device's store as well (`with_the_devices_store`): a label on
+the device's list is then read, written and deleted at the device's store alone, never held in
+memory and never asked of the other store, and a device's store that is not open is that
+error, never "holds none". `new` and `told_who_is_sealed` build custody without it.
 
 It removes the plaintext at rest. It does not defend against code already running in the
 process that holds it.
