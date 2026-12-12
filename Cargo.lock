@@ -3309,22 +3309,28 @@ dependencies = [
 name = "kotton-secret"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305",
  "core-foundation 0.9.4",
  "ed25519-dalek",
  "hex",
+ "hkdf",
  "keyring",
  "kotton-common",
  "kotton-sys",
  "libc",
  "linux-keyutils",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
  "windows 0.58.0",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

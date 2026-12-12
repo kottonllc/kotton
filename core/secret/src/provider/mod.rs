@@ -4,7 +4,10 @@
 //! This crate provides implementations of SecretsStore trait:
 //! - OsSecrets: OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service)
 //! - MemorySecrets: In-memory storage for testing
+//! - DeviceStore: the device's store, one file of Kotton's in format 1, which
+//!   keeps the device's own entries alone; no process opens it yet
 
+pub mod device_store;
 pub mod file;
 pub mod memory;
 pub mod os;
@@ -14,6 +17,7 @@ pub mod tpm_binding;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod counting_binding;
 
+pub use device_store::{how_it_is_kept, At, DeviceStore, DeviceStoreError, HowKept};
 pub use file::FileSecrets;
 pub use os::OsSecrets;
 pub use sealed_custody::{ReadsFrom, SealedCustody};
