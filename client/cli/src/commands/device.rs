@@ -307,11 +307,26 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
     // removed, so they are already gone; its delete of a label it does not
     // hold writes nothing (`FileSecrets::delete_secret`), so the purge does not
     // bring the directory back.
+    //
+    // Each resident's device key goes by its own removal, through custody, and
+    // their other labels after it; a removal the store refuses is said as a
+    // directory that would not go is, once every resident and the device's own
+    // labels have been asked.
     let secrets = kotton_secret::secrets_for_base_dir(&base).map_err(io::Error::other)?;
+    let mut refused = Vec::new();
     for r in &residents {
-        kotton_identity::provisioning::delete_all_user_secrets(secrets.as_ref(), &r.id);
+        if let Err(e) = kotton_identity::provisioning::remove_person_secrets_at_rest(secrets.clone(), &r.id) {
+            refused.push(format!("{e:#}"));
+        }
     }
     kotton_identity::provisioning::delete_all_device_secrets(secrets.as_ref());
+    if !refused.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} was deleted, and the store outside it would not remove every key of its people: {}",
+            base.display(),
+            refused.join("; ")
+        )));
+    }
 
     for line in what_was_removed(&base, &residents, had_a_store, kotton_secret::SecretsProvider::for_base_dir(&base)) {
         println!("{line}");

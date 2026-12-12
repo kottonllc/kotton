@@ -367,7 +367,8 @@ pub async fn drop_tenant(
     } else {
         kotton_common::fs::remove_dir_all_retrying(&base.join("users").join(user_id))
             .map_err(|e| io::Error::other(e.to_string()))?;
-        kotton_identity::provisioning::delete_all_user_secrets(ctx.runtime.secrets(), user_id);
+        kotton_device::users::remove_person_secrets(ctx.runtime.as_ref(), user_id)
+            .map_err(|e| io::Error::other(format!("{e:#}")))?;
     }
     // What the walk refused went with the directory; on a bucket nothing
     // removes it, and the vault says so rather than keeping it silently.

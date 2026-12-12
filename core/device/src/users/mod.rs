@@ -34,6 +34,7 @@
 
 pub mod admission;
 pub mod commands;
+pub use commands::remove_person_secrets;
 pub mod contacts;
 pub mod drive_devices;
 pub mod drive_verbs;

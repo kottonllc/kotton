@@ -43,19 +43,45 @@
 //! **But one root, which is held by name.** A person's device key is kept under
 //! a label whose first segment is `device_key`, in its owner's entry beside
 //! their other roots and under their one deadline, and custody answers it
-//! through three calls of its own: [`SealedCustody::read_device_key_root`],
-//! [`SealedCustody::keep_device_key_root`] and
-//! [`SealedCustody::adopt_device_key_root`], whose names
-//! `cargo xtask key-reach-check` holds to the crates entitled to the key. Each
-//! takes that label exactly ([`kdf_labels::device_key_owner`]). The general
-//! calls answer nothing for a label that reads as that key's however it is
+//! through calls of its own that [`SealedCustody`] does not have: they are a
+//! handle's ([`DeviceKeyCalls`]), which [`SealedCustody::new`] answers beside
+//! custody and which is not `Clone`, so whoever builds custody decides who may
+//! reach the entry. The handle reads ([`DeviceKeyCalls::read_device_key_root`]),
+//! keeps ([`DeviceKeyCalls::keep_device_key_root`]), adopts
+//! ([`DeviceKeyCalls::adopt_device_key_root`]) and removes
+//! ([`DeviceKeyCalls::remove_device_key_root`]) the entry, each taking that
+//! label exactly ([`kdf_labels::device_key_owner`]); `cargo xtask
+//! key-reach-check` holds their names to the crates entitled to the key. The
+//! general calls act on no label that reads as that key's however it is
 //! spelled ([`kdf_labels::reads_as_a_device_key`]): the read answers `Ok(None)`
 //! and [`SealedCustody::held`] `None`, asking neither memory nor the platform;
-//! the write, [`SealedCustody::take_from_copy`] and
+//! the write, the delete, [`SealedCustody::take_from_copy`] and
 //! [`SealedCustody::clear_on_platform`] are refused with an error that names no
-//! label and no value. The general delete removes it from both, as it
-//! removes any root. The platform's store beneath is a general store: custody
-//! reads, writes and deletes the entry through it.
+//! label and no value, and change nothing. The platform's store beneath is a
+//! general store: the handle reads, writes and deletes the entry through it.
+//!
+//! **The entry leaves custody in a type that gives nothing away.** The handle's
+//! read answers a [`DeviceKeyRoot`]: the text and the time custody stops
+//! holding it, in fields of its own, with no `Debug`, `Display`, `Clone`,
+//! comparison or serialisation. It is asked whether it holds a value
+//! ([`DeviceKeyRoot::holds`], compared in time that does not depend on where
+//! they differ), or it is opened once, consumed, into text that is zeroed when
+//! dropped ([`DeviceKeyRoot::open_device_key_root`]); the key's one maker opens
+//! it.
+//!
+//! **What custody holds of a person is zeroed when it lets them go.** Every
+//! root's text in memory is kept zeroed on drop, so a lock, an end, a delete
+//! and a replaced value leave none of it in freed memory, and so is every copy
+//! custody makes of one on its way out to the platform or to the handle.
+//!
+//! ```compile_fail
+//! // custody_itself_has_no_call_for_the_entry: custody has no read of the
+//! // device key's entry; the handle `new` answers beside it has.
+//! use std::sync::Arc;
+//! let (sealed, _calls) = kotton_secret::SealedCustody::new(Arc::new(kotton_secret::MemorySecrets::new()));
+//! let label = format!("{}:{}:avery", "kotton", "device_key");
+//! let _ = sealed.read_device_key_root(&label, kotton_secret::ReadsFrom::Memory);
+//! ```
 //!
 //! ## What this does and does not promise
 //!
@@ -103,6 +129,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use kotton_common::crypto::kdf_labels;
 use kotton_common::time::now_secs;
 use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
+use zeroize::Zeroizing;
 
 use super::device_store::DeviceStore;
 
@@ -119,10 +146,15 @@ use super::device_store::DeviceStore;
 /// "nothing here"). They stay two values because they are two lifetimes.
 pub const DEFAULT_WINDOW_SECS: i64 = 12 * 60 * 60;
 
+/// One root's text as custody holds it in memory: zeroed when it is dropped,
+/// so what a lock, an end, a delete or a replaced value lets go of leaves no
+/// text of the root in freed memory.
+type Root = Zeroizing<String>;
+
 /// One identity's unlocked roots, and when they stop being.
 struct Held {
     /// label → hex. Never written anywhere.
-    roots: HashMap<String, String>,
+    roots: HashMap<String, Root>,
     /// Unix seconds after which this identity reads as locked and its roots
     /// are dropped on the way past.
     open_until: i64,
@@ -151,7 +183,10 @@ pub struct SealedCustody {
     ///
     /// The deadline lives in the same entry as the roots (`Held`), so an
     /// identity cannot be resident without one.
-    unlocked: RwLock<HashMap<String, Held>>,
+    ///
+    /// Shared with the [`DeviceKeyCalls`] built beside this custody, which
+    /// holds a person's device key in the same entry.
+    unlocked: Arc<RwLock<HashMap<String, Held>>>,
     /// Identities whose window a read found closed and removed, not yet taken
     /// by the daemon's close ([`SealedCustody::take_end`]) or by a lock on
     /// request. A set: one identity has one pending end, however many reads met
@@ -162,7 +197,7 @@ pub struct SealedCustody {
     /// lock), so a removal from that map and its entry here are one step to
     /// every other caller: no asking and no taking of an end falls between
     /// them, and each end enters once.
-    ended: Mutex<BTreeSet<String>>,
+    ended: Arc<Mutex<BTreeSet<String>>>,
     /// The platform's own store — keychain, DPAPI, Secret Service.
     platform: Arc<dyn SecretsStore + Send + Sync>,
     /// Whether a person has a sealed copy on this device, asked of the host that
@@ -184,11 +219,31 @@ pub type HasSealedCopy = dyn Fn(&str) -> bool + Send + Sync;
 impl SealedCustody {
     /// Wrap `platform`, holding no roots yet, without the question of who has a
     /// sealed copy: every root is read from memory, then the platform.
-    pub fn new(platform: Arc<dyn SecretsStore + Send + Sync>) -> Self {
-        Self {
-            unlocked: RwLock::new(HashMap::new()),
-            ended: Mutex::new(BTreeSet::new()),
+    ///
+    /// Answered with the handle that alone reads, keeps, adopts and removes a
+    /// person's device key in this custody ([`DeviceKeyCalls`]): custody itself
+    /// has none of those calls, and the handle is not `Clone`, so who holds it is
+    /// who the builder gives it to.
+    pub fn new(platform: Arc<dyn SecretsStore + Send + Sync>) -> (Self, DeviceKeyCalls) {
+        let custody = Self {
+            unlocked: Arc::new(RwLock::new(HashMap::new())),
+            ended: Arc::new(Mutex::new(BTreeSet::new())),
             platform,
+            sealed: None,
+            devices: None,
+        };
+        let calls = DeviceKeyCalls { custody: custody.sharing_the_entries() };
+        (custody, calls)
+    }
+
+    /// A custody over the same entries, the same ends and the same platform's
+    /// store as this one, without the question of who is sealed and without the
+    /// device's store: what [`DeviceKeyCalls`] reaches the entries through.
+    fn sharing_the_entries(&self) -> Self {
+        Self {
+            unlocked: Arc::clone(&self.unlocked),
+            ended: Arc::clone(&self.ended),
+            platform: Arc::clone(&self.platform),
             sealed: None,
             devices: None,
         }
@@ -215,11 +270,14 @@ impl SealedCustody {
     /// owner it answers `true` for is read from memory alone by the general read
     /// ([`SecretsStore::get_secret`]); every other root is read from memory, then
     /// the platform. The question is asked before any lock of custody is taken.
+    ///
+    /// Answered with its [`DeviceKeyCalls`], as [`Self::new`] answers it.
     pub fn told_who_is_sealed(
         platform: Arc<dyn SecretsStore + Send + Sync>,
         has_sealed_copy: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        Self { sealed: Some(Box::new(has_sealed_copy)), ..Self::new(platform) }
+    ) -> (Self, DeviceKeyCalls) {
+        let (custody, calls) = Self::new(platform);
+        (Self { sealed: Some(Box::new(has_sealed_copy)), ..custody }, calls)
     }
 
     /// Whether `owner` has a sealed copy on this device, as the host answers; `false`
@@ -256,7 +314,7 @@ impl SealedCustody {
                 open_until: now_secs() + DEFAULT_WINDOW_SECS,
             })
             .roots
-            .insert(label.to_string(), value.to_string());
+            .insert(label.to_string(), Zeroizing::new(value.to_string()));
         Ok(())
     }
 
@@ -277,9 +335,9 @@ impl SealedCustody {
 
     /// Take `label`'s value from memory, or else from the platform's store, into
     /// `owner`'s entry with the default window where none is open, and remove
-    /// the platform's copy: [`Self::adopt_device_key_root`]'s work. The one read
-    /// of the platform for a root whose owner may have a sealed copy, and it is
-    /// that call's alone.
+    /// the platform's copy: [`DeviceKeyCalls::adopt_device_key_root`]'s work. The
+    /// one read of the platform for a root whose owner may have a sealed copy,
+    /// and it is that call's alone.
     fn adopt_owned_root(&self, owner: &str, label: &str) -> SecretsResult<bool> {
         self.evict_if_expired(owner, now_secs());
         let in_memory = self
@@ -290,7 +348,7 @@ impl SealedCustody {
             .and_then(|held| held.roots.get(label).cloned());
         let existing = match in_memory {
             Some(value) => Some(value),
-            None => self.platform.get_secret(label)?,
+            None => self.platform.get_secret(label)?.map(Zeroizing::new),
         };
         let Some(value) = existing else {
             return Ok(false);
@@ -373,20 +431,21 @@ impl SealedCustody {
     /// is not held, until an unlock adopts its roots again.
     ///
     /// `None`, with memory not read, for a label that reads as a person's device
-    /// key's: that entry is read by [`Self::read_device_key_root`] alone.
+    /// key's: that entry is read by [`DeviceKeyCalls::read_device_key_root`] alone.
     pub fn held(&self, label: &str) -> Option<(String, i64)> {
         if kdf_labels::reads_as_a_device_key(label) {
             return None;
         }
         let owner = kdf_labels::root_owner(label)?;
-        self.held_root(owner, label)
+        self.held_root(owner, label).map(|(root, until)| (root.as_str().to_owned(), until))
     }
 
     /// `label`'s value in `owner`'s entry and their deadline, read together
     /// under one lock; an owner past their deadline dropped by
     /// [`Self::evict_if_expired`] and nothing answered. [`Self::held`]'s work and
-    /// the memory half of [`Self::read_device_key_root`].
-    fn held_root(&self, owner: &str, label: &str) -> Option<(String, i64)> {
+    /// the memory half of [`DeviceKeyCalls::read_device_key_root`]. The copy it
+    /// answers is zeroed when it is dropped.
+    fn held_root(&self, owner: &str, label: &str) -> Option<(Root, i64)> {
         let now = now_secs();
         {
             let g = self.unlocked.read().unwrap();
@@ -400,68 +459,6 @@ impl SealedCustody {
         }
         self.evict_if_expired(owner, now);
         None
-    }
-
-    // ── A person's device key, held by name ─────────────────────────────────
-    //
-    // The three calls below are the entry's only read, write and adoption. Each
-    // takes the label exactly and refuses any other; each meets its owner's
-    // deadline through `evict_if_expired`, the step every read and write here
-    // takes, so an end it meets is recorded where every end is; and each keeps
-    // the key in its owner's entry of `unlocked` and nowhere else, so what
-    // `lock_identity`, `take_end` and `lock` drop for a person they drop for it.
-
-    /// A person's device key, from where `from` says: the text kept under
-    /// `label`, with the time custody stops holding it where memory holds it.
-    ///
-    /// - `label` is the label a person's device key is kept under, exactly
-    ///   ([`kdf_labels::device_key_owner`]); any other label is an error.
-    /// - Where memory holds it, its text and its owner's deadline, the two read
-    ///   under one lock as [`Self::held`] reads them. An owner past their deadline
-    ///   is dropped on the way past by the step every read takes, and nothing is
-    ///   answered from memory.
-    /// - Where memory holds none: nothing for [`ReadsFrom::Memory`], whatever the
-    ///   platform's store holds; for [`ReadsFrom::MemoryThenPlatform`], the text
-    ///   the platform's store keeps, with no time.
-    ///
-    /// A platform's store that cannot answer is an error, never "no key". Text,
-    /// not the key's type: custody holds every root as text, and the key is made
-    /// from it by the caller.
-    pub fn read_device_key_root(
-        &self,
-        label: &str,
-        from: ReadsFrom,
-    ) -> SecretsResult<Option<(String, Option<i64>)>> {
-        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
-        if let Some((text, until)) = self.held_root(owner, label) {
-            return Ok(Some((text, Some(until))));
-        }
-        match from {
-            ReadsFrom::Memory => Ok(None),
-            ReadsFrom::MemoryThenPlatform => Ok(self.platform.get_secret(label)?.map(|text| (text, None))),
-        }
-    }
-
-    /// Keep `value` as a person's device key under `label`, as
-    /// [`SecretsStore::set_secret`] keeps any other root: replaced in memory
-    /// where its owner is held and memory holds it, and written to the
-    /// platform's store otherwise. An owner past their deadline is dropped first,
-    /// so the value then goes to the platform's store. `label` is that key's
-    /// exactly, or the call is an error.
-    pub fn keep_device_key_root(&self, label: &str, value: &str) -> SecretsResult<()> {
-        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
-        self.keep_owned_root(owner, label, value)
-    }
-
-    /// Take a person's device key into memory **and remove the platform's
-    /// copy**: from memory where it is held there, and otherwise from the
-    /// platform's store, where custody's own write of it put it, opening the
-    /// owner's window with the default where none is open, after the step that
-    /// drops an owner past their deadline. Returns whether a platform copy was
-    /// removed. `label` is that key's exactly, or the call is an error.
-    pub fn adopt_device_key_root(&self, label: &str) -> SecretsResult<bool> {
-        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
-        self.adopt_owned_root(owner, label)
     }
 
     /// When this identity's custody closes, if it is open now.
@@ -590,7 +587,7 @@ impl SealedCustody {
             .get(owner)
             .and_then(|held| held.roots.get(label))
         {
-            return Ok(Some(held.clone()));
+            return Ok(Some(held.as_str().to_owned()));
         }
         if sealed {
             return Ok(None);
@@ -600,7 +597,7 @@ impl SealedCustody {
 
     /// Replace `label`'s value in `owner`'s entry where it is held, and write it
     /// to the platform otherwise: the general write of a root once its label is
-    /// decided, and [`Self::keep_device_key_root`]'s.
+    /// decided, and [`DeviceKeyCalls::keep_device_key_root`]'s.
     fn keep_owned_root(&self, owner: &str, label: &str, value: &str) -> SecretsResult<()> {
         // An expired identity is not held: the value goes to the platform
         // as it would for a person who never unlocked. For a person with a
@@ -611,16 +608,146 @@ impl SealedCustody {
             let mut unlocked = self.unlocked.write().unwrap();
             if let Some(held) = unlocked.get_mut(owner) {
                 if held.roots.contains_key(label) {
-                    held.roots.insert(label.to_string(), value.to_string());
+                    held.roots.insert(label.to_string(), Zeroizing::new(value.to_string()));
                     return Ok(());
                 }
             }
         }
         self.platform.set_secret(label, value)
     }
+
+    /// Remove `label` from `owner`'s entry in memory, dropping an entry it leaves
+    /// with no roots, and delete it from the platform's store: the general delete
+    /// of a root once its label is decided, and
+    /// [`DeviceKeyCalls::remove_device_key_root`]'s.
+    fn remove_owned_root(&self, owner: &str, label: &str) -> SecretsResult<()> {
+        let mut unlocked = self.unlocked.write().unwrap();
+        if let Some(held) = unlocked.get_mut(owner) {
+            held.roots.remove(label);
+            // Don't leave an empty set behind, or `is_unlocked_for` and the
+            // identity list would report a person as present with no keys.
+            if held.roots.is_empty() {
+                unlocked.remove(owner);
+            }
+        }
+        self.platform.delete_secret(label)
+    }
 }
 
-/// Where [`SealedCustody::read_device_key_root`] reads a person's device key from
+/// The calls that act on a person's device key in custody, and the only ones:
+/// [`SealedCustody`] has none of them. Answered by [`SealedCustody::new`] beside
+/// the custody whose entries it reaches, and not `Clone`: the builder of custody
+/// keeps it, and reaches the entry from where it decides and from nowhere else.
+///
+/// Each call takes the label a person's device key is kept under, exactly
+/// ([`kdf_labels::device_key_owner`]); any other label is an error that names no
+/// label. Each meets its owner's deadline through the step every read and write
+/// of custody takes, so an end it meets is recorded where every end is, and
+/// keeps the key in its owner's entry in memory and nowhere else, so what a lock,
+/// an end and a removal drop for a person they drop for it.
+pub struct DeviceKeyCalls {
+    /// A custody over the same entries, ends and platform's store as the one
+    /// answered beside this handle.
+    custody: SealedCustody,
+}
+
+impl DeviceKeyCalls {
+    /// A person's device key, from where `from` says, as a [`DeviceKeyRoot`]: the
+    /// text kept under `label`, with the time custody stops holding it where
+    /// memory holds it.
+    ///
+    /// - Where memory holds it, its text and its owner's deadline, the two read
+    ///   under one lock as [`SealedCustody::held`] reads them. An owner past their
+    ///   deadline is dropped on the way past by the step every read takes, and
+    ///   nothing is answered from memory.
+    /// - Where memory holds none: nothing for [`ReadsFrom::Memory`], whatever the
+    ///   platform's store holds; for [`ReadsFrom::MemoryThenPlatform`], the text
+    ///   the platform's store keeps, with no time.
+    ///
+    /// A platform's store that cannot answer is an error, never "no key". Text in
+    /// a type that gives nothing away, not the key's type: custody holds every
+    /// root as text, and the key is made from it by its one maker.
+    pub fn read_device_key_root(&self, label: &str, from: ReadsFrom) -> SecretsResult<Option<DeviceKeyRoot>> {
+        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        if let Some((text, until)) = self.custody.held_root(owner, label) {
+            return Ok(Some(DeviceKeyRoot { text, until: Some(until) }));
+        }
+        match from {
+            ReadsFrom::Memory => Ok(None),
+            ReadsFrom::MemoryThenPlatform => Ok(self
+                .custody
+                .platform
+                .get_secret(label)?
+                .map(|text| DeviceKeyRoot { text: Zeroizing::new(text), until: None })),
+        }
+    }
+
+    /// Keep `value` as a person's device key under `label`, as
+    /// [`SecretsStore::set_secret`] keeps any other root: replaced in memory
+    /// where its owner is held and memory holds it, and written to the
+    /// platform's store otherwise. An owner past their deadline is dropped first,
+    /// so the value then goes to the platform's store.
+    pub fn keep_device_key_root(&self, label: &str, value: &str) -> SecretsResult<()> {
+        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        self.custody.keep_owned_root(owner, label, value)
+    }
+
+    /// Take a person's device key into memory **and remove the platform's
+    /// copy**: from memory where it is held there, and otherwise from the
+    /// platform's store, where the handle's own write of it put it, opening the
+    /// owner's window with the default where none is open, after the step that
+    /// drops an owner past their deadline. Returns whether a platform copy was
+    /// removed.
+    pub fn adopt_device_key_root(&self, label: &str) -> SecretsResult<bool> {
+        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        self.custody.adopt_owned_root(owner, label)
+    }
+
+    /// Remove a person's device key from its owner's entry in memory and from
+    /// the platform's store, dropping an owner it leaves with no roots: the one
+    /// removal of the entry, which the general delete refuses. The platform's
+    /// error where it refuses the delete; a store that held nothing under the
+    /// label answers as its delete does.
+    pub fn remove_device_key_root(&self, label: &str) -> SecretsResult<()> {
+        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        self.custody.remove_owned_root(owner, label)
+    }
+}
+
+/// A person's device key as custody answers it ([`DeviceKeyCalls::read_device_key_root`]):
+/// the text kept under its label, zeroed when it is dropped, and the time custody
+/// stops holding it, where memory holds it.
+///
+/// It gives nothing away: its fields are private, and it has no `Debug`,
+/// `Display`, `Clone`, comparison, hash or serialisation, derived or written. It
+/// is asked whether it holds a value ([`Self::holds`]), or it is opened, once
+/// ([`Self::open_device_key_root`]).
+pub struct DeviceKeyRoot {
+    text: Root,
+    until: Option<i64>,
+}
+
+// Its one field that holds text is zeroed when it is dropped, and the other is a time.
+impl zeroize::ZeroizeOnDrop for DeviceKeyRoot {}
+
+impl DeviceKeyRoot {
+    /// Whether the text kept is `hex`, byte for byte, compared in time that does
+    /// not depend on where the two differ. For a caller that asks only whether
+    /// custody holds a value it already has, and so never holds custody's text.
+    pub fn holds(&self, hex: &str) -> bool {
+        use subtle::ConstantTimeEq as _;
+        self.text.as_bytes().ct_eq(hex.as_bytes()).into()
+    }
+
+    /// The text kept, zeroed when it is dropped, and the time custody stops
+    /// holding it where memory holds it: this root consumed. For the key's one
+    /// maker, which makes the key's type from the text.
+    pub fn open_device_key_root(self) -> (Zeroizing<String>, Option<i64>) {
+        (self.text, self.until)
+    }
+}
+
+/// Where [`DeviceKeyCalls::read_device_key_root`] reads a person's device key from
 /// when memory custody does not hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadsFrom {
@@ -630,12 +757,12 @@ pub enum ReadsFrom {
     MemoryThenPlatform,
 }
 
-/// The refusal of a general write, a take or a clear of a label that reads as a
-/// person's device key's. It names no label and no value.
+/// The refusal of a general write, delete, take or clear of a label that reads
+/// as a person's device key's. It names no label and no value.
 fn held_by_name() -> SecretsError {
     SecretsError::Storage(
-        "this entry is kept through custody's own calls for it; a general write, take or \
-         clear of it is refused"
+        "this entry is kept and removed through custody's own calls for it; a general write, \
+         removal, take or clear of it is refused"
             .into(),
     )
 }
@@ -676,7 +803,7 @@ impl SecretsStore for SealedCustody {
     ///
     /// `Ok(None)` for a label that reads as a person's device key's, with memory
     /// not read and the platform's store not asked: that entry is read by
-    /// [`SealedCustody::read_device_key_root`] alone, and a store that holds
+    /// [`DeviceKeyCalls::read_device_key_root`] alone, and a store that holds
     /// nothing for a label is not an error.
     ///
     /// A label on the device's list, where custody is built over the device's
@@ -707,7 +834,7 @@ impl SecretsStore for SealedCustody {
     /// Refused, with an error that names no label and no value, for a label that
     /// reads as a person's device key's, and nothing is written to memory or to
     /// the platform's store: a write that was dropped would read as kept, and
-    /// that entry is written by [`SealedCustody::keep_device_key_root`] alone.
+    /// that entry is written by [`DeviceKeyCalls::keep_device_key_root`] alone.
     ///
     /// A label on the device's list, where custody is built over the device's
     /// store, is written there alone.
@@ -726,8 +853,10 @@ impl SecretsStore for SealedCustody {
 
     /// Delete from both, so a logout cannot leave a copy in either place.
     ///
-    /// A person's device key's label included: a delete answers no key and
-    /// gives none, so the removal of a person keeps one list.
+    /// Refused, with the error the general write gives, for a label that reads
+    /// as a person's device key's however it is spelled, and nothing is removed
+    /// from memory or from the platform's store: that entry is removed by
+    /// [`DeviceKeyCalls::remove_device_key_root`] alone.
     ///
     /// A label on the device's list, where custody is built over the device's
     /// store, is deleted there alone.
@@ -735,18 +864,13 @@ impl SecretsStore for SealedCustody {
         if let Some(devices) = self.devices_store_for(key) {
             return devices.delete_secret(key);
         }
-        if let Some(owner) = kdf_labels::root_owner(key) {
-            let mut unlocked = self.unlocked.write().unwrap();
-            if let Some(held) = unlocked.get_mut(owner) {
-                held.roots.remove(key);
-                // Don't leave an empty set behind, or `is_unlocked_for` and the
-                // identity list would report a person as present with no keys.
-                if held.roots.is_empty() {
-                    unlocked.remove(owner);
-                }
-            }
+        if kdf_labels::reads_as_a_device_key(key) {
+            return Err(held_by_name());
         }
-        self.platform.delete_secret(key)
+        match kdf_labels::root_owner(key) {
+            Some(owner) => self.remove_owned_root(owner, key),
+            None => self.platform.delete_secret(key),
+        }
     }
 }
 
@@ -767,7 +891,7 @@ mod tests {
 
     fn custody() -> (Arc<dyn SecretsStore + Send + Sync>, SealedCustody) {
         let platform: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        let custody = SealedCustody::new(Arc::clone(&platform));
+        let (custody, _calls) = SealedCustody::new(Arc::clone(&platform));
         (platform, custody)
     }
 
@@ -932,6 +1056,109 @@ mod tests {
 
         assert!(!custody.is_unlocked_for("avery"));
         assert!(!custody.is_unlocked());
+    }
+
+    /// The named removal of a person's device key, their last root, removes them
+    /// as the general delete of a last root does.
+    #[test]
+    fn removing_the_last_root_by_the_named_removal_removes_the_identity() {
+        let (_platform, custody, calls) = custody_and_calls();
+        let key = device_key("avery");
+        calls.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
+        assert!(calls.adopt_device_key_root(&key).unwrap());
+        assert!(custody.is_unlocked_for("avery"), "the premise: her key alone is held");
+
+        calls.remove_device_key_root(&key).unwrap();
+
+        assert!(!custody.is_unlocked_for("avery"));
+        assert!(!custody.is_unlocked());
+    }
+
+    /// **The root custody answers is compared and opened, and nothing else.**
+    /// `holds` is true of the text kept and false of text that differs in its
+    /// first character, its last, its length or its case; the opener answers the
+    /// text and the time. What the type does not implement is held by the
+    /// compiler, below.
+    #[test]
+    fn the_root_custody_answers_is_compared_and_opened_and_nothing_else() {
+        let (_platform, custody, calls) = custody_and_calls();
+        let key = device_key("avery");
+        let kept = format!("0{}f", "ab".repeat(31));
+        calls.keep_device_key_root(&key, &kept).unwrap();
+        assert!(calls.adopt_device_key_root(&key).unwrap());
+        let until = custody.open_until("avery");
+
+        let root = calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap().expect("held");
+        assert!(root.holds(&kept));
+        for other in [
+            format!("1{}", &kept[1..]),
+            format!("{}e", &kept[..kept.len() - 1]),
+            kept[..kept.len() - 1].to_string(),
+            format!("{kept}0"),
+            kept.to_uppercase(),
+            String::new(),
+        ] {
+            assert!(!root.holds(&other), "{other:?}");
+        }
+        let (text, time) = root.open_device_key_root();
+        assert_eq!(text.as_str(), kept);
+        assert_eq!(time, until);
+    }
+
+    // Held by the compiler: `DeviceKeyRoot` implements none of `Debug`,
+    // `Display`, `Clone`, `PartialEq` and `Serialize`. Each line below names a
+    // method that is ambiguous where it does, so the cases do not build.
+    #[allow(dead_code)]
+    trait AmbiguousWhere<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousWhere<()> for T {}
+    #[allow(dead_code)]
+    struct ImplementsDebug;
+    impl<T: ?Sized + std::fmt::Debug> AmbiguousWhere<ImplementsDebug> for T {}
+    #[allow(dead_code)]
+    struct ImplementsDisplay;
+    impl<T: ?Sized + std::fmt::Display> AmbiguousWhere<ImplementsDisplay> for T {}
+    #[allow(dead_code)]
+    struct ImplementsClone;
+    impl<T: Clone> AmbiguousWhere<ImplementsClone> for T {}
+    #[allow(dead_code)]
+    struct ImplementsPartialEq;
+    impl<T: ?Sized + PartialEq> AmbiguousWhere<ImplementsPartialEq> for T {}
+    #[allow(dead_code)]
+    struct ImplementsSerialize;
+    impl<T: ?Sized + serde::Serialize> AmbiguousWhere<ImplementsSerialize> for T {}
+    const _: fn() = <DeviceKeyRoot as AmbiguousWhere<_>>::check;
+
+    fn assert_zeroed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    /// **What custody held is zeroed when it lets go**: the value its map keeps
+    /// each root as, and the root it answers a person's device key in.
+    #[test]
+    fn what_custody_held_is_zeroed_when_it_lets_go() {
+        assert_zeroed_on_drop::<Root>();
+        assert_zeroed_on_drop::<DeviceKeyRoot>();
+    }
+
+    /// **Custody itself has no call for the entry.** The handle `new` answers
+    /// reads, keeps, adopts and removes it; custody's own general calls act on
+    /// none of it. That custody has no method of those names is held by the
+    /// `compile_fail` example in this module's doc, which builds where it has.
+    #[test]
+    fn custody_itself_has_no_call_for_the_entry() {
+        let (platform, custody, calls) = custody_and_calls();
+        let key = device_key("avery");
+        calls.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
+        assert!(calls.adopt_device_key_root(&key).unwrap());
+        assert!(custody.get_secret(&key).unwrap().is_none());
+        assert!(custody.held(&key).is_none());
+        assert!(custody.set_secret(&key, &"a2".repeat(32)).is_err());
+        assert!(custody.delete_secret(&key).is_err());
+        let until = custody.open_until("avery");
+        assert!(reads(calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), until));
+        calls.remove_device_key_root(&key).unwrap();
+        assert!(calls.read_device_key_root(&key, ReadsFrom::MemoryThenPlatform).unwrap().is_none());
+        assert_eq!(platform.get_secret(&key).unwrap(), None);
     }
 
     /// Locking drops the roots, which is what a daemon restart does implicitly.
@@ -1377,19 +1604,26 @@ mod tests {
         }
     }
 
-    /// [`custody`], over a platform that counts its reads.
-    fn counted() -> (Arc<Counted>, SealedCustody) {
+    /// [`custody`], over a platform that counts its reads, with the handle that
+    /// alone reaches a person's device key in it.
+    fn counted() -> (Arc<Counted>, SealedCustody, DeviceKeyCalls) {
         let platform = Arc::new(Counted::default());
-        let custody = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
-        (platform, custody)
+        let (custody, calls) = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
+        (platform, custody, calls)
+    }
+
+    /// Whether `root` is the text `text` with the time `until`: the text asked of
+    /// the root by [`DeviceKeyRoot::holds`], and never read out of it.
+    fn reads(root: Option<DeviceKeyRoot>, text: &str, until: Option<i64>) -> bool {
+        root.is_some_and(|root| root.holds(text) && root.until == until)
     }
 
     /// Avery's device key kept and adopted into memory, and sam's kept by the
     /// platform alone. Returns the two labels.
-    fn avery_held_and_sam_kept(platform: &Counted, custody: &SealedCustody) -> (String, String) {
+    fn avery_held_and_sam_kept(platform: &Counted, calls: &DeviceKeyCalls) -> (String, String) {
         let avery = device_key("avery");
-        custody.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
-        assert!(custody.adopt_device_key_root(&avery).unwrap(), "precondition: adopted from the platform");
+        calls.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
+        assert!(calls.adopt_device_key_root(&avery).unwrap(), "precondition: adopted from the platform");
         let sam = device_key("sam");
         platform.set_secret(&sam, &"b1".repeat(32)).unwrap();
         (avery, sam)
@@ -1440,8 +1674,8 @@ mod tests {
     /// or the platform, and ask neither; the named read answers both.
     #[test]
     fn a_general_read_answers_nothing_for_a_device_keys_label() {
-        let (platform, custody) = counted();
-        let (avery, sam) = avery_held_and_sam_kept(&platform, &custody);
+        let (platform, custody, calls) = counted();
+        let (avery, sam) = avery_held_and_sam_kept(&platform, &calls);
 
         let asked = platform.reads();
         assert_eq!(custody.get_secret(&avery).unwrap(), None, "avery's, held in memory");
@@ -1452,14 +1686,8 @@ mod tests {
         assert_eq!(platform.reads(), asked, "the platform was asked nothing");
 
         let until = custody.open_until("avery").unwrap();
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(),
-            Some(("a1".repeat(32), Some(until)))
-        );
-        assert_eq!(
-            custody.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).unwrap(),
-            Some(("b1".repeat(32), None))
-        );
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)));
+        assert!(reads(calls.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).unwrap(), &"b1".repeat(32), None));
     }
 
     /// **A general write, a take and a clear of a device key's label are
@@ -1467,8 +1695,8 @@ mod tests {
     /// the platform hold what they held.
     #[test]
     fn a_general_write_a_take_and_a_clear_of_a_device_keys_label_are_refused() {
-        let (platform, custody) = counted();
-        let (avery, sam) = avery_held_and_sam_kept(&platform, &custody);
+        let (platform, custody, calls) = counted();
+        let (avery, sam) = avery_held_and_sam_kept(&platform, &calls);
         let value = "ee".repeat(32);
 
         for (label, owner) in [(&avery, "avery"), (&sam, "sam")] {
@@ -1484,31 +1712,44 @@ mod tests {
         }
 
         let until = custody.open_until("avery").unwrap();
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(),
-            Some(("a1".repeat(32), Some(until))),
-            "memory holds avery's as it did"
-        );
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)), "memory holds avery's as it did");
         assert_eq!(platform.inner.get_secret(&avery).unwrap(), None, "and the platform none of hers");
-        assert_eq!(custody.read_device_key_root(&sam, ReadsFrom::Memory).unwrap(), None, "sam's was not adopted");
+        assert!(calls.read_device_key_root(&sam, ReadsFrom::Memory).unwrap().is_none(), "sam's was not adopted");
         assert_eq!(platform.inner.get_secret(&sam).unwrap(), Some("b1".repeat(32)), "and the platform holds it");
         assert!(!custody.is_unlocked_for("sam"));
     }
 
-    /// The general delete of a device key's label removes it from memory and
-    /// from the platform's store, as it removes any root.
+    /// **The general delete of a device key's label is refused, and the named
+    /// removal removes it from both.** For each spelling of avery's label, sam's
+    /// and the label as made, the general delete is an error that names nothing,
+    /// and memory and the platform's store hold what they held. The handle's
+    /// removal of the label as made leaves neither holding it, and of any other
+    /// spelling is an error that removes nothing.
     #[test]
-    fn a_general_delete_of_a_device_keys_label_removes_it_from_both() {
-        let (platform, custody) = counted();
-        let (avery, sam) = avery_held_and_sam_kept(&platform, &custody);
-        // A stray platform copy, to show the delete reaches both.
+    fn a_general_delete_of_a_device_keys_label_is_refused_and_the_named_removal_removes_it_from_both() {
+        let (platform, custody, calls) = counted();
+        let (avery, sam) = avery_held_and_sam_kept(&platform, &calls);
+        // A stray platform copy, to show the removal reaches both.
         platform.set_secret(&avery, &"a1".repeat(32)).unwrap();
+        let until = custody.open_until("avery");
+        platform.deleted.lock().unwrap().clear();
 
-        custody.delete_secret(&avery).unwrap();
-        custody.delete_secret(&sam).unwrap();
+        for label in spellings("avery").iter().chain([&avery, &sam]) {
+            platform.inner.set_secret(label, &"c1".repeat(32)).ok();
+            let refused = custody.delete_secret(label);
+            names_nothing(&refused.expect_err("the general delete is refused"), label, "avery", &"a1".repeat(32));
+            if kdf_labels::device_key_owner(label).is_none() {
+                assert!(calls.remove_device_key_root(label).is_err(), "not the label as made: {label:?}");
+            }
+            assert_eq!(platform.inner.get_secret(label).unwrap(), Some("c1".repeat(32)), "the platform holds it: {label:?}");
+        }
+        assert!(platform.deleted.lock().unwrap().is_empty(), "the platform was asked to delete nothing");
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), until), "memory holds avery's as it did");
 
+        calls.remove_device_key_root(&avery).unwrap();
+        calls.remove_device_key_root(&sam).unwrap();
         for label in [&avery, &sam] {
-            assert_eq!(custody.read_device_key_root(label, ReadsFrom::MemoryThenPlatform).unwrap(), None);
+            assert!(calls.read_device_key_root(label, ReadsFrom::MemoryThenPlatform).unwrap().is_none());
             assert_eq!(platform.inner.get_secret(label).unwrap(), None);
         }
         assert!(!custody.is_unlocked_for("avery"), "her only root is gone");
@@ -1522,8 +1763,8 @@ mod tests {
     /// the label.
     #[test]
     fn a_label_spelled_another_way_is_held_the_same() {
-        let (platform, custody) = counted();
-        let (avery, _) = avery_held_and_sam_kept(&platform, &custody);
+        let (platform, custody, calls) = counted();
+        let (avery, _) = avery_held_and_sam_kept(&platform, &calls);
         let value = "ee".repeat(32);
 
         let mut taken_as_made = Vec::new();
@@ -1542,10 +1783,10 @@ mod tests {
                 continue;
             }
             for from in [ReadsFrom::Memory, ReadsFrom::MemoryThenPlatform] {
-                assert!(custody.read_device_key_root(&spelled, from).is_err(), "{spelled:?}");
+                assert!(calls.read_device_key_root(&spelled, from).is_err(), "{spelled:?}");
             }
-            assert!(custody.keep_device_key_root(&spelled, &value).is_err(), "{spelled:?}");
-            assert!(custody.adopt_device_key_root(&spelled).is_err(), "{spelled:?}");
+            assert!(calls.keep_device_key_root(&spelled, &value).is_err(), "{spelled:?}");
+            assert!(calls.adopt_device_key_root(&spelled).is_err(), "{spelled:?}");
             assert_eq!(platform.inner.get_secret(&spelled).unwrap(), Some("c1".repeat(32)), "{spelled:?}");
         }
         // Taken as made: the label put together from parts, whose text is the
@@ -1553,49 +1794,33 @@ mod tests {
         assert_eq!(taken_as_made, vec![avery.clone()]);
 
         let until = custody.open_until("avery").unwrap();
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(),
-            Some(("a1".repeat(32), Some(until))),
-            "memory holds avery's as it did"
-        );
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)), "memory holds avery's as it did");
     }
 
     /// **The named read answers memory with its time, and the platform only where
     /// asked.**
     #[test]
     fn the_named_read_answers_memory_with_its_time_and_the_platform_only_where_asked() {
-        let (platform, custody) = counted();
-        let (avery, sam) = avery_held_and_sam_kept(&platform, &custody);
+        let (platform, custody, calls) = counted();
+        let (avery, sam) = avery_held_and_sam_kept(&platform, &calls);
         let until = now_secs() + 600;
         assert!(custody.set_open_until("avery", until));
 
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(),
-            Some(("a1".repeat(32), Some(until))),
-            "memory, with the owner's deadline"
-        );
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)), "memory, with the owner's deadline");
 
         let asked = platform.reads();
-        assert_eq!(
-            custody.read_device_key_root(&sam, ReadsFrom::Memory).unwrap(),
-            None,
-            "memory alone, though the platform holds a copy"
-        );
+        assert!(calls.read_device_key_root(&sam, ReadsFrom::Memory).unwrap().is_none(), "memory alone, though the platform holds a copy");
         assert_eq!(platform.reads(), asked, "and the platform was asked nothing");
-        assert_eq!(
-            custody.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).unwrap(),
-            Some(("b1".repeat(32), None)),
-            "the platform's, with no time"
-        );
+        assert!(reads(calls.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).unwrap(), &"b1".repeat(32), None), "the platform's, with no time");
 
         // Past the deadline, with a platform copy beside it: nothing from memory.
         platform.set_secret(&avery, &"a1".repeat(32)).unwrap();
         assert!(custody.set_open_until("avery", now_secs() - 1));
-        assert_eq!(custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), None);
+        assert!(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap().is_none());
 
         platform.fail.store(true, Ordering::SeqCst);
         assert!(
-            custody.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).is_err(),
+            calls.read_device_key_root(&sam, ReadsFrom::MemoryThenPlatform).is_err(),
             "a platform that cannot answer is an error, not no key"
         );
     }
@@ -1604,7 +1829,7 @@ mod tests {
     /// each other root and the machine's own key, writing nothing.
     #[test]
     fn the_named_calls_take_a_device_keys_label_and_no_other() {
-        let (platform, custody) = counted();
+        let (platform, custody, calls) = counted();
         for label in [
             kdf_labels::seed32_keychain_key("avery"),
             kdf_labels::identity_signing_key("avery"),
@@ -1613,10 +1838,10 @@ mod tests {
             kdf_labels::device_operational_key(),
         ] {
             for from in [ReadsFrom::Memory, ReadsFrom::MemoryThenPlatform] {
-                assert!(custody.read_device_key_root(&label, from).is_err(), "{label}");
+                assert!(calls.read_device_key_root(&label, from).is_err(), "{label}");
             }
-            assert!(custody.keep_device_key_root(&label, &"ee".repeat(32)).is_err(), "{label}");
-            assert!(custody.adopt_device_key_root(&label).is_err(), "{label}");
+            assert!(calls.keep_device_key_root(&label, &"ee".repeat(32)).is_err(), "{label}");
+            assert!(calls.adopt_device_key_root(&label).is_err(), "{label}");
             assert_eq!(platform.inner.get_secret(&label).unwrap(), None, "nothing written: {label}");
         }
         assert!(!custody.is_unlocked());
@@ -1626,59 +1851,60 @@ mod tests {
     /// memory holds it, and writes it to the platform's store otherwise.
     #[test]
     fn a_named_write_replaces_in_memory_where_held_and_is_the_platforms_otherwise() {
-        let (platform, custody) = counted();
+        let (platform, custody, calls) = counted();
         let avery = device_key("avery");
 
-        custody.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
+        calls.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
         assert_eq!(platform.inner.get_secret(&avery).unwrap(), Some("a1".repeat(32)), "not held: the platform's");
 
-        custody.adopt_device_key_root(&avery).unwrap();
-        custody.keep_device_key_root(&avery, &"a2".repeat(32)).unwrap();
+        calls.adopt_device_key_root(&avery).unwrap();
+        calls.keep_device_key_root(&avery, &"a2".repeat(32)).unwrap();
         assert_eq!(platform.inner.get_secret(&avery).unwrap(), None, "held: not written back");
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap().map(|(text, _)| text),
-            Some("a2".repeat(32)),
-            "replaced in memory"
-        );
+        let until = custody.open_until("avery");
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a2".repeat(32), until), "replaced in memory");
 
         // Sam is held, by another root, and memory does not hold his key.
         let sam = device_key("sam");
         adopt_for(&custody, "sam", "bb");
-        custody.keep_device_key_root(&sam, &"b1".repeat(32)).unwrap();
+        calls.keep_device_key_root(&sam, &"b1".repeat(32)).unwrap();
         assert_eq!(platform.inner.get_secret(&sam).unwrap(), Some("b1".repeat(32)), "the platform's");
-        assert_eq!(custody.read_device_key_root(&sam, ReadsFrom::Memory).unwrap(), None);
+        assert!(calls.read_device_key_root(&sam, ReadsFrom::Memory).unwrap().is_none());
     }
 
     /// The named adoption holds the key in memory under its owner's window,
     /// opened with the default where none is, and removes the platform's copy.
     #[test]
     fn a_named_adoption_holds_the_key_and_removes_the_platforms_copy() {
-        let (platform, custody) = counted();
+        let (platform, custody, calls) = counted();
         let avery = device_key("avery");
-        assert!(!custody.adopt_device_key_root(&avery).unwrap(), "nothing to adopt");
+        assert!(!calls.adopt_device_key_root(&avery).unwrap(), "nothing to adopt");
         assert!(!custody.is_unlocked_for("avery"));
 
-        custody.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
+        calls.keep_device_key_root(&avery, &"a1".repeat(32)).unwrap();
         let before = now_secs();
-        assert!(custody.adopt_device_key_root(&avery).unwrap(), "a platform copy removed");
+        assert!(calls.adopt_device_key_root(&avery).unwrap(), "a platform copy removed");
 
         assert_eq!(platform.inner.get_secret(&avery).unwrap(), None);
         let until = custody.open_until("avery").unwrap();
         assert!(until >= before + DEFAULT_WINDOW_SECS && until <= now_secs() + DEFAULT_WINDOW_SECS);
-        assert_eq!(
-            custody.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(),
-            Some(("a1".repeat(32), Some(until)))
-        );
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)));
     }
 
     /// Avery's device key adopted, then her deadline past as
     /// [`avery_past_her_deadline`] leaves it. Returns the key's label and `now`.
-    fn avery_and_her_key_past_her_deadline(custody: &SealedCustody) -> (String, i64) {
+    fn avery_and_her_key_past_her_deadline(custody: &SealedCustody, calls: &DeviceKeyCalls) -> (String, i64) {
         let key = device_key("avery");
-        custody.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
-        custody.adopt_device_key_root(&key).unwrap();
+        calls.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
+        calls.adopt_device_key_root(&key).unwrap();
         let (_, now) = avery_past_her_deadline(custody);
         (key, now)
+    }
+
+    /// [`custody`], with the handle that alone reaches a person's device key in it.
+    fn custody_and_calls() -> (Arc<dyn SecretsStore + Send + Sync>, SealedCustody, DeviceKeyCalls) {
+        let platform: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
+        let (custody, calls) = SealedCustody::new(Arc::clone(&platform));
+        (platform, custody, calls)
     }
 
     /// **An end a named call meets is that person's one end**, recorded where
@@ -1686,38 +1912,38 @@ mod tests {
     #[test]
     fn an_end_a_named_call_meets_is_one_end() {
         // A named read.
-        let (_platform, c) = custody();
-        let (key, now) = avery_and_her_key_past_her_deadline(&c);
-        assert_eq!(c.read_device_key_root(&key, ReadsFrom::Memory).unwrap(), None, "the read meets the end");
+        let (_platform, c, calls) = custody_and_calls();
+        let (key, now) = avery_and_her_key_past_her_deadline(&c, &calls);
+        assert!(calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap().is_none(), "the read meets the end");
         assert_eq!(c.ending(now), vec!["avery".to_string()], "named once");
         assert!(c.take_end("avery", now), "taken once");
         assert!(!c.take_end("avery", now), "and not again");
 
         // A named write: its value is the platform's, as a general write's is.
-        let (platform, c) = custody();
-        let (key, now) = avery_and_her_key_past_her_deadline(&c);
-        c.keep_device_key_root(&key, &"a2".repeat(32)).unwrap();
+        let (platform, c, calls) = custody_and_calls();
+        let (key, now) = avery_and_her_key_past_her_deadline(&c, &calls);
+        calls.keep_device_key_root(&key, &"a2".repeat(32)).unwrap();
         assert_eq!(platform.get_secret(&key).unwrap(), Some("a2".repeat(32)), "the platform's");
         assert_eq!(c.ending(now), vec!["avery".to_string()], "named once");
         assert!(c.take_end("avery", now), "taken once");
         assert!(!c.take_end("avery", now), "and not again");
 
         // Two named reads and a general read of another root of hers.
-        let (_platform, c) = custody();
-        let (key, now) = avery_and_her_key_past_her_deadline(&c);
-        c.read_device_key_root(&key, ReadsFrom::Memory).unwrap();
-        c.read_device_key_root(&key, ReadsFrom::MemoryThenPlatform).unwrap();
+        let (_platform, c, calls) = custody_and_calls();
+        let (key, now) = avery_and_her_key_past_her_deadline(&c, &calls);
+        calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap();
+        calls.read_device_key_root(&key, ReadsFrom::MemoryThenPlatform).unwrap();
         c.get_secret(&kdf_labels::master_secret_keychain_key("avery")).unwrap();
         assert_eq!(c.ending(now), vec!["avery".to_string()], "one end");
         assert_eq!(sweep(&c, now), vec!["avery".to_string()]);
         assert!(sweep(&c, now).is_empty(), "taken once");
 
         // A named adoption after the end opens her again: nothing to name or take.
-        let (_platform, c) = custody();
-        let (key, _) = avery_and_her_key_past_her_deadline(&c);
-        assert_eq!(c.read_device_key_root(&key, ReadsFrom::Memory).unwrap(), None, "the read meets the end");
-        c.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
-        assert!(c.adopt_device_key_root(&key).unwrap());
+        let (_platform, c, calls) = custody_and_calls();
+        let (key, _) = avery_and_her_key_past_her_deadline(&c, &calls);
+        assert!(calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap().is_none(), "the read meets the end");
+        calls.keep_device_key_root(&key, &"a1".repeat(32)).unwrap();
+        assert!(calls.adopt_device_key_root(&key).unwrap());
         let now = now_secs();
         assert!(c.ending(now).is_empty(), "nobody is ending");
         assert!(sweep(&c, now).is_empty(), "and nothing is taken");
@@ -1728,32 +1954,32 @@ mod tests {
     /// their device key, which custody keeps nowhere else.
     #[test]
     fn a_device_key_goes_with_its_owner() {
-        let (_platform, custody) = custody();
+        let (_platform, custody, calls) = custody_and_calls();
         let avery = device_key("avery");
         let sam = device_key("sam");
         let adopt = |label: &str, byte: &str| {
-            custody.keep_device_key_root(label, &byte.repeat(32)).unwrap();
-            assert!(custody.adopt_device_key_root(label).unwrap());
+            calls.keep_device_key_root(label, &byte.repeat(32)).unwrap();
+            assert!(calls.adopt_device_key_root(label).unwrap());
         };
-        let in_memory = |label: &str| custody.read_device_key_root(label, ReadsFrom::Memory).unwrap();
+        let in_memory = |label: &str| calls.read_device_key_root(label, ReadsFrom::Memory).unwrap();
         adopt(&avery, "a1");
         adopt(&sam, "b1");
 
         assert!(custody.lock_identity("avery"));
-        assert_eq!(in_memory(&avery), None, "after her lock_identity");
+        assert!(in_memory(&avery).is_none(), "after her lock_identity");
         assert!(in_memory(&sam).is_some(), "sam's is still answered");
 
         adopt(&avery, "a1");
         let now = now_secs();
         assert!(custody.set_open_until("avery", now - 1));
         assert!(custody.take_end("avery", now));
-        assert_eq!(in_memory(&avery), None, "after her end is taken");
+        assert!(in_memory(&avery).is_none(), "after her end is taken");
         assert!(in_memory(&sam).is_some(), "sam's is still answered");
 
         adopt(&avery, "a1");
         custody.lock();
-        assert_eq!(in_memory(&avery), None, "after lock");
-        assert_eq!(in_memory(&sam), None, "after lock");
+        assert!(in_memory(&avery).is_none(), "after lock");
+        assert!(in_memory(&sam).is_none(), "after lock");
         assert!(custody.ending(now_secs()).is_empty(), "and nobody is ending");
     }
 
@@ -1772,9 +1998,9 @@ mod tests {
 
     /// Custody over a counting platform, told avery has a sealed copy and sam
     /// has none, with both people's four roots in the platform's store.
-    fn avery_sealed_and_sam_not() -> (Arc<Counted>, SealedCustody) {
+    fn avery_sealed_and_sam_not() -> (Arc<Counted>, SealedCustody, DeviceKeyCalls) {
         let platform = Arc::new(Counted::default());
-        let custody = SealedCustody::told_who_is_sealed(
+        let (custody, calls) = SealedCustody::told_who_is_sealed(
             platform.clone() as Arc<dyn SecretsStore + Send + Sync>,
             |owner| owner == "avery",
         );
@@ -1783,7 +2009,7 @@ mod tests {
                 platform.inner.set_secret(&label, &"0a".repeat(32)).unwrap();
             }
         }
-        (platform, custody)
+        (platform, custody, calls)
     }
 
     /// **A person with a sealed copy is read from memory alone.** With both
@@ -1794,7 +2020,7 @@ mod tests {
     /// without the question answers both from the platform.
     #[test]
     fn a_person_with_a_sealed_copy_is_read_from_memory_alone() {
-        let (platform, custody) = avery_sealed_and_sam_not();
+        let (platform, custody, _calls) = avery_sealed_and_sam_not();
 
         let asked = platform.reads();
         for label in four_roots("avery") {
@@ -1825,7 +2051,7 @@ mod tests {
         assert_eq!(custody.ending(now), vec!["avery".to_string()], "her end is kept for the close");
         assert!(custody.take_end("avery", now));
 
-        let unasked = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
+        let (unasked, _) = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
         for label in four_roots("avery").iter().chain(four_roots("sam").iter()) {
             assert_eq!(unasked.get_secret(label).unwrap(), Some("0a".repeat(32)), "{label}, without the question");
         }
@@ -1836,7 +2062,7 @@ mod tests {
     /// that reads as a device key's.
     #[test]
     fn taking_from_the_copy_holds_the_root_under_the_deadline_and_writes_nothing() {
-        let (platform, custody) = avery_sealed_and_sam_not();
+        let (platform, custody, calls) = avery_sealed_and_sam_not();
         let master = kdf_labels::master_secret_keychain_key("avery");
         let cek = kdf_labels::operational_cek("avery");
         let before = now_secs();
@@ -1858,7 +2084,7 @@ mod tests {
         let key = device_key("avery");
         let refused = custody.take_from_copy(&key, &"e1".repeat(32));
         names_nothing(&refused.expect_err("a device key's label"), &key, "avery", &"e1".repeat(32));
-        assert_eq!(custody.read_device_key_root(&key, ReadsFrom::Memory).unwrap(), None, "and nothing held under it");
+        assert!(calls.read_device_key_root(&key, ReadsFrom::Memory).unwrap().is_none(), "and nothing held under it");
         assert_eq!(platform.writes.load(Ordering::SeqCst), 0);
     }
 
@@ -1868,7 +2094,7 @@ mod tests {
     /// reads as a device key's.
     #[test]
     fn clearing_on_the_platform_deletes_and_reads_nothing() {
-        let (platform, custody) = avery_sealed_and_sam_not();
+        let (platform, custody, _calls) = avery_sealed_and_sam_not();
         let master = kdf_labels::master_secret_keychain_key("avery");
         let cek = kdf_labels::operational_cek("avery");
         custody.take_from_copy(&master, &"c0".repeat(32)).unwrap();
@@ -1952,8 +2178,8 @@ mod tests {
         devices.set_secret(&machine, "the device's").unwrap();
         let other = Counting::holding(&[(&machine, "the other's"), (&operator, "the other's")]);
         let built = [
-            SealedCustody::new(other.clone()).with_the_devices_store(devices.clone()),
-            SealedCustody::told_who_is_sealed(other.clone(), |_| true).with_the_devices_store(devices.clone()),
+            SealedCustody::new(other.clone()).0.with_the_devices_store(devices.clone()),
+            SealedCustody::told_who_is_sealed(other.clone(), |_| true).0.with_the_devices_store(devices.clone()),
         ];
         for custody in &built {
             assert_eq!(custody.get_secret(&machine).map_err(|e| e.to_string()), Ok(Some("the device's".to_string())));
@@ -2013,7 +2239,7 @@ mod tests {
                 write(devices.path(), bytes);
             }
             let other = Counting::holding(&[(&machine, "the other's"), (&operator, "the other's")]);
-            let custody = SealedCustody::new(other.clone()).with_the_devices_store(devices.clone());
+            let custody = SealedCustody::new(other.clone()).0.with_the_devices_store(devices.clone());
             for label in [&machine, &operator] {
                 let read = custody.get_secret(label);
                 assert!(matches!(&read, Err(e) if e.to_string().contains(says)), "{case}: a read of {label} answered {read:?}");

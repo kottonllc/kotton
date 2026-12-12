@@ -2,14 +2,17 @@
 //! User lifecycle commands
 //!
 //! Free functions that implement user-level operations against a
-//! [`kotton_identity::ProvisioningHost`] — nine named capabilities, not a
-//! machine handle. **This file does not reference `DeviceRuntime` in
-//! production**, which is what frees it to reach `core/identity`.
+//! [`kotton_identity::ProvisioningHost`] — named capabilities, not a machine
+//! handle. **This file does not reference `DeviceRuntime` in production**,
+//! which is what frees it to reach `core/identity`.
 //!
-//! Two of the nine are narrow on purpose: `principal()` is the one field of a
-//! `RuntimeConfig` that is read, and `adopt_root()` is one operation, not the
-//! entire sealed-custody handle. That is the difference between a trait that
-//! *relocates* a reach and one that *shrinks* it, which is the test for these.
+//! Some are narrow on purpose: `principal()` is the one field of a
+//! `RuntimeConfig` that is read, and custody is reached by its operations one
+//! by one, not as the entire sealed-custody handle; the four for a person's
+//! device key take a token only `core/identity`'s provisioning makes, so this
+//! file reaches the key through provisioning's functions alone. That is the
+//! difference between a trait that *relocates* a reach and one that *shrinks*
+//! it, which is the test for these.
 //! The runtime is passed by reference; all writes go through its interior-mutable fields.
 
 use kotton_identity::provisioning::{delete_all_user_secrets, read_recovery_bundle, resolve_master_secret, resolve_operational_cek, store_operational_roots, write_recovery_bundle};
@@ -926,9 +929,7 @@ pub async fn rotate_identity_via_mnemonic(
         // restored, not the one the log installs, and a rotation from here would
         // retire the wrong key and leave the installed one held nowhere. The
         // unlock is what moves the promoted roots into custody.
-        if kotton_identity::provisioning::settle_staged_vault(rt, user_id, credential, &live)
-            .is_some()
-        {
+        if kotton_identity::provisioning::settle_staged_vault(rt, user_id, credential, &live) {
             return Err(anyhow!(
                 "an earlier rotation's vault for '{user_id}' was completed just now; unlock \
                  again so this device holds the key it installed, then rotate — nothing else \
@@ -1205,13 +1206,28 @@ pub async fn logout_user(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()>
 
     // Purge EVERY per-user secret from the keychain, so removing a user leaves no
     // trace (the PIN vault + recovery bundle are files in the user dir, removed
-    // above). Best-effort per label — a missing entry is not an error. The
-    // device-level operational key is intentionally kept (it is not user-scoped;
-    // other users share it, and the whole-device wipe that does take it is
+    // above): their device key by its own removal, and then the list. Best-effort
+    // per label of the list — a missing entry is not an error. The device-level
+    // operational key is intentionally kept (it is not user-scoped; other users
+    // share it, and the whole-device wipe that does take it is
     // `kotton device reset`).
-    delete_all_user_secrets(rt.secrets(), user_id);
+    remove_person_secrets(rt, user_id).context("the person's directory was removed and their keys were not all")?;
 
     Ok(())
+}
+
+/// Remove every secret of `user_id`'s a host keeps: their device key, by its own removal
+/// through custody ([`kotton_identity::provisioning::remove_device_key`]), which the general
+/// delete refuses, and then the list of their other labels
+/// ([`kotton_identity::provisioning::delete_all_user_secrets`]), which runs whether the removal
+/// did or not. The removal's error, where the store refused it, after the list has run.
+///
+/// What a person's removal calls, here and at a vault. A device with no runtime makes the same
+/// two removals by [`kotton_identity::provisioning::remove_person_secrets_at_rest`].
+pub fn remove_person_secrets(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
+    let removed = kotton_identity::provisioning::remove_device_key(rt, user_id);
+    delete_all_user_secrets(rt.secrets(), user_id);
+    removed
 }
 
 

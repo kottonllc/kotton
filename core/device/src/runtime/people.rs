@@ -205,7 +205,7 @@ impl DeviceRuntime {
 
     /// The source of people's device keys a dial asks ([`PeoplesKeys`]).
     pub(crate) fn peoples_keys(&self) -> PeoplesKeys {
-        PeoplesKeys { base_dir: self.base_dir.clone(), custody: std::sync::Arc::clone(&self.custody) }
+        PeoplesKeys { base_dir: self.base_dir.clone(), device_keys: std::sync::Arc::clone(&self.device_keys) }
     }
 
     /// `user_id`'s device key as a read answers it now, where it is still readable at this
@@ -506,19 +506,21 @@ impl DeviceRuntime {
 /// The source of people's device keys on this device ([`kotton_peer::DeviceKeys`]): what
 /// `core/identity` reads for the person named
 /// ([`kotton_identity::provisioning::read_device_key_under`]), through custody's one read of the
-/// key. Nothing for a person with a sealed copy whose unlock is closed, the key with its time
-/// while it is open, and the key with no time ([`kotton_device_key::Ends::NoSealedCopy`]) for a person with no
-/// sealed copy here. It holds no key: each answer is read when it is asked for.
+/// key, by the runtime's handle of custody's calls for it, which the source holds. Nothing for a
+/// person with a sealed copy whose unlock is closed, the key with its time while it is open, and
+/// the key with no time ([`kotton_device_key::Ends::NoSealedCopy`]) for a person with no sealed
+/// copy here. It holds no key: each answer is read when `core/identity` asks for it, handed the
+/// token only its provisioning makes.
 pub(crate) struct PeoplesKeys {
     base_dir: std::path::PathBuf,
-    custody: std::sync::Arc<kotton_secret::SealedCustody>,
+    device_keys: std::sync::Arc<kotton_secret::DeviceKeyCalls>,
 }
 
 impl PeoplesKeys {
     /// `user_id`'s device key as `core/identity` reads it; an error where the read fails.
     pub(crate) fn read(&self, user_id: &str) -> anyhow::Result<Option<Held>> {
-        kotton_identity::provisioning::read_device_key_under(&self.base_dir, user_id, &|label, from| {
-            Ok(self.custody.read_device_key_root(label, from)?)
+        kotton_identity::provisioning::read_device_key_under(&self.base_dir, user_id, &|label, from, _| {
+            Ok(self.device_keys.read_device_key_root(label, from)?)
         })
     }
 }
@@ -537,12 +539,17 @@ impl kotton_peer::DeviceKeys for PeoplesKeys {
 
 /// What `platform`, the store under `rt`'s custody, holds of `user_id`'s device key: read
 /// through `core/identity`'s one read, with every label it reads answered by `platform`
-/// alone and none by custody, which answers nothing for a device key's label. For cases.
+/// alone, through a custody over it that holds nothing in memory, and none by `rt`'s
+/// custody. For cases.
 #[cfg(test)]
-pub(crate) fn on_the_platform(rt: &DeviceRuntime, platform: &kotton_secret::MemorySecrets, user_id: &str) -> Option<[u8; 32]> {
-    use kotton_sys::SecretsStore as _;
-    kotton_identity::provisioning::read_device_key_under(rt.base_dir(), user_id, &|label, _| {
-        Ok(platform.get_secret(label).map_err(|e| anyhow::anyhow!("{e}"))?.map(|value| (value, None)))
+pub(crate) fn on_the_platform(
+    rt: &DeviceRuntime,
+    platform: &std::sync::Arc<kotton_secret::MemorySecrets>,
+    user_id: &str,
+) -> Option<[u8; 32]> {
+    let (_, calls) = kotton_secret::SealedCustody::new(platform.clone());
+    kotton_identity::provisioning::read_device_key_under(rt.base_dir(), user_id, &|label, _, _| {
+        Ok(calls.read_device_key_root(label, kotton_secret::ReadsFrom::MemoryThenPlatform)?)
     })
     .unwrap()
     .map(|held| held.key.public_bytes())
@@ -717,6 +724,80 @@ mod tests {
         .unwrap();
         rt.person_window_moved("alice");
         assert!(rt.reachability.people().is_empty());
+    }
+
+    /// `alice`, created here and unlocked, whose key custody holds in memory, and `bob`, created
+    /// here with no sealed copy left and locked, whose key the platform's store keeps: each
+    /// premise read. `platform` is the store under `rt`'s custody.
+    async fn alice_in_memory_and_bob_on_the_platform(rt: &DeviceRuntime, platform: &std::sync::Arc<kotton_secret::MemorySecrets>) {
+        rt.create_user("alice", PASSPHRASE).await.unwrap();
+        assert!(matches!(rt.peoples_keys().read("alice").unwrap().map(|held| held.ends), Some(Ends::Until(_))), "the premise: alice's key is held in memory");
+        rt.create_user("bob", PASSPHRASE).await.unwrap();
+        assert!(rt.custody().lock_identity("bob"));
+        std::fs::remove_file(rt.base_dir().join("users").join("bob").join(kotton_identity::provisioning::VAULT_FILE)).unwrap();
+        kotton_identity::provisioning::store_device_key(rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        assert!(on_the_platform(rt, platform, "bob").is_some(), "the premise: bob's key is on the platform");
+    }
+
+    /// **A removed person has no device key in memory or on the platform**, for a person held
+    /// in memory and for one who never unlocked, whose key the platform's store keeps.
+    #[tokio::test]
+    async fn a_removed_person_has_no_device_key_in_memory_or_on_the_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let platform = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        alice_in_memory_and_bob_on_the_platform(&rt, &platform).await;
+
+        for person in ["alice", "bob"] {
+            crate::users::commands::logout_user(&rt, person).await.unwrap();
+            assert!(rt.peoples_keys().read(person).unwrap().is_none(), "{person}: a key reads");
+            assert!(on_the_platform(&rt, &platform, person).is_none(), "{person}: the platform keeps a key");
+        }
+        assert!(!rt.custody().is_unlocked_for("alice"), "custody holds nothing of alice's");
+    }
+
+    /// The store under a runtime's custody, refusing every delete of a person's device key.
+    #[derive(Default)]
+    struct RefusesTheKeysDelete(kotton_secret::MemorySecrets);
+    impl kotton_sys::SecretsStore for RefusesTheKeysDelete {
+        fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
+            self.0.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
+            self.0.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<()> {
+            if key.contains(":device_key:") {
+                return Err(kotton_sys::secret::SecretsError::Storage("the keychain will not let go".into()));
+            }
+            self.0.delete_secret(key)
+        }
+    }
+
+    /// **A removal the store refuses is answered**: a person whose key the platform's store keeps,
+    /// and will not delete, is removed with an error that says so, after the person's other
+    /// labels were asked to go.
+    #[tokio::test]
+    async fn a_removal_the_store_refuses_is_answered() {
+        use kotton_sys::SecretsStore as _;
+        let temp = tempfile::tempdir().unwrap();
+        let platform = std::sync::Arc::new(RefusesTheKeysDelete::default());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        rt.create_user("bob", PASSPHRASE).await.unwrap();
+        assert!(rt.custody().lock_identity("bob"));
+        std::fs::remove_file(rt.base_dir().join("users").join("bob").join(kotton_identity::provisioning::VAULT_FILE)).unwrap();
+        kotton_identity::provisioning::store_device_key(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        let epoch = kotton_common::crypto::kdf_labels::operational_cek_epoch("bob");
+        platform.0.set_secret(&epoch, "7").unwrap();
+
+        let refused = crate::users::commands::logout_user(&rt, "bob").await.expect_err("the refusal is answered");
+        assert!(format!("{refused:#}").contains("will not let go"), "{refused:#}");
+        assert_eq!(platform.0.get_secret(&epoch).unwrap(), None, "the list ran");
+        assert!(rt.peoples_keys().read("bob").unwrap().is_some(), "the store kept what it refused");
     }
 
     /// **A runtime's store and custody answer nothing for a person's device key.** For a person
@@ -937,9 +1018,12 @@ mod tests {
         assert!(refused.contains("unlock first") && refused.contains("nothing was dialled"), "{refused}");
     }
 
-    /// **A create seals a device key of the person's own.** The first sealed copy holds a
-    /// device key that is none of the person's other roots and not the machine's key, and the
-    /// platform's store holds no device key of theirs.
+    /// **A create seals a device key of the person's own.** The first sealed copy is of a
+    /// version that seals a device key; the public half that reads for the person is not the
+    /// machine's, nor the public half of any of the three roots the copy opens to, each read as
+    /// an Ed25519 seed; after a lock and an unlock under the credential the same public half
+    /// reads, so the key that reads is the sealed one; and the platform's store holds no device
+    /// key of theirs.
     #[tokio::test]
     async fn a_creates_sealed_copy_holds_a_device_key_of_the_persons_own() {
         let temp = tempfile::tempdir().unwrap();
@@ -951,13 +1035,22 @@ mod tests {
         assert!(on_the_platform(&rt, &platform, "bob").is_some(), "the premise: the read past custody finds a key kept there");
         rt.create_user("alice", PASSPHRASE).await.unwrap();
         assert!(on_the_platform(&rt, &platform, "alice").is_none(), "the platform's store holds a device key of hers");
-        let roots = kotton_identity::provisioning::open_vault_under(&rt, "alice", PASSPHRASE).expect("the first sealed copy opens");
-        let device_key = roots.device_key.expect("the sealed copy holds a device key");
-        let public = kotton_device_key::DeviceKey::from_bytes(&device_key).public_bytes();
-        for (name, other) in [("master secret", roots.master_secret), ("identity key", roots.identity_key), ("data key", roots.cek)] {
-            assert_ne!(device_key, other, "the device key is the person's {name}");
-        }
+        let copy: kotton_crypto::AtRestVault = serde_json::from_str(
+            &std::fs::read_to_string(rt.base_dir().join("users").join("alice").join(kotton_identity::provisioning::VAULT_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(copy.seals_a_device_key(), "the first sealed copy is of a version that seals no device key");
+        let public = rt.device_public_key("alice").map(|key| *key.as_bytes()).expect("a device key reads for her");
         assert_ne!(public, rt.machine_key_bytes(), "the device key is the machine's key");
+        let roots = kotton_identity::provisioning::open_vault_under(&rt, "alice", PASSPHRASE).expect("the first sealed copy opens");
+        for (name, seed) in [("master secret", roots.master_secret), ("identity key", roots.identity_key), ("data key", roots.cek)] {
+            let other = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            assert_ne!(public, other, "the device key is the person's {name}");
+        }
+
+        assert!(rt.custody().lock_identity("alice"));
+        rt.unlock_with_pin("alice", PASSPHRASE).await.unwrap();
         assert_eq!(rt.device_public_key("alice").map(|key| *key.as_bytes()), Some(public), "the key that reads is the sealed one");
     }
 

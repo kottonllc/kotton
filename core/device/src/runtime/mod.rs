@@ -169,12 +169,20 @@ pub struct DeviceRuntime {
 
     /// The same object as [`Self::secrets`], typed, so the credential-gated
     /// operations can reach custody's own calls: `take_from_copy`,
-    /// `clear_on_platform`, the device key's three, and `lock`.
+    /// `clear_on_platform` and `lock`. It has no call for a person's device key.
     ///
     /// Two handles to one store rather than two stores: every read still goes
     /// through `secrets`, and this only exposes the custody decisions that a
     /// bare `SecretsStore` cannot express.
     pub(crate) custody: Arc<SealedCustody>,
+
+    /// Custody's calls for a person's device key, the only ones
+    /// ([`kotton_secret::DeviceKeyCalls`]), answered beside `custody` when it was
+    /// built. Not public: reached from this runtime's `ProvisioningHost` impl,
+    /// whose four calls for the key are handed a token only `core/identity`'s
+    /// provisioning makes, and from its source of people's keys
+    /// ([`people::PeoplesKeys`]), and from nowhere else.
+    device_keys: Arc<kotton_secret::DeviceKeyCalls>,
 }
 
 /// The device's operational signing key as `secrets` holds it — read, never
@@ -323,9 +331,10 @@ impl DeviceRuntime {
         // construction rather than at call sites is what makes it impossible to
         // bypass — there is one store, and it is this one.
         let users_dir = base_dir.join("users");
-        let custody = SealedCustody::told_who_is_sealed(secrets, move |owner| {
+        let (custody, device_keys) = SealedCustody::told_who_is_sealed(secrets, move |owner| {
             kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
         });
+        let device_keys = Arc::new(device_keys);
         // Built over the device's store where the runtime opened one: the
         // machine's key and the operator key are then read and written there
         // alone, and never in the store beside it.
@@ -389,6 +398,7 @@ impl DeviceRuntime {
             #[cfg(feature = "test-support")]
             test_hooks: Default::default(),
             custody,
+            device_keys,
         };
 
         Ok(runtime)
@@ -485,7 +495,8 @@ impl DeviceRuntime {
     /// before custody does (a recovery): a dial for another person is refused, and where a
     /// relay carries a dial it presents what a dial for `user_id` presents. It holds the key
     /// for as long as it is held, so the step that builds it drops it before it returns.
-    pub fn dialer_with_key_in_hand(&self, key: Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
+    /// The crate's own: built in the three crates that may name the key, and here alone.
+    pub(crate) fn dialer_with_key_in_hand(&self, key: Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
         self.asking(kotton_peer::dialer::Dialer::for_person_with_key_in_hand(
             key,
             user_id,
@@ -562,7 +573,8 @@ impl DeviceRuntime {
     }
 
     /// The typed custody handle, for the credential-gated operations a bare
-    /// `SecretsStore` cannot express.
+    /// `SecretsStore` cannot express. It answers nothing that answers a person's
+    /// device key: custody's calls for that are not its own.
     pub fn custody(&self) -> &Arc<SealedCustody> {
         &self.custody
     }

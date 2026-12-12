@@ -5,9 +5,9 @@
 //! No type may reach more authority than the crate it lives in names. This check holds that
 //! for the types that carry a key, one [`Row`] each: where the type lives (its home), which
 //! crates may name it, which names, defined in those crates, hand the key out, which crates
-//! keep the key without naming its type (its keepers, with the names each defines), and which
-//! text names where the key is kept. A row has five halves, because each alone is defeated by
-//! another:
+//! keep the key without naming its type (its keepers, with the names each defines), which text
+//! names where the key is kept, and which types a function's answer carries the key in (its
+//! carriers). A row has six halves, because each alone is defeated by another:
 //!
 //! 1. **The dependency edge.** A crate whose manifest does not name the home cannot name the
 //!    type at all. That is absence rather than a rule: the items are not there.
@@ -27,7 +27,8 @@
 //!    other crate has a use for, since the check reads whole words. **Only the names listed
 //!    are read:** a function, method, alias or field in an allowed crate or a keeper that
 //!    hands out the key under another name is not, and such a name joins the row in the
-//!    change that adds it.
+//!    change that adds it. The sixth half reads for one kind of such name, a public function
+//!    that answers a carrier; what it does not read is held by this line.
 //! 5. **Spelled text.** Each text the row lists is read as written, as a substring, in no `.rs`
 //!    file of the trees [`ROOTS`] lists outside the home and the allowed crates, comments
 //!    included, a keeper's among them. It is for what is not a name: the prefix of the label a
@@ -35,6 +36,22 @@
 //!    text is still read because a store beneath it, which is general and names nothing,
 //!    keeps the entry under that label: a crate could spell it to read the key's bytes from
 //!    such a store where it cannot name the function that makes the label.
+//! 6. **Public functions that answer the key.** In each `.rs` file of an allowed crate, every
+//!    `pub fn` and `pub async fn` whose answer names one of the row's carriers as a whole word
+//!    has a name the row guards; in a keeper's, every such function has a name the keeper is
+//!    listed with. A function is read from its `fn` to its first `{` or `;` outside brackets,
+//!    so a signature split over lines is read whole, and its answer is the text after its
+//!    first `->`. A violation names the file, the line of the `fn` and the function: it joins
+//!    the row's guarded names, or answers without the key. A keeper cannot name the home's
+//!    types (the first half), so a keeper's word that spells one is another type, and a
+//!    keeper is read for the carriers that are not the home's. A row with no carriers is not
+//!    read by this half. It reads `pub fn` alone: a function that is `pub(crate)`,
+//!    `pub(super)` or private is the crate's own and is not read; nor is a method of a
+//!    `pub trait`, a public field, an alias, a line that is a comment, or a function that
+//!    answers the key inside a type that is not a carrier, as bytes or as text. A carrier
+//!    defined outside the three, which any crate may build, is read all the same: what the
+//!    half holds is that none of the three answers one to a caller outside them under a name
+//!    the row does not guard.
 //!
 //! A keeper is not allowed: the first half refuses its manifest naming the home, the second
 //! reads its `pub use`, and the fifth reads its files.
@@ -70,6 +87,11 @@ pub struct Row {
     /// the home and the allowed crates, a keeper's included: the prefix of the label the key is
     /// kept under.
     pub spelled: &'static [&'static str],
+    /// The types a function's answer carries the key in: a `pub fn` of an allowed crate whose
+    /// answer names one has a guarded name, and a keeper's has a name it is listed with. A
+    /// keeper is read for the carriers that are not the home's own types. Empty: the sixth
+    /// half reads nothing for the row.
+    pub carriers: &'static [&'static str],
     /// What a violation of this row is told: where the key is reached from instead.
     pub hint: &'static str,
 }
@@ -84,16 +106,21 @@ pub const ROWS: &[Row] = &[
         guarded: &[],
         keepers: &[],
         spelled: &[],
+        carriers: &[],
         hint: "Key material is reached through `UserContext::sealing_keys()`, never as a field. A \
                crate that can name SealingKeys can reach the user's content key.",
     },
     // A person's device key: made, stored and read in `core/identity`, stood and dialed under
     // in `core/peer`, handed from one to the other in `core/device`, and kept by custody in
-    // `core/secret`, which answers it through three calls of its own and names nothing else of
-    // the row. Its label is made in `core/identity` alone, and spelled nowhere else. A dialer
-    // that holds a person's key in hand is built in the three alone, and so is the read that
-    // hands the key's label to a read its caller supplies (`read_device_key_under`, its
-    // `RootRead`), and the cases' own deletion of the key (`forget_device_key`).
+    // `core/secret`, which reads, keeps, adopts and removes it through a handle's four calls,
+    // answers it in a type it opens once, and names nothing else of the row. Its label is made
+    // in `core/identity` alone, and spelled nowhere else. A dialer that holds a person's key in
+    // hand is built in the three alone, and so is the read that hands the key's label to a
+    // read its caller supplies (`read_device_key_under`, its `RootRead`), the key's two
+    // removals (`remove_device_key`, and `remove_device_key_at_rest` for a device with no
+    // runtime) and the cases' own deletion of the key (`forget_device_key`). A public function
+    // of the three that answers the key, as the key's type, a read of it, the roots a sealed
+    // copy opens to or custody's root, has a guarded name.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -112,16 +139,29 @@ pub const ROWS: &[Row] = &[
             "read_device_key_under",
             "RootRead",
             "forget_device_key",
+            "open_device_key_root",
+            "remove_device_key_root",
+            "remove_device_key",
+            "remove_device_key_at_rest",
         ],
         keepers: &[(
             "core/secret",
-            &["read_device_key_root", "keep_device_key_root", "adopt_device_key_root"],
+            &[
+                "read_device_key_root",
+                "keep_device_key_root",
+                "adopt_device_key_root",
+                "open_device_key_root",
+                "remove_device_key_root",
+            ],
         )],
         spelled: &["kotton:device_key"],
-        hint: "A person's device key is made, stored and read through `core/identity` alone, kept \
-               by custody in `core/secret` through its own three calls, and reaches `core/peer` \
-               through `core/device`; a daemon names the person \
-               (`DeviceRuntime::person_stands`), never the key, its label or its source.",
+        carriers: &["DeviceKey", "Held", "OperationalRoots", "DeviceKeyRoot"],
+        hint: "A person's device key is made, stored, read and removed through `core/identity` \
+               alone, kept by custody in `core/secret` through a handle's own calls, and reaches \
+               `core/peer` through `core/device`; a daemon names the person \
+               (`DeviceRuntime::person_stands`, `remove_person_secrets`), never the key, its \
+               label or its source. A public function of the three that answers the key joins \
+               the row's guarded names, or answers without the key.",
     },
 ];
 
@@ -295,6 +335,43 @@ fn hold_row(
         }
     }
 
+    // 6. Public functions that answer the key.
+    if !row.carriers.is_empty() {
+        // The home's own types, which a keeper cannot name.
+        let home_types: Vec<&str> = row
+            .carriers
+            .iter()
+            .copied()
+            .filter(|carrier| {
+                sources.iter().any(|(rel, content)| within(rel, home) && defines_type(content, carrier))
+            })
+            .collect();
+        for (rel, content) in sources {
+            let (names, carriers, whose): (&[&str], Vec<&str>, &str) =
+                if row.allowed.iter().any(|a| within(rel, a)) {
+                    (row.guarded, row.carriers.to_vec(), "the row's guarded names")
+                } else if let Some((_, names)) = row.keepers.iter().find(|(keeper, _)| within(rel, keeper)) {
+                    let carriers = row.carriers.iter().copied().filter(|c| !home_types.contains(c)).collect();
+                    (*names, carriers, "the names its keeper is listed with")
+                } else {
+                    continue;
+                };
+            for (n, name, answer) in public_fns(content) {
+                let Some(carrier) = carriers.iter().find(|carrier| contains_word(&answer, carrier)) else {
+                    continue;
+                };
+                if !names.contains(&name.as_str()) {
+                    violations.push(format!(
+                        "{rel}:{}  pub fn {name} answers {carrier}, which carries {}, and is not among \
+                         {whose}: it joins them in xtask/src/key_reach_check.rs, or answers without the key",
+                        n + 1,
+                        row.key_type
+                    ));
+                }
+            }
+        }
+    }
+
     // 3. The stale entry.
     for a in row.allowed {
         if !crate_dirs.iter().any(|c| c == a) {
@@ -366,6 +443,14 @@ fn hold_row(
                 names.join(", ")
             ));
         }
+        if !row.carriers.is_empty() {
+            let held = outcome.held.last_mut().expect("just pushed");
+            held.push_str(&format!(
+                " A public function of {} or its keeper that answers {} has a name of theirs.",
+                row.allowed.join(", "),
+                row.carriers.join(", ")
+            ));
+        }
     }
     outcome.violations.extend(violations);
 }
@@ -392,6 +477,61 @@ fn pub_uses(content: &str) -> Vec<(usize, String)> {
     }
     found.extend(open);
     found
+}
+
+/// Each `pub fn` and `pub async fn` in `content`, with the index of the line of its `fn`, its
+/// name, and its answer: the text after its first `->`, read from the `fn` to its first `{` or
+/// `;` outside brackets, across lines. A line that is a comment is not read.
+fn public_fns(content: &str) -> Vec<(usize, String, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut found = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        let Some(at) = ["pub fn ", "pub async fn "].iter().find_map(|head| {
+            t.match_indices(head)
+                .find(|(i, _)| !t[..*i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'))
+                .map(|(i, _)| i + head.len())
+        }) else {
+            continue;
+        };
+        // The signature, from the name to its first `{` or `;` outside brackets.
+        let mut signature = String::new();
+        let mut depth = 0i32;
+        'read: for (k, text) in lines[n..].iter().enumerate() {
+            let text = if k == 0 { &t[at..] } else { text.trim() };
+            for c in text.chars() {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    '{' | ';' if depth <= 0 => break 'read,
+                    _ => {}
+                }
+                signature.push(c);
+            }
+            signature.push(' ');
+        }
+        let name: String = signature.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let answer = signature.split_once("->").map(|(_, answer)| answer.to_string()).unwrap_or_default();
+        found.push((n, name, answer));
+    }
+    found
+}
+
+/// Whether `content` defines a type named `name`: a `struct`, `enum`, `type` or `trait`.
+fn defines_type(content: &str, name: &str) -> bool {
+    content.lines().any(|line| {
+        let t = line.trim_start();
+        ["struct ", "enum ", "type ", "trait "].iter().any(|kind| {
+            t.split_once(kind).is_some_and(|(before, after)| {
+                (before.is_empty() || before.trim_end().starts_with("pub"))
+                    && after.starts_with(name)
+                    && !after[name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        })
+    })
 }
 
 /// The `name` of a manifest's `[package]`.
@@ -434,6 +574,7 @@ mod tests {
         guarded: &["make_the_key", "read_the_key"],
         keepers: &[],
         spelled: &["kotton:the_key"],
+        carriers: &["TheKey", "Opened"],
         hint: "the key is reached through core/one",
     };
 
@@ -568,7 +709,7 @@ mod tests {
     #[test]
     fn each_row_is_held_on_its_own() {
         let dir = tree();
-        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], keepers: &[], spelled: &[], hint: "" };
+        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], keepers: &[], spelled: &[], carriers: &[], hint: "" };
         let outcome = check(dir.path(), &[ROW, other]);
         assert_eq!(outcome.held.len(), 1);
         assert_eq!(outcome.violations.len(), 1, "{:?}", outcome.violations);
@@ -610,6 +751,10 @@ mod tests {
             "read_device_key_under",
             "RootRead",
             "forget_device_key",
+            "open_device_key_root",
+            "remove_device_key_root",
+            "remove_device_key",
+            "remove_device_key_at_rest",
         ] {
             let dir = tree();
             put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));
@@ -700,5 +845,94 @@ mod tests {
         let outcome = check(root, ROWS);
         assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
         assert_eq!(outcome.held.len(), ROWS.len());
+    }
+
+    /// The violations of the sixth half alone.
+    fn answering(dir: &tempfile::TempDir, rows: &[Row]) -> Vec<String> {
+        violations(dir, rows).into_iter().filter(|v| v.contains("  pub fn ")).collect()
+    }
+
+    /// **A public function that answers a carrier is a guarded name.** In an allowed crate, a
+    /// `pub fn` that answers the key's type under a name the row does not guard fails, naming
+    /// its file, the line of its `fn` and its name; the same function under a guarded name
+    /// passes, and so do one that is `pub(crate)` and one that answers the public half.
+    #[test]
+    fn a_public_function_that_answers_a_carrier_is_a_guarded_name() {
+        let dir = tree();
+        put(&dir, "core/two/src/lib.rs", "// the key, handed out\n\npub fn hand_out() -> Option<TheKey> { None }\n");
+        let v = answering(&dir, &[ROW]);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("core/two/src/lib.rs:3  pub fn hand_out answers TheKey"), "{v:?}");
+        assert!(v[0].contains("answers without the key"), "{v:?}");
+
+        for (text, why) in [
+            ("pub fn read_the_key() -> Option<TheKey> { None }\n", "under a guarded name"),
+            ("pub(crate) fn hand_out() -> Option<TheKey> { None }\n", "the crate's own"),
+            ("pub fn hand_out() -> PublicHalf { PublicHalf }\n", "the public half"),
+            ("pub fn hand_out(key: &TheKey) -> bool { true }\n", "taking the key and answering none"),
+            ("    // pub fn hand_out() -> TheKey\n", "a comment"),
+        ] {
+            put(&dir, "core/two/src/lib.rs", text);
+            assert!(answering(&dir, &[ROW]).is_empty(), "{why}: {text:?}");
+        }
+
+        put(&dir, "core/two/src/lib.rs", "impl X {\n    pub async fn hand_out(&self) -> Result<Opened, E> { todo!() }\n}\n");
+        let v = answering(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/two/src/lib.rs:2  pub fn hand_out answers Opened")), "an async method: {v:?}");
+    }
+
+    /// **A signature split over lines is read whole**, to its first `{` or `;` outside
+    /// brackets: the carrier on a line after the `fn` fails as the one-line form does.
+    #[test]
+    fn a_signature_split_over_lines_is_read_whole() {
+        let dir = tree();
+        put(
+            &dir,
+            "core/two/src/lib.rs",
+            "pub fn hand_out(\n    seed: &[u8; 32],\n    who: &str,\n) -> Result<\n    Option<TheKey>,\n> {\n    todo!()\n}\n",
+        );
+        let v = answering(&dir, &[ROW]);
+        assert!(v.iter().any(|v| v.starts_with("core/two/src/lib.rs:1  pub fn hand_out answers TheKey")), "{v:?}");
+
+        put(&dir, "core/two/src/lib.rs", "pub fn hand_out() -> Option<TheKey> { None }\n");
+        assert!(answering(&dir, &[ROW]).iter().any(|v| v.starts_with("core/two/src/lib.rs:1  pub fn hand_out")), "the one-line form");
+
+        put(&dir, "core/two/src/lib.rs", "pub fn hand_out() -> u8 { 0 }\nfn other() -> TheKey { todo!() }\n");
+        assert!(answering(&dir, &[ROW]).is_empty(), "read to the body's `{{`, not past it");
+    }
+
+    /// **A row with no carriers is not read for them**: a `pub fn` of an allowed crate that
+    /// answers another row's type passes, as the content key's row does on the tree.
+    #[test]
+    fn a_row_with_no_carriers_is_not_read_for_them() {
+        let dir = tree();
+        put(&dir, "core/two/src/lib.rs", "pub fn hand_out() -> TheKey { todo!() }\n");
+        let bare = Row { carriers: &[], ..ROW };
+        assert!(answering(&dir, &[bare]).is_empty(), "{:?}", answering(&dir, &[bare]));
+        assert!(!answering(&dir, &[ROW]).is_empty(), "the row with its carriers reads it");
+
+        let sealing = ROWS.iter().find(|r| r.key_type == "SealingKeys").copied().unwrap();
+        assert!(sealing.carriers.is_empty(), "the content key's row names no carriers");
+    }
+
+    /// **A keeper's function that answers a carrier is one of its names**: a `pub fn` of the
+    /// keeper that answers a carrier under a name it is not listed with fails, and under one it
+    /// is listed with passes. A keeper's word that spells a type of the home's is another type:
+    /// the keeper cannot name the home's.
+    #[test]
+    fn a_keepers_function_that_answers_a_carrier_is_one_of_its_names() {
+        let dir = tree();
+        put(&dir, "core/four/src/lib.rs", "pub fn hand_out() -> Option<Opened> { None }\n");
+        let v = answering(&dir, &[KEPT]);
+        assert!(v.iter().any(|v| v.starts_with("core/four/src/lib.rs:1  pub fn hand_out answers Opened")), "{v:?}");
+        assert!(v[0].contains("the names its keeper is listed with"), "{v:?}");
+
+        put(&dir, "core/four/src/lib.rs", "pub fn read_the_key() -> Option<Opened> { None }\n");
+        assert!(answering(&dir, &[KEPT]).is_empty(), "a name it is listed with");
+
+        put(&dir, "core/four/src/lib.rs", "pub struct TheKey;\npub fn its_own() -> TheKey { TheKey }\n");
+        assert!(answering(&dir, &[KEPT]).is_empty(), "the keeper's own type of the home's name");
+        put(&dir, "core/two/src/lib.rs", "pub fn its_own() -> TheKey { todo!() }\n");
+        assert!(!answering(&dir, &[KEPT]).is_empty(), "an allowed crate is read for the home's types");
     }
 }
