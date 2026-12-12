@@ -335,9 +335,10 @@ impl SealedCustody {
 
     /// Take `label`'s value from memory, or else from the platform's store, into
     /// `owner`'s entry with the default window where none is open, and remove
-    /// the platform's copy: [`DeviceKeyCalls::adopt_device_key_root`]'s work. The
-    /// one read of the platform for a root whose owner may have a sealed copy,
-    /// and it is that call's alone.
+    /// the platform's copy: [`DeviceKeyCalls::adopt_device_key_root`]'s work. One
+    /// of the two reads of the platform for a root whose owner may have a sealed
+    /// copy; the other is [`DeviceKeyCalls::remove_device_key_root`]'s, which asks
+    /// only whether the platform holds the label before deleting it.
     fn adopt_owned_root(&self, owner: &str, label: &str) -> SecretsResult<bool> {
         self.evict_if_expired(owner, now_secs());
         let in_memory = self
@@ -364,7 +365,7 @@ impl SealedCustody {
             .roots
             .insert(label.to_string(), value);
         // Best-effort: a platform store that never held it is not an error.
-        let had_platform_copy = self.platform.get_secret(label)?.is_some();
+        let had_platform_copy = self.platform.get_secret(label)?.map(Zeroizing::new).is_some();
         if had_platform_copy {
             self.platform.delete_secret(label)?;
         }
@@ -711,7 +712,7 @@ impl DeviceKeyCalls {
     pub fn remove_device_key_root(&self, label: &str) -> SecretsResult<()> {
         let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
         self.custody.drop_owned_root(owner, label);
-        if self.custody.platform.get_secret(label)?.is_some() {
+        if self.custody.platform.get_secret(label)?.map(Zeroizing::new).is_some() {
             self.custody.platform.delete_secret(label)?;
         }
         Ok(())
