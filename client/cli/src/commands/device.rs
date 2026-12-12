@@ -10,7 +10,10 @@
 //! Kotton on a device is **two stores that can disagree**: the base directory
 //! (`kotton_common::paths::base_dir`) and the secrets scoped to it, in the OS
 //! keychain or in a file under it
-//! (`kotton_secret::secrets_for_base_dir`). Nothing owned both, so "start fresh"
+//! (`kotton_secret::secrets_for_base_dir`). The device's own keys are in the
+//! device's store, a file in the directory (`system/device-store`), and go with
+//! it; an install made before that store kept them in the keychain, so the
+//! reset still asks the platform's store to delete them. Nothing owned both, so "start fresh"
 //! meant deleting a directory by hand and hoping the keychain agreed — and
 //! `just nuke`, the only thing that tried, defaulted to the *development* base
 //! dir while `just headless::run` uses the platform one. It exited zero having
@@ -110,6 +113,33 @@ async fn daemon_is_up() -> bool {
     )
 }
 
+/// What a reset says it removed: the directory, with the device's store in it
+/// where there was one (this device's own keys, so nothing of them is left
+/// anywhere else), each identity's directory, and the entries an install made
+/// before the device's store kept outside the directory, which it asked the
+/// platform's store to delete.
+fn what_was_removed(base: &Path, residents: &[Resident], had_a_store: bool) -> Vec<String> {
+    let mut lines = vec![format!("Reset. Removed {}, and with it:", base.display())];
+    if had_a_store {
+        lines.push(format!(
+            "  this device's own keys, in {}; nothing of them is left anywhere else",
+            crate::device_store::WHERE
+        ));
+    }
+    for r in residents {
+        lines.push(format!("  the identity {} and everything kept for it on this device", r.id));
+    }
+    if !had_a_store && residents.is_empty() {
+        lines.push("  device-level state only".into());
+    }
+    lines.push(
+        "It also asked the platform's store to delete what an install made before the device's store kept \
+         there for this device and for each identity above."
+            .into(),
+    );
+    lines
+}
+
 /// `reset`'s one word: the confirmation it refuses to delete without. `reset` is this door's
 /// alone (the shell does not run it), so its word is spelled here, where [`reset`] reads it,
 /// and the argument help for `device` prints it after the shell's grammar.
@@ -151,6 +181,19 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
             }
         }
     }
+    println!();
+    // How this device keeps its own keys, with no key: the reset removes them
+    // with the directory, so the listing says what they are first.
+    // The way on a status gives is this reset, so it is not said here.
+    for line in crate::device_store::how_this_device_keeps_its_keys(&base) {
+        if !line.starts_with("the way on") {
+            println!("  {line}");
+        }
+    }
+    let had_a_store = !matches!(
+        kotton_secret::how_it_is_kept(kotton_secret::DeviceStore::for_base_dir(&base).path()),
+        kotton_secret::HowKept::Absent
+    );
     println!();
 
     // Stated rather than silently omitted. Which nodes hold each identity's
@@ -233,7 +276,36 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
     }
     kotton_identity::provisioning::delete_all_device_secrets(secrets.as_ref());
 
-    println!("Reset. {} is gone, with its secrets.", base.display());
+    for line in what_was_removed(&base, &residents, had_a_store) {
+        println!("{line}");
+    }
     println!("`kotton` starts a new device from nothing.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A reset says what it removed**: the directory; this device's own keys
+    /// with it, where the device's store was there, and that nothing of them is
+    /// left elsewhere; each identity; and what it asked the platform's store to
+    /// delete for an install made before the device's store.
+    #[test]
+    fn a_reset_says_what_it_removed() {
+        let base = Path::new("kotton-dir");
+        let avery = [Resident { id: "avery".into(), authorities: 1 }];
+        let with_store = what_was_removed(base, &avery, true);
+        assert!(with_store[0].contains("Removed kotton-dir"), "{with_store:?}");
+        assert!(
+            with_store.iter().any(|l| l.contains("this device's own keys") && l.contains("nothing of them is left")),
+            "{with_store:?}"
+        );
+        assert!(with_store.iter().any(|l| l.contains("the identity avery")), "{with_store:?}");
+        assert!(with_store.iter().any(|l| l.contains("asked the platform's store")), "{with_store:?}");
+
+        let without = what_was_removed(base, &[], false);
+        assert!(!without.iter().any(|l| l.contains("this device's own keys")), "{without:?}");
+        assert!(without.iter().any(|l| l.contains("device-level state only")), "{without:?}");
+    }
 }

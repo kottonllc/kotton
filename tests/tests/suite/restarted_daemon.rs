@@ -606,3 +606,86 @@ async fn a_rotated_key_is_still_the_key_after_a_restart_and_an_unlock() {
         "the spare key is under the blue pot"
     );
 }
+
+/// **An install started with nobody unlocked holds the machine's key in the
+/// device's store, and no entry of the device's in any other store**, and a
+/// restart reads the same key from there.
+///
+/// A real `kuserd`, over a base directory outside its temporary directory and
+/// with `KOTTON_SECRETS=file`, so the store beside the device's is a file this
+/// test reads too (`system/secrets.json`) rather than the daemon's memory.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_devices_store_alone() {
+    use kotton_common::crypto::kdf_labels;
+    use kotton_sys::secret::SecretsStore as _;
+
+    let root = tempfile::tempdir().expect("a root of this test's own");
+    let base = root.path().join("base");
+    // The daemon's temporary directory and its door's directory, beside the
+    // base: a base under the temporary directory is a throwaway root, whose
+    // other store is in-process.
+    let tmp = root.path().join("tmp");
+    let run = root.path().join("run");
+    for dir in [&tmp, &run] {
+        std::fs::create_dir_all(dir).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ipc_name = uuid::Uuid::new_v4().simple().to_string();
+    let vars = |base: &std::path::Path| {
+        vec![
+            ("KOTTON_BASE_DIR", base.display().to_string()),
+            ("KUSERD_IPC_NAME", ipc_name.clone()),
+            ("KOTTON_SECRETS", "file".to_string()),
+            ("TMPDIR", tmp.display().to_string()),
+            ("XDG_RUNTIME_DIR", run.display().to_string()),
+        ]
+    };
+    let set = vars(&base);
+    let endpoint = {
+        let env = |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).or_else(|| std::env::var(key).ok());
+        kotton_sys::ipc::IpcEndpoint::UnixSocket(kotton_common::paths::kuserd_door_in(&env).expect("kuserd_door_in"))
+    };
+    let start = || {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut cmd = std::process::Command::new(crate::common::kuserd_bin());
+        for (k, v) in &set {
+            cmd.env(k, v);
+        }
+        cmd.env("KOTTON_PEER_LISTEN_PORT", port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn kuserd")
+    };
+
+    let machine = kdf_labels::device_operational_key();
+    let operator = kdf_labels::device_operator_key();
+    let devices = kotton_secret::DeviceStore::for_base_dir(&base);
+    let other = base.join("system").join("secrets.json");
+    let mut kept = None;
+    for start_number in 1..=2 {
+        let mut child = start();
+        crate::common::wait_for_daemon(&endpoint, "kuserd over the device's store").await;
+        let in_store = devices.get_secret(&machine).map_err(|e| e.to_string());
+        let in_other = match std::fs::read(&other) {
+            Ok(_) => {
+                let file = kotton_secret::FileSecrets::at(other.clone()).expect("the other store reads");
+                [&machine, &operator].map(|label| file.get_secret(label).map_err(|e| e.to_string()))
+            }
+            Err(_) => [Ok(None), Ok(None)],
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(&in_store, Ok(Some(_))),
+            "start {start_number}: the device's store holds no machine's key: {in_store:?}"
+        );
+        assert_eq!(in_other, [Ok(None), Ok(None)], "start {start_number}: the other store holds an entry of the device's");
+        match &kept {
+            None => kept = Some(in_store),
+            Some(first) => assert_eq!(&in_store, first, "the restart holds another machine's key"),
+        }
+    }
+}

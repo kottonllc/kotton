@@ -54,3 +54,5 @@ winresource = { workspace = true }
 
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
+# The operator key's door is held over a device's store in a directory of its own.
+tempfile = "3"

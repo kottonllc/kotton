@@ -264,8 +264,20 @@ impl DeviceRuntime {
         // Not `OsSecrets` directly: a runtime rooted under the system temp dir
         // gets an in-process store, so a throwaway root leaves nothing permanent
         // in the machine's keychain. See `secrets_for_base_dir`.
+        //
+        // The device's own entries are the device's store's, opened first, so a
+        // store that is not open stops the start before anything is made.
+        let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::new_with_secrets(base_dir, config, secrets).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, Some(devices)).await
+    }
+
+    /// The device's store under `base_dir`, open, or made where nobody is on
+    /// the device ([`kotton_secret::the_devices_store`]). Absent with people on
+    /// the device, closed, newer and unreadable each stop the start, with
+    /// nothing made and the way on said; none is answered by making a key.
+    fn devices_store(base_dir: &std::path::Path) -> Result<kotton_secret::DeviceStore> {
+        kotton_secret::the_devices_store(base_dir).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// [`Self::new`], handed what a key is to a person (`what_key_is`), which
@@ -277,8 +289,9 @@ impl DeviceRuntime {
         config: RuntimeConfig,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
+        let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::new_with_secrets_asking(base_dir, config, secrets, what_key_is).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), Some(devices)).await
     }
 
     /// The shelves a device has unless told otherwise: directories, through
@@ -293,6 +306,7 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
         what_key_is: Option<Arc<dyn kotton_peer::dialer::WhatKeyIs>>,
+        devices: Option<kotton_secret::DeviceStore>,
     ) -> Result<Self> {
         // Validate config
         config
@@ -308,9 +322,16 @@ impl DeviceRuntime {
         // construction rather than at call sites is what makes it impossible to
         // bypass — there is one store, and it is this one.
         let users_dir = base_dir.join("users");
-        let custody = Arc::new(SealedCustody::told_who_is_sealed(secrets, move |owner| {
+        let custody = SealedCustody::told_who_is_sealed(secrets, move |owner| {
             kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
-        }));
+        });
+        // Built over the device's store where the runtime opened one: the
+        // machine's key and the operator key are then read and written there
+        // alone, and never in the store beside it.
+        let custody = Arc::new(match devices {
+            Some(devices) => custody.with_the_devices_store(devices),
+            None => custody,
+        });
         let secrets: Arc<dyn SecretsStore + Send + Sync> = custody.clone();
 
         // Create event bus
@@ -570,12 +591,15 @@ impl DeviceRuntime {
     }
 
     /// Create a runtime with a custom secrets store (used in integration tests).
+    ///
+    /// Built without the device's store: the machine's key is read from and
+    /// made in `secrets`, as a vault's runtime keeps it.
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, None).await
     }
 
     /// [`Self::new_with_secrets`], handed what a key is to a person, as
@@ -586,7 +610,7 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is)).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None).await
     }
 
     /// Create a runtime whose mounts rest on `shelves` rather than on the host
@@ -597,7 +621,7 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, shelves, None).await
+        Self::build(base_dir, config, secrets, shelves, None, None).await
     }
 
     /// Where this node's mounts rest.
@@ -808,6 +832,66 @@ mod tests {
             rt.try_lock_mount("bob", "local").is_some(),
             "another user's mount must stay independent"
         );
+    }
+
+    /// **The runtime keeps the machine's key in the device's store.** Started
+    /// with nobody on the device, it makes the store and the key in it, and the
+    /// key it holds is the store's: a second runtime over the same directory,
+    /// whose other store is new and empty (a throwaway root's is in-process),
+    /// holds the same key.
+    #[tokio::test]
+    async fn a_runtime_keeps_its_machine_key_in_the_devices_store() {
+        use kotton_common::crypto::kdf_labels;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let first = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await.unwrap();
+        let store = kotton_secret::DeviceStore::for_base_dir(&base);
+        assert_eq!(
+            store.get_secret(&kdf_labels::device_operational_key()).map_err(|e| e.to_string()),
+            Ok(Some(hex::encode(first.machine_key.to_bytes()))),
+            "the machine's key is not the device's store's"
+        );
+        drop(first);
+        let again = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await.unwrap();
+        assert_eq!(again.machine_key_bytes(), store_key_public(&store), "a restart read another key");
+    }
+
+    fn store_key_public(store: &kotton_secret::DeviceStore) -> [u8; 32] {
+        let hex_seed = store
+            .get_secret(&kotton_common::crypto::kdf_labels::device_operational_key())
+            .unwrap()
+            .unwrap();
+        let seed: [u8; 32] = hex::decode(hex_seed).unwrap().try_into().unwrap();
+        ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes()
+    }
+
+    /// **A start that finds people on the device and no device's store does
+    /// not start**, and makes nothing: no store, no lock, no device identity,
+    /// no key. A store that is there and does not open stops it the same way,
+    /// left as it is.
+    #[tokio::test]
+    async fn a_runtime_does_not_start_over_people_with_no_store_or_a_store_that_does_not_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        std::fs::create_dir_all(base.join("users").join("avery")).unwrap();
+        let answer = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await;
+        let said = answer.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("made before the device's store"), "the start answered {said:?}");
+        assert!(said.contains("kotton device reset"), "the way on is not said: {said:?}");
+        assert!(!base.join("system").exists(), "the refused start made system/");
+        assert!(!base.join("device").exists(), "the refused start made the device's identity");
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let store = kotton_secret::DeviceStore::for_base_dir(&base);
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let flat = br#"{"kotton:device_operational_key":"00"}"#;
+        std::fs::write(store.path(), flat).unwrap();
+        let answer = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await;
+        let said = answer.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("does not read"), "the start answered {said:?}");
+        assert_eq!(std::fs::read(store.path()).unwrap(), flat, "the store was written");
+        assert!(!base.join("device").exists(), "the refused start made the device's identity");
     }
 
     #[tokio::test]
