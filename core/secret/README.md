@@ -52,7 +52,8 @@ chosen store exists and cannot be read.
 `DeviceStore` (`src/provider/device_store.rs`) is the store of what is the device's and no
 person's: the machine's key and the operator key, the two names on the device's list
 (`kdf_labels::is_the_devices` in `kotton-common`). A process of the device reaches it by one
-call, `the_devices_store(base_dir)`, which opens it or makes it where nobody is on the device;
+call, `the_devices_store(base_dir)`, which opens it or makes it where the install holds nothing
+a store was made for;
 `kuserd`'s runtime reads the machine's key there through custody, and `kctl` its operator key.
 A vault does not yet: `kvaultd` keeps its key in the store of its state directory.
 
@@ -80,15 +81,21 @@ A vault does not yet: `kvaultd` keeps its key in the store of its state director
   of the parts, whether something reads before the store opens (`ask` is not empty), and on
   Unix whether anyone but the owner may read the file. It derives nothing and opens nothing.
 - **Made once, at a named call.** `the_devices_store(base_dir)` answers a store that opens.
-  Where no file is and nobody is on the device (`anyone_on_the_device`: a person on
-  `system/users.json`, or a directory under `users/`), it makes one. Where no file is and
-  people are, the install was made before the device's store: `MadeBeforeThis`, with nothing
-  moved, nothing made and no earlier store read; the way on is `kotton device reset`. A list of
-  people that does not read is never nobody (`WhoIsHereUnread`). A store that is closed, newer
-  or unreadable is that error. None is ever answered by making a store or a key.
-- **Owner-only on every platform.** `0600` on Unix; on Windows an access list of one entry,
-  for the account the process runs as, protected from what the directory passes down, set on
-  the file before a byte is written and on the lock when it is opened.
+  Where no file is and the install holds nothing a store was made for (`what_this_install_holds`:
+  a person on `system/users.json`, a person's directory under `users/`, or the device's
+  identity, `device/identity.json`), it makes one. A person's directory is a directory or a link
+  to one (`is_a_persons_directory`), the one rule the making and a reset's listing share. Where
+  no file is and the install holds one of these, it was made before the device's store:
+  `MadeBeforeThis`, with nothing moved, nothing made and no earlier store read; the ways on are
+  the Kotton that made the install, which still runs it, or `kotton device reset`, which ends
+  every identity on the device. What does not read is never nothing (`WhoIsHereUnread`, naming
+  the file in the Kotton directory, with the way on). A store that is closed, newer or
+  unreadable is that error. None is ever answered by making a store or a key.
+- **Owner-only on every platform, at creation.** Each write's file is made new beside the
+  store and renamed over it. `0600` on Unix; on Windows an access list of one entry, for the
+  account the process runs as, protected from what the directory passes down, and that account
+  as owner, given as the file is made. The lock is made so too, and on Windows a lock that is
+  there and is not the account's is refused.
 
 ## Custody: `SealedCustody`
 

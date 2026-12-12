@@ -17,7 +17,10 @@ pub mod tpm_binding;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod counting_binding;
 
-pub use device_store::{anyone_on_the_device, how_it_is_kept, the_devices_store, At, DeviceStore, DeviceStoreError, HowKept};
+pub use device_store::{
+    how_it_is_kept, is_a_persons_directory, the_devices_store, what_this_install_holds, At, DeviceStore, DeviceStoreError,
+    Held, HowKept, AN_EARLIER_INSTALLS_WAYS_ON, UNREAD_WAYS_ON,
+};
 pub use file::FileSecrets;
 pub use os::OsSecrets;
 pub use sealed_custody::{ReadsFrom, SealedCustody};

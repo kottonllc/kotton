@@ -1815,9 +1815,9 @@ fn grant_envelope_is_not_authentication(root: &Path, violations: &mut Vec<String
 /// The rule above catches one way of substituting something for proof of key
 /// possession. It cannot see the simpler failure: a verb served *before* the
 /// auth gate, which skips authentication altogether. That gap is not
-/// hypothetical — a bearer-token design for `GetDeviceOperationalKey` was
-/// drafted, would have passed this check, and was caught by reading Article II
-/// rather than by running the gate (2026-08-17).
+/// hypothetical — a bearer-token design for a device verb was drafted, would
+/// have passed this check, and was caught by reading Article II rather than by
+/// running the gate (2026-08-17).
 ///
 /// So the unauthenticated section is pinned by name. Adding a verb there is a
 /// constitutional change and must be argued as one; adding a verb anywhere

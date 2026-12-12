@@ -272,10 +272,11 @@ impl DeviceRuntime {
         Self::build(base_dir, config, secrets, Self::local_shelves(), None, Some(devices)).await
     }
 
-    /// The device's store under `base_dir`, open, or made where nobody is on
-    /// the device ([`kotton_secret::the_devices_store`]). Absent with people on
-    /// the device, closed, newer and unreadable each stop the start, with
-    /// nothing made and the way on said; none is answered by making a key.
+    /// The device's store under `base_dir`, open, or made where the install
+    /// holds nothing a store was made for ([`kotton_secret::the_devices_store`]).
+    /// Absent where it holds something, closed, newer and unreadable each stop
+    /// the start, with nothing made and the way on said; none is answered by
+    /// making a key.
     fn devices_store(base_dir: &std::path::Path) -> Result<kotton_secret::DeviceStore> {
         kotton_secret::the_devices_store(base_dir).map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -835,7 +836,7 @@ mod tests {
     }
 
     /// **The runtime keeps the machine's key in the device's store.** Started
-    /// with nobody on the device, it makes the store and the key in it, and the
+    /// where the install holds nothing, it makes the store and the key in it, and the
     /// key it holds is the store's: a second runtime over the same directory,
     /// whose other store is new and empty (a throwaway root's is in-process),
     /// holds the same key.
@@ -865,12 +866,13 @@ mod tests {
         ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes()
     }
 
-    /// **A start that finds people on the device and no device's store does
-    /// not start**, and makes nothing: no store, no lock, no device identity,
-    /// no key. A store that is there and does not open stops it the same way,
-    /// left as it is.
+    /// **A start that finds what a store was made for and no device's store
+    /// does not start**, and makes nothing: no store, no lock, no device
+    /// identity, no key. That is people on the device, or the device's identity
+    /// a runtime wrote once its store had opened. A store that is there and does
+    /// not open stops it the same way, left as it is.
     #[tokio::test]
-    async fn a_runtime_does_not_start_over_people_with_no_store_or_a_store_that_does_not_open() {
+    async fn a_runtime_does_not_start_where_a_store_was_made_for_and_none_opens() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("base");
         std::fs::create_dir_all(base.join("users").join("avery")).unwrap();
@@ -880,6 +882,17 @@ mod tests {
         assert!(said.contains("kotton device reset"), "the way on is not said: {said:?}");
         assert!(!base.join("system").exists(), "the refused start made system/");
         assert!(!base.join("device").exists(), "the refused start made the device's identity");
+
+        // The device's identity, written by a start whose store then went.
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        drop(DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await.unwrap());
+        let store = kotton_secret::DeviceStore::for_base_dir(&base);
+        std::fs::remove_file(store.path()).unwrap();
+        let answer = DeviceRuntime::new(base.clone(), RuntimeConfig::default()).await;
+        let said = answer.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(said.contains("the device's identity"), "the start answered {said:?}");
+        assert!(!store.path().exists(), "the refused start made a store");
 
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("base");
