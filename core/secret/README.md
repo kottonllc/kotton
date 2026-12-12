@@ -61,9 +61,11 @@ still opens the store `secrets_for_base_dir` chooses.
   body sealed with XChaCha20-Poly1305 under a key HKDF-SHA256 makes from every part, in order,
   with every byte before the nonce as associated data. Nothing of the machine goes into the
   key. The module doc states the format whole.
-- **Parts.** A `file` part's data is the 32 bytes the key is made from, so the file alone opens
-  the store; it is the only kind this build opens and makes. `tpm`, `passphrase`, `release`
-  and any kind never named close the store, said by name.
+- **Parts.** A part's kind is 1 to 32 lowercase ASCII letters (`a` to `z`); a kind outside
+  that rule makes the store unreadable, not closed. A `file` part's data is exactly the 32
+  bytes the key is made from, so the file alone opens the store, and data of any other length
+  makes it unreadable; it is the only kind this build opens and makes. `tpm`, `passphrase`,
+  `release` and any other kind within the rule close the store, said by name.
 - **Five answers.** `open()` is open, or absent (nothing is made, not the directory and not
   the lock), closed (with the kinds), newer (with the number) or unreadable (where and what
   kind of break, never what is there). None is answered by making a key: `make()` is its own

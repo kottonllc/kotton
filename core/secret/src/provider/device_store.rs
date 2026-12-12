@@ -31,10 +31,12 @@
 //! - `format`: the number `1`. A number above it is *newer*, said with the
 //!   number found; any other number, or none, is refused saying what was found
 //!   and that this build reads format 1. The file is left as it is.
-//! - `parts`: a list of at least one `{kind, id, data}`. `kind` is a short
-//!   lowercase word; `id` is 16 bytes from the system's randomness as lowercase
-//!   hex, unique in the list, and never leaves the device; `data` is base64url
-//!   without padding and may be empty.
+//! - `parts`: a list of at least one `{kind, id, data}`. `kind` is 1 to 32
+//!   lowercase ASCII letters (`a` to `z`), and a kind outside that rule is
+//!   *unreadable*, not *closed*; `id` is 16 bytes from the system's randomness
+//!   as lowercase hex, unique in the list, and never leaves the device; `data`
+//!   is base64url without padding and may be empty, except that a `file`
+//!   part's is exactly 32 bytes, and any other length is *unreadable*.
 //! - `ask`: base64url without padding, at most 65 536 bytes decoded. Always
 //!   present, and written empty: no call of this build fills it, a non-empty one
 //!   is carried byte for byte, and nothing is taken from it.
@@ -59,8 +61,8 @@
 //!
 //! **The body**, opened, is four bytes of length, unsigned, big-endian, then
 //! that many bytes of one JSON object of name to string value. Bytes after it
-//! are ignored by a reader of format 1 and written by nobody yet. No entry is
-//! in the clear.
+//! are ignored by a reader of format 1 and written by nobody yet; a write does
+//! not carry them. No entry is in the clear.
 //!
 //! # The store
 //!
@@ -173,7 +175,9 @@ pub enum DeviceStoreError {
     NotTheDevices,
     /// The making found a file at the path, and left it as it was.
     AlreadyThere { path: PathBuf },
-    /// A write could not be made; nothing was renamed over the store.
+    /// A write could not be made: it failed before the rename, and the store is
+    /// as it was, or after it, where the directory could not be synced, and
+    /// the store may hold the write.
     Write { path: PathBuf, what: String },
 }
 
@@ -317,7 +321,8 @@ fn json_break(e: &serde_json::Error) -> String {
     format!("{:?} error at line {}, column {}", e.classify(), e.line(), e.column())
 }
 
-/// Whether `kind` is a short lowercase word.
+/// Whether `kind` is 1 to 32 lowercase ASCII letters: format 1's rule for a
+/// kind.
 fn is_a_kind(kind: &str) -> bool {
     !kind.is_empty() && kind.len() <= KIND_MAX && kind.bytes().all(|b| b.is_ascii_lowercase())
 }
@@ -385,7 +390,7 @@ fn read_front(bytes: &[u8]) -> Result<Front, NotRead> {
     let mut ids = BTreeSet::new();
     for (i, part) in raw.parts.into_iter().enumerate() {
         if !is_a_kind(&part.kind) {
-            return Err(unreadable(At::Header, format!("part {i}'s kind is not a short lowercase word")));
+            return Err(unreadable(At::Header, format!("part {i}'s kind is not 1 to 32 lowercase ASCII letters")));
         }
         let id_is_hex = part.id.len() == 2 * ID_LEN && part.id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let id: [u8; ID_LEN] = match id_is_hex.then(|| hex::decode(&part.id)) {
@@ -400,6 +405,9 @@ fn read_front(bytes: &[u8]) -> Result<Front, NotRead> {
                 .decode(part.data.as_bytes())
                 .map_err(|_| unreadable(At::Header, format!("part {i}'s data is not base64url without padding")))?,
         );
+        if part.kind == FILE_KIND && data.len() != SECRET_LEN {
+            return Err(unreadable(At::Header, format!("part {i} is a file part whose data is not 32 bytes")));
+        }
         parts.push(Part { kind: part.kind, id, data });
     }
     let ask = URL_SAFE_NO_PAD
@@ -536,10 +544,6 @@ impl DeviceStore {
         if !closed.is_empty() {
             return Err(DeviceStoreError::Closed { path: self.path.clone(), kinds: closed });
         }
-        if let Some(i) = front.parts.iter().position(|part| part.data.len() != SECRET_LEN) {
-            let what = format!("part {i} is a file part whose data is not 32 bytes");
-            return Err(self.not_read(unreadable(At::Header, what)));
-        }
         let key = store_key(&front.parts);
         let nonce = &bytes[front.before_nonce..front.before_nonce + NONCE_LEN];
         let sealed = &bytes[front.before_nonce + NONCE_LEN..];
@@ -570,7 +574,7 @@ impl DeviceStore {
         self.make_with(&mut system_randomness)
     }
 
-    pub(crate) fn make_with(&self, randomness: &mut dyn FnMut(&mut [u8])) -> Result<(), DeviceStoreError> {
+    fn make_with(&self, randomness: &mut dyn FnMut(&mut [u8])) -> Result<(), DeviceStoreError> {
         let there = || std::fs::symlink_metadata(&self.path).is_ok();
         if there() {
             return Err(DeviceStoreError::AlreadyThere { path: self.path.clone() });
@@ -613,7 +617,7 @@ impl DeviceStore {
     /// Apply `change` to the store as the file holds it now, under the lock,
     /// and write the result: every entry it found is carried, the front is
     /// written back byte for byte, and the nonce is new.
-    pub(crate) fn update_with(
+    fn update_with(
         &self,
         randomness: &mut dyn FnMut(&mut [u8]),
         change: impl FnOnce(&mut BTreeMap<String, String>),
@@ -1486,6 +1490,18 @@ mod tests {
                 others_may_read: if cfg!(unix) { Some(true) } else { None },
             }
         );
+
+        // A `file` part whose data is not 32 bytes: the header does not read,
+        // and the keyless read says so as the open does.
+        let mut short = front(&header(&[TestPart { kind: FILE_KIND, id: [5; ID_LEN], data: vec![1; 31] }], b""));
+        short.extend([0u8; 40]);
+        write(store.path(), &short);
+        assert!(
+            matches!(how_it_is_kept(store.path()), HowKept::Unreadable { at: At::Header, .. }),
+            "a file part of 31 bytes answered {:?}",
+            how_it_is_kept(store.path())
+        );
+        assert_eq!(unreadable_at(&not_open(&store, "a file part of 31 bytes")), Some(At::Header));
 
         write(store.path(), br#"{"kotton:device_operational_key":"hex"}"#);
         assert!(matches!(how_it_is_kept(store.path()), HowKept::Unreadable { at: At::TextLine, .. }));
