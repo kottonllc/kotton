@@ -1057,9 +1057,8 @@ pub(crate) fn server_test(archive: &Path, server: &Server, relay: Option<&Path>)
     let archive = archive
         .canonicalize()
         .map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    // Beside the archive, not under the system temp directory: a base directory there
-    // is a throwaway root to the vault, which then keeps its secrets in memory, and the
-    // host's KOTTON_SECRETS=file path would go untested.
+    // Beside the archive, as a host's state directory is: not under the system temp
+    // directory, so the test runs the vault where a host does.
     let beside = archive.parent().ok_or("the archive has no directory")?;
     let scratch = beside.join(format!(".ksrv-{}-{}", server.name, std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
@@ -2356,10 +2355,10 @@ fn start_vault(root: &Path, scratch: &Path, relay_port: u16, uid: Option<u32>) -
             std::thread::sleep(Duration::from_millis(100));
         };
         println!("release-server-test: kvaultd's first log line: {first}");
-        // The first line is the secrets store it chose: the installed env file's
-        // KOTTON_SECRETS=file, not a keychain the host does not have.
-        if !first.contains("KOTTON_SECRETS=file") {
-            return Err(format!("kvaultd's first line is not the file secrets store vault.env names: {first}"));
+        // The first line is where it keeps what it keeps: its key in the device's
+        // store, on every host, with no setting to choose another.
+        if !first.contains("the vault's own key in the device's store (system/device-store)") {
+            return Err(format!("kvaultd's first line does not say its key is in the device's store: {first}"));
         }
         // And it came up: its door, its listener and its reservation at the relay.
         loop {
@@ -2728,14 +2727,16 @@ mod tests {
 
     /// **The units carry what the compose file carried.** Every variable the compose
     /// file's `environment:` blocks set for a service, and every one the vault's image
-    /// set (`infra/Dockerfile`: `KOTTON_SECRETS`, `KVAULTD_IPC_NAME`, `XDG_RUNTIME_DIR`),
-    /// is in that service's env file, with the compose file's default where it had one.
+    /// set that a vault still reads (`infra/Dockerfile`: `KVAULTD_IPC_NAME`,
+    /// `XDG_RUNTIME_DIR`), is in that service's env file, with the compose file's default
+    /// where it had one. `KOTTON_SECRETS`, which the image also set, a vault no longer
+    /// reads, and its env file does not set it.
     #[test]
     fn the_env_files_carry_the_compose_files_environment() {
         let compose = read("infra/vault/docker-compose.yml");
         for (server, service, from_image) in [
             (RELAY, "relay", &[][..]),
-            (VAULT, "vault", &["KOTTON_SECRETS", "KVAULTD_IPC_NAME", "XDG_RUNTIME_DIR"][..]),
+            (VAULT, "vault", &["KVAULTD_IPC_NAME", "XDG_RUNTIME_DIR"][..]),
         ] {
             let pairs = env_pairs(&read(server.env_src)).unwrap();
             let has = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
@@ -2777,6 +2778,7 @@ mod tests {
             for key in from_image {
                 assert!(has(key).is_some(), "{}: {key}, which the image set, is not here", server.env_src);
             }
+            assert!(has("KOTTON_SECRETS").is_none(), "{}: sets KOTTON_SECRETS, which a vault does not read", server.env_src);
         }
     }
 

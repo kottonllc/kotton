@@ -56,24 +56,32 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// A vault at the base directory the environment names, with the OS
-    /// keychain, on the shelves the environment names (`KVAULTD_SHELF`).
+    /// A vault at the base directory the environment names, on the shelves
+    /// the environment names (`KVAULTD_SHELF`): its own key in the device's
+    /// store of that directory, its other entries in `system/secrets.json`
+    /// beside it, on every host (`instance`). `KOTTON_SECRETS` is not read; a
+    /// value other than `file` is refused by name.
     pub async fn new(endpoint: IpcEndpoint) -> io::Result<Self> {
+        instance::refuse_unless_the_environments_secrets_is_file(instance::Act::Start)?;
         let base = kotton_common::base_dir().map_err(|e| io::Error::other(e.to_string()))?;
-        // The state directory checked before the provider opens anything in it:
-        // under `KOTTON_SECRETS=file` the open reads `system/secrets.json`, and
-        // its error would otherwise be what a refused directory prints.
+        // The state directory checked before anything in it is opened: the
+        // open of its other entries reads `system/secrets.json`, and its error
+        // would otherwise be what a refused directory prints.
         instance::check_state_dir(&base)?;
-        // Keychain entries scoped to this install's base dir, an in-process store
-        // under a temp root — the runtime's own rule for where secrets live.
-        let provider = kotton_secret::SecretsProvider::for_base_dir(&base);
-        let secrets: Arc<dyn SecretsStore + Send + Sync> = provider.open(&base).map_err(io::Error::other)?;
+        tracing::info!(
+            base_dir = %base.display(),
+            "secrets: the vault's own key in the device's store (system/device-store), its other entries in \
+             system/secrets.json, on every host"
+        );
+        let secrets = instance::other_entries(&base)?;
         let shelves = shelf::from_env()?;
-        Self::open(base, endpoint, secrets, shelves, Some(provider)).await
+        Self::open(base, endpoint, secrets, shelves).await
     }
 
-    /// A vault at an explicit `base`, with an injected secrets store, on the
-    /// local disk — what a test constructs, one per temporary directory.
+    /// A vault at an explicit `base`, with an injected store for its other
+    /// entries, on the local disk — what a test constructs, one per temporary
+    /// directory. Its own key is read from the device's store of `base`, as
+    /// [`Self::new`] reads it.
     pub async fn new_with_base_and_secrets(
         base: PathBuf,
         endpoint: IpcEndpoint,
@@ -92,18 +100,16 @@ impl Vault {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> io::Result<Self> {
-        Self::open(base, endpoint, secrets, shelves, None).await
+        Self::open(base, endpoint, secrets, shelves).await
     }
 
-    /// The vault, its store opened by `provider` when this process chose it
-    /// ([`Self::new`]) — compared with the provider `kvaultd create` recorded —
-    /// or handed in by a caller that holds it (`None`).
+    /// The vault: its own key read from the device's store of `base`, which
+    /// is opened and never made, and `secrets` for every other entry.
     async fn open(
         base: PathBuf,
         endpoint: IpcEndpoint,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
-        provider: Option<kotton_secret::SecretsProvider>,
     ) -> io::Result<Self> {
         // No vault exists unowned (RFC-0084 V19): before anything is opened,
         // bound or made, the state must be this process's alone and name an
@@ -117,24 +123,10 @@ impl Vault {
         instance::check_state_dir(&base)?;
         let held = instance::StateLock::take(&base)?;
         instance::refuse_unless_operated(&base).await?;
-        // Started under the provider it was created under, named when not.
-        if let Some(provider) = provider {
-            instance::refuse_unless_started_as_created(&base, provider)?;
-        }
-        // And its own key is where the provider keeps it: the runtime below
-        // would make one where it is not, which a device may and a vault may
-        // not (`instance::refuse_unless_keyed`).
-        instance::refuse_unless_keyed(&base, secrets.as_ref())?;
-        // A vault operated before the record existed has none, and `create`
-        // refuses operated state, so it would never get one: the start that
-        // found the key under its own provider has proved that provider, and
-        // writes it, under the lock. Every later start compares.
-        if let Some(provider) = provider {
-            if instance::recorded_provider(&base)?.is_none() {
-                instance::record_provider(&base, provider)?;
-                tracing::info!(provider = provider.name(), "recorded which secrets provider holds this vault's key");
-            }
-        }
+        // The device's store, opened and never made, and the vault's own key
+        // in it: the runtime below would make a key where there is none, which
+        // a device may and a vault may not (`instance::refuse_unless_keyed`).
+        instance::refuse_unless_keyed(&base, &instance::the_vaults_store(&base)?)?;
         let db = kotton_device::db::open_machine_db(instance::machine_db(&base))
             .await
             .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
@@ -168,7 +160,7 @@ impl Vault {
             principal: None,
             ..RuntimeConfig::default()
         };
-        let runtime = DeviceRuntime::new_with_secrets_and_shelves(base.clone(), config, secrets, shelves)
+        let runtime = DeviceRuntime::new_for_a_vault(base.clone(), config, secrets, shelves)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 

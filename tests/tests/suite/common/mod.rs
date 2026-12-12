@@ -58,12 +58,12 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Create a vault at `base` for an operator key the suite mints, as `kvaultd
-/// create` does before any vault serves (RFC-0084 V18), with `secrets` as the
-/// provider its own key is kept in — the one the test then serves it with. A
-/// vault does not start without an operator (V19), so every in-process vault in
-/// the suite is created first. Returns the operator's key; a test's own
+/// create` does before any vault serves (RFC-0084 V18): its own key is made in
+/// the device's store of `base`, which every start reads. A vault does not
+/// start without an operator (V19), so every in-process vault in the suite is
+/// created first. Returns the operator's key; a test's own
 /// operators are enrolled beside it at the door.
-pub async fn create_vault(base: &std::path::Path, secrets: &(dyn SecretsStore + Send + Sync)) -> ed25519_dalek::SigningKey {
+pub async fn create_vault(base: &std::path::Path) -> ed25519_dalek::SigningKey {
     // The suite's own temporary directory, closed as an installer leaves a
     // state directory: `tempfile` makes it by the umask, `0755` under `022`,
     // and `create` and every start use an existing state directory only when
@@ -75,7 +75,7 @@ pub async fn create_vault(base: &std::path::Path, secrets: &(dyn SecretsStore + 
         std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).expect("the suite's vault base is its own");
     }
     let operator = ed25519_dalek::SigningKey::from_bytes(&rand::random());
-    kvaultd::instance::create(base, secrets, &hex::encode(operator.verifying_key().to_bytes()), String::new())
+    kvaultd::instance::create(base, &hex::encode(operator.verifying_key().to_bytes()), String::new())
         .await
         .expect("the vault is created for the suite's operator");
     operator

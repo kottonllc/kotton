@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A secrets store that is a file — for a machine with no keychain.
+//! A secrets store that is a file — for a machine with no keychain, and for
+//! a vault's entries that are not the device's.
 //!
-//! A rented vault, a gateway on a host, a node in a container: none of them has
-//! a keychain, a Secret Service, or a kernel keyring a sandbox lets them reach.
-//! What they keep here is the node's own operational key and the mount-domain
-//! pins — the node's identity, not a person's data — and the honest place for
-//! that on a server is a `0600` file beside the rest of the install, the same
-//! way a host key is kept. It is chosen explicitly (`KOTTON_SECRETS=file`),
-//! never by falling back: a device that has a keychain and lands here by
-//! accident has lost a protection, and that must be a decision someone made.
+//! A gateway on a host or a node in a container has no keychain, Secret
+//! Service, or kernel keyring a sandbox lets it reach, and keeps here what is
+//! not the device's: the device's own keys are in the device's store
+//! (`device_store.rs`) on every install. A node chooses this file explicitly
+//! (`KOTTON_SECRETS=file`), never by falling back: a device that has a keychain
+//! and lands here by accident has lost a protection, and that must be a
+//! decision someone made. A vault reads no setting: `kvaultd` keeps its
+//! mount-domain pins, which name its tenants and are no key, in this file on
+//! every host, and its own key in the device's store.
 
 use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
 use std::collections::BTreeMap;
@@ -18,8 +20,8 @@ use std::path::{Path, PathBuf};
 ///
 /// **The file is the store; this holds only its path.** Under
 /// `KOTTON_SECRETS=file` one `system/secrets.json` is opened by `kuserd` for
-/// its lifetime, by `kctl` to mint the operator key, by `device reset`, and by
-/// `kdeviced` per child request
+/// its lifetime and by `device reset`, and on every host a vault's is opened
+/// by `kvaultd` for its lifetime
 /// (`TASK-several-processes-each-hold-a-whole-map-of-one-secrets-file-and-the-last-write-drops-the-others-keys`).
 /// A store that kept the map it read at open and renamed the whole of it over
 /// the file on every write dropped whatever any other process had written in
@@ -28,9 +30,9 @@ use std::path::{Path, PathBuf};
 /// [`Self::lock_path`], re-read, changed, written beside and renamed over.
 ///
 /// Reads take no lock. Every write lands by a rename, so a read sees one whole
-/// file, before or after any write; and a reader — `kdeviced`, which only
-/// reads — never needs to create or open the lock file, so the lock asks
-/// nothing of it that reading the file did not.
+/// file, before or after any write; and a reader never needs to create or
+/// open the lock file, so the lock asks nothing of it that reading the file
+/// did not.
 ///
 /// The lock is advisory (`flock(2)` through `std::fs::File::lock`, as
 /// `kvaultd`'s `StateLock` takes it). It serialises the writers this crate

@@ -22,10 +22,10 @@ in this order:
 2. **`SecretsProvider::File`** when the environment sets `KOTTON_SECRETS=file`.
 3. **`SecretsProvider::Keychain`** otherwise.
 
-A caller that must know the answer before it opens anything asks `for_base_dir` and keeps the
-result: `outlives_the_process()` is false only for `Memory`, and `name()` is the word written
-for it (`memory`, `file`, `keychain`). `open` returns an error, never an empty store, when the
-chosen store exists and cannot be read.
+A caller that must know the answer before it opens anything asks `for_base_dir`: `device reset`
+does, to say what it removed. `open` returns an error, never an empty store, when the chosen
+store exists and cannot be read. `kvaultd` does not take this rule: it opens `FileSecrets` for
+its other entries on every host.
 
 ## The three stores
 
@@ -33,8 +33,9 @@ chosen store exists and cannot be read.
   compiled into every build, because it is what a throwaway root gets outside tests too;
   tests also inject it directly.
 - **`FileSecrets`** (`src/provider/file.rs`): one `0600` file, `system/secrets.json` under
-  the base directory, for a machine with no keychain (a rented vault, a gateway, a node in a
-  container). It is chosen by the environment variable, never as a fallback. The file is the
+  the base directory, for a machine with no keychain (a gateway, a node in a container). It is
+  chosen by the environment variable, never as a fallback, except by `kvaultd`, which keeps
+  every entry that is not the device's here on every host and reads no variable. The file is the
   store and the value holds only its path, so several processes may hold it at once: a read
   reads the file and takes no lock; a write takes an exclusive advisory lock on
   `secrets.json.lock` beside it, re-reads, applies one change, writes beside and renames over.
@@ -55,7 +56,8 @@ person's: the machine's key and the operator key, the two names on the device's 
 call, `the_devices_store(base_dir)`, which opens it or makes it where the install holds nothing
 a store was made for;
 `kuserd`'s runtime reads the machine's key there through custody, and `kctl` its operator key.
-A vault does not yet: `kvaultd` keeps its key in the store of its state directory.
+A vault's runtime reads its key there too, the device's store of its state directory: `kvaultd
+create` makes the store, and a start only opens it.
 
 - **One file of Kotton's**, `system/device-store` under the base directory, beside an empty
   lock, `system/device-store.lock`. It is format 1: the text `kotton-device-store` and a
@@ -172,4 +174,4 @@ device's store through `the_devices_store`, so the rules above are the only ones
 | `kctl` | The operator key, in the device's store, through one door that takes `kdeviced`'s challenge and answers the key's public half and a signature over the login message; minted only when the store holds none (`client/cli/src/kctl.rs`). `kctl daemon status` reads how the store is kept with no key, before it reaches `kdeviced`. |
 | `kotton device reset` | Removes the base directory, the device's store with it, then asks the store `secrets_for_base_dir` chooses to delete the user and device entries an install made before the device's store kept there (`client/cli/src/commands/device.rs`). |
 | `kdeviced` | None: it opens no store and hands no key to a supervised child. |
-| `kvaultd` | Its own operational key and the mount-domain pins, in the store of its state directory (`core/kvaultd/src/lib.rs`), which it hands to the `DeviceRuntime` it builds, so it too is read through `SealedCustody`; `kvaultd create` refuses a state directory whose store would not outlive the process (`core/kvaultd/src/main.rs`). |
+| `kvaultd` | Its own operational key in the device's store of its state directory, on every host, and the mount-domain pins, which name its tenants, in that directory's `system/secrets.json` (`FileSecrets`), on every host; both are handed to the `DeviceRuntime` it builds, so both are read through `SealedCustody`, the key from the device's store alone (`core/kvaultd/src/instance.rs`, `core/kvaultd/src/lib.rs`). `kvaultd create` makes the device's store where the state holds nothing a store was made for; a start only opens it, and a vault whose store is not open does not start. `KOTTON_SECRETS` is not read, and a value other than `file` is refused by name. |
