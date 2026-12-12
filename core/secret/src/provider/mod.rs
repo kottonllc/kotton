@@ -80,9 +80,8 @@ pub fn secrets_for_base_dir(
 
 /// Which store [`secrets_for_base_dir`] gives a runtime rooted at a base
 /// directory — decided once, by [`Self::for_base_dir`], so a caller that must
-/// know (a service's `create`, which keeps a key the start must find) asks the
-/// same rule the store is opened by and records the answer rather than
-/// deriving it again later from a path's spelling.
+/// know which it is (`device reset`, saying what it removed) asks the same
+/// rule the store is opened by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretsProvider {
     /// An in-process store: a throwaway root. Nothing outlives the process.
@@ -105,20 +104,6 @@ impl SecretsProvider {
         }
     }
 
-    /// Whether what this provider keeps outlives the process.
-    pub fn outlives_the_process(self) -> bool {
-        self != Self::Memory
-    }
-
-    /// Its name, as a record of it is written and read.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Memory => "memory",
-            Self::File => "file",
-            Self::Keychain => "keychain",
-        }
-    }
-
     /// The store, for `base_dir`. An error when the store is there and cannot
     /// be read — a `file` store's `secrets.json` that does not parse — rather
     /// than an empty store a caller would mint a key into (see `FileSecrets::at`).
@@ -134,8 +119,8 @@ impl SecretsProvider {
                 );
                 std::sync::Arc::new(MemorySecrets::new())
             }
-            // A machine with no keychain — a rented vault, a gateway host, a node in a
-            // container — says so explicitly. Never a fallback: see `file.rs`.
+            // A machine with no keychain — a gateway host, a node in a container —
+            // says so explicitly. Never a fallback: see `file.rs`.
             Self::File => {
                 tracing::info!(
                     base_dir = %base_dir.display(),

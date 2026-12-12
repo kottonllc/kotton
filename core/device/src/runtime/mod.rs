@@ -617,19 +617,19 @@ impl DeviceRuntime {
         Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None).await
     }
 
-    /// A vault's runtime: custody built over `devices`, the device's store of
-    /// the vault's state directory, which the vault opened and found its key
-    /// in, so the machine's key is read there alone; `secrets` holds every
-    /// other entry; and the mounts rest on `shelves`, the host filesystem or
-    /// the landlord's bucket. It makes no store: a vault's is made by
-    /// `kvaultd create`.
+    /// A vault's runtime: custody built over the device's store of
+    /// `base_dir`, the vault's state directory, which the vault has opened and
+    /// found its key in, so the machine's key is read there alone; `secrets`
+    /// holds every other entry; and the mounts rest on `shelves`, the host
+    /// filesystem or the landlord's bucket. It makes no store: a vault's is
+    /// made by `kvaultd create`.
     pub async fn new_for_a_vault(
         base_dir: PathBuf,
         config: RuntimeConfig,
-        devices: kotton_secret::DeviceStore,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
+        let devices = kotton_secret::DeviceStore::for_base_dir(&base_dir);
         Self::build(base_dir, config, secrets, shelves, None, Some(devices)).await
     }
 

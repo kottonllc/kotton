@@ -49,8 +49,8 @@ use std::io;
 /// and not in it, in a file born `0600` and replaced whole. The db holds which
 /// relays the vault stands at — no secret — and is made with the process's
 /// umask like every other table in it; *mine* is the key that admits a machine
-/// as one of the operator's own, and it is kept as the vault's other entries
-/// are (`system/secrets.json`, `0600` under `KOTTON_BASE_DIR`), so on the
+/// as one of the operator's own, and it is kept in its own `0600` file, as
+/// the other entries are in `system/secrets.json`, so on the
 /// compose path, where the state directory is a volume and not a `0700`
 /// `StateDirectory=`, the file's own mode is what keeps it the vault's.
 const KEYS_FILE: &str = "relay-admission.json";

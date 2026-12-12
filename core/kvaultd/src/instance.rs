@@ -213,13 +213,20 @@ pub fn refuse_unless_keyed(state_dir: &Path, store: &(dyn SecretsStore + Send + 
 
 /// Every entry a vault keeps that is not the device's: the file
 /// `system/secrets.json` under `state_dir`, on every host. A file there that
-/// does not read is an error, never an empty store.
+/// does not read is refused with the way on, never taken for an empty store.
 pub fn other_entries(state_dir: &Path) -> io::Result<std::sync::Arc<dyn SecretsStore + Send + Sync>> {
     let file = kotton_secret::FileSecrets::for_base_dir(state_dir).map_err(|e| {
-        io::Error::other(format!(
-            "the vault at {}: its entries in system/secrets.json could not be read, so it does not start: {e}",
-            state_dir.display()
-        ))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the vault at {}: its entries in system/secrets.json could not be read ({e}), {}. The way on: make \
+                 system/secrets.json readable by the user kvaultd runs as, or put it back from a copy of the state \
+                 directory from before it broke, and {} again",
+                state_dir.display(),
+                Act::Start.refused(),
+                Act::Start.verb()
+            ),
+        )
     })?;
     Ok(std::sync::Arc::new(file))
 }
@@ -227,16 +234,18 @@ pub fn other_entries(state_dir: &Path) -> io::Result<std::sync::Arc<dyn SecretsS
 /// `KOTTON_SECRETS`, as a vault answers it: not read, and refused by name
 /// where set to anything but `file`, since an operator who set it expects a
 /// store the vault no longer chooses. `file` is what a vault keeps on every
-/// host, so it is accepted and changes nothing.
-pub fn refuse_unless_secrets_is_file(set: Option<&str>, act: Act) -> io::Result<()> {
+/// host, so it is accepted and changes nothing. The refusal names the
+/// variable, not its value.
+pub fn refuse_unless_secrets_is_file(set: Option<&std::ffi::OsStr>, act: Act) -> io::Result<()> {
     match set {
-        None | Some("file") => Ok(()),
-        Some(other) => Err(io::Error::new(
+        None => Ok(()),
+        Some(set) if set == "file" => Ok(()),
+        Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "KOTTON_SECRETS is set to `{other}`, which kvaultd does not read, {}: a vault keeps its own key in \
-                 the device's store (system/device-store) and its other entries in system/secrets.json, on every \
-                 host. The way on: unset KOTTON_SECRETS, or set it to `file`, and {} again",
+                "KOTTON_SECRETS is set, and kvaultd does not read it, {}: a vault keeps its own key in the device's \
+                 store (system/device-store) and its other entries in system/secrets.json, on every host. The way \
+                 on: unset KOTTON_SECRETS, or set it to `file`, and {} again",
                 act.refused(),
                 act.verb()
             ),
@@ -246,11 +255,7 @@ pub fn refuse_unless_secrets_is_file(set: Option<&str>, act: Act) -> io::Result<
 
 /// [`refuse_unless_secrets_is_file`] over this process's environment.
 pub fn refuse_unless_the_environments_secrets_is_file(act: Act) -> io::Result<()> {
-    match std::env::var("KOTTON_SECRETS") {
-        Ok(set) => refuse_unless_secrets_is_file(Some(&set), act),
-        Err(std::env::VarError::NotPresent) => Ok(()),
-        Err(std::env::VarError::NotUnicode(_)) => refuse_unless_secrets_is_file(Some("(not text)"), act),
-    }
+    refuse_unless_secrets_is_file(std::env::var_os("KOTTON_SECRETS").as_deref(), act)
 }
 
 /// Where a vault says it is reached: the host's one address and the peer port,
@@ -435,6 +440,33 @@ fn unreadable_key(state_dir: &Path, e: anyhow::Error) -> io::Error {
     ))
 }
 
+/// `create`'s refusal of a new vault where the state holds
+/// `system/secrets.json`, the file a vault keeps its other entries in, and no
+/// machine db: that state was made by a kvaultd, and a new vault is not made
+/// over it. Answered by the file's presence alone; it is not read.
+fn refuse_where_other_entries_are(state_dir: &Path) -> io::Result<()> {
+    let at = state_dir.display();
+    let refused = Act::Create.refused();
+    match std::fs::symlink_metadata(state_dir.join("system").join("secrets.json")) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{at} holds system/secrets.json and no machine db (system/agent.db): it was made by a kvaultd, \
+                 {refused}. The way on: {A_NEW_VAULT_IS_THE_WAY_ON}"
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "{at}: whether it holds system/secrets.json could not be told ({e}), {refused}. The way on: make \
+                 {at}/system readable by the user kvaultd runs as, and {} again",
+                Act::Create.verb()
+            ),
+        )),
+    }
+}
+
 async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Result<InstanceLine> {
     let operator = crate::operator::parse_key(operator)?;
     // The directory the lock lives in: made `0700` when it is not there — the
@@ -481,6 +513,9 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
                 )
             })?
     } else {
+        // A state with no machine db that holds the vault's other entries
+        // was made by a kvaultd: refused by the file's presence alone, unread.
+        refuse_where_other_entries_are(state_dir)?;
         // 6. A new vault's own key, in the device's store, made where the
         // state holds nothing a store was made for. One the store already
         // keeps is kept, and one is made only when the store answered that it
@@ -796,16 +831,53 @@ pub(crate) mod tests {
     fn kotton_secrets_other_than_file_is_refused_by_name() {
         for act in [Act::Create, Act::Start] {
             refuse_unless_secrets_is_file(None, act).expect("unset is no setting");
-            refuse_unless_secrets_is_file(Some("file"), act).expect("`file` is what a vault keeps");
+            refuse_unless_secrets_is_file(Some("file".as_ref()), act).expect("`file` is what a vault keeps");
             for other in ["keychain", "memory", ""] {
-                let e = refuse_unless_secrets_is_file(Some(other), act).unwrap_err();
+                let e = refuse_unless_secrets_is_file(Some(other.as_ref()), act).unwrap_err();
                 let said = e.to_string();
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{said}");
-                assert!(said.contains(&format!("KOTTON_SECRETS is set to `{other}`")), "{said}");
+                assert!(said.contains("KOTTON_SECRETS is set, and kvaultd does not read it"), "{said}");
+                assert!(other.is_empty() || !said.contains(other), "the refusal repeats the value: {said}");
                 assert!(said.contains(act.refused()), "{said}");
                 assert!(said.contains("system/device-store") && said.contains("unset KOTTON_SECRETS"), "{said}");
             }
         }
+    }
+
+    /// **`create` makes no new vault over a state that holds
+    /// `system/secrets.json` and no machine db**: refused by the file's
+    /// presence alone, which is not read — a file that does not parse is
+    /// refused the same way, not for its parse — with the way on, and nothing
+    /// is made.
+    #[tokio::test]
+    async fn create_refuses_a_new_vault_where_its_other_entries_are() {
+        for bytes in [&br#"{"kotton:sealed_mount_domain:sam:docs":"x"}"#[..], &b"this is not a secrets store"[..]] {
+            let base = a_state_dir();
+            std::fs::create_dir(base.path().join("system")).unwrap();
+            std::fs::write(base.path().join("system/secrets.json"), bytes).unwrap();
+            let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
+            let said = e.to_string();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{said}");
+            assert!(said.contains("holds system/secrets.json and no machine db"), "{said}");
+            assert!(said.contains("nothing was created") && said.contains(A_NEW_VAULT_IS_THE_WAY_ON), "{said}");
+            assert_eq!(store_bytes(base.path()), None, "a store was made");
+            assert!(!machine_db(base.path()).exists(), "vault state was made");
+            assert_eq!(std::fs::read(base.path().join("system/secrets.json")).unwrap(), bytes, "the file was changed");
+        }
+    }
+
+    /// **A vault whose `system/secrets.json` does not read does not start**,
+    /// and the refusal says why and the way on.
+    #[tokio::test]
+    async fn a_vault_whose_other_entries_do_not_read_is_refused_with_the_way_on() {
+        let base = a_state_dir();
+        created(base.path()).await;
+        std::fs::write(base.path().join("system/secrets.json"), b"this is not a secrets store").unwrap();
+        let e = other_entries(base.path()).err().expect("entries that do not read were opened");
+        let said = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{said}");
+        assert!(said.contains("so the vault does not start"), "{said}");
+        assert!(said.contains("The way on: make system/secrets.json readable") && said.contains("put it back from a copy"), "{said}");
     }
 
     /// **A vault whose state names no operator does not start**, with one

@@ -292,7 +292,8 @@ fn kotton_secrets_other_than_file_is_refused_by_name_and_file_is_accepted() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("KOTTON_SECRETS is set to `keychain`") && err.contains("unset KOTTON_SECRETS"), "{}", said(&out));
+    assert!(err.contains("KOTTON_SECRETS is set, and kvaultd does not read it") && err.contains("unset KOTTON_SECRETS"), "{}", said(&out));
+    assert!(!err.contains("keychain"), "the refusal repeats the value: {}", said(&out));
     assert!(err.contains("nothing was created"), "{}", said(&out));
     assert!(!host.state().exists(), "the refused create made the state directory");
 
@@ -308,7 +309,7 @@ fn kotton_secrets_other_than_file_is_refused_by_name_and_file_is_accepted() {
     let out = a_start_that_ends(host.kvaultd().env("KOTTON_SECRETS", "keychain"));
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("KOTTON_SECRETS is set to `keychain`") && err.contains("the vault does not start"), "{}", said(&out));
+    assert!(err.contains("KOTTON_SECRETS is set, and kvaultd does not read it") && err.contains("the vault does not start"), "{}", said(&out));
     assert_eq!(kept(&host.state()), before, "the refused start changed the state");
 
     let (mut child, log) = {

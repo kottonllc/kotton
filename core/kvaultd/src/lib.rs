@@ -126,8 +126,7 @@ impl Vault {
         // The device's store, opened and never made, and the vault's own key
         // in it: the runtime below would make a key where there is none, which
         // a device may and a vault may not (`instance::refuse_unless_keyed`).
-        let devices = instance::the_vaults_store(&base)?;
-        instance::refuse_unless_keyed(&base, &devices)?;
+        instance::refuse_unless_keyed(&base, &instance::the_vaults_store(&base)?)?;
         let db = kotton_device::db::open_machine_db(instance::machine_db(&base))
             .await
             .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
@@ -161,7 +160,7 @@ impl Vault {
             principal: None,
             ..RuntimeConfig::default()
         };
-        let runtime = DeviceRuntime::new_for_a_vault(base.clone(), config, devices, secrets, shelves)
+        let runtime = DeviceRuntime::new_for_a_vault(base.clone(), config, secrets, shelves)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 

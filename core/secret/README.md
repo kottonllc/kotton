@@ -22,10 +22,10 @@ in this order:
 2. **`SecretsProvider::File`** when the environment sets `KOTTON_SECRETS=file`.
 3. **`SecretsProvider::Keychain`** otherwise.
 
-A caller that must know the answer before it opens anything asks `for_base_dir` and keeps the
-result: `outlives_the_process()` is false only for `Memory`, and `name()` is the word written
-for it (`memory`, `file`, `keychain`). `open` returns an error, never an empty store, when the
-chosen store exists and cannot be read.
+A caller that must know the answer before it opens anything asks `for_base_dir`: `device reset`
+does, to say what it removed. `open` returns an error, never an empty store, when the chosen
+store exists and cannot be read. `kvaultd` does not take this rule: it opens `FileSecrets` for
+its other entries on every host.
 
 ## The three stores
 
