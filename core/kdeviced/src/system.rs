@@ -17,7 +17,6 @@ use kotton_wire::{DeviceInfo, DeviceIpcSessionInfo, SysDaemonStatus, DeviceReque
 use kotton_crypto::DidKeyMethod;
 use kotton_ipc::{ChannelAcceptor, PeerUsers};
 use kotton_common::base_dir;
-use kotton_common::crypto::kdf_labels;
 use rand::RngCore;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -186,7 +185,6 @@ fn verb_name(request: &DeviceRequest) -> &'static str {
         DeviceRequest::Ping => "Ping",
         DeviceRequest::Challenge => "Challenge",
         DeviceRequest::Authenticate { .. } => "Authenticate",
-        DeviceRequest::GetDeviceOperationalKey => "GetDeviceOperationalKey",
         DeviceRequest::DaemonStatus => "DaemonStatus",
         DeviceRequest::StartUser { .. } => "StartUser",
         DeviceRequest::StopUser { .. } => "StopUser",
@@ -220,7 +218,6 @@ fn operator_act(request: &DeviceRequest) -> Option<(&'static str, String)> {
         DeviceRequest::Ping
         | DeviceRequest::Challenge
         | DeviceRequest::Authenticate { .. }
-        | DeviceRequest::GetDeviceOperationalKey
         | DeviceRequest::DaemonStatus
         | DeviceRequest::ListSessions
         | DeviceRequest::SudoersList
@@ -462,50 +459,17 @@ const ADMITS: PeerUsers = PeerUsers::OwnUser;
 
 // ── Supervised-child requests ─────────────────────────────────────────────────
 
-/// Serve a verb a supervised child is authorized for.
+/// Answer a verb a supervised child is authorized for.
 ///
 /// Separate from the operator handler on purpose: the two principal classes get
 /// two code paths, so a verb cannot become reachable to a child by being added
-/// to the operator's `match`. Authorization is already checked by the caller;
-/// this function only serves.
-async fn handle_child_request(
-    _child: &ChildDid,
-    request: DeviceRequest,
-    base: &Path,
-) -> io::Result<DeviceResponse> {
-    match request {
-        DeviceRequest::GetDeviceOperationalKey => {
-            let secrets = kotton_secret::secrets_for_base_dir(base)
-                .map_err(|e| io::Error::other(format!("secrets store open failed: {e}")))?;
-            let hex_key = secrets
-                .get_secret(&kdf_labels::device_operational_key())
-                .map_err(|e| io::Error::other(format!("keychain read failed: {e}")))?;
-            let Some(hex_key) = hex_key else {
-                return Ok(DeviceResponse::Error {
-                    message: "device operational key not found".into(),
-                });
-            };
-            let bytes = hex::decode(&hex_key)
-                .map_err(|e| io::Error::other(format!("invalid operational key hex: {e}")))?;
-            if bytes.len() != 32 {
-                return Ok(DeviceResponse::Error {
-                    message: "operational key must be 32 bytes".into(),
-                });
-            }
-            Ok(DeviceResponse::DeviceOperationalKey {
-                signing_key_bytes: kotton_wire::ipc::SecretBytes::new(bytes),
-            })
-        }
-
-        // Authorization ran before this call, so anything else here means a verb
-        // was named at a spawn site without a handler to serve it.
-        other => Ok(DeviceResponse::Error {
-            message: format!(
-                "{} is not served on the supervised-child path",
-                verb_name(&other)
-            ),
-        }),
-    }
+/// to the operator's `match`. Authorization is already checked by the caller.
+/// No verb is served on this path: `kdeviced` opens no store and hands no key
+/// to a child, so a verb named at a spawn site is answered that it is not served.
+async fn handle_child_request(_child: &ChildDid, request: DeviceRequest, _base: &Path) -> io::Result<DeviceResponse> {
+    Ok(DeviceResponse::Error {
+        message: format!("{} is not served on the supervised-child path", verb_name(&request)),
+    })
 }
 
 /// The context an operator handler needs — the daemon's shared state, bundled so
@@ -755,16 +719,6 @@ async fn handle_operator_request(
                     drop(guard);
                     Ok(DeviceResponse::IpcSessionsResult { sessions })
                 }
-
-                // Child-only, and an operator has no use for it: the fewer
-                // principals that can name a durable machine identity, the
-                // better. Refused rather than served, so that reaching it
-                // requires being a supervised child rather than merely being
-                // authenticated.
-                DeviceRequest::GetDeviceOperationalKey => Ok(DeviceResponse::Error {
-                    message: "GetDeviceOperationalKey is authorized for supervised children only"
-                        .into(),
-                }),
 
                 // These were handled above and cannot reach this branch.
                 DeviceRequest::Ping | DeviceRequest::Challenge | DeviceRequest::Authenticate { .. } => {
@@ -1077,8 +1031,8 @@ mod tests {
     /// A child reaches the verb named at its spawn.
     #[test]
     fn child_reaches_the_verb_named_at_spawn() {
-        let reg = registry_with("did:key:zChild", &["GetDeviceOperationalKey"]);
-        assert!(child_may_call(&reg, "did:key:zChild", "GetDeviceOperationalKey"));
+        let reg = registry_with("did:key:zChild", &["DaemonStatus"]);
+        assert!(child_may_call(&reg, "did:key:zChild", "DaemonStatus"));
     }
 
     /// …and nothing else. This is the property that keeps a supervised child
@@ -1086,7 +1040,7 @@ mod tests {
     /// RFC-0063 disqualified an accept loop from holding.
     #[test]
     fn child_reaches_nothing_it_was_not_given() {
-        let reg = registry_with("did:key:zChild", &["GetDeviceOperationalKey"]);
+        let reg = registry_with("did:key:zChild", &["DaemonStatus"]);
         for verb in ["StartUser", "SudoersAdd", "DaemonRestart", "UserRemove"] {
             assert!(
                 !child_may_call(&reg, "did:key:zChild", verb),
@@ -1100,8 +1054,8 @@ mod tests {
     /// in-memory, so a stale credential from a previous supervisor is nobody.
     #[test]
     fn unknown_did_is_not_a_child() {
-        let reg = registry_with("did:key:zChild", &["GetDeviceOperationalKey"]);
-        assert!(!child_may_call(&reg, "did:key:zStranger", "GetDeviceOperationalKey"));
+        let reg = registry_with("did:key:zChild", &["DaemonStatus"]);
+        assert!(!child_may_call(&reg, "did:key:zStranger", "DaemonStatus"));
     }
 
     /// An empty registry authorizes nothing. Stated separately because it is
@@ -1110,17 +1064,14 @@ mod tests {
     #[test]
     fn empty_registry_authorizes_nothing() {
         let reg: SupervisedChildren = Arc::new(RwLock::new(HashMap::new()));
-        assert!(!child_may_call(&reg, "did:key:zChild", "GetDeviceOperationalKey"));
+        assert!(!child_may_call(&reg, "did:key:zChild", "DaemonStatus"));
     }
 
     /// `verb_name` must agree with the protocol spelling, or an allowlist entry
     /// silently stops matching. Pinned for the two verbs the split turns on.
     #[test]
     fn verb_names_match_the_protocol() {
-        assert_eq!(
-            verb_name(&DeviceRequest::GetDeviceOperationalKey),
-            "GetDeviceOperationalKey"
-        );
+        assert_eq!(verb_name(&DeviceRequest::DaemonStatus), "DaemonStatus");
         assert_eq!(
             verb_name(&DeviceRequest::StartUser {
                 user_did: "did:key:z1".into()

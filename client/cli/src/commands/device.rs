@@ -10,7 +10,11 @@
 //! Kotton on a device is **two stores that can disagree**: the base directory
 //! (`kotton_common::paths::base_dir`) and the secrets scoped to it, in the OS
 //! keychain or in a file under it
-//! (`kotton_secret::secrets_for_base_dir`). Nothing owned both, so "start fresh"
+//! (`kotton_secret::secrets_for_base_dir`). The device's own keys are in the
+//! device's store, a file in the directory (`system/device-store`), and go with
+//! it. Each person's entries are kept in the keychain today, and an install
+//! made before that store kept the device's there too, so the reset asks the
+//! keychain to delete both. Nothing owned both, so "start fresh"
 //! meant deleting a directory by hand and hoping the keychain agreed — and
 //! `just nuke`, the only thing that tried, defaulted to the *development* base
 //! dir while `just headless::run` uses the platform one. It exited zero having
@@ -55,14 +59,17 @@ struct Resident {
 /// directories, so directories are what it must enumerate. A registry entry whose
 /// directory is already gone has nothing left to delete, and a directory the
 /// registry forgot is precisely the orphan a reset exists to clear. Reading the
-/// registry instead would see the first and miss the second.
+/// registry instead would see the first and miss the second. An entry is a
+/// person's directory by the rule the device's store is made by
+/// ([`kotton_secret::is_a_persons_directory`]): a directory or a link to one.
+/// One that cannot be read is listed, since the reset removes it all the same.
 fn residents(base: &Path) -> Vec<Resident> {
     let mut found: Vec<Resident> = Vec::new();
     let Ok(entries) = std::fs::read_dir(base.join("users")) else {
         return found;
     };
     for entry in entries.flatten() {
-        if !entry.path().is_dir() {
+        if matches!(kotton_secret::is_a_persons_directory(&entry.path()), Ok(false)) {
             continue;
         }
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -110,6 +117,68 @@ async fn daemon_is_up() -> bool {
     )
 }
 
+/// What a reset says it removed: the directory, with the device's store in it
+/// where there was one (this device's own keys, so nothing of them is left
+/// anywhere else), and each identity's directory. Then, by where this install
+/// keeps a person's entries (`kept`): each identity's entries there today, and
+/// what an install made before the device's store kept there for this device,
+/// told apart. In the keychain the reset asked for both to be deleted; in
+/// `system/secrets.json` they went with the directory; in memory nothing was
+/// kept outside it.
+fn what_was_removed(
+    base: &Path,
+    residents: &[Resident],
+    had_a_store: bool,
+    kept: kotton_secret::SecretsProvider,
+) -> Vec<String> {
+    use kotton_secret::SecretsProvider;
+    let mut lines = vec![format!("Reset. Removed {}, and with it:", base.display())];
+    if had_a_store {
+        lines.push(format!(
+            "  this device's own keys, in {}; nothing of them is left anywhere else",
+            crate::device_store::WHERE
+        ));
+    }
+    for r in residents {
+        lines.push(format!("  the identity {} and everything kept for it on this device", r.id));
+    }
+    if !had_a_store && residents.is_empty() {
+        lines.push("  device-level state only".into());
+    }
+    match kept {
+        SecretsProvider::Keychain => {
+            if !residents.is_empty() {
+                lines.push(
+                    "It asked this machine's keychain to delete each identity's entries above: a person's keys \
+                     are kept there today."
+                        .into(),
+                );
+            }
+            lines.push(
+                "It asked the keychain to delete what an install made before the device's store kept there for \
+                 this device."
+                    .into(),
+            );
+        }
+        SecretsProvider::File => {
+            if !residents.is_empty() {
+                lines.push(
+                    "Each identity's entries were in system/secrets.json in the directory, where this install keeps \
+                     a person's keys, and went with it."
+                        .into(),
+                );
+            }
+            lines.push(
+                "What an install made before the device's store kept there for this device went with it too.".into(),
+            );
+        }
+        SecretsProvider::Memory => {
+            lines.push("Nothing was kept outside the directory: this install's other entries were in memory.".into())
+        }
+    }
+    lines
+}
+
 /// `reset`'s one word: the confirmation it refuses to delete without. `reset` is this door's
 /// alone (the shell does not run it), so its word is spelled here, where [`reset`] reads it,
 /// and the argument help for `device` prints it after the shell's grammar.
@@ -151,6 +220,17 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
             }
         }
     }
+    println!();
+    // How this device keeps its own keys, with no key: the reset removes them
+    // with the directory, so the listing says what they are first. The way on
+    // a status gives is this reset, so only how they are kept is said here.
+    for line in &crate::device_store::how_this_device_keeps_its_keys(&base).how {
+        println!("  {line}");
+    }
+    let had_a_store = !matches!(
+        kotton_secret::how_it_is_kept(kotton_secret::DeviceStore::for_base_dir(&base).path()),
+        kotton_secret::HowKept::Absent
+    );
     println!();
 
     // Stated rather than silently omitted. Which nodes hold each identity's
@@ -233,7 +313,75 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
     }
     kotton_identity::provisioning::delete_all_device_secrets(secrets.as_ref());
 
-    println!("Reset. {} is gone, with its secrets.", base.display());
+    for line in what_was_removed(&base, &residents, had_a_store, kotton_secret::SecretsProvider::for_base_dir(&base)) {
+        println!("{line}");
+    }
     println!("`kotton` starts a new device from nothing.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A reset says what it removed**: the directory; this device's own keys
+    /// with it, where the device's store was there, and that nothing of them is
+    /// left elsewhere; each identity; and, apart, each identity's entries where
+    /// this install keeps them today and what an earlier install kept there for
+    /// this device, by where that is: the keychain, the file, or memory.
+    #[test]
+    fn a_reset_says_what_it_removed() {
+        use kotton_secret::SecretsProvider;
+        let base = Path::new("kotton-dir");
+        let avery = [Resident { id: "avery".into(), authorities: 1 }];
+        let said = |lines: &[String], words: &str| lines.iter().any(|l| l.contains(words));
+
+        let with_store = what_was_removed(base, &avery, true, SecretsProvider::Keychain);
+        assert!(with_store[0].contains("Removed kotton-dir"), "{with_store:?}");
+        assert!(
+            with_store.iter().any(|l| l.contains("this device's own keys") && l.contains("nothing of them is left")),
+            "{with_store:?}"
+        );
+        assert!(said(&with_store, "the identity avery"), "{with_store:?}");
+        let today = with_store.iter().position(|l| l.contains("a person's keys are kept there today"));
+        let earlier = with_store.iter().position(|l| l.contains("an install made before the device's store"));
+        assert!(today.is_some() && earlier.is_some() && today != earlier, "not told apart: {with_store:?}");
+
+        let without = what_was_removed(base, &[], false, SecretsProvider::Keychain);
+        assert!(!said(&without, "this device's own keys"), "{without:?}");
+        assert!(said(&without, "device-level state only"), "{without:?}");
+        assert!(!said(&without, "kept there today"), "entries of no identity: {without:?}");
+
+        let file = what_was_removed(base, &avery, true, SecretsProvider::File);
+        assert!(said(&file, "system/secrets.json") && said(&file, "went with it"), "{file:?}");
+        let memory = what_was_removed(base, &avery, true, SecretsProvider::Memory);
+        assert!(said(&memory, "in memory"), "{memory:?}");
+        for lines in [&file, &memory] {
+            assert!(!said(lines, "keychain"), "the keychain named where it is not the store: {lines:?}");
+        }
+    }
+
+    /// **A person's directory is one rule for the reset and the making**: a
+    /// link to a directory under `users/` is listed, as the making counts it;
+    /// a link that leads nowhere and a file are not.
+    #[cfg(unix)]
+    #[test]
+    fn the_reset_lists_people_by_the_rule_the_store_is_made_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("users");
+        std::fs::create_dir_all(dir.path().join("elsewhere/avery")).unwrap();
+        std::fs::create_dir_all(users.join("blake")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere/avery"), users.join("avery")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), users.join("casey")).unwrap();
+        std::fs::write(users.join("notes"), b"x").unwrap();
+        let listed: Vec<String> = residents(dir.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(listed, ["avery", "blake"]);
+        for id in ["avery", "blake", "casey", "notes"] {
+            assert_eq!(
+                listed.contains(&id.to_string()),
+                kotton_secret::is_a_persons_directory(&users.join(id)).unwrap(),
+                "{id}: the reset and the making count it apart"
+            );
+        }
+    }
 }

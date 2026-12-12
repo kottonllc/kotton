@@ -51,8 +51,11 @@ chosen store exists and cannot be read.
 
 `DeviceStore` (`src/provider/device_store.rs`) is the store of what is the device's and no
 person's: the machine's key and the operator key, the two names on the device's list
-(`kdf_labels::is_the_devices` in `kotton-common`). **No process opens it yet**; every process
-still opens the store `secrets_for_base_dir` chooses.
+(`kdf_labels::is_the_devices` in `kotton-common`). A process of the device reaches it by one
+call, `the_devices_store(base_dir)`, which opens it or makes it where the install holds nothing
+a store was made for;
+`kuserd`'s runtime reads the machine's key there through custody, and `kctl` its operator key.
+A vault does not yet: `kvaultd` keeps its key in the store of its state directory.
 
 - **One file of Kotton's**, `system/device-store` under the base directory, beside an empty
   lock, `system/device-store.lock`. It is format 1: the text `kotton-device-store` and a
@@ -77,6 +80,22 @@ still opens the store `secrets_for_base_dir` chooses.
 - **The keyless read**, `how_it_is_kept(path)`, answers absent, unreadable, newer, or the kinds
   of the parts, whether something reads before the store opens (`ask` is not empty), and on
   Unix whether anyone but the owner may read the file. It derives nothing and opens nothing.
+- **Made once, at a named call.** `the_devices_store(base_dir)` answers a store that opens.
+  Where no file is and the install holds nothing a store was made for (`what_this_install_holds`:
+  a person on `system/users.json`, a person's directory under `users/`, or the device's
+  identity, `device/identity.json`), it makes one. A person's directory is a directory or a link
+  to one (`is_a_persons_directory`), the one rule the making and a reset's listing share. Where
+  no file is and the install holds one of these, it was made before the device's store, or its
+  store is gone: `MadeBeforeThis`, with nothing moved, nothing made and no earlier store read;
+  the ways on are, if an earlier Kotton made the install, that Kotton, which still runs it, or
+  `kotton device reset`, which ends every identity on the device. What does not read is never nothing (`WhoIsHereUnread`, naming
+  the file in the Kotton directory, with the way on). A store that is closed, newer or
+  unreadable is that error. None is ever answered by making a store or a key.
+- **Owner-only on every platform, at creation.** Each write's file is made new beside the
+  store and renamed over it. `0600` on Unix; on Windows an access list of one entry, for the
+  account the process runs as, protected from what the directory passes down, and that account
+  as owner, given as the file is made. The lock is made so too, and on Windows a lock that is
+  there and is not the account's is refused.
 
 ## Custody: `SealedCustody`
 
@@ -144,13 +163,13 @@ credentials, is compiled only under `cfg(test)` or the crate's `test-utils` feat
 
 ## Which processes open the store
 
-Each one opens it through `secrets_for_base_dir` or `SecretsProvider`, so the rule above is
-the only one.
+Each that opens a store opens it through `secrets_for_base_dir` or `SecretsProvider`, and the
+device's store through `the_devices_store`, so the rules above are the only ones.
 
 | Process | What it keeps or reads |
 | --- | --- |
-| `kuserd` | Opens it once, when it builds its `DeviceRuntime` (`core/device/src/runtime/mod.rs`), and wraps it in `SealedCustody`, so every read in the process goes through custody: the device operational key and the roots of every user it serves. |
-| `kctl` | The operator key, minted only when the store holds none (`client/cli/src/kctl.rs`). |
-| `kotton device reset` | Deletes the install's user and device entries after the base directory is gone (`client/cli/src/commands/device.rs`). |
-| `kdeviced` | One handler, for a supervised child that asks for the device operational key (`core/kdeviced/src/system.rs`). |
+| `kuserd` | Opens the device's store and the store `secrets_for_base_dir` chooses once, when it builds its `DeviceRuntime` (`core/device/src/runtime/mod.rs`), and wraps both in `SealedCustody`, so every read in the process goes through custody: the device operational key from the device's store alone, and the roots of every user it serves from the other. A start that finds the device's store not open does not start. |
+| `kctl` | The operator key, in the device's store, through one door that takes `kdeviced`'s challenge and answers the key's public half and a signature over the login message; minted only when the store holds none (`client/cli/src/kctl.rs`). `kctl daemon status` reads how the store is kept with no key, before it reaches `kdeviced`. |
+| `kotton device reset` | Removes the base directory, the device's store with it, then asks the store `secrets_for_base_dir` chooses to delete the user and device entries an install made before the device's store kept there (`client/cli/src/commands/device.rs`). |
+| `kdeviced` | None: it opens no store and hands no key to a supervised child. |
 | `kvaultd` | Its own operational key and the mount-domain pins, in the store of its state directory (`core/kvaultd/src/lib.rs`), which it hands to the `DeviceRuntime` it builds, so it too is read through `SealedCustody`; `kvaultd create` refuses a state directory whose store would not outlive the process (`core/kvaultd/src/main.rs`). |

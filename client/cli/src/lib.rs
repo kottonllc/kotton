@@ -4,6 +4,7 @@ use clap::Parser;
 pub mod active_identity;
 pub mod bridge;
 pub mod commands;
+pub mod device_store;
 /// The shell the doors share, for the tools that read its registry (`cargo xtask-docs verb-check`).
 pub use kotton_shell as shell;
 use commands::Commands;

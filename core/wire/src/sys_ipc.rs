@@ -142,22 +142,6 @@ pub enum DeviceRequest {
         person: Option<String>,
     },
 
-    /// Return this machine's **device operational key** — the Ed25519 seed that
-    /// signs presence and is the key the device's handshake proves, and whose
-    /// public half `paired_nodes.public_key` records.
-    ///
-    /// Authorized for **supervised children only**, never for operators: an
-    /// operator has no use for it, and the fewer principals that can name a
-    /// durable machine identity, the better. `kdeviced` remains the only process
-    /// that reads the keychain; a child receives exactly this one secret and
-    /// holds no other.
-    ///
-    /// RFC-0063 stage 4 item 1, under Article II as amended — device principals
-    /// split into operators (sudoers DID set) and supervised children (per-spawn
-    /// ephemeral key, verbs named at spawn). Reasoning in
-    /// `DEC-0019`.
-    GetDeviceOperationalKey,
-
     /// Return a live snapshot of `kdeviced` state.
     /// Requires authentication.
     DaemonStatus,
@@ -307,15 +291,6 @@ pub enum DeviceResponse {
         nonce: String,
     },
 
-    /// The device operational key, as a 32-byte Ed25519 seed.
-    ///
-    /// Carried over the authenticated IPC channel and never written to an
-    /// environment block, a command line, or disk.
-    DeviceOperationalKey {
-        /// Raw 32-byte Ed25519 seed: `<redacted>` in a `{:?}`.
-        signing_key_bytes: crate::ipc::SecretBytes,
-    },
-
     /// Authentication succeeded.  All subsequent requests on this connection
     /// are now authorized as `did`.
     Authenticated { did: String },
@@ -389,7 +364,7 @@ pub enum DeviceResponse {
 // reader of kdeviced says of an answer it did not ask for (an answer not asked
 // for is said by its name and no field; `crate::ipc::unasked`).
 variant_names!(DeviceResponse {
-    Pong, ChallengeIssued, DeviceOperationalKey, Authenticated, AuthFailed, OperatorKeyKept,
+    Pong, ChallengeIssued, Authenticated, AuthFailed, OperatorKeyKept,
     Unauthenticated, DaemonStatus, UserStarted, UserAlreadyRunning, UserStopped, UserNotRunning,
     SessionList, SudoersList, SudoersModified, DeviceInfo, UserRemovedAndWiped, IpcSessionsResult,
     Ok, Error,
@@ -407,8 +382,7 @@ impl From<std::io::Error> for DeviceResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_message, DeviceResponse, WrongChallengeLength, LOGIN_CHALLENGE_LEN};
-    use crate::ipc::SecretBytes;
+    use super::{login_message, DeviceRequest, DeviceResponse, WrongChallengeLength, LOGIN_CHALLENGE_LEN};
 
     /// **The login message is the tag, one zero byte and the challenge**, and it
     /// has a fixed shape on the wire.
@@ -428,16 +402,17 @@ mod tests {
         }
     }
 
-    /// **The device's operational seed never prints**: `DeviceResponse`
-    /// derives `Debug`, so the seed it hands `kuserd` is `SecretBytes` —
-    /// `<redacted>` in a `{:?}`, the JSON array of bytes it was on the wire.
+    /// **No verb hands a supervised child the machine's key**: the request a
+    /// child named for it and the answer that carried the key are not on the
+    /// wire, and each is refused as a frame `kdeviced` does not know.
     #[test]
-    fn the_operational_seed_is_redacted_in_debug_and_plain_on_the_wire() {
-        let seed: Vec<u8> = (0xa0..0xc0).collect();
-        let answer = DeviceResponse::DeviceOperationalKey { signing_key_bytes: SecretBytes::new(seed.clone()) };
-        let printed = format!("{answer:?}");
-        assert!(!printed.contains("160") && printed.contains("<redacted>"), "{printed}");
-        let wire = serde_json::to_value(&answer).unwrap();
-        assert_eq!(wire["DeviceOperationalKey"]["signing_key_bytes"], serde_json::json!(seed));
+    fn a_key_for_a_supervised_child_is_off_the_wire() {
+        let asked = serde_json::from_str::<DeviceRequest>(r#""GetDeviceOperationalKey""#);
+        assert!(asked.is_err(), "the request is on the wire: {asked:?}");
+        let answered =
+            serde_json::from_str::<DeviceResponse>(r#"{"DeviceOperationalKey":{"signing_key_bytes":[1,2,3]}}"#);
+        assert!(answered.is_err(), "the answer is on the wire: {answered:?}");
+        // A verb still on the wire parses, so the refusal is the verb's.
+        assert!(serde_json::from_str::<DeviceRequest>(r#""DaemonStatus""#).is_ok());
     }
 }

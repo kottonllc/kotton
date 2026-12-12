@@ -75,7 +75,7 @@ fn a_reset_under_a_file_store_leaves_no_base_directory() {
 
     assert!(out.status.success(), "reset failed ({}):\n{stdout}\n{stderr}", out.status);
     assert!(
-        stdout.contains(&format!("Reset. {} is gone, with its secrets.", base.display())),
+        stdout.contains(&format!("Reset. Removed {}, and with it:", base.display())),
         "reset did not say the directory is gone:\n{stdout}"
     );
     assert_eq!(present, None, "the reset said the directory is gone and left it there");

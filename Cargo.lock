@@ -2597,11 +2597,9 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
- "hex",
  "kotton-common",
  "kotton-crypto",
  "kotton-ipc",
- "kotton-secret",
  "kotton-sys",
  "kotton-version",
  "kotton-wire",
@@ -2713,6 +2711,7 @@ dependencies = [
  "rand 0.8.8",
  "rpassword",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "winresource",
@@ -3329,6 +3328,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tracing",
  "windows 0.58.0",
+ "windows-sys 0.61.2",
  "workspace-hack",
  "zeroize",
 ]

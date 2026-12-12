@@ -87,8 +87,13 @@
 //! parts, whether something reads before it opens, and on Unix whether anyone
 //! but its owner may read it. It derives nothing and opens nothing.
 //!
-//! No process opens this store yet; custody can be built over it
-//! ([`super::SealedCustody::with_the_devices_store`]).
+//! A process of the device reaches the store by one call, [`the_devices_store`],
+//! which opens it, or makes it where the install holds nothing a store was
+//! made for, and refuses otherwise; custody is built over it
+//! ([`super::SealedCustody::with_the_devices_store`]). The file is made
+//! owner-only at creation, each write's file new: `0600` on Unix; on Windows
+//! an access list of one entry, for the account the process runs as, and that
+//! account as owner. The lock is made so too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -179,6 +184,14 @@ pub enum DeviceStoreError {
     /// as it was, or after it, where the directory could not be synced, and
     /// the store may hold the write.
     Write { path: PathBuf, what: String },
+    /// No store is at the path and the install holds what a store was made
+    /// for (`held`): it was made before the device's store, or its store is
+    /// gone. Nothing was moved and nothing was made ([`the_devices_store`]).
+    MadeBeforeThis { path: PathBuf, held: Held },
+    /// No store is at the path, and what the install holds could not be read,
+    /// so nothing was made: what does not read is never nothing
+    /// ([`the_devices_store`]). `what` names the file relatively.
+    WhoIsHereUnread { path: PathBuf, what: String },
 }
 
 impl std::fmt::Display for DeviceStoreError {
@@ -225,6 +238,18 @@ impl std::fmt::Display for DeviceStoreError {
                 path.display()
             ),
             Self::Write { path, what } => write!(f, "the device's store {} was not written: {what}", path.display()),
+            Self::MadeBeforeThis { path, held } => write!(
+                f,
+                "this install holds {held} and no device's store at {}: it was made before the device's store, \
+                 or its store is gone. Nothing was moved and nothing was made. {AN_EARLIER_INSTALLS_WAYS_ON}",
+                path.display()
+            ),
+            Self::WhoIsHereUnread { path, what } => write!(
+                f,
+                "the device's store {} is not there, and what this install holds could not be read ({what}), so \
+                 nothing was made. {UNREAD_WAYS_ON}",
+                path.display()
+            ),
         }
     }
 }
@@ -643,41 +668,67 @@ impl DeviceStore {
         DeviceStoreError::Write { path: self.path.clone(), what: format!("{what}: {e}") }
     }
 
-    /// Open the lock file, making it `0600` if it is not there. Called only
-    /// where the store is there or is being made.
-    fn open_lock(&self) -> Result<std::fs::File, DeviceStoreError> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
+    /// A file made new at `path`, the account's alone at its creation: `0600`
+    /// on Unix; on Windows an access list of the account alone and the account
+    /// as owner, given as it is made, and opened to no other handle. Refused
+    /// where any file is at `path`.
+    fn made_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+        #[cfg(windows)]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+            owner_only::create_new(path)
         }
-        opts.open(self.lock_path()).map_err(|e| self.write_error("the lock file could not be opened", e))
-    }
-
-    /// Write `bytes` beside the store, owner-only before a byte is written,
-    /// rename it over the store, and sync the directory.
-    fn persist(&self, bytes: &[u8]) -> Result<(), DeviceStoreError> {
-        let beside = self.beside_path();
+        #[cfg(not(windows))]
         {
-            use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 opts.mode(0o600);
             }
-            let mut f = opts.open(&beside).map_err(|e| self.write_error("the file beside it", e))?;
-            // A file left beside by a write that did not finish keeps the mode
-            // it was made with; this one is the owner's before it holds a byte.
+            opts.open(path)
+        }
+    }
+
+    /// Open the lock file, making it the account's alone if it is not there
+    /// (`0600` on Unix; on Windows its access list and owner set as it is made,
+    /// and one that is there is refused unless it is the account's). Called
+    /// only where the store is there or is being made.
+    fn open_lock(&self) -> Result<std::fs::File, DeviceStoreError> {
+        #[cfg(windows)]
+        {
+            owner_only::open_lock(&self.lock_path()).map_err(|e| self.write_error("the lock file could not be opened", e))
+        }
+        #[cfg(not(windows))]
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt as _;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| self.write_error("the file beside it", e))?;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
             }
+            opts.open(self.lock_path()).map_err(|e| self.write_error("the lock file could not be opened", e))
+        }
+    }
+
+    /// Write `bytes` to a file made new beside the store, owner-only at its
+    /// creation, rename it over the store, and sync the directory. Called under
+    /// the lock.
+    fn persist(&self, bytes: &[u8]) -> Result<(), DeviceStoreError> {
+        let beside = self.beside_path();
+        {
+            use std::io::Write as _;
+            // A file left beside by a write that did not finish is removed, and
+            // this write's file is made new: nothing written here goes into a
+            // file this write did not make.
+            match std::fs::remove_file(&beside) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(self.write_error("the file left beside it", e))
+                }
+                _ => {}
+            }
+            let mut f = Self::made_owner_only(&beside).map_err(|e| self.write_error("the file beside it", e))?;
             f.write_all(bytes).map_err(|e| self.write_error("the file beside it", e))?;
             f.sync_all().map_err(|e| self.write_error("the file beside it", e))?;
         }
@@ -694,6 +745,131 @@ impl DeviceStore {
             }
         }
         Ok(())
+    }
+}
+
+/// The ways on from an install made before the device's store, or whose store
+/// is gone, as a refusal and `status` say them. What is read cannot tell the
+/// two apart, so the first is said as a condition: if an earlier Kotton made
+/// the install, it still runs it, since nothing was moved. The second is a
+/// reset, which ends what the device keeps.
+pub const AN_EARLIER_INSTALLS_WAYS_ON: &str = "Two ways on: if an earlier Kotton made this install, it still \
+     runs it, since nothing was moved; or `kotton device reset`, which ends every identity on this device and this \
+     device's own keys, after listing which identities come back (only one with a recovery phrase set up does). \
+     Carrying an earlier install over is not built yet";
+
+/// The ways on where what an install holds does not read.
+pub const UNREAD_WAYS_ON: &str = "The way on: make that file readable by the account Kotton runs as, or put it \
+     back from a copy of the Kotton directory, and start again; or `kotton device reset`, which ends every \
+     identity on this device and this device's own keys, after listing which identities come back";
+
+/// The device's store under `base_dir`, open, or made where it may be: the one
+/// call by which a process of the device reaches it.
+///
+/// - A store that opens is answered.
+/// - Where no file is, and the install holds nothing a store was made for
+///   ([`what_this_install_holds`]), one is made ([`DeviceStore::make`]) and
+///   answered. Another process making it first is the same answer.
+/// - Where no file is and the install holds what a store was made for, it was
+///   made before the device's store, or its store is gone:
+///   [`DeviceStoreError::MadeBeforeThis`],
+///   with nothing moved, nothing made and no earlier store read. Where what it
+///   holds cannot be read, [`DeviceStoreError::WhoIsHereUnread`], and nothing
+///   is made.
+/// - A store that is closed, newer or unreadable is that error. None of the
+///   four is ever answered by making a store or a key.
+pub fn the_devices_store(base_dir: &Path) -> Result<DeviceStore, DeviceStoreError> {
+    let store = DeviceStore::for_base_dir(base_dir);
+    match store.open() {
+        Ok(()) => return Ok(store),
+        Err(DeviceStoreError::Absent { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let path = store.path().to_path_buf();
+    match what_this_install_holds(base_dir) {
+        Ok(None) => {}
+        Ok(Some(held)) => return Err(DeviceStoreError::MadeBeforeThis { path, held }),
+        Err(what) => return Err(DeviceStoreError::WhoIsHereUnread { path, what }),
+    }
+    match store.make() {
+        Ok(()) | Err(DeviceStoreError::AlreadyThere { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    store.open()?;
+    Ok(store)
+}
+
+/// What an install holds that a device's store was made for: where one of
+/// these is and no store is, the install was made before the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// People: a person on the device's list, or a person's directory
+    /// ([`is_a_persons_directory`]).
+    People,
+    /// The device's identity, `device/identity.json`, which a runtime writes
+    /// only once the device's store has opened.
+    TheDevicesIdentity,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::People => "people (on the device's list, system/users.json, or with a directory under users/)",
+            Self::TheDevicesIdentity => "the device's identity (device/identity.json)",
+        })
+    }
+}
+
+/// What the install under `base_dir` holds that a device's store was made
+/// for, or `None` where it holds nothing: a person on the device's list
+/// (`system/users.json`, its `users`), a person's directory under `users/`,
+/// or the device's identity. Each not being there is nothing; each being there
+/// and not reading is an error, never nothing, naming the file relatively.
+/// Answered without a key and without a daemon.
+pub fn what_this_install_holds(base_dir: &Path) -> Result<Option<Held>, String> {
+    let list = "system/users.json";
+    match std::fs::read(base_dir.join("system").join("users.json")) {
+        Ok(bytes) => {
+            let users = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("{list}: {}", json_break(&e)))?;
+            match users.get("users").and_then(serde_json::Value::as_array) {
+                Some(users) if !users.is_empty() => return Ok(Some(Held::People)),
+                Some(_) => {}
+                None => return Err(format!("{list}: no list of users")),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{list}: {e}")),
+    }
+    match std::fs::read_dir(base_dir.join("users")) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("users/: {e}"))?;
+                let named = || format!("users/{}", entry.file_name().to_string_lossy());
+                if is_a_persons_directory(&entry.path()).map_err(|e| format!("{}: {e}", named()))? {
+                    return Ok(Some(Held::People));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("users/: {e}")),
+    }
+    match std::fs::symlink_metadata(base_dir.join("device").join("identity.json")) {
+        Ok(_) => Ok(Some(Held::TheDevicesIdentity)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("device/identity.json: {e}")),
+    }
+}
+
+/// Whether the entry at `path`, under a Kotton directory's `users/`, is a
+/// person's directory: a directory, or a link to one. A link that leads
+/// nowhere is not; one that cannot be followed is an error. The one rule by
+/// which the making and a reset's listing count people.
+pub fn is_a_persons_directory(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(found) => Ok(found.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -727,6 +903,307 @@ fn others_may_read(path: &Path) -> Option<bool> {
 #[cfg(not(unix))]
 fn others_may_read(_path: &Path) -> Option<bool> {
     None
+}
+
+/// On Windows, a file the account running this process alone may reach: an
+/// access list of one entry, for that account, protected from what the
+/// directory would pass down, and that account as its owner, each given as the
+/// file is made. The mode `0600` is this on Unix.
+#[cfg(windows)]
+pub(crate) mod owner_only {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_FILE_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        GetSecurityInfo, SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenUser, ACL, NO_INHERITANCE,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// The revision `InitializeSecurityDescriptor` takes: its one value.
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    /// Memory the security calls allocate, freed with `LocalFree`.
+    struct Local(*mut core::ffi::c_void);
+
+    impl Drop for Local {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by the call that returned it, freed once.
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+
+    struct Token(HANDLE);
+
+    impl Drop for Token {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: a handle `OpenProcessToken` returned, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The account this process runs as, as its token's user: a buffer that
+    /// holds a `TOKEN_USER` and the SID it points into.
+    #[allow(unsafe_code)]
+    pub(crate) fn this_account() -> io::Result<Vec<u64>> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the pseudo-handle of this process; `token` is an out-pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Token(token);
+        let mut length = 0u32;
+        // SAFETY: asks the length only; the call is expected to fail with it set.
+        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut length) };
+        // Of u64, so the `TOKEN_USER` at its front is aligned.
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(1)];
+        // SAFETY: `buffer` holds at least `length` bytes.
+        if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), length, &mut length) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buffer)
+    }
+
+    /// The SID in a buffer [`this_account`] filled.
+    #[allow(unsafe_code)]
+    fn sid_of(account: &[u64]) -> PSID {
+        // SAFETY: `this_account` filled the buffer with a `TOKEN_USER` at its front.
+        unsafe { &*(account.as_ptr() as *const TOKEN_USER) }.User.Sid
+    }
+
+    /// Make a file at `path` with this account as its owner and an access
+    /// list of this account alone, protected, given in the call that makes it,
+    /// opened for reading and writing and shared as `share` says. Refused where
+    /// any file is at `path`.
+    #[allow(unsafe_code)]
+    fn made(path: &Path, share: FILE_SHARE_MODE) -> io::Result<File> {
+        let account = this_account()?;
+        let me = sid_of(&account);
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: me.cast(),
+            },
+        };
+        let mut acl: *mut ACL = null_mut();
+        // SAFETY: one entry, read from `entry`; no list to add to; `acl` is an
+        // out-pointer freed when `_acl` drops.
+        let rc = unsafe { SetEntriesInAclW(1, &entry, null(), &mut acl) };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _acl = Local(acl.cast());
+        // SAFETY: a plain struct of integers and pointers, all zero before
+        // `InitializeSecurityDescriptor` sets it.
+        let mut descriptor: SECURITY_DESCRIPTOR = unsafe { core::mem::zeroed() };
+        let sd: PSECURITY_DESCRIPTOR = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
+        // SAFETY: `sd` is the descriptor above, which outlives each call; the
+        // owner and the list it points to (`account`, `acl`) outlive the
+        // `CreateFileW` below.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) != 0
+                && SetSecurityDescriptorOwner(sd, me, 0) != 0
+                && SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0
+                && SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `name` ends in NUL; `attributes` and what it points to are
+        // live for the call; no template.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                share,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a handle `CreateFileW` just returned, owned from here by the
+        // `File`, which closes it.
+        Ok(unsafe { File::from_raw_handle(handle as _) })
+    }
+
+    /// A file made new at `path`, the account's alone from its creation, and
+    /// opened to no other handle while this one is open.
+    pub(crate) fn create_new(path: &Path) -> io::Result<File> {
+        made(path, 0)
+    }
+
+    /// The lock at `path`: made the account's alone where it is not there,
+    /// shared so that the store's other processes can open it to wait on it;
+    /// where it is there, opened, and refused unless the account owns it.
+    pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+        match made(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) {
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_EXISTS as i32) => {}
+            other => return other,
+        }
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        if !owned_by_this_account(&lock)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "it is not owned by the account Kotton runs as, so it was not used; the lock holds nothing, and \
+                 removing system/device-store.lock in the Kotton directory is the way on",
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// Whether the account this process runs as owns the open `file`.
+    #[allow(unsafe_code)]
+    fn owned_by_this_account(file: &File) -> io::Result<bool> {
+        let account = this_account()?;
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: a live handle opened for reading, which reads its owner; the
+        // out-pointers are live; the descriptor is freed when `_descriptor`
+        // drops, and `owner` points into it.
+        let rc = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _descriptor = Local(descriptor);
+        // SAFETY: two SIDs, each live.
+        Ok(unsafe { EqualSid(owner, sid_of(&account)) } != 0)
+    }
+
+    /// What a file's access list is, read back for this crate's tests.
+    #[cfg(test)]
+    pub(crate) struct ReadBack {
+        /// Whether the list takes nothing the directory passes down.
+        pub protected: bool,
+        /// How many entries it has.
+        pub entries: u32,
+        /// Whether its first entry is for the account this process runs as.
+        pub first_is_this_account: bool,
+        /// Whether its owner is the account this process runs as.
+        pub owner_is_this_account: bool,
+    }
+
+    /// `path`'s access list, read back.
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    pub(crate) fn read_back(path: &Path) -> io::Result<ReadBack> {
+        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE,
+            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        };
+        let account = this_account()?;
+        let me = sid_of(&account);
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `name` ends in NUL; the out-pointers are live; the descriptor
+        // is freed when `_descriptor` drops.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _descriptor = Local(descriptor);
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: the descriptor just read.
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut size = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
+        // SAFETY: `dacl` points into the descriptor; `size` is the class's struct.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut first_is_this_account = false;
+        if size.AceCount > 0 {
+            let mut ace: *mut core::ffi::c_void = null_mut();
+            // SAFETY: entry 0 of a list that has one.
+            if unsafe { GetAce(dacl, 0, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the entries `SetEntriesInAclW` makes for `SET_ACCESS` are
+            // allow entries, whose SID starts at `SidStart`.
+            let sid = unsafe { std::ptr::addr_of!((*(ace as *const ACCESS_ALLOWED_ACE)).SidStart) };
+            // SAFETY: two SIDs.
+            first_is_this_account = unsafe { EqualSid(sid as PSID, me) } != 0;
+        }
+        // SAFETY: two SIDs; `owner` points into the descriptor still held.
+        let owner_is_this_account = unsafe { EqualSid(owner, me) } != 0;
+        Ok(ReadBack {
+            protected: control & SE_DACL_PROTECTED != 0,
+            entries: size.AceCount,
+            first_is_this_account,
+            owner_is_this_account,
+        })
+    }
 }
 
 /// The refusal of a name not on the device's list.
@@ -1580,4 +2057,168 @@ mod tests {
             }
         }
     }
+
+    /// **A store is made once, at its named call, where the install holds
+    /// nothing a store was made for.** Where it holds people, on the device's
+    /// list or by a directory of their own (a link to one included), or the
+    /// device's identity, the install was made before the store: refused, with
+    /// nothing made, not the directory's store and not its lock, and with both
+    /// ways on said. What does not read is never nothing, and is told by its
+    /// file's name in the Kotton directory, with the way on. A store that is
+    /// there and does not open is its own answer, whatever the install holds,
+    /// and is left as it is.
+    #[test]
+    fn the_devices_store_is_made_only_where_the_install_holds_nothing_a_store_was_made_for() {
+        let nothing_made = |base: &Path| {
+            let store = DeviceStore::for_base_dir(base);
+            assert!(!store.path().exists(), "a store was made at {}", store.path().display());
+            assert!(!store.lock_path().exists(), "a lock was made beside {}", store.path().display());
+        };
+
+        // Nothing: no list, an empty list, an empty `users/`, a file under
+        // `users/`, a link under `users/` that leads nowhere.
+        for setup in ["none", "empty list", "empty users dir", "a file under users", "a link to nothing"] {
+            let dir = tempfile::tempdir().unwrap();
+            match setup {
+                "empty list" => write(&dir.path().join("system/users.json"), br#"{"users":[]}"#),
+                "empty users dir" => std::fs::create_dir_all(dir.path().join("users")).unwrap(),
+                "a file under users" => write(&dir.path().join("users/notes"), b"x"),
+                "a link to nothing" => {
+                    std::fs::create_dir_all(dir.path().join("users")).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("users/avery")).unwrap();
+                }
+                _ => {}
+            }
+            let store = the_devices_store(dir.path());
+            assert!(store.is_ok(), "{setup}: {store:?}");
+            assert_eq!(store.unwrap().open(), Ok(()), "{setup}: the store made does not open");
+            assert_eq!(
+                the_devices_store(dir.path()).map(|s| s.path().to_path_buf()),
+                Ok(DeviceStore::for_base_dir(dir.path()).path().to_path_buf()),
+                "{setup}: a second call does not answer the same store"
+            );
+        }
+
+        // What a store was made for: people on the list, a person's directory,
+        // a link to one, the device's identity.
+        for (setup, held) in [
+            ("list", Held::People),
+            ("directory", Held::People),
+            ("link", Held::People),
+            ("identity", Held::TheDevicesIdentity),
+        ] {
+            if setup == "link" && !cfg!(unix) {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            match setup {
+                "list" => write(&dir.path().join("system/users.json"), br#"{"users":[{"user_id":"avery"}]}"#),
+                "directory" => std::fs::create_dir_all(dir.path().join("users").join("avery")).unwrap(),
+                "link" => {
+                    std::fs::create_dir_all(dir.path().join("elsewhere/avery")).unwrap();
+                    std::fs::create_dir_all(dir.path().join("users")).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(dir.path().join("elsewhere/avery"), dir.path().join("users/avery"))
+                        .unwrap();
+                }
+                _ => write(&dir.path().join("device/identity.json"), br#"{"fingerprint":"did:key:z"}"#),
+            }
+            let answer = the_devices_store(dir.path());
+            assert_eq!(
+                answer.as_ref().map(|_| ()).map_err(Clone::clone),
+                Err(DeviceStoreError::MadeBeforeThis {
+                    path: DeviceStore::for_base_dir(dir.path()).path().to_path_buf(),
+                    held
+                }),
+                "{setup}"
+            );
+            let said = answer.unwrap_err().to_string();
+            for way_on in ["if an earlier Kotton made this install, it still runs it", "nothing was moved", "kotton device reset", "ends every identity"] {
+                assert!(said.contains(way_on), "{setup}: {way_on:?} is not said: {said}");
+            }
+            nothing_made(dir.path());
+        }
+
+        // What does not read is not nothing, and is named in the directory.
+        for (list, named) in [
+            (&b"not json"[..], "system/users.json: "),
+            (br#"{"people":[]}"#, "system/users.json: no list of users"),
+            (br#"{"users":"avery"}"#, "system/users.json: no list of users"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(&dir.path().join("system/users.json"), list);
+            let answer = the_devices_store(dir.path());
+            match &answer {
+                Err(DeviceStoreError::WhoIsHereUnread { what, .. }) => {
+                    assert!(what.starts_with(named), "{list:?}: {what}");
+                    assert!(!what.contains(&*dir.path().to_string_lossy()), "{list:?}: a whole path: {what}");
+                }
+                other => panic!("{list:?}: {other:?}"),
+            }
+            let said = answer.unwrap_err().to_string();
+            assert!(said.contains("The way on") && said.contains("kotton device reset"), "{list:?}: {said}");
+            nothing_made(dir.path());
+        }
+
+        // A store that is there and does not open, where the install holds nothing.
+        for (case, bytes) in [
+            ("a flat map", br#"{"kotton:device_operational_key":"hex"}"#.to_vec()),
+            ("a closed store", {
+                let parts = [TestPart { kind: "release", id: [4; ID_LEN], data: vec![] }];
+                sealed(&front(&header(&parts, b"")), &[0; 32], 1, &body(&[]))
+            }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = DeviceStore::for_base_dir(dir.path()).path().to_path_buf();
+            write(&path, &bytes);
+            let answer = the_devices_store(dir.path());
+            assert!(
+                matches!(answer, Err(DeviceStoreError::Unreadable { .. } | DeviceStoreError::Closed { .. })),
+                "{case}: {answer:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}: the file was written");
+        }
+    }
+
+    /// **The file a write lands is made by that write, owner-only at its
+    /// creation**: a file left beside the store by a write that did not finish
+    /// is not the one written into.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_a_write_lands_is_made_by_that_write() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.make().unwrap();
+        write(&store.beside_path(), b"left");
+        std::fs::set_permissions(store.beside_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Kept open, so the number of the file left is not given to another.
+        let left = std::fs::File::open(store.beside_path()).unwrap();
+        store.set_secret(MACHINE, "m").unwrap();
+        let landed = std::fs::metadata(store.path()).unwrap();
+        assert_ne!(landed.ino(), left.metadata().unwrap().ino(), "the write landed the file left beside the store");
+        assert_eq!(landed.mode() & 0o777, 0o600);
+        assert_eq!(store.get_secret(MACHINE).map_err(|e| e.to_string()), Ok(Some("m".to_string())));
+    }
+
+    /// **On Windows the store and its lock are the account's alone**: an access
+    /// list of one entry, for the account this process runs as, protected from
+    /// what the directory passes down.
+    #[cfg(windows)]
+    #[test]
+    fn the_store_and_its_lock_are_the_accounts_alone_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.make().unwrap();
+        store.set_secret(MACHINE, "m").unwrap();
+        for path in [store.path().to_path_buf(), store.lock_path()] {
+            let list = super::owner_only::read_back(&path).unwrap();
+            assert!(list.protected, "{}: the list takes what the directory passes down", path.display());
+            assert_eq!(list.entries, 1, "{}: the list has other entries", path.display());
+            assert!(list.first_is_this_account, "{}: the entry is not this account's", path.display());
+            assert!(list.owner_is_this_account, "{}: the owner is not this account", path.display());
+        }
+    }
+
 }
