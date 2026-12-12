@@ -838,48 +838,28 @@ async fn ask_door(request: &VaultRequest) -> io::Result<UserResponse> {
 }
 
 /// Create the vault at `state_dir` for `operator` and print its line as the
-/// last output (RFC-0084 V18). Its key is kept where the serving vault's
-/// secrets provider keeps it — under the settings this verb read as the
-/// daemon's unit reads them — and the line names the address and port those
-/// settings announce.
+/// last output (RFC-0084 V18). Its key is made in the device's store of the
+/// state directory, the one every start reads, on every host and wherever the
+/// state directory is; and the line names the address and port the settings
+/// announce. `KOTTON_SECRETS` is not read; a value other than `file` is refused
+/// by name before anything is made.
 async fn create(state_dir: &str, operator: &str) -> io::Result<()> {
+    kvaultd::instance::refuse_unless_the_environments_secrets_is_file(kvaultd::instance::Act::Create)?;
     // The directory first — the one write `create` makes before its lock —
     // made `0700` when absent, and on the path as given checked before it is
     // resolved: a symlinked leaf is refused here, not followed, and an
     // existing directory that is not this user's and closed is refused
     // unchanged (`instance::own_state_dir`). Then the path is decided from what
-    // it really is: `..`, a symlinked parent and a temporary directory under
-    // another name all resolve, and whether the key will outlive this process
-    // is asked of that, once.
+    // it really is: `..` and a symlinked parent resolve.
     let asked = std::path::absolute(state_dir)?;
-    // Every directory this makes, the leaf first, so a refusal removes them all
-    // and leaves the tree as it found it.
-    let made: Vec<PathBuf> = asked.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
     kvaultd::instance::own_state_dir(&asked)?;
     let state_dir = std::fs::canonicalize(&asked)?;
-    let provider = kotton_secret::SecretsProvider::for_base_dir(&state_dir);
-    if !provider.outlives_the_process() {
-        // Only directories this made, and only while empty: `remove_dir`
-        // refuses anything that holds something.
-        for dir in &made {
-            let _ = std::fs::remove_dir(dir);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} is under the system's temporary directory, where a vault's key is kept in memory only \
-                 (KOTTON_SECRETS is not read there), so the key create made would be gone when it exits and \
-                 the vault could never start: nothing was created — give a state directory outside it",
-                state_dir.display()
-            ),
-        ));
-    }
     let public_ip = match std::env::var("KOTTON_PUBLIC_ADDR") {
         Ok(v) if !v.trim().is_empty() => Some(kotton_net::resolve_advertise(&format!("{}:0", v.trim())).await?.ip()),
         _ => None,
     };
     let port = std::env::var("KOTTON_PEER_LISTEN_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
-    let line = kvaultd::instance::create_recorded(&state_dir, provider, operator, kvaultd::instance::hint(public_ip, port)).await?;
+    let line = kvaultd::instance::create(&state_dir, operator, kvaultd::instance::hint(public_ip, port)).await?;
     if line.hint().is_empty() {
         eprintln!(
             "this vault announces no address (KOTTON_PUBLIC_ADDR and KOTTON_PEER_LISTEN_PORT), so its line names \

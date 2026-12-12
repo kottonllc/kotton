@@ -9,9 +9,8 @@
 //! this machine and runs `create` as whoever runs it; that it runs it as the
 //! vault's own user under root is `cargo xtask release-server-test`'s, with the
 //! user database stood in for. The root is under cargo's temporary directory
-//! for this crate, not the system's, so the vault's key is kept in a file
-//! (`KOTTON_SECRETS=file`) as on a host, and the line names the key a start
-//! would prove.
+//! for this crate; the vault's key is kept in the device's store of its state
+//! directory as on a host, and the line names the key a start would prove.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};

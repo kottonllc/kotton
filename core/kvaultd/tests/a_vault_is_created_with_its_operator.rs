@@ -4,10 +4,8 @@
 //! amendment of 2026-10-01: V18, V19, V20).
 //!
 //! The state directory is under cargo's own temporary directory for this
-//! crate's tests, not the system's: a base directory under the system temp dir
-//! is a throwaway root to the vault, which then keeps its key in memory, and
-//! the key `create` makes would not be the key the start proves. Under it,
-//! `KOTTON_SECRETS=file` keeps the key in a `0600` file, as on a host.
+//! crate's tests. A vault keeps its key in the device's store of its state
+//! directory wherever that is, so no setting is given for it, as on a host.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -56,7 +54,6 @@ impl Host {
     fn told(&self, mut c: Command) -> Command {
         c.env_clear()
             .env("PATH", PATH)
-            .env("KOTTON_SECRETS", "file")
             .env("KOTTON_BASE_DIR", self.state())
             .env("KOTTON_PUBLIC_ADDR", "localhost")
             .env("KOTTON_PEER_LISTEN_PORT", self.port.to_string())
@@ -167,10 +164,49 @@ fn a_services_start_prints_its_line_and_no_secret() {
         found.extend(tokens_of_32_hex(bytes).into_iter().map(|t| format!("{what}: {t}")));
     }
     found.extend(tokens_of_32_hex(text.as_bytes()).into_iter().map(|t| format!("the start's log: {t}")));
+    let store = host.state().join("system/device-store");
+    let part_ids = part_ids_of(&std::fs::read(&store).expect("the vault's key is in the device's store"));
+    assert!(!part_ids.is_empty(), "the device's store names no part");
     for (path, bytes) in kept(&host.state()) {
-        found.extend(tokens_of_32_hex(&bytes).into_iter().map(|t| format!("{}: {t}", path.display())));
+        let tokens = tokens_of_32_hex(&bytes).into_iter();
+        // The device's store's header names each of its parts by a random
+        // 16-byte id, in hex: the one 32-hex run a vault keeps that is no
+        // secret, read from the header itself and passed over by value alone.
+        let tokens = tokens.filter(|t| !(path == store && part_ids.contains(t)));
+        found.extend(tokens.map(|t| format!("{}: {t}", path.display())));
     }
     assert!(found.is_empty(), "a 32-hex token was printed or kept:\n{}", found.join("\n"));
+}
+
+/// A start expected to be refused, run to its end — or, where it is still
+/// running after 30 s, killed and failed as a start that was not refused,
+/// rather than waited on for as long as it serves.
+fn a_start_that_ends(start: &mut Command) -> Output {
+    let mut child = start.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!("the start was not refused, and still ran after 30 s: {}", said(&out));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The ids of the parts a device's store's header names, read as the format
+/// lays it out: its first line, the header's length in four bytes, the header.
+fn part_ids_of(store: &[u8]) -> Vec<String> {
+    let rest = store.strip_prefix(b"kotton-device-store\n").expect("a device's store");
+    let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&rest[4..4 + len]).expect("its header");
+    header["parts"]
+        .as_array()
+        .expect("its parts")
+        .iter()
+        .map(|part| part["id"].as_str().expect("a part's id").to_string())
+        .collect()
 }
 
 /// **A vault whose state names no operator does not start**: it exits
@@ -206,118 +242,111 @@ fn create_refuses_while_an_instance_runs_on_the_state() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("held by another kvaultd"), "{}", said(&out));
 }
 
-/// **`create` refuses a state directory whose key would not outlive it**: under
-/// the system's temporary directory a vault's secrets provider is an in-process
-/// store, so a key made there is gone when `create` exits and the vault could
-/// never start. It exits non-zero, names `KOTTON_SECRETS` and why, and makes
-/// nothing.
+/// **A vault's key is in the device's store on every host, a temporary
+/// directory's too**: created under the system's temporary directory, the
+/// vault's key is in `system/device-store` there, nothing records how it is
+/// kept, and a start serves with the line `create` printed.
 #[test]
-fn create_refuses_a_state_whose_key_would_not_outlive_it() {
+fn a_vault_under_the_temporary_directory_keeps_its_key_in_the_devices_store_and_starts() {
     let host = Host::new("throwaway");
     let state = std::env::temp_dir().join(format!("kvaultd-throwaway-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
+    let spelled = state.display().to_string();
+    let out = host.kvaultd().args(["create", "--state-dir", &spelled, "--operator", OPERATOR]).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = InstanceLine::parse(stdout.lines().last().unwrap_or_default()).unwrap_or_else(|e| panic!("{e}: {}", said(&out)));
+    assert!(state.join("system/device-store").is_file(), "the key is not in the device's store");
+    assert!(!state.join("system/secrets-provider").exists(), "how the key is kept was recorded beside the store");
+
+    let log = host.dir.join("throwaway.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let mut child = host
+        .kvaultd()
+        .env("KOTTON_BASE_DIR", &state)
+        .env("RUST_LOG", "info")
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .spawn()
+        .unwrap();
+    let text = serving(&mut child, &log);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&state);
+    assert!(text.lines().any(|l| l == line.to_text()), "the start served another key than creation's:\n{text}");
+}
+
+/// **`KOTTON_SECRETS` is not read: set to anything but `file`, `create` and a
+/// start are each refused by name, and change nothing**; set to `file`, both
+/// go on as with it unset. The refusal says what a vault keeps where, and to
+/// unset it.
+#[test]
+fn kotton_secrets_other_than_file_is_refused_by_name_and_file_is_accepted() {
+    let host = Host::new("secrets-env");
+    let state = host.state().display().to_string();
     let out = host
         .kvaultd()
-        .args(["create", "--state-dir", &state.display().to_string(), "--operator", OPERATOR])
+        .env("KOTTON_SECRETS", "keychain")
+        .args(["create", "--state-dir", &state, "--operator", OPERATOR])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("KOTTON_SECRETS") && err.contains("never start"), "{}", said(&out));
-    assert!(!state.exists(), "the refused create made the state directory");
-}
+    assert!(err.contains("KOTTON_SECRETS is set to `keychain`") && err.contains("unset KOTTON_SECRETS"), "{}", said(&out));
+    assert!(err.contains("nothing was created"), "{}", said(&out));
+    assert!(!host.state().exists(), "the refused create made the state directory");
 
-/// **Whether the key outlives `create` is decided from the real path**: a state
-/// directory spelled with `..` that resolves under the system's temporary
-/// directory, or reached through a symlinked parent that points there, is the
-/// throwaway root it really is — refused, naming `KOTTON_SECRETS`, and nothing
-/// left behind. Decided from the spelling, both were written as a vault that
-/// could never start.
-#[test]
-fn create_decides_from_the_real_path_and_refuses_a_throwaway_root_however_spelled() {
-    let host = Host::new("spelled");
-    let tmp = std::env::temp_dir().canonicalize().unwrap();
-    // The assessor's probe: through a directory outside it, then `..`.
-    let dotted = format!("/usr/..{}/kvaultd-dotted-{}", tmp.display(), std::process::id());
-    let link = host.dir.join("looks-durable");
-    std::os::unix::fs::symlink(&tmp, &link).unwrap();
-    let linked = link.join(format!("kvaultd-linked-{}", std::process::id()));
-    // And parents that did not exist: every directory `create` made goes.
-    let deep_top = tmp.join(format!("kvaultd-deep-{}", std::process::id()));
-    let deep = deep_top.join("a/b");
-    for state in [PathBuf::from(&dotted), linked, deep] {
-        let _ = std::fs::remove_dir_all(&state);
-        let out = host
-            .kvaultd()
-            .args(["create", "--state-dir", &state.display().to_string(), "--operator", OPERATOR])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{}: {}", state.display(), said(&out));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("KOTTON_SECRETS"), "{}", said(&out));
-        assert!(!state.exists(), "{} was left behind", state.display());
-    }
-    assert!(!deep_top.exists(), "a parent create made was left behind");
-}
+    let out = host
+        .kvaultd()
+        .env("KOTTON_SECRETS", "file")
+        .args(["create", "--state-dir", &state, "--operator", OPERATOR])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "`file` is accepted: {}", said(&out));
+    let before = kept(&host.state());
 
-/// **A start under another secrets provider than the vault was created under is
-/// refused, naming both** — `create` records the provider it kept the key in,
-/// and the start compares, rather than each deriving it from the path at its own
-/// moment. Created under `file`, started with no `KOTTON_SECRETS` (the
-/// keychain): refused before the runtime is built, and the message says
-/// `file` and `keychain`, not that there is no key.
-#[test]
-fn a_start_under_another_provider_than_creation_is_refused_naming_both() {
-    let host = Host::new("provider");
-    assert!(host.create(OPERATOR).status.success());
-    let recorded = std::fs::read_to_string(host.state().join("system/secrets-provider")).unwrap();
-    assert_eq!(recorded.trim(), "file");
-    let out = host.kvaultd().env_remove("KOTTON_SECRETS").output().unwrap();
+    let out = a_start_that_ends(host.kvaultd().env("KOTTON_SECRETS", "keychain"));
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("`file`") && err.contains("`keychain`") && err.contains("KOTTON_SECRETS"), "{}", said(&out));
-}
+    assert!(err.contains("KOTTON_SECRETS is set to `keychain`") && err.contains("the vault does not start"), "{}", said(&out));
+    assert_eq!(kept(&host.state()), before, "the refused start changed the state");
 
-/// **A vault operated before the record existed gets one at its first start**:
-/// `create` refuses operated state, so only a start can write it. That start,
-/// under the lock, finds the key under its own provider and records it; a
-/// later start under another provider is then refused, naming both. The record
-/// is never authority — it only ever refuses.
-#[test]
-fn an_operated_vault_with_no_record_records_its_provider_at_its_first_start() {
-    let host = Host::new("unrecorded");
-    assert!(host.create(OPERATOR).status.success());
-    let record = host.state().join("system/secrets-provider");
-    std::fs::remove_file(&record).unwrap();
-    let (mut child, log) = host.start();
+    let (mut child, log) = {
+        let log = host.dir.join("file.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let child = host
+            .kvaultd()
+            .env("KOTTON_SECRETS", "file")
+            .env("RUST_LOG", "info")
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap();
+        (child, log)
+    };
     serving(&mut child, &log);
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(std::fs::read_to_string(&record).expect("the start wrote the record").trim(), "file");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-    let out = host.kvaultd().env_remove("KOTTON_SECRETS").output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("`file`") && err.contains("`keychain`"), "{}", said(&out));
 }
 
-/// **The record is written only after the key is found**: an unrecorded vault
-/// started under a provider that holds no key for it is refused, and leaves
-/// no `system/secrets-provider` behind — a record written before the key was
-/// found would name a provider that proved nothing, and refuse the right one
-/// at every start after.
+/// **A start whose device's store is gone is refused with the way on**, and
+/// makes no store and no key: a vault from before the device's store, or one
+/// whose store was removed, is not started over a new key.
 #[test]
-fn an_unrecorded_start_that_finds_no_key_records_nothing() {
-    let host = Host::new("unproved");
+fn a_start_with_no_devices_store_is_refused_with_the_way_on_and_makes_none() {
+    let host = Host::new("storeless");
     assert!(host.create(OPERATOR).status.success());
-    let record = host.state().join("system/secrets-provider");
-    std::fs::remove_file(&record).unwrap();
-    let out = host.kvaultd().env_remove("KOTTON_SECRETS").output().unwrap();
+    let store = host.state().join("system/device-store");
+    std::fs::remove_file(&store).unwrap();
+    let out = a_start_that_ends(&mut host.kvaultd());
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("KOTTON_SECRETS"), "{}", said(&out));
-    assert!(!record.exists(), "a start that found no key recorded its provider");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("created before the device's store") && err.contains("create a new vault in an empty state directory"),
+        "{}",
+        said(&out)
+    );
+    assert!(!store.exists(), "the refused start made a store");
 }
 
 /// The permission bits of `path`'s own entry, a symlink's not followed.
@@ -423,13 +452,13 @@ fn create_makes_an_absent_state_directory_0700() {
     assert_eq!(mode_of(&state.join("system")), 0o700, "system/");
 }
 
-/// **(6) `create` refuses a `0755` state directory before it opens the
-/// secrets provider**: under `KOTTON_SECRETS=file`, over an existing state
-/// directory at `0755` holding a `system/secrets.json` that does not parse,
-/// `create` prints the `chmod 700` sentence, not the secrets store's error,
+/// **(6) `create` refuses a `0755` state directory before it opens anything
+/// under it**: over an existing state directory at `0755` holding a
+/// `system/secrets.json` that does not parse, `create` prints the `chmod 700`
+/// sentence, not that file's error,
 /// and leaves the directory `0755` holding only what the test put there.
 #[test]
-fn create_refuses_a_0755_state_directory_before_it_opens_the_secrets_provider() {
+fn create_refuses_a_0755_state_directory_before_it_opens_anything_under_it() {
     let host = Host::new("before-secrets");
     let state = host.state();
     std::fs::create_dir_all(state.join("system")).unwrap();
@@ -444,14 +473,14 @@ fn create_refuses_a_0755_state_directory_before_it_opens_the_secrets_provider() 
     assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1, "create made something beside system/");
 }
 
-/// **A vault's start refuses a `0755` state directory before it opens the
-/// secrets provider** (`TASK-the-base-dir-and-system-are-said-to-be-0700-and-nothing-makes-them-so`,
-/// (i′)): started bare under `KOTTON_SECRETS=file`, over a created vault whose
+/// **A vault's start refuses a `0755` state directory before it opens its
+/// stores** (`TASK-the-base-dir-and-system-are-said-to-be-0700-and-nothing-makes-them-so`,
+/// (i′)): started bare, over a created vault whose
 /// state directory is then `0755` and whose `system/secrets.json` is then made
-/// unparseable, it exits non-zero with the `chmod 700` sentence, not a
-/// secrets-store error, and leaves the directory `0755`.
+/// unparseable, it exits non-zero with the `chmod 700` sentence, not that
+/// file's error, and leaves the directory `0755`.
 #[test]
-fn a_vault_start_refuses_a_0755_state_directory_before_it_opens_the_secrets_provider() {
+fn a_vault_start_refuses_a_0755_state_directory_before_it_opens_its_stores() {
     let host = Host::new("start-before-secrets");
     assert!(host.create(OPERATOR).status.success());
     let state = host.state();

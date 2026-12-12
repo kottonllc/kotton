@@ -631,7 +631,7 @@ pub(crate) mod tests {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, door) = a_door();
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        crate::instance::tests::created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
             .await
             .expect("a vault");
@@ -693,7 +693,7 @@ pub(crate) mod tests {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, door) = a_door();
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        crate::instance::tests::created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
         .await
         .expect("a vault");
@@ -775,7 +775,7 @@ pub(crate) mod tests {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, endpoint) = a_door();
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        crate::instance::tests::created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), endpoint.clone(), secrets)
         .await
         .expect("a vault");
@@ -821,7 +821,7 @@ pub(crate) mod tests {
     /// admission keys (`keys`) or with none.
     async fn a_vault_standing_at_a_relay(base: &std::path::Path, door: IpcEndpoint, keys: bool) -> crate::Vault {
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base, secrets.as_ref()).await;
+        crate::instance::tests::created(base).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.to_owned(), door, secrets)
         .await
         .expect("a vault");
@@ -976,7 +976,7 @@ pub(crate) mod tests {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, door) = a_door();
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        crate::instance::tests::created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets).await.expect("a vault");
         let text = |k: kotton_net::rendezvous::AdmissionKey| kotton_wire::ipc::SecretText::new(k.to_text());
         let stand = kotton_wire::rendezvous::Stand { key: hex::encode(relay), hint: url, mine: Some(text(key(10))), opens: Some(text(key(11))) };
@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
         let base = crate::instance::tests::a_state_dir();
         let (_door_dir, door) = a_door();
         let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path(), secrets.as_ref()).await;
+        crate::instance::tests::created(base.path()).await;
         let vault = Arc::new(crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets).await.expect("a vault"));
         vault.start_peer_listener_background(0).await.expect("the listener binds");
         let runtime = &vault.peer.runtime;

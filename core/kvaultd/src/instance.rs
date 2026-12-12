@@ -13,10 +13,18 @@
 //! enrol`: an operator added later is added at the running vault's door.
 //!
 //! **What existing state is, is read from the state.** The vault's machine db
-//! (`system/agent.db`) is the file a vault opens; whether a key file exists is
-//! not the test, because where the vault's key lives depends on its secrets
-//! provider, and a test that looked for a file would read a vault under another
-//! provider as absent and mint a new key over it.
+//! (`system/agent.db`) is the file a vault opens.
+//!
+//! **The vault's key is in the device's store** of its state directory,
+//! `system/device-store`, on every host: made there by `create`, where the
+//! state holds nothing a store was made for, and read there alone by every
+//! start ([`the_vaults_store`]). A start never makes a store or a key. Every
+//! other entry a vault keeps, which names its tenants, is in the file
+//! `system/secrets.json` beside it ([`other_entries`]), on every host as
+//! well, so no setting chooses where either is and nothing beside the store
+//! records it: the store's own header says how it is kept. `KOTTON_SECRETS`
+//! is not read, and a value other than `file` is refused by name
+//! ([`refuse_unless_secrets_is_file`]).
 //!
 //! **A vault with no operator does not start.** [`refuse_unless_operated`] runs
 //! before the vault binds any port or door, and ends the start with one
@@ -29,7 +37,7 @@
 //! pooled SQLite whose writer waits for SQLite's own lock, which serialises
 //! writes and does not keep a second process out; this does.
 
-use kotton_secret::SecretsProvider;
+use kotton_secret::{DeviceStore, DeviceStoreError};
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::ipc::OperatedService;
 use kotton_wire::line::InstanceLine;
@@ -114,34 +122,134 @@ pub async fn refuse_unless_operated(state_dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the secrets provider a vault is started with holds its key: a start
-/// never makes a key over existing state, as `create` never does. A vault
-/// that was created always has one, so none here — or one that does not read
-/// as a key — is a start under settings other than the ones it was created
-/// under (another `KOTTON_SECRETS`), and minting would make it a vault nobody
-/// knows, printing a line with a key no desktop expects. Refused, naming that.
+/// The way on where a vault's state holds no store a start can use: the
+/// kvaultd that made the state, where that was an earlier one, still runs it;
+/// or a new vault, with a new key, in an empty state directory.
+pub const A_NEW_VAULT_IS_THE_WAY_ON: &str = "if an earlier kvaultd created this vault, it still runs it, since \
+     nothing was moved; or create a new vault in an empty state directory (`kvaultd create --state-dir <dir> \
+     --operator <key>`) and enrol its line at the operator's desktop: a new vault has a new key, and keeps \
+     nothing of this one's. Carrying a vault's key over is not built yet";
+
+/// A vault's refusal over its device's store: what was found, what did not
+/// happen, and the way on, in the vault's words (`act`, `create` or a start).
+fn store_refused(state_dir: &Path, e: DeviceStoreError, act: Act) -> io::Error {
+    let at = state_dir.display();
+    let refused = act.refused();
+    let (kind, said) = match e {
+        DeviceStoreError::Absent { path } => (
+            io::ErrorKind::NotFound,
+            format!(
+                "the vault at {at} has no device's store at {}: it was created before the device's store, or its \
+                 store is gone, {refused}. The way on: {A_NEW_VAULT_IS_THE_WAY_ON}",
+                path.display()
+            ),
+        ),
+        DeviceStoreError::MadeBeforeThis { path, held } => (
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{at} holds {held} and no device's store at {}: it was made before the device's store, or its \
+                 store is gone, {refused}. The way on: {A_NEW_VAULT_IS_THE_WAY_ON}",
+                path.display()
+            ),
+        ),
+        DeviceStoreError::WhoIsHereUnread { what, .. } => (
+            io::ErrorKind::InvalidData,
+            format!(
+                "{at} has no device's store, and what it holds could not be read ({what}), {refused}. The way on: \
+                 make that file readable by the user kvaultd runs as, or put it back from a copy of the state \
+                 directory, and {} again",
+                act.verb()
+            ),
+        ),
+        e @ (DeviceStoreError::Closed { .. } | DeviceStoreError::Newer { .. }) => (
+            io::ErrorKind::InvalidData,
+            format!("{e}; {refused}. The way on: run the kvaultd that keeps it so, or {A_NEW_VAULT_IS_THE_WAY_ON}"),
+        ),
+        e @ DeviceStoreError::Unreadable { .. } => (
+            io::ErrorKind::InvalidData,
+            format!(
+                "{e}; {refused}. The way on: put back a copy of the state directory from before it broke, or \
+                 {A_NEW_VAULT_IS_THE_WAY_ON}"
+            ),
+        ),
+        e => (io::ErrorKind::Other, format!("{e}; {refused}")),
+    };
+    io::Error::new(kind, said)
+}
+
+/// The device's store of the vault at `state_dir`, opened, for a start or for
+/// `create` over a vault already there: never made, so a store that is not
+/// open is refused in the vault's words ([`store_refused`]).
+pub fn the_vaults_store(state_dir: &Path) -> io::Result<DeviceStore> {
+    let store = DeviceStore::for_base_dir(state_dir);
+    store.open().map_err(|e| store_refused(state_dir, e, Act::Start))?;
+    Ok(store)
+}
+
+/// Whether the vault's device's store holds its key: a start never makes a key
+/// over a vault's state, as `create` never does. A vault that was created
+/// always has one, so none here is refused, naming the way on.
 ///
-/// A provider that could not be read, or holds a value that is not a key, is
-/// refused with that error rather than as one that holds no key: the remedy
-/// differs (unlock the keychain, not change the settings), and the key may well
-/// be there.
-pub fn refuse_unless_keyed(state_dir: &Path, secrets: &(dyn SecretsStore + Send + Sync)) -> io::Result<()> {
-    match kotton_device::runtime::stored_machine_key(secrets) {
+/// A store that could not be read, or holds a value that is not a key, is
+/// refused with that error rather than as one that holds no key: the key may
+/// well be there.
+pub fn refuse_unless_keyed(state_dir: &Path, store: &(dyn SecretsStore + Send + Sync)) -> io::Result<()> {
+    match kotton_device::runtime::stored_machine_key(store) {
         Ok(Some(_)) => Ok(()),
         Err(e) => Err(io::Error::other(format!(
-            "the vault at {} could not read its key from the secrets provider it was started with, so it \
-             does not start: {e}",
+            "the vault at {} could not read its key from its device's store, so it does not start: {e}",
             state_dir.display()
         ))),
         Ok(None) => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "the vault at {} has no key in the secrets provider it was started with, so it does not start: \
-                 a start never makes a new key over a vault's state — start it with the settings it was created \
-                 under (KOTTON_SECRETS)",
+                "the vault at {} has no key in its device's store, so it does not start: a start never makes a \
+                 new key over a vault's state. The way on: {A_NEW_VAULT_IS_THE_WAY_ON}",
                 state_dir.display()
             ),
         )),
+    }
+}
+
+/// Every entry a vault keeps that is not the device's: the file
+/// `system/secrets.json` under `state_dir`, on every host. A file there that
+/// does not read is an error, never an empty store.
+pub fn other_entries(state_dir: &Path) -> io::Result<std::sync::Arc<dyn SecretsStore + Send + Sync>> {
+    let file = kotton_secret::FileSecrets::for_base_dir(state_dir).map_err(|e| {
+        io::Error::other(format!(
+            "the vault at {}: its entries in system/secrets.json could not be read, so it does not start: {e}",
+            state_dir.display()
+        ))
+    })?;
+    Ok(std::sync::Arc::new(file))
+}
+
+/// `KOTTON_SECRETS`, as a vault answers it: not read, and refused by name
+/// where set to anything but `file`, since an operator who set it expects a
+/// store the vault no longer chooses. `file` is what a vault keeps on every
+/// host, so it is accepted and changes nothing.
+pub fn refuse_unless_secrets_is_file(set: Option<&str>, act: Act) -> io::Result<()> {
+    match set {
+        None | Some("file") => Ok(()),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "KOTTON_SECRETS is set to `{other}`, which kvaultd does not read, {}: a vault keeps its own key in \
+                 the device's store (system/device-store) and its other entries in system/secrets.json, on every \
+                 host. The way on: unset KOTTON_SECRETS, or set it to `file`, and {} again",
+                act.refused(),
+                act.verb()
+            ),
+        )),
+    }
+}
+
+/// [`refuse_unless_secrets_is_file`] over this process's environment.
+pub fn refuse_unless_the_environments_secrets_is_file(act: Act) -> io::Result<()> {
+    match std::env::var("KOTTON_SECRETS") {
+        Ok(set) => refuse_unless_secrets_is_file(Some(&set), act),
+        Err(std::env::VarError::NotPresent) => Ok(()),
+        Err(std::env::VarError::NotUnicode(_)) => refuse_unless_secrets_is_file(Some("(not text)"), act),
     }
 }
 
@@ -170,100 +278,18 @@ pub fn line_standing_at(hint: String, key: [u8; 32], relay: Option<([u8; 32], ko
     InstanceLine { relay, ..line(hint, key) }
 }
 
-/// The file under the state's `system/` that records which secrets provider
-/// `kvaultd create` kept the vault's key in — `file`, `keychain` — so a start
-/// compares its own provider against the one the key is in, rather than each
-/// re-deriving it from the path's spelling at its own moment
-/// ([`refuse_unless_started_as_created`]).
-pub const PROVIDER_FILE: &str = "secrets-provider";
-
-fn provider_file(state_dir: &Path) -> PathBuf {
-    state_dir.join("system").join(PROVIDER_FILE)
-}
-
-/// The provider `create` recorded for the vault at `state_dir`, if it recorded
-/// one — a vault created in process, by a caller that holds its store, has none.
-pub fn recorded_provider(state_dir: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(provider_file(state_dir)) {
-        Ok(text) => Ok(Some(text.trim().to_string())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Write `provider` as the record of which provider holds the vault's key,
-/// `0600`. Written by `create`, and by the first start of a vault created
-/// before the record existed, once that start has found the key there.
-///
-/// **The record is never authority.** It grants nothing and chooses nothing:
-/// the provider is still chosen by the settings, and the key is still read from
-/// it. A record that disagrees with the start only refuses the start
-/// ([`refuse_unless_started_as_created`]); one that is missing only means the
-/// next start that finds the key writes it.
-pub fn record_provider(state_dir: &Path, provider: SecretsProvider) -> io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    use std::io::Write as _;
-    opts.open(provider_file(state_dir))?.write_all(format!("{}\n", provider.name()).as_bytes())
-}
-
-/// A start under another secrets provider than the vault was created under is
-/// refused, naming both: the key is in the one `create` recorded, and the start
-/// would look for it in the other.
-pub fn refuse_unless_started_as_created(state_dir: &Path, provider: SecretsProvider) -> io::Result<()> {
-    match recorded_provider(state_dir)? {
-        Some(created) if created != provider.name() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "the vault at {} was created under the `{created}` secrets provider and is started under \
-                 `{}`, so it does not start: its key is where `{created}` keeps it — start it with the settings \
-                 it was created under (KOTTON_SECRETS)",
-                state_dir.display(),
-                provider.name()
-            ),
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// [`create`], as `kvaultd create` runs it: the key kept by `provider`, and
-/// `provider` recorded in the state for every start to compare against.
-pub async fn create_recorded(
-    state_dir: &Path,
-    provider: SecretsProvider,
-    operator: &str,
-    hint: String,
-) -> io::Result<InstanceLine> {
-    // The check before the provider is opened: under `KOTTON_SECRETS=file`
-    // the open reads `system/secrets.json`, and its error would otherwise be
-    // what a refused directory prints.
-    own_state_dir(state_dir)?;
-    let secrets = provider.open(state_dir).map_err(io::Error::other)?;
-    create_with(state_dir, secrets.as_ref(), Some(provider), operator, hint).await
-}
-
 /// Create the vault at `state_dir` for `operator` (64 hex), or adopt the state
 /// there when it names no operator, and return the vault's line (RFC-0084
-/// V18). `secrets` is the provider the vault's own key is kept in — the one
-/// the serving vault reads; held by an in-process caller, which records none.
-pub async fn create(
-    state_dir: &Path,
-    secrets: &(dyn SecretsStore + Send + Sync),
-    operator: &str,
-    hint: String,
-) -> io::Result<InstanceLine> {
-    create_with(state_dir, secrets, None, operator, hint).await
+/// V18). The vault's own key is kept in the device's store of `state_dir`,
+/// which a new vault's creation makes, and which every start reads.
+pub async fn create(state_dir: &Path, operator: &str, hint: String) -> io::Result<InstanceLine> {
+    create_with(state_dir, operator, hint).await
 }
 
 /// What the state directory is checked for: the sentence a refusal ends with
 /// says what did not happen and what to run instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Act {
+pub enum Act {
     Create,
     Start,
 }
@@ -276,7 +302,7 @@ impl Act {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// What to run again.
     fn verb(self) -> &'static str {
         match self {
             Act::Create => "run create",
@@ -305,11 +331,10 @@ impl Act {
 /// it did not make. Nothing under the state directory is checked.
 ///
 /// It runs before anything under the state directory is opened: `kvaultd
-/// create` calls it on the path as given, before it canonicalizes;
-/// [`create_recorded`] before its secrets provider is opened; and `create`
-/// before its [`StateLock`]. So the order is the check, then
-/// `SecretsProvider::open`, then the lock, and an in-process caller is held to
-/// it as the binary is.
+/// create` calls it on the path as given, before it canonicalizes, and
+/// `create` before its [`StateLock`]. So the order is the check, then the
+/// lock, then the device's store, and an in-process caller is held to it as
+/// the binary is.
 pub fn own_state_dir(state_dir: &Path) -> io::Result<()> {
     if kotton_common::fs::create_dir_all_owner_only(state_dir)? {
         return Ok(());
@@ -320,7 +345,7 @@ pub fn own_state_dir(state_dir: &Path) -> io::Result<()> {
 /// The check half of [`own_state_dir`], for a start: it never makes the state
 /// directory, and an absent one is refused as a vault never created, naming
 /// `kvaultd create` (`TASK-the-base-dir-and-system-are-said-to-be-0700-and-nothing-makes-them-so`).
-/// Run by `Vault::new` before its secrets provider is opened and by
+/// Run by `Vault::new` before anything under the state is opened and by
 /// `Vault::open` before its lock.
 pub fn check_state_dir(state_dir: &Path) -> io::Result<()> {
     check(state_dir, Act::Start)
@@ -400,23 +425,17 @@ fn user_name(uid: u32) -> String {
         .unwrap_or_else(|| uid.to_string())
 }
 
-/// `create`'s refusal when the provider could not answer whether it holds the
+/// `create`'s refusal when the store could not answer whether it holds the
 /// vault's key: nothing was created, and nothing was made over a key it may hold.
 fn unreadable_key(state_dir: &Path, e: anyhow::Error) -> io::Error {
     io::Error::other(format!(
-        "{}: the secrets provider could not be read, so nothing was created and no key was made over one \
-         it may hold: {e}",
+        "{}: the device's store could not be read, so nothing was created and no key was made over one it may \
+         hold: {e}",
         state_dir.display()
     ))
 }
 
-async fn create_with(
-    state_dir: &Path,
-    secrets: &(dyn SecretsStore + Send + Sync),
-    provider: Option<SecretsProvider>,
-    operator: &str,
-    hint: String,
-) -> io::Result<InstanceLine> {
+async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Result<InstanceLine> {
     let operator = crate::operator::parse_key(operator)?;
     // The directory the lock lives in: made `0700` when it is not there — the
     // one write before the lock — and otherwise used only if it is this user's
@@ -445,27 +464,31 @@ async fn create_with(
                 ),
             ));
         }
-        // 4. Adopted: its own key, from its own provider, or nothing at all.
-        kotton_device::runtime::stored_machine_key(secrets)
+        // 4. Adopted: its own key, from its own device's store, which is
+        // opened and never made, or nothing at all.
+        let store = DeviceStore::for_base_dir(state_dir);
+        store.open().map_err(|e| store_refused(state_dir, e, Act::Create))?;
+        kotton_device::runtime::stored_machine_key(&store)
             .map_err(|e| unreadable_key(state_dir, e))?
             .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "{} holds a vault, and its secrets provider holds no key for it, so nothing was created: \
-                     create never makes a new key over a vault's state — run it with the settings the vault \
-                     runs under (KOTTON_SECRETS)",
-                    state_dir.display()
-                ),
-            )
-        })?
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} holds a vault, and its device's store holds no key for it, so nothing was created: \
+                         create never makes a new key over a vault's state. The way on: {A_NEW_VAULT_IS_THE_WAY_ON}",
+                        state_dir.display()
+                    ),
+                )
+            })?
     } else {
-        // 6. A new vault's own key — one the provider already keeps is kept, and
-        // one is made only when the provider answered that it holds none: a
-        // provider it could not read may hold one, and is refused.
-        match kotton_device::runtime::stored_machine_key(secrets).map_err(|e| unreadable_key(state_dir, e))? {
+        // 6. A new vault's own key, in the device's store, made where the
+        // state holds nothing a store was made for. One the store already
+        // keeps is kept, and one is made only when the store answered that it
+        // holds none: a store it could not read may hold one, and is refused.
+        let store = kotton_secret::the_devices_store(state_dir).map_err(|e| store_refused(state_dir, e, Act::Create))?;
+        match kotton_device::runtime::stored_machine_key(&store).map_err(|e| unreadable_key(state_dir, e))? {
             Some(key) => key,
-            None => kotton_device::runtime::make_machine_key(secrets).map_err(|e| io::Error::other(e.to_string()))?,
+            None => kotton_device::runtime::make_machine_key(&store).map_err(|e| io::Error::other(e.to_string()))?,
         }
     };
     // 5 and 7. The state, and the operator as its first row.
@@ -475,10 +498,6 @@ async fn create_with(
     let enrolled = kotton_peer::daemon::db::enrol_operator_key(&db, operator.as_bytes()).await;
     db.close().await;
     enrolled?;
-    // Which provider holds the key, recorded once, for every start to compare.
-    if let Some(provider) = provider {
-        record_provider(state_dir, provider)?;
-    }
     tracing::info!(
         adopted = existing,
         operator = %hex::encode(operator.as_bytes()),
@@ -521,10 +540,29 @@ pub(crate) mod tests {
 
     /// A vault created at `base` for a key this returns — what every test that
     /// starts a vault in this crate does first.
-    pub(crate) async fn created(base: &Path, secrets: &(dyn SecretsStore + Send + Sync)) -> String {
+    pub(crate) async fn created(base: &Path) -> String {
         let (_, operator) = a_key();
-        create(base, secrets, &operator, String::new()).await.expect("the vault is created");
+        create(base, &operator, String::new()).await.expect("the vault is created");
         operator
+    }
+
+    /// The vault's key, read from the device's store of its state directory,
+    /// the one place a vault keeps it.
+    fn the_key(base: &Path) -> Option<ed25519_dalek::SigningKey> {
+        kotton_device::runtime::stored_machine_key(&DeviceStore::for_base_dir(base)).unwrap()
+    }
+
+    /// The device's store of `base`, as bytes: what a refusal must leave as it
+    /// found.
+    fn store_bytes(base: &Path) -> Option<Vec<u8>> {
+        std::fs::read(DeviceStore::for_base_dir(base).path()).ok()
+    }
+
+    /// A device's store at `base` that does not read: bytes that are not one.
+    fn an_unreadable_store(base: &Path) {
+        let path = DeviceStore::for_base_dir(base).path().to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"this is not a device's store").unwrap();
     }
 
     async fn operators(base: &Path) -> Vec<[u8; 32]> {
@@ -551,16 +589,19 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_instance_is_created_for_its_operators_key_and_creation_prints_its_line() {
         let base = a_state_dir();
-        let secrets = MemorySecrets::new();
         let (_, operator) = a_key();
-        let line = create(base.path(), &secrets, &operator, "vault.example:7710".into()).await.unwrap();
-        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().expect("its own key is made");
+        let line = create(base.path(), &operator, "vault.example:7710".into()).await.unwrap();
+        let key = the_key(base.path()).expect("its own key is made in the device's store");
         assert_eq!(
             line,
             InstanceLine::new(OperatedService::Vault, "vault.example:7710", key.verifying_key().to_bytes()).unwrap()
         );
         assert_eq!(operators(base.path()).await, [unhex(&operator)], "the key it was created for is its first operator");
         assert!(machine_db(base.path()).exists());
+        assert!(
+            !base.path().join("system/secrets-provider").exists(),
+            "nothing beside the store records how it is kept"
+        );
     }
 
     /// **A second `create`, with another key, over a vault that has an
@@ -568,21 +609,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn creating_over_an_existing_instance_refuses_and_changes_nothing() {
         let base = a_state_dir();
-        let secrets = MemorySecrets::new();
         let (_, first) = a_key();
-        let line = create(base.path(), &secrets, &first, String::new()).await.unwrap();
+        let line = create(base.path(), &first, String::new()).await.unwrap();
         // At `0700`, the state directory passes the check, so the refusal here
         // is the operator's. Its `0750` case — where the mode refusal now comes
         // first — is
         // `creating_over_an_existing_instance_at_0750_is_refused_for_its_mode_and_changes_nothing`.
         let (_, second) = a_key();
-        let e = create(base.path(), &secrets, &second, String::new()).await.unwrap_err();
+        let e = create(base.path(), &second, String::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
         #[cfg(unix)]
         assert_eq!(mode_of(base.path()), 0o700, "the directory's mode is as it was");
         assert!(e.to_string().contains("kvaultd operator enrol"), "{e}");
         assert_eq!(operators(base.path()).await, [unhex(&first)], "the operator set is as it was");
-        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().unwrap();
+        let key = the_key(base.path()).unwrap();
         assert_eq!(line.key, key.verifying_key().to_bytes(), "the key is as it was");
     }
 
@@ -592,8 +632,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn create_adopts_state_with_no_operator_keeping_its_key() {
         let base = a_state_dir();
-        let secrets = MemorySecrets::new();
-        let first = create(base.path(), &secrets, &a_key().1, String::new()).await.unwrap();
+        let first = create(base.path(), &a_key().1, String::new()).await.unwrap();
         let db = Arc::new(kotton_device::db::open_machine_db(machine_db(base.path())).await.unwrap());
         let sams = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
         kotton_peer::daemon::db::insert_paired_node(&db, "sams-laptop", "sam", &kotton_crypto::ed25519::VerifyingKey::from_bytes(&sams).unwrap(), "[]", 0, Some("full"))
@@ -603,7 +642,7 @@ pub(crate) mod tests {
         with_no_operator(base.path()).await;
 
         let (_, adopter) = a_key();
-        let line = create(base.path(), &secrets, &adopter, String::new()).await.unwrap();
+        let line = create(base.path(), &adopter, String::new()).await.unwrap();
         assert_eq!(line.key, first.key, "the key the state already had");
         assert_eq!(operators(base.path()).await, [unhex(&adopter)]);
         let db = Arc::new(kotton_device::db::open_machine_db(machine_db(base.path())).await.unwrap());
@@ -614,25 +653,60 @@ pub(crate) mod tests {
         db.close().await;
     }
 
-    /// **`create` never mints a key over existing state**: under a secrets
-    /// provider that holds no key for it, it refuses, and the state is as it
-    /// was — no operator, and the provider still holds nothing.
+    /// **`create` never mints a key over existing state**: over a vault whose
+    /// device's store is gone, it refuses with the way on, and the state is as
+    /// it was — no operator, and no store made.
     #[tokio::test]
     async fn create_never_mints_a_key_over_existing_state() {
         let base = a_state_dir();
-        create(base.path(), &MemorySecrets::new(), &a_key().1, String::new()).await.unwrap();
+        create(base.path(), &a_key().1, String::new()).await.unwrap();
         with_no_operator(base.path()).await;
-        let elsewhere = MemorySecrets::new();
-        let e = create(base.path(), &elsewhere, &a_key().1, String::new()).await.unwrap_err();
+        std::fs::remove_file(DeviceStore::for_base_dir(base.path()).path()).unwrap();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
-        assert!(e.to_string().contains("never makes a new key"), "{e}");
-        assert!(kotton_device::runtime::stored_machine_key(&elsewhere).unwrap().is_none(), "a key was minted");
+        let said = e.to_string();
+        assert!(said.contains("created before the device's store") && said.contains(A_NEW_VAULT_IS_THE_WAY_ON), "{said}");
+        assert!(said.contains("nothing was created"), "{said}");
+        assert_eq!(store_bytes(base.path()), None, "a store was made over a vault's state");
         assert!(operators(base.path()).await.is_empty(), "the refusal recorded an operator");
     }
 
-    /// A provider whose every read fails — a locked or unreachable keychain —
-    /// and which counts the writes it is asked for, refusing none, so a `create`
-    /// that minted over it would be seen doing it
+    /// **`create` over a device's store that holds no key for the vault it
+    /// adopts refuses, and mints none**: the store is there and open, the key
+    /// is not.
+    #[tokio::test]
+    async fn adopting_state_whose_store_holds_no_key_refuses_and_mints_none() {
+        let base = a_state_dir();
+        create(base.path(), &a_key().1, String::new()).await.unwrap();
+        with_no_operator(base.path()).await;
+        let store = DeviceStore::for_base_dir(base.path());
+        store.delete_secret(&kotton_common::crypto::kdf_labels::device_operational_key()).unwrap();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().contains("never makes a new key"), "{e}");
+        assert!(the_key(base.path()).is_none(), "a key was minted");
+        assert!(operators(base.path()).await.is_empty(), "the refusal recorded an operator");
+    }
+
+    /// **`create` over a state that holds what a device's store was made for,
+    /// and no store, refuses and makes nothing**: the state was made before
+    /// the device's store, and the refusal says so with the way on.
+    #[tokio::test]
+    async fn create_over_state_made_before_the_store_refuses_and_makes_nothing() {
+        let base = a_state_dir();
+        std::fs::create_dir(base.path().join("system")).unwrap();
+        std::fs::write(base.path().join("system/users.json"), br#"{"users":[{"user_id":"sam"}]}"#).unwrap();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("made before the device's store") && said.contains(A_NEW_VAULT_IS_THE_WAY_ON), "{said}");
+        assert_eq!(store_bytes(base.path()), None, "a store was made");
+        assert!(!machine_db(base.path()).exists(), "vault state was made");
+    }
+
+    /// A provider whose every read fails — a store that cannot answer — and
+    /// which counts the writes it is asked for, refusing none, so a start that
+    /// minted over it would be seen doing it
     /// (`TASK-a-key-the-store-cannot-read-is-taken-for-no-key-and-a-new-one-is-minted`).
     #[derive(Default)]
     struct UnreadableProvider {
@@ -641,7 +715,7 @@ pub(crate) mod tests {
 
     impl SecretsStore for UnreadableProvider {
         fn get_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-            Err(kotton_sys::secret::SecretsError::Storage("the keychain did not answer".into()))
+            Err(kotton_sys::secret::SecretsError::Storage("the store did not answer".into()))
         }
         fn set_secret(&self, _key: &str, _value: &str) -> kotton_sys::secret::SecretsResult<()> {
             self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -652,50 +726,86 @@ pub(crate) mod tests {
         }
     }
 
-    /// **`create` over a provider it cannot read refuses and mints nothing** —
-    /// the new-vault arm too, where "the provider keeps one" and "the provider
-    /// holds none" were the only two answers it knew. An unreadable keychain
-    /// may hold a key; minting would write over it.
+    /// **`create` over a device's store it cannot read refuses and makes
+    /// nothing** — the new-vault arm, where an unreadable store may hold a
+    /// key: it is left byte for byte, and no vault state is made.
     #[tokio::test]
-    async fn create_over_a_provider_it_cannot_read_refuses_and_mints_nothing() {
+    async fn create_over_a_store_it_cannot_read_refuses_and_makes_nothing() {
         let base = a_state_dir();
-        let unreadable = UnreadableProvider::default();
-        let e = create(base.path(), &unreadable, &a_key().1, String::new()).await.unwrap_err();
-        assert!(e.to_string().contains("the keychain did not answer"), "the read's error is named: {e}");
-        assert_eq!(
-            unreadable.writes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "set_secret was called: a key was minted over one the provider could not read"
-        );
+        an_unreadable_store(base.path());
+        let before = store_bytes(base.path());
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
+        let said = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{said}");
+        assert!(said.contains("nothing was created") && said.contains("put back a copy"), "{said}");
+        assert_eq!(store_bytes(base.path()), before, "the store was written over");
         assert!(!machine_db(base.path()).exists(), "no vault state was made");
     }
 
-    /// **Adopting existing state over a provider it cannot read refuses with the
-    /// read's error, records no operator and mints nothing** — step 4, where the
-    /// state names no operator and its key must come from the provider.
+    /// **Adopting existing state over a device's store it cannot read refuses,
+    /// records no operator and writes nothing to the store.**
     #[tokio::test]
-    async fn adopting_state_over_a_provider_it_cannot_read_refuses_and_mints_nothing() {
+    async fn adopting_state_over_a_store_it_cannot_read_refuses_and_mints_nothing() {
         let base = a_state_dir();
-        create(base.path(), &MemorySecrets::new(), &a_key().1, String::new()).await.unwrap();
+        create(base.path(), &a_key().1, String::new()).await.unwrap();
         with_no_operator(base.path()).await;
-        let unreadable = UnreadableProvider::default();
-        let e = create(base.path(), &unreadable, &a_key().1, String::new()).await.unwrap_err();
-        assert!(e.to_string().contains("the keychain did not answer"), "the read's error is named: {e}");
+        an_unreadable_store(base.path());
+        let before = store_bytes(base.path());
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         assert!(e.to_string().contains("nothing was created"), "{e}");
-        assert_eq!(unreadable.writes.load(std::sync::atomic::Ordering::SeqCst), 0, "a key was minted");
+        assert_eq!(store_bytes(base.path()), before, "the store was written over");
         assert!(operators(base.path()).await.is_empty(), "the refusal recorded an operator");
     }
 
-    /// **A start over a provider it cannot read is refused with the read's own
-    /// error**, not as a provider that holds no key — the refusal names what
+    /// **A start over a store it cannot read is refused with the read's own
+    /// error**, not as a store that holds no key — the refusal names what
     /// went wrong, and nothing is written.
     #[test]
-    fn a_start_over_a_provider_it_cannot_read_is_refused_naming_the_read() {
+    fn a_start_over_a_store_it_cannot_read_is_refused_naming_the_read() {
         let base = a_state_dir();
         let unreadable = UnreadableProvider::default();
         let e = refuse_unless_keyed(base.path(), &unreadable).unwrap_err();
-        assert!(e.to_string().contains("the keychain did not answer"), "the read's error is named: {e}");
+        assert!(e.to_string().contains("the store did not answer"), "the read's error is named: {e}");
         assert_eq!(unreadable.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// **A vault whose device's store does not read does not start**, says so
+    /// with the way on, and the store is left as it was.
+    #[tokio::test]
+    async fn a_vault_whose_store_does_not_read_does_not_start() {
+        let (_door_dir, door) = crate::control::tests::a_door();
+        let base = a_state_dir();
+        created(base.path()).await;
+        an_unreadable_store(base.path());
+        let before = store_bytes(base.path());
+        let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::new(MemorySecrets::new()))
+            .await
+            .err()
+            .expect("a vault started over a store that does not read");
+        let said = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{said}");
+        assert!(said.contains("does not start") && said.contains("put back a copy"), "{said}");
+        assert_eq!(store_bytes(base.path()), before, "the start wrote over the store");
+    }
+
+    /// **`KOTTON_SECRETS` is not read: `file` and no value change nothing, and
+    /// any other value is refused by name**, for `create` and a start alike,
+    /// with what a vault keeps where and the way on.
+    #[test]
+    fn kotton_secrets_other_than_file_is_refused_by_name() {
+        for act in [Act::Create, Act::Start] {
+            refuse_unless_secrets_is_file(None, act).expect("unset is no setting");
+            refuse_unless_secrets_is_file(Some("file"), act).expect("`file` is what a vault keeps");
+            for other in ["keychain", "memory", ""] {
+                let e = refuse_unless_secrets_is_file(Some(other), act).unwrap_err();
+                let said = e.to_string();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{said}");
+                assert!(said.contains(&format!("KOTTON_SECRETS is set to `{other}`")), "{said}");
+                assert!(said.contains(act.refused()), "{said}");
+                assert!(said.contains("system/device-store") && said.contains("unset KOTTON_SECRETS"), "{said}");
+            }
+        }
     }
 
     /// **A vault whose state names no operator does not start**, with one
@@ -721,7 +831,7 @@ pub(crate) mod tests {
         let made: Vec<_> = std::fs::read_dir(base.path()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(made, [LOCK_FILE], "the refusal made something but its lock");
 
-        created(base.path(), secrets.as_ref()).await;
+        created(base.path()).await;
         with_no_operator(base.path()).await;
         let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
             .await
@@ -738,19 +848,19 @@ pub(crate) mod tests {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        let first = created(base.path(), secrets.as_ref()).await;
+        let first = created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::clone(&secrets))
             .await
             .expect("a created vault starts");
         // Refused by the lock, before the state is read: `WouldBlock`, not the
         // refusal of a vault that has an operator.
-        let e = create(base.path(), secrets.as_ref(), &a_key().1, String::new()).await.unwrap_err();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
         assert!(e.to_string().contains("held by another kvaultd"), "{e}");
         assert_eq!(operators(base.path()).await, [unhex(&first)], "create wrote under a serving vault");
         vault.shutdown().await;
         drop(vault);
-        let e = create(base.path(), secrets.as_ref(), &a_key().1, String::new()).await.unwrap_err();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "once the vault is gone, the state is read: {e}");
     }
 
@@ -761,7 +871,7 @@ pub(crate) mod tests {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        created(base.path(), secrets.as_ref()).await;
+        created(base.path()).await;
         // What `create` takes for its whole run.
         let held = StateLock::take(base.path()).unwrap();
         let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door.clone(), Arc::clone(&secrets))
@@ -783,7 +893,7 @@ pub(crate) mod tests {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        let first = created(base.path(), secrets.as_ref()).await;
+        let first = created(base.path()).await;
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets).await.unwrap();
         let ctx = &vault.control.peer;
         let e = crate::operator::revoke(ctx, &first).await.unwrap_err();
@@ -802,22 +912,55 @@ pub(crate) mod tests {
         vault.shutdown().await;
     }
 
-    /// **A start never makes a key over existing state**: a created vault
-    /// started with a secrets provider that holds no key for it — another
-    /// `KOTTON_SECRETS` — is refused, naming that, and the provider is left
-    /// with no key, where the runtime would have minted a stranger.
+    /// **A start never makes a store or a key over existing state**: a created
+    /// vault whose device's store is gone is refused, saying so with the way
+    /// on, and no store is made; one whose store holds no key is refused, and
+    /// no key is made.
     #[tokio::test]
-    async fn a_start_never_mints_a_key_over_existing_state() {
+    async fn a_start_never_makes_a_store_or_a_key_over_existing_state() {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
-        created(base.path(), &MemorySecrets::new()).await;
-        let elsewhere = Arc::new(MemorySecrets::new());
-        let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, elsewhere.clone())
+        created(base.path()).await;
+        let store = DeviceStore::for_base_dir(base.path());
+        let kept = std::fs::read(store.path()).unwrap();
+        std::fs::remove_file(store.path()).unwrap();
+        let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door.clone(), Arc::new(MemorySecrets::new()))
             .await
             .err()
-            .expect("a vault started with a provider holding no key for it");
-        assert!(e.to_string().contains("KOTTON_SECRETS") && e.to_string().contains("never makes a new key"), "{e}");
-        assert!(kotton_device::runtime::stored_machine_key(elsewhere.as_ref()).unwrap().is_none(), "a key was minted");
+            .expect("a vault started with no device's store");
+        let said = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{said}");
+        assert!(said.contains("so the vault does not start") && said.contains(A_NEW_VAULT_IS_THE_WAY_ON), "{said}");
+        assert_eq!(store_bytes(base.path()), None, "a start made a store");
+
+        std::fs::write(store.path(), kept).unwrap();
+        store.delete_secret(&kotton_common::crypto::kdf_labels::device_operational_key()).unwrap();
+        let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::new(MemorySecrets::new()))
+            .await
+            .err()
+            .expect("a vault started with no key in its store");
+        assert!(e.to_string().contains("no key in its device's store"), "{e}");
+        assert!(the_key(base.path()).is_none(), "a key was minted");
+    }
+
+    /// **A started vault serves with the key its line names, read from the
+    /// device's store**, and keeps none of it among its other entries in
+    /// `system/secrets.json`.
+    #[tokio::test]
+    async fn a_started_vault_serves_with_the_key_in_its_devices_store() {
+        let (_door_dir, door) = crate::control::tests::a_door();
+        let base = a_state_dir();
+        let line = create(base.path(), &a_key().1, String::new()).await.unwrap();
+        let secrets = other_entries(base.path()).unwrap();
+        let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::clone(&secrets))
+            .await
+            .expect("a created vault starts");
+        assert_eq!(vault.peer.runtime.machine_key_bytes(), line.key, "the vault serves with another key");
+        assert!(
+            kotton_device::runtime::stored_machine_key(secrets.as_ref()).unwrap().is_none(),
+            "the vault's key was written among its other entries"
+        );
+        vault.shutdown().await;
     }
 
     /// The permission bits of `path`'s own entry, a symlink's not followed.
@@ -865,28 +1008,25 @@ pub(crate) mod tests {
     async fn create_refuses_a_0755_directory_and_leaves_its_mode() {
         let base = a_state_dir();
         set_mode(base.path(), 0o755);
-        let e = create(base.path(), &MemorySecrets::new(), &a_key().1, String::new()).await.unwrap_err();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         let said = e.to_string();
         assert!(said.contains(&format!("chmod 700 {}", base.path().display())), "{said}");
         assert_eq!(mode_of(base.path()), 0o755, "create changed the mode of a directory it did not make");
         assert!(snapshot(base.path()).is_empty(), "the refusal wrote into it: {:?}", snapshot(base.path()));
     }
 
-    /// **`create_recorded` checks before it opens its provider**, in process as
-    /// `kvaultd create` does through the binary (test (6)): over a `0755`
-    /// directory holding a `system/secrets.json` that does not parse, under the
-    /// `file` provider, the refusal is the `chmod 700` sentence, not the
-    /// store's parse error. (`main.rs` checks first on the binary's path, so
-    /// only an in-process call reaches this one.)
+    /// **`create` checks the state directory before it opens the device's
+    /// store**: over a `0755` directory holding a `system/device-store` that
+    /// does not read, the refusal is the `chmod 700` sentence, not the
+    /// store's, and nothing is written.
     #[cfg(unix)]
     #[tokio::test]
-    async fn create_recorded_refuses_a_0755_directory_before_it_opens_its_provider() {
+    async fn create_refuses_a_0755_directory_before_it_opens_the_store() {
         let base = a_state_dir();
-        std::fs::create_dir(base.path().join("system")).unwrap();
-        std::fs::write(base.path().join("system/secrets.json"), b"this is not a secrets store").unwrap();
+        an_unreadable_store(base.path());
         set_mode(base.path(), 0o755);
         let before = snapshot(base.path());
-        let e = create_recorded(base.path(), SecretsProvider::File, &a_key().1, String::new()).await.unwrap_err();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         assert!(e.to_string().contains(&format!("chmod 700 {}", base.path().display())), "{e}");
         assert_eq!(snapshot(base.path()), before, "the refusal wrote into it");
         assert_eq!(mode_of(base.path()), 0o755);
@@ -899,17 +1039,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn creating_over_an_existing_instance_at_0750_is_refused_for_its_mode_and_changes_nothing() {
         let base = a_state_dir();
-        let secrets = MemorySecrets::new();
         let (_, first) = a_key();
-        let line = create(base.path(), &secrets, &first, String::new()).await.unwrap();
+        let line = create(base.path(), &first, String::new()).await.unwrap();
         set_mode(base.path(), 0o750);
         let before = snapshot(base.path());
-        let e = create(base.path(), &secrets, &a_key().1, String::new()).await.unwrap_err();
+        let e = create(base.path(), &a_key().1, String::new()).await.unwrap_err();
         assert!(e.to_string().contains(&format!("chmod 700 {}", base.path().display())), "{e}");
         assert_eq!(mode_of(base.path()), 0o750, "the directory's mode is as it was");
         assert_eq!(snapshot(base.path()), before, "the refusal wrote into the state");
         assert_eq!(operators(base.path()).await, [unhex(&first)], "the operator set is as it was");
-        let key = kotton_device::runtime::stored_machine_key(&secrets).unwrap().unwrap();
+        let key = the_key(base.path()).unwrap();
         assert_eq!(line.key, key.verifying_key().to_bytes(), "the key is as it was");
     }
 
@@ -932,7 +1071,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&theirs).unwrap();
         set_mode(&theirs, 0o700);
         std::os::unix::fs::chown(&theirs, Some(65534), Some(65534)).unwrap();
-        let e = create(&theirs, &MemorySecrets::new(), &a_key().1, String::new()).await.unwrap_err();
+        let e = create(&theirs, &a_key().1, String::new()).await.unwrap_err();
         let said = e.to_string();
         assert!(said.contains(&theirs.display().to_string()), "{said}");
         // Its owner by name where this machine has one for 65534, else by number.
@@ -968,7 +1107,7 @@ pub(crate) mod tests {
         // component (the Fable reviewer's refusal of `80b8458da`).
         let slashed = PathBuf::from(format!("{}/", link.display()));
         for spelled in [link.clone(), slashed] {
-            let e = create(&spelled, &MemorySecrets::new(), &a_key().1, String::new()).await.unwrap_err();
+            let e = create(&spelled, &a_key().1, String::new()).await.unwrap_err();
             let said = e.to_string();
             assert!(said.contains(&link.display().to_string()) && said.contains("give the directory it points to"), "{}: {said}", spelled.display());
             assert!(snapshot(&real).is_empty(), "create wrote through {}: {:?}", spelled.display(), snapshot(&real));
@@ -990,7 +1129,7 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        let first = create(&state, secrets.as_ref(), &a_key().1, String::new()).await.unwrap();
+        let first = create(&state, &a_key().1, String::new()).await.unwrap();
         let only_base = |k: &str| (k == "KOTTON_BASE_DIR").then(|| state.display().to_string());
         let door = kotton_common::paths::daemon_socket_path_in(&only_base, "vault").unwrap();
         assert!(door.starts_with(state.join("run")), "{} is not tier 3", door.display());
@@ -1016,7 +1155,7 @@ pub(crate) mod tests {
         with_no_operator(&state).await;
 
         let (_, adopter) = a_key();
-        let line = create(&state, secrets.as_ref(), &adopter, String::new()).await.expect("its own state is adopted");
+        let line = create(&state, &adopter, String::new()).await.expect("its own state is adopted");
         assert_eq!(line.key, first.key, "the key the state already had");
         assert_eq!(operators(&state).await, [unhex(&adopter)]);
         assert_eq!(mode_of(&state), 0o700);
@@ -1033,7 +1172,7 @@ pub(crate) mod tests {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        created(base.path(), secrets.as_ref()).await;
+        created(base.path()).await;
         set_mode(base.path(), 0o755);
         let before = snapshot(base.path());
         let e = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
@@ -1055,7 +1194,7 @@ pub(crate) mod tests {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-        let first = create(base.path(), secrets.as_ref(), &a_key().1, String::new()).await.unwrap();
+        let first = create(base.path(), &a_key().1, String::new()).await.unwrap();
         let system = base.path().join("system");
         set_mode(&system, 0o755);
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::clone(&secrets))
@@ -1064,7 +1203,7 @@ pub(crate) mod tests {
         vault.shutdown().await;
         drop(vault);
         with_no_operator(base.path()).await;
-        let line = create(base.path(), secrets.as_ref(), &a_key().1, String::new()).await.expect("it is created again");
+        let line = create(base.path(), &a_key().1, String::new()).await.expect("it is created again");
         assert_eq!(line.key, first.key);
         assert_eq!(mode_of(&system), 0o755, "system/ was chmodded");
         assert_eq!(mode_of(base.path()), 0o700);

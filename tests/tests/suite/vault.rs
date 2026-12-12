@@ -60,7 +60,7 @@ async fn spawn_vault_on(label: &str, shelves: Arc<dyn kotton_sys::store::Shelves
     let base = tempfile::tempdir().expect("vault base");
     let ipc = unique_ipc();
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-    let creator = crate::common::create_vault(base.path(), secrets.as_ref()).await;
+    let creator = crate::common::create_vault(base.path()).await;
     let vault = Arc::new(
         Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), secrets, shelves)
             .await
@@ -4413,7 +4413,7 @@ async fn a_pools_quota_survives_a_restart_of_the_vault() {
     init_crypto();
     let base = tempfile::tempdir().expect("vault base");
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
-    crate::common::create_vault(base.path(), secrets.as_ref()).await;
+    crate::common::create_vault(base.path()).await;
     let start = |ipc: IpcEndpoint| {
         let base = base.path().to_owned();
         let secrets = Arc::clone(&secrets);

@@ -591,10 +591,13 @@ impl DeviceRuntime {
         self.secrets.clone()
     }
 
-    /// Create a runtime with a custom secrets store (used in integration tests).
+    /// Create a runtime with a custom secrets store: a seam for tests and
+    /// in-process callers, which no binary takes.
     ///
     /// Built without the device's store: the machine's key is read from and
-    /// made in `secrets`, as a vault's runtime keeps it.
+    /// made in `secrets`. `kuserd`'s runtime ([`Self::new`], [`Self::new_asking`])
+    /// and a vault's ([`Self::new_for_a_vault`]) read the device's entries from
+    /// the device's store alone.
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
@@ -614,15 +617,20 @@ impl DeviceRuntime {
         Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None).await
     }
 
-    /// Create a runtime whose mounts rest on `shelves` rather than on the host
-    /// filesystem — what a vault does when its landlord has a bucket.
-    pub async fn new_with_secrets_and_shelves(
+    /// A vault's runtime: custody built over `devices`, the device's store of
+    /// the vault's state directory, which the vault opened and found its key
+    /// in, so the machine's key is read there alone; `secrets` holds every
+    /// other entry; and the mounts rest on `shelves`, the host filesystem or
+    /// the landlord's bucket. It makes no store: a vault's is made by
+    /// `kvaultd create`.
+    pub async fn new_for_a_vault(
         base_dir: PathBuf,
         config: RuntimeConfig,
+        devices: kotton_secret::DeviceStore,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, shelves, None, None).await
+        Self::build(base_dir, config, secrets, shelves, None, Some(devices)).await
     }
 
     /// Where this node's mounts rest.

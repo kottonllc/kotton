@@ -38,7 +38,7 @@ the files beside it.
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
-| `KOTTON_SECRETS` | `file` | a host has no keychain: the vault's key is a 0600 file under `KOTTON_BASE_DIR` |
+| `KOTTON_SECRETS` | not set | not read. The vault's key is in the device's store, `system/device-store` under `KOTTON_BASE_DIR`, and its other entries in `system/secrets.json` beside it, on every host. Set to anything but `file`, `create` and every start are refused, naming it: unset it |
 | `KVAULTD_IPC_NAME`, `XDG_RUNTIME_DIR` | `vault`, `/run/kotton-vault` | the door's name and the directory it is made in |
 | `RUST_LOG`, `NO_COLOR` | `info`, `1` | the journal's level; plain text in it |
 

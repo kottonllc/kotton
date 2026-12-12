@@ -1499,7 +1499,7 @@ pub(crate) async fn spawn_vault_for_test(label: &str) -> TestVault {
     let ipc = common::unique_ipc();
     let secrets: std::sync::Arc<dyn SecretsStore + Send + Sync> =
         std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-    common::create_vault(base.path(), secrets.as_ref()).await;
+    common::create_vault(base.path()).await;
     let vault = std::sync::Arc::new(
         kvaultd::Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), secrets, kvaultd::shelf::local())
             .await
