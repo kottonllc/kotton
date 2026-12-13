@@ -5,12 +5,16 @@
 //! The key is a root of that person's custody, under the label
 //! `kotton:device_key:<user_id>`, kept in its owner's entry beside their other roots. Custody
 //! keeps it and answers it through a handle's calls of its own, `read_device_key_root`,
-//! `keep_device_key_root`, `adopt_device_key_root` and `remove_device_key_root`, each taking that
-//! label alone; its general calls answer nothing for the label and refuse a write, a delete or
-//! an adoption of it. The read answers the text in a type that gives nothing away, which
+//! `keep_device_key_root`, `adopt_device_key_root`, `take_device_key_from_copy`,
+//! `clear_device_key_on_platform` and `remove_device_key_root`, each taking that label alone;
+//! its general calls answer nothing for the label and refuse a write, a delete, a take or a
+//! clear of it. The read answers the text in a type that gives nothing away, which
 //! `core/identity` opens once (`open_device_key_root`) to make this type. Where the person has a
-//! sealed copy on the device it is read from memory custody alone, together with the time
-//! custody stops holding it; where they have none it is read from the platform's store, and the
+//! sealed copy on the device the key comes into memory custody from the copy, as their other
+//! roots do: a seal and an unlock take it there (`take_device_key_from_copy`), asking no store,
+//! and delete the platform's entry under its label (`clear_device_key_on_platform`), reading
+//! nothing; it is read from memory custody alone, together with the time custody stops holding
+//! it. Where they have none it is kept in the platform's store and read from there, and the
 //! read says so. [`Held`] carries the key with that answer, so a holder never has the key
 //! without knowing when it ends.
 //!
@@ -33,7 +37,8 @@
 //! `make_device_key`, `read_device_key`, `store_device_key`, `stand_person`, `device_key_of`,
 //! the label's constructor `device_key_label`, custody's calls for the entry
 //! (`read_device_key_root`, `keep_device_key_root`, `adopt_device_key_root`,
-//! `remove_device_key_root`) and the opener of what its read answers (`open_device_key_root`),
+//! `take_device_key_from_copy`, `clear_device_key_on_platform`, `remove_device_key_root`) and
+//! the opener of what its read answers (`open_device_key_root`),
 //! the dialer that holds a person's key in hand (`for_person_with_key_in_hand`), the read under
 //! a caller's read of custody (`read_device_key_under`, `RootRead`), the key's two removals
 //! (`remove_device_key`, `remove_device_key_at_rest`) and the cases' own deletion of it
@@ -49,10 +54,10 @@
 //! another type) joins the row in the change that adds it.
 //!
 //! The keeper is `core/secret`: custody keeps the key under its label as text, as it keeps
-//! every root, without naming this type. It defines the handle's four calls and the opener,
+//! every root, without naming this type. It defines the handle's six calls and the opener,
 //! names no other name of the row, does not depend on this crate, re-exports nothing of it and
 //! spells no label. The text is still read because the platform's store beneath custody keeps
-//! the entry under it.
+//! the entry under it for a person with no sealed copy on the device.
 //!
 //! ## What the type gives and keeps
 //!
