@@ -754,7 +754,12 @@ mod tests {
         create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
         let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
         let live = open_vault_under(&rt, "alice", OLD_PASSPHRASE).unwrap();
-        let stale = kotton_crypto::OperationalRoots { identity_key: [9u8; 32], ..live };
+        let stale = kotton_crypto::OperationalRoots {
+            master_secret: live.master_secret,
+            identity_key: [9u8; 32],
+            cek: live.cek,
+            device_key: rt.peoples_keys().read("alice").unwrap().map(|held| held.key.signing_key().to_bytes()),
+        };
         let sealed = kotton_crypto::seal_vault(OLD_PASSPHRASE, &stale, None).unwrap();
         std::fs::write(rt.base_dir().join("users").join("alice").join(VAULT_FILE), serde_json::to_string(&sealed).unwrap()).unwrap();
         let four = [

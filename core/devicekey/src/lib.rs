@@ -4,33 +4,44 @@
 //!
 //! The key is a root of that person's custody, under the label
 //! `kotton:device_key:<user_id>`, kept in its owner's entry beside their other roots. Custody
-//! keeps it and answers it through three calls of its own, `read_device_key_root`,
-//! `keep_device_key_root` and `adopt_device_key_root`, each taking that label alone; its general
-//! calls answer nothing for the label and refuse a write or an adoption of it. Where the person
-//! has a sealed copy on the device it is read from memory custody alone, together with the time
+//! keeps it and answers it through a handle's calls of its own, `read_device_key_root`,
+//! `keep_device_key_root`, `adopt_device_key_root` and `remove_device_key_root`, each taking that
+//! label alone; its general calls answer nothing for the label and refuse a write, a delete or
+//! an adoption of it. The read answers the text in a type that gives nothing away, which
+//! `core/identity` opens once (`open_device_key_root`) to make this type. Where the person has a
+//! sealed copy on the device it is read from memory custody alone, together with the time
 //! custody stops holding it; where they have none it is read from the platform's store, and the
 //! read says so. [`Held`] carries the key with that answer, so a holder never has the key
 //! without knowing when it ends.
 //!
 //! ## Who may name it
 //!
-//! Three crates and no others: `core/identity`, which makes, stores and reads it; `core/peer`,
-//! which stands and dials under it; `core/device`, which hands one to the other.
+//! Three crates and no others: `core/identity`, which makes, stores, reads and removes it;
+//! `core/peer`, which stands and dials under it; `core/device`, which hands one to the other.
 //! `cargo xtask key-reach-check` holds the list: no other crate depends on this one or
-//! re-exports it; the names its row lists (`make_device_key`, `read_device_key`,
-//! `store_device_key`, `stand_person`, `device_key_of`, the label's constructor,
-//! `device_key_label`, and custody's three calls for the entry, `read_device_key_root`,
-//! `keep_device_key_root` and `adopt_device_key_root`) are named in no other crate, but for
-//! its keeper; and the label's prefix, the text its row spells, is written in no other crate,
-//! the keeper included, read as written in the `.rs` files of the trees the check reads.
+//! re-exports it; the names its row lists are named in no other crate, but for its keeper:
+//! `make_device_key`, `read_device_key`, `store_device_key`, `stand_person`, `device_key_of`,
+//! the label's constructor `device_key_label`, custody's calls for the entry
+//! (`read_device_key_root`, `keep_device_key_root`, `adopt_device_key_root`,
+//! `remove_device_key_root`) and the opener of what its read answers (`open_device_key_root`),
+//! the dialer that holds a person's key in hand (`for_person_with_key_in_hand`), the read under
+//! a caller's read of custody (`read_device_key_under`, `RootRead`), the key's two removals
+//! (`remove_device_key`, `remove_device_key_at_rest`) and the cases' own deletion of it
+//! (`forget_device_key`); and the label's prefix, the text its row spells, is written in no
+//! other crate, the keeper included, read as written in the `.rs` files of the trees the check
+//! reads.
+//!
+//! The check also reads every public function of the three by its type: one whose answer
+//! names this type, [`Held`], the roots a sealed copy opens to (`OperationalRoots`) or what
+//! custody's read answers (`DeviceKeyRoot`) has a name the row guards. A name it does not read
+//! that hands the key out (a field, an alias, a trait's method, an answer that holds the key in
+//! another type) joins the row in the change that adds it.
 //!
 //! The keeper is `core/secret`: custody keeps the key under its label as text, as it keeps
-//! every root, without naming this type. It defines the three calls and names no other name
-//! of the row, does not depend on this crate, re-exports nothing of it and spells no label.
-//! The text is still read because the platform's store beneath custody keeps the entry under
-//! it. A function, method, alias or field in one of the three that hands the key out under
-//! another name is not read by the check; such a name joins the row in the change that adds
-//! it.
+//! every root, without naming this type. It defines the handle's four calls and the opener,
+//! names no other name of the row, does not depend on this crate, re-exports nothing of it and
+//! spells no label. The text is still read because the platform's store beneath custody keeps
+//! the entry under it.
 //!
 //! ## What the type gives and keeps
 //!

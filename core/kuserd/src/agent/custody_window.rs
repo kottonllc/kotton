@@ -1476,7 +1476,8 @@ mod tests {
         use kotton_sys::secret::SecretsStore as _;
         let dir = runtime.base_dir().join("users").join("alice");
         let live = kotton_identity::provisioning::open_vault_under(runtime, "alice", repair::PASSPHRASE).unwrap();
-        let stale = kotton_crypto::OperationalRoots { identity_key: [9u8; 32], ..live };
+        let stale =
+            kotton_crypto::OperationalRoots { master_secret: live.master_secret, identity_key: [9u8; 32], cek: live.cek, device_key: None };
         let sealed = kotton_crypto::seal_vault(repair::PASSPHRASE, &stale, None).unwrap();
         std::fs::write(dir.join(kotton_identity::provisioning::VAULT_FILE), serde_json::to_string(&sealed).unwrap())
             .unwrap();

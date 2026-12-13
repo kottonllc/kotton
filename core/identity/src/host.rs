@@ -24,18 +24,34 @@
 //!   the custody handle would have offered every credential-gated operation to
 //!   code that wanted two of them.
 //!
-//! A person's device key is reached the same way: custody's three calls for its
+//! A person's device key is reached the same way: custody's four calls for its
 //! entry ([`ProvisioningHost::read_device_key_root`],
 //! [`ProvisioningHost::keep_device_key_root`],
-//! [`ProvisioningHost::adopt_device_key_root`]), each taking that one label, and
+//! [`ProvisioningHost::adopt_device_key_root`],
+//! [`ProvisioningHost::remove_device_key_root`]), each taking that one label, and
 //! no general read of a root from memory, which provisioning has no use for.
+//!
+//! **The keep, the adoption and the removal are called from provisioning
+//! alone.** Each takes a token ([`FromProvisioning`]) that only `core/identity`'s
+//! provisioning can make: it has no public constructor and is not `Clone`, `Copy`
+//! or `Default`, a host is handed it by reference and does nothing with it, and
+//! provisioning hands it to those three calls and to nothing else. No other
+//! module of this crate and no other crate can make one, so none can call the
+//! three through a host. The read takes a token of its own
+//! ([`ReadFromProvisioning`]), made the same way, which the three do not accept.
+//! Provisioning also hands it to the read a caller gives
+//! [`crate::provisioning::read_device_key_under`]
+//! ([`crate::provisioning::RootRead`]), so that read can read a person's entry
+//! through a host, and only read it. On custody's side the calls are a handle's
+//! that the host keeps (`kotton_secret::DeviceKeyCalls`).
 //!
 //! That is the distinction RFC-0080 draws between the withdrawn `UserHandle`
 //! trait and the `MemberStore` inversion: **a trait that relocates a reach is
 //! not worth having; one that shrinks it is.**
 
 use anyhow::Result;
-use kotton_secret::ReadsFrom;
+use kotton_secret::{DeviceKeyRoot, ReadsFrom};
+use crate::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_sys::secret::{DeviceBinding, SecretsStore};
 use std::path::Path;
 
@@ -95,28 +111,42 @@ pub trait ProvisioningHost: Send + Sync {
     fn clear_on_platform(&self, label: &str) -> Result<()>;
 
     /// A person's device key, as custody's own read of it answers
-    /// (`SealedCustody::read_device_key_root`): its text kept under `label`, with
-    /// the time custody stops holding it where memory holds it; where memory holds
-    /// none, nothing for [`ReadsFrom::Memory`] whatever the platform's store holds,
-    /// and the platform's store's text with no time for
-    /// [`ReadsFrom::MemoryThenPlatform`]. `label` is that key's label exactly, or
-    /// the call is an error, and so is a store that cannot answer.
+    /// (`DeviceKeyCalls::read_device_key_root`): a [`DeviceKeyRoot`] of the text
+    /// kept under `label`, with the time custody stops holding it where memory
+    /// holds it; where memory holds none, nothing for [`ReadsFrom::Memory`]
+    /// whatever the platform's store holds, and the platform's store's text with
+    /// no time for [`ReadsFrom::MemoryThenPlatform`]. `label` is that key's label
+    /// exactly, or the call is an error, and so is a store that cannot answer.
     ///
     /// The host offers no general read of a root from memory: this is the entry's
-    /// one read, and the key's type is made from its text by provisioning alone.
-    fn read_device_key_root(&self, label: &str, from: ReadsFrom) -> Result<Option<(String, Option<i64>)>>;
+    /// one read, and the key's type is made from what it answers by provisioning
+    /// alone. Called with the read's token, which only provisioning makes and the
+    /// host does nothing with; the keep, the adoption and the removal do not
+    /// accept it.
+    fn read_device_key_root(
+        &self,
+        label: &str,
+        from: ReadsFrom,
+        token: &ReadFromProvisioning,
+    ) -> Result<Option<DeviceKeyRoot>>;
 
     /// Keep `value` as a person's device key under `label`, through custody's own
-    /// write of it (`SealedCustody::keep_device_key_root`): replaced in memory
+    /// write of it (`DeviceKeyCalls::keep_device_key_root`): replaced in memory
     /// where custody holds it, written to the platform's store otherwise.
-    fn keep_device_key_root(&self, label: &str, value: &str) -> Result<()>;
+    fn keep_device_key_root(&self, label: &str, value: &str, token: &FromProvisioning) -> Result<()>;
 
     /// Take a person's device key into memory custody and remove the platform's
     /// copy, through custody's own adoption of it
-    /// (`SealedCustody::adopt_device_key_root`), returning whether a copy was
+    /// (`DeviceKeyCalls::adopt_device_key_root`), returning whether a copy was
     /// removed. [`Self::take_from_copy`] and [`Self::clear_on_platform`] refuse
     /// that label.
-    fn adopt_device_key_root(&self, label: &str) -> Result<bool>;
+    fn adopt_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<bool>;
+
+    /// Remove a person's device key from memory custody and from the platform's
+    /// store, through custody's own removal of it
+    /// (`DeviceKeyCalls::remove_device_key_root`): the entry's one removal, which
+    /// the general delete refuses. The store's error where it refuses the delete.
+    fn remove_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<()>;
 
     /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
     /// sealed copy seals is done, whichever way it ended, held or not. Called once for the

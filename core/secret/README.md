@@ -128,18 +128,25 @@ are kept in this process's memory and not as plaintext in the keychain:
   not a root passes straight through.
 - One root is held by name: a person's device key, kept under a label whose first segment is
   `device_key`, in its owner's entry beside their other roots and under their one deadline.
-  Custody reads, writes and adopts it through three calls of its own on `SealedCustody`, each
-  taking that label exactly (`kdf_labels::device_key_owner`): the read answers memory, with
-  the owner's deadline, and then, where asked for `ReadsFrom::MemoryThenPlatform` alone, the
-  platform store's copy, with no time. `cargo xtask key-reach-check` holds their names to the
-  crates entitled to the key, with this crate as the key's keeper. For a label that reads as
-  that key's however it is spelled (`kdf_labels::reads_as_a_device_key`), the general read
+  `SealedCustody` has no call for it: `new` and `told_who_is_sealed` answer custody with a
+  handle, `DeviceKeyCalls`, not `Clone`, which alone reads, keeps, adopts and removes it, each
+  call taking that label exactly (`kdf_labels::device_key_owner`): the read answers memory,
+  with the owner's deadline, and then, where asked for `ReadsFrom::MemoryThenPlatform` alone,
+  the platform store's copy, with no time. `cargo xtask key-reach-check` holds their names to
+  the crates entitled to the key, with this crate as the key's keeper. For a label that reads
+  as that key's however it is spelled (`kdf_labels::reads_as_a_device_key`), the general read
   answers nothing and `held` answers `None`, asking neither memory nor the platform, and the
-  general write, `take_from_copy` and `clear_on_platform` are refused with an error that names
-  no label and no value;
-  the general delete removes it from both, as it removes any root. The platform's stores
-  beneath are general stores, which keep that entry, for a person with no sealed copy, as
-  they keep any other.
+  general write, the general delete, `take_from_copy` and `clear_on_platform` are refused with
+  an error that names no label and no value, and change nothing. The platform's stores beneath
+  are general stores, which keep that entry, for a person with no sealed copy, as they keep
+  any other.
+- The handle's read answers a `DeviceKeyRoot`: the text and its time, in private fields, with
+  no `Debug`, `Display`, `Clone`, comparison or serialisation. It is asked whether it holds a
+  value (`holds`, compared in time that does not depend on where they differ), or opened once,
+  consumed, into text zeroed when dropped (`open_device_key_root`), by the key's one maker.
+- Every root's text custody holds in memory is zeroed when it is dropped, and so is every copy
+  custody makes of one on its way out to the platform store or to the handle: a lock, an end,
+  a delete and a replaced value leave none of it in freed memory.
 
 Custody can be built over the device's store as well (`with_the_devices_store`): a label on
 the device's list is then read, written and deleted at the device's store alone, never held in

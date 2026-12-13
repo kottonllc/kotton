@@ -23,7 +23,7 @@ pub use device_store::{
 };
 pub use file::FileSecrets;
 pub use os::OsSecrets;
-pub use sealed_custody::{ReadsFrom, SealedCustody};
+pub use sealed_custody::{DeviceKeyCalls, DeviceKeyRoot, ReadsFrom, SealedCustody};
 pub use secure_enclave_binding::SecureEnclaveBinding;
 pub use tpm_binding::TpmBinding;
 #[cfg(any(test, feature = "test-utils"))]

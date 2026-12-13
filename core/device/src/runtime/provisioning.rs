@@ -10,7 +10,13 @@
 //! Every method is one line. That is the shape to expect from a well-drawn host
 //! trait: if satisfying it took work, the trait would be asking for the wrong
 //! things.
+//!
+//! The four calls for a person's device key go to the runtime's own handle of
+//! custody's calls for it, which the runtime keeps private, and each is handed a
+//! token only `core/identity`'s provisioning makes, which it does nothing with:
+//! the read its own, and the keep, the adoption and the removal another.
 
+use kotton_identity::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_identity::ProvisioningHost;
 use kotton_sys::secret::SecretsStore;
 use std::path::Path;
@@ -60,16 +66,21 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         &self,
         label: &str,
         from: kotton_secret::ReadsFrom,
-    ) -> anyhow::Result<Option<(String, Option<i64>)>> {
-        Ok(self.custody().read_device_key_root(label, from)?)
+        _: &ReadFromProvisioning,
+    ) -> anyhow::Result<Option<kotton_secret::DeviceKeyRoot>> {
+        Ok(self.device_keys.read_device_key_root(label, from)?)
     }
 
-    fn keep_device_key_root(&self, label: &str, value: &str) -> anyhow::Result<()> {
-        Ok(self.custody().keep_device_key_root(label, value)?)
+    fn keep_device_key_root(&self, label: &str, value: &str, _: &FromProvisioning) -> anyhow::Result<()> {
+        Ok(self.device_keys.keep_device_key_root(label, value)?)
     }
 
-    fn adopt_device_key_root(&self, label: &str) -> anyhow::Result<bool> {
-        Ok(self.custody().adopt_device_key_root(label)?)
+    fn adopt_device_key_root(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<bool> {
+        Ok(self.device_keys.adopt_device_key_root(label)?)
+    }
+
+    fn remove_device_key_root(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<()> {
+        Ok(self.device_keys.remove_device_key_root(label)?)
     }
 
     fn device_key_moved(&self, user_id: &str) {
