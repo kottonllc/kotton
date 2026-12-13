@@ -274,7 +274,6 @@ fn spawn_join(ctx: &AgentContext) -> JoinHandle<UserResponse> {
             &ctx.db,
             &ctx.sessions,
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             None,
             joined,
         )

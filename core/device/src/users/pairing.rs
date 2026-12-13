@@ -157,7 +157,8 @@ fn not_joined(why: &str) -> UserResponse {
 }
 
 /// Persist a joiner-side enrollment outcome (the `device join` completion): store
-/// the delivered KEL + adopt the AID, persist the FROST share/warm/delegation/CEK,
+/// the delivered KEL + adopt the AID, persist the FROST share/CEK (the ceremony's
+/// warm key and its delegation are not kept),
 /// record the issuer as a paired node, issue a session (the join cryptographically
 /// authenticates this device), then live-refresh + record membership + wire sync.
 ///
@@ -187,7 +188,6 @@ pub async fn finalize_joined_node(
     db: &Arc<SqlitePool>,
     sessions: &sessions::SessionMap,
     user_id: &str,
-    warm_key: &SigningKey,
     device_key: Option<&kotton_device_key::DeviceKey>,
     joined: kotton_peer::pairing::JoinedNode,
 ) -> io::Result<UserResponse> {
@@ -281,31 +281,20 @@ pub async fn finalize_joined_node(
 
     // Full/Cosigner deliver share + delegation + group key; only Full also delivers
     // the operational data keys. Blind delivers none.
-    if let (Some(share), Some(delegation), Some(pubkey_package)) = (
+    // The delegation and the warm key it names were the ceremony's: the issuer verified
+    // both before handing anything, and neither is kept here.
+    if let (Some(share), Some(_), Some(pubkey_package)) = (
         joined.frost_share.as_ref(),
         joined.warm_key_delegation.as_ref(),
         joined.pubkey_package.as_ref(),
     ) {
         let secrets = runtime.secrets();
-        let warm_delegation_json = serde_json::to_string(delegation).map_err(json_err)?;
         secrets
             .set_secret(&kdf_labels::frost_share(user_id), &share.0)
             .map_err(|e| io::Error::other(format!("persist frost share: {e}")))?;
         secrets
             .set_secret(&kdf_labels::frost_pubkey_package(user_id), pubkey_package)
             .map_err(|e| io::Error::other(format!("persist group public-key package: {e}")))?;
-        secrets
-            .set_secret(
-                &kdf_labels::warm_signing_key(user_id),
-                &hex::encode(warm_key.to_bytes()),
-            )
-            .map_err(|e| io::Error::other(format!("persist warm key: {e}")))?;
-        secrets
-            .set_secret(
-                &kdf_labels::warm_key_delegation(user_id),
-                &warm_delegation_json,
-            )
-            .map_err(|e| io::Error::other(format!("persist warm delegation: {e}")))?;
         // The data capability, when this posture was granted one. Both domain
         // roots persist together: `master_secret` is what lets `resolve_user_keys`
         // build a mount whose `K_log` matches the rest of the fleet, so this
@@ -1002,7 +991,6 @@ pub async fn handle_device_join(
                     &db,
                     &sessions,
                     &user_id,
-                    &warm_key,
                     join_key.to_keep(),
                     joined,
                 )
@@ -1798,7 +1786,7 @@ pub async fn handle_device_invite(
             Ok((joined, answer)) => {
                 let _ = tx.send(UserResponse::PairTransferring).await;
                 let outcome = match finalize_joined_node(
-                    &runtime, &*users, &db, &sessions, &user_id, &warm_key, join_key.to_keep(), joined,
+                    &runtime, &*users, &db, &sessions, &user_id, join_key.to_keep(), joined,
                 )
                 .await
                 {
@@ -2239,7 +2227,6 @@ mod handed_drive_tests {
             db,
             &Default::default(),
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             None,
             joined,
         )
@@ -2285,7 +2272,6 @@ mod handed_drive_tests {
                 &db,
                 &Default::default(),
                 "alice",
-                &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
                 None,
                 joined,
             )
@@ -2663,7 +2649,6 @@ mod handed_drive_tests {
             db,
             &sessions,
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             Some(&made),
             a_join_carrying_keys(&issuer),
         )
@@ -2711,13 +2696,11 @@ mod handed_drive_tests {
     }
 
     /// The labels of the secrets [`a_join_carrying_keys`] delivers for alice.
-    fn delivered_secrets() -> [String; 7] {
+    fn delivered_secrets() -> [String; 5] {
         use kotton_common::crypto::kdf_labels;
         [
             kdf_labels::frost_share("alice"),
             kdf_labels::frost_pubkey_package("alice"),
-            kdf_labels::warm_signing_key("alice"),
-            kdf_labels::warm_key_delegation("alice"),
             kdf_labels::operational_cek("alice"),
             kdf_labels::operational_cek_epoch("alice"),
             kdf_labels::master_secret_keychain_key("alice"),
@@ -2728,8 +2711,9 @@ mod handed_drive_tests {
     /// nothing**: the join is refused before anything is written, and the
     /// person is told that the name is taken here, not that saving failed, and
     /// nothing of the identity that holds it. The same join on a device where
-    /// the name is free provisions the user and keeps what it was handed, so
-    /// the first is no accident of where the user would be written.
+    /// the name is free provisions the user and keeps what it was handed but the
+    /// ceremony's warm key and its delegation, so the first is no accident of
+    /// where the user would be written.
     #[tokio::test]
     async fn a_join_under_a_name_another_identity_holds_here_keeps_nothing() {
         use crate::users::DeviceUsers as _;
@@ -2773,7 +2757,6 @@ mod handed_drive_tests {
             &free_db,
             &Default::default(),
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             None,
             a_join_carrying_keys(&a_node("issuer", 1)),
         )
@@ -2782,6 +2765,13 @@ mod handed_drive_tests {
         assert!(matches!(answer, UserResponse::PairingComplete { .. }), "the join under a free name was refused: {answer:?}");
         for label in delivered_secrets() {
             assert!(runtime.secrets().get_secret(&label).unwrap().is_some(), "the join under a free name did not keep {label}");
+        }
+        // The ceremony's warm key and the delegation it was handed are not kept.
+        for label in [
+            kotton_common::crypto::kdf_labels::warm_signing_key("alice"),
+            kotton_common::crypto::kdf_labels::warm_key_delegation("alice"),
+        ] {
+            assert_eq!(runtime.secrets().get_secret(&label).unwrap(), None, "the join kept {label}");
         }
         assert!(
             files_under(free.path()).iter().any(|p| p.to_string_lossy().contains("alice")),
@@ -2835,7 +2825,6 @@ mod handed_drive_tests {
             &db,
             &Default::default(),
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             Some(&made),
             a_join_carrying_keys(&a_node("issuer", 1)),
         )

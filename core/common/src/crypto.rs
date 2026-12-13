@@ -368,17 +368,21 @@ pub mod kdf_labels {
     }
 
     /// OS keychain entry name under which an enrolled device's **warm signing
-    /// key** (private Ed25519 scalar, lowercase hex) is stored.
+    /// key** (private Ed25519 scalar, lowercase hex) was stored.
     ///
-    /// The warm key performs routine operations under a root-signed
-    /// [`warm_key_delegation`] so the FROST quorum is not touched per action
-    /// (RFC-0031 / RFC-0033). Generated fresh on the enrolling device.
+    /// The warm key is made fresh on the joining device for its ceremony, which
+    /// it proves to the issuer under a root-signed [`warm_key_delegation`]
+    /// (RFC-0031 / RFC-0033). Nothing reads it after the ceremony, and a join no
+    /// longer keeps it or its delegation. The label stays so a person's removal
+    /// deletes the entry a device joined by an earlier build may still hold.
     pub fn warm_signing_key(user_id: &str) -> String {
         format!("kotton:warm_key:{user_id}")
     }
 
-    /// OS keychain entry name under which an enrolled device stores the
+    /// OS keychain entry name under which an enrolled device stored the
     /// root-quorum-signed `WarmKeyDelegation` (JSON) authorising its warm key.
+    /// A join no longer keeps it ([`warm_signing_key`]); the label stays for a
+    /// person's removal.
     pub fn warm_key_delegation(user_id: &str) -> String {
         format!("kotton:warm_delegation:{user_id}")
     }
