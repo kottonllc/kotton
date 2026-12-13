@@ -655,11 +655,13 @@ mod tests {
                 user_id: "alice".into(),
                 code: SecretText::new("c"),
                 as_name: None,
+                passphrase: None,
             },
             UserRequest::DeviceInvite {
                 user_id: "alice".into(),
                 ttl_seconds: 86_400,
                 as_name: None,
+                passphrase: None,
             },
             UserRequest::PairConfirmCode {
                 user_id: "alice".into(),

@@ -484,6 +484,26 @@ pub mod kdf_labels {
         (!owner.is_empty()).then_some(owner)
     }
 
+    /// The owner of `label`, where it names an entry a person's sealed copy may
+    /// hold beside the roots: this device's threshold share
+    /// ([`frost_share`]), the threshold's public package
+    /// ([`frost_pubkey_package`]) and the content key's epoch
+    /// ([`operational_cek_epoch`]). `None` for every other label, the roots
+    /// among them.
+    ///
+    /// Custody holds such an entry in its owner's entry in memory where it is
+    /// taken from their sealed copy, and lets it go with the roots at a lock, an
+    /// end and a removal; its general read answers memory first, then the
+    /// platform's store, whether or not the owner has a sealed copy. They are
+    /// not roots ([`is_operational_root`]): none opens data, and an issuer
+    /// keeps the share it retains in the platform's store, which a root's read
+    /// would not answer for a person with a sealed copy. A device that joined
+    /// holds none of them in the platform's store once its copy is sealed.
+    pub fn copy_entry_owner(label: &str) -> Option<&str> {
+        let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
+        (matches!(kind, "frost_share" | "frost_pubkey" | "cek_epoch") && !owner.is_empty()).then_some(owner)
+    }
+
     /// OS keychain entry name under which an enrolled device stores the CEK
     /// rotation **epoch** (decimal string) for [`operational_cek`].
     pub fn operational_cek_epoch(user_id: &str) -> String {
@@ -646,6 +666,25 @@ mod tests {
                 "{label} is not key material that opens data"
             );
         }
+    }
+
+    /// **The entries a sealed copy holds beside the roots are classified here,
+    /// and none is a root**: the share, the package and the epoch each give their
+    /// owner, whole where it holds a colon; no root, no other label made here and
+    /// no device key's gives one.
+    #[test]
+    fn every_copy_entry_label_is_classified() {
+        for owner in ["avery", "did:kel:Eabc"] {
+            for label in [L::frost_share(owner), L::frost_pubkey_package(owner), L::operational_cek_epoch(owner)] {
+                assert_eq!(L::copy_entry_owner(&label), Some(owner), "{label}");
+                assert!(!L::is_operational_root(&label), "{label} is not a root");
+            }
+            for label in every_label_made_here(owner) {
+                let entry = [L::frost_share(owner), L::frost_pubkey_package(owner), L::operational_cek_epoch(owner)].contains(&label);
+                assert_eq!(L::copy_entry_owner(&label).is_some(), entry, "{label}");
+            }
+        }
+        assert_eq!(L::copy_entry_owner("kotton:frost_share:"), None, "no owner");
     }
 
     /// Every label this module makes, by every constructor, for one owner.

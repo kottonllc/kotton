@@ -159,6 +159,14 @@ pub const ROWS: &[Row] = &[
     // and still sealed. Which copy secrets a person's copies name, and their removal by those
     // names (`copy_secrets_of`, `remove_copy_secrets`), are not guarded: they answer labels and
     // remove, and hand out no key, as a person's removal in `core/device` needs them.
+    //
+    // The entry key seals two entries of a copy in the listed form: the device key and the
+    // threshold share. The share's seal and open ride this row because they share its key: the
+    // functions that seal and open under it (`seal_under_the_entry_key`,
+    // `open_one_under_the_entry_key`, `open_listed_under_the_entry_key`) are confined to
+    // `core/identity` beside the fourth entry's. A join's seal from hand
+    // (`seal_joined_from_hand`) takes the key the join is under, made or held, in
+    // `JoinedUnder`, a carrier, and both are guarded names.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -189,6 +197,8 @@ pub const ROWS: &[Row] = &[
             "keep_copy_secret",
             "remove_copy_secret",
             "open_copy_secret",
+            "seal_joined_from_hand",
+            "JoinedUnder",
         ],
         keepers: &[(
             "core/secret",
@@ -207,12 +217,19 @@ pub const ROWS: &[Row] = &[
             ],
         )],
         spelled: &["kotton:device_key", "kotton:copy_secret"],
-        carriers: &["DeviceKey", "Held", "SealedFourth", "DeviceKeyRoot", "CopySecret"],
+        carriers: &["DeviceKey", "Held", "SealedFourth", "DeviceKeyRoot", "CopySecret", "JoinedUnder"],
         confined: &[
             ("core/crypto", &["kotton:vault:fourth-entry:v1"]),
             (
                 "core/identity",
-                &["kotton:vault:device-key-entry:v1", "open_sealed_device_key", "seal_device_key_entry"],
+                &[
+                    "kotton:vault:device-key-entry:v1",
+                    "open_sealed_device_key",
+                    "seal_device_key_entry",
+                    "seal_under_the_entry_key",
+                    "open_one_under_the_entry_key",
+                    "open_listed_under_the_entry_key",
+                ],
             ),
         ],
         hint: "A person's device key is made, stored, read and removed through `core/identity` \
@@ -1034,6 +1051,8 @@ mod tests {
             "keep_copy_secret",
             "remove_copy_secret",
             "open_copy_secret",
+            "seal_joined_from_hand",
+            "JoinedUnder",
         ] {
             let dir = tree();
             put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));

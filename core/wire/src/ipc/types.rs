@@ -101,6 +101,12 @@ pub enum CustodyState {
     /// the weakest of the three states, reported rather than passed off as
     /// `Open`.
     InPlatformStore,
+    /// Nothing of this identity is kept on this device: no sealed copy, no
+    /// root, no device key. Said only to a connection whose live session is
+    /// this person's (a name claimed by a recovery-key login); to any other it
+    /// reads as `Locked`. No credential opens it; a join from a device that
+    /// holds the identity, or a recovery, gives this device its keys.
+    NothingKept,
 }
 
 /// Whether the sealed copy of a person's keys this device holds is the one their

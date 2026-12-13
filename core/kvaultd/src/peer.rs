@@ -674,6 +674,7 @@ mod tests {
                 user_id: "sam".into(),
                 ttl_seconds: 60,
                 as_name: None,
+                passphrase: None,
             },
             VaultPeerRequest::InviteDigits {
                 user_id: "sam".into(),

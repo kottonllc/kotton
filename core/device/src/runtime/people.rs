@@ -271,8 +271,8 @@ impl DeviceRuntime {
 pub(crate) enum JoinKey {
     /// The person's device key on this device, as it reads: announced, and nothing is kept.
     Held(DeviceKey),
-    /// A device key made for the person, who holds none here: announced, and kept only where
-    /// the join completes ([`JoinKey::to_keep`]).
+    /// A device key made for the person, who holds none here: announced, and sealed or kept
+    /// only where the join completes ([`JoinKey::to_seal`]).
     Made(DeviceKey),
     /// The node's own key, for a node that joins as itself (a vault).
     Node(ed25519_dalek::SigningKey),
@@ -287,22 +287,23 @@ impl JoinKey {
         }
     }
 
-    /// The key a completed join keeps for its person: the one made for it, and nothing for a
-    /// key already held or the node's own.
-    pub(crate) fn to_keep(&self) -> Option<&DeviceKey> {
+    /// The key a completed join seals for its person, with the keys it was handed, under the
+    /// passphrase it was given: the one made for it or the one held; nothing for the node's own.
+    pub(crate) fn to_seal(&self) -> Option<kotton_identity::provisioning::JoinedUnder<'_>> {
         match self {
-            JoinKey::Made(key) => Some(key),
-            JoinKey::Held(_) | JoinKey::Node(_) => None,
+            JoinKey::Made(key) => Some(kotton_identity::provisioning::JoinedUnder::Made(key)),
+            JoinKey::Held(key) => Some(kotton_identity::provisioning::JoinedUnder::Held(key)),
+            JoinKey::Node(_) => None,
         }
     }
 }
 
 impl DeviceRuntime {
     /// The key a join by `stands` announces. For a person: the device key of theirs that reads
-    /// here, and no other, since a person has one device key on a device and a join has no
-    /// credential to seal another under; where none reads and they have a sealed copy here, a
-    /// refusal that says to unlock first; where none reads and they have none, a key made for
-    /// them, kept only where the join completes. For the node: its own key.
+    /// here, and no other, since a person has one device key on a device; where none reads and
+    /// they have a sealed copy here, a refusal that says to unlock first, since the copy seals
+    /// the key the join would announce; where none reads and they have none, a key made for
+    /// them, sealed or kept only where the join completes. For the node: its own key.
     ///
     /// A person's join is a ceremony they open here: its end comes when they leave
     /// ([`Self::person_leaves`]), read and opened in one step under their lock as
@@ -1008,7 +1009,10 @@ mod tests {
         let (held, _) = rt.key_a_join_announces(&StandsAs::Person("alice".into())).unwrap();
         assert!(matches!(held, JoinKey::Held(_)), "a person whose key reads announces it");
         assert_eq!(public(&held), alices);
-        assert!(held.to_keep().is_none(), "a key that reads is kept again");
+        assert!(
+            matches!(held.to_seal(), Some(kotton_identity::provisioning::JoinedUnder::Held(_))),
+            "a key that reads is sealed as the one held"
+        );
         assert_eq!(rt.device_public_key("alice").map(|key| *key.as_bytes()), Some(alices), "the device holds her one key");
 
         rt.create_user("bob", PASSPHRASE).await.unwrap();

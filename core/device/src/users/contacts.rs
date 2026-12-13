@@ -478,6 +478,7 @@ mod a_meeting_presents_tests {
                 None,
                 crate::users::pairing::JoinPolicy::Any,
                 StandsAs::Person(person.to_string()),
+                Some(kotton_wire::ipc::SecretText::new(PASSPHRASE)),
             )
             .await;
             assert!(minted.is_err(), "a relay that refuses this node minted {person}'s invite");

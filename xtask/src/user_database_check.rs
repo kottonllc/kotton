@@ -73,6 +73,20 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
          seals the device's copy under it; the request is not one a remote caller can send",
     ),
     (
+        "core/wire/src/ipc/vault_peer_request.rs",
+        "VaultPeerRequest",
+        "passphrase",
+        "the door's field of the same name, mirrored so a vault reads an invite as the door \
+         writes it; a vault refuses an invite that carries one and keeps nothing of it",
+    ),
+    (
+        "core/wire/src/ipc/vault_peer_request.rs",
+        "LandlordVerb",
+        "passphrase",
+        "the decoded invite's field, which the vault refuses before anything is minted; it is \
+         kept nowhere",
+    ),
+    (
         "core/wire/src/ipc/request.rs",
         "UserRequest",
         "passphrase",

@@ -265,7 +265,7 @@ Create a new identity on this device. Prompts for a name if omitted
 
 Join an identity you have on another device: run `kotton device add` there, then this here.
 
-This device shows six digits; type them where `device add` asks for them, and answer `y` here. It ends with the identity on this device, acting as it when it acted as nobody. Needs no identity on this device first: it is how one arrives. The shell's `device join`, run as `<username>`.
+It first asks for the passphrase this device keeps the identity's keys under, at the terminal, before anything is dialled. This device then shows six digits; type them where `device add` asks for them, and answer `y` here. It ends with the identity on this device, acting as it when it acted as nobody. Needs no identity on this device first: it is how one arrives. The shell's `device join`, run as `<username>`.
 
 **Usage:** `Kotton id join <USERNAME> [CODE]`
 

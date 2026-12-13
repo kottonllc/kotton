@@ -203,6 +203,10 @@ pub enum VaultPeerRequest {
         ttl_seconds: u64,
         #[serde(default)]
         as_name: Option<String>,
+        /// The door's field, which a vault refuses: its join keeps no person's
+        /// key, so there is nothing to seal under one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<crate::ipc::SecretText>,
     },
     /// [`UserRequest::InviteDigits`].
     InviteDigits {
@@ -367,6 +371,7 @@ pub enum LandlordVerb {
         user_id: String,
         ttl_seconds: u64,
         as_name: Option<String>,
+        passphrase: Option<crate::ipc::SecretText>,
     },
     InviteDigits {
         user_id: String,
@@ -477,10 +482,12 @@ impl VaultPeerRequest {
                 user_id,
                 ttl_seconds,
                 as_name,
+                passphrase,
             } => Landlord(L::DeviceInvite {
                 user_id,
                 ttl_seconds,
                 as_name,
+                passphrase,
             }),
             Self::InviteDigits { user_id } => Landlord(L::InviteDigits { user_id }),
             Self::Tenants => Landlord(L::Tenants),
@@ -551,8 +558,8 @@ mod tests {
             UserRequest::TenantDriveHold { user_id: user_id(), holding: crate::ipc::Holding::Drive(drive), lease: None },
             UserRequest::TenantDriveHold { user_id: user_id(), holding: crate::ipc::Holding::Making, lease: Some(crate::ipc::DriveLease([8; 16])) },
             UserRequest::TenantDriveLetGo { user_id: user_id(), holding: crate::ipc::Holding::Drive(drive), lease: crate::ipc::DriveLease([8; 16]) },
-            UserRequest::DeviceInvite { user_id: user_id(), ttl_seconds: 60, as_name: Some("n".into()) },
-            UserRequest::DeviceInvite { user_id: user_id(), ttl_seconds: 60, as_name: None },
+            UserRequest::DeviceInvite { user_id: user_id(), ttl_seconds: 60, as_name: Some("n".into()), passphrase: None },
+            UserRequest::DeviceInvite { user_id: user_id(), ttl_seconds: 60, as_name: None, passphrase: None },
             UserRequest::InviteDigits { user_id: user_id() },
             UserRequest::Tenants,
             UserRequest::SetQuota { user_id: user_id(), quota: 1 << 30 },

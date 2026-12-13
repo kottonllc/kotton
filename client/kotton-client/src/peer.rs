@@ -170,9 +170,10 @@ impl Peer<'_> {
         user_id: &str,
         code: &str,
         as_name: Option<&str>,
+        passphrase: Option<&str>,
     ) -> io::Result<mpsc::Receiver<UserResponse>> {
         self.client
-            .device_join_stream(user_id, code, as_name)
+            .device_join_stream(user_id, code, as_name, passphrase)
             .await
     }
 
@@ -456,18 +457,21 @@ impl KottonClient {
     /// Mint an invite and wait to be admitted through the relay
     /// (`DeviceInvite`): session-less, like a join. The first frame is
     /// `PairAdvertising { code }` where the code is the invite,
-    /// `kotton-invite:vault:…`; then the ceremony.
+    /// `kotton-invite:vault:…`; then the ceremony. `passphrase` is the one the
+    /// person's keys are sealed under on this device, which a person's join needs.
     pub async fn device_invite_stream(
         &self,
         user_id: &str,
         ttl_seconds: u64,
         as_name: Option<&str>,
+        passphrase: Option<&str>,
     ) -> io::Result<mpsc::Receiver<UserResponse>> {
         let raw = self.fresh_connection().await?;
         raw.send_streaming(&UserRequest::DeviceInvite {
             user_id: user_id.to_string(),
             ttl_seconds,
             as_name: as_name.map(str::to_string),
+            passphrase: passphrase.map(kotton_wire::ipc::SecretText::new),
         })
         .await
     }
@@ -493,6 +497,18 @@ impl KottonClient {
         .await
     }
 
+    /// Whether this device already keeps `user_id`'s keys under a passphrase, asked on a
+    /// connection of its own as a client holding no session asks it (`GetUnlockMethods`):
+    /// a join then asks for that passphrase rather than offering a new one.
+    pub async fn keeps_a_passphrase_for(&self, user_id: &str) -> io::Result<bool> {
+        let mut raw = self.fresh_connection().await?;
+        match raw.send(&UserRequest::GetUnlockMethods { user_id: user_id.to_string() }).await? {
+            UserResponse::UnlockMethods { pin, .. } => Ok(pin),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
     /// Start the streamed `device join` ceremony (new device). Session-less
     /// bootstrap. Returns a channel of ceremony frames; on success the terminal
     /// `PairingComplete` carries a `session_token` for this newly-joined device.
@@ -500,6 +516,10 @@ impl KottonClient {
     /// `as_name` overrides this device's announced name for the ceremony (`--as`);
     /// `None` uses the persisted device name. This device labels the issuer with the
     /// name the issuer announces, and announces its own name back.
+    ///
+    /// `passphrase` is the one the keys the join is handed are sealed under on this
+    /// device, which the person chose for it; a person's join without one is refused
+    /// before anything is dialled.
     ///
     /// The session that last frame carries is kept where [`Self::connect_as`] looks,
     /// as [`Self::create_user`] and every login keep theirs, so the next command on
@@ -510,6 +530,7 @@ impl KottonClient {
         user_id: &str,
         code: &str,
         as_name: Option<&str>,
+        passphrase: Option<&str>,
     ) -> io::Result<mpsc::Receiver<UserResponse>> {
         let raw = self.fresh_connection().await?;
         let frames = raw
@@ -517,6 +538,7 @@ impl KottonClient {
                 user_id: user_id.to_string(),
                 code: kotton_wire::ipc::SecretText::new(code),
                 as_name: as_name.map(str::to_string),
+                passphrase: passphrase.map(kotton_wire::ipc::SecretText::new),
             })
             .await?;
         if !self.caches_sessions {

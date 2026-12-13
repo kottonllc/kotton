@@ -118,7 +118,9 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     .expect("daemon N");
 
     let _task_e = tokio::spawn(async move { std::sync::Arc::new(daemon_e).run().await });
-    let _task_n = tokio::spawn(async move { std::sync::Arc::new(daemon_n).run().await });
+    let daemon_n = std::sync::Arc::new(daemon_n);
+    let runtime_n = daemon_n.runtime();
+    let _task_n = tokio::spawn(async move { daemon_n.run().await });
     wait_for_daemon(&ipc_e, "daemon E").await;
     wait_for_daemon(&ipc_n, "daemon N").await;
 
@@ -147,7 +149,7 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     let joiner = tokio::spawn(async move {
         let code = code_rx.await.expect("issuer produced a connection code");
         let rx = client_n
-            .device_join_stream("alice", &code, Some("device-n"))
+            .device_join_stream("alice", &code, Some("device-n"), Some(crate::common::TEST_PASSPHRASE))
             .await
             .expect("device_join_stream");
         drive(client_n, "alice".to_string(), rx, None).await
@@ -179,16 +181,40 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
         "the issuer keeps its existing session"
     );
 
-    // ── Both persisted a distinct FROST share (the DID-preserving 2-of-2). ────
-    let share_e = secrets_e
-        .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
-        .unwrap();
-    let share_n = secrets_n
-        .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
-        .unwrap();
+    // ── Both hold a distinct FROST share (the DID-preserving 2-of-2). The issuer
+    //    keeps the one it retains in its platform's store; the joiner holds its own
+    //    in memory, sealed in its copy under the passphrase it was given, and its
+    //    platform's store holds none of what it was handed. ─────────────────────
+    use kotton_common::crypto::kdf_labels;
+    let share_e = secrets_e.get_secret(&kdf_labels::frost_share("alice")).unwrap();
+    let share_n = runtime_n.secrets().get_secret(&kdf_labels::frost_share("alice")).unwrap();
     assert!(share_e.is_some(), "issuer persisted its share");
-    assert!(share_n.is_some(), "joiner persisted its share");
+    assert!(share_n.is_some(), "joiner holds its share");
     assert_ne!(share_e, share_n, "the two shares are distinct");
+    for label in [
+        kdf_labels::frost_share("alice"),
+        kdf_labels::frost_pubkey_package("alice"),
+        kdf_labels::operational_cek("alice"),
+        kdf_labels::operational_cek_epoch("alice"),
+        kdf_labels::master_secret_keychain_key("alice"),
+        kdf_labels::warm_signing_key("alice"),
+        kdf_labels::warm_key_delegation("alice"),
+    ] {
+        assert_eq!(secrets_n.get_secret(&label).unwrap(), None, "the joiner's platform store holds {label}");
+    }
+    let copy: kotton_crypto::AtRestVault = serde_json::from_str(
+        &std::fs::read_to_string(base_n.path().join("users").join("alice").join("vault.json")).expect("the joiner's copy"),
+    )
+    .unwrap();
+    assert_eq!(
+        copy.entries.as_deref(),
+        Some(&["master_secret", "cek", "device_key", "threshold_share", "threshold_package"].map(String::from)[..]),
+        "the joiner's copy lists what it was handed"
+    );
+    assert!(
+        kotton_identity::provisioning::open_vault_under(runtime_n.as_ref(), "alice", "not-the-passphrase").is_err(),
+        "the joiner's copy opened under another passphrase"
+    );
 
     // ── RFC-0038: the joiner adopted the issuer's did:kel AID via the attested,
     //    delivered KEL — the whole fleet agrees on one identity. ───────────────
@@ -327,6 +353,71 @@ impl Drop for Typed {
     }
 }
 
+/// A `kotton` process **at a terminal of its own**, and everything it has written there so
+/// far: the join, whose passphrase is read at the terminal and never from a pipe. A
+/// terminal is one stream, so what it said is that one stream, read as stdout's lines and
+/// as stderr's both.
+struct AtATerminal(kotton_pty_drive::Live);
+
+impl AtATerminal {
+    fn start(cli: &crate::common::cli::Cli, args: &[&str]) -> Self {
+        Self(cli.live_on_a_terminal(args))
+    }
+
+    fn said(&self) -> Said {
+        let text = self.0.text();
+        Said { out: text.clone(), err: text }
+    }
+
+    /// Wait until it has written something and then nothing for a while: what *it is
+    /// waiting for me* looks like from outside, without knowing a prompt's words.
+    async fn waits(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut last = String::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let now = self.0.text();
+            if !now.is_empty() && now == last {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "it never waited\n--- its terminal ---\n{now}");
+            last = now;
+        }
+    }
+
+    async fn shows<T>(&self, what: &str, read: impl Fn(&str) -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(found) = self.said().lines().find_map(&read) {
+                return found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "it never showed {what}\n--- its terminal ---\n{}",
+                self.said()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    fn types(&mut self, line: &str) {
+        self.0.type_line(line);
+    }
+
+    async fn exits(mut self) -> (bool, Said) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let ok = loop {
+            if let Some(ok) = self.0.exited() {
+                break ok;
+            }
+            assert!(std::time::Instant::now() < deadline, "it never exited\n--- its terminal ---\n{}", self.said());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let text = self.0.finish();
+        (ok, Said { out: text.clone(), err: text })
+    }
+}
+
 /// The connection code a `device add` prints, from the line it tells the new device to
 /// type: `kotton id join <name> <code>`.
 fn code_in(line: &str) -> Option<String> {
@@ -354,7 +445,7 @@ async fn an_add_and_a_join_showing_digits() -> (
     crate::common::TestEnv,
     crate::common::TestEnv,
     Typed,
-    Typed,
+    AtATerminal,
     String,
 ) {
     use crate::common::{cli::Cli, TestEnv};
@@ -375,17 +466,26 @@ async fn an_add_and_a_join_showing_digits() -> (
 
     let add = Typed::start(&at_have, &["device", "--user", "alice", "add", "--as", "device-e"]);
     let code = add.shows("a code for the new device", code_in).await;
-    let join = Typed::start(&Cli::for_env(&new), &["id", "join", "alice", &code]);
+    let mut join = AtATerminal::start(&Cli::for_env(&new), &["id", "join", "alice", &code]);
+    // It asks for the passphrase the join seals under before it dials: nothing of the
+    // ceremony is shown until one is chosen, here typed and typed again.
+    join.waits().await;
+    assert!(join.said().lines().find_map(digits_in).is_none(), "digits before a passphrase\n{}", join.said());
+    join.types(crate::common::TEST_PASSPHRASE);
+    join.waits().await;
+    join.types(crate::common::TEST_PASSPHRASE);
     let digits = join.shows("six digits", digits_in).await;
     (have, new, add, join, digits)
 }
 
 /// **Joining an identity from a second device is one command at its terminal.** On
 /// the device you have, `kotton device add` prints the command; on a device with no
-/// identity, `kotton id join alice <code>` shows six digits, they are typed where
-/// the add asks for them, and the join answers `y`. Both exit 0; the new device acts
-/// as `alice` and says so on its last line, and its next command, with no terminal
-/// to ask a credential at, acts as `alice` on the session the ceremony issued.
+/// identity, `kotton id join alice <code>` asks for the passphrase the join seals under,
+/// then shows six digits, they are typed where the add asks for them, and the join
+/// answers `y`. Both exit 0; the new device acts as `alice` and says so on its last
+/// line, its terminal never shows the passphrase, and its next command, with no
+/// terminal to ask a credential at, acts as `alice` on the session the ceremony issued
+/// and says her vault is open until a time and she is answered here until one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn id_join_at_a_terminal_with_no_identity_takes_the_digits_device_add_asks_for() {
     let (_have, new, mut add, mut join, digits) = an_add_and_a_join_showing_digits().await;
@@ -413,6 +513,11 @@ async fn id_join_at_a_terminal_with_no_identity_takes_the_digits_device_add_asks
     let said = crate::common::cli::said(&listed);
     assert!(listed.status.success(), "the new device's next command could not act as alice\n{said}");
     assert!(said.contains("device-e"), "the new device does not list the one it joined\n{said}");
+    assert!(!join_said.to_string().contains(crate::common::TEST_PASSPHRASE), "the terminal showed the passphrase");
+    let status = at_new.run(&["whoami"]);
+    let status = crate::common::cli::said(&status);
+    assert!(status.contains("open, locks in"), "the new device's vault is not open until a time\n{status}");
+    assert!(status.contains("ends in"), "the new device's standing has no end\n{status}");
 }
 
 /// **When the device you have refuses, the join says so in one sentence and exits

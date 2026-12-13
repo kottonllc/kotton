@@ -471,6 +471,8 @@ async fn join(user: &str, code: &str) -> io::Result<()> {
             user_id: user.to_string(),
             code: kotton_wire::ipc::SecretText::new(code),
             as_name: None,
+            // A vault's join keeps no key: nothing is sealed under a passphrase.
+            passphrase: None,
         })
         .await?;
     joined(user, &ep, rx).await
@@ -592,6 +594,8 @@ async fn invite(user: &str, ttl_seconds: u64, quota: Option<u64>) -> io::Result<
             user_id: user.to_string(),
             ttl_seconds,
             as_name: None,
+            // A vault's join keeps no key: nothing is sealed under a passphrase.
+            passphrase: None,
         })
         .await?;
     admitted(user, quota, &ep, rx).await

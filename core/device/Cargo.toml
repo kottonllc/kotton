@@ -9,7 +9,7 @@ description = "The machine's own authority — device identity and node configur
 [features]
 # `DeviceRuntime::test_hooks`: pauses a test sets to order two devices' verbs
 # (kotton #143). The integration suite turns it on; no daemon's build does.
-test-support = ["kotton-identity/test-support", "dep:zeroize"]
+test-support = ["kotton-identity/test-support"]
 
 [dependencies]
 anyhow = "1.0"
@@ -66,9 +66,10 @@ semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = "0.4"
+# The keys a join hands, held zeroed-on-drop from the payload to the seal; and
 # `DeviceRuntime::holds_a_form_of_the_key_of`, a test-support predicate: the
 # key's secret forms it derives to compare are wiped when it returns.
-zeroize = { version = "1", optional = true }
+zeroize = "1"
 
 # Identity-drift warnings when the crypto library tag changes.
 tracing = { workspace = true }

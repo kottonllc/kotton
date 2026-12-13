@@ -592,6 +592,7 @@ mod tests {
                     session_token: None,
                     relay_offer: None,
                     not_handed: Vec::new(),
+                    nothing_sealed: None,
                 },
                 RELAY
             ),
@@ -610,6 +611,7 @@ mod tests {
                     session_token: None,
                     relay_offer: Some(format!("kotton-instance:relay:{}@http://{RELAY}", "ab".repeat(32))),
                     not_handed: Vec::new(),
+                    nothing_sealed: None,
                 },
                 RELAY
             ),

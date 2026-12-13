@@ -304,8 +304,8 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
 
     platform.asked.lock().unwrap().clear();
     let joins = [
-        UserRequest::DeviceJoin { user_id: UNHELD.into(), code: SecretText::new("not-a-code"), as_name: None },
-        UserRequest::DeviceInvite { user_id: UNHELD.into(), ttl_seconds: 60, as_name: None },
+        UserRequest::DeviceJoin { user_id: UNHELD.into(), code: SecretText::new("not-a-code"), as_name: None, passphrase: None },
+        UserRequest::DeviceInvite { user_id: UNHELD.into(), ttl_seconds: 60, as_name: None, passphrase: None },
     ];
     for request in joins {
         let door = request.variant_name();

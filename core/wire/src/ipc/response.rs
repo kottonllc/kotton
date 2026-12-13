@@ -794,6 +794,12 @@ pub enum UserResponse {
         /// the wire when every drive was handed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_handed: Vec<crate::note::RowNote>,
+        /// The joining side only, for a person's join that sealed nothing under the
+        /// passphrase it was given: the words of why (it was handed none of the
+        /// person's data keys) and what it keeps with no passphrase. Left off the
+        /// wire where the join sealed what it was handed, and for the issuer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nothing_sealed: Option<String>,
     },
 
     // -- RFC-0040 streamed pairing ceremony -----------------------------------
@@ -1909,7 +1915,7 @@ mod secret_debug_tests {
             relay_url: None,
             posture: None,
         };
-        hides(&UserResponse::PairingComplete { node, session_token: Some(t()), relay_offer: None, not_handed: vec![] }, &[token]);
+        hides(&UserResponse::PairingComplete { node, session_token: Some(t()), relay_offer: None, not_handed: vec![], nothing_sealed: None }, &[token]);
     }
 }
 

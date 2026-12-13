@@ -325,6 +325,11 @@ pub enum UserRequest {
         ttl_seconds: u64,
         #[serde(default)]
         as_name: Option<String>,
+        /// The passphrase the person's keys are sealed under on this device, where
+        /// the invite's join is a person's; judged before anything is dialled. A
+        /// vault's door sends none, and its join keeps no key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<crate::ipc::SecretText>,
     },
 
     // -- The landlord's verbs, over the wire (RFC-0084; the operator credential) --
@@ -968,6 +973,13 @@ pub enum UserRequest {
         /// this device labels the issuer with the name the issuer announced.
         #[serde(default)]
         as_name: Option<String>,
+        /// The passphrase the keys this join is handed are sealed under on this
+        /// device, chosen by the person for it; judged before anything is dialled,
+        /// and where a copy of their keys stands here, the one it is sealed under.
+        /// A person's join without one is refused. A vault's door sends none, and
+        /// its join keeps no key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<crate::ipc::SecretText>,
     },
     /// The human's verdict on the six-digit SAS for a parked ceremony.
     ///
@@ -4631,6 +4643,7 @@ mod secret_debug_tests {
     const SESSION: &str = "5e55104d7c3b9a01e2f4";
     const CEREMONY: &str = "c3e3e301a7f2";
     const CONNECTION: &str = "192.0.2.7:7443#9f1c0a";
+    const JOINS_UNDER: &str = "the-passphrase-a-join-seals-under";
     const SPOKEN: &str = "amber-falcon-river";
     const INVITE: &str = "kotton-invite:vault:fame-cheap-unfold@http://relay.example:7700";
     const ENROL: &str = "gateway-enrol-4d2b";
@@ -4740,7 +4753,15 @@ mod secret_debug_tests {
             },
             &[INVITE],
         );
-        hides(&UserRequest::DeviceJoin { user_id: user(), code: s(CONNECTION), as_name: None }, &[CONNECTION]);
+        hides(&UserRequest::DeviceJoin { user_id: user(), code: s(CONNECTION), as_name: None, passphrase: None }, &[CONNECTION]);
+        hides(
+            &UserRequest::DeviceJoin { user_id: user(), code: s(CONNECTION), as_name: None, passphrase: Some(s(JOINS_UNDER)) },
+            &[CONNECTION, JOINS_UNDER],
+        );
+        hides(
+            &UserRequest::DeviceInvite { user_id: user(), ttl_seconds: 60, as_name: None, passphrase: Some(s(JOINS_UNDER)) },
+            &[JOINS_UNDER],
+        );
         hides(&UserRequest::GatewayEnroll { user_id: user(), code: s(ENROL), ttl_seconds: 60 }, &[ENROL]);
         hides(
             &UserRequest::RemoteAdd { user_id: user(), name: "s3".into(), backend: s3(), credentials: Some(credentials()) },
@@ -4918,7 +4939,7 @@ mod target_user_id_tests {
             UserRequest::PurgeFile { user_id: u(), path: s() },
             UserRequest::GatewayEnroll { user_id: u(), code: secret(), ttl_seconds: 0 },
             UserRequest::DeviceAdmit { user_id: u(), code: secret(), ttl_seconds: 0, posture: Default::default(), operator_of: None },
-            UserRequest::DeviceInvite { user_id: u(), ttl_seconds: 0, as_name: None },
+            UserRequest::DeviceInvite { user_id: u(), ttl_seconds: 0, as_name: None, passphrase: None },
             UserRequest::OperatorMint { user_id: u(), service: crate::ipc::OperatedService::Vault, name: None, rule: None },
             UserRequest::OperatorMints { user_id: u() },
             UserRequest::OperatorHeld { user_id: u(), service: crate::ipc::OperatedService::Vault },
@@ -5059,7 +5080,7 @@ mod target_user_id_tests {
             UserRequest::SetQuota { user_id: u(), quota: 0 },
             UserRequest::DropTenant { user_id: u() },
             UserRequest::InviteDigits { user_id: u() },
-            UserRequest::DeviceJoin { user_id: u(), code: secret(), as_name: None },
+            UserRequest::DeviceJoin { user_id: u(), code: secret(), as_name: None, passphrase: None },
             UserRequest::UnlockWithPin { user_id: u(), pin: secret(), repair: false },
             UserRequest::GetUnlockMethods { user_id: u() },
             UserRequest::GetUnlockState { user_id: u() },
