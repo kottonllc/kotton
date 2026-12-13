@@ -148,6 +148,12 @@ pub struct DeviceRuntime {
     /// Secrets store — OS keychain in production, in-memory in tests.
     pub(crate) secrets: Arc<dyn SecretsStore + Send + Sync>,
 
+    /// What each person's last unlock in this process found of their device key:
+    /// the words of what kept it from being held, where something did
+    /// (`kotton_identity::provisioning::device_key_not_opened_here`). Words only:
+    /// no key, label or secret.
+    pub(crate) device_key_at_unlock: std::sync::Mutex<HashMap<String, &'static str>>,
+
     /// The shelves this node's mounts rest on: the host
     /// filesystem unless the process that built this runtime said otherwise —
     /// a vault does, when its landlord has a bucket. Decided once, here, and
@@ -277,7 +283,7 @@ impl DeviceRuntime {
         // store that is not open stops the start before anything is made.
         let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, Some(devices)).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, Some(devices), None).await
     }
 
     /// The device's store under `base_dir`, open, or made where the install
@@ -300,7 +306,7 @@ impl DeviceRuntime {
     ) -> Result<Self> {
         let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), Some(devices)).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), Some(devices), None).await
     }
 
     /// The shelves a device has unless told otherwise: directories, through
@@ -316,6 +322,7 @@ impl DeviceRuntime {
         shelves: Arc<dyn kotton_sys::store::Shelves>,
         what_key_is: Option<Arc<dyn kotton_peer::dialer::WhatKeyIs>>,
         devices: Option<kotton_secret::DeviceStore>,
+        copy_secrets: Option<kotton_secret::DeviceStore>,
     ) -> Result<Self> {
         // Validate config
         config
@@ -334,14 +341,21 @@ impl DeviceRuntime {
         let (custody, device_keys) = SealedCustody::told_who_is_sealed(secrets, move |owner| {
             kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
         });
-        let device_keys = Arc::new(device_keys);
         // Built over the device's store where the runtime opened one: the
         // machine's key and the operator key are then read and written there
-        // alone, and never in the store beside it.
-        let custody = Arc::new(match devices {
+        // alone, and never in the store beside it; and the copy secrets of
+        // people's sealed copies are read, kept and removed there by the handle,
+        // and nowhere else.
+        let device_keys = match devices.clone().or(copy_secrets) {
+            Some(store) => device_keys.with_the_devices_store(store),
+            None => device_keys,
+        };
+        let custody = match devices {
             Some(devices) => custody.with_the_devices_store(devices),
             None => custody,
-        });
+        };
+        let device_keys = Arc::new(device_keys);
+        let custody = Arc::new(custody);
         let secrets: Arc<dyn SecretsStore + Send + Sync> = custody.clone();
 
         // Create event bus
@@ -399,6 +413,7 @@ impl DeviceRuntime {
             test_hooks: Default::default(),
             custody,
             device_keys,
+            device_key_at_unlock: Default::default(),
         };
 
         Ok(runtime)
@@ -609,13 +624,17 @@ impl DeviceRuntime {
     /// Built without the device's store: the machine's key is read from and
     /// made in `secrets`. `kuserd`'s runtime ([`Self::new`], [`Self::new_asking`])
     /// and a vault's ([`Self::new_for_a_vault`]) read the device's entries from
-    /// the device's store alone.
+    /// the device's store alone. The copy secrets of people's sealed copies are
+    /// still kept in the device's store, and in no other: the one under
+    /// `base_dir`, reached by the one call every process of the device reaches it
+    /// by ([`Self::devices_store`]).
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, None).await
+        let copy_secrets = Self::devices_store(&base_dir)?;
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, None, Some(copy_secrets)).await
     }
 
     /// [`Self::new_with_secrets`], handed what a key is to a person, as
@@ -626,7 +645,8 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None).await
+        let copy_secrets = Self::devices_store(&base_dir)?;
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None, Some(copy_secrets)).await
     }
 
     /// A vault's runtime: custody built over the device's store of
@@ -642,7 +662,7 @@ impl DeviceRuntime {
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
         let devices = kotton_secret::DeviceStore::for_base_dir(&base_dir);
-        Self::build(base_dir, config, secrets, shelves, None, Some(devices)).await
+        Self::build(base_dir, config, secrets, shelves, None, Some(devices), None).await
     }
 
     /// Where this node's mounts rest.

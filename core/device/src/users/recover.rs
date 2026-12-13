@@ -382,7 +382,6 @@ async fn prove_and_rotate(
         master_secret: data.master_secret,
         identity_key: device_key.signing_key().to_bytes(),
         cek: data.cek,
-        device_key: None,
     };
     store_operational_roots(runtime.secrets(), user_id, &roots);
     // The device key, kept now the rotation onto it is written, through custody's own write
@@ -754,14 +753,12 @@ mod tests {
         create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
         let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
         let live = open_vault_under(&rt, "alice", OLD_PASSPHRASE).unwrap();
-        let stale = kotton_crypto::OperationalRoots {
+        let stale = kotton_identity::provisioning::ThreeRoots {
             master_secret: live.master_secret,
             identity_key: [9u8; 32],
             cek: live.cek,
-            device_key: rt.peoples_keys().read("alice").unwrap().map(|held| held.key.signing_key().to_bytes()),
         };
-        let sealed = kotton_crypto::seal_vault(OLD_PASSPHRASE, &stale, None).unwrap();
-        std::fs::write(rt.base_dir().join("users").join("alice").join(VAULT_FILE), serde_json::to_string(&sealed).unwrap()).unwrap();
+        kotton_identity::provisioning::seal_copy_for_cases(&rt, "alice", OLD_PASSPHRASE, &stale).unwrap();
         let four = [
             kdf_labels::master_secret_keychain_key("alice"),
             kdf_labels::identity_signing_key("alice"),

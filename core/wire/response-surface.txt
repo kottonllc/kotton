@@ -471,6 +471,8 @@ UnlockOk
     session_token: crate::ipc::SecretText
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repaired: Option<Vec<String>>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_key_not_opened: Option<String>
 UnlockRateLimited
     retry_after_secs: u64
 UnlockState

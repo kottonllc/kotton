@@ -75,5 +75,8 @@ pub use pbkdf2::Pbkdf2Deriver;
 pub use pin_wrap::{unwrap_seed, wrap_seed, WrappedSeed};
 pub use suite::Ed25519Suite;
 pub use suite::ED25519_LIBRARY_TAG;
-pub use vault::{open_vault, seal_vault, AtRestVault, OperationalRoots, SealedRoot};
+pub use vault::{
+    open_vault, seal_vault, AtRestVault, EntryWrap, FourthEntry, Opened, OperationalRoots, SealedFourth, SealedRoot,
+    SealsTheFourth, AN_EARLIER_FORM_IS_REFUSED,
+};
 pub use warm_key::{verify_warm_key_delegation, WarmKeyDenied};

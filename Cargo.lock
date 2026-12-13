@@ -2769,6 +2769,7 @@ dependencies = [
  "tracing",
  "workspace-hack",
  "x25519-dalek",
+ "zeroize",
  "zxcvbn",
 ]
 
@@ -2916,8 +2917,10 @@ name = "kotton-identity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chacha20poly1305",
  "ed25519-dalek",
  "hex",
+ "hkdf",
  "kotton-common",
  "kotton-crypto",
  "kotton-device-key",
@@ -2926,6 +2929,7 @@ dependencies = [
  "kotton-wire",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

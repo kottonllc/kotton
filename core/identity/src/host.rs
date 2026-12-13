@@ -30,6 +30,11 @@
 //! [`ProvisioningHost::adopt_device_key_root`],
 //! [`ProvisioningHost::remove_device_key_root`]), each taking that one label, and
 //! no general read of a root from memory, which provisioning has no use for.
+//! So is the copy secret a sealed copy's fourth entry is sealed under: custody's
+//! three calls for it ([`ProvisioningHost::read_copy_secret`],
+//! [`ProvisioningHost::keep_copy_secret`],
+//! [`ProvisioningHost::remove_copy_secret`]), at the device's store alone, the
+//! read with the read's token and the other two with the other.
 //!
 //! **The keep, the adoption and the removal are called from provisioning
 //! alone.** Each takes a token ([`FromProvisioning`]) that only `core/identity`'s
@@ -50,7 +55,7 @@
 //! not worth having; one that shrinks it is.**
 
 use anyhow::Result;
-use kotton_secret::{DeviceKeyRoot, ReadsFrom};
+use kotton_secret::{CopySecret, DeviceKeyRoot, ReadsFrom};
 use crate::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_sys::secret::{DeviceBinding, SecretsStore};
 use std::path::Path;
@@ -148,11 +153,45 @@ pub trait ProvisioningHost: Send + Sync {
     /// the general delete refuses. The store's error where it refuses the delete.
     fn remove_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<()>;
 
+    /// A sealed copy's copy secret, as custody's own read of it answers
+    /// (`DeviceKeyCalls::read_copy_secret`): a [`CopySecret`] of the text the
+    /// device's store keeps under `label`, or `None` where it keeps none. Read
+    /// from the device's store alone. `label` is a copy secret's exactly, or the
+    /// call is an error, and so is a store that cannot answer. Called with the
+    /// read's token, which the keep and the removal do not accept.
+    fn read_copy_secret(&self, label: &str, token: &ReadFromProvisioning) -> Result<Option<CopySecret>>;
+
+    /// Keep `value` as a copy secret under `label` in the device's store, where
+    /// it keeps none, through custody's own keep of it
+    /// (`DeviceKeyCalls::keep_copy_secret`), which never replaces one.
+    fn keep_copy_secret(&self, label: &str, value: &str, token: &FromProvisioning) -> Result<()>;
+
+    /// Remove the copy secret under `label` from the device's store, through
+    /// custody's own removal of it (`DeviceKeyCalls::remove_copy_secret`): the
+    /// entry's one removal, which the general delete refuses.
+    fn remove_copy_secret(&self, label: &str, token: &FromProvisioning) -> Result<()>;
+
+    /// The labels of every copy secret the device's store keeps, and none of
+    /// their values, through custody's own listing of them
+    /// (`DeviceKeyCalls::copy_secret_labels`). A store that cannot answer is an
+    /// error.
+    fn copy_secret_labels(&self, token: &ReadFromProvisioning) -> Result<Vec<String>>;
+
     /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
     /// sealed copy seals is done, whichever way it ended, held or not. Called once for the
     /// person at the end of every adoption, so a host that stands people reads their key again
     /// where the adoption is, with no other site to remember.
     fn device_key_moved(&self, user_id: &str);
+
+    /// Note what `user_id`'s unlock here found of their device key: the words of
+    /// what kept it from being held, or `None` where it is held or their copy seals
+    /// none. Kept in this process alone, for [`Self::device_key_at_unlock`]; it
+    /// names no key, no label and no secret.
+    fn note_device_key_at_unlock(&self, user_id: &str, words: Option<&'static str>);
+
+    /// What [`Self::note_device_key_at_unlock`] last noted of `user_id` in this
+    /// process, or `None` where it noted nothing.
+    fn device_key_at_unlock(&self, user_id: &str) -> Option<&'static str>;
 
     // ── The hardware binding ─────────────────────────────────────────────
     //

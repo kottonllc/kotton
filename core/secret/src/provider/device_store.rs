@@ -584,6 +584,12 @@ impl DeviceStore {
         Ok((front, key, entries))
     }
 
+    /// The names of the entries the store holds now, and none of their values.
+    /// Every answer but *open* is an error, never "holds none". Takes no lock.
+    pub(crate) fn names(&self) -> Result<Vec<String>, DeviceStoreError> {
+        Ok(self.entries()?.into_keys().collect())
+    }
+
     /// The store's entries as the file holds them now. Takes no lock.
     fn entries(&self) -> Result<Entries, DeviceStoreError> {
         match self.read()? {

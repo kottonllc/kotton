@@ -460,8 +460,8 @@ async fn hardware_is_not_used_until_the_user_opts_in() {
     )
     .expect("parse vault");
     assert_eq!(
-        vault["version"], 3,
-        "an un-bound vault holding the person's device key is version 3, not bound, even on a machine with a TPM"
+        vault["version"], 5,
+        "an un-bound vault holding the person's device key is version 5, not bound, even on a machine with a TPM"
     );
     assert!(
         !dir.path().join("users").join(&user).join("device_binding.bin").exists(),
@@ -496,7 +496,7 @@ async fn a_bound_identity_still_unlocks_on_this_device() {
             .expect("read vault"),
     )
     .expect("parse vault");
-    assert_eq!(vault["version"], 2, "binding must produce a v2 vault");
+    assert_eq!(vault["version"], 6, "binding must produce a bound vault that keeps the device key, version 6");
 
     // A fresh runtime is a restarted daemon: nothing in memory, and the vault
     // now needs the TPM as well as the credential.

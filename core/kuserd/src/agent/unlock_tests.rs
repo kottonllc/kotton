@@ -355,3 +355,44 @@ async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_c
         "the resident store is rebuilt with her keys"
     );
 }
+
+/// **An unlock that opens no device key answers so.** With the copy secret her sealed copy
+/// names gone from the device's store, the unlock opens her roots and answers `UnlockOk` with
+/// the words that say her device key was not opened here, and what to do; an unlock that
+/// opens it says nothing of it.
+#[tokio::test]
+async fn an_unlock_that_opens_no_device_key_answers_so() {
+    let temp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(Keychain::default());
+    alice_created(temp.path(), &keychain).await;
+    let daemon = booted(temp.path(), &keychain).await;
+    let ctx = daemon.agent_context();
+    let unlock = || {
+        dispatch::handle_request(
+            &ctx,
+            UserRequest::UnlockWithPin { user_id: "alice".into(), pin: kotton_wire::ipc::SecretText::new(PASSPHRASE), repair: false },
+            kotton_ipc::Caller::anonymous(),
+            Arc::new(std::sync::Mutex::new(None)),
+        )
+    };
+
+    match unlock().await.unwrap() {
+        UserResponse::UnlockOk { device_key_not_opened, .. } => assert_eq!(device_key_not_opened, None, "it opened"),
+        other => panic!("the unlock opens: {other:?}"),
+    }
+
+    let named = kotton_identity::provisioning::copy_secrets_of(temp.path(), "alice");
+    let label = named.labels().first().expect("her copy seals a device key").clone();
+    kotton_secret::DeviceStore::for_base_dir(temp.path()).delete_secret(&label).unwrap();
+    assert!(ctx.runtime.custody().lock_identity("alice"));
+
+    match unlock().await.unwrap() {
+        UserResponse::UnlockOk { device_key_not_opened, .. } => assert_eq!(
+            device_key_not_opened.as_deref(),
+            Some(kotton_identity::provisioning::DEVICE_KEY_NOT_OPENED_HERE),
+            "the answer carries the words"
+        ),
+        other => panic!("the roots open without the device key: {other:?}"),
+    }
+    assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
+}

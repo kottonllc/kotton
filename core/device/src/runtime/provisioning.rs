@@ -11,10 +11,11 @@
 //! trait: if satisfying it took work, the trait would be asking for the wrong
 //! things.
 //!
-//! The four calls for a person's device key go to the runtime's own handle of
-//! custody's calls for it, which the runtime keeps private, and each is handed a
-//! token only `core/identity`'s provisioning makes, which it does nothing with:
-//! the read its own, and the keep, the adoption and the removal another.
+//! The four calls for a person's device key, and the three for a sealed copy's
+//! copy secret, go to the runtime's own handle of custody's calls for them, which
+//! the runtime keeps private, and each is handed a token only `core/identity`'s
+//! provisioning makes, which it does nothing with: the reads their own, and the
+//! keeps, the adoption and the removals another.
 
 use kotton_identity::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_identity::ProvisioningHost;
@@ -83,7 +84,35 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         Ok(self.device_keys.remove_device_key_root(label)?)
     }
 
+    fn read_copy_secret(&self, label: &str, _: &ReadFromProvisioning) -> anyhow::Result<Option<kotton_secret::CopySecret>> {
+        Ok(self.device_keys.read_copy_secret(label)?)
+    }
+
+    fn keep_copy_secret(&self, label: &str, value: &str, _: &FromProvisioning) -> anyhow::Result<()> {
+        Ok(self.device_keys.keep_copy_secret(label, value)?)
+    }
+
+    fn remove_copy_secret(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<()> {
+        Ok(self.device_keys.remove_copy_secret(label)?)
+    }
+
     fn device_key_moved(&self, user_id: &str) {
         self.person_window_moved(user_id)
+    }
+
+    fn copy_secret_labels(&self, _token: &ReadFromProvisioning) -> anyhow::Result<Vec<String>> {
+        Ok(self.device_keys.copy_secret_labels()?)
+    }
+
+    fn note_device_key_at_unlock(&self, user_id: &str, words: Option<&'static str>) {
+        let mut noted = self.device_key_at_unlock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match words {
+            Some(words) => noted.insert(user_id.to_string(), words),
+            None => noted.remove(user_id),
+        };
+    }
+
+    fn device_key_at_unlock(&self, user_id: &str) -> Option<&'static str> {
+        self.device_key_at_unlock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(user_id).copied()
     }
 }

@@ -532,14 +532,60 @@ pub mod kdf_labels {
     /// Whether `label` is one of the device's own entries, which the device's
     /// store keeps and no other store does: the machine's key
     /// ([`device_operational_key`]) and the operator key
-    /// ([`device_operator_key`]), each exactly as made, and nothing else.
+    /// ([`device_operator_key`]), each exactly as made, and a sealed copy's copy
+    /// secret, under the exact label [`copy_secret_id`] reads, and nothing else.
     ///
     /// The device's entries are no person's: a label that carries a person's or
     /// an organisation's name is never on this list, however near its spelling,
     /// so the device's store names nobody. An entry joins the list in the change
     /// that adds it.
     pub fn is_the_devices(label: &str) -> bool {
-        label == device_operational_key() || label == device_operator_key()
+        label == device_operational_key() || label == device_operator_key() || copy_secret_id(label).is_some()
+    }
+
+    /// The first segment of the label a sealed copy's copy secret is kept under.
+    const COPY_SECRET: &str = "copy_secret";
+
+    /// The length, in lowercase hex, of the identifier a sealed copy carries for
+    /// its copy secret: 16 bytes from the system's randomness.
+    pub const COPY_SECRET_ID_HEX_LEN: usize = 32;
+
+    /// Whether `id` is an identifier a sealed copy may carry for its copy secret:
+    /// exactly [`COPY_SECRET_ID_HEX_LEN`] lowercase hex digits, and nothing else.
+    pub fn is_a_copy_secret_id(id: &str) -> bool {
+        id.len() == COPY_SECRET_ID_HEX_LEN && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// The identifier of a sealed copy's copy secret, where `label` is exactly the
+    /// label that secret is kept under: `kotton:`, the segment `copy_secret`, `:`
+    /// and an identifier [`is_a_copy_secret_id`] accepts. `None` for every other
+    /// label, however near.
+    ///
+    /// The secret is the device's, kept in the device's store under an
+    /// identifier the copy carries, so the label names no person
+    /// ([`is_the_devices`] answers `true` for it). Custody's own calls for that
+    /// entry take this one spelling; its general calls refuse every spelling
+    /// ([`reads_as_a_copy_secret`]). The label is made in `core/identity` alone.
+    pub fn copy_secret_id(label: &str) -> Option<&str> {
+        let (kind, id) = label.strip_prefix("kotton:")?.split_once(':')?;
+        (kind == COPY_SECRET && is_a_copy_secret_id(id)).then_some(id)
+    }
+
+    /// Whether `label` is a copy secret's however it is spelled, read as
+    /// [`reads_as_a_device_key`] reads a device key's: lowercased over ASCII and
+    /// cut at every run of characters that are not ASCII letters, digits or `_`,
+    /// it is one where the first piece is `kotton` and the second `copy_secret`.
+    /// Custody's general calls decide on this. No other label made here reads as
+    /// one.
+    pub fn reads_as_a_copy_secret(label: &str) -> bool {
+        let mut pieces = label
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|piece| !piece.is_empty());
+        matches!(
+            (pieces.next(), pieces.next()),
+            (Some(first), Some(second))
+                if first.eq_ignore_ascii_case("kotton") && second.eq_ignore_ascii_case(COPY_SECRET)
+        )
     }
 
     /// OS keychain entry name under which an org's Ed25519 private key scalar
@@ -700,6 +746,51 @@ mod tests {
             .chain(["Kotton:remote.alice.home".to_string(), "Kotton:extension/ext/credential/slot".to_string()])
         {
             assert!(!L::reads_as_a_device_key(&other), "{other}");
+        }
+    }
+
+    /// **A copy secret's label is told from every other, and names nobody.** The
+    /// exact answer gives the identifier of the exact label alone, whose
+    /// identifier is 32 lowercase hex digits; the spelled answer is true of that
+    /// label however it is spelled, and false of every other label made here and
+    /// of a device key's. The exact label is the device's; no spelling of it is.
+    #[test]
+    fn a_copy_secrets_label_is_told_from_every_other() {
+        // Put together from its parts, as no label is written whole outside the crate
+        // that makes it.
+        let label = |id: &str| format!("{}:{}:{id}", "kotton", "copy_secret");
+        let id = "0123456789abcdef0123456789abcdef";
+        let exact = label(id);
+        assert_eq!(L::copy_secret_id(&exact), Some(id));
+        assert!(L::is_the_devices(&exact), "the device's store keeps it");
+        assert!(!L::is_operational_root(&exact), "it is no root of a person's");
+        assert_eq!(L::root_owner(&exact), None, "and has no owner");
+        for not_an_id in ["", "avery", &id[1..], &format!("{id}0"), &id.to_uppercase(), &id.replacen('0', "g", 1)] {
+            assert_eq!(L::copy_secret_id(&label(not_an_id)), None, "{not_an_id:?}");
+            assert!(!L::is_the_devices(&label(not_an_id)), "{not_an_id:?}");
+        }
+        let spellings = [
+            exact.to_uppercase(),
+            format!(" {exact}"),
+            format!("{exact}\n"),
+            exact.replace(':', "/"),
+            exact.replacen(':', ": ", 1),
+            format!("{}:{}", "kotton", "copy_secret"),
+            label("avery"),
+        ];
+        assert!(L::reads_as_a_copy_secret(&exact));
+        for spelled in &spellings {
+            assert!(L::reads_as_a_copy_secret(spelled), "{spelled:?}");
+            assert_eq!(L::copy_secret_id(spelled), None, "{spelled:?}");
+            assert!(!L::is_the_devices(spelled), "{spelled:?}");
+        }
+        for other in every_label_made_here("alice")
+            .into_iter()
+            .chain(every_label_made_here(id))
+            .chain([format!("{}:{}:{id}", "kotton", "device_key")])
+        {
+            assert!(!L::reads_as_a_copy_secret(&other), "{other}");
+            assert_eq!(L::copy_secret_id(&other), None, "{other}");
         }
     }
 

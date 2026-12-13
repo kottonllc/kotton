@@ -157,7 +157,6 @@ pub async fn create_user(
         master_secret: generate_cek()?, // cryptographically-random 32 bytes
         identity_key: generate_cek()?,  // cryptographically-random 32 bytes
         cek: generate_cek()?,           // cryptographically-random 32 bytes
-        device_key: None,
     };
     // The person's device key on this device: made with the roots, from the system's
     // randomness, and none of them nor the machine's key. Kept through custody's own write of
@@ -407,7 +406,7 @@ pub async fn login_with_recovery_key(
             store_operational_roots(
                 rt.secrets(),
                 user_id,
-                &OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek, device_key: None },
+                &OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek },
             );
         }
         // A re-authentication, after a session lock or expiry. The daemon handler
@@ -444,7 +443,7 @@ pub async fn login_with_recovery_key(
              rotates the identity onto this device and installs the data roots."
         )
     })?;
-    let roots = OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek, device_key: None };
+    let roots = OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek };
 
     let user_runtime = load_user_store(
         rt.shelves(),
@@ -647,6 +646,18 @@ pub(crate) async fn load_users_on_startup(
                 skipped = others,
                 "serving one principal; other users on this device are not loaded into this process"
             );
+        }
+    }
+
+    // The copy secrets no copy names, removed before this process can seal. Only
+    // where this process serves the whole device: a process spawned for one
+    // principal shares the device's store with the others, and one of them may
+    // have kept a secret for a copy it has not written yet.
+    if principal.is_none() {
+        match kotton_identity::provisioning::sweep_copy_secrets(rt) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed the copy secrets no copy on this device names"),
+            Err(e) => tracing::warn!("the copy secrets no copy names were not swept: {e:#}"),
         }
     }
 
@@ -1193,6 +1204,9 @@ pub async fn logout_user(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()>
     // of residency and this crate cannot reach it. Making the user non-resident is the caller's for the same reason.
 
     let user_dir = rt.base_dir().join("users").join(user_id);
+    // Where the copy secrets of the person's sealed copies are kept, read from
+    // their copies before the directory that holds them goes.
+    let copy_secrets = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user_id);
     // The bounded retry and the naming of what still holds the directory are
     // `kotton_common::fs::remove_dir_all_retrying`'s, shared with the whole-device
     // form (`kotton device reset`) rather than written out twice.
@@ -1211,23 +1225,41 @@ pub async fn logout_user(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()>
     // operational key is intentionally kept (it is not user-scoped; other users
     // share it, and the whole-device wipe that does take it is
     // `kotton device reset`).
-    remove_person_secrets(rt, user_id).context("the person's directory was removed and their keys were not all")?;
+    remove_person_secrets_named(rt, user_id, copy_secrets)
+        .context("the person's directory was removed and their keys were not all")?;
 
     Ok(())
 }
 
 /// Remove every secret of `user_id`'s a host keeps: their device key, by its own removal
 /// through custody ([`kotton_identity::provisioning::remove_device_key`]), which the general
-/// delete refuses, and then the list of their other labels
-/// ([`kotton_identity::provisioning::delete_all_user_secrets`]), which runs whether the removal
-/// did or not. The removal's error, where the store refused it, after the list has run.
+/// delete refuses; the copy secret each of their sealed copies names, from the device's store,
+/// by its own removal ([`kotton_identity::provisioning::remove_copy_secrets`]); and then the
+/// list of their other labels ([`kotton_identity::provisioning::delete_all_user_secrets`]),
+/// which runs whether the removals did or not. The first removal's error, where the store
+/// refused it, after the list has run.
 ///
-/// What a person's removal calls, here and at a vault. A device with no runtime makes the same
-/// two removals by [`kotton_identity::provisioning::remove_person_secrets_at_rest`].
+/// What a person's removal calls, here and at a vault, with the copy secrets their copies name
+/// read from their directory now. A device with no runtime makes the same removals by
+/// [`kotton_identity::provisioning::remove_person_secrets_at_rest`], and its wipe removes the
+/// device's store, and every copy secret in it, with the base directory.
 pub fn remove_person_secrets(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
+    remove_person_secrets_named(rt, user_id, kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user_id))
+}
+
+/// [`remove_person_secrets`], with the copy secrets `user_id`'s copies named read before:
+/// a person's removal reads them before their directory goes, and removes them after.
+fn remove_person_secrets_named(
+    rt: &dyn ProvisioningHost,
+    user_id: &str,
+    copy_secrets: kotton_identity::provisioning::CopySecretsOf,
+) -> Result<()> {
+    // What the last unlock found of their device key goes with them.
+    rt.note_device_key_at_unlock(user_id, None);
     let removed = kotton_identity::provisioning::remove_device_key(rt, user_id);
+    let copies_removed = kotton_identity::provisioning::remove_copy_secrets(rt, copy_secrets);
     delete_all_user_secrets(rt.secrets(), user_id);
-    removed
+    removed.and(copies_removed)
 }
 
 
@@ -1805,6 +1837,125 @@ mod tests {
 
         let vault = rt.base_dir().join("users").join("alice").join("vault.json");
         assert!(vault.exists(), "creation must leave a sealed vault at {vault:?}");
+    }
+
+    /// **Removal takes the copy secret**: a person's removal from a running device removes the
+    /// copy secret their sealed copy names from the device's store, and leaves another
+    /// person's; a device's wipe at rest removes the device's store, which holds them, with
+    /// the base directory.
+    #[tokio::test]
+    async fn removal_takes_the_copy_secret() {
+        use kotton_sys::secret::SecretsStore as _;
+        let copy_secret = |rt: &DeviceRuntime, user: &str| {
+            let named = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user);
+            assert_eq!(named.labels().len(), 1, "the copy seals a device key");
+            named.labels()[0].clone()
+        };
+
+        // A running device.
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        create_user(&rt, "bob", TEST_PASSPHRASE).await.unwrap();
+        let (alices, bobs) = (copy_secret(&rt, "alice"), copy_secret(&rt, "bob"));
+        let store = kotton_secret::DeviceStore::for_base_dir(rt.base_dir());
+        assert!(store.get_secret(&alices).unwrap().is_some(), "the premise: hers is kept");
+        logout_user(&rt, "alice").await.unwrap();
+        assert!(store.get_secret(&alices).unwrap().is_none(), "her removal took her copy secret");
+        assert!(store.get_secret(&bobs).unwrap().is_some(), "and left his");
+
+        // At rest: the wipe's order, the base directory first.
+        drop(rt);
+        assert!(store.path().starts_with(temp.path()), "the device's store is under the base directory");
+        kotton_common::fs::remove_dir_all_retrying(temp.path()).unwrap();
+        assert!(!store.path().exists());
+        assert!(matches!(store.open(), Err(kotton_secret::DeviceStoreError::Absent { .. })), "and every copy secret with it");
+    }
+
+    /// **A runtime built with secrets handed in reaches the device's store by the one call**:
+    /// where the install holds people and its store is gone, the build is refused and no store
+    /// is made, as for every process of the device.
+    #[tokio::test]
+    async fn a_runtime_built_with_secrets_makes_no_store_over_an_install_that_holds_people() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        drop(rt);
+        let store = kotton_secret::DeviceStore::for_base_dir(temp.path());
+        std::fs::remove_file(store.path()).unwrap();
+
+        let config = crate::config::RuntimeConfig::default();
+        let secrets = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
+        let refused = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, secrets).await;
+        assert!(refused.is_err(), "an install that holds people and no store is not given a new one");
+        assert!(!store.path().exists(), "no store was made");
+    }
+
+    /// **Start-up sweeps the copy secrets no copy names**: a secret in the device's store
+    /// that no person's copy names is removed when the runtime loads its people, and the one
+    /// alice's copy names stays, so her device key still opens.
+    #[tokio::test]
+    async fn start_up_sweeps_the_copy_secrets_no_copy_names() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let named = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), "alice");
+        let hers = named.labels()[0].clone();
+        let orphan = format!("kotton:copy_secret:{}", "ef".repeat(16));
+        let store = kotton_secret::DeviceStore::for_base_dir(rt.base_dir());
+        store.set_secret(&orphan, &"0c".repeat(32)).unwrap();
+
+        load_users_on_startup(&rt).await.unwrap();
+
+        assert!(store.get_secret(&orphan).unwrap().is_none(), "the secret no copy names is gone");
+        assert!(store.get_secret(&hers).unwrap().is_some(), "hers stays");
+        kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
+    }
+
+    /// **A person whose directory is a link keeps their copy secret across a start**: the
+    /// sweep counts a person's directory by the tree's one rule, a directory or a link to
+    /// one, so the copy behind the link is read and the secret it names stays. Unix only:
+    /// a test on Windows cannot count on being allowed to make a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_person_whose_directory_is_a_link_keeps_their_copy_secret_across_a_start() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let hers = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), "alice").labels()[0].clone();
+        let orphan = format!("kotton:copy_secret:{}", "ef".repeat(16));
+        let store = kotton_secret::DeviceStore::for_base_dir(rt.base_dir());
+        store.set_secret(&orphan, &"0c".repeat(32)).unwrap();
+
+        let users = rt.base_dir().join("users");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::rename(users.join("alice"), elsewhere.join("alice")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("alice"), users.join("alice")).unwrap();
+        assert!(kotton_secret::is_a_persons_directory(&users.join("alice")).unwrap(), "the premise: she is a person here");
+
+        load_users_on_startup(&rt).await.unwrap();
+
+        assert!(store.get_secret(&orphan).unwrap().is_none(), "the sweep ran");
+        assert!(store.get_secret(&hers).unwrap().is_some(), "and hers, named by the copy behind the link, stays");
+        kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
+    }
+
+    /// **A person's removal drops what the last unlock found of their device key**: the
+    /// runtime keeps no note of a person who is gone.
+    #[tokio::test]
+    async fn a_persons_removal_drops_the_note_of_their_device_key() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        rt.note_device_key_at_unlock("alice", Some(kotton_identity::provisioning::DEVICE_KEY_NOT_HELD));
+        assert!(rt.device_key_at_unlock("alice").is_some(), "the premise: a note is kept");
+        logout_user(&rt, "alice").await.unwrap();
+        assert_eq!(rt.device_key_at_unlock("alice"), None, "and goes with her");
     }
 
     /// A fresh identity has no recovery authority, and says so in the chain.

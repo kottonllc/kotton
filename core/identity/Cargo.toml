@@ -21,6 +21,11 @@ kotton-secret = { path = "../secret" }
 kotton-device-key = { path = "../devicekey" }
 # The device key's hex on its way in and out of the store is zeroed when dropped.
 zeroize = "1"
+# A sealed copy's fourth entry: its key derived from the entry wrap and the copy
+# secret, and the device key sealed and opened under it. Each at the tree's own pin.
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
 
 anyhow = "1.0"
 ed25519-dalek = { workspace = true }
