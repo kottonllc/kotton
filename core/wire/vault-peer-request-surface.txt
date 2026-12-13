@@ -12,8 +12,6 @@ DeviceInvite
     ttl_seconds: u64
     #[serde(default)]
     as_name: Option<String>
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    passphrase: Option<crate::ipc::SecretText>
 DropTenant
     user_id: String
 HoldDoors

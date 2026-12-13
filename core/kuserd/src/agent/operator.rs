@@ -2700,7 +2700,6 @@ pub(crate) fn requests_for(verb: OperatorVerb) -> Vec<VaultPeerRequest> {
                 user_id: pool.clone(),
                 ttl_seconds,
                 as_name: None,
-                passphrase: None,
             });
             if let Some(quota) = quota {
                 out.push(VaultPeerRequest::SetQuota { user_id: pool, quota });
@@ -6008,7 +6007,7 @@ mod tests {
         });
         assert!(matches!(
             with.as_slice(),
-            [VaultPeerRequest::DeviceInvite { user_id: a, ttl_seconds: 60, as_name: None, passphrase: None }, VaultPeerRequest::SetQuota { user_id: b, quota: 5 }]
+            [VaultPeerRequest::DeviceInvite { user_id: a, ttl_seconds: 60, as_name: None }, VaultPeerRequest::SetQuota { user_id: b, quota: 5 }]
                 if a == "sam" && b == "sam"
         ));
         let without = requests_for(OperatorVerb::Invite {

@@ -203,10 +203,6 @@ pub enum VaultPeerRequest {
         ttl_seconds: u64,
         #[serde(default)]
         as_name: Option<String>,
-        /// The door's field, which a vault refuses: its join keeps no person's
-        /// key, so there is nothing to seal under one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        passphrase: Option<crate::ipc::SecretText>,
     },
     /// [`UserRequest::InviteDigits`].
     InviteDigits {
@@ -371,7 +367,6 @@ pub enum LandlordVerb {
         user_id: String,
         ttl_seconds: u64,
         as_name: Option<String>,
-        passphrase: Option<crate::ipc::SecretText>,
     },
     InviteDigits {
         user_id: String,
@@ -482,12 +477,10 @@ impl VaultPeerRequest {
                 user_id,
                 ttl_seconds,
                 as_name,
-                passphrase,
             } => Landlord(L::DeviceInvite {
                 user_id,
                 ttl_seconds,
                 as_name,
-                passphrase,
             }),
             Self::InviteDigits { user_id } => Landlord(L::InviteDigits { user_id }),
             Self::Tenants => Landlord(L::Tenants),

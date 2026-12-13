@@ -336,16 +336,10 @@ pub async fn landlord(ctx: &ControlContext, key: &[u8; 32], request: LandlordVer
                 Err(message) => UserResponse::Error { message },
             }
         }
-        // A vault's join keeps no person's key, so a passphrase to seal one under
-        // is refused rather than set aside.
-        LandlordVerb::DeviceInvite { passphrase: Some(_), .. } => UserResponse::Error {
-            message: "a vault's join keeps no key of a person's, so it takes no passphrase".to_string(),
-        },
         LandlordVerb::DeviceInvite {
             user_id,
             ttl_seconds,
             as_name,
-            passphrase: None,
         } => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -688,37 +682,6 @@ pub(crate) mod tests {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
     }
 
-    /// **An invite carrying a passphrase is refused by the vault, before anything is
-    /// minted**: a vault's join keeps no person's key, so there is nothing to seal
-    /// under it, and it is not set aside. The same invite without one reaches the
-    /// ceremony.
-    #[tokio::test]
-    async fn an_invite_carrying_a_passphrase_is_refused_before_anything_is_minted() {
-        let base = crate::instance::tests::a_state_dir();
-        let (_door_dir, door) = a_door();
-        let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
-        crate::instance::tests::created(base.path()).await;
-        let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
-            .await
-            .expect("a vault");
-        let ctx = &vault.control;
-        let invite = |passphrase: Option<&str>| LandlordVerb::DeviceInvite {
-            user_id: "bob".to_string(),
-            ttl_seconds: 60,
-            as_name: None,
-            passphrase: passphrase.map(kotton_wire::ipc::SecretText::new),
-        };
-        match landlord(ctx, &[1u8; 32], invite(Some("canyon-orbit-velvet-fish-hospital"))).await {
-            UserResponse::Error { message } => assert!(message.contains("takes no passphrase"), "{message}"),
-            other => panic!("the vault took an invite carrying a passphrase: {other:?}"),
-        }
-        let without = landlord(ctx, &[1u8; 32], invite(None)).await;
-        assert!(
-            !matches!(&without, UserResponse::Error { message } if message.contains("passphrase")),
-            "the invite without one was refused for a passphrase: {without:?}"
-        );
-    }
-
     /// **An invite naming a pool this vault already keeps is refused at both
     /// doors, before anything is minted** (`TASK-networking-is-the-drawn-one`,
     /// 2026-09-23). The operator's key over the wire and the terminal's
@@ -747,7 +710,6 @@ pub(crate) mod tests {
             user_id: user_id.to_string(),
             ttl_seconds: 60,
             as_name: None,
-            passphrase: None,
         };
 
         match landlord(ctx, &[1u8; 32], invite("alice")).await {

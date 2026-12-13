@@ -156,7 +156,8 @@ pub const ROWS: &[Row] = &[
     // also required to be written in its crate, so a renamed one fails rather than guarding
     // nothing. `SealedFourth` is read as a carrier where a public function of the three names
     // it; `core/crypto`'s open answers it inside `Opened`, in a crate this row does not read,
-    // and still sealed. Which copy secrets a person's copies name, and their removal by those
+    // and still sealed. So is `SealedUnderTheEntryKey`, what the listed form's open answers
+    // still sealed under the entry key. Which copy secrets a person's copies name, and their removal by those
     // names (`copy_secrets_of`, `remove_copy_secrets`), are not guarded: they answer labels and
     // remove, and hand out no key, as a person's removal in `core/device` needs them.
     //
@@ -166,7 +167,8 @@ pub const ROWS: &[Row] = &[
     // `open_one_under_the_entry_key`, `open_listed_under_the_entry_key`) are confined to
     // `core/identity` beside the fourth entry's. A join's seal from hand
     // (`seal_joined_from_hand`) takes the key the join is under, made or held, in
-    // `JoinedUnder`, a carrier, and both are guarded names.
+    // `JoinedUnder`, a carrier, and answers its copy written and not yet settled, the key
+    // among what it holds, in `SealedFromHand`, a carrier; the three are guarded names.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -199,6 +201,7 @@ pub const ROWS: &[Row] = &[
             "open_copy_secret",
             "seal_joined_from_hand",
             "JoinedUnder",
+            "SealedFromHand",
         ],
         keepers: &[(
             "core/secret",
@@ -217,7 +220,7 @@ pub const ROWS: &[Row] = &[
             ],
         )],
         spelled: &["kotton:device_key", "kotton:copy_secret"],
-        carriers: &["DeviceKey", "Held", "SealedFourth", "DeviceKeyRoot", "CopySecret", "JoinedUnder"],
+        carriers: &["DeviceKey", "Held", "SealedFourth", "DeviceKeyRoot", "CopySecret", "JoinedUnder", "SealedFromHand", "SealedUnderTheEntryKey"],
         confined: &[
             ("core/crypto", &["kotton:vault:fourth-entry:v1"]),
             (
@@ -1053,6 +1056,7 @@ mod tests {
             "open_copy_secret",
             "seal_joined_from_hand",
             "JoinedUnder",
+            "SealedFromHand",
         ] {
             let dir = tree();
             put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));

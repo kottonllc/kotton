@@ -61,6 +61,52 @@ impl<'a> Block<'a> {
     }
 }
 
+/// A run of lines a door verb's block holds that one peer wire's twin of it must not:
+/// the twin's recording (its file name), the verb, the door's lines as recorded, and why
+/// in words. The twin rule compares that twin with the door's block less this run, and
+/// nothing else is excepted.
+pub struct DoorOnly {
+    pub twin: &'static str,
+    pub verb: &'static str,
+    pub lines: &'static [&'static str],
+    pub why: &'static str,
+}
+
+/// The fields a door verb carries that its peer twin is built without, so the compiler
+/// holds that the peer wire cannot carry them. Each is one the door leaves off the wire
+/// when it is absent, so the bytes of every request the peer is sent still agree.
+pub const DOOR_ONLY: &[DoorOnly] = &[DoorOnly {
+    twin: "vault-peer-request-surface.txt",
+    verb: "DeviceInvite",
+    lines: &[
+        "    #[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        "    passphrase: Option<crate::ipc::SecretText>",
+    ],
+    why: "a person's passphrase for the device it is typed on: the door carries it on the local \
+          channel to that person's own daemon, which seals their keys under it, and a vault's \
+          join seals nothing under one, so no type a vault decodes has a field for it",
+}];
+
+/// The lines of `door`, a door verb's block, that its twin in `twin_file` is compared
+/// with: all of them, less the run a [`DOOR_ONLY`] entry names for that verb and that
+/// twin. An error where an entry names a run the door's block does not hold: the
+/// exception would stand for nothing, so it is refused, not passed over.
+pub fn door_lines_for<'a>(twin_file: &str, door: &Block<'a>) -> Result<Vec<Line<'a>>, String> {
+    let mut lines = door.lines.clone();
+    for only in DOOR_ONLY.iter().filter(|o| o.verb == door.name && twin_file.ends_with(o.twin)) {
+        let texts: Vec<&str> = lines.iter().map(|l| l.text).collect();
+        let Some(start) = texts.windows(only.lines.len()).position(|w| w == only.lines) else {
+            return Err(format!(
+                "the door's block of `{}` no longer holds the lines its twin in {} is excepted \
+                 from ({}); remove the exception, or record the lines it names",
+                door.name, only.twin, only.why
+            ));
+        };
+        lines.drain(start..start + only.lines.len());
+    }
+    Ok(lines)
+}
+
 /// The variants of a recording, in file order, or why it cannot be read as one.
 ///
 /// A line starting with `#` is a header line; every other non-empty line is a variant name

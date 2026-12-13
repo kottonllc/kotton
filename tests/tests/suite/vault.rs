@@ -2363,7 +2363,6 @@ async fn a_desktop_holding_the_operator_credential_invites_and_sets_a_quota_and_
             user_id: "mallory".into(),
             ttl_seconds: 60,
             as_name: None,
-            passphrase: None,
         },
         VaultPeerRequest::Tenants,
         VaultPeerRequest::SetQuota {

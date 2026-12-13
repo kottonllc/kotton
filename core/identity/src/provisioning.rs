@@ -629,8 +629,10 @@ pub fn make_device_key() -> DeviceKey {
 /// ([`ProvisioningHost::keep_device_key_root`]).
 ///
 /// A call of its own, beside [`store_operational_roots`], so a person who has
-/// no sealed copy here (a device that joined) is given a key without the three
-/// roots being written. Where the person's roots are held in memory and the key
+/// no sealed copy here (a device whose join was handed a share and no data
+/// keys, which seals nothing) is given a key without the three roots being
+/// written; a join that seals takes the key into its copy
+/// ([`seal_joined_from_hand`]) and does not call this. Where the person's roots are held in memory and the key
 /// is already among them, it is replaced there; otherwise it goes to the
 /// platform's store, and the next seal of a copy takes it from there
 /// ([`set_user_pin`] seals it, takes it into memory and deletes the platform's
@@ -1067,7 +1069,7 @@ pub fn seal_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
     // Seal the three operational roots under U = Argon2id(PIN) into the at-rest
     // vault. `seed32` is never involved (RFC-0039).
     if seals_listed(rt, user_id)? {
-        return write_sealed_listed(rt, user_id, pin, &load_copy_entries(rt, user_id)?, VAULT_FILE);
+        return write_sealed_listed(rt, user_id, pin, &load_copy_entries(rt, user_id)?, VAULT_FILE).map(drop);
     }
     seal_and_write(rt, user_id, pin).map(|(roots, _)| wipe(roots))
 }
@@ -1196,22 +1198,68 @@ fn copy_secret_to_keep(
     };
     let secret = copy_secret_bytes(&found.open_copy_secret())?;
     let live_binding = if live.is_bound() { binding } else { None };
-    let opens = if live.is_listed() {
-        kotton_crypto::open_listed_vault(live, pin, live_binding).ok().is_some_and(|opened| {
+    Ok(device_key_opens_under(live, pin, live_binding, &secret).then_some((id, secret)))
+}
+
+/// Whether the device key `copy` seals opens under `pin`, with `binding` and the
+/// copy secret `secret`: the copy opened under the unlock key, then its device
+/// key under the entry key. `false` for a copy that seals none.
+fn device_key_opens_under(copy: &AtRestVault, pin: &str, binding: Option<&[u8; 32]>, secret: &[u8; 32]) -> bool {
+    if copy.is_listed() {
+        kotton_crypto::open_listed_vault(copy, pin, binding).ok().is_some_and(|opened| {
             let (entry, _, id, wrap) = opened.sealed.into_parts();
-            open_one_under_the_entry_key(&wrap, &secret, &entry, &wrap.device_key_aad(&id)).is_some()
+            open_one_under_the_entry_key(&wrap, secret, &entry, &wrap.device_key_aad(&id)).is_some()
         })
     } else {
-        open_vault(live, pin, live_binding).ok().and_then(|opened| {
+        open_vault(copy, pin, binding).ok().and_then(|opened| {
             let opens = opened.fourth.map(|fourth| {
                 let (entry, _, wrap) = fourth.into_parts();
-                open_one_under_the_entry_key(&wrap, &secret, &entry, &wrap.aad()).is_some()
+                open_one_under_the_entry_key(&wrap, secret, &entry, &wrap.aad()).is_some()
             });
             wipe(opened.roots);
             opens
         }) == Some(true)
+    }
+}
+
+/// Whether `standing`, the copy of `user_id`'s keys that stands here, opens
+/// under `pin`: a copy of the three roots, its roots; one in the listed form, as
+/// far as its device key, with the copy secret its identifier names
+/// ([`device_key_opens_under`]), since its list may hold nothing under the
+/// unlock key. An error, in words, where it does not, or where this device keeps
+/// no copy secret under the identifier it names.
+fn standing_copy_opens_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, standing: &AtRestVault) -> Result<()> {
+    let refused = || {
+        anyhow!(
+            "the copy of the keys of '{user_id}' this device keeps does not open under the passphrase this \
+             join was given, so nothing was sealed; join again with the passphrase that copy opens under"
+        )
     };
-    Ok(opens.then_some((id, secret)))
+    let binding = device_binding_secret(rt, user_id, Some(pin))?;
+    let binding = if standing.is_bound() { binding } else { None };
+    if !standing.is_listed() {
+        let opened = open_vault(standing, pin, binding.as_ref()).map_err(|_| refused())?;
+        drop(opened.fourth);
+        wipe(opened.roots);
+        return Ok(());
+    }
+    let no_secret = || {
+        anyhow!(
+            "this device keeps no copy secret under the identifier the copy of the keys of '{user_id}' names, so \
+             that copy cannot be shown to open under the passphrase this join was given, and nothing was sealed"
+        )
+    };
+    let id = standing.copy_secret_id.as_deref().filter(|id| kdf_labels::is_a_copy_secret_id(id)).ok_or_else(no_secret)?;
+    let found = rt
+        .read_copy_secret(&copy_secret_label(id), &read_from_provisioning())
+        .context("the device's store could not say whether it keeps this copy's secret")?
+        .ok_or_else(no_secret)?;
+    let secret = copy_secret_bytes(&found.open_copy_secret())?;
+    if device_key_opens_under(standing, pin, binding.as_ref(), &secret) {
+        Ok(())
+    } else {
+        Err(refused())
+    }
 }
 
 /// Whether a live or staged copy in another person's directory on this device
@@ -1551,13 +1599,20 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Seal the user's roots, with `identity_key` in place of the one custody holds,
 /// under `pin` into [`STAGED_VAULT_FILE`] — the first half of a rotation's
 /// re-seal, done **before** the rotation is appended so that a failure here
-/// changes nothing. The live vault is untouched.
+/// changes nothing. The live vault is untouched. A person whose copy is in the
+/// listed form is staged in that form, with every entry the general read
+/// answers ([`load_copy_entries`]) and `identity_key` in place of theirs.
 pub fn stage_rotated_vault(
     rt: &dyn ProvisioningHost,
     user_id: &str,
     pin: &str,
     identity_key: &[u8; 32],
 ) -> Result<()> {
+    if seals_listed(rt, user_id)? {
+        let mut entries = load_copy_entries(rt, user_id)?;
+        entries.identity_key = Some(zeroize::Zeroizing::new(*identity_key));
+        return write_sealed_listed(rt, user_id, pin, &entries, STAGED_VAULT_FILE).map(drop);
+    }
     let (mut roots, device_key) = load_operational_roots(rt, user_id)?;
     roots.identity_key = *identity_key;
     let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), STAGED_VAULT_FILE);
@@ -1751,6 +1806,60 @@ fn settle_staged_copy(
     pin: &str,
     live_identity_key: &[u8; 32],
 ) -> Option<Opened> {
+    settle_staged(
+        rt,
+        user_id,
+        Some(live_identity_key),
+        |vault| {
+            let binding = device_binding_secret(rt, user_id, Some(pin))?;
+            open_vault(vault, pin, binding.as_ref())
+        },
+        |staged| Some(zeroize::Zeroizing::new(staged.roots.identity_key)),
+        |staged| wipe(staged.roots),
+    )
+}
+
+/// [`settle_staged_copy`] for a person whose live copy is in the listed form,
+/// given the identity key it seals, where it seals one: what the staged copy
+/// holds where it was promoted, opened whole ([`open_listed_whole`]), for the
+/// unlock and the repair to take, with the words of why its device key did not
+/// open where it did not.
+fn settle_staged_listed(
+    rt: &dyn ProvisioningHost,
+    user_id: &str,
+    pin: &str,
+    live_identity_key: Option<&[u8; 32]>,
+) -> Option<(CopyEntries, Option<&'static str>)> {
+    settle_staged(
+        rt,
+        user_id,
+        live_identity_key,
+        |vault| {
+            let binding = device_binding_secret(rt, user_id, Some(pin))?;
+            let opened = kotton_crypto::open_listed_vault(vault, pin, binding.as_ref())?;
+            open_listed_whole(rt, user_id, opened)
+        },
+        |(entries, _)| entries.identity_key.clone(),
+        drop,
+    )
+}
+
+/// What settles a rotation's staged copy, in whichever form: `open` opens it,
+/// `identity_of` answers the identity key it seals, and `discard` lets go of
+/// what was opened and is not answered. The key log decides: where it installs
+/// the staged copy's identity key the staged copy is renamed over the live one
+/// and answered; where it does not, the staged copy is removed; where the staged
+/// copy does not open, it is removed only where the key log installs the live
+/// copy's identity key. Every other case is kept for a later unlock, with a line
+/// at `warn`.
+fn settle_staged<T>(
+    rt: &dyn ProvisioningHost,
+    user_id: &str,
+    live_identity_key: Option<&[u8; 32]>,
+    open: impl FnOnce(&AtRestVault) -> Result<T>,
+    identity_of: impl Fn(&T) -> Option<zeroize::Zeroizing<[u8; 32]>>,
+    discard: impl FnOnce(T),
+) -> Option<T> {
     let path = rt.base_dir().join("users").join(user_id).join(STAGED_VAULT_FILE);
     if !path.exists() {
         return None;
@@ -1766,42 +1875,44 @@ fn settle_staged_copy(
     if staged.as_ref().is_ok_and(AtRestVault::is_in_the_earlier_form) {
         return keep(kotton_crypto::AN_EARLIER_FORM_IS_REFUSED);
     }
-    let staged = staged.and_then(|vault| {
-        let binding = device_binding_secret(rt, user_id, Some(pin))?;
-        open_vault(&vault, pin, binding.as_ref())
-    });
-    match staged {
-        Ok(staged) => match installs(&staged.roots.identity_key) {
-            Ok(true) => {
-                if let Err(e) = commit_staged_vault(rt, user_id) {
-                    tracing::warn!(
-                        user_id = %user_id,
-                        "the key log installs the rotated key and the vault could not take it \
-                         yet; this unlock restores it and the next one retries: {e:#}"
-                    );
+    match staged.and_then(|vault| open(&vault)) {
+        Ok(staged) => {
+            let installed = match identity_of(&staged) {
+                Some(identity_key) => installs(&identity_key),
+                None => Ok(false),
+            };
+            match installed {
+                Ok(true) => {
+                    if let Err(e) = commit_staged_vault(rt, user_id) {
+                        tracing::warn!(
+                            user_id = %user_id,
+                            "the key log installs the rotated key and the vault could not take it \
+                             yet; this unlock restores it and the next one retries: {e:#}"
+                        );
+                    }
+                    Some(staged)
                 }
-                Some(staged)
+                Ok(false) => {
+                    discard_staged_vault(rt, user_id);
+                    discard(staged);
+                    None
+                }
+                Err(e) => {
+                    discard(staged);
+                    keep(&format!("the key log could not be read: {e:#}"))
+                }
             }
-            Ok(false) => {
+        }
+        Err(open_failed) => match live_identity_key.map(installs) {
+            Some(Ok(true)) => {
                 discard_staged_vault(rt, user_id);
-                wipe(staged.roots);
                 None
             }
-            Err(e) => {
-                wipe(staged.roots);
-                keep(&format!("the key log could not be read: {e:#}"))
-            }
-        },
-        Err(open_failed) => match installs(live_identity_key) {
-            Ok(true) => {
-                discard_staged_vault(rt, user_id);
-                None
-            }
-            Ok(false) => keep(&format!(
+            Some(Ok(false)) | None => keep(&format!(
                 "the live vault is not the key the log installs and the staged one did not \
                  open: {open_failed:#}"
             )),
-            Err(e) => keep(&format!("the key log could not be read: {e:#}")),
+            Some(Err(e)) => keep(&format!("the key log could not be read: {e:#}")),
         },
     }
 }
@@ -2133,8 +2244,16 @@ fn load_copy_entries(rt: &dyn ProvisioningHost, user_id: &str) -> Result<CopyEnt
 /// the one write of a copy in the listed form, under [`write_sealed`]'s two
 /// rules. Its list only grows ([`list_only_grows`]); its device key and share
 /// are sealed under the copy secret the live copy names where it may be kept
-/// ([`copy_secret_to_keep`]), or a new one, kept before the copy is written.
-fn write_sealed_listed(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, entries: &CopyEntries, file: &str) -> Result<()> {
+/// ([`copy_secret_to_keep`]), or a new one, kept before the copy is written and
+/// removed again where the copy is not. Answers the label of the copy secret it
+/// made, where it made one.
+fn write_sealed_listed(
+    rt: &dyn ProvisioningHost,
+    user_id: &str,
+    pin: &str,
+    entries: &CopyEntries,
+    file: &str,
+) -> Result<Option<String>> {
     let Some(device_key) = entries.device_key.as_ref() else {
         anyhow::bail!("a copy of '{user_id}' in the listed form seals a device key, and none is in hand");
     };
@@ -2143,8 +2262,12 @@ fn write_sealed_listed(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, entr
     let live = read_copy(&dir.join(VAULT_FILE))?;
     list_only_grows(user_id, live.as_ref(), &entries.labels())?;
     let keep = copy_secret_to_keep(rt, user_id, pin, binding.as_ref(), live.as_ref())?;
+    let made = std::cell::RefCell::new(None);
     let seal = |wrap: &EntryWrap| -> Result<kotton_crypto::ListedSealed> {
         let (id, secret) = the_copy_secret(rt, keep.as_ref())?;
+        if keep.is_none() {
+            *made.borrow_mut() = Some(copy_secret_label(&id));
+        }
         let key = entry_key(wrap, &secret);
         let plain = zeroize::Zeroizing::new(device_key.signing_key().to_bytes());
         let sealed_key = seal_under_the_entry_key(&key, plain.as_ref(), &wrap.device_key_aad(&id))?;
@@ -2155,10 +2278,17 @@ fn write_sealed_listed(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, entr
         };
         Ok(kotton_crypto::ListedSealed { device_key: sealed_key, threshold_share: sealed_share, copy_secret_id: id })
     };
-    let vault = kotton_crypto::seal_listed_vault(pin, &entries.under_the_unlock_key(), binding.as_ref(), &seal)
-        .context("vault sealing failed")?;
-    let json = serde_json::to_string_pretty(&vault).context("failed to serialise vault")?;
-    write_replacing(&dir.join(file), json.as_bytes())
+    let written = kotton_crypto::seal_listed_vault(pin, &entries.under_the_unlock_key(), binding.as_ref(), &seal)
+        .context("vault sealing failed")
+        .and_then(|vault| serde_json::to_string_pretty(&vault).context("failed to serialise vault"))
+        .and_then(|json| write_replacing(&dir.join(file), json.as_bytes()));
+    let made = made.into_inner();
+    if let (Err(_), Some(label)) = (&written, made.as_ref()) {
+        if rt.remove_copy_secret(label, &from_provisioning()).is_err() {
+            tracing::warn!(user_id = %user_id, "the device's store would not remove a copy secret no copy names; the next start removes it");
+        }
+    }
+    written.map(|()| made)
 }
 
 /// Take what a copy in the listed form seals, just written or just opened, into
@@ -2203,13 +2333,20 @@ fn clear_listed_on_platform(rt: &dyn ProvisioningHost, user_id: &str, entries: &
 }
 
 /// Seal and adopt in the listed form: write the copy, take its entries into
-/// memory, clear their labels on the platform, delete the platform's entries
-/// under the warm key and its delegation, which no join keeps and a device that
-/// joined under an earlier build kept there, then take the device key it seals,
-/// as [`seal_and_adopt`] does for a copy of the three roots.
+/// memory, then settle it ([`settle_listed`]), as [`seal_and_adopt`] does for a
+/// copy of the three roots.
 fn seal_listed_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, entries: &CopyEntries) -> Result<()> {
     write_sealed_listed(rt, user_id, pin, entries, VAULT_FILE)?;
     take_entries_from_copy(rt, user_id, entries)?;
+    settle_listed(rt, user_id, entries);
+    Ok(())
+}
+
+/// What follows a copy in the listed form written and taken into memory: clear
+/// its labels on the platform, delete the platform's entries under the warm key
+/// and its delegation, which no join keeps and a device that joined under an
+/// earlier build kept there, then take the device key it seals.
+fn settle_listed(rt: &dyn ProvisioningHost, user_id: &str, entries: &CopyEntries) {
     clear_listed_on_platform(rt, user_id, entries);
     for label in [kdf_labels::warm_signing_key(user_id), kdf_labels::warm_key_delegation(user_id)] {
         if rt.secrets().delete_secret(&label).is_err() {
@@ -2217,7 +2354,6 @@ fn seal_listed_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, en
         }
     }
     hold_device_key_from_copy(rt, user_id, entries.device_key.as_ref());
-    Ok(())
 }
 
 /// What a join hands a device, for the person it joins, in hand: the content key
@@ -2240,22 +2376,30 @@ pub enum JoinedUnder<'a> {
     Held(&'a DeviceKey),
 }
 
-/// **The seal from hand.** A join that handed this device the person's keys
-/// seals them, with the device key it joined under, in a copy in the listed form
-/// under `passphrase`, which the person chose for this device, and takes each
-/// into memory custody; no store is written any of them, and nothing of them is
-/// read from one. In order:
+/// **The seal from hand.** A join seals what it handed this device, with the
+/// device key it joined under, in a copy in the listed form under `passphrase`,
+/// which the person chose for this device, and takes each entry into memory
+/// custody; no store is written any of them, and nothing of them is read from
+/// one. `keys` is what the join handed: the data keys, the share and the
+/// package; `None` for a join that handed none of them, whose copy holds the
+/// device key alone. In order:
 ///
-/// 1. The copy is written ([`write_sealed_listed`]): the keys handed, the device
-///    key, and the identity key the general read answers where the person holds
-///    one here. Where it cannot be written the join is refused, and nothing of
-///    it is kept.
-/// 2. Each entry is taken into memory custody ([`take_entries_from_copy`]).
-/// 3. The platform's entries under every label the copy may hold are cleared
-///    ([`clear_listed_on_platform`]), and those under the warm key and its
-///    delegation deleted ([`seal_listed_and_adopt`]).
-/// 4. The device key is taken into memory and cleared on the platform, as every
-///    seal takes it ([`hold_device_key_from_copy`]).
+/// 1. Where a copy of the person's keys stands here, it must open under
+///    `passphrase`, its device key included ([`standing_copy_opens_under`]):
+///    the seal holds the passphrase to the standing copy. Where it does not, the
+///    join is refused and nothing is written.
+/// 2. The copy is written ([`write_sealed_listed`]): what was handed, the device
+///    key, and, where the data keys were handed, the identity key the general
+///    read answers where the person holds one here. Where it cannot be written
+///    the join is refused, and nothing of it is kept.
+/// 3. Each entry is taken into memory custody ([`take_entries_from_copy`]).
+///    Where that fails the copy is undone ([`SealedFromHand::undo`]) and the
+///    refusal says that memory took some of it ([`NotSealed::held`]).
+///
+/// The caller then records the passphrase, and settles the seal
+/// ([`SealedFromHand::settle`]) or, where the record fails, undoes it: until it
+/// is settled nothing on the platform is touched and the device key is not
+/// taken.
 ///
 /// The token is the one [`store_device_key`]'s keep takes: the caller is the
 /// join, which alone may hand a device key to be kept.
@@ -2263,14 +2407,56 @@ pub fn seal_joined_from_hand(
     rt: &dyn ProvisioningHost,
     user_id: &str,
     passphrase: &str,
-    keys: HandedKeys,
+    keys: Option<HandedKeys>,
     device_key: JoinedUnder<'_>,
-) -> Result<()> {
+) -> std::result::Result<SealedFromHand, NotSealed> {
+    let not_sealed = |error: anyhow::Error| NotSealed { held: false, error };
     let device_key = match device_key {
         JoinedUnder::Made(key) | JoinedUnder::Held(key) => DeviceKey::from_bytes(&zeroize::Zeroizing::new(key.signing_key().to_bytes())),
     };
-    let identity_key = rt
-        .secrets()
+    let path = rt.base_dir().join("users").join(user_id).join(VAULT_FILE);
+    let earlier = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(not_sealed(anyhow::Error::new(e).context(format!("read {path:?}")))),
+    };
+    if let Some(bytes) = earlier.as_deref() {
+        let standing = serde_json::from_slice::<AtRestVault>(bytes).context("failed to parse vault.json").map_err(not_sealed)?;
+        standing_copy_opens_under(rt, user_id, passphrase, &standing).map_err(not_sealed)?;
+    }
+    let entries = match keys {
+        Some(keys) => CopyEntries {
+            master_secret: Some(keys.master_secret),
+            identity_key: identity_key_held(rt, user_id).map_err(not_sealed)?,
+            cek: Some((keys.cek, keys.cek_epoch)),
+            threshold_share: Some(keys.threshold_share),
+            threshold_package: Some(keys.threshold_package),
+            device_key: Some(device_key),
+        },
+        None => CopyEntries {
+            master_secret: None,
+            identity_key: None,
+            cek: None,
+            threshold_share: None,
+            threshold_package: None,
+            device_key: Some(device_key),
+        },
+    };
+    let made_secret = write_sealed_listed(rt, user_id, passphrase, &entries, VAULT_FILE).map_err(not_sealed)?;
+    let sealed = SealedFromHand { user_id: user_id.to_string(), earlier, made_secret, entries };
+    if let Err(error) = take_entries_from_copy(rt, user_id, &sealed.entries) {
+        let error = match sealed.undo(rt) {
+            Ok(()) => error,
+            Err(undo) => error.context(format!("and the copy just written could not be undone: {undo:#}")),
+        };
+        return Err(NotSealed { held: true, error });
+    }
+    Ok(sealed)
+}
+
+/// The identity key the general read answers for `user_id`, where one reads.
+fn identity_key_held(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+    rt.secrets()
         .get_secret(&kdf_labels::identity_signing_key(user_id))
         .context("secrets store read failed")?
         .map(|text| {
@@ -2279,16 +2465,66 @@ pub fn seal_joined_from_hand(
             hex::decode_to_slice(text.trim(), bytes.as_mut()).map(|()| bytes)
         })
         .transpose()
-        .map_err(|_| anyhow!("the identity key held for '{user_id}' is not 32 bytes"))?;
-    let entries = CopyEntries {
-        master_secret: Some(keys.master_secret),
-        identity_key,
-        cek: Some((keys.cek, keys.cek_epoch)),
-        threshold_share: Some(keys.threshold_share),
-        threshold_package: Some(keys.threshold_package),
-        device_key: Some(device_key),
-    };
-    seal_listed_and_adopt(rt, user_id, passphrase, &entries)
+        .map_err(|_| anyhow!("the identity key held for '{user_id}' is not 32 bytes"))
+}
+
+/// A seal from hand refused ([`seal_joined_from_hand`]): why, and whether memory
+/// custody took some of what was handed before it was, which the caller lets go
+/// of. The copy is as it was before the seal, unless the words say it could not
+/// be put back.
+pub struct NotSealed {
+    pub held: bool,
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Debug for NotSealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#} (memory took some of it: {})", self.error, self.held)
+    }
+}
+
+/// A seal from hand whose copy is written and whose entries memory custody
+/// holds, not yet settled: the caller records the passphrase, then settles it
+/// ([`Self::settle`]), or undoes it ([`Self::undo`]) where the record fails. It
+/// keeps the copy that stood before it, as bytes, and the label of the copy
+/// secret it made, where it made one. No `Debug` or `Clone`.
+#[must_use = "a seal from hand is settled once its passphrase is recorded, or undone"]
+pub struct SealedFromHand {
+    user_id: String,
+    earlier: Option<Vec<u8>>,
+    made_secret: Option<String>,
+    entries: CopyEntries,
+}
+
+impl SealedFromHand {
+    /// The passphrase is recorded: clear the copy's labels and the warm key's on
+    /// the platform, and take the device key the copy seals ([`settle_listed`]).
+    pub fn settle(self, rt: &dyn ProvisioningHost) {
+        settle_listed(rt, &self.user_id, &self.entries);
+    }
+
+    /// The join is refused after its copy was written: put back the copy that
+    /// stood before it, or remove the copy where none stood, then remove the copy
+    /// secret the seal made. Nothing on the platform was touched and the device
+    /// key was not taken; what memory custody took the caller lets go of. Where
+    /// the copy cannot be put back, the secret it names is kept, and the error
+    /// says so.
+    pub fn undo(self, rt: &dyn ProvisioningHost) -> Result<()> {
+        let path = rt.base_dir().join("users").join(&self.user_id).join(VAULT_FILE);
+        match self.earlier.as_deref() {
+            Some(bytes) => write_replacing(&path, bytes).context("put back the copy that stood before the join")?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("remove {path:?}"))),
+            },
+        }
+        if let Some(label) = self.made_secret.as_deref() {
+            rt.remove_copy_secret(label, &from_provisioning())
+                .context("remove the copy secret the join's copy named; the next start removes it")?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether this device keeps nothing of `user_id`'s identity: no sealed copy, no
@@ -2434,6 +2670,9 @@ fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> R
         LiveCopy::Roots(opened) => opened,
         LiveCopy::Listed(opened) => {
             let (entries, not_opened) = open_listed_whole(rt, user_id, opened)?;
+            let live_identity_key = entries.identity_key.clone();
+            let (entries, not_opened) =
+                settle_staged_listed(rt, user_id, pin, live_identity_key.as_deref()).unwrap_or((entries, not_opened));
             return Ok(WholeCopy::Listed { entries, not_opened });
         }
     };
@@ -2453,8 +2692,8 @@ fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> R
 /// roots, the device key where the copy seals one and it opened, and the words
 /// of why it did not where it seals one and it did not. For a copy in the listed
 /// form: what it holds, its device key and share where they opened, and the
-/// words of why where they did not. A rotation's staged copy is settled for the
-/// first alone: a person whose copy is in the listed form stages none.
+/// words of why where they did not. A rotation's staged copy is settled for
+/// either, in the form the live copy is in.
 enum WholeCopy {
     Roots { roots: OperationalRoots, device_key: Option<DeviceKey>, not_opened: Option<&'static str> },
     Listed { entries: CopyEntries, not_opened: Option<&'static str> },
@@ -4488,7 +4727,7 @@ mod device_key_tests {
     fn joined(host: &Host) -> ([u8; 32], [u8; 32], [u8; 32]) {
         let (master, cek) = (kotton_crypto::generate_cek().unwrap(), kotton_crypto::generate_cek().unwrap());
         let key = make_device_key();
-        seal_joined_from_hand(host, USER, PIN, handed(master, cek), JoinedUnder::Made(&key)).unwrap();
+        seal_joined_from_hand(host, USER, PIN, Some(handed(master, cek)), JoinedUnder::Made(&key)).unwrap().settle(host);
         (master, cek, key.signing_key().to_bytes())
     }
 
@@ -4563,6 +4802,77 @@ mod device_key_tests {
         let refused = set_user_pin(&host, USER, PIN).await.unwrap_err();
         assert!(format!("{refused:#}").contains("threshold_share"), "{refused:#}");
         assert_eq!(std::fs::read(user_file(&host, VAULT_FILE)).unwrap(), before);
+    }
+
+    /// **A joined person's copy without an entry its list requires is refused at the
+    /// unlock, by name, and nothing is taken**: a listed entry the copy does not hold, and
+    /// a share whose package was dropped from the list and the copy both.
+    #[tokio::test]
+    async fn a_listed_copy_without_a_required_entry_is_refused_and_nothing_is_taken() {
+        let (_tmp, host) = bare_host();
+        joined(&host);
+        assert!(host.custody.lock_identity(USER));
+        let whole = live_vault(&host, VAULT_FILE);
+        type Edit = fn(&mut AtRestVault);
+        let cases: [(Edit, &str); 2] = [
+            (|v| v.threshold_package = None, "names an entry it does not hold (threshold_package)"),
+            (
+                |v| {
+                    v.threshold_package = None;
+                    v.entries = Some(["master_secret", "cek", "device_key", "threshold_share"].map(String::from).to_vec());
+                },
+                "threshold share and its package without the other",
+            ),
+        ];
+        for (edit, words) in cases {
+            let mut copy = whole.clone();
+            edit(&mut copy);
+            std::fs::write(user_file(&host, VAULT_FILE), serde_json::to_string(&copy).unwrap()).unwrap();
+            let refused = unlock_with_pin(&host, USER, PIN).await.unwrap_err();
+            assert!(format!("{refused:#}").contains(words), "{refused:#}");
+            assert_eq!(general(&host), vec![None; 5], "taken from a copy refused");
+            assert_eq!(read_bytes(&host), None, "the device key taken from a copy refused");
+        }
+    }
+
+    /// **A copy in the listed form that holds an identity key stages a rotation in that
+    /// form**, with every entry it lists; the unlock after a rotation that stopped before
+    /// its rename puts the staged copy in place where the key log installs its key, and
+    /// removes one the key log does not install.
+    #[tokio::test]
+    async fn a_listed_copy_holding_an_identity_key_stages_and_settles_a_rotation() {
+        let (_tmp, host) = bare_host();
+        host.secrets()
+            .set_secret(&kdf_labels::identity_signing_key(USER), &hex::encode(kotton_crypto::generate_cek().unwrap()))
+            .unwrap();
+        let (master, cek, key) = joined(&host);
+        let listed = ["master_secret", "identity_key", "cek", "device_key", "threshold_share", "threshold_package"];
+        assert_eq!(live_vault(&host, VAULT_FILE).entries.as_deref().unwrap(), listed);
+
+        let rotated = kotton_crypto::generate_cek().unwrap();
+        stage_rotated_vault(&host, USER, PIN, &rotated).unwrap();
+        let staged = live_vault(&host, STAGED_VAULT_FILE);
+        assert_eq!(staged.version, 7);
+        assert_eq!(staged.entries.as_deref().unwrap(), listed);
+        crate::kel_store::save_chain(
+            &host.base,
+            USER,
+            &[kotton_crypto::kel_verify::build_fresh_inception(&ed25519_dalek::SigningKey::from_bytes(&rotated))],
+        )
+        .unwrap();
+        assert!(host.custody.lock_identity(USER));
+        unlock_with_pin(&host, USER, PIN).await.unwrap();
+        assert!(!user_file(&host, STAGED_VAULT_FILE).exists(), "the staged copy was not put in place");
+        let identity = || host.secrets().get_secret(&kdf_labels::identity_signing_key(USER)).unwrap();
+        assert_eq!(identity(), Some(hex::encode(rotated)), "the unlock holds the rotated key");
+        assert_eq!(general(&host), expected(master, cek));
+        assert_eq!(read_bytes(&host).map(|(k, _)| k), Some(key));
+
+        stage_rotated_vault(&host, USER, PIN, &kotton_crypto::generate_cek().unwrap()).unwrap();
+        assert!(host.custody.lock_identity(USER));
+        unlock_with_pin(&host, USER, PIN).await.unwrap();
+        assert!(!user_file(&host, STAGED_VAULT_FILE).exists(), "a staged copy the key log does not install stands");
+        assert_eq!(identity(), Some(hex::encode(rotated)), "a key nothing installed was held");
     }
 
     /// Write a copy for `other` naming the copy secret `user`'s live copy names.

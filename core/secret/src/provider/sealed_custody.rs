@@ -1002,10 +1002,12 @@ impl SecretsStore for SealedCustody {
     /// platform, for every owner.
     ///
     /// The fallthrough is for a person with no sealed copy here: a person who
-    /// joined from another device, one who arrived by a login with a recovery
-    /// key and has set no credential yet, and an install that predates RFC-0053
-    /// step 4, whose roots are in the keychain until a daily credential exists to
-    /// seal them under. For a person with a sealed copy the read answers what
+    /// joined from another device under a build before joins sealed what they
+    /// were handed, or whose join was handed a share and no data keys, one who
+    /// arrived by a login with a recovery key and has set no credential yet, and
+    /// an install that predates RFC-0053 step 4, whose roots are in the keychain
+    /// until a daily credential exists to seal them under. A device that joins
+    /// now seals what it was handed, and is a person with a sealed copy. For a person with a sealed copy the read answers what
     /// memory holds and `Ok(None)` where it holds none, with the platform's store
     /// not asked, whatever it holds: their roots are opened from the copy alone.
     ///

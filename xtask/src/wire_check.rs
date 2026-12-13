@@ -52,7 +52,11 @@
 //! compile, beside each channel's own comparison, and every variant named in
 //! `peer-request-surface.txt` or `vault-peer-request-surface.txt` must have a
 //! block in `wire-surface.txt` identical to its own, line for line. Re-recording
-//! one side of a twin alone is a finding naming the variant and both files.
+//! one side of a twin alone is a finding naming the variant and both files. The one
+//! exception is by name: a run of a door block's lines its twin is built without
+//! (`recorded_surface::DOOR_ONLY`, each with its reason), a field the door leaves off
+//! the wire when it is absent. The twin is compared with the door's block less that
+//! run, and an exception whose run the door's block no longer holds is a finding.
 //!
 //! The type-level proof stays where the types are: `kotton-wire`'s
 //! `each_peer_verb_records_the_fields_of_its_door_twin` and
@@ -1308,19 +1312,29 @@ fn twin_report(root: &Path) -> Vec<(Kind, String)> {
             }
         };
         for block in blocks {
-            match door.get(block.name) {
-                None => findings.push((
+            let Some(door_block) = door.get(block.name) else {
+                findings.push((
                     Kind::Mirror,
                     format!(
                         "  `{}` is in {twin} (line {}) and not in {DOOR_RECORDING}: the door no \
                          longer has the verb the peer wire mirrors.",
                         block.name, block.at
                     ),
-                )),
-                Some(door_block) if door_block.texts() != block.texts() => {
-                    findings.push((Kind::Mirror, block_finding(twin, &block, door_block)));
+                ));
+                continue;
+            };
+            // The door's block less a run the twin is excepted from by name
+            // (`recorded_surface::DOOR_ONLY`); an exception the door's block no longer
+            // holds is a finding of its own.
+            let door_block = match recorded_surface::door_lines_for(twin, door_block) {
+                Ok(lines) => Block { name: door_block.name, at: door_block.at, lines },
+                Err(why) => {
+                    findings.push((Kind::Mirror, format!("  {why}.")));
+                    continue;
                 }
-                Some(_) => {}
+            };
+            if door_block.texts() != block.texts() {
+                findings.push((Kind::Mirror, block_finding(twin, &block, &door_block)));
             }
         }
     }
@@ -1784,6 +1798,30 @@ mod tests {
             assert!(finding.contains(&format!("only in {twin}:{at}: |    path: String|")), "{finding}");
             assert!(finding.contains(&format!("only in {DOOR_RECORDING}:11: |    object_path: String|")), "{finding}");
         }
+    }
+
+    /// **The door-only exception is named and fails closed**: the vault's twin of
+    /// `DeviceInvite` without the door's run of lines it is excepted from is no finding;
+    /// the twin carrying that run is one, as is any other line it drops; and a door block
+    /// that no longer holds the run is a finding naming the exception.
+    #[test]
+    fn a_door_only_run_is_excepted_by_name_and_nothing_else_is() {
+        let only = recorded_surface::DOOR_ONLY.iter().find(|o| o.verb == "DeviceInvite").expect("the exception");
+        let run: String = only.lines.iter().map(|l| format!("{l}\n")).collect();
+        let fields = "    user_id: String\n    ttl_seconds: u64\n";
+        let door_with = |run: &str| recording(&format!("DeviceInvite\n{fields}{run}Tenants\n"));
+        let twin = |run: &str| recording(&format!("DeviceInvite\n{fields}{run}Tenants\n"));
+        let findings = |door: &str, vault: &str| {
+            let dir = tree(&[(DOOR_RECORDING, door), (TWIN_RECORDINGS[0], &recording("Tenants\n")), (TWIN_RECORDINGS[1], vault)]);
+            twin_findings(dir.path())
+        };
+        assert_eq!(findings(&door_with(&run), &twin("")), Vec::<String>::new());
+        let carried = findings(&door_with(&run), &twin(&run));
+        assert!(carried.len() == 1 && carried[0].contains("passphrase"), "the twin carried the run: {carried:#?}");
+        let dropped = findings(&door_with(&run), &recording("DeviceInvite\n    user_id: String\nTenants\n"));
+        assert!(dropped.len() == 1 && dropped[0].contains("ttl_seconds"), "another line dropped: {dropped:#?}");
+        let stale = findings(&door_with(""), &twin(""));
+        assert!(stale.len() == 1 && stale[0].contains("no longer holds the lines"), "a stale exception: {stale:#?}");
     }
 
     /// A door block with a repeated `#[serde(...)]` line, as `BrowserFrame`

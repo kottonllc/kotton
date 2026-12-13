@@ -51,9 +51,10 @@ pub fn each_verb_records_its_door_twin(twin_file: &str, twin: &str) {
         let Some(door_block) = door.iter().find(|d| d.name == block.name) else {
             panic!("{} ({twin_file}:{}) is not on the door's surface", block.name, block.at);
         };
+        let door_lines = crate::recorded_surface::door_lines_for(twin_file, door_block).unwrap_or_else(|why| panic!("{why}"));
         assert_eq!(
             block.texts(),
-            door_block.texts(),
+            door_lines.iter().map(|l| l.text).collect::<Vec<_>>(),
             "{}'s fields: {twin_file}:{} against wire-surface.txt:{}",
             block.name,
             block.at,

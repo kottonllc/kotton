@@ -495,10 +495,18 @@ pub mod kdf_labels {
     /// taken from their sealed copy, and lets it go with the roots at a lock, an
     /// end and a removal; its general read answers memory first, then the
     /// platform's store, whether or not the owner has a sealed copy. They are
-    /// not roots ([`is_operational_root`]): none opens data, and an issuer
-    /// keeps the share it retains in the platform's store, which a root's read
-    /// would not answer for a person with a sealed copy. A device that joined
-    /// holds none of them in the platform's store once its copy is sealed.
+    /// not roots ([`is_operational_root`]): none opens data, and a root's read
+    /// would not answer the platform's store for a person with a sealed copy.
+    ///
+    /// A write of one goes where the general write puts it: to memory where
+    /// custody holds that label for its owner, and otherwise to the platform's
+    /// store. So an issuer whose copy seals no share, a person with a copy of the
+    /// three roots, keeps the share it retains in the platform's store; and one
+    /// whose copy holds that entry, and whose unlock is open, holds the share it
+    /// retains in memory alone, until a lock, an end or a removal: it is not
+    /// written to the copy, and the next unlock takes the copy's earlier one. A
+    /// device that joined holds none of them in the platform's store once its
+    /// copy is sealed.
     pub fn copy_entry_owner(label: &str) -> Option<&str> {
         let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
         (matches!(kind, "frost_share" | "frost_pubkey" | "cek_epoch") && !owner.is_empty()).then_some(owner)
