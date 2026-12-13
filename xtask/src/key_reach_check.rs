@@ -151,7 +151,13 @@ pub const ROWS: &[Row] = &[
     // three calls and a type it opens once. The entry's key is made in `core/identity` alone,
     // in the one file whose two private functions seal and open the entry: the wrap's info
     // string is written in `core/crypto` alone, and the entry key's info string and those two
-    // names in `core/identity` alone, so no other allowed crate can make either key.
+    // names in `core/identity` alone, so no other allowed crate can make either key; each is
+    // also required to be written in its crate, so a renamed one fails rather than guarding
+    // nothing. `SealedFourth` is read as a carrier where a public function of the three names
+    // it; `core/crypto`'s open answers it inside `Opened`, in a crate this row does not read,
+    // and still sealed. Which copy secrets a person's copies name, and their removal by those
+    // names (`copy_secrets_of`, `remove_copy_secrets`), are not guarded: they answer labels and
+    // remove, and hand out no key, as a person's removal in `core/device` needs them.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -390,6 +396,16 @@ fn hold_row(
                 "the confined entry {only} for {home} names no crate. It reads as confined and \
                  holds nothing: delete it, or name the crate the text is written in"
             ));
+        }
+        // A text its crate does not write is held to nothing: a renamed string would
+        // leave a row that passes and guards nothing.
+        for text in *texts {
+            if !sources.iter().any(|(rel, content)| within(rel, only) && content.contains(text)) {
+                violations.push(format!(
+                    "the confined text {text:?} for {home} is found nowhere in {only}. It reads as \
+                     confined and holds nothing: confine the text {only} writes, or delete it"
+                ));
+            }
         }
         for (rel, content) in sources {
             if within(rel, only) {
@@ -844,7 +860,8 @@ mod tests {
         );
         put(
             "core/one/src/lib.rs",
-            "pub fn make_the_key() {}\npub fn read_the_key() {}\nfn label() -> &'static str { \"kotton:the_key:\" }\n",
+            "pub fn make_the_key() {}\npub fn read_the_key() {}\nfn label() -> &'static str { \"kotton:the_key:\" }\n\
+             fn seal_the_entry() -> &'static str { \"kotton:the_key:entry\" }\n",
         );
         put("core/two/Cargo.toml", "[package]\nname = \"two\"\n");
         put("core/two/src/lib.rs", "fn f() { one::read_the_key(); }\n");
@@ -1038,11 +1055,16 @@ mod tests {
                     for crate_dir in ["core/crypto", "core/identity", "core/device", "core/devicekey"] {
                         put(&dir, &format!("{crate_dir}/Cargo.toml"), "[package]\nname = \"c\"\n");
                     }
-                    put(&dir, &format!("{only}/src/lib.rs"), &format!("const I: &str = \"{text}\";\n"));
+                    // Each crate writes every text confined to it.
+                    for (own, own_texts) in row.confined {
+                        let consts: String = own_texts.iter().map(|t| format!("const _: &str = {t:?};\n")).collect();
+                        put(&dir, &format!("{own}/src/lib.rs"), &consts);
+                    }
                     let held = Row { home: "core/key", allowed: ROW.allowed, keepers: &[], ..row };
+                    let before = violations(&dir, &[held]);
                     assert!(
-                        !violations(&dir, &[held]).iter().any(|v| v.contains("writes")),
-                        "{text} in {only} is its own"
+                        !before.iter().any(|v| v.contains("writes") || v.contains("found nowhere")),
+                        "{text} in {only} is its own: {before:?}"
                     );
                     put(&dir, rel, &format!("fn f() {{ let _ = {text:?}; }}\n"));
                     let v = violations(&dir, &[held]);
@@ -1068,6 +1090,22 @@ mod tests {
         let row = Row { confined: &[("core/nine", &["x"])], ..ROW };
         let v = violations(&dir, &[row]);
         assert!(v.iter().any(|v| v.starts_with("the confined entry core/nine for core/key names no crate")), "{v:?}");
+    }
+
+    /// **A confined text its crate does not write fails**: a text confined to a crate that
+    /// writes it nowhere, as a renamed info string would leave, holds nothing, and the row
+    /// does not pass.
+    #[test]
+    fn a_confined_text_its_crate_does_not_write_fails() {
+        let dir = tree();
+        let row = Row { confined: &[("core/one", &["kotton:the_key:renamed"])], ..ROW };
+        let v = violations(&dir, &[row]);
+        assert_eq!(
+            v,
+            vec!["the confined text \"kotton:the_key:renamed\" for core/key is found nowhere in core/one. It reads \
+                  as confined and holds nothing: confine the text core/one writes, or delete it"
+                .to_string()]
+        );
     }
 
     /// The row of [`ROW`] with `core/four` as its keeper of `read_the_key`.

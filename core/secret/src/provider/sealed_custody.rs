@@ -717,6 +717,19 @@ impl DeviceKeyCalls {
         store.set_secret(label, value)
     }
 
+    /// The labels of every copy secret the device's store keeps, exactly as
+    /// [`kdf_labels::copy_secret_id`] reads them, and none of their values: what a
+    /// sweep of the secrets no copy names reads. A store that is not open is an
+    /// error, never "keeps none".
+    pub fn copy_secret_labels(&self) -> SecretsResult<Vec<String>> {
+        let store = self.devices.as_ref().ok_or_else(|| {
+            SecretsError::Storage(
+                "this custody holds no device's store, and a copy secret is kept in the device's store alone".into(),
+            )
+        })?;
+        Ok(store.names()?.into_iter().filter(|name| kdf_labels::copy_secret_id(name).is_some()).collect())
+    }
+
     /// Remove the copy secret under `label` from the device's store: its one
     /// removal, which the general delete refuses. Removing one the store does not
     /// hold is not an error.

@@ -171,11 +171,27 @@ pub trait ProvisioningHost: Send + Sync {
     /// entry's one removal, which the general delete refuses.
     fn remove_copy_secret(&self, label: &str, token: &FromProvisioning) -> Result<()>;
 
+    /// The labels of every copy secret the device's store keeps, and none of
+    /// their values, through custody's own listing of them
+    /// (`DeviceKeyCalls::copy_secret_labels`). A store that cannot answer is an
+    /// error.
+    fn copy_secret_labels(&self, token: &ReadFromProvisioning) -> Result<Vec<String>>;
+
     /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
     /// sealed copy seals is done, whichever way it ended, held or not. Called once for the
     /// person at the end of every adoption, so a host that stands people reads their key again
     /// where the adoption is, with no other site to remember.
     fn device_key_moved(&self, user_id: &str);
+
+    /// Note what `user_id`'s unlock here found of their device key: the words of
+    /// what kept it from being held, or `None` where it is held or their copy seals
+    /// none. Kept in this process alone, for [`Self::device_key_at_unlock`]; it
+    /// names no key, no label and no secret.
+    fn note_device_key_at_unlock(&self, user_id: &str, words: Option<&'static str>);
+
+    /// What [`Self::note_device_key_at_unlock`] last noted of `user_id` in this
+    /// process, or `None` where it noted nothing.
+    fn device_key_at_unlock(&self, user_id: &str) -> Option<&'static str>;
 
     // ── The hardware binding ─────────────────────────────────────────────
     //

@@ -99,4 +99,20 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
     fn device_key_moved(&self, user_id: &str) {
         self.person_window_moved(user_id)
     }
+
+    fn copy_secret_labels(&self, _token: &ReadFromProvisioning) -> anyhow::Result<Vec<String>> {
+        Ok(self.device_keys.copy_secret_labels()?)
+    }
+
+    fn note_device_key_at_unlock(&self, user_id: &str, words: Option<&'static str>) {
+        let mut noted = self.device_key_at_unlock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match words {
+            Some(words) => noted.insert(user_id.to_string(), words),
+            None => noted.remove(user_id),
+        };
+    }
+
+    fn device_key_at_unlock(&self, user_id: &str) -> Option<&'static str> {
+        self.device_key_at_unlock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(user_id).copied()
+    }
 }

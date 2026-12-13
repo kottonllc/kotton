@@ -555,20 +555,16 @@ fn device_key_label(user_id: &str) -> String {
 }
 
 /// Seal `user_id`'s copy under `pin` around the three roots given and write it as their live
-/// copy. Where custody holds their device key it is the copy's fourth entry, through the one
-/// seal every copy takes, under the copy secret the live copy names; where it holds none the
-/// copy seals three roots, written over whatever the live copy sealed. For cases that need a
-/// copy other than the one the person's roots make, such as one behind their key log.
+/// copy, with the device key custody holds of theirs as its fourth entry where it holds one,
+/// through the one seal every copy takes: so it is in the form every copy is, under the copy
+/// secret the live copy names, and held to its rule that a copy sealing a device key is never
+/// replaced by one that seals none. For cases that need a copy other than the one the
+/// person's roots make, such as one behind their key log.
 #[cfg(any(test, feature = "test-support"))]
 pub fn seal_copy_for_cases(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, roots: &ThreeRoots) -> Result<()> {
     let roots = OperationalRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
-    let written = match read_device_key(rt, user_id)?.map(|held| held.key) {
-        Some(key) => write_sealed(rt, user_id, pin, &roots, Some(&key), VAULT_FILE),
-        None => seal_vault(pin, &roots, None, None).and_then(|copy| {
-            let path = rt.base_dir().join("users").join(user_id).join(VAULT_FILE);
-            std::fs::write(&path, serde_json::to_string(&copy)?).with_context(|| format!("writing {path:?}"))
-        }),
-    };
+    let device_key = read_device_key(rt, user_id)?.map(|held| held.key);
+    let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), VAULT_FILE);
     wipe(roots);
     written
 }
@@ -1208,14 +1204,23 @@ fn seal_device_key_entry(
 
 /// Open a copy's fourth entry, as the whole copy's open hands it over: the copy
 /// secret its identifier names, read from the device's store once, and the
-/// entry wrap. `None`, said at `warn` naming the person and no key, where the
-/// store keeps no such secret, keeps one the entry does not open under, or
-/// cannot answer: the person's roots open, and their device key reads as not
-/// held. Nothing is made and nothing is written.
-fn open_sealed_device_key(rt: &dyn ProvisioningHost, user_id: &str, fourth: SealedFourth) -> Option<DeviceKey> {
+/// entry wrap. Where it does not open, the words that say why, said at `warn`
+/// naming the person and no key: [`DEVICE_KEY_NOT_OPENED_HERE`] where the store
+/// keeps no such secret or keeps one the entry does not open under, and
+/// [`DEVICE_KEY_STORE_NOT_READ`] where the store cannot answer. The person's
+/// roots open either way, and their device key reads as not held. Nothing is
+/// made and nothing is written.
+fn open_sealed_device_key(rt: &dyn ProvisioningHost, user_id: &str, fourth: SealedFourth) -> Result<DeviceKey, &'static str> {
     let (entry, id, wrap) = fourth.into_parts();
+    let found = match rt.read_copy_secret(&copy_secret_label(&id), &read_from_provisioning()) {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(user_id = %user_id, "{DEVICE_KEY_STORE_NOT_READ} ({e:#})");
+            return Err(DEVICE_KEY_STORE_NOT_READ);
+        }
+    };
     let opened = (|| -> Result<Option<DeviceKey>> {
-        let Some(found) = rt.read_copy_secret(&copy_secret_label(&id), &read_from_provisioning())? else {
+        let Some(found) = found else {
             return Ok(None);
         };
         let secret = copy_secret_bytes(&found.open_copy_secret())?;
@@ -1239,40 +1244,76 @@ fn open_sealed_device_key(rt: &dyn ProvisioningHost, user_id: &str, fourth: Seal
         Ok(Some(DeviceKey::from_bytes(&bytes)))
     })();
     match opened {
-        Ok(Some(key)) => Some(key),
+        Ok(Some(key)) => Ok(key),
         Ok(None) => {
             tracing::warn!(user_id = %user_id, "{DEVICE_KEY_NOT_OPENED_HERE}");
-            None
+            Err(DEVICE_KEY_NOT_OPENED_HERE)
         }
         Err(e) => {
             tracing::warn!(user_id = %user_id, "{DEVICE_KEY_NOT_OPENED_HERE} ({e:#})");
-            None
+            Err(DEVICE_KEY_NOT_OPENED_HERE)
         }
     }
 }
 
 /// What a person is told at an unlock that opened their roots and not the
-/// device key their copy seals ([`device_key_not_opened_here`]).
+/// device key their copy seals, because the secret this device keeps for it is
+/// not in the device's store, or is not the one the key was sealed under
+/// ([`device_key_not_opened_here`]).
 pub const DEVICE_KEY_NOT_OPENED_HERE: &str = "your keys and your data are open, and the device key your copy \
      seals cannot be opened on this device: the secret this device keeps for it in its own store is not there, \
-     or is not the one the key was sealed under, as where the copy was restored or moved without that store. Until it can be, this device does not reach your \
-     other devices for you. Recovering with your recovery phrase (`kotton id recover`), or joining this device \
-     from another of yours, gives it a new device key";
+     or is not the one the key was sealed under, as where the copy was restored or moved without that store. \
+     Until it can be, this device does not reach your other devices for you. Recovering with your recovery \
+     phrase (`kotton id recover`), or joining this device from another of yours, gives it a new device key";
 
-/// The words of [`DEVICE_KEY_NOT_OPENED_HERE`] where `user_id`'s live copy seals a
-/// device key and custody holds none of theirs now: what an unlock that opened
-/// their roots and not their device key answers, at every unlock until a recovery
-/// or a join has given the device a new one. `None` otherwise. Reads the copy's
-/// file and custody's memory, and answers no key.
+/// What a person is told at an unlock that opened their roots and not the
+/// device key their copy seals, because the device's store could not be read
+/// for the secret it keeps for that key ([`device_key_not_opened_here`]).
+pub const DEVICE_KEY_STORE_NOT_READ: &str = "your keys and your data are open, and the device key your copy \
+     seals was not opened: this device's own store could not be read for the secret it keeps for that key. \
+     Nothing was changed. Until the key is opened, this device does not reach your other devices for you; \
+     unlock again once the store can be read";
+
+/// What a person is told at an unlock that opened their roots and the device key
+/// their copy seals, and holds the key for no session, because this device would
+/// not keep it, or for any other cause this process did not see
+/// ([`device_key_not_opened_here`]).
+pub const DEVICE_KEY_NOT_HELD: &str = "your keys and your data are open, and the device key your copy seals \
+     is not held for this session: it was opened and this device would not keep it. Nothing was changed. \
+     Until it is held, this device does not reach your other devices for you; unlock again";
+
+/// What `user_id`'s last unlock here found of their device key, for
+/// [`device_key_not_opened_here`]: the words of what kept it from being held, or
+/// `None` where it is held or their copy seals none. `opened` is the key the
+/// copy's entry opened to, `not_opened` the words of why it did not.
+fn note_device_key_at_unlock(rt: &dyn ProvisioningHost, user_id: &str, opened: Option<&DeviceKey>, not_opened: Option<&'static str>) {
+    let words = match (opened, not_opened) {
+        (_, Some(words)) => Some(words),
+        (Some(_), None) if !device_key_held(rt, user_id) => Some(DEVICE_KEY_NOT_HELD),
+        _ => None,
+    };
+    rt.note_device_key_at_unlock(user_id, words);
+}
+
+/// Whether memory custody holds `user_id`'s device key, asked and never read out.
+fn device_key_held(rt: &dyn ProvisioningHost, user_id: &str) -> bool {
+    rt.read_device_key_root(&device_key_label(user_id), ReadsFrom::Memory, &read_from_provisioning())
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// The words an unlock answers where `user_id`'s live copy seals a device key and
+/// custody holds none of theirs now, at every unlock until the key is held: what
+/// the last unlock here found kept it from being held
+/// ([`DEVICE_KEY_NOT_OPENED_HERE`], [`DEVICE_KEY_STORE_NOT_READ`],
+/// [`DEVICE_KEY_NOT_HELD`]), and [`DEVICE_KEY_NOT_HELD`] where this process
+/// noted nothing. `None` otherwise. Reads the copy's file, custody's memory and
+/// the host's note, opens nothing and answers no key.
 pub fn device_key_not_opened_here(rt: &dyn ProvisioningHost, user_id: &str) -> Option<&'static str> {
     let path = rt.base_dir().join("users").join(user_id).join(VAULT_FILE);
     let seals = read_copy(&path).ok().flatten().is_some_and(|copy| copy.seals_a_device_key());
-    let held = rt
-        .read_device_key_root(&device_key_label(user_id), ReadsFrom::Memory, &read_from_provisioning())
-        .ok()
-        .flatten()
-        .is_some();
-    (seals && !held).then_some(DEVICE_KEY_NOT_OPENED_HERE)
+    (seals && !device_key_held(rt, user_id)).then(|| rt.device_key_at_unlock(user_id).unwrap_or(DEVICE_KEY_NOT_HELD))
 }
 
 /// Replace `path` with `bytes` through a temporary file in the same directory
@@ -1424,6 +1465,45 @@ pub fn copy_secrets_of(base_dir: &Path, user_id: &str) -> CopySecretsOf {
         .collect();
     labels.dedup();
     CopySecretsOf { labels }
+}
+
+/// Remove from the device's store every copy secret no copy on the device names:
+/// what a seal kept before a copy it never wrote, or a staged copy dropped
+/// without its secret. Called at start-up, before this process can seal, so no
+/// secret a seal has kept for a copy not yet written is taken. Every live and
+/// staged copy under `users/` is read first; where one cannot be read, nothing
+/// is removed, since what it names is not known. Answers how many were removed.
+pub fn sweep_copy_secrets(rt: &dyn ProvisioningHost) -> Result<usize> {
+    let users = rt.base_dir().join("users");
+    let mut named = std::collections::BTreeSet::new();
+    let dirs = match std::fs::read_dir(&users) {
+        Ok(dirs) => dirs.collect::<std::io::Result<Vec<_>>>().with_context(|| format!("listing {users:?}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("listing {users:?}"))),
+    };
+    for dir in dirs {
+        if !dir.file_type().with_context(|| format!("reading {:?}", dir.path()))?.is_dir() {
+            continue;
+        }
+        for file in [VAULT_FILE, STAGED_VAULT_FILE] {
+            let path = dir.path().join(file);
+            let copy = read_copy(&path).context("a copy could not be read, so no copy secret was removed")?;
+            if copy.is_none() && path.exists() {
+                anyhow::bail!("{path:?} is not a copy this build reads, so no copy secret was removed");
+            }
+            if let Some(id) = copy.and_then(|copy| copy.copy_secret_id) {
+                named.insert(copy_secret_label(&id));
+            }
+        }
+    }
+    let mut removed = 0;
+    for label in rt.copy_secret_labels(&read_from_provisioning())? {
+        if !named.contains(&label) {
+            rt.remove_copy_secret(&label, &from_provisioning())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Remove each copy secret `named` from the device's store, through custody's own
@@ -1723,7 +1803,7 @@ fn adopt_device_key(rt: &dyn ProvisioningHost, user_id: &str, device_key: Option
 /// brings the copy up to date. The device key the copy seals is adopted last
 /// ([`adopt_device_key_from_copy`]).
 pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<()> {
-    let (roots, device_key) = open_the_copy_whole(rt, user_id, pin)?;
+    let WholeCopy { roots, device_key, not_opened } = open_the_copy_whole(rt, user_id, pin)?;
 
     // We just opened the vault, so a durable sealed copy of these roots provably
     // exists — the same precondition `set_user_pin` establishes by writing one.
@@ -1734,6 +1814,7 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
             Some(why) => tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why)),
         }
         adopt_device_key_from_copy(rt, user_id, device_key.as_ref());
+        note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
     }
     wipe(roots);
     taken
@@ -1750,10 +1831,10 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
 /// once, not once per file. Then a rotation that crashed between its append and
 /// its rename is finished, where the credential that sealed its staged copy is in
 /// hand. Last, the fourth entry of whichever copy stands is opened, once, with the
-/// copy secret the device keeps for it; where the device does not hold that
-/// secret the roots are answered with no device key, nothing is made and nothing
+/// copy secret the device keeps for it; where it does not open the roots are
+/// answered with no device key and the words of why, nothing is made and nothing
 /// is written.
-fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<(OperationalRoots, Option<DeviceKey>)> {
+fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<WholeCopy> {
     let dir = rt.base_dir().join("users").join(user_id);
     for file in [VAULT_FILE, STAGED_VAULT_FILE] {
         if read_copy(&dir.join(file))?.is_some_and(|copy| copy.is_in_the_earlier_form()) {
@@ -1765,8 +1846,21 @@ fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> R
         wipe(std::mem::replace(&mut opened, staged).roots);
     }
     let Opened { roots, fourth } = opened;
-    let device_key = fourth.and_then(|fourth| open_sealed_device_key(rt, user_id, fourth));
-    Ok((roots, device_key))
+    let (device_key, not_opened) = match fourth.map(|fourth| open_sealed_device_key(rt, user_id, fourth)) {
+        None => (None, None),
+        Some(Ok(key)) => (Some(key), None),
+        Some(Err(words)) => (None, Some(words)),
+    };
+    Ok(WholeCopy { roots, device_key, not_opened })
+}
+
+/// What [`open_the_copy_whole`] answers: the three roots, the device key where
+/// the copy seals one and it opened, and the words of why it did not where it
+/// seals one and it did not.
+struct WholeCopy {
+    roots: OperationalRoots,
+    device_key: Option<DeviceKey>,
+    not_opened: Option<&'static str>,
 }
 
 /// What [`repair_roots_from_vault`] did: the labels it restored from the sealed
@@ -1808,8 +1902,11 @@ pub struct RootsRepair {
 /// plain unlock leaves the same state and only logs where the store would not
 /// let go; the repair is the one that answers it.
 pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<RootsRepair> {
-    let (roots, device_key) = open_the_copy_whole(rt, user_id, pin)?;
+    let WholeCopy { roots, device_key, not_opened } = open_the_copy_whole(rt, user_id, pin)?;
     let repaired = repair_from(rt, user_id, &roots, device_key.as_ref());
+    if repaired.is_ok() {
+        note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
+    }
     wipe(roots);
     repaired
 }
@@ -2298,6 +2395,13 @@ mod credential_ladder_tests {
             Ok(self.calls.remove_copy_secret(label)?)
         }
         fn device_key_moved(&self, _: &str) {}
+        fn copy_secret_labels(&self, _: &ReadFromProvisioning) -> Result<Vec<String>> {
+            Ok(self.calls.copy_secret_labels()?)
+        }
+        fn note_device_key_at_unlock(&self, _: &str, _: Option<&'static str>) {}
+        fn device_key_at_unlock(&self, _: &str) -> Option<&'static str> {
+            None
+        }
         fn binding_from_stored(&self, stored: Vec<u8>) -> Box<dyn DeviceBinding> {
             Box::new(CounterView(self.counter(&stored)))
         }
@@ -2545,6 +2649,10 @@ mod device_key_tests {
         devices: kotton_secret::DeviceStore,
         /// Each copy secret's label read through the host, in order.
         copy_reads: std::sync::Mutex<Vec<String>>,
+        /// The device's store cannot answer a read of a copy secret while set.
+        refuse_copy_reads: AtomicBool,
+        /// What each person's last unlock noted of their device key.
+        noted: std::sync::Mutex<HashMap<String, Option<&'static str>>>,
     }
     impl ProvisioningHost for Host {
         fn base_dir(&self) -> &Path {
@@ -2591,6 +2699,9 @@ mod device_key_tests {
         }
         fn read_copy_secret(&self, label: &str, _: &ReadFromProvisioning) -> Result<Option<kotton_secret::CopySecret>> {
             self.copy_reads.lock().unwrap().push(label.to_string());
+            if self.refuse_copy_reads.load(Ordering::SeqCst) {
+                return Err(anyhow!("the device's store did not answer"));
+            }
             Ok(self.calls.read_copy_secret(label)?)
         }
         fn keep_copy_secret(&self, label: &str, value: &str, _: &FromProvisioning) -> Result<()> {
@@ -2601,6 +2712,15 @@ mod device_key_tests {
         }
         fn device_key_moved(&self, user_id: &str) {
             self.moved.lock().unwrap().push(user_id.to_string());
+        }
+        fn copy_secret_labels(&self, _: &ReadFromProvisioning) -> Result<Vec<String>> {
+            Ok(self.calls.copy_secret_labels()?)
+        }
+        fn note_device_key_at_unlock(&self, user_id: &str, words: Option<&'static str>) {
+            self.noted.lock().unwrap().insert(user_id.to_string(), words);
+        }
+        fn device_key_at_unlock(&self, user_id: &str) -> Option<&'static str> {
+            self.noted.lock().unwrap().get(user_id).copied().flatten()
         }
         /// A stored binding opens to `BINDING` under `PIN`.
         fn binding_from_stored(&self, _stored: Vec<u8>) -> Box<dyn DeviceBinding> {
@@ -2673,6 +2793,8 @@ mod device_key_tests {
             moved: Default::default(),
             devices,
             copy_reads: Default::default(),
+            refuse_copy_reads: AtomicBool::new(false),
+            noted: Default::default(),
         };
         store_operational_roots(host.secrets(), USER, &random_roots());
         (tmp, host)
@@ -2690,8 +2812,8 @@ mod device_key_tests {
     /// The whole of what the live copy opens to under `PIN` here: its roots, and its device
     /// key's bytes where this device opens it.
     fn whole(host: &Host) -> (OperationalRoots, Option<[u8; 32]>) {
-        let (roots, key) = open_the_copy_whole(host, USER, PIN).unwrap();
-        (roots, key.map(|key| key.signing_key().to_bytes()))
+        let whole = open_the_copy_whole(host, USER, PIN).unwrap();
+        (whole.roots, whole.device_key.map(|key| key.signing_key().to_bytes()))
     }
 
     fn live_vault(host: &Host, file: &str) -> AtRestVault {
@@ -3486,16 +3608,17 @@ mod device_key_tests {
         assert!(DEVICE_KEY_NOT_OPENED_HERE.contains("kotton id recover") && DEVICE_KEY_NOT_OPENED_HERE.contains("joining"));
     }
 
-    /// **The platform is read for a sealed person's copy secret and for nothing else**: a seal
-    /// over their standing copy (a credential set) and an unlock each read the copy secret's
-    /// label once, through the host, from the device's store, and ask the platform's store for
-    /// none of their root labels.
+    /// **The device's store is read once for a sealed person's copy secret, and the platform
+    /// for nothing but the device key's own label**: a seal over their standing copy (a
+    /// credential set) and an unlock each read the copy secret's label once, through the host,
+    /// from the device's store. The platform's store is asked for no label of theirs but one:
+    /// the device key's own, which the key's adoption into custody still reaches, the one
+    /// exception, which a follow-up takes away. Any other label read fails the case.
     #[tokio::test]
-    async fn the_platform_is_read_for_a_sealed_persons_copy_secret_and_for_nothing_else() {
+    async fn the_devices_store_is_read_for_the_copy_secret_and_the_platform_for_the_device_keys_label_alone() {
         let (_tmp, host) = host();
         sealed_with_a_device_key(&host).await;
         let secret = copy_secret_of_the_live_copy(&host);
-        let roots = platform_root_labels(USER);
         *host.platform.copy.lock().unwrap() = Some(user_file(&host, VAULT_FILE));
 
         for step in ["a seal", "an unlock"] {
@@ -3509,10 +3632,41 @@ mod device_key_tests {
             }
             assert_eq!(*host.copy_reads.lock().unwrap(), vec![secret.clone()], "{step}: one read of the copy secret");
             let read = host.platform.read_with_a_copy.lock().unwrap().clone();
-            assert!(read.iter().all(|label| !roots.contains(label)), "{step}: the platform was asked for a root: {read:?}");
-            assert!(read.iter().all(|label| !kdf_labels::reads_as_a_copy_secret(label)), "{step}: {read:?}");
+            assert!(
+                read.iter().all(|asked| *asked == label()),
+                "{step}: the platform was asked for a label other than the device key's own: {read:?}"
+            );
         }
         assert!(read_device_key(&host, USER).unwrap().is_some());
+    }
+
+    /// **Each cause of a device key not held is told in its own words**: where the device's
+    /// store cannot answer the read of the copy secret, and where the entry opened and custody
+    /// would not keep the key, the roots open, the words say that cause, and neither counsels a
+    /// recovery or a join; the next unlock, with the cause gone, holds the key and says nothing.
+    #[tokio::test]
+    async fn each_cause_of_a_device_key_not_held_is_told_in_its_own_words() {
+        for cause in ["the store does not answer", "custody does not keep the key"] {
+            let (_tmp, host) = host();
+            sealed_with_a_device_key(&host).await;
+            assert!(host.custody.lock_identity(USER));
+            let (switch, words) = match cause {
+                "the store does not answer" => (&host.refuse_copy_reads, DEVICE_KEY_STORE_NOT_READ),
+                _ => (&host.refuse_device_key_writes, DEVICE_KEY_NOT_HELD),
+            };
+            switch.store(true, Ordering::SeqCst);
+            unlock_with_pin(&host, USER, PIN).await.unwrap();
+            assert!(host.custody.is_unlocked_for(USER), "{cause}: the roots open");
+            assert!(read_device_key(&host, USER).unwrap().is_none(), "{cause}: the key is not held");
+            assert_eq!(device_key_not_opened_here(&host, USER), Some(words), "{cause}");
+            assert!(!words.contains("recover") && !words.contains("join"), "{cause}: {words}");
+
+            switch.store(false, Ordering::SeqCst);
+            assert!(host.custody.lock_identity(USER));
+            unlock_with_pin(&host, USER, PIN).await.unwrap();
+            assert!(read_device_key(&host, USER).unwrap().is_some(), "{cause}: held once the cause is gone");
+            assert_eq!(device_key_not_opened_here(&host, USER), None, "{cause}");
+        }
     }
 
     /// **A recovery on a device that lost its secret seals a key that opens**: what a recovery
@@ -3571,6 +3725,43 @@ mod device_key_tests {
         assert_eq!(entries(&host), first, "a re-binding");
         assert_eq!(in_the_devices_store(&host, &label), Some(made), "byte for byte");
         assert!(whole(&host).1.is_some(), "and the key opens under it");
+    }
+
+    /// **The sweep at start-up removes the copy secrets no copy names**: one kept for a copy
+    /// never written, and one a dropped staged copy named, go; the live copy's, and a staged
+    /// copy's that stands, stay; and where a copy cannot be read nothing is removed.
+    #[tokio::test]
+    async fn the_sweep_removes_the_copy_secrets_no_copy_names() {
+        let (_tmp, host) = host();
+        sealed_with_a_device_key(&host).await;
+        let live = copy_secret_of_the_live_copy(&host);
+        let orphan = copy_secret_label(&"ab".repeat(16));
+        let staged = copy_secret_label(&"cd".repeat(16));
+        host.calls.keep_copy_secret(&orphan, &"0a".repeat(32)).unwrap();
+        host.calls.keep_copy_secret(&staged, &"0b".repeat(32)).unwrap();
+        let mut copy = live_vault(&host, VAULT_FILE);
+        copy.copy_secret_id = Some("cd".repeat(16));
+        std::fs::write(user_file(&host, STAGED_VAULT_FILE), serde_json::to_string(&copy).unwrap()).unwrap();
+
+        // A copy that cannot be read: nothing goes.
+        std::fs::create_dir_all(host.base.join("users").join("other")).unwrap();
+        std::fs::write(host.base.join("users").join("other").join(VAULT_FILE), b"not a copy").unwrap();
+        assert!(sweep_copy_secrets(&host).is_err());
+        assert!(in_the_devices_store(&host, &orphan).is_some(), "nothing is removed while a copy is unread");
+        std::fs::remove_dir_all(host.base.join("users").join("other")).unwrap();
+
+        assert_eq!(sweep_copy_secrets(&host).unwrap(), 1);
+        assert!(in_the_devices_store(&host, &orphan).is_none(), "the one no copy names");
+        assert!(in_the_devices_store(&host, &live).is_some(), "the live copy's");
+        assert!(in_the_devices_store(&host, &staged).is_some(), "the staged copy's");
+
+        discard_staged_vault(&host, USER);
+        assert_eq!(sweep_copy_secrets(&host).unwrap(), 1);
+        assert!(in_the_devices_store(&host, &staged).is_none(), "a dropped staged copy's");
+        assert!(in_the_devices_store(&host, &live).is_some());
+        assert!(host.custody.lock_identity(USER));
+        unlock_with_pin(&host, USER, PIN).await.unwrap();
+        assert!(read_device_key(&host, USER).unwrap().is_some(), "and the key still opens");
     }
 
     /// **The copy secrets a person's copies name are removed by name**: the live copy's and a

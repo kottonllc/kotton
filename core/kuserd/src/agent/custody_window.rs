@@ -1472,9 +1472,12 @@ mod tests {
     /// A copy re-sealed around an identity key alice's key log never installed —
     /// it is behind the log — with a staged copy beside it that does not open, and
     /// every root of hers in the platform's store at other values.
-    fn a_copy_behind_the_key_log(runtime: &DeviceRuntime, keychain: &repair::Keychain) {
+    async fn a_copy_behind_the_key_log(runtime: &DeviceRuntime, keychain: &repair::Keychain) {
         use kotton_sys::secret::SecretsStore as _;
         let dir = runtime.base_dir().join("users").join("alice");
+        // Her device key held, so the stale copy seals it as every copy of hers does
+        // (version 5), and then let go with the rest of her, as a restart leaves her.
+        runtime.unlock_with_pin("alice", repair::PASSPHRASE).await.unwrap();
         let live = kotton_identity::provisioning::open_vault_under(runtime, "alice", repair::PASSPHRASE).unwrap();
         let stale = kotton_identity::provisioning::ThreeRoots {
             master_secret: live.master_secret,
@@ -1482,6 +1485,10 @@ mod tests {
             cek: live.cek,
         };
         kotton_identity::provisioning::seal_copy_for_cases(runtime, "alice", repair::PASSPHRASE, &stale).unwrap();
+        let copy: kotton_crypto::AtRestVault =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(kotton_identity::provisioning::VAULT_FILE)).unwrap()).unwrap();
+        assert_eq!(copy.version, 5, "the copy behind the log seals her device key");
+        assert!(runtime.custody().lock_identity("alice"));
         std::fs::write(dir.join(kotton_identity::provisioning::STAGED_VAULT_FILE), b"not a vault").unwrap();
         for (label, byte) in repair::four("alice").iter().zip(["1a", "1b", "1c", "1d"]) {
             keychain.inner.set_secret(label, &byte.repeat(32)).unwrap();
@@ -1513,7 +1520,7 @@ mod tests {
         let keychain = Arc::new(Keychain::default());
         let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
         let ctx = daemon.agent_context();
-        a_copy_behind_the_key_log(&ctx.runtime, &keychain);
+        a_copy_behind_the_key_log(&ctx.runtime, &keychain).await;
         let before = keychain.holds("alice");
         keychain.watch();
 
@@ -1618,7 +1625,7 @@ mod tests {
             let ctx = daemon.agent_context();
             match want {
                 CopyState::Current => {}
-                CopyState::BehindKeyLog => a_copy_behind_the_key_log(&ctx.runtime, &keychain),
+                CopyState::BehindKeyLog => a_copy_behind_the_key_log(&ctx.runtime, &keychain).await,
                 CopyState::KeyLogUnreadable => {
                     let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
                     std::fs::write(&kel, b"not a key log").unwrap();

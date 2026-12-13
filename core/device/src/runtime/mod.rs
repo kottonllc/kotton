@@ -148,6 +148,12 @@ pub struct DeviceRuntime {
     /// Secrets store — OS keychain in production, in-memory in tests.
     pub(crate) secrets: Arc<dyn SecretsStore + Send + Sync>,
 
+    /// What each person's last unlock in this process found of their device key:
+    /// the words of what kept it from being held, where something did
+    /// (`kotton_identity::provisioning::device_key_not_opened_here`). Words only:
+    /// no key, label or secret.
+    pub(crate) device_key_at_unlock: std::sync::Mutex<HashMap<String, &'static str>>,
+
     /// The shelves this node's mounts rest on: the host
     /// filesystem unless the process that built this runtime said otherwise —
     /// a vault does, when its landlord has a bucket. Decided once, here, and
@@ -407,6 +413,7 @@ impl DeviceRuntime {
             test_hooks: Default::default(),
             custody,
             device_keys,
+            device_key_at_unlock: Default::default(),
         };
 
         Ok(runtime)
@@ -618,30 +625,16 @@ impl DeviceRuntime {
     /// made in `secrets`. `kuserd`'s runtime ([`Self::new`], [`Self::new_asking`])
     /// and a vault's ([`Self::new_for_a_vault`]) read the device's entries from
     /// the device's store alone. The copy secrets of people's sealed copies are
-    /// still kept in a device's store, and in no other: the one under `base_dir`,
-    /// opened, or made where no file is there ([`Self::copy_secrets_store`]).
+    /// still kept in the device's store, and in no other: the one under
+    /// `base_dir`, reached by the one call every process of the device reaches it
+    /// by ([`Self::devices_store`]).
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Result<Self> {
-        let copy_secrets = Self::copy_secrets_store(&base_dir)?;
+        let copy_secrets = Self::devices_store(&base_dir)?;
         Self::build(base_dir, config, secrets, Self::local_shelves(), None, None, Some(copy_secrets)).await
-    }
-
-    /// The device's store a runtime built with its secrets handed in keeps copy
-    /// secrets in: the one under `base_dir`, opened, or made where no file is
-    /// there. Closed, newer and unreadable stop the build.
-    fn copy_secrets_store(base_dir: &std::path::Path) -> Result<kotton_secret::DeviceStore> {
-        let store = kotton_secret::DeviceStore::for_base_dir(base_dir);
-        match store.open() {
-            Ok(()) => Ok(store),
-            Err(kotton_secret::DeviceStoreError::Absent { .. }) => {
-                store.make().map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(store)
-            }
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        }
     }
 
     /// [`Self::new_with_secrets`], handed what a key is to a person, as
@@ -652,7 +645,7 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
-        let copy_secrets = Self::copy_secrets_store(&base_dir)?;
+        let copy_secrets = Self::devices_store(&base_dir)?;
         Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None, Some(copy_secrets)).await
     }
 

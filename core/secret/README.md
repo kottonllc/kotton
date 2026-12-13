@@ -150,7 +150,8 @@ are kept in this process's memory and not as plaintext in the keychain:
   The handle reads, keeps and removes it (`read_copy_secret`, `keep_copy_secret`,
   `remove_copy_secret`), each call taking that label exactly, from the device's store the
   handle is built over (`DeviceKeyCalls::with_the_devices_store`) and no other; a keep does
-  not replace a secret already there. For a label that reads as a copy secret's however it is
+  not replace a secret already there. `copy_secret_labels` lists the labels the store keeps,
+  and none of their values, for the sweep at start-up that removes those no copy names. For a label that reads as a copy secret's however it is
   spelled (`kdf_labels::reads_as_a_copy_secret`), the general read answers nothing and the
   general write and delete are refused, as for the device key. The read answers a
   `CopySecret`, which gives nothing away and is opened once into text zeroed when dropped

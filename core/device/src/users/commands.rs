@@ -649,6 +649,18 @@ pub(crate) async fn load_users_on_startup(
         }
     }
 
+    // The copy secrets no copy names, removed before this process can seal. Only
+    // where this process serves the whole device: a process spawned for one
+    // principal shares the device's store with the others, and one of them may
+    // have kept a secret for a copy it has not written yet.
+    if principal.is_none() {
+        match kotton_identity::provisioning::sweep_copy_secrets(rt) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed the copy secrets no copy on this device names"),
+            Err(e) => tracing::warn!("the copy secrets no copy names were not swept: {e:#}"),
+        }
+    }
+
     let mut loaded = Vec::new();
     for user_record in registry.users.iter().filter(|u| serving(u)) {
         let user_dir = rt.base_dir().join("users").join(&user_record.user_id);
@@ -1856,6 +1868,48 @@ mod tests {
         kotton_common::fs::remove_dir_all_retrying(temp.path()).unwrap();
         assert!(!store.path().exists());
         assert!(matches!(store.open(), Err(kotton_secret::DeviceStoreError::Absent { .. })), "and every copy secret with it");
+    }
+
+    /// **A runtime built with secrets handed in reaches the device's store by the one call**:
+    /// where the install holds people and its store is gone, the build is refused and no store
+    /// is made, as for every process of the device.
+    #[tokio::test]
+    async fn a_runtime_built_with_secrets_makes_no_store_over_an_install_that_holds_people() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        drop(rt);
+        let store = kotton_secret::DeviceStore::for_base_dir(temp.path());
+        std::fs::remove_file(store.path()).unwrap();
+
+        let config = crate::config::RuntimeConfig::default();
+        let secrets = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
+        let refused = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, secrets).await;
+        assert!(refused.is_err(), "an install that holds people and no store is not given a new one");
+        assert!(!store.path().exists(), "no store was made");
+    }
+
+    /// **Start-up sweeps the copy secrets no copy names**: a secret in the device's store
+    /// that no person's copy names is removed when the runtime loads its people, and the one
+    /// alice's copy names stays, so her device key still opens.
+    #[tokio::test]
+    async fn start_up_sweeps_the_copy_secrets_no_copy_names() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let named = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), "alice");
+        let hers = named.labels()[0].clone();
+        let orphan = format!("kotton:copy_secret:{}", "ef".repeat(16));
+        let store = kotton_secret::DeviceStore::for_base_dir(rt.base_dir());
+        store.set_secret(&orphan, &"0c".repeat(32)).unwrap();
+
+        load_users_on_startup(&rt).await.unwrap();
+
+        assert!(store.get_secret(&orphan).unwrap().is_none(), "the secret no copy names is gone");
+        assert!(store.get_secret(&hers).unwrap().is_some(), "hers stays");
+        kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
     }
 
     /// A fresh identity has no recovery authority, and says so in the chain.

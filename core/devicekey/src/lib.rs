@@ -21,7 +21,8 @@
 //! copy carries, and hands out through a handle's three calls of its own (`read_copy_secret`,
 //! `keep_copy_secret`, `remove_copy_secret`). `core/identity` alone makes the entry's key from
 //! the two, so neither the credential with the copy, nor the device's store with its own
-//! contents, opens the entry: a copy taken elsewhere opens to the roots and not the key.
+//! contents, opens the entry: a copy opened without this device's store, moved or restored,
+//! opens to the roots and not the key.
 //!
 //! ## Who may name it
 //!
