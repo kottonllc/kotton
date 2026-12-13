@@ -135,8 +135,9 @@ pub const ROWS: &[Row] = &[
     },
     // A person's device key: made, stored and read in `core/identity`, stood and dialed under
     // in `core/peer`, handed from one to the other in `core/device`, and kept by custody in
-    // `core/secret`, which reads, keeps, adopts and removes it through a handle's four calls,
-    // answers it in a type it opens once, and names nothing else of the row. Its label is made
+    // `core/secret`, which reads, keeps, adopts, takes from a sealed copy, clears on the
+    // platform and removes it through a handle's six calls, answers it in a type it opens once,
+    // and names nothing else of the row. Its label is made
     // in `core/identity` alone, and spelled nowhere else. A dialer that holds a person's key in
     // hand is built in the three alone, and so is the read that hands the key's label to a
     // read its caller supplies (`read_device_key_under`, its `RootRead`), the key's two
@@ -172,6 +173,8 @@ pub const ROWS: &[Row] = &[
             "read_device_key_root",
             "keep_device_key_root",
             "adopt_device_key_root",
+            "take_device_key_from_copy",
+            "clear_device_key_on_platform",
             "for_person_with_key_in_hand",
             "read_device_key_under",
             "RootRead",
@@ -193,6 +196,8 @@ pub const ROWS: &[Row] = &[
                 "read_device_key_root",
                 "keep_device_key_root",
                 "adopt_device_key_root",
+                "take_device_key_from_copy",
+                "clear_device_key_on_platform",
                 "open_device_key_root",
                 "remove_device_key_root",
                 "read_copy_secret",
@@ -1013,6 +1018,8 @@ mod tests {
             "read_device_key_root",
             "keep_device_key_root",
             "adopt_device_key_root",
+            "take_device_key_from_copy",
+            "clear_device_key_on_platform",
             "for_person_with_key_in_hand",
             "read_device_key_under",
             "RootRead",

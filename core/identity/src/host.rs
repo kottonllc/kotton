@@ -24,10 +24,12 @@
 //!   the custody handle would have offered every credential-gated operation to
 //!   code that wanted two of them.
 //!
-//! A person's device key is reached the same way: custody's four calls for its
+//! A person's device key is reached the same way: custody's six calls for its
 //! entry ([`ProvisioningHost::read_device_key_root`],
 //! [`ProvisioningHost::keep_device_key_root`],
 //! [`ProvisioningHost::adopt_device_key_root`],
+//! [`ProvisioningHost::take_device_key_from_copy`],
+//! [`ProvisioningHost::clear_device_key_on_platform`],
 //! [`ProvisioningHost::remove_device_key_root`]), each taking that one label, and
 //! no general read of a root from memory, which provisioning has no use for.
 //! So is the copy secret a sealed copy's fourth entry is sealed under: custody's
@@ -36,14 +38,15 @@
 //! [`ProvisioningHost::remove_copy_secret`]), at the device's store alone, the
 //! read with the read's token and the other two with the other.
 //!
-//! **The keep, the adoption and the removal are called from provisioning
-//! alone.** Each takes a token ([`FromProvisioning`]) that only `core/identity`'s
-//! provisioning can make: it has no public constructor and is not `Clone`, `Copy`
-//! or `Default`, a host is handed it by reference and does nothing with it, and
-//! provisioning hands it to those three calls and to nothing else. No other
-//! module of this crate and no other crate can make one, so none can call the
-//! three through a host. The read takes a token of its own
-//! ([`ReadFromProvisioning`]), made the same way, which the three do not accept.
+//! **The keep, the adoption, the take, the clear and the removal are called
+//! from provisioning alone.** Each takes a token ([`FromProvisioning`]) that only
+//! `core/identity`'s provisioning can make: it has no public constructor and is
+//! not `Clone`, `Copy` or `Default`, a host is handed it by reference and does
+//! nothing with it, and provisioning hands it to those five calls and to the
+//! keep and removal of a copy secret, and to nothing else. No other module of
+//! this crate and no other crate can make one, so none can call them through a
+//! host. The read takes a token of its own ([`ReadFromProvisioning`]), made the
+//! same way, which none of them accepts.
 //! Provisioning also hands it to the read a caller gives
 //! [`crate::provisioning::read_device_key_under`]
 //! ([`crate::provisioning::RootRead`]), so that read can read a person's entry
@@ -144,8 +147,24 @@ pub trait ProvisioningHost: Send + Sync {
     /// copy, through custody's own adoption of it
     /// (`DeviceKeyCalls::adopt_device_key_root`), returning whether a copy was
     /// removed. [`Self::take_from_copy`] and [`Self::clear_on_platform`] refuse
-    /// that label.
+    /// that label. It reads the platform's store, and provisioning does not call it
+    /// for a key a sealed copy seals: that key comes in by
+    /// [`Self::take_device_key_from_copy`].
     fn adopt_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<bool>;
+
+    /// Hold `value` as a person's device key under `label` in their entry in
+    /// memory custody, as a sealed copy just written or just opened seals it,
+    /// through custody's own take of it (`DeviceKeyCalls::take_device_key_from_copy`):
+    /// under the owner's window, or the default where none is open, with no store
+    /// asked, the platform's or the device's. `label` is that key's label exactly,
+    /// or the call is an error.
+    fn take_device_key_from_copy(&self, label: &str, value: &str, token: &FromProvisioning) -> Result<()>;
+
+    /// Delete the platform's entry under a person's device key's `label`, asking
+    /// the platform for nothing and leaving memory as it was, through custody's
+    /// own clear of it (`DeviceKeyCalls::clear_device_key_on_platform`); the
+    /// store's error where it refuses the delete.
+    fn clear_device_key_on_platform(&self, label: &str, token: &FromProvisioning) -> Result<()>;
 
     /// Remove a person's device key from memory custody and from the platform's
     /// store, through custody's own removal of it

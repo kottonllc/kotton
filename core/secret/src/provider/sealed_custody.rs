@@ -52,10 +52,22 @@
 //! custody and which is not `Clone`, so whoever builds custody decides who may
 //! reach the entry. The handle reads ([`DeviceKeyCalls::read_device_key_root`]),
 //! keeps ([`DeviceKeyCalls::keep_device_key_root`]), adopts
-//! ([`DeviceKeyCalls::adopt_device_key_root`]) and removes
+//! ([`DeviceKeyCalls::adopt_device_key_root`]), takes from a sealed copy
+//! ([`DeviceKeyCalls::take_device_key_from_copy`]), clears on the platform
+//! ([`DeviceKeyCalls::clear_device_key_on_platform`]) and removes
 //! ([`DeviceKeyCalls::remove_device_key_root`]) the entry, each taking that
 //! label exactly ([`kdf_labels::device_key_owner`]); `cargo xtask
-//! key-reach-check` holds their names to the crates entitled to the key. The
+//! key-reach-check` holds their names to the crates entitled to the key.
+//!
+//! **A key a sealed copy seals comes into memory as the other roots do.** The
+//! take holds the value it is handed, the key the copy just written or just
+//! opened seals, in its owner's entry in memory and asks no store; the clear
+//! then deletes the platform's entry under the label and reads nothing. So for
+//! a person with a sealed copy, a seal and an unlock read nothing of the key
+//! from the platform's store and write nothing of it there. The keep writes the
+//! key to the platform's store where memory does not hold it, which is where a
+//! person with no sealed copy on this device keeps it; the adoption reads it
+//! back from there into memory, and is not how a sealed copy's key comes in. The
 //! general calls act on no label that reads as that key's however it is
 //! spelled ([`kdf_labels::reads_as_a_device_key`]): the read answers `Ok(None)`
 //! and [`SealedCustody::held`] `None`, asking neither memory nor the platform;
@@ -320,6 +332,16 @@ impl SealedCustody {
     /// own calls; neither error names the value.
     pub fn take_from_copy(&self, label: &str, value: &str) -> SecretsResult<()> {
         let owner = root_not_held_by_name(label)?;
+        self.take_owned_root(owner, label, value);
+        Ok(())
+    }
+
+    /// Hold `value` under `label` in `owner`'s entry in memory, under their
+    /// deadline where their window is open and the default where none is, after
+    /// the step that drops an owner past their deadline. Asks no store: the work
+    /// of [`Self::take_from_copy`] and [`DeviceKeyCalls::take_device_key_from_copy`]
+    /// once the label is decided.
+    fn take_owned_root(&self, owner: &str, label: &str, value: &str) {
         // The window opens here if it is not already open. The default is
         // deliberately applied *here*, at the primitive, rather than left to the
         // caller: a caller that forgets to arm the window would reproduce the
@@ -336,7 +358,6 @@ impl SealedCustody {
             })
             .roots
             .insert(label.to_string(), Zeroizing::new(value.to_string()));
-        Ok(())
     }
 
     /// Delete the platform's entry under the root `label` names, and nothing else:
@@ -356,10 +377,10 @@ impl SealedCustody {
 
     /// Take `label`'s value from memory, or else from the platform's store, into
     /// `owner`'s entry with the default window where none is open, and remove
-    /// the platform's copy: [`DeviceKeyCalls::adopt_device_key_root`]'s work. One
-    /// of the two reads of the platform for a root whose owner may have a sealed
-    /// copy; the other is [`DeviceKeyCalls::remove_device_key_root`]'s, which asks
-    /// only whether the platform holds the label before deleting it.
+    /// the platform's copy: [`DeviceKeyCalls::adopt_device_key_root`]'s work. It
+    /// reads the platform's store, and so is not how a key a sealed copy seals comes
+    /// into memory: that is [`DeviceKeyCalls::take_device_key_from_copy`], which
+    /// asks no store.
     fn adopt_owned_root(&self, owner: &str, label: &str) -> SecretsResult<bool> {
         self.evict_if_expired(owner, now_secs());
         let in_memory = self
@@ -786,6 +807,36 @@ impl DeviceKeyCalls {
     pub fn adopt_device_key_root(&self, label: &str) -> SecretsResult<bool> {
         let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
         self.custody.adopt_owned_root(owner, label)
+    }
+
+    /// Hold `value` as a person's device key under `label`, in its owner's entry in
+    /// memory, as a sealed copy just written or just opened seals it, and **ask no
+    /// store**: memory is written, and neither the platform's store nor the
+    /// device's is read or written. Under the owner's deadline where their window
+    /// is open, and under the default window ([`DEFAULT_WINDOW_SECS`]) where none
+    /// is, after the step that drops an owner past their deadline, as
+    /// [`SealedCustody::take_from_copy`] holds the person's other roots.
+    ///
+    /// Call it only with the key a sealed copy on this device seals, or a restart
+    /// loses the key rather than re-locking it.
+    pub fn take_device_key_from_copy(&self, label: &str, value: &str) -> SecretsResult<()> {
+        let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        self.custody.take_owned_root(owner, label, value);
+        Ok(())
+    }
+
+    /// Delete the platform's entry under a person's device key's `label`, and
+    /// nothing else: the platform is asked for nothing, and memory is left as it
+    /// was, as [`SealedCustody::clear_on_platform`] deletes a person's other roots.
+    /// The store's own error where it refuses the delete; a store that held
+    /// nothing under the label answers as its delete does.
+    ///
+    /// What a seal, an unlock and a repair call once the key a sealed copy seals is
+    /// held in memory ([`Self::take_device_key_from_copy`]), so the platform's store
+    /// keeps no plaintext of it.
+    pub fn clear_device_key_on_platform(&self, label: &str) -> SecretsResult<()> {
+        kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
+        self.custody.platform.delete_secret(label)
     }
 
     /// Remove a person's device key from its owner's entry in memory and from
@@ -2077,6 +2128,43 @@ mod tests {
         let until = custody.open_until("avery").unwrap();
         assert!(until >= before + DEFAULT_WINDOW_SECS && until <= now_secs() + DEFAULT_WINDOW_SECS);
         assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a1".repeat(32), Some(until)));
+    }
+
+    /// **The named take holds a sealed copy's key in memory and asks no store.** Taken for a
+    /// person not held, the key is held under the default window; taken again for a person held,
+    /// it is replaced under their deadline. The platform's store, which holds another value under
+    /// the label, is read for nothing, written under nothing and keeps its value, which the clear
+    /// then deletes, reading nothing and leaving memory as it was.
+    #[test]
+    fn a_named_take_holds_the_key_and_asks_no_store_and_the_clear_deletes_alone() {
+        let (platform, custody, calls) = counted();
+        let avery = device_key("avery");
+        platform.inner.set_secret(&avery, &"0f".repeat(32)).unwrap();
+
+        let before = now_secs();
+        calls.take_device_key_from_copy(&avery, &"a1".repeat(32)).unwrap();
+        let until = custody.open_until("avery").unwrap();
+        assert!(until >= before + DEFAULT_WINDOW_SECS && until <= now_secs() + DEFAULT_WINDOW_SECS);
+        assert!(custody.set_open_until("avery", until - 60));
+        calls.take_device_key_from_copy(&avery, &"a2".repeat(32)).unwrap();
+
+        assert_eq!((platform.reads(), platform.writes.load(Ordering::SeqCst)), (0, 0), "no store was asked");
+        assert!(platform.deleted.lock().unwrap().is_empty(), "nor told to delete");
+        assert_eq!(platform.inner.get_secret(&avery).unwrap(), Some("0f".repeat(32)), "the platform's value is its own");
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a2".repeat(32), Some(until - 60)));
+
+        calls.clear_device_key_on_platform(&avery).unwrap();
+        assert_eq!(platform.reads(), 0, "the clear reads nothing");
+        assert_eq!(*platform.deleted.lock().unwrap(), vec![avery.clone()]);
+        assert_eq!(platform.inner.get_secret(&avery).unwrap(), None);
+        assert!(reads(calls.read_device_key_root(&avery, ReadsFrom::Memory).unwrap(), &"a2".repeat(32), Some(until - 60)), "memory as it was");
+
+        for label in [kdf_labels::identity_signing_key("avery"), kdf_labels::device_operational_key()] {
+            assert!(calls.take_device_key_from_copy(&label, &"ee".repeat(32)).is_err(), "{label}");
+            assert!(calls.clear_device_key_on_platform(&label).is_err(), "{label}");
+            assert!(custody.held(&label).is_none(), "nothing taken: {label}");
+        }
+        assert_eq!(platform.deleted.lock().unwrap().len(), 1, "nothing else deleted");
     }
 
     /// Avery's device key adopted, then her deadline past as

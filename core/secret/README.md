@@ -129,10 +129,18 @@ are kept in this process's memory and not as plaintext in the keychain:
 - One root is held by name: a person's device key, kept under a label whose first segment is
   `device_key`, in its owner's entry beside their other roots and under their one deadline.
   `SealedCustody` has no call for it: `new` and `told_who_is_sealed` answer custody with a
-  handle, `DeviceKeyCalls`, not `Clone`, which alone reads, keeps, adopts and removes it, each
-  call taking that label exactly (`kdf_labels::device_key_owner`): the read answers memory,
-  with the owner's deadline, and then, where asked for `ReadsFrom::MemoryThenPlatform` alone,
-  the platform store's copy, with no time. `cargo xtask key-reach-check` holds their names to
+  handle, `DeviceKeyCalls`, not `Clone`, which alone reads, keeps, adopts, takes, clears and
+  removes it, each call taking that label exactly (`kdf_labels::device_key_owner`): the read
+  answers memory, with the owner's deadline, and then, where asked for
+  `ReadsFrom::MemoryThenPlatform` alone, the platform store's copy, with no time. The key a
+  sealed copy seals comes into memory as the other roots do: `take_device_key_from_copy`
+  holds the value it is handed in its owner's entry and asks no store, and
+  `clear_device_key_on_platform` deletes the platform's entry under the label and reads
+  nothing, so for a person with a sealed copy a seal and an unlock read nothing of the key
+  from the platform store and write nothing of it there. `keep_device_key_root` writes the
+  key to the platform store where memory does not hold it, which is where a person with no
+  sealed copy keeps it, and `adopt_device_key_root` reads it back from there into memory.
+  `cargo xtask key-reach-check` holds their names to
   the crates entitled to the key, with this crate as the key's keeper. For a label that reads
   as that key's however it is spelled (`kdf_labels::reads_as_a_device_key`), the general read
   answers nothing and `held` answers `None`, asking neither memory nor the platform, and the
