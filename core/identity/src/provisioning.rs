@@ -3707,10 +3707,11 @@ mod device_key_tests {
     /// the platform's store before it), a credential change, a binding and a recovery (in a
     /// recovery's order: the roots and a new key kept while the old copy stands and the person
     /// is locked, so both go to the platform's store, then the old copy removed, then the seal).
-    /// From the seal onward, none reads under the device key's label from the platform's store
-    /// or writes under it; after each, the platform's store holds no key and memory holds the
-    /// key the copy seals. What a create or a recovery keeps before its first seal is counted by
-    /// no step here.
+    /// From the write of the copy on, none reads under the device key's label from the
+    /// platform's store or writes under it; after each, the platform's store holds no key and
+    /// memory holds the key the copy seals. What a create or a recovery keeps before its first
+    /// seal is counted by no step here, nor is the seal's read of that key, which comes before
+    /// the copy is written.
     #[tokio::test]
     async fn each_seals_hand_off_asks_the_platform_for_nothing_and_the_key_kept_before_it_is_gone() {
         let (_tmp, host) = host();
