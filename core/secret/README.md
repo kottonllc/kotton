@@ -136,8 +136,10 @@ are kept in this process's memory and not as plaintext in the keychain:
   sealed copy seals comes into memory as the other roots do: `take_device_key_from_copy`
   holds the value it is handed in its owner's entry and asks no store, and
   `clear_device_key_on_platform` deletes the platform's entry under the label and reads
-  nothing, so for a person with a sealed copy a seal and an unlock read nothing of the key
-  from the platform store and write nothing of it there. `keep_device_key_root` writes the
+  nothing, so for a person with a sealed copy a seal and an unlock whose take holds the key
+  read nothing of it from the platform store and write nothing of it there; where the take
+  does not hold it, the key's removal (`remove_device_key_root`) asks the platform store once
+  whether it holds the label before it deletes it. `keep_device_key_root` writes the
   key to the platform store where memory does not hold it, which is where a person with no
   sealed copy keeps it, and `adopt_device_key_root` reads it back from there into memory.
   `cargo xtask key-reach-check` holds their names to

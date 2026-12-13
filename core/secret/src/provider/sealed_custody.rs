@@ -63,8 +63,11 @@
 //! take holds the value it is handed, the key the copy just written or just
 //! opened seals, in its owner's entry in memory and asks no store; the clear
 //! then deletes the platform's entry under the label and reads nothing. So for
-//! a person with a sealed copy, a seal and an unlock read nothing of the key
-//! from the platform's store and write nothing of it there. The keep writes the
+//! a person with a sealed copy, a seal and an unlock whose take holds the key
+//! read nothing of it from the platform's store and write nothing of it there;
+//! where the take does not hold it, the key's removal
+//! ([`DeviceKeyCalls::remove_device_key_root`]) asks the platform's store once
+//! whether it holds the label before it deletes it. The keep writes the
 //! key to the platform's store where memory does not hold it, which is where a
 //! person with no sealed copy on this device keeps it; the adoption reads it
 //! back from there into memory, and is not how a sealed copy's key comes in. The

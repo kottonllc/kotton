@@ -442,7 +442,7 @@ fn load_operational_roots(rt: &dyn ProvisioningHost, user_id: &str) -> Result<(O
 // this module makes: the read's own ([`ReadFromProvisioning`]), and the other
 // five's ([`FromProvisioning`]), which the read's does not stand in for. Its
 // general calls answer nothing for
-// the label and refuse a write, a delete or an adoption of it. Custody answers
+// the label and refuse a write, a delete, a take or a clear of it. Custody answers
 // the entry as a `DeviceKeyRoot`, which gives nothing away: it is asked whether
 // it holds a value, or opened once, in [`read_device_key_under`] alone. Where the
 // person has a sealed copy here (their `VAULT_FILE` exists) it is the copy's
@@ -1747,8 +1747,10 @@ fn copy_not_shown_current(rt: &dyn ProvisioningHost, user_id: &str, roots: &Oper
 /// Then the platform's entry under the label is deleted by custody's own clear
 /// of it ([`ProvisioningHost::clear_device_key_on_platform`]), which reads
 /// nothing: a create, a recovery or a credential set on a device that joined
-/// kept the key there until this seal, and nothing of it stays. So the
-/// platform's store is read for nothing of the key and written under nothing.
+/// kept the key there until this seal, and nothing of it stays. So where the
+/// take holds the key, the platform's store is read for nothing of the key and
+/// written under nothing; where it does not, the key's removal below asks the
+/// platform's store once whether it holds the label before it deletes it.
 ///
 /// **Its failure is not the caller's.** It runs once the caller's operation is
 /// durable (the copy written, or the three roots taken into memory), as
@@ -3285,16 +3287,22 @@ mod device_key_tests {
     // ── A take that fails is not the operation's failure ───────────────────
 
     /// The unlock succeeds though custody refuses the take of the key the copy
-    /// seals: the three roots are held, the key is not.
+    /// seals: the three roots are held, the key is not, and the key's removal on
+    /// that path asks the platform's store once, for the key's label, and writes
+    /// nothing there.
     #[tokio::test]
     async fn an_unlock_whose_key_take_is_refused_succeeds_and_holds_no_key() {
         let (_tmp, host) = host();
         sealed_with_a_device_key(&host).await;
         assert!(host.custody.lock_identity(USER));
         host.refuse_device_key_takes.store(true, Ordering::SeqCst);
+        *host.platform.copy.lock().unwrap() = Some(user_file(&host, VAULT_FILE));
 
         unlock_with_pin(&host, USER, PIN).await.unwrap();
 
+        let read = host.platform.read_with_a_copy.lock().unwrap().clone();
+        assert_eq!(read, vec![label()], "the failed take's removal asks the platform once, for the key's label");
+        assert!(host.platform.written_with_a_copy.lock().unwrap().is_empty(), "and writes nothing");
         for label in [
             kdf_labels::master_secret_keychain_key(USER),
             kdf_labels::identity_signing_key(USER),
@@ -3657,7 +3665,11 @@ mod device_key_tests {
     /// store for nothing**: a seal over their standing copy (a credential set), an unlock and a
     /// repair each read the copy secret's label once, through the host, from the device's store,
     /// and hold the key the copy seals. The platform's store is asked for no label and written
-    /// under none, the device key's own included: any read or write of it fails the case.
+    /// under none, the device key's own included: any read or write of it fails the case. Each
+    /// step deletes the platform's entry under the device key's label, reading nothing, as each
+    /// deletes the roots' entries ([`clear_roots_on_platform`]): a delete is neither asking the
+    /// store for a label nor writing under one, and is not counted here, as the roots' clear is
+    /// not counted in [`a_seal_takes_the_roots_it_sealed_and_asks_the_platform_for_none`].
     #[tokio::test]
     async fn the_devices_store_is_read_once_for_the_copy_secret_and_the_platform_for_no_label() {
         let (_tmp, host) = host();
@@ -3690,14 +3702,17 @@ mod device_key_tests {
         }
     }
 
-    /// **Every seal that takes the key asks the platform's store for none of it**: a create (a
-    /// first credential, with the key kept on the platform before it), a credential change, a
-    /// binding and a recovery (the copy removed and a new key kept before the seal) each, once
-    /// the copy is written, read nothing under the device key's label from the platform's store
-    /// and write nothing under it, leave the platform's store holding no key, and hold the key
-    /// the copy seals in memory.
+    /// **Each seal's hand-off of the key asks the platform's store for nothing, and the entry kept
+    /// before the seal is gone after it**: a create (a first credential, with the key kept on
+    /// the platform's store before it), a credential change, a binding and a recovery (in a
+    /// recovery's order: the roots and a new key kept while the old copy stands and the person
+    /// is locked, so both go to the platform's store, then the old copy removed, then the seal).
+    /// From the seal onward, none reads under the device key's label from the platform's store
+    /// or writes under it; after each, the platform's store holds no key and memory holds the
+    /// key the copy seals. What a create or a recovery keeps before its first seal is counted by
+    /// no step here.
     #[tokio::test]
-    async fn every_seal_that_takes_the_key_asks_the_platform_for_none_of_it() {
+    async fn each_seals_hand_off_asks_the_platform_for_nothing_and_the_key_kept_before_it_is_gone() {
         let (_tmp, host) = host();
         *host.platform.copy.lock().unwrap() = Some(user_file(&host, VAULT_FILE));
         let mut key = make_device_key().signing_key().to_bytes();
@@ -3709,12 +3724,15 @@ mod device_key_tests {
                 "a create" | "a credential change" => set_user_pin(&host, USER, PIN).await.unwrap(),
                 "a binding" => bind_device(&host, USER, PIN).await.unwrap(),
                 _ => {
+                    assert!(host.custody.lock_identity(USER));
+                    store_operational_roots(host.secrets(), USER, &random_roots());
+                    key = make_device_key().signing_key().to_bytes();
+                    store_device_key(&host, USER, &DeviceKey::from_bytes(&key)).unwrap();
+                    assert!(host.platform.inner.get_secret(&label()).unwrap().is_some(), "the premise: kept on the platform");
                     assert!(remove_sealed_copy(&host, USER).unwrap());
                     let _ = std::fs::remove_file(user_file(&host, BINDING_FILE));
-                    key = make_device_key().signing_key().to_bytes();
-                    remove_device_key(&host, USER).unwrap();
-                    store_device_key(&host, USER, &DeviceKey::from_bytes(&key)).unwrap();
                     host.platform.read_with_a_copy.lock().unwrap().clear();
+                    host.platform.written_with_a_copy.lock().unwrap().clear();
                     set_user_pin(&host, USER, PIN).await.unwrap();
                 }
             }
