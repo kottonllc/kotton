@@ -1254,6 +1254,8 @@ fn remove_person_secrets_named(
     user_id: &str,
     copy_secrets: kotton_identity::provisioning::CopySecretsOf,
 ) -> Result<()> {
+    // What the last unlock found of their device key goes with them.
+    rt.note_device_key_at_unlock(user_id, None);
     let removed = kotton_identity::provisioning::remove_device_key(rt, user_id);
     let copies_removed = kotton_identity::provisioning::remove_copy_secrets(rt, copy_secrets);
     delete_all_user_secrets(rt.secrets(), user_id);
@@ -1910,6 +1912,50 @@ mod tests {
         assert!(store.get_secret(&hers).unwrap().is_some(), "hers stays");
         kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
         assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
+    }
+
+    /// **A person whose directory is a link keeps their copy secret across a start**: the
+    /// sweep counts a person's directory by the tree's one rule, a directory or a link to
+    /// one, so the copy behind the link is read and the secret it names stays. Unix only:
+    /// a test on Windows cannot count on being allowed to make a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_person_whose_directory_is_a_link_keeps_their_copy_secret_across_a_start() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let hers = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), "alice").labels()[0].clone();
+        let orphan = format!("kotton:copy_secret:{}", "ef".repeat(16));
+        let store = kotton_secret::DeviceStore::for_base_dir(rt.base_dir());
+        store.set_secret(&orphan, &"0c".repeat(32)).unwrap();
+
+        let users = rt.base_dir().join("users");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::rename(users.join("alice"), elsewhere.join("alice")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("alice"), users.join("alice")).unwrap();
+        assert!(kotton_secret::is_a_persons_directory(&users.join("alice")).unwrap(), "the premise: she is a person here");
+
+        load_users_on_startup(&rt).await.unwrap();
+
+        assert!(store.get_secret(&orphan).unwrap().is_none(), "the sweep ran");
+        assert!(store.get_secret(&hers).unwrap().is_some(), "and hers, named by the copy behind the link, stays");
+        kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
+    }
+
+    /// **A person's removal drops what the last unlock found of their device key**: the
+    /// runtime keeps no note of a person who is gone.
+    #[tokio::test]
+    async fn a_persons_removal_drops_the_note_of_their_device_key() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        rt.note_device_key_at_unlock("alice", Some(kotton_identity::provisioning::DEVICE_KEY_NOT_HELD));
+        assert!(rt.device_key_at_unlock("alice").is_some(), "the premise: a note is kept");
+        logout_user(&rt, "alice").await.unwrap();
+        assert_eq!(rt.device_key_at_unlock("alice"), None, "and goes with her");
     }
 
     /// A fresh identity has no recovery authority, and says so in the chain.

@@ -1471,8 +1471,11 @@ pub fn copy_secrets_of(base_dir: &Path, user_id: &str) -> CopySecretsOf {
 /// what a seal kept before a copy it never wrote, or a staged copy dropped
 /// without its secret. Called at start-up, before this process can seal, so no
 /// secret a seal has kept for a copy not yet written is taken. Every live and
-/// staged copy under `users/` is read first; where one cannot be read, nothing
-/// is removed, since what it names is not known. Answers how many were removed.
+/// staged copy of every person's directory under `users/` is read first, a
+/// person's directory being what `is_a_persons_directory` counts (a directory,
+/// or a link to one); where an entry cannot be told, or a copy cannot be read,
+/// nothing is removed, since what it names is not known. Answers how many were
+/// removed.
 pub fn sweep_copy_secrets(rt: &dyn ProvisioningHost) -> Result<usize> {
     let users = rt.base_dir().join("users");
     let mut named = std::collections::BTreeSet::new();
@@ -1482,7 +1485,9 @@ pub fn sweep_copy_secrets(rt: &dyn ProvisioningHost) -> Result<usize> {
         Err(e) => return Err(anyhow::Error::new(e).context(format!("listing {users:?}"))),
     };
     for dir in dirs {
-        if !dir.file_type().with_context(|| format!("reading {:?}", dir.path()))?.is_dir() {
+        let is_a_person = kotton_secret::is_a_persons_directory(&dir.path())
+            .with_context(|| format!("{:?} could not be told a person's or not, so no copy secret was removed", dir.path()))?;
+        if !is_a_person {
             continue;
         }
         for file in [VAULT_FILE, STAGED_VAULT_FILE] {
