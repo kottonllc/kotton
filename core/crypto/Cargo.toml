@@ -20,6 +20,8 @@ ring = "0.17"
 blake3 = { workspace = true }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 hkdf = "0.12"
+# The entry wrap and the unlock key of a sealed copy are zeroed when dropped.
+zeroize = "1"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

@@ -2847,9 +2847,16 @@ async fn answer_request(
                         principal: prior_principal,
                         browser_key: None,
                     });
+                    // Where the person's copy seals a device key and this device did not
+                    // open it, the unlock says so, at every unlock until a recovery or a
+                    // join gives the device a new one.
+                    let device_key_not_opened =
+                        kotton_identity::provisioning::device_key_not_opened_here(runtime.as_ref(), &user_id)
+                            .map(str::to_owned);
                     Ok(UserResponse::UnlockOk {
                         session_token: kotton_wire::ipc::SecretText::new(token),
                         repaired,
+                        device_key_not_opened,
                     })
                 }
                 Ok(lock_policy::PinAttempt::Wrong { attempts_remaining }) => {

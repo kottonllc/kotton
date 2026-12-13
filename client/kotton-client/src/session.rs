@@ -136,6 +136,15 @@ pub enum PinUnlock {
     RateLimited { retry_after_secs: u64 },
 }
 
+/// Show the person what their unlock said of their device key, where it said
+/// anything: that this device opened their roots and not the device key their
+/// copy seals, and what gives it a new one. Shown at every unlock that says it.
+fn said_at_unlock(out: &mut impl io::Write, device_key_not_opened: Option<&str>) {
+    if let Some(words) = device_key_not_opened {
+        let _ = writeln!(out, "Note: {words}.");
+    }
+}
+
 /// Render a wait in seconds as something to say to a person ("2m 30s").
 ///
 /// Lives beside [`PinUnlock`] because both the CLI's `kotton id unlock` and the
@@ -506,7 +515,8 @@ impl KottonClient {
             repair,
         };
         match self.client.send(&request).await? {
-            UserResponse::UnlockOk { session_token, repaired } => {
+            UserResponse::UnlockOk { session_token, repaired, device_key_not_opened } => {
+                said_at_unlock(&mut io::stderr(), device_key_not_opened.as_deref());
                 self.authenticate(session_token.expose()).await?;
                 self.cache_session(user_id, session_token.expose());
                 Ok((PinUnlock::Unlocked, repaired))
@@ -558,6 +568,21 @@ impl KottonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words an unlock answers of a device key it did not open are printed, whole, as a
+    /// note; an unlock that says nothing of it prints nothing.
+    #[test]
+    fn the_words_of_a_device_key_not_opened_are_printed_at_unlock() {
+        let mut out = Vec::new();
+        said_at_unlock(&mut out, Some("the device key your copy seals cannot be opened on this device"));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Note: the device key your copy seals cannot be opened on this device.\n"
+        );
+        let mut out = Vec::new();
+        said_at_unlock(&mut out, None);
+        assert!(out.is_empty());
+    }
 
     const NOW: i64 = 1_000_000;
 

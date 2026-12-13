@@ -7,7 +7,8 @@
 //! crates may name it, which names, defined in those crates, hand the key out, which crates
 //! keep the key without naming its type (its keepers, with the names each defines), which text
 //! names where the key is kept, and which types a function's answer carries the key in (its
-//! carriers). A row has six halves, because each alone is defeated by another:
+//! carriers), and which text is confined to one crate of them. A row has seven halves, because
+//! each alone is defeated by another:
 //!
 //! 1. **The dependency edge.** A crate whose manifest does not name the home cannot name the
 //!    type at all. That is absence rather than a rule: the items are not there.
@@ -63,6 +64,13 @@
 //!    there, and an `impl` block's type is found by counting braces outside line comments,
 //!    strings and character literals, not block comments or raw strings.
 //!
+//! 7. **Confined text.** Each text the row confines to a crate is read as written, as a
+//!    substring, in no `.rs` file of the trees [`ROOTS`] lists outside that crate, comments
+//!    included, the home's, the other allowed crates' and the keepers' among them. It is for
+//!    what one allowed crate makes and the others must not: a derivation's info string, or
+//!    the name of a function private to one file there, which the other allowed crates could
+//!    otherwise spell or name, since the fourth and fifth halves do not read them.
+//!
 //! A keeper is not allowed: the first half refuses its manifest naming the home, the second
 //! reads its `pub use`, and the fifth reads its files.
 //!
@@ -102,6 +110,10 @@ pub struct Row {
     /// keeper is read for the carriers that are not the home's own types. Empty: the sixth
     /// half reads nothing for the row.
     pub carriers: &'static [&'static str],
+    /// Text, each with the one crate directory it may be written in: read as written, a
+    /// substring, in no `.rs` file of the trees [`ROOTS`] lists outside that crate, the home's
+    /// and the allowed crates' included. Every entry must name a crate.
+    pub confined: &'static [(&'static str, &'static [&'static str])],
     /// What a violation of this row is told: where the key is reached from instead.
     pub hint: &'static str,
 }
@@ -117,6 +129,7 @@ pub const ROWS: &[Row] = &[
         keepers: &[],
         spelled: &[],
         carriers: &[],
+        confined: &[],
         hint: "Key material is reached through `UserContext::sealing_keys()`, never as a field. A \
                crate that can name SealingKeys can reach the user's content key.",
     },
@@ -129,8 +142,16 @@ pub const ROWS: &[Row] = &[
     // read its caller supplies (`read_device_key_under`, its `RootRead`), the key's two
     // removals (`remove_device_key`, and `remove_device_key_at_rest` for a device with no
     // runtime) and the cases' own deletion of the key (`forget_device_key`). A public function
-    // of the three that answers the key, as the key's type, a read of it, the roots a sealed
-    // copy opens to or custody's root, has a guarded name.
+    // of the three that answers the key, as the key's type, a read of it, the fourth entry a
+    // sealed copy answers still sealed or custody's root, has a guarded name.
+    //
+    // A sealed copy's fourth entry is sealed under a key made from the entry wrap, which
+    // `core/crypto` alone makes, and the copy secret, which custody keeps in the device's own
+    // store under its own label (`kotton:copy_secret:<id>`) and hands out through a handle's
+    // three calls and a type it opens once. The entry's key is made in `core/identity` alone,
+    // in the one file whose two private functions seal and open the entry: the wrap's info
+    // string is written in `core/crypto` alone, and the entry key's info string and those two
+    // names in `core/identity` alone, so no other allowed crate can make either key.
     Row {
         home: "core/devicekey",
         key_type: "DeviceKey",
@@ -153,6 +174,12 @@ pub const ROWS: &[Row] = &[
             "remove_device_key_root",
             "remove_device_key",
             "remove_device_key_at_rest",
+            "open_sealed_device_key",
+            "seal_device_key_entry",
+            "read_copy_secret",
+            "keep_copy_secret",
+            "remove_copy_secret",
+            "open_copy_secret",
         ],
         keepers: &[(
             "core/secret",
@@ -162,10 +189,21 @@ pub const ROWS: &[Row] = &[
                 "adopt_device_key_root",
                 "open_device_key_root",
                 "remove_device_key_root",
+                "read_copy_secret",
+                "keep_copy_secret",
+                "remove_copy_secret",
+                "open_copy_secret",
             ],
         )],
-        spelled: &["kotton:device_key"],
-        carriers: &["DeviceKey", "Held", "OperationalRoots", "DeviceKeyRoot"],
+        spelled: &["kotton:device_key", "kotton:copy_secret"],
+        carriers: &["DeviceKey", "Held", "SealedFourth", "DeviceKeyRoot", "CopySecret"],
+        confined: &[
+            ("core/crypto", &["kotton:vault:fourth-entry:v1"]),
+            (
+                "core/identity",
+                &["kotton:vault:device-key-entry:v1", "open_sealed_device_key", "seal_device_key_entry"],
+            ),
+        ],
         hint: "A person's device key is made, stored, read and removed through `core/identity` \
                alone, kept by custody in `core/secret` through a handle's own calls, and reaches \
                `core/peer` through `core/device`; a daemon names the person \
@@ -345,6 +383,31 @@ fn hold_row(
         }
     }
 
+    // 7. Confined text.
+    for (only, texts) in row.confined {
+        if !crate_dirs.iter().any(|c| c == only) {
+            violations.push(format!(
+                "the confined entry {only} for {home} names no crate. It reads as confined and \
+                 holds nothing: delete it, or name the crate the text is written in"
+            ));
+        }
+        for (rel, content) in sources {
+            if within(rel, only) {
+                continue;
+            }
+            for (n, line) in content.lines().enumerate() {
+                for text in *texts {
+                    if line.contains(text) {
+                        violations.push(format!(
+                            "{rel}:{}  writes {text:?}, which only {only} may write",
+                            n + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 6. Public functions that answer the key.
     if !row.carriers.is_empty() {
         // The home's own types, which a keeper cannot name.
@@ -460,6 +523,10 @@ fn hold_row(
                 row.allowed.join(", "),
                 row.carriers.join(", ")
             ));
+        }
+        for (only, texts) in row.confined {
+            let held = outcome.held.last_mut().expect("just pushed");
+            held.push_str(&format!(" Only {only} writes {}.", texts.join(", ")));
         }
     }
     outcome.violations.extend(violations);
@@ -756,6 +823,7 @@ mod tests {
         keepers: &[],
         spelled: &["kotton:the_key"],
         carriers: &["TheKey", "Opened"],
+        confined: &[("core/one", &["kotton:the_key:entry", "seal_the_entry"])],
         hint: "the key is reached through core/one",
     };
 
@@ -890,7 +958,7 @@ mod tests {
     #[test]
     fn each_row_is_held_on_its_own() {
         let dir = tree();
-        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], keepers: &[], spelled: &[], carriers: &[], hint: "" };
+        let other = Row { home: "core/none", key_type: "Other", allowed: &[], guarded: &[], keepers: &[], spelled: &[], carriers: &[], confined: &[], hint: "" };
         let outcome = check(dir.path(), &[ROW, other]);
         assert_eq!(outcome.held.len(), 1);
         assert_eq!(outcome.violations.len(), 1, "{:?}", outcome.violations);
@@ -936,16 +1004,70 @@ mod tests {
             "remove_device_key_root",
             "remove_device_key",
             "remove_device_key_at_rest",
+            "open_sealed_device_key",
+            "seal_device_key_entry",
+            "read_copy_secret",
+            "keep_copy_secret",
+            "remove_copy_secret",
+            "open_copy_secret",
         ] {
             let dir = tree();
             put(&dir, "core/four/src/lib.rs", &format!("fn f() {{ x.{name}(\"alice\"); }}\n"));
             let v = violations(&dir, &[row]);
             assert!(v.iter().any(|v| v.starts_with(&format!("core/four/src/lib.rs:1  names {name}"))), "{name}: {v:?}");
         }
+        for spelled in ["kotton:device_key", "kotton:copy_secret"] {
+            let dir = tree();
+            put(&dir, "core/four/src/lib.rs", &format!("// {spelled}:alice\n"));
+            let v = violations(&dir, &[row]);
+            assert!(v.iter().any(|v| v.contains(&format!("spells {spelled:?}"))), "{spelled}: {v:?}");
+        }
+    }
+
+    /// **The fourth entry's info strings and the two names that seal and open it are written
+    /// in their one crate alone**: each, written in an allowed crate of the device key's row
+    /// other than its own (`core/device`), in its home or in a fourth crate, fails, naming the
+    /// file, the line and the crate it is confined to.
+    #[test]
+    fn the_fourth_entrys_info_strings_and_names_are_written_in_their_crate_alone() {
+        let row = ROWS.iter().find(|r| r.key_type == "DeviceKey").copied().unwrap();
+        for (only, texts) in row.confined {
+            for text in *texts {
+                for rel in ["core/device/src/lib.rs", "core/devicekey/src/lib.rs", "core/four/src/lib.rs", "tests/tests/suite.rs"] {
+                    let dir = tree();
+                    for crate_dir in ["core/crypto", "core/identity", "core/device", "core/devicekey"] {
+                        put(&dir, &format!("{crate_dir}/Cargo.toml"), "[package]\nname = \"c\"\n");
+                    }
+                    put(&dir, &format!("{only}/src/lib.rs"), &format!("const I: &str = \"{text}\";\n"));
+                    let held = Row { home: "core/key", allowed: ROW.allowed, keepers: &[], ..row };
+                    assert!(
+                        !violations(&dir, &[held]).iter().any(|v| v.contains("writes")),
+                        "{text} in {only} is its own"
+                    );
+                    put(&dir, rel, &format!("fn f() {{ let _ = {text:?}; }}\n"));
+                    let v = violations(&dir, &[held]);
+                    let wanted = format!("{rel}:1  writes {text:?}, which only {only} may write");
+                    assert!(v.contains(&wanted), "{wanted}: {v:?}");
+                }
+            }
+        }
+    }
+
+    /// A confined text fails outside its crate, an allowed crate's included, and a confined
+    /// entry that names no crate fails.
+    #[test]
+    fn confined_text_fails_outside_its_crate_and_an_entry_naming_no_crate_fails() {
         let dir = tree();
-        put(&dir, "core/four/src/lib.rs", "// kotton:device_key:alice\n");
+        put(&dir, "core/one/src/entry.rs", "fn seal_the_entry() -> &'static str { \"kotton:the_key:entry\" }\n");
+        assert!(violations(&dir, &[ROW]).is_empty(), "its own crate writes it");
+        put(&dir, "core/two/src/lib.rs", "fn f() { one::seal_the_entry(); }\n");
+        let v = violations(&dir, &[ROW]);
+        assert_eq!(v, vec!["core/two/src/lib.rs:1  writes \"seal_the_entry\", which only core/one may write".to_string()]);
+
+        let dir = tree();
+        let row = Row { confined: &[("core/nine", &["x"])], ..ROW };
         let v = violations(&dir, &[row]);
-        assert!(v.iter().any(|v| v.contains("spells \"kotton:device_key\"")), "{v:?}");
+        assert!(v.iter().any(|v| v.starts_with("the confined entry core/nine for core/key names no crate")), "{v:?}");
     }
 
     /// The row of [`ROW`] with `core/four` as its keeper of `read_the_key`.

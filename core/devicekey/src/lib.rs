@@ -14,6 +14,15 @@
 //! read says so. [`Held`] carries the key with that answer, so a holder never has the key
 //! without knowing when it ends.
 //!
+//! A sealed copy carries the key as its fourth entry, sealed under a key made from two parts:
+//! the entry wrap, which `core/crypto` makes from the copy's unlock key and answers to the
+//! seal and nowhere else, and the copy secret, 32 random bytes per person per device that
+//! custody keeps in the device's own store under `kotton:copy_secret:<id>`, the identifier the
+//! copy carries, and hands out through a handle's three calls of its own (`read_copy_secret`,
+//! `keep_copy_secret`, `remove_copy_secret`). `core/identity` alone makes the entry's key from
+//! the two, so neither the credential with the copy, nor the device's store with its own
+//! contents, opens the entry: a copy taken elsewhere opens to the roots and not the key.
+//!
 //! ## Who may name it
 //!
 //! Three crates and no others: `core/identity`, which makes, stores, reads and removes it;
@@ -32,8 +41,9 @@
 //! reads.
 //!
 //! The check also reads every public function of the three by its type: one whose answer
-//! names this type, [`Held`], the roots a sealed copy opens to (`OperationalRoots`) or what
-//! custody's read answers (`DeviceKeyRoot`) has a name the row guards. A name it does not read
+//! names this type, [`Held`], the fourth entry a sealed copy answers still sealed
+//! (`SealedFourth`), what custody's read answers (`DeviceKeyRoot`) or the copy secret custody
+//! answers (`CopySecret`) has a name the row guards. A name it does not read
 //! that hands the key out (a field, an alias, a trait's method, an answer that holds the key in
 //! another type) joins the row in the change that adds it.
 //!

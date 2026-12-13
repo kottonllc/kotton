@@ -144,6 +144,17 @@ are kept in this process's memory and not as plaintext in the keychain:
   no `Debug`, `Display`, `Clone`, comparison or serialisation. It is asked whether it holds a
   value (`holds`, compared in time that does not depend on where they differ), or opened once,
   consumed, into text zeroed when dropped (`open_device_key_root`), by the key's one maker.
+- One secret more is held by name, and kept in the device's own store, never in memory or the
+  platform's: a sealed copy's copy secret, 32 random bytes per person per device under
+  `kotton:copy_secret:<id>`, the identifier the copy carries (`kdf_labels::copy_secret_id`).
+  The handle reads, keeps and removes it (`read_copy_secret`, `keep_copy_secret`,
+  `remove_copy_secret`), each call taking that label exactly, from the device's store the
+  handle is built over (`DeviceKeyCalls::with_the_devices_store`) and no other; a keep does
+  not replace a secret already there. For a label that reads as a copy secret's however it is
+  spelled (`kdf_labels::reads_as_a_copy_secret`), the general read answers nothing and the
+  general write and delete are refused, as for the device key. The read answers a
+  `CopySecret`, which gives nothing away and is opened once into text zeroed when dropped
+  (`open_copy_secret`).
 - Every root's text custody holds in memory is zeroed when it is dropped, and so is every copy
   custody makes of one on its way out to the platform store or to the handle: a lock, an end,
   a delete and a replaced value leave none of it in freed memory.

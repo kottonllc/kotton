@@ -263,6 +263,15 @@ pub enum UserResponse {
         /// never a value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repaired: Option<Vec<String>>,
+        /// Where the person's sealed copy seals a device key and this unlock
+        /// opened their roots and not that key, the words they are shown: this
+        /// device does not hold the secret the key's entry is sealed under, so
+        /// it does not dial for them, and a recovery or a join gives it a new
+        /// one. `None` where the device key opened, or the copy seals none. Sent
+        /// at every unlock until one of the two has been done. Words only,
+        /// never a value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_key_not_opened: Option<String>,
     },
     /// The PIN was wrong.  `attempts_remaining` counts down from `MAX_ATTEMPTS`
     /// and is always at least 1 — the failure that spends the budget answers
@@ -1788,7 +1797,7 @@ mod unlock_ok_tests {
             matches!(&none_written, UserResponse::UnlockOk { repaired: Some(v), .. } if v.is_empty()),
             "{none_written:?}"
         );
-        let plain = serde_json::to_string(&UserResponse::UnlockOk { session_token: crate::ipc::SecretText::new("t"), repaired: None }).unwrap();
+        let plain = serde_json::to_string(&UserResponse::UnlockOk { session_token: crate::ipc::SecretText::new("t"), repaired: None, device_key_not_opened: None }).unwrap();
         assert_eq!(plain, r#"{"UnlockOk":{"session_token":"t"}}"#, "a plain unlock serialises as before");
     }
 }
@@ -1889,7 +1898,7 @@ mod secret_debug_tests {
             &UserResponse::LoginSuccessful { user_id: "alice".into(), device_fingerprint: "fp".into(), session_token: t() },
             &[token],
         );
-        hides(&UserResponse::UnlockOk { session_token: t(), repaired: None }, &[token]);
+        hides(&UserResponse::UnlockOk { session_token: t(), repaired: None, device_key_not_opened: None }, &[token]);
         hides(&UserResponse::PairShowCode { token: t(), sas: 123_456, peer_label: None }, &[token]);
         let node = PairedNode {
             id: "laptop".into(),

@@ -27,6 +27,10 @@
 //! owner has none, and for every label that is not a root, the read is memory,
 //! then the platform. A custody built without the question
 //! ([`SealedCustody::new`]) reads every root as memory, then the platform.
+//! **One thing is read for such a person from outside their copy, on purpose:**
+//! the copy secret their copy's fourth entry is sealed under, from the device's
+//! store, through the handle's own read of it, at a seal and at an unlock. It is
+//! no key, opens nothing alone, and names nobody (below).
 //!
 //! **The device's entries are the device's store's.** Custody built over the
 //! device's store as well ([`SealedCustody::with_the_devices_store`]) reads,
@@ -59,6 +63,23 @@
 //! [`SealedCustody::clear_on_platform`] are refused with an error that names no
 //! label and no value, and change nothing. The platform's store beneath is a
 //! general store: the handle reads, writes and deletes the entry through it.
+//!
+//! **And one entry of the device's, which is held by name too.** A sealed copy's
+//! fourth entry, a person's device key, is sealed under a key made from the
+//! copy's credential and a *copy secret*: 32 bytes the device keeps in its own
+//! store, under a label whose first segment is `copy_secret` and whose last is an
+//! identifier the copy carries, so the label names nobody. It is the one thing
+//! read for a person with a sealed copy from outside their copy, and it is read
+//! through the same handle: [`DeviceKeyCalls::read_copy_secret`],
+//! [`DeviceKeyCalls::keep_copy_secret`] (which never replaces one) and
+//! [`DeviceKeyCalls::remove_copy_secret`], each taking that label exactly
+//! ([`kdf_labels::copy_secret_id`]), at the device's store alone, where the
+//! handle is built over one ([`DeviceKeyCalls::with_the_devices_store`]). It is
+//! never taken into memory and has no end. The general calls act on no label
+//! that reads as a copy secret's however it is spelled
+//! ([`kdf_labels::reads_as_a_copy_secret`]): the read answers `Ok(None)`, and the
+//! write, the delete, the take and the clear are refused, as for a device key's.
+//! The secret leaves custody as a [`CopySecret`], opened once.
 //!
 //! **The entry leaves custody in a type that gives nothing away.** The handle's
 //! read answers a [`DeviceKeyRoot`]: the text and the time custody stops
@@ -232,7 +253,7 @@ impl SealedCustody {
             sealed: None,
             devices: None,
         };
-        let calls = DeviceKeyCalls { custody: custody.sharing_the_entries() };
+        let calls = DeviceKeyCalls { custody: custody.sharing_the_entries(), devices: None };
         (custody, calls)
     }
 
@@ -648,9 +669,61 @@ pub struct DeviceKeyCalls {
     /// A custody over the same entries, ends and platform's store as the one
     /// answered beside this handle.
     custody: SealedCustody,
+    /// The device's store the copy secrets are kept in, where the handle is
+    /// built over one ([`Self::with_the_devices_store`]). `None`: every call for
+    /// a copy secret is an error, and none is kept anywhere else.
+    devices: Option<DeviceStore>,
 }
 
 impl DeviceKeyCalls {
+    /// This handle, built over the device's store as well: the copy secrets of
+    /// sealed copies are read, kept and removed there, and nowhere else.
+    pub fn with_the_devices_store(self, devices: DeviceStore) -> Self {
+        Self { devices: Some(devices), ..self }
+    }
+
+    /// The device's store, for a call on a copy secret's label, exactly
+    /// ([`kdf_labels::copy_secret_id`]): any other label is an error that names
+    /// no label, and so is a handle built without the device's store.
+    fn copy_secrets_store(&self, label: &str) -> SecretsResult<&DeviceStore> {
+        kdf_labels::copy_secret_id(label).ok_or_else(not_a_copy_secrets_label)?;
+        self.devices.as_ref().ok_or_else(|| {
+            SecretsError::Storage(
+                "this custody holds no device's store, and a copy secret is kept in the device's store alone".into(),
+            )
+        })
+    }
+
+    /// A sealed copy's copy secret, as the device's store keeps it under
+    /// `label`, in a type that gives nothing away ([`CopySecret`]); `None` where
+    /// the store holds none. Read from the device's store alone: never from
+    /// memory and never from the platform's store. A store that is not open is
+    /// an error, never "holds none".
+    pub fn read_copy_secret(&self, label: &str) -> SecretsResult<Option<CopySecret>> {
+        let store = self.copy_secrets_store(label)?;
+        Ok(store.get_secret(label)?.map(|text| CopySecret { text: Zeroizing::new(text) }))
+    }
+
+    /// Keep `value` as a copy secret under `label` in the device's store, where
+    /// it holds none. A copy secret is not replaced: where one is held under
+    /// `label`, the call is an error that names no value, and nothing is written.
+    pub fn keep_copy_secret(&self, label: &str, value: &str) -> SecretsResult<()> {
+        let store = self.copy_secrets_store(label)?;
+        if store.get_secret(label)?.map(Zeroizing::new).is_some() {
+            return Err(SecretsError::Storage(
+                "a copy secret is kept under this label already, and a copy secret is not replaced".into(),
+            ));
+        }
+        store.set_secret(label, value)
+    }
+
+    /// Remove the copy secret under `label` from the device's store: its one
+    /// removal, which the general delete refuses. Removing one the store does not
+    /// hold is not an error.
+    pub fn remove_copy_secret(&self, label: &str) -> SecretsResult<()> {
+        self.copy_secrets_store(label)?.delete_secret(label)
+    }
+
     /// A person's device key, from where `from` says, as a [`DeviceKeyRoot`]: the
     /// text kept under `label`, with the time custody stops holding it where
     /// memory holds it.
@@ -752,6 +825,27 @@ impl DeviceKeyRoot {
     }
 }
 
+/// A sealed copy's copy secret as custody answers it ([`DeviceKeyCalls::read_copy_secret`]):
+/// the text the device's store keeps under its label, zeroed when it is dropped.
+///
+/// It gives nothing away: its field is private, and it has no `Debug`, `Display`,
+/// `Clone`, comparison, hash or serialisation, derived or written. It is opened
+/// once ([`Self::open_copy_secret`]), by the identity code that seals and opens
+/// the fourth entry with it.
+pub struct CopySecret {
+    text: Root,
+}
+
+// Its one field is zeroed when it is dropped.
+impl zeroize::ZeroizeOnDrop for CopySecret {}
+
+impl CopySecret {
+    /// The text kept, zeroed when it is dropped: this secret consumed.
+    pub fn open_copy_secret(self) -> Zeroizing<String> {
+        self.text
+    }
+}
+
 /// Where [`DeviceKeyCalls::read_device_key_root`] reads a person's device key from
 /// when memory custody does not hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -776,7 +870,7 @@ fn held_by_name() -> SecretsError {
 /// [`SealedCustody::clear_on_platform`]: refused for a label that reads as a
 /// person's device key's ([`held_by_name`]) and for one that is not a root.
 fn root_not_held_by_name(label: &str) -> SecretsResult<&str> {
-    if kdf_labels::reads_as_a_device_key(label) {
+    if kdf_labels::reads_as_a_device_key(label) || kdf_labels::reads_as_a_copy_secret(label) {
         return Err(held_by_name());
     }
     kdf_labels::root_owner(label).ok_or_else(|| {
@@ -784,6 +878,14 @@ fn root_not_held_by_name(label: &str) -> SecretsResult<&str> {
             "{label} is not an operational root; custody takes and clears roots alone"
         ))
     })
+}
+
+/// The refusal of a copy secret's call handed a label that is not exactly a
+/// copy secret's. It names no label.
+fn not_a_copy_secrets_label() -> SecretsError {
+    SecretsError::Storage(
+        "not the label a copy secret is kept under; this call takes that label alone".into(),
+    )
 }
 
 /// The refusal of a named call handed a label that is not exactly a person's
@@ -813,7 +915,14 @@ impl SecretsStore for SealedCustody {
     ///
     /// A label on the device's list, where custody is built over the device's
     /// store, is that store's answer alone: what it holds, or why it is not open.
+    ///
+    /// `Ok(None)` for a label that reads as a sealed copy's copy secret's however
+    /// it is spelled, with no store asked: that entry is read by
+    /// [`DeviceKeyCalls::read_copy_secret`] alone.
     fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+        if kdf_labels::reads_as_a_copy_secret(key) {
+            return Ok(None);
+        }
         if let Some(devices) = self.devices_store_for(key) {
             return devices.get_secret(key);
         }
@@ -842,8 +951,13 @@ impl SecretsStore for SealedCustody {
     /// that entry is written by [`DeviceKeyCalls::keep_device_key_root`] alone.
     ///
     /// A label on the device's list, where custody is built over the device's
-    /// store, is written there alone.
+    /// store, is written there alone. A label that reads as a copy secret's
+    /// however it is spelled is refused as a device key's is, and nothing is
+    /// written: that entry is kept by [`DeviceKeyCalls::keep_copy_secret`] alone.
     fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+        if kdf_labels::reads_as_a_copy_secret(key) {
+            return Err(held_by_name());
+        }
         if let Some(devices) = self.devices_store_for(key) {
             return devices.set_secret(key, value);
         }
@@ -864,8 +978,14 @@ impl SecretsStore for SealedCustody {
     /// [`DeviceKeyCalls::remove_device_key_root`] alone.
     ///
     /// A label on the device's list, where custody is built over the device's
-    /// store, is deleted there alone.
+    /// store, is deleted there alone. A label that reads as a copy secret's
+    /// however it is spelled is refused as a device key's is, and nothing is
+    /// removed: that entry is removed by [`DeviceKeyCalls::remove_copy_secret`]
+    /// alone.
     fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+        if kdf_labels::reads_as_a_copy_secret(key) {
+            return Err(held_by_name());
+        }
         if let Some(devices) = self.devices_store_for(key) {
             return devices.delete_secret(key);
         }
@@ -2074,9 +2194,26 @@ mod tests {
     /// from it. Taken into memory, avery's are answered from there; past her
     /// window, nothing, and her end is kept for the close. A custody built
     /// without the question answers both from the platform.
+    ///
+    /// **Its one exception, named and counted:** the copy secret her copy's
+    /// fourth entry is sealed under, read from the device's store through the
+    /// handle's own read, once, and from no other store; the platform is asked
+    /// nothing for it, and the general read answers nothing for it.
     #[test]
     fn a_person_with_a_sealed_copy_is_read_from_memory_alone() {
-        let (platform, custody, _calls) = avery_sealed_and_sam_not();
+        let (platform, custody, calls) = avery_sealed_and_sam_not();
+        let dir = tempfile::tempdir().unwrap();
+        let devices = DeviceStore::for_base_dir(dir.path());
+        devices.make().unwrap();
+        let calls = calls.with_the_devices_store(devices.clone());
+        let secret = copy_secret(1);
+        calls.keep_copy_secret(&secret, &"5e".repeat(32)).unwrap();
+        let asked = platform.reads();
+        let read = calls.read_copy_secret(&secret).unwrap().expect("the one read, from the device's store");
+        assert_eq!(read.open_copy_secret().as_str(), "5e".repeat(32));
+        assert_eq!(custody.get_secret(&secret).unwrap(), None, "the general read answers nothing for it");
+        assert_eq!(platform.reads(), asked, "the platform was asked nothing for it");
+        assert_eq!(platform.writes.load(Ordering::SeqCst), 0, "nor written");
 
         let asked = platform.reads();
         for label in four_roots("avery") {
@@ -2310,5 +2447,123 @@ mod tests {
                 Some(bytes) => assert_eq!(std::fs::read(devices.path()).unwrap(), bytes, "{case}: written"),
             }
         }
+    }
+
+    /// The exact label a copy secret is kept under, for the identifier of `byte`.
+    fn copy_secret(byte: u8) -> String {
+        format!("{}:{}:{}", "kotton", "copy_secret", hex::encode([byte; 16]))
+    }
+
+    /// Every spelling of a copy secret's label that is not the label as made.
+    fn copy_secret_spellings(byte: u8) -> Vec<String> {
+        let exact = copy_secret(byte);
+        let mut spellings = vec![
+            exact.to_uppercase(),
+            exact.replacen("kotton", "Kotton", 1),
+            format!("{}:{}", "kotton", "copy_secret"),
+            format!("{}:{}:avery", "kotton", "copy_secret"),
+        ];
+        for space in [" ", "\t", "\n"] {
+            spellings.push(format!("{space}{exact}"));
+            spellings.push(format!("{exact}{space}"));
+            spellings.push(exact.replacen(':', &format!(":{space}"), 1));
+        }
+        for separator in ["/", ".", "::"] {
+            spellings.push(exact.replace(':', separator));
+        }
+        spellings
+    }
+
+    /// A custody and its handle over the device's store in `dir`, which is made,
+    /// over a counting platform's store.
+    fn over_the_devices_store(dir: &std::path::Path) -> (Arc<Counted>, DeviceStore, SealedCustody, DeviceKeyCalls) {
+        let platform = Arc::new(Counted::default());
+        let devices = DeviceStore::for_base_dir(dir);
+        devices.make().unwrap();
+        let (custody, calls) =
+            SealedCustody::told_who_is_sealed(platform.clone() as Arc<dyn SecretsStore + Send + Sync>, |_| true);
+        (platform, devices.clone(), custody.with_the_devices_store(devices.clone()), calls.with_the_devices_store(devices))
+    }
+
+    /// **The copy secret is held by name.** For the label as made and for every
+    /// other spelling of it: the general read answers nothing, and the general
+    /// write, delete, take and clear are refused, with an error that names no
+    /// label and no value, and nothing in either store changes. The handle's
+    /// three calls take the label as made and no other spelling: the keep writes
+    /// the device's store and never replaces, the read answers it from there,
+    /// and the removal takes it. A handle built without the device's store keeps
+    /// nothing anywhere.
+    #[test]
+    fn the_copy_secret_is_held_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (platform, devices, custody, calls) = over_the_devices_store(dir.path());
+        let label = copy_secret(1);
+        let value = "5e".repeat(32);
+        calls.keep_copy_secret(&label, &value).unwrap();
+        let stored = std::fs::read(devices.path()).unwrap();
+
+        for spelled in std::iter::once(label.clone()).chain(copy_secret_spellings(1)) {
+            assert_eq!(custody.get_secret(&spelled).unwrap(), None, "{spelled:?}: the general read");
+            for (call, err) in [
+                ("write", custody.set_secret(&spelled, "00").unwrap_err()),
+                ("delete", custody.delete_secret(&spelled).unwrap_err()),
+                ("take", custody.take_from_copy(&spelled, "00").unwrap_err()),
+                ("clear", custody.clear_on_platform(&spelled).unwrap_err()),
+            ] {
+                names_nothing(&err, &spelled, "avery", &value);
+                assert!(err.to_string().contains("refused"), "{call} of {spelled:?}: {err}");
+            }
+            if spelled != label {
+                assert!(calls.read_copy_secret(&spelled).is_err(), "{spelled:?}: the read takes the label as made");
+                assert!(calls.keep_copy_secret(&spelled, "00").is_err(), "{spelled:?}: the keep");
+                assert!(calls.remove_copy_secret(&spelled).is_err(), "{spelled:?}: the removal");
+            }
+        }
+        assert_eq!(std::fs::read(devices.path()).unwrap(), stored, "the device's store is as it was");
+        assert_eq!(platform.reads(), 0, "the platform's store was asked nothing");
+        assert_eq!(platform.writes.load(Ordering::SeqCst), 0);
+        assert!(!custody.is_unlocked(), "memory holds none of it");
+
+        let read = calls.read_copy_secret(&label).unwrap().expect("held");
+        assert_eq!(read.open_copy_secret().as_str(), value);
+        let err = calls.keep_copy_secret(&label, &"77".repeat(32)).unwrap_err();
+        names_nothing(&err, &label, "avery", &value);
+        assert_eq!(calls.read_copy_secret(&label).unwrap().unwrap().open_copy_secret().as_str(), value, "not replaced");
+        assert!(calls.read_copy_secret(&copy_secret(2)).unwrap().is_none(), "another's is not held");
+        calls.remove_copy_secret(&label).unwrap();
+        assert!(calls.read_copy_secret(&label).unwrap().is_none(), "removed");
+        calls.remove_copy_secret(&label).unwrap();
+        assert!(!platform.inner.get_secret(&label).unwrap().is_some(), "never on the platform");
+
+        let (_, without) = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
+        assert!(without.keep_copy_secret(&label, &value).is_err(), "a handle with no device's store keeps none");
+        assert!(without.read_copy_secret(&label).is_err());
+        assert!(without.remove_copy_secret(&label).is_err());
+        assert_eq!(platform.writes.load(Ordering::SeqCst), 0, "and the platform's store is not its stand-in");
+
+        fn not_debug_clone_or_compared<T: zeroize::ZeroizeOnDrop>() {}
+        not_debug_clone_or_compared::<CopySecret>();
+    }
+
+    /// **The copy secret stays in the device's store across a lock**, an end and
+    /// a person's every other removal: it is never in memory, so nothing that
+    /// lets a person go lets it go, and the next read answers it.
+    #[test]
+    fn the_copy_secret_stays_in_the_devices_store_across_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (platform, _devices, custody, calls) = over_the_devices_store(dir.path());
+        let label = copy_secret(3);
+        calls.keep_copy_secret(&label, &"5e".repeat(32)).unwrap();
+        let master = kdf_labels::master_secret_keychain_key("avery");
+        custody.take_from_copy(&master, &"c0".repeat(32)).unwrap();
+        assert!(custody.lock_identity("avery"));
+        custody.take_from_copy(&master, &"c0".repeat(32)).unwrap();
+        let now = now_secs();
+        assert!(custody.set_open_until("avery", now - 1));
+        assert!(custody.take_end("avery", now));
+        custody.lock();
+        let _ = custody.delete_secret(&master);
+        assert_eq!(calls.read_copy_secret(&label).unwrap().unwrap().open_copy_secret().as_str(), "5e".repeat(32));
+        assert!(platform.inner.get_secret(&label).unwrap().is_none());
     }
 }
