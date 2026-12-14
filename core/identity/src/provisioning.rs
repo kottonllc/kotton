@@ -373,9 +373,9 @@ fn open_bundle(bundle: &RecoveryBundle, seed32: &[u8; 32]) -> Result<DataRoots> 
 
 /// Store the three operational roots through the general write of the store:
 /// where custody holds a person's roots in memory they are replaced there, and
-/// otherwise they go to the platform's store. A create, a login by recovery key
-/// and a recovery write them so; an unlock and a seal never do, and take the
-/// roots a sealed copy seals into memory instead ([`take_roots_from_copy`]).
+/// otherwise they go to the platform's store. A create and a recovery write them
+/// so; a login by recovery key, an unlock and a seal never do, and the last two
+/// take the roots a sealed copy seals into memory instead ([`take_roots_from_copy`]).
 ///
 /// Not the device key, which a sealed copy may carry: that is taken into
 /// memory by `hold_device_key_from_copy`, through custody's own calls for its

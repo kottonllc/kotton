@@ -587,3 +587,42 @@ async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it
     assert_eq!(joined.get_unlock_state(USER).await.expect("the state").custody, CustodyState::Locked);
     assert_eq!(joined.unlock_with_pin(USER, PASSPHRASE).await.expect("unlock"), PinUnlock::Unlocked);
 }
+
+/// **A name claimed by a login by recovery key says nothing is kept.** On a device that holds
+/// nothing under the name, a phrase claims it, and the session the claim opens is told, in the
+/// words `status` shows, that this device keeps nothing of the identity and is not answered for
+/// it; the platform's store holds none of its three roots.
+#[tokio::test]
+async fn a_name_claimed_by_a_login_by_recovery_key_says_nothing_is_kept() {
+    use kotton_common::crypto::kdf_labels;
+    use kotton_sys::crypto::MnemonicProvider as _;
+    use kotton_wire::ipc::StandingState;
+    let mut env = TestEnv::spawn().await;
+    let phrase = kotton_crypto::Bip39MnemonicProvider.generate().expect("a phrase nobody holds here");
+    env.client
+        .login_with_recovery_key(&phrase, Some(USER.to_string()), None)
+        .await
+        .expect("the phrase claims a name this device holds nothing under");
+
+    let state = env.client.get_unlock_state(USER).await.expect("the state");
+    assert_eq!(state.custody, CustodyState::NothingKept, "the claimed name's vault");
+    assert!(
+        matches!(state.standing, None | Some(StandingState::NotStanding)),
+        "the claimed name stands here: {:?}",
+        state.standing
+    );
+    let said: Vec<(String, String)> = state.readout(USER, now_secs());
+    let vault = &said.iter().find(|(label, _)| label == "vault").expect("a vault line").1;
+    assert!(
+        vault.starts_with("nothing of this identity is kept on this device")
+            && vault.contains(&format!("`kotton id recover {USER}`")),
+        "the vault line: {vault}"
+    );
+    for label in [
+        kdf_labels::master_secret_keychain_key(USER),
+        kdf_labels::identity_signing_key(USER),
+        kdf_labels::operational_cek(USER),
+    ] {
+        assert_eq!(env.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
+    }
+}

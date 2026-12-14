@@ -15,7 +15,7 @@
 //! it, which is the test for these.
 //! The runtime is passed by reference; all writes go through its interior-mutable fields.
 
-use kotton_identity::provisioning::{delete_all_user_secrets, read_recovery_bundle, resolve_master_secret, resolve_operational_cek, store_operational_roots, write_recovery_bundle};
+use kotton_identity::provisioning::{delete_all_user_secrets, resolve_master_secret, resolve_operational_cek, store_operational_roots, write_recovery_bundle};
 use kotton_identity::ProvisioningHost;
 use crate::registry as storage;
 use kotton_peer::devices::DeviceInfo;
@@ -323,10 +323,13 @@ fn whose_log_commits_seed(base_dir: &Path, registry: &storage::UsersRegistry, se
 /// - **No name** asks every local log, and the user whose log commits the phrase
 ///   is the one logged in.
 ///
-/// A phrase that proves opens the user with the data roots from the copy sealed
-/// under it and the signing key this device already holds. It makes no root: a
-/// login that made new data roots would write them over the ones the user's data
-/// is keyed from.
+/// **A login by recovery key keeps no key.** A phrase that proves opens a session
+/// for a person resident here whose roots are open, and does nothing else: it
+/// opens no copy sealed under the phrase and writes no root, so no key of the
+/// person's is kept that no passphrase seals. Where their roots are not open here,
+/// or they are not resident, it refuses in one sentence, with nothing opened or
+/// written, naming what opens or restores their keys under a passphrase
+/// ([`keeps_no_key`]). A claim keeps no key either.
 ///
 /// Returns `(user_id, device_fingerprint, runtime)` on success.
 ///
@@ -375,91 +378,51 @@ pub async fn login_with_recovery_key(
         return claim_locked(rt, &system_dir, &mut registry, user_id, device_name);
     }
 
-    if let Some(existing) = resident {
-        // Resident is not the same as unlocked. A user loaded at daemon start has a
-        // `UserStore` and may hold no roots, which is the state a locked account
-        // boots into; so the roots are put back from the copy the phrase opens when
-        // they are not held, and the device, already registered, is not registered
-        // again. "Not held" is the store answering that it holds none: a store
-        // that could not answer refuses here, since the restore writes all three
-        // roots and would write them over the ones it could not read.
-        if resolve_master_secret(rt.secrets(), user_id)
-            .with_context(|| format!("'{user_id}'s roots could not be read on this device, so nothing was restored over them"))?
-            .is_none()
-        {
-            let data = read_recovery_bundle(rt.base_dir(), user_id, &seed32)?.ok_or_else(|| {
-                anyhow!(
-                    "'{user_id}' is locked on this device and has no recovery bundle, so \
-                     this phrase cannot reopen it. Unlock with the device credential \
-                     instead."
-                )
-            })?;
-            // The data roots open under the phrase; the signing key is only ever
-            // this device's own. Without one, the device must rotate.
-            let identity_key = stored_identity_key(rt, user_id)?.ok_or_else(|| {
-                anyhow!(
-                    "'{user_id}' is locked on this device and its signing key is gone. The \
-                     phrase opens the data but never re-installs a key silently — run \
-                     `kotton id recover`, which rotates the identity onto this device."
-                )
-            })?;
-            store_operational_roots(
-                rt.secrets(),
-                user_id,
-                &OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek },
-            );
-        }
-        // A re-authentication, after a session lock or expiry. The daemon handler
-        // issues a fresh session token.
-        return Ok((user_id.clone(), rt.device_fingerprint().to_string(), existing));
+    // Resident is not the same as open. A person loaded at daemon start has a
+    // `UserStore` and may hold no roots, which is the state a locked account boots
+    // into. Where their roots are open, the login is a re-authentication, after a
+    // session lock or expiry, and the daemon handler issues a fresh session token;
+    // the device, already registered, is not registered again. Where they are not,
+    // or the person is not resident, the login refuses: a login by recovery key
+    // keeps no key. "Not open" is the store answering that it holds no master
+    // secret; a store that could not answer is its own error.
+    let open = resolve_master_secret(rt.secrets(), user_id)
+        .with_context(|| format!("'{user_id}'s roots could not be read on this device, so nothing was opened"))?
+        .is_some();
+    match resident {
+        Some(existing) if open => Ok((user_id.clone(), rt.device_fingerprint().to_string(), existing)),
+        _ => Err(keeps_no_key(rt, user_id)),
     }
+}
 
-    let did = registry
-        .users
-        .iter()
-        .find(|u| &u.user_id == user_id)
-        .map(|u| u.did.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "'{user_id}'s key log on this device commits this phrase, but the device holds \
-                 no record of '{user_id}'; `kotton id recover` brings the identity onto it"
-            )
-        })?;
-
-    // The two data roots come from the copy sealed under this phrase, and the
-    // signing key is the one this device holds: a phrase opens the copy, it derives
-    // nothing, and it never re-installs a signing key (`recover` rotates onto a new
-    // one, visibly).
-    let data = read_recovery_bundle(rt.base_dir(), user_id, &seed32)?.ok_or_else(|| {
-        anyhow!(
-            "this phrase is an authority for '{user_id}', but no copy of its data sealed \
-             under the phrase is on this device, and a phrase login makes no data root"
-        )
-    })?;
-    let identity_key = stored_identity_key(rt, user_id)?.ok_or_else(|| {
-        anyhow!(
-            "the phrase opens '{user_id}'s data on this device, but the signing key is gone \
-             and a phrase never re-installs one silently. Run `kotton id recover`, which \
-             rotates the identity onto this device and installs the data roots."
-        )
-    })?;
-    let roots = OperationalRoots { master_secret: data.master_secret, identity_key, cek: data.cek };
-
-    let user_runtime = load_user_store(
-        rt.shelves(),
-        user_id,
-        &did,
-        user_dir_for(rt, user_id),
-        UserKeys::new(Some(roots.cek)),
+/// The refusal of a login by recovery key for a person whose phrase proves and
+/// whose roots are not open here, or who is not resident: one sentence, with
+/// nothing opened or written, naming what opens or restores their keys under a
+/// passphrase. It reads, and writes nothing:
+///
+/// - where a sealed copy of theirs stands, `kotton id unlock`, which opens it
+///   under the passphrase it is sealed under;
+/// - where their three roots read with no copy sealing them, as an install made
+///   before a passphrase was asked at create keeps them, `kotton id set-passphrase`,
+///   which seals what the device holds;
+/// - otherwise `kotton id recover`, which restores them under a passphrase.
+fn keeps_no_key(rt: &dyn ProvisioningHost, user_id: &str) -> anyhow::Error {
+    let unsealed = || {
+        resolve_master_secret(rt.secrets(), user_id).ok().flatten().is_some()
+            && resolve_operational_cek(rt.secrets(), user_id).ok().flatten().is_some()
+            && stored_identity_key(rt, user_id).ok().flatten().is_some()
+    };
+    let remedy = if kotton_identity::provisioning::pin_is_set(&user_dir_for(rt, user_id)) {
+        format!("`kotton id unlock {user_id}` opens them under the passphrase they are sealed under")
+    } else if unsealed() {
+        format!("`kotton id set-passphrase {user_id}` seals the ones it holds under a passphrase")
+    } else {
+        format!("`kotton id recover {user_id}` restores them under a passphrase")
+    };
+    anyhow!(
+        "'{user_id}'s keys are not open on this device and a login by recovery key keeps none, \
+         so nothing was opened or written; {remedy}"
     )
-    .await
-    .with_context(|| format!("Failed to load user runtime for '{}'", user_id))?;
-
-    let device_fingerprint = register_this_device(rt, user_id, device_name)?;
-    user_runtime.save_config()?;
-    store_operational_roots(rt.secrets(), user_id, &roots);
-
-    Ok((user_id.clone(), device_fingerprint, Arc::new(user_runtime)))
 }
 
 /// Claim `user_id` **locked** on a device that holds nothing under that name: a
@@ -501,12 +464,13 @@ fn claim_locked(
     Ok((user_id.to_string(), device_fingerprint, Arc::new(user_runtime)))
 }
 
-/// The identity signing key this device already holds for `user_id`, if any.
-/// The only place a signing key ever comes from on a phrase login.
+/// The identity signing key this device already holds for `user_id`, if any,
+/// through the general read. A login by recovery key asks it only whether this
+/// device holds something under a name, and which command a refusal names; it
+/// takes no key from it.
 ///
 /// `Ok(None)` only when the store answered that it holds none; a store that
-/// could not be read is its error, so a phrase login says what went wrong
-/// instead of "the signing key is gone".
+/// could not be read is its error.
 fn stored_identity_key(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<[u8; 32]>> {
     let label = kdf_labels::identity_signing_key(user_id);
     Ok(rt
@@ -690,8 +654,8 @@ pub(crate) async fn load_users_on_startup(
             }
         };
         // A person whose content key reads here and whose device key does not holds no device
-        // key on this device: an identity made before device keys, or one a login with a
-        // recovery key brought here. Said once, at load.
+        // key on this device: an identity made before device keys, or one an earlier build's
+        // login with a recovery key brought here. Said once, at load.
         if keys.cek.is_some() && writer.is_none() {
             tracing::warn!(
                 user_id = %user_record.user_id,
@@ -2486,6 +2450,149 @@ mod tests {
             assert!(login.is_err(), "{how}: the login opened a store");
             assert_eq!(*platform.written.lock().unwrap(), Vec::<String>::new(), "{how}: a root label was written");
         }
+    }
+
+    /// A platform store that records every root label written to it.
+    #[derive(Default)]
+    struct RecordsRoots {
+        inner: kotton_secret::MemorySecrets,
+        written: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl kotton_sys::secret::SecretsStore for RecordsRoots {
+        fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
+            self.inner.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
+            if kdf_labels::is_operational_root(key) {
+                self.written.lock().unwrap().push(key.to_string());
+            }
+            self.inner.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<()> {
+            self.inner.delete_secret(key)
+        }
+    }
+
+    /// A runtime over a [`RecordsRoots`] store, with alice created on it and given a
+    /// recovery phrase, then locked, her three roots out of memory custody and
+    /// nothing yet recorded: the runtime, the store, her resident store, her phrase
+    /// and her three roots by label.
+    async fn alice_locked_on_a_recording_store(
+        temp: &TempDir,
+    ) -> (DeviceRuntime, Arc<RecordsRoots>, Arc<UserStore>, String, Vec<(String, String)>) {
+        let platform = Arc::new(RecordsRoots::default());
+        let rt = DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            platform.clone(),
+        )
+        .await
+        .unwrap();
+        let (_, resident) = create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.expect("alice's phrase");
+        let roots = held_roots(&rt, "alice");
+        assert!(rt.custody().lock_identity("alice"));
+        platform.written.lock().unwrap().clear();
+        (rt, platform, resident, phrase, roots)
+    }
+
+    /// Asserts that the login `refused` writes nothing under a root label, leaves
+    /// nothing of alice's in memory custody, changes nothing `before` read, and names
+    /// `remedy` in its one sentence.
+    fn refused_keeping_nothing(
+        how: &str,
+        rt: &DeviceRuntime,
+        platform: &RecordsRoots,
+        before: &[(&'static str, Option<Vec<u8>>)],
+        refused: Result<(String, String, Arc<UserStore>)>,
+        remedy: &str,
+    ) {
+        let err = match refused {
+            Ok(_) => panic!("{how}: the login opened a session"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(*platform.written.lock().unwrap(), Vec::<String>::new(), "{how}: a root label was written");
+        assert!(!rt.custody().is_unlocked_for("alice"), "{how}: memory custody holds a root of alice's");
+        assert_nothing_written(before, &what_a_phrase_login_could_write(rt, "alice"));
+        assert!(err.contains("a login by recovery key keeps none"), "{how}: the refusal says why: {err}");
+        assert!(err.contains(remedy), "{how}: the refusal names {remedy}: {err}");
+        assert!(!err.contains(". "), "{how}: the refusal is one sentence: {err}");
+    }
+
+    /// **A login by recovery key keeps no key for a resident person whose roots are
+    /// not open.** Alice is resident, her phrase proves, and her master secret is not
+    /// held: with a sealed copy standing, and, in a run of its own, with no copy and
+    /// her identity key and content key in the platform's store as a keychain keeps
+    /// them. Each login refuses, writes no root label, takes nothing into custody and
+    /// changes nothing else a login could write; the first names the unlock, the
+    /// second the recovery.
+    #[tokio::test]
+    async fn a_login_by_recovery_key_for_a_resident_person_whose_roots_are_not_open_keeps_no_key() {
+        let temp = TempDir::new().unwrap();
+        let (rt, platform, resident, phrase, _) = alice_locked_on_a_recording_store(&temp).await;
+        let before = what_a_phrase_login_could_write(&rt, "alice");
+        let refused = login_with_recovery_key(&rt, &phrase, Some("alice"), None, Some(resident)).await;
+        refused_keeping_nothing("a copy stands", &rt, &platform, &before, refused, "`kotton id unlock alice`");
+
+        let temp = TempDir::new().unwrap();
+        let (rt, platform, resident, phrase, roots) = alice_locked_on_a_recording_store(&temp).await;
+        assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
+        for (label, value) in &roots {
+            if *label != kdf_labels::master_secret_keychain_key("alice") {
+                platform.inner.set_secret(label, value).unwrap();
+            }
+        }
+        let before = what_a_phrase_login_could_write(&rt, "alice");
+        assert!(before[0].1.is_none() && before[2].1.is_some(), "no master secret reads and the identity key does");
+        assert!(before[5].1.is_some(), "a copy sealed under her phrase is on the device");
+        let refused = login_with_recovery_key(&rt, &phrase, None, None, Some(resident)).await;
+        refused_keeping_nothing("no copy", &rt, &platform, &before, refused, "`kotton id recover alice`");
+    }
+
+    /// **A login by recovery key keeps no key for a person who is not resident.**
+    /// Alice is registered here and not resident, her phrase proves, she has no
+    /// sealed copy and her three roots rest in the platform's store, as an install
+    /// made before a passphrase was asked at create keeps them. The login refuses,
+    /// writes no root label, takes nothing into custody, makes no store and changes
+    /// nothing else a login could write, and names `id set-passphrase`.
+    #[tokio::test]
+    async fn a_login_by_recovery_key_for_a_person_not_resident_keeps_no_key() {
+        let temp = TempDir::new().unwrap();
+        let (rt, platform, resident, phrase, roots) = alice_locked_on_a_recording_store(&temp).await;
+        drop(resident);
+        assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
+        for (label, value) in &roots {
+            platform.inner.set_secret(label, value).unwrap();
+        }
+        let before = what_a_phrase_login_could_write(&rt, "alice");
+        assert!(before.iter().take(3).all(|(_, v)| v.is_some()), "her three roots read from the platform's store");
+        let refused = login_with_recovery_key(&rt, &phrase, Some("alice"), None, None).await;
+        refused_keeping_nothing("not resident", &rt, &platform, &before, refused, "`kotton id set-passphrase alice`");
+    }
+
+    /// **A login by recovery key claims a name this device holds nothing under and
+    /// keeps no key.** The claim is a session for a name with no DID; it writes no
+    /// root label, takes nothing into custody, and the device keeps nothing of the
+    /// identity.
+    #[tokio::test]
+    async fn a_login_by_recovery_key_that_claims_a_name_keeps_no_key() {
+        let temp = TempDir::new().unwrap();
+        let platform = Arc::new(RecordsRoots::default());
+        let rt = DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            platform.clone(),
+        )
+        .await
+        .unwrap();
+        let phrase = Bip39MnemonicProvider.generate().unwrap();
+        let (uid, _, store) =
+            login_with_recovery_key(&rt, &phrase, Some("carol"), None, None).await.expect("the name is claimed");
+        assert_eq!((uid.as_str(), store.did()), ("carol", ""), "a claim names nobody's identity");
+        assert_eq!(*platform.written.lock().unwrap(), Vec::<String>::new(), "a root label was written");
+        assert!(!rt.custody().is_unlocked_for("carol"), "memory custody holds a root of carol's");
+        assert!(kotton_identity::provisioning::nothing_kept(&rt, "carol"), "the device keeps something of carol's");
     }
 
     /// The identity key memory custody holds for `user`, as the key a rotation retires.

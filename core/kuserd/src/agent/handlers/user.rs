@@ -346,9 +346,10 @@ fn recovery_copy_taken(answer: UserResponse) -> Result<(), String> {
 }
 
 /// `LoginWithRecoveryKey`: one held section. The person's lock is taken before
-/// the call into `core/device`, which writes the roots and the identity label,
-/// and held until the store is installed and the record written, so a login and
-/// a close, an unlock or a removal of the same person run one at a time. Where
+/// the call into `core/device`, which keeps no key and refuses where the person's
+/// roots are not open here, and held until the store is installed and the record
+/// written, so a login and a close, an unlock or a removal of the same person run
+/// one at a time. Where
 /// the request names nobody, `core/device` is first asked whose log on this
 /// device commits the phrase, by a call that reads and writes nothing else
 /// (`commands::whose_log_commits`); the lock of that name is taken and the login
