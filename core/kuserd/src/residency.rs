@@ -557,9 +557,10 @@ impl kotton_device::users::residency::Residency for Installs {
 }
 
 /// **The host a recovery is handed.** A recovery's door holds the person's lock
-/// across its whole call into `core/device`, so its install is made under that
-/// lock, lent here, and only for the person whose lock it is: an install for any
-/// other name is refused. Taking the lock again would wait on the door itself.
+/// across the recovery's local section in `core/device` (`recover::install`), so its
+/// install is made under that lock, lent here, and only for the person whose lock it
+/// is: an install for any other name is refused. Taking the lock again would wait on
+/// the door itself.
 pub struct LentLock<'a> {
     users: &'a UserRegistry,
     held: &'a PersonHeld,

@@ -727,6 +727,60 @@ pub(crate) async fn delete_paired_node(
     Ok(true)
 }
 
+/// What [`delete_unused_paired_node`] did with the row it was asked to take back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnusedRow {
+    /// There was no such row.
+    Absent,
+    /// The row was used since it was added, and is left: its posture is set, or a drive of
+    /// the person's is recorded under its key.
+    Kept,
+    /// The row was as added, and is deleted: the key it carried, as stored.
+    Deleted(Vec<u8>),
+}
+
+/// Delete `user_id`'s row for the node `device_did` where nothing has used it since it was
+/// added: its posture unset and no drive of theirs recorded under its key. One immediate
+/// transaction, as [`super::drives::record`] takes, so a drive recorded through the row
+/// comes wholly before the delete, which then leaves it, or wholly after, which then finds
+/// no row and records nothing.
+pub(crate) async fn delete_unused_paired_node(
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    device_did: &str,
+) -> io::Result<UnusedRow> {
+    let mut tx = kotton_record::immediate::Immediate::begin(db).await?;
+    let key: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT public_key FROM paired_nodes WHERE user_id = ? AND device_did = ?")
+            .bind(user_id)
+            .bind(device_did)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(db_err)?;
+    let Some(key) = key else {
+        tx.end("ROLLBACK").await?;
+        return Ok(UnusedRow::Absent);
+    };
+    let deleted = sqlx::query(
+        "DELETE FROM paired_nodes WHERE user_id = ? AND device_did = ? AND posture IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM drives WHERE drives.user_id = ? AND drives.vault_key = ?)",
+    )
+    .bind(user_id)
+    .bind(device_did)
+    .bind(user_id)
+    .bind(key.as_slice())
+    .execute(tx.conn())
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    if deleted == 0 {
+        tx.end("ROLLBACK").await?;
+        return Ok(UnusedRow::Kept);
+    }
+    tx.commit().await?;
+    Ok(UnusedRow::Deleted(key))
+}
+
 /// Every person here who pairs `public_key`, by name, in name order. Rows are
 /// each person's (`migrations/0027_paired_nodes_per_person.sql`), so two
 /// people here may pair one key (two tenants of one vault on a shared device,

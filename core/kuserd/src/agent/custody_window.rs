@@ -26,7 +26,11 @@
 //! rotates, adds a recovery phrase for, creates, logs them in by recovery key,
 //! installs a join's store for, has them stand or removes them takes that
 //! person's lock and holds it across what it restores, adopts, appends,
-//! installs and arms. A person's resident store is installed and removed only
+//! installs and arms. A recovery's dials are outside its lock: it takes the
+//! lock after its fetch, holds it across its local section, its arm, its
+//! stand and the device's record of the person, and lets it go before its
+//! admissions, which write nothing here, so no door of the person waits on a
+//! node a recovery dials and nothing naming them is written once it is let go. A person's resident store is installed and removed only
 //! by a holder of their lock (`UserRegistry::insert`, `UserRegistry::remove`),
 //! but at the daemon's start, before any door is served. So a close and an
 //! unlock of one person run one at a time, in the order they took the lock, and
@@ -225,10 +229,17 @@ impl Refused {
 
     /// What [`Self::answer`] says.
     pub fn message(self, user_id: &str) -> String {
+        format!("nothing was changed: {}", self.why(user_id))
+    }
+
+    /// Why the lock was not given, without what the request changed: for a door
+    /// that changed something before it asked for the lock (a recovery's fetch),
+    /// and says so first.
+    pub fn why(self, user_id: &str) -> String {
         match self {
-            Self::NotHere => format!("nothing was changed: this device does not hold '{user_id}'"),
-            Self::ListUnread => "nothing was changed: the device's list of people could not be read".to_string(),
-            Self::ShuttingDown => "nothing was changed: the daemon is shutting down".to_string(),
+            Self::NotHere => format!("this device does not hold '{user_id}'"),
+            Self::ListUnread => "the device's list of people could not be read".to_string(),
+            Self::ShuttingDown => "the daemon is shutting down".to_string(),
         }
     }
 }
@@ -2350,42 +2361,266 @@ mod tests {
             closed_cold(&ctx);
         }
 
-        /// **A recovery's install is under the lock.** Alice's `Recover` is held
-        /// after its install. A lock on request for alice does not return while
-        /// it is held. Released, both return, and custody and her store agree.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_recoverys_install_is_under_the_lock() {
-            let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
-            let ctx = daemon.agent_context();
+        /// A `Recover` for alice with her phrase, onto the vault at a line whose
+        /// address nothing listens at: the line adds a node, which never admits.
+        fn recover_request(phrase: &str) -> UserRequest {
             let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
             let vault_line = kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, "127.0.0.1:9", key)
                 .unwrap()
                 .to_text();
+            UserRequest::Recover {
+                user_id: "alice".into(),
+                recovery_key: SecretText::new(phrase.to_owned()),
+                passphrase: SecretText::new(NEW_PASSPHRASE),
+                vault_line,
+            }
+        }
 
+        /// An unlock of alice under the passphrase her recovery chose.
+        fn unlock_under_the_new_passphrase() -> UserRequest {
+            UserRequest::UnlockWithPin { user_id: "alice".into(), pin: SecretText::new(NEW_PASSPHRASE), repair: false }
+        }
+
+        /// Alice's key log taken off the device, as a device that holds her name and
+        /// no key history of hers has it: her recovery fetches it.
+        fn without_her_key_log(ctx: &AgentContext) {
+            std::fs::remove_file(ctx.runtime.base_dir().join("users").join("alice").join("identity").join("kel.json"))
+                .expect("the premise: the device held her key log");
+        }
+
+        /// `hold` on a recovery's dial is reached by `task`, which has not returned.
+        async fn dial_reached<T: std::fmt::Debug>(hold: &kotton_device::users::recover::dial_holds::Hold, task: &mut JoinHandle<T>) {
+            tokio::select! {
+                () = hold.reached() => {}
+                returned = &mut *task => panic!("the call returned before it reached its dial: {returned:?}"),
+            }
+        }
+
+        /// **A recovery's dials leave its person's lock free.** (a) Alice's device
+        /// holds no key log of hers, and her recovery is held at its first dial, a
+        /// fetch: a lock on request for her returns without waiting on her lock, and
+        /// so does her unlock state. (b) Alice holds her key log and is open, the line
+        /// adds a vault, and her recovery is held at its first admission: both return
+        /// without waiting, and the recovery has not returned.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recoverys_dials_leave_its_persons_lock_free() {
+            use kotton_device::users::recover::dial_holds::Dial;
+            for (case, dial) in [("(a)", Dial::Fetch), ("(b)", Dial::Admission)] {
+                let temp = tempfile::tempdir().unwrap();
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let ctx = daemon.agent_context();
+                let alices = conn();
+                unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+                if dial == Dial::Fetch {
+                    without_her_key_log(&ctx);
+                }
+                let held = ctx.runtime.recovery_dials.hold(dial, "alice");
+                let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+                dial_reached(&held, &mut recover).await;
+
+                let what = format!("{case}: the lock on request");
+                assert!(returns_without_waiting(&ctx, "alice", &what, || spawn_lock(&ctx, "alice")).await, "{case}: the lock closed nothing");
+                let what = format!("{case}: the unlock state");
+                let state = returns_without_waiting(&ctx, "alice", &what, || spawn_send(&ctx, &conn(), state_request())).await;
+                assert_eq!(custody_answered(state), kotton_wire::ipc::CustodyState::Locked, "{case}");
+                assert!(!recover.is_finished(), "{case}: the recovery returned while its dial was held");
+
+                held.release();
+                let answered = recover.await.unwrap();
+                match dial {
+                    Dial::Fetch => assert!(matches!(answered, UserResponse::Error { .. }), "(a): no node served her key log: {answered:?}"),
+                    Dial::Admission => assert!(matches!(answered, UserResponse::Recovered { .. }), "(b): she is recovered: {answered:?}"),
+                }
+            }
+        }
+
+        /// **A recovery's local section is under the lock.** Alice's `Recover` is
+        /// held after its install. A lock on request for alice and her unlock state
+        /// do not return while it is held; released, each returns, and custody and
+        /// her store agree. Held again where her stand seeds, under the same lock,
+        /// neither returns until it is released.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recoverys_local_section_is_under_the_lock() {
+            for point in [holds::RECOVER_INSTALLED, holds::STAND_SEEDING] {
+                let temp = tempfile::tempdir().unwrap();
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let ctx = daemon.agent_context();
+                let alices = conn();
+                unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+
+                let installed = ctx.gates.holds.hold(point, "alice");
+                let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+                reached(&installed, &mut recover).await;
+                assert!(keyed(&ctx, "alice"), "{point}: precondition: the recovery installed her keyed store");
+                let what = format!("{point}: the lock on request");
+                let lock = waits_and_has_not_returned(&ctx, "alice", &what, || spawn_lock(&ctx, "alice")).await;
+                let what = format!("{point}: the unlock state");
+                let state = waits_and_has_not_returned(&ctx, "alice", &what, || spawn_send(&ctx, &conn(), state_request())).await;
+
+                installed.release();
+                let recovered = recover.await.unwrap();
+                assert!(matches!(recovered, UserResponse::Recovered { .. }), "{point}: she is recovered: {recovered:?}");
+                assert!(lock.await.unwrap(), "{point}: the lock closes what the recovery opened");
+                let _ = custody_answered(state.await.unwrap());
+                closed(&ctx, "alice");
+            }
+        }
+
+        /// **When a recovery returns, the sealed copy, the key log and custody name
+        /// one identity key, whichever of a close or an unlock ran while it dialled.**
+        /// Alice's recovery is held at its first admission. In the first run a lock
+        /// on request closes her and the recovery is released: it answers
+        /// `Recovered`, its admission refused before any address was dialled; the
+        /// sealed copy opens under the new passphrase to a key the key log installs;
+        /// custody holds nothing of hers, her resident store has no key and she
+        /// stands on nothing. In the second the lock is followed by an unlock under
+        /// the new passphrase before the release: the three name one identity key,
+        /// and she stands under the device key whose public half the recovery
+        /// answered. In the third her device holds no key log and the recovery is
+        /// held at a fetch that then finds no node: a lock on request and an unlock
+        /// each return, the recovery is refused, and her key log, sealed copy and
+        /// custody are as they were.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recovery_names_one_identity_key_whichever_ran_while_it_dialled() {
+            use kotton_device::users::recover::dial_holds::Dial;
+            let label = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
+            for unlocked_after in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let ctx = daemon.agent_context();
+                let alices = conn();
+                unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+                let held = ctx.runtime.recovery_dials.hold(Dial::Admission, "alice");
+                let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+                dial_reached(&held, &mut recover).await;
+
+                assert!(returns_without_waiting(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await);
+                if unlocked_after {
+                    let unlock = returns_without_waiting(&ctx, "alice", "the unlock", || {
+                        spawn_send(&ctx, &conn(), unlock_under_the_new_passphrase())
+                    });
+                    unlocked_ok(&unlock.await);
+                }
+                held.release();
+                let new_key_hex = match recover.await.unwrap() {
+                    UserResponse::Recovered { new_key_hex, .. } => new_key_hex,
+                    other => panic!("she is recovered: {other:?}"),
+                };
+                let admissions: Vec<_> =
+                    ctx.runtime.recovery_dials.came("alice").into_iter().filter(|(dial, _)| *dial == Dial::Admission).collect();
+                assert_eq!(admissions.len(), 1, "{admissions:?}");
+
+                if unlocked_after {
+                    one_identity_key(&ctx, NEW_PASSPHRASE);
+                    let standing = ctx.runtime.person_standing("alice").expect("she stands after the unlock");
+                    assert_eq!(hex::encode(standing.public), new_key_hex, "she stands under another key than the recovery answered");
+                } else {
+                    let refused = admissions[0].1.clone().expect("the admission ended").expect_err("a node admitted her");
+                    assert!(refused.contains("nothing is dialled"), "the admission dialled with her unlock ended: {refused}");
+                    let sealed = kotton_identity::provisioning::open_vault_under(ctx.runtime.as_ref(), "alice", NEW_PASSPHRASE)
+                        .expect("the sealed copy opens under the new passphrase");
+                    assert!(
+                        kotton_identity::provisioning::key_log_installs(ctx.runtime.base_dir(), "alice", &sealed.identity_key).unwrap(),
+                        "the sealed copy holds the key the key log installs"
+                    );
+                    assert_eq!(hex::encode(ed25519_dalek::SigningKey::from_bytes(&sealed.identity_key).verifying_key().to_bytes()), new_key_hex);
+                    assert_eq!(ctx.runtime.custody().held(&label), None, "custody holds her key after the close");
+                    closed(&ctx, "alice");
+                    assert!(ctx.runtime.person_standing("alice").is_none(), "she stands after the close");
+                }
+            }
+
+            // The third run: a fetch that finds no node.
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+            without_her_key_log(&ctx);
+            let sealed = ctx.runtime.base_dir().join("users").join("alice").join(kotton_identity::provisioning::VAULT_FILE);
+            let (copy_before, held_before) = (std::fs::read(&sealed).unwrap(), ctx.runtime.custody().held(&label).map(|(root, _)| root));
+            assert!(held_before.is_some(), "the premise: custody holds her key");
+            let held = ctx.runtime.recovery_dials.hold(Dial::Fetch, "alice");
+            let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+            dial_reached(&held, &mut recover).await;
+            assert!(returns_without_waiting(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await);
+            unlocked_ok(&returns_without_waiting(&ctx, "alice", "the unlock", || spawn_unlock(&ctx, "alice")).await);
+            held.release();
+            let refused = recover.await.unwrap();
+            assert!(matches!(refused, UserResponse::Error { .. }), "a fetch that found no node recovered: {refused:?}");
+            assert!(kotton_identity::kel_store::load_chain(ctx.runtime.base_dir(), "alice").unwrap().is_empty(), "a key log was written");
+            assert_eq!(std::fs::read(&sealed).unwrap(), copy_before, "the sealed copy changed");
+            assert_eq!(ctx.runtime.custody().held(&label).map(|(root, _)| root), held_before, "custody holds another key");
+        }
 
-            let installed = ctx.gates.holds.hold(holds::RECOVER_INSTALLED, "alice");
-            let mut recover = spawn_send(
-                &ctx,
-                &alices,
-                UserRequest::Recover {
-                    user_id: "alice".into(),
-                    recovery_key: SecretText::new(phrase),
-                    passphrase: SecretText::new(NEW_PASSPHRASE),
-                    vault_line,
-                },
+        /// **A recovery its person's lock is refused takes back the node its fetch
+        /// added.** Alice is open and holds her key log, so her recovery's fetch
+        /// dials nobody and adds the line's vault; the device's list of people
+        /// cannot be read when the door asks for her lock. The recovery is refused
+        /// saying nothing was changed, and no node is left paired for her.
+        #[tokio::test]
+        async fn a_recovery_refused_its_persons_lock_takes_back_the_node_its_fetch_added() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let alices = conn();
+            unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+            let unloadable = Unloadable::make(&ctx);
+
+            let refused = send(&ctx, &alices, recover_request(&phrase)).await;
+            unloadable.put_back();
+            let said = Refused::ListUnread.message("alice");
+            assert!(
+                matches!(&refused, UserResponse::Error { message } if *message == said),
+                "the recovery was not refused its lock: {refused:?}"
             );
-            reached(&installed, &mut recover).await;
-            assert!(keyed(&ctx, "alice"), "precondition: the recovery installed her keyed store");
-            let lock = waits_and_has_not_returned(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await;
+            let rows = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap();
+            assert!(rows.is_empty(), "the node the fetch added is left: {rows:?}");
+        }
 
-            installed.release();
-            let recovered = recover.await.unwrap();
-            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
-            assert!(lock.await.unwrap(), "the lock closes what the recovery opened");
-            closed(&ctx, "alice");
+        /// **A recovery writes nothing naming its person once its lock is let go.**
+        /// Alice's recovery is held at its first admission, after the line's vault
+        /// is recorded as her drive. A removal of alice returns while it is held.
+        /// Released, the recovery answers, and the device's record of people holds
+        /// no entry for her, and her paired-node and drive rows are as the removal
+        /// left them: nothing of hers was written after it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recovery_writes_nothing_naming_its_person_once_its_lock_is_let_go() {
+            use kotton_device::users::recover::dial_holds::Dial;
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let alices = conn();
+            unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+            let removers = conn();
+            unlocked_ok(&send(&ctx, &removers, unlock_request("alice")).await);
+            let rows = || async {
+                let nodes = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap();
+                let drives = kotton_peer::daemon::drives::list(&ctx.db, "alice").await.unwrap();
+                format!("{nodes:?} {:?}", drives.iter().map(|d| (d.vault_key, d.node.device_did.to_string())).collect::<Vec<_>>())
+            };
+            let held = ctx.runtime.recovery_dials.hold(Dial::Admission, "alice");
+            let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+            dial_reached(&held, &mut recover).await;
+            assert!(
+                crate::device_users::load(ctx.runtime.base_dir()).unwrap().contains_key("alice"),
+                "the premise: the recovery recorded her under its lock"
+            );
+
+            let removed = returns_without_waiting(&ctx, "alice", "the removal", || {
+                spawn_send(&ctx, &removers, UserRequest::LogoutUser { user_id: "alice".into() })
+            })
+            .await;
+            assert!(matches!(removed, UserResponse::UserLoggedOut), "she is removed: {removed:?}");
+            let left = rows().await;
+
+            held.release();
+            let _ = recover.await.unwrap();
+            assert!(
+                !crate::device_users::load(ctx.runtime.base_dir()).unwrap().contains_key("alice"),
+                "the recovery recorded her after her removal"
+            );
+            assert_eq!(rows().await, left, "the recovery wrote a row of hers after her removal");
         }
 
         /// A platform store that holds the first delete of one label until it

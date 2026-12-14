@@ -173,6 +173,11 @@ pub struct DeviceRuntime {
     #[cfg(feature = "test-support")]
     pub test_hooks: test_hooks::TestHooks,
 
+    /// Where a case holds a recovery at its dials (compiled for cases alone;
+    /// [`crate::users::recover::dial_holds`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub recovery_dials: crate::users::recover::dial_holds::DialHolds,
+
     /// The same object as [`Self::secrets`], typed, so the credential-gated
     /// operations can reach custody's own calls: `take_from_copy`,
     /// `clear_on_platform` and `lock`. It has no call for a person's device key.
@@ -411,6 +416,8 @@ impl DeviceRuntime {
             what_key_is,
             #[cfg(feature = "test-support")]
             test_hooks: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            recovery_dials: Default::default(),
             custody,
             device_keys,
             device_key_at_unlock: Default::default(),
@@ -507,9 +514,11 @@ impl DeviceRuntime {
     }
 
     /// A dialer that proves `key` for `user_id` alone, for a step that holds a person's key
-    /// before custody does (a recovery): a dial for another person is refused, and where a
-    /// relay carries a dial it presents what a dial for `user_id` presents. It holds the key
-    /// for as long as it is held, so the step that builds it drops it before it returns.
+    /// before custody does (a recovery's fetch, before anything is written): a dial for another
+    /// person is refused, and where a relay carries a dial it presents what a dial for
+    /// `user_id` presents. It holds the key for as long as it is held, so the step that builds
+    /// it drops it before it returns. A recovery's admissions, after its install, dial with
+    /// [`Self::dialer`], which reads the key custody holds.
     /// The crate's own: built in the three crates that may name the key, and here alone.
     pub(crate) fn dialer_with_key_in_hand(&self, key: Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
         self.asking(kotton_peer::dialer::Dialer::for_person_with_key_in_hand(

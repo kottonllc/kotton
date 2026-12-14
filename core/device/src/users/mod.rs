@@ -45,6 +45,8 @@ pub mod pairing;
 pub mod pins;
 pub mod reach;
 pub mod recover;
+/// A recovery's local section, which dials nobody (`recover::install`).
+mod recover_local;
 pub mod residency;
 pub mod files;
 /// Installing a model: the manifest as a record, the weights as the sealed
