@@ -178,7 +178,7 @@ fn not_joined(why: &str) -> UserResponse {
 /// removed, the copy secret it made removed, and everything memory custody holds
 /// for the person let go of, so a person unlocked before the join is locked after
 /// it, and their copy opens again under their passphrase. The admitting device is
-/// told that the keys were not kept, and where the copy could not be put back,
+/// told that saving there failed, and where the copy could not be put back,
 /// that; which file and which step are said to this device's person and its log
 /// alone ([`outcome_of_the_join`]). The warm key and its delegation are not kept.
 /// A join handed a share and no data keys (a co-signer) keeps them, and a device
@@ -532,11 +532,10 @@ fn not_kept(put_back: bool, detail: String) -> io::Error {
     io::Error::other(NotKept { put_back, detail })
 }
 
-/// What the admitting device is told of a join whose keys were not saved here: that they
-/// were not kept, and, where the copy that stood could not be put back, that. Nothing of
-/// which file or which step: that stays on this device.
-pub const NOT_SAVED_THERE: &str =
-    "This device was not joined: saving your keys there failed, and it kept none of what it was handed";
+/// What the admitting device is told of a join whose keys were not saved here: that it was
+/// not joined because saving there failed, and, where the copy that stood could not be put
+/// back, that. Nothing of which file or which step: that stays on this device.
+pub const NOT_SAVED_THERE: &str = "This device was not joined: saving your keys there failed";
 
 /// Added to [`NOT_SAVED_THERE`] where the copy of the person's keys that stood there before
 /// the join could not be put back.
