@@ -27,9 +27,10 @@
 //! installs a join's store for, has them stand or removes them takes that
 //! person's lock and holds it across what it restores, adopts, appends,
 //! installs and arms. A recovery's dials are outside its lock: it takes the
-//! lock after its fetch, holds it across its local section, its arm and its
-//! stand, and lets it go before its admissions, so no door of the person waits
-//! on a node a recovery dials. A person's resident store is installed and removed only
+//! lock after its fetch, holds it across its local section, its arm, its
+//! stand and the device's record of the person, and lets it go before its
+//! admissions, which write nothing here, so no door of the person waits on a
+//! node a recovery dials and nothing naming them is written once it is let go. A person's resident store is installed and removed only
 //! by a holder of their lock (`UserRegistry::insert`, `UserRegistry::remove`),
 //! but at the daemon's start, before any door is served. So a close and an
 //! unlock of one person run one at a time, in the order they took the lock, and
@@ -228,10 +229,17 @@ impl Refused {
 
     /// What [`Self::answer`] says.
     pub fn message(self, user_id: &str) -> String {
+        format!("nothing was changed: {}", self.why(user_id))
+    }
+
+    /// Why the lock was not given, without what the request changed: for a door
+    /// that changed something before it asked for the lock (a recovery's fetch),
+    /// and says so first.
+    pub fn why(self, user_id: &str) -> String {
         match self {
-            Self::NotHere => format!("nothing was changed: this device does not hold '{user_id}'"),
-            Self::ListUnread => "nothing was changed: the device's list of people could not be read".to_string(),
-            Self::ShuttingDown => "nothing was changed: the daemon is shutting down".to_string(),
+            Self::NotHere => format!("this device does not hold '{user_id}'"),
+            Self::ListUnread => "the device's list of people could not be read".to_string(),
+            Self::ShuttingDown => "the daemon is shutting down".to_string(),
         }
     }
 }
@@ -2568,6 +2576,51 @@ mod tests {
             );
             let rows = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap();
             assert!(rows.is_empty(), "the node the fetch added is left: {rows:?}");
+        }
+
+        /// **A recovery writes nothing naming its person once its lock is let go.**
+        /// Alice's recovery is held at its first admission, after the line's vault
+        /// is recorded as her drive. A removal of alice returns while it is held.
+        /// Released, the recovery answers, and the device's record of people holds
+        /// no entry for her, and her paired-node and drive rows are as the removal
+        /// left them: nothing of hers was written after it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recovery_writes_nothing_naming_its_person_once_its_lock_is_let_go() {
+            use kotton_device::users::recover::dial_holds::Dial;
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let alices = conn();
+            unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
+            let removers = conn();
+            unlocked_ok(&send(&ctx, &removers, unlock_request("alice")).await);
+            let rows = || async {
+                let nodes = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap();
+                let drives = kotton_peer::daemon::drives::list(&ctx.db, "alice").await.unwrap();
+                format!("{nodes:?} {:?}", drives.iter().map(|d| (d.vault_key, d.node.device_did.to_string())).collect::<Vec<_>>())
+            };
+            let held = ctx.runtime.recovery_dials.hold(Dial::Admission, "alice");
+            let mut recover = spawn_send(&ctx, &alices, recover_request(&phrase));
+            dial_reached(&held, &mut recover).await;
+            assert!(
+                crate::device_users::load(ctx.runtime.base_dir()).unwrap().contains_key("alice"),
+                "the premise: the recovery recorded her under its lock"
+            );
+
+            let removed = returns_without_waiting(&ctx, "alice", "the removal", || {
+                spawn_send(&ctx, &removers, UserRequest::LogoutUser { user_id: "alice".into() })
+            })
+            .await;
+            assert!(matches!(removed, UserResponse::UserLoggedOut), "she is removed: {removed:?}");
+            let left = rows().await;
+
+            held.release();
+            let _ = recover.await.unwrap();
+            assert!(
+                !crate::device_users::load(ctx.runtime.base_dir()).unwrap().contains_key("alice"),
+                "the recovery recorded her after her removal"
+            );
+            assert_eq!(rows().await, left, "the recovery wrote a row of hers after her removal");
         }
 
         /// A platform store that holds the first delete of one label until it

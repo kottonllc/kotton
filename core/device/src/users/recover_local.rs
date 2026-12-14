@@ -5,7 +5,7 @@
 //! trusts nothing the fetch read of the person's key log.
 
 use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes};
-use crate::users::recover::{set_registry_did, taken_back, Fetched, Installed};
+use crate::users::recover::{record_the_drive, set_registry_did, taken_back, unchanged, wiped, Fetched, Installed};
 use crate::users::residency::Residency;
 use crate::DeviceRuntime;
 use anyhow::{anyhow, Context, Result};
@@ -25,14 +25,17 @@ use std::sync::Arc;
 /// It reads the person's key log again. Where the fetch found none and the device holds one
 /// now, or found one and the device holds none now, the recovery is refused there, with
 /// nothing the person's lock orders written by it. Where the device holds one, the words are
-/// checked against it again. Then, in this order: the key log and recovery copy fetched are
-/// saved, where there were any; the identity is rotated onto the device key the fetch made;
-/// the roots and the device key are stored; the copy sealed under the old passphrase is
-/// removed and the roots sealed under the new one; the policy is recorded; the registry's
-/// DID is set; and the store is reloaded and installed in `users`, which installs under the
-/// lock its door holds. It ends at the install: it arms nothing and stands nobody.
+/// checked against it again. It reads what attempts are limited to here again, and holds the
+/// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
+/// in this order: the key log and recovery copy fetched are saved, where there were any; the
+/// identity is rotated onto the device key the fetch made; the roots and the device key are
+/// stored; the copy sealed under the old passphrase is removed and the roots sealed under the
+/// new one; the policy is recorded; the registry's DID is set; the store is reloaded and
+/// installed in `users`, which installs under the lock its door holds; and the line's vault is
+/// recorded as the person's drive. It arms nothing and stands nobody.
 ///
-/// On a refusal it takes back the node the fetch added for the line.
+/// On a refusal it wipes what the fetch carried and takes back the node the fetch added for
+/// the line, keeping it where it has been used since.
 pub async fn install(
     runtime: &DeviceRuntime,
     users: &dyn Residency,
@@ -40,16 +43,18 @@ pub async fn install(
     mut fetched: Fetched,
 ) -> Result<Installed> {
     match section(runtime, users, &mut fetched).await {
-        Ok(Section { did, rotation, sealed_copy_removed }) => Ok(Installed {
-            new_key_hex: hex::encode(fetched.device_key.public_bytes()),
-            user_id: std::mem::take(&mut fetched.user_id),
-            did,
-            rotation,
-            nodes: std::mem::take(&mut fetched.nodes),
-            sealed_copy_removed,
-            vault: fetched.vault.take(),
-        }),
-        Err(refused) => Err(taken_back(runtime, db, &fetched.user_id, fetched.vault.as_ref(), refused).await),
+        Ok(Section { did, rotation, sealed_copy_removed }) => {
+            let new_key_hex = hex::encode(fetched.device_key.public_bytes());
+            let nodes = std::mem::take(&mut fetched.nodes);
+            let (user_id, vault) = wiped(fetched);
+            // The phrase proved: the vault the person's line names is one of theirs.
+            let drive_not_recorded = record_the_drive(db, &user_id, vault.as_ref()).await;
+            Ok(Installed { user_id, did, new_key_hex, rotation, nodes, sealed_copy_removed, drive_not_recorded })
+        }
+        Err(refused) => {
+            let (user_id, vault) = wiped(fetched);
+            Err(taken_back(runtime, db, &user_id, vault.as_ref(), refused).await)
+        }
     }
 }
 
@@ -64,6 +69,16 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
     let base = runtime.base_dir();
     let user_id = fetched.user_id.as_str();
     let seed32: &[u8; 32] = &fetched.seed32;
+    let unchanged = || unchanged(user_id, fetched.vault.as_ref());
+
+    // What attempts are limited to here, read again, and the passphrase held to its bar
+    // before anything is written: a hardware binding is changed under the person's lock.
+    let limiting = kotton_identity::provisioning::attempt_limiting_for_user(runtime, user_id);
+    kotton_crypto::daily_credential::assess(
+        &fetched.credential,
+        kotton_crypto::daily_credential::required_entropy_bits_for(limiting),
+    )
+    .map_err(|weak| anyhow!("{weak}; {}", unchanged()))?;
 
     // 1–2, read again here: the key log the device holds now, whatever the fetch read.
     let held = kel_store::load_chain(base, user_id)?;
@@ -77,14 +92,14 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
         }
         (None, false) => {
             if !phrase_holds_authority(&held, seed32) {
-                return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; nothing was changed"));
+                return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; {}", unchanged()));
             }
             held
         }
         (Some(_), false) | (None, true) => {
             return Err(anyhow!(
-                "the key history of '{user_id}' on this device changed while the recovery fetched; \
-                 nothing was changed"
+                "the key history of '{user_id}' on this device changed while the recovery fetched; {}",
+                unchanged()
             ));
         }
     };
@@ -166,7 +181,7 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
         kotton_wire::ipc::LockMode::Passphrase,
         auto_lock_minutes,
         Some(fetched.credential.as_str()),
-        fetched.limiting,
+        limiting,
     )
     .map_err(|e| rotated("the new passphrase could not be hashed", e.into()))?;
     kotton_identity::provisioning::set_user_pin(runtime, user_id, &fetched.credential)
@@ -202,7 +217,9 @@ mod tests {
 
     /// **A recovery's local section reaches no node.** With every kind of a recovery's dial
     /// held for alice, `install` returns for a device that holds her key log, and no dial came
-    /// to the hold; the admissions that follow it come to the hold.
+    /// to the hold; the admissions that follow it come to the hold. A dial made other than
+    /// through those points is held off by
+    /// `the_local_sections_source_names_no_connection`.
     #[tokio::test]
     async fn a_recoverys_local_section_dials_nobody() {
         let temp = tempfile::tempdir().unwrap();
@@ -214,7 +231,7 @@ mod tests {
         let installed = install(&rt, &NobodyResident, &pool, fetched).await.expect("the local section returns");
         assert!(rt.recovery_dials.came("alice").is_empty(), "a dial came to the hold: {:?}", rt.recovery_dials.came("alice"));
 
-        let admitting = admit(&rt, &pool, installed);
+        let admitting = admit(&rt, installed);
         tokio::pin!(admitting);
         tokio::select! {
             () = held[1].reached() => {}
@@ -253,7 +270,8 @@ mod tests {
         let refused = install(&rt, &NobodyResident, &pool, fetched).await;
         let e = refused.err().expect("a key log that appeared while the recovery fetched was installed over");
         let said = format!("{e:#}");
-        assert!(said.contains("changed while the recovery fetched") && said.contains("nothing was changed"), "{said}");
+        let unchanged = "nothing of 'alice''s keys or key history was changed";
+        assert!(said.contains("changed while the recovery fetched") && said.contains(unchanged), "{said}");
         assert!(read() == bytes, "a file the lock orders changed");
         assert_eq!(kel_store::load_chain(rt.base_dir(), "alice").unwrap(), written, "the key log is not the one written");
         assert_eq!(rt.device_public_key("alice").map(|k| *k.as_bytes()), read_before, "another device key reads for her");
@@ -286,9 +304,89 @@ mod tests {
             }
 
             let e = install(&rt, &NobodyResident, &pool, fetched).await.err().expect("the local section installed");
-            assert!(format!("{e:#}").contains(said), "{case}: {e:#}");
+            let unchanged = "nothing of 'alice''s keys or key history was changed";
+            assert!(format!("{e:#}").contains(said) && format!("{e:#}").contains(unchanged), "{case}: {e:#}");
             assert_eq!(rt.device_public_key("alice").map(|k| *k.as_bytes()), read_before, "{case}: another device key reads for her");
             assert!(rows(&pool).await.is_empty(), "{case}: the node the line added was left");
         }
+    }
+
+    /// **The local section's source names no connection.** The file's code above its cases
+    /// names no dialer, no connect, no sealed verb, and neither of the calls that dial, so the
+    /// local section can dial no node whichever way it would.
+    #[test]
+    fn the_local_sections_source_names_no_connection() {
+        let whole = include_str!("recover_local.rs");
+        let code = &whole[..whole.find("#[cfg(test)]\nmod tests").expect("the cases are where they are")];
+        let lower = code.to_lowercase();
+        for word in ["dialer", ".connect(", "send_sealed", "fetch_material", "admit_at"] {
+            assert!(!lower.contains(word), "the local section names `{word}`");
+        }
+    }
+
+    /// **A node one recovery added and another has since recorded a drive through is kept.**
+    /// Two recoveries of alice fetch on one device: the first adds the line's vault, the second
+    /// finds it at the line's address. The second is installed, recording the drive through
+    /// that row, and admitted. The first is then refused at its install, and says the node is
+    /// kept: the row and the drive stand.
+    #[tokio::test]
+    async fn a_node_another_recovery_recorded_a_drive_through_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let line = line_of(key(9), ADDR);
+        let mut first = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line).await.unwrap();
+        let second = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line).await.unwrap();
+        // The first fetched a key log, as on a device that held none of hers when it began.
+        first.material = Some((kel_store::load_chain(rt.base_dir(), "alice").unwrap(), None));
+
+        let installed = install(&rt, &NobodyResident, &pool, second).await.expect("the second installs");
+        let done = admit(&rt, installed).await;
+        assert_eq!(done.drive_not_recorded, None, "the premise: the second recorded the drive");
+
+        let e = install(&rt, &NobodyResident, &pool, first).await.err().expect("the first installed over the second");
+        assert!(format!("{e:#}").contains("is kept"), "the refusal does not say the node is kept: {e:#}");
+        let left = rows(&pool).await;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].public_key, key(9));
+        let drives = kotton_peer::daemon::drives::list(&pool, "alice").await.unwrap();
+        assert_eq!(drives.len(), 1, "{drives:?}");
+        assert_eq!(drives[0].node.device_did, left[0].device_did, "the drive is no longer reached through the row");
+    }
+
+    /// **A refusal says what the request left changed.** A row alice paired under the line's
+    /// key at another address is re-addressed by her recovery's fetch; the recovery is then
+    /// refused at its install and by `withdraw`, and each says that nothing of her keys or key
+    /// history was changed and that the vault is now at the line's address.
+    #[tokio::test]
+    async fn a_refusal_after_a_re_address_says_the_vault_is_at_the_lines_address() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        kotton_peer::daemon::nodes::peer_add(
+            &pool,
+            &rt.node_set(),
+            "alice".into(),
+            "home".into(),
+            kotton_crypto::DidKeyMethod::from_public_key_bytes(&key(9)).unwrap().to_string(),
+            hex::encode(key(9)),
+            "127.0.0.1:7000".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let said = "nothing of 'alice''s keys or key history was changed, and the vault 'home' is now at the line's address";
+
+        let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        fetched.material = Some((kel_store::load_chain(rt.base_dir(), "alice").unwrap(), None));
+        let e = install(&rt, &NobodyResident, &pool, fetched).await.err().expect("installed over a key log");
+        assert!(format!("{e:#}").contains(said), "{e:#}");
+
+        // Back where she paired it, for the second request to re-address it again.
+        let home = "127.0.0.1:7000".parse().unwrap();
+        kotton_peer::daemon::nodes::peer_readdress(&pool, &rt.node_set(), "alice", &key(9), home).await.unwrap();
+        let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        assert_eq!(crate::users::recover::withdraw(&rt, &pool, fetched).await, said);
+        let left = rows(&pool).await;
+        assert_eq!((left.len(), left[0].addresses[0]), (1, ADDR.parse().unwrap()), "{left:?}");
     }
 }

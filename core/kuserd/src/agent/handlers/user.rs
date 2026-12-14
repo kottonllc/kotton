@@ -458,15 +458,16 @@ pub(crate) async fn login_with_recovery_key(
 /// the registry it hands over, the arm and the stand, the event it publishes,
 /// the response it shapes.
 ///
-/// Under the person's lock from the local section to the stand, and dialling no
-/// node under it: the fetch, which dials for the key log where the device holds
-/// none and writes nothing the lock orders, runs before the lock is taken; the
-/// local section, which rotates, seals the roots, adopts them and installs the
-/// store it reloads with them, the arm and the stand run under it, so no close
-/// or unlock of the person falls between that install and the window it arms;
-/// and the admissions, which dial each node as dials for the person, run after
-/// it is let go. The lock is the door's, not `core/device`'s, and it is taken
-/// once.
+/// Under the person's lock from the local section to the device's record of the
+/// person, and dialling no node under it: the fetch, which dials for the key log
+/// where the device holds none and writes nothing the lock orders, runs before
+/// the lock is taken; the local section, which rotates, seals the roots, adopts
+/// them, installs the store it reloads with them and records the drive, the arm,
+/// the stand and the record of the person run under it, so no close or unlock of
+/// the person falls between that install and the window it arms, and nothing
+/// naming them is written once it is let go; and the admissions, which dial each
+/// node as dials for the person and write nothing here, run after it is let go.
+/// The lock is the door's, not `core/device`'s, and it is taken once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover(
     runtime: &DeviceRuntime,
@@ -503,10 +504,11 @@ pub(crate) async fn recover(
     let held = match taken {
         Ok(held) => held,
         Err(refused) => {
-            return Ok(match recover::withdraw(runtime, db, fetched).await {
-                Ok(()) => refused.answer(&user_id),
-                Err(left) => UserResponse::Error { message: format!("{left:#}") },
-            });
+            // The refusal says what the request changed (the node its fetch added
+            // is taken back, a row it re-addressed stays at the line's address)
+            // and why the lock was not given.
+            let changed = recover::withdraw(runtime, db, fetched).await;
+            return Ok(UserResponse::Error { message: format!("{changed}: {}", refused.why(&user_id)) });
         }
     };
     // The local section's install is made under the lock this door holds, lent to
@@ -525,12 +527,15 @@ pub(crate) async fn recover(
             // Then, under the same lock, the person stands under the device key the recovery
             // made: where they stood under another, that standing is replaced, and one is left.
             stands.stands(&user_id).await;
+            // The device's record of the person beside the identity recovered, under
+            // the same lock, so nothing naming them is written here once it is let go.
+            let _ = device_users::register(runtime.base_dir(), &user_id, installed.did(), None);
             held.arrived(runtime.base_dir());
             // The admissions, with the lock let go: each dial reads the person's
             // device key as custody holds it then, and where their unlock has ended
-            // by a dial, that node is counted as not admitting.
-            let done = recover::admit(runtime, db, installed).await;
-            let _ = device_users::register(runtime.base_dir(), &user_id, &done.did, None);
+            // by a dial, that node is counted as not admitting. They write nothing
+            // on the device.
+            let done = recover::admit(runtime, installed).await;
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
                     EventCategory::Auth,
