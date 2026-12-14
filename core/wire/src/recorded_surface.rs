@@ -84,7 +84,8 @@ pub const DOOR_ONLY: &[DoorOnly] = &[DoorOnly {
     ],
     why: "a person's passphrase for the device it is typed on: the door carries it on the local \
           channel to that person's own daemon, which seals their keys under it, and a vault's \
-          join seals nothing under one, so no type a vault decodes has a field for it",
+          join seals nothing under one, so no type a vault decodes has a field for it, and a \
+          request to a vault that carries one decodes with the field dropped",
 }];
 
 /// The lines of `door`, a door verb's block, that its twin in `twin_file` is compared

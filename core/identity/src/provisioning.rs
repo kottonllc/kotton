@@ -1601,7 +1601,9 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
 /// re-seal, done **before** the rotation is appended so that a failure here
 /// changes nothing. The live vault is untouched. A person whose copy is in the
 /// listed form is staged in that form, with every entry the general read
-/// answers ([`load_copy_entries`]) and `identity_key` in place of theirs.
+/// answers ([`load_copy_entries`]) and `identity_key` in place of theirs. A
+/// listed copy that holds no identity key is not refused here: the caller's
+/// read of the three roots ([`open_vault_under`]) refuses it first.
 pub fn stage_rotated_vault(
     rt: &dyn ProvisioningHost,
     user_id: &str,
@@ -2209,6 +2211,17 @@ fn seals_listed(rt: &dyn ProvisioningHost, user_id: &str) -> Result<bool> {
 /// is held, an error that says to unlock first: a seal never writes a copy of
 /// less than what is held.
 fn load_copy_entries(rt: &dyn ProvisioningHost, user_id: &str) -> Result<CopyEntries> {
+    let entries = CopyEntries { device_key: read_device_key(rt, user_id)?.map(|held| held.key), ..entries_held(rt, user_id)? };
+    if entries.device_key.is_none() {
+        anyhow::bail!("no device key of '{user_id}' is held on this device, so no copy is sealed; log in first");
+    }
+    Ok(entries)
+}
+
+/// What the general read answers of `user_id`'s entries a copy in the listed form
+/// seals, but the device key: memory custody, then the platform's store where they
+/// have no sealed copy here.
+fn entries_held(rt: &dyn ProvisioningHost, user_id: &str) -> Result<CopyEntries> {
     let secrets = rt.secrets();
     let read = |label: String| -> Result<Option<zeroize::Zeroizing<String>>> {
         Ok(secrets.get_secret(&label).context("secrets store read failed")?.map(zeroize::Zeroizing::new))
@@ -2225,18 +2238,14 @@ fn load_copy_entries(rt: &dyn ProvisioningHost, user_id: &str) -> Result<CopyEnt
         .map(|text| text.trim().parse::<u32>().map_err(|_| anyhow!("the content key's epoch is not a number")))
         .transpose()?
         .unwrap_or(0);
-    let entries = CopyEntries {
+    Ok(CopyEntries {
         master_secret: key32(kdf_labels::master_secret_keychain_key(user_id))?,
         identity_key: key32(kdf_labels::identity_signing_key(user_id))?,
         cek: key32(kdf_labels::operational_cek(user_id))?.map(|k| (k, epoch)),
         threshold_share: read(kdf_labels::frost_share(user_id))?,
         threshold_package: read(kdf_labels::frost_pubkey_package(user_id))?,
-        device_key: read_device_key(rt, user_id)?.map(|held| held.key),
-    };
-    if entries.device_key.is_none() {
-        anyhow::bail!("no device key of '{user_id}' is held on this device, so no copy is sealed; log in first");
-    }
-    Ok(entries)
+        device_key: None,
+    })
 }
 
 /// Seal `entries` under `pin` in the listed form against the stored binding, and
@@ -2382,7 +2391,9 @@ pub enum JoinedUnder<'a> {
 /// custody; no store is written any of them, and nothing of them is read from
 /// one. `keys` is what the join handed: the data keys, the share and the
 /// package; `None` for a join that handed none of them, whose copy holds the
-/// device key alone. In order:
+/// device key and what the general read answers of the person's here, as
+/// [`set_user_pin`] seals a device that joined under an earlier build: the
+/// device key alone where nothing else of theirs is held. In order:
 ///
 /// 1. Where a copy of the person's keys stands here, it must open under
 ///    `passphrase`, its device key included ([`standing_copy_opens_under`]):
@@ -2410,7 +2421,7 @@ pub fn seal_joined_from_hand(
     keys: Option<HandedKeys>,
     device_key: JoinedUnder<'_>,
 ) -> std::result::Result<SealedFromHand, NotSealed> {
-    let not_sealed = |error: anyhow::Error| NotSealed { held: false, error };
+    let not_sealed = |error: anyhow::Error| NotSealed { held: false, put_back: true, error };
     let device_key = match device_key {
         JoinedUnder::Made(key) | JoinedUnder::Held(key) => DeviceKey::from_bytes(&zeroize::Zeroizing::new(key.signing_key().to_bytes())),
     };
@@ -2433,23 +2444,16 @@ pub fn seal_joined_from_hand(
             threshold_package: Some(keys.threshold_package),
             device_key: Some(device_key),
         },
-        None => CopyEntries {
-            master_secret: None,
-            identity_key: None,
-            cek: None,
-            threshold_share: None,
-            threshold_package: None,
-            device_key: Some(device_key),
-        },
+        None => CopyEntries { device_key: Some(device_key), ..entries_held(rt, user_id).map_err(not_sealed)? },
     };
     let made_secret = write_sealed_listed(rt, user_id, passphrase, &entries, VAULT_FILE).map_err(not_sealed)?;
     let sealed = SealedFromHand { user_id: user_id.to_string(), earlier, made_secret, entries };
     if let Err(error) = take_entries_from_copy(rt, user_id, &sealed.entries) {
-        let error = match sealed.undo(rt) {
-            Ok(()) => error,
-            Err(undo) => error.context(format!("and the copy just written could not be undone: {undo:#}")),
+        let (put_back, error) = match sealed.undo(rt) {
+            Ok(()) => (true, error),
+            Err(undo) => (false, error.context(format!("and the copy just written could not be undone: {undo:#}"))),
         };
-        return Err(NotSealed { held: true, error });
+        return Err(NotSealed { held: true, put_back, error });
     }
     Ok(sealed)
 }
@@ -2468,18 +2472,18 @@ fn identity_key_held(rt: &dyn ProvisioningHost, user_id: &str) -> Result<Option<
         .map_err(|_| anyhow!("the identity key held for '{user_id}' is not 32 bytes"))
 }
 
-/// A seal from hand refused ([`seal_joined_from_hand`]): why, and whether memory
+/// A seal from hand refused ([`seal_joined_from_hand`]): why, whether memory
 /// custody took some of what was handed before it was, which the caller lets go
-/// of. The copy is as it was before the seal, unless the words say it could not
-/// be put back.
+/// of, and whether the copy is as it was before the seal (`put_back`).
 pub struct NotSealed {
     pub held: bool,
+    pub put_back: bool,
     pub error: anyhow::Error,
 }
 
 impl std::fmt::Debug for NotSealed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#} (memory took some of it: {})", self.error, self.held)
+        write!(f, "{:#} (memory took some of it: {}; put back: {})", self.error, self.held, self.put_back)
     }
 }
 

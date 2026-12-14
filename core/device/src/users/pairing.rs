@@ -167,16 +167,24 @@ fn not_joined(why: &str) -> UserResponse {
 /// device and the caller judged before it dialled
 /// ([`kotton_identity::provisioning::seal_joined_from_hand`]): no store is written
 /// any of them, each is held in memory custody, and the passphrase is recorded as
-/// the person's lock once the copy is written. A person's join handed none of
-/// their keys (a blind payload) under a device key it made seals that key alone,
-/// the same way. A seal that fails, or a passphrase that cannot be recorded once
-/// the copy is written, refuses the join, and the issuer is told; the device is
-/// left as it was before the join: the copy that stood is put back, or the one
-/// written removed, the copy secret it made removed, and what memory custody took
-/// let go of. The warm key and its delegation are not kept. A join handed a share
-/// and no data keys (a co-signer) keeps them, and a device key it made, as before,
-/// with no passphrase, and its answer says so ([`KEPT_OPEN`]); one handed nothing
-/// for a person who already held a key here keeps what stood ([`NOTHING_HANDED`]).
+/// the person's lock once the copy is written, keeping the auto-lock the
+/// standing lock policy sets, where one stands. A person's join handed none of
+/// their keys (a blind payload), where no copy of theirs stands here, seals the
+/// device key and what the general read answers
+/// of theirs here, the same way, as `id set-passphrase` seals a device that joined
+/// under an earlier build: the device key alone where nothing else is held. A
+/// seal that fails, or a passphrase that cannot be recorded once the copy is
+/// written, refuses the join: the copy that stood is put back, or the one written
+/// removed, the copy secret it made removed, and everything memory custody holds
+/// for the person let go of, so a person unlocked before the join is locked after
+/// it, and their copy opens again under their passphrase. The admitting device is
+/// told that the keys were not kept, and where the copy could not be put back,
+/// that; which file and which step are said to this device's person and its log
+/// alone ([`outcome_of_the_join`]). The warm key and its delegation are not kept.
+/// A join handed a share and no data keys (a co-signer) keeps them, and a device
+/// key it made, as before, with no passphrase, and its answer says so
+/// ([`KEPT_OPEN`]); one handed nothing where a copy of the person's keys already
+/// stands keeps what stood ([`NOTHING_HANDED`]).
 ///
 /// The single joiner-completion path for the pairing ceremony. What it answers
 /// is what the caller tells the issuer ([`answer_the_issuer`]): `PairFailed`
@@ -269,7 +277,7 @@ pub async fn finalize_joined_node(
     let handed = take_what_was_handed(&mut joined);
     let sealed = match (handed, device_key, passphrase) {
         (Handed::Sealed(keys), Some(under), Some(passphrase)) => {
-            let policy = match passphrase.prepare() {
+            let policy = match passphrase.prepare(runtime.base_dir(), user_id) {
                 Ok(policy) => policy,
                 Err(e) => return Ok(not_joined(&format!("{e}"))),
             };
@@ -281,10 +289,13 @@ pub async fn finalize_joined_node(
         (Handed::Sealed(_), None, Some(_)) => {
             return Ok(not_joined("this device has no key of yours to keep your keys beside"));
         }
-        // A person's join handed none of their keys, under a key it made for them: that key
-        // is sealed alone, as the keys a join hands are.
-        (Handed::Nothing, Some(under @ kotton_identity::provisioning::JoinedUnder::Made(_)), Some(passphrase)) => {
-            let policy = match passphrase.prepare() {
+        // A person's join handed none of their keys, where no copy of theirs stands: the
+        // device key is sealed with what the general read answers of theirs here, as the
+        // keys a join hands are.
+        (Handed::Nothing, Some(under), Some(passphrase))
+            if !kotton_identity::provisioning::pin_is_set(&runtime.base_dir().join("users").join(user_id)) =>
+        {
+            let policy = match passphrase.prepare(runtime.base_dir(), user_id) {
                 Ok(policy) => policy,
                 Err(e) => return Ok(not_joined(&format!("{e}"))),
             };
@@ -405,14 +416,18 @@ pub async fn finalize_joined_node(
                     if not.held {
                         let_go_of_the_join(runtime, user_id);
                     }
-                    io::Error::other(format!("seal your keys under the passphrase: {:#}", not.error))
+                    not_kept(not.put_back, format!("seal your keys under the passphrase: {:#}", not.error))
                 })?;
                 // The passphrase is recorded once the copy sealed under it is written, the
                 // order every door that sets one keeps; where it cannot be, the copy is undone.
                 if let Err(e) = prepared.record(runtime.base_dir(), user_id) {
-                    let undone = sealed.undo(runtime).err().map(|e| format!("; {e:#}")).unwrap_or_default();
+                    let undone = sealed.undo(runtime);
                     let_go_of_the_join(runtime, user_id);
-                    return Err(io::Error::other(format!("record the passphrase: {e}{undone}")));
+                    let detail = format!("record the passphrase: {e}");
+                    return Err(match undone {
+                        Ok(()) => not_kept(true, detail),
+                        Err(undo) => not_kept(false, format!("{detail}; {undo:#}")),
+                    });
                 }
                 sealed.settle(runtime);
             }
@@ -495,18 +510,83 @@ pub async fn finalize_joined_node(
     })
 }
 
+/// A join's keys not kept here: `detail`, which names files and steps on this device, and
+/// whether the copy of the person's keys that stood before it is as it was (`put_back`).
+/// Carried in the join's error so [`outcome_of_the_join`] tells the admitting device the
+/// second and never the first.
+#[derive(Debug)]
+struct NotKept {
+    put_back: bool,
+    detail: String,
+}
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for NotKept {}
+
+fn not_kept(put_back: bool, detail: String) -> io::Error {
+    io::Error::other(NotKept { put_back, detail })
+}
+
+/// What the admitting device is told of a join whose keys were not saved here: that they
+/// were not kept, and, where the copy that stood could not be put back, that. Nothing of
+/// which file or which step: that stays on this device.
+pub const NOT_SAVED_THERE: &str =
+    "This device was not joined: saving your keys there failed, and it kept none of what it was handed";
+
+/// Added to [`NOT_SAVED_THERE`] where the copy of the person's keys that stood there before
+/// the join could not be put back.
+pub const NOT_PUT_BACK_THERE: &str =
+    "; the copy of your keys it kept before the join could not be put back as it was, so unlock there to check it";
+
+/// What a join's completion makes of `result`, [`finalize_joined_node`]'s answer: for this
+/// device's person, the answer, or `said_here` with the error whole; for the admitting
+/// device, a refusal's reason where it must differ from the person's. An error is told there
+/// as [`NOT_SAVED_THERE`] (and [`NOT_PUT_BACK_THERE`] where the copy could not be put back),
+/// and the error itself is logged here.
+pub(crate) fn outcome_of_the_join(result: io::Result<UserResponse>, said_here: &str) -> JoinOutcome {
+    match result {
+        Ok(here) => JoinOutcome { here, there: None },
+        Err(e) => {
+            tracing::warn!(error = %e, "a join's keys were not saved here");
+            let put_back = e.get_ref().and_then(|inner| inner.downcast_ref::<NotKept>()).is_none_or(|n| n.put_back);
+            let there = if put_back { NOT_SAVED_THERE.to_string() } else { format!("{NOT_SAVED_THERE}{NOT_PUT_BACK_THERE}") };
+            JoinOutcome { here: UserResponse::PairFailed { reason: format!("{said_here} ({e})") }, there: Some(there) }
+        }
+    }
+}
+
+/// A join's outcome: what this device's person is answered, and, where a refusal is told the
+/// admitting device in other words, those words.
+pub(crate) struct JoinOutcome {
+    here: UserResponse,
+    there: Option<String>,
+}
+
+impl From<UserResponse> for JoinOutcome {
+    fn from(here: UserResponse) -> Self {
+        Self { here, there: None }
+    }
+}
+
 /// What a join that was handed a threshold share and no data keys answers: the
 /// passphrase was not used, and the share is kept here with none.
 pub const KEPT_OPEN: &str = "this device was handed a threshold share and none of your data keys, so the \
      passphrase given was not used: the share is kept on this device with no passphrase, and so is the key \
      this join made for this device, where it made one";
 
-/// What a person's join that was handed none of their keys answers, where they already held
-/// a key here: the passphrase was not used, and what stood is kept as it was.
+/// What a person's join that was handed none of their keys answers, where a copy of theirs
+/// already stands here: the passphrase was not used, and what stood is kept as it was.
 pub const NOTHING_HANDED: &str = "this device was handed none of your keys, so the passphrase given was not used";
 
-/// Let go of what a refused seal from hand took into memory custody for `user_id`, and say
-/// that custody's hold on their device key may have changed.
+/// Let go of everything memory custody holds for `user_id` after a refused seal from hand,
+/// not only what the seal took, and say that custody's hold on their device key may have
+/// changed. A person who was unlocked before the join is locked after it; their copy, put
+/// back, opens again under their passphrase.
 fn let_go_of_the_join(runtime: &DeviceRuntime, user_id: &str) {
     use kotton_identity::host::ProvisioningHost as _;
     runtime.custody().lock_identity(user_id);
@@ -581,11 +661,14 @@ impl JoinPassphrase {
         &self.text
     }
 
-    /// The lock policy the passphrase is recorded as, once the copy sealed under it is written.
-    fn prepare(&self) -> io::Result<kotton_session::lock_policy::PreparedPolicy> {
+    /// The lock policy the passphrase is recorded as, once the copy sealed under it is
+    /// written: the auto-lock the standing policy of `user_id` sets, where one stands, and
+    /// none otherwise.
+    fn prepare(&self, base: &std::path::Path, user_id: &str) -> io::Result<kotton_session::lock_policy::PreparedPolicy> {
+        let standing = kotton_session::lock_policy::load(base, user_id)?;
         kotton_session::lock_policy::prepare_policy(
             kotton_wire::ipc::LockMode::Passphrase,
-            0,
+            standing.auto_lock_minutes,
             Some(&self.text),
             self.limiting,
         )
@@ -671,11 +754,12 @@ pub(crate) fn judge_the_join_passphrase(
 pub(crate) async fn answer_the_issuer(
     answer: JoinAnswer,
     sessions: &sessions::SessionMap,
-    outcome: UserResponse,
+    outcome: impl Into<JoinOutcome>,
 ) -> UserResponse {
-    match outcome {
+    let JoinOutcome { here, there } = outcome.into();
+    match here {
         UserResponse::PairFailed { reason } => {
-            if let Err(e) = answer.refused(&reason).await {
+            if let Err(e) = answer.refused(there.as_deref().unwrap_or(&reason)).await {
                 tracing::warn!(error = %e, "the admitting device did not hear this join refused; it keeps nothing unheard");
             }
             UserResponse::PairFailed { reason }
@@ -1210,7 +1294,7 @@ pub async fn handle_device_join(
             }
             Ok((joined, answer)) => {
                 let _ = tx.send(UserResponse::PairTransferring).await;
-                let outcome = match finalize_joined_node(
+                let outcome = finalize_joined_node(
                     &runtime, &*users,
                     &db,
                     &sessions,
@@ -1219,13 +1303,8 @@ pub async fn handle_device_join(
                     passphrase.as_ref(),
                     joined,
                 )
-                .await
-                {
-                    Ok(resp) => resp,
-                    Err(e) => UserResponse::PairFailed {
-                        reason: format!("This device was not joined: saving your keys failed ({e})"),
-                    },
-                };
+                .await;
+                let outcome = outcome_of_the_join(outcome, "This device was not joined: saving your keys failed");
                 answer_the_issuer(answer, &sessions, outcome).await
             }
             Err(e) => {
@@ -2015,16 +2094,11 @@ pub async fn handle_device_invite(
             }
             Ok((joined, answer)) => {
                 let _ = tx.send(UserResponse::PairTransferring).await;
-                let outcome = match finalize_joined_node(
+                let outcome = finalize_joined_node(
                     &runtime, &*users, &db, &sessions, &user_id, join_key.to_seal(), passphrase.as_ref(), joined,
                 )
-                .await
-                {
-                    Ok(resp) => resp,
-                    Err(e) => UserResponse::PairFailed {
-                        reason: format!("Not admitted: saving failed ({e})"),
-                    },
-                };
+                .await;
+                let outcome = outcome_of_the_join(outcome, "Not admitted: saving failed");
                 answer_the_issuer(answer, &sessions, outcome).await
             }
             Err(e) => {
@@ -3164,11 +3238,11 @@ mod handed_drive_tests {
             .await
     }
 
-    /// Make the record of alice's passphrase unwritable: a directory where it is kept.
+    /// Make the record of alice's passphrase unwritable, and the record that stands readable:
+    /// a directory where its replacement is written first.
     fn the_passphrase_cannot_be_recorded(base: &std::path::Path) {
-        let auth = base.join("device").join("users").join("alice").join("auth.json");
-        let _ = std::fs::remove_file(&auth);
-        std::fs::create_dir_all(auth.join("in-the-way")).unwrap();
+        let beside = base.join("device").join("users").join("alice").join("auth.json.tmp");
+        std::fs::create_dir_all(beside.join("in-the-way")).unwrap();
     }
 
     /// **A join refused once its copy is written leaves the device as it was**: where the
@@ -3197,6 +3271,98 @@ mod handed_drive_tests {
         }
         assert!(kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().is_none());
         assert!(store.written.lock().unwrap().iter().all(|label| !every_label_of_alices().contains(label)));
+
+        // What the admitting device is told: that the keys were not kept, and nothing of which
+        // file or step; this device's person is told the error whole.
+        let said = super::outcome_of_the_join(Err(failed), "here");
+        assert_eq!(said.there.as_deref(), Some(super::NOT_SAVED_THERE));
+        let UserResponse::PairFailed { reason } = &said.here else { panic!("the person was told a join") };
+        assert!(reason.contains("record the passphrase"), "{reason}");
+        let path = temp.path().join("users").join("alice").join("vault.json");
+        let not_put_back = super::not_kept(false, format!("record the passphrase: refused; remove {path:?}: denied"));
+        let said = super::outcome_of_the_join(Err(not_put_back), "here");
+        let there = said.there.unwrap();
+        assert_eq!(there, format!("{}{}", super::NOT_SAVED_THERE, super::NOT_PUT_BACK_THERE));
+        assert!(!there.contains(&*temp.path().to_string_lossy()) && !there.contains("vault.json"), "{there}");
+        let UserResponse::PairFailed { reason } = &said.here else { panic!("the person was told a join") };
+        assert!(reason.contains("vault.json"), "the person here was not told which file: {reason}");
+    }
+
+    /// **A blind second join on a device that joined under an earlier build seals what it
+    /// keeps**: with no copy standing and the person's key held here, the join seals the
+    /// device key and what the platform's store held of theirs in the listed form, records
+    /// the passphrase, and clears the platform's entries.
+    #[tokio::test]
+    async fn a_blind_second_join_on_an_earlier_joined_device_seals_and_clears_the_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let store = Arc::new(Recording::default());
+        let runtime = over(temp.path(), &store).await;
+        let mut joined = a_join_carrying_keys(&a_node("issuer", 1));
+        let aid = joined.kel[0].aid.to_string();
+        runtime.provision_joined_user("alice", &aid).unwrap();
+        for label in delivered_secrets() {
+            store.inner.set_secret(&label, &hex::encode([4u8; 32])).unwrap();
+        }
+        store.inner.set_secret(&kotton_common::crypto::kdf_labels::operational_cek_epoch("alice"), "1").unwrap();
+        let held = kotton_identity::provisioning::make_device_key();
+        kotton_identity::provisioning::store_device_key(&runtime, "alice", &held).unwrap();
+        joined.data_keys = None;
+        joined.frost_share = None;
+        joined.pubkey_package = None;
+        joined.warm_key_delegation = None;
+
+        let under = kotton_identity::provisioning::JoinedUnder::Held(&held);
+        let answer = join_alice(&runtime, &db, under, &a_passphrase(), joined).await.unwrap();
+        assert!(
+            matches!(answer, UserResponse::PairingComplete { nothing_sealed: None, .. }),
+            "the blind second join: {answer:?}"
+        );
+        let copy = live_copy(temp.path());
+        assert_eq!(copy.version, 7);
+        assert_eq!(
+            copy.entries.as_deref().unwrap(),
+            ["master_secret", "cek", "device_key", "threshold_share", "threshold_package"]
+        );
+        assert!(kotton_session::lock_policy::load(temp.path(), "alice").unwrap().pin_hash.is_some(), "no passphrase on record");
+        for label in every_label_of_alices() {
+            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} left in the platform's store");
+        }
+        assert!(runtime.custody().lock_identity("alice"));
+        kotton_identity::provisioning::unlock_with_pin(&runtime, "alice", super::JOIN_PASSPHRASE).await.unwrap();
+        let read = kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().expect("the key reads");
+        assert_eq!(read.key.signing_key().to_bytes(), held.signing_key().to_bytes());
+        let share = kotton_common::crypto::kdf_labels::frost_share("alice");
+        assert_eq!(runtime.secrets().get_secret(&share).unwrap(), Some(hex::encode([4u8; 32])), "the share is not held");
+    }
+
+    /// **A second join keeps the standing lock policy's auto-lock**, and records its passphrase.
+    #[tokio::test]
+    async fn a_second_join_keeps_the_standing_auto_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let store = Arc::new(Recording::default());
+        let runtime = over(temp.path(), &store).await;
+        let made = kotton_identity::provisioning::make_device_key();
+        let first = a_join_carrying_keys(&a_node("issuer", 1));
+        join_alice(&runtime, &db, kotton_identity::provisioning::JoinedUnder::Made(&made), &a_passphrase(), first)
+            .await
+            .unwrap();
+        assert_eq!(kotton_session::lock_policy::load(temp.path(), "alice").unwrap().auto_lock_minutes, 0);
+        kotton_session::lock_policy::prepare_policy(
+            kotton_wire::ipc::LockMode::Passphrase,
+            15,
+            Some(super::JOIN_PASSPHRASE),
+            kotton_sys::secret::AttemptLimiting::None,
+        )
+        .unwrap()
+        .record(temp.path(), "alice")
+        .unwrap();
+        let under = kotton_identity::provisioning::JoinedUnder::Held(&made);
+        join_alice(&runtime, &db, under, &a_passphrase(), a_join_carrying_keys(&a_node("issuer", 1))).await.unwrap();
+        let policy = kotton_session::lock_policy::load(temp.path(), "alice").unwrap();
+        assert_eq!(policy.auto_lock_minutes, 15, "the second join set the auto-lock over the person's");
+        assert!(policy.pin_hash.is_some());
     }
 
     /// **A second join refused once its copy is written puts back the copy that stood**,
