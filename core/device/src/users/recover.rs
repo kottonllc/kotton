@@ -33,9 +33,40 @@
 //! leaves this device. Article XIII holds — a node reachable directly needs no third
 //! party for any of this.
 //!
+//! ## Three calls, and which of them dials
+//!
+//! A recovery is given to its door as three calls, so that the door holds the person's
+//! lock from the recovery's first write on the device to its arm and dials no node under
+//! it ("A recovery holds its person's lock from its first write on the device to its arm,
+//! and dials no node under it"):
+//!
+//! - [`fetch`] reads what was asked and the line, points a paired-node row at the line's
+//!   vault, makes the person's device key, and, where the device holds no key log for the
+//!   person, dials for it (steps 1 and 2) and checks what it fetched. It writes nothing a
+//!   person's lock orders: their key log, recovery copy, roots, device key, sealed copy and
+//!   its record, the registry's DID for them and their resident store are as they were
+//!   when it returns. What it fetched and made is carried in [`Fetched`], which a door can
+//!   hold and hand on and nothing else, and which is wiped when it is dropped. Its dialer
+//!   has the made key in hand and is dropped, with every client it made, before it returns.
+//! - [`install`] is the local section, in a file of its own that names no connection: it
+//!   reads the person's key log again, saves what was fetched, rotates, stores, seals and
+//!   installs the store it reloads (steps 3 and 4), and dials nobody. Where the device
+//!   came to hold a key log while the recovery fetched, it is refused there, and nothing
+//!   was changed. It ends at the install: the arm and the stand are the door's.
+//! - [`admit`] dials each node to be admitted (step 5) through the runtime's dialer for
+//!   people, offering the rotation: each dial reads the person's device key as custody
+//!   holds it then, which is the key the rotation names. Where the person's unlock has
+//!   ended by a dial, that dial is refused before any address is dialled and the node is
+//!   counted as not admitting. Then it records the vault as the person's drive.
+//!
+//! The door takes the person's lock after [`fetch`], holds it across [`install`], the arm
+//! and the stand, and lets it go before [`admit`]. The paired-node row for the line's
+//! vault, its taking back on a refusal and the record of the drive are rows `peer add`
+//! and its kin write under no person's lock, and a recovery writes them outside it.
+//!
 //! **The vault the person's line names, and the drive.** The request carries the line
 //! the recovery card printed under the words (`kotton-instance:vault:<key>@<ip>:<port>`),
-//! and [`recover`] reads it here, in the daemon, for every door that recovers —
+//! and [`fetch`] reads it here, in the daemon, for every door that recovers —
 //! `kotton id recover` and the REPL's `id recover` send the same request:
 //!
 //! - **Before anything is written**, the words are read as a phrase, the passphrase is
@@ -59,9 +90,11 @@
 //! - **Refused: the node added is taken back.** Everything the steps can fail on comes
 //!   before the rotation is presented to any node, so a refused recovery has changed
 //!   nothing anywhere but here, and here the node this request added is removed
-//!   ([`kotton_peer::daemon::nodes::take_back_added`]). A node re-addressed is left at
-//!   the line's address. The claim a door made is the door's to take back.
-//! - **Proved: the vault is recorded as the person's drive**, through the one writer
+//!   ([`kotton_peer::daemon::nodes::take_back_added`]), by [`fetch`] and [`install`] where
+//!   they refuse, and by [`withdraw`] where the door refuses between them. A node
+//!   re-addressed is left at the line's address. The claim a door made is the door's to
+//!   take back.
+//! - **Proved: the vault is recorded as the person's drive**, by [`admit`], through the one writer
 //!   ([`kotton_peer::daemon::drives::record`]), with the row's posture `blind-storage`,
 //!   the record enrolling the vault writes. Only after the proof, so words that prove
 //!   nothing make no node a drive and there is no drive to take back. A record that
@@ -77,24 +110,21 @@
 //! REPL's door never said it (#76). Both are gone: the drive is recorded where the
 //! proof is.
 
-use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes};
-use crate::users::residency::Residency;
+use crate::users::commands::phrase_holds_authority;
 use crate::DeviceRuntime;
 use anyhow::{anyhow, Context, Result};
 use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
-use kotton_crypto::{try_mnemonic_to_seed32, OperationalRoots};
-use kotton_common::crypto::kdf_labels;
+use kotton_crypto::try_mnemonic_to_seed32;
 use kotton_identity::kel_store;
-use kotton_identity::provisioning::{
-    read_recovery_bundle, store_operational_roots, write_recovery_bundle,
-    write_recovery_bundle_raw,
-};
 use kotton_net::transport::{AwaitingAnswer, MakesClaim};
 use kotton_wire::ipc::{SealedVerb, UserResponse};
 use kotton_wire::kel::KelEvent;
 use kotton_wire::peer::PairedNode;
 use sqlx::SqlitePool;
 use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub use crate::users::recover_local::install;
 
 /// How many rungs of the phrase's ladder a fetch tries before giving up on a node.
 ///
@@ -105,7 +135,7 @@ use std::sync::Arc;
 /// that many recoveries, which is a bound on the ladder a person climbs in a lifetime.
 const CLAIM_RUNGS: u64 = 4;
 
-/// What `recover` leaves behind.
+/// What a recovery leaves behind, as [`admit`] answers it.
 #[derive(Debug)]
 pub struct Recovered {
     /// The `did:kel` AID, unchanged by recovery.
@@ -124,27 +154,77 @@ pub struct Recovered {
     pub drive_not_recorded: Option<String>,
 }
 
-/// Recover `user_id` onto this device from `recovery_key` and the vault `vault_line`
-/// names, and seal it under `passphrase`, the one the person chose for this device:
-/// add the vault, prove, rotate, be admitted, and record the vault as the person's
-/// drive, or take the node back on a refusal. See the module doc.
+/// What [`fetch`] read, fetched and made, carried to [`install`]: the words, their seed and
+/// the passphrase chosen for this device; the person's device key the rotation is onto; the
+/// key log and recovery copy fetched where the device held no key log, carried and not saved;
+/// the nodes to be admitted; and the line's vault.
+///
+/// A door can hold one and hand it on, and nothing else: it has no public field, no call
+/// that answers what it carries, and no `Debug`, `Clone` or serialisation, derived or
+/// written. What it carries of a secret is wiped when it is dropped: the words, the seed, the
+/// passphrase and the copy are zeroed, and the device key, of which it is the one holder once
+/// the fetch has returned, zeroes itself.
+pub struct Fetched {
+    pub(super) user_id: String,
+    pub(super) recovery_key: Zeroizing<String>,
+    /// The passphrase the person chose for this device, which the local section seals the
+    /// roots under.
+    pub(super) credential: Zeroizing<String>,
+    pub(super) seed32: Zeroizing<[u8; 32]>,
+    pub(super) limiting: kotton_sys::secret::AttemptLimiting,
+    pub(super) device_key: Arc<kotton_device_key::DeviceKey>,
+    /// The key log and recovery copy fetched, where the device held no key log for the
+    /// person; `None` where it held one, which the local section reads again.
+    pub(super) material: Option<(Vec<KelEvent>, Option<Zeroizing<String>>)>,
+    /// The person's paired nodes, the line's vault among them: those the fetch asked, and
+    /// those [`admit`] offers the rotation to.
+    pub(super) nodes: Vec<PairedNode>,
+    /// The line's vault; `None` for a case that runs the steps with no line.
+    pub(super) vault: Option<LineVault>,
+}
+
+/// What [`install`] leaves for [`admit`]: the rotation to offer, the nodes to offer it to, the
+/// line's vault to record as the person's drive, and what the answer says. It carries no key.
+/// A door can hold one and hand it on, and nothing else: it has no public field and no `Debug`,
+/// `Clone` or serialisation, derived or written.
+pub struct Installed {
+    pub(super) user_id: String,
+    pub(super) did: String,
+    pub(super) new_key_hex: String,
+    pub(super) rotation: KelEvent,
+    pub(super) nodes: Vec<PairedNode>,
+    pub(super) sealed_copy_removed: bool,
+    pub(super) vault: Option<LineVault>,
+}
+
+/// The vault the person's line names: the paired-node row a recovery dials it through, and
+/// its key, which the drive is recorded under once the phrase has proved.
+pub(super) struct LineVault {
+    node: VaultNode,
+    key: [u8; 32],
+}
+
+/// The first of a recovery's three calls (module doc): read the words, the passphrase and the
+/// line, point a paired-node row at the line's vault, make the person's device key, and, where
+/// the device holds no key log for `user_id`, fetch it from their paired nodes and check it.
+/// It writes nothing `user_id`'s lock orders; what it fetched and made is in the [`Fetched`]
+/// it answers. On a refusal it takes back the node it added.
 ///
 /// The words, the passphrase and the line are read, and the passphrase held to the
 /// bar, before anything is fetched or written, so a refusal of any of them changes
 /// nothing.
 ///
-/// **Not idempotent, deliberately.** A second run rotates again and climbs the
-/// reserve ladder a rung; the first run's local state is complete on its own, so
+/// **Not idempotent, deliberately.** A second recovery rotates again and climbs the
+/// reserve ladder a rung; the first one's local state is complete on its own, so
 /// a node that failed to admit is retried by dialling it, not by recovering again.
-pub async fn recover(
+pub async fn fetch(
     runtime: &DeviceRuntime,
-    users: &dyn Residency,
     db: &Arc<SqlitePool>,
     user_id: &str,
     recovery_key: &str,
     passphrase: &str,
     vault_line: &str,
-) -> Result<Recovered> {
+) -> Result<Fetched> {
     let asked = what_was_asked(runtime, user_id, recovery_key, passphrase)?;
     let (vault_key, vault_addr) =
         kotton_wire::line::InstanceLine::vault(vault_line).map_err(|why| anyhow!("{why}; nothing was changed"))?;
@@ -154,43 +234,61 @@ pub async fn recover(
     kotton_crypto::ed25519::VerifyingKey::from_bytes(&vault_key)
         .map_err(|e| anyhow!("the line's key is not a vault's key: {e}; nothing was changed"))?;
 
-    let vault = point_at_the_vault(runtime, db, user_id, vault_key, vault_addr).await?;
-    let mut done = match prove_and_rotate(runtime, users, db, user_id, recovery_key, passphrase, asked).await {
-        Ok(done) => done,
-        Err(refused) => {
-            let Some(added) = vault.added.then_some(vault.label.as_str()) else {
-                return Err(refused);
-            };
-            return Err(
-                match kotton_peer::daemon::nodes::take_back_added(db, &set_of(runtime, user_id), user_id, &vault.did).await {
-                    Ok(()) => refused,
-                    Err(e) => anyhow!(
-                        "{refused:#}; and the node '{added}' this recovery added for the line is still paired \
-                         here ({e}) — `kotton peer --user {user_id} revoke {added}` removes it"
-                    ),
-                },
-            );
-        }
-    };
-    // The phrase proved: the vault the person's line names is one of theirs.
-    done.drive_not_recorded = kotton_peer::daemon::drives::record(db, user_id, &vault_key)
-        .await
-        .err()
-        .map(|e| format!("the vault at '{}' was not recorded as one of yours ({e})", vault.label));
-    Ok(done)
+    let vault = LineVault { node: point_at_the_vault(runtime, db, user_id, vault_key, vault_addr).await?, key: vault_key };
+    match gather(runtime, db, user_id, recovery_key, passphrase, asked).await {
+        Ok(fetched) => Ok(Fetched { vault: Some(vault), ..fetched }),
+        Err(refused) => Err(taken_back(runtime, db, user_id, Some(&vault), refused).await),
+    }
 }
 
-/// What [`recover`] reads before anything is written: the words as a phrase's seed,
+/// A recovery its door ends between [`fetch`] and [`install`], where the person's lock is
+/// refused it: the node the fetch added for the line is taken back, as a refusal of either
+/// call takes it back, and what it fetched and made is wiped. `Err` says the node is still
+/// paired, and how the person removes it.
+pub async fn withdraw(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, fetched: Fetched) -> Result<()> {
+    take_back(runtime, db, &fetched.user_id, fetched.vault.as_ref()).await
+}
+
+/// The node the line added, taken back after `refused`, which is answered with what was left.
+pub(super) async fn taken_back(
+    runtime: &DeviceRuntime,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    vault: Option<&LineVault>,
+    refused: anyhow::Error,
+) -> anyhow::Error {
+    match take_back(runtime, db, user_id, vault).await {
+        Ok(()) => refused,
+        Err(left) => anyhow!("{refused:#}; and {left:#}"),
+    }
+}
+
+/// Take back the node a recovery added for the line, where it added one
+/// ([`kotton_peer::daemon::nodes::take_back_added`]); a node it re-addressed or found is left.
+async fn take_back(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, vault: Option<&LineVault>) -> Result<()> {
+    let Some(node) = vault.map(|v| &v.node).filter(|n| n.added) else {
+        return Ok(());
+    };
+    kotton_peer::daemon::nodes::take_back_added(db, &set_of(runtime, user_id), user_id, &node.did).await.map_err(|e| {
+        anyhow!(
+            "the node '{}' this recovery added for the line is still paired here ({e}) — \
+             `kotton peer --user {user_id} revoke {}` removes it",
+            node.label,
+            node.label
+        )
+    })
+}
+
+/// What [`fetch`] reads before anything is written: the words as a phrase's seed,
 /// and whether attempts are limited here, with the passphrase held to the bar that
 /// sets.
-#[derive(Clone, Copy)]
 struct Asked {
-    seed32: [u8; 32],
+    seed32: Zeroizing<[u8; 32]>,
     limiting: kotton_sys::secret::AttemptLimiting,
 }
 
 fn what_was_asked(runtime: &DeviceRuntime, user_id: &str, recovery_key: &str, passphrase: &str) -> Result<Asked> {
-    let seed32 = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?;
+    let seed32 = Zeroizing::new(try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?);
     let limiting = kotton_identity::provisioning::attempt_limiting_for_user(runtime, user_id);
     kotton_crypto::daily_credential::assess(
         passphrase,
@@ -202,7 +300,7 @@ fn what_was_asked(runtime: &DeviceRuntime, user_id: &str, recovery_key: &str, pa
 
 /// The node a recovery dials for the line's vault: its label, and whether this
 /// recovery added it (and so takes it back on a refusal).
-struct VaultNode {
+pub(super) struct VaultNode {
     label: String,
     /// The row's key with the person's: its DID, which names it when it is
     /// taken back, whatever other row carries its label.
@@ -284,12 +382,12 @@ fn set_of(
     runtime.set_for(user_id).unwrap_or_default()
 }
 
-/// The one dialer a recovery dials with: `key`, the device key its rotation names, in hand,
-/// for `user_id` alone ([`DeviceRuntime::dialer_with_key_in_hand`]), so where a relay carries
-/// a dial it presents what a dial for that person presents. Each fetch and each admission
-/// dials with a clone of it, and the recovery drops it, with every client it made, before it
-/// returns.
-fn recovery_dialer(runtime: &DeviceRuntime, key: &Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
+/// The dialer [`fetch`] dials with, and the one dialer of a recovery that holds a key in hand:
+/// `key`, the device key its rotation names, for `user_id` alone
+/// ([`DeviceRuntime::dialer_with_key_in_hand`]), so where a relay carries a dial it presents
+/// what a dial for that person presents. Each fetch dials with a clone of it, and the fetch
+/// drops it, with every client it made, before it returns: none outlives [`fetch`].
+fn fetch_dialer(runtime: &DeviceRuntime, key: &Arc<kotton_device_key::DeviceKey>, user_id: &str) -> kotton_peer::dialer::Dialer {
     runtime.dialer_with_key_in_hand(Arc::clone(key), user_id)
 }
 
@@ -312,38 +410,39 @@ fn label_for(taken: &[PairedNode], key: &[u8; 32]) -> String {
     }
 }
 
-/// Steps 1 to 5 of the module doc, against every node `user_id` pairs here.
-async fn prove_and_rotate(
+/// Steps 1 and 2 of the module doc, against every node `user_id` pairs here, for
+/// [`fetch`]: the person's device key made, and the key log the device holds checked
+/// against the words, or, where it holds none, fetched with the made key in hand and
+/// checked. Nothing is written.
+async fn gather(
     runtime: &DeviceRuntime,
-    users: &dyn Residency,
     db: &Arc<SqlitePool>,
     user_id: &str,
     recovery_key: &str,
     passphrase: &str,
     asked: Asked,
-) -> Result<Recovered> {
+) -> Result<Fetched> {
     let Asked { seed32, limiting } = asked;
-    let base = runtime.base_dir();
     // The person's device key on this device, made before the first dial: every dial of the
-    // recovery proves it, the rotation is onto it, and it is kept with the roots only once the
-    // rotation is written. A recovery that ends before then keeps none of it.
+    // fetch proves it, the rotation is onto it, and the local section keeps it with the roots
+    // only once the rotation is written. A recovery that ends before then keeps none of it.
     let device_key = Arc::new(kotton_identity::provisioning::make_device_key());
-    let dialer = recovery_dialer(runtime, &device_key, user_id);
 
     let nodes = kotton_peer::daemon::db::list_paired_nodes(db, user_id)
         .await
         .context("list paired nodes")?;
 
-    // 1–2. The chain: whatever this device already holds, else fetched and proven.
-    let mut chain = kel_store::load_chain(base, user_id)?;
-    if chain.is_empty() {
+    // 1–2. The chain: whatever this device already holds, which the local section reads
+    // again, else fetched and proven, and carried to it.
+    let chain = kel_store::load_chain(runtime.base_dir(), user_id)?;
+    let material = if chain.is_empty() {
         if nodes.is_empty() {
             return Err(anyhow!(
                 "'{user_id}' has no key history on this device and no paired node to fetch it \
                  from. Recover with the line of the vault that keeps your data."
             ));
         }
-        let (fetched, bundle, from) = fetch_material(&dialer, &nodes, user_id, &seed32).await?;
+        let (fetched, bundle, from) = fetch_material(runtime, &device_key, &nodes, user_id, &seed32).await?;
         resolve_current_key(&fetched, &LocalArbiter, false)
             .map_err(|e| anyhow!("the chain '{from}' served does not replay: {e}"))?;
         if !phrase_holds_authority(&fetched, &seed32) {
@@ -352,135 +451,73 @@ async fn prove_and_rotate(
                  '{user_id}'"
             ));
         }
-        kel_store::write_whole(base, user_id, &fetched)?;
-        if let Some(bundle) = bundle.as_deref() {
-            write_recovery_bundle_raw(base, user_id, bundle)?;
-        }
-        chain = fetched;
+        Some((fetched, bundle.map(Zeroizing::new)))
     } else if !phrase_holds_authority(&chain, &seed32) {
         return Err(anyhow!(
             "this recovery phrase is not an authority for '{user_id}'"
         ));
-    }
-    let did = chain[0].aid.to_string();
-
-    // 3. The data roots, out of the copy the phrase opens. Only those: the copy
-    // holds no signing key, and step 4 makes one by rotation.
-    let data = read_recovery_bundle(base, user_id, &seed32)?.ok_or_else(|| {
-        anyhow!(
-            "'{user_id}' has no recovery copy on this device and none of its paired nodes \
-             kept one, so the phrase can prove the identity but not open the data. A copy is \
-             delivered to a blind node when it is enrolled after the phrase is set up."
-        )
-    })?;
-
-    // 4. Rotate onto the person's device key on this device. From here the identity signs
-    // with the same key this device presents for them to every peer. The key it retires
-    // is read here, once, and handed to the rotation, which keeps it sealed to the new
-    // key: a read that cannot answer refuses, and where the store answers none for the
-    // person there is no key to keep. The new key is written through the store, and again with the other roots
-    // below, which the seal then takes.
-    let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
-    let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
-    let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
-    let rotation = rotate_identity_to_key(
-        base,
-        runtime.secrets(),
-        user_id,
-        recovery_key,
-        device_key.signing_key(),
-        retiring.as_ref(),
-        NewKeyGoes::Store,
-    )
-    .await?;
-    let roots = OperationalRoots {
-        master_secret: data.master_secret,
-        identity_key: device_key.signing_key().to_bytes(),
-        cek: data.cek,
+    } else {
+        None
     };
-    store_operational_roots(runtime.secrets(), user_id, &roots);
-    // The device key, kept now the rotation onto it is written, through custody's own write
-    // of it; the seal below takes it into the sealed copy and out of the platform's store.
-    kotton_identity::provisioning::store_device_key(runtime, user_id, &device_key)?;
-    // Re-seal the copy this device keeps: the same two data roots, and — if the
-    // fetched copy was an old one that carried a signing key — without it.
-    write_recovery_bundle(base, user_id, &seed32, &roots.master_secret, &roots.cek)?;
-    chain.push(rotation.clone());
-    if let Some(admission) = runtime.admission_for(user_id) {
-        admission.learn_chain(&chain);
-    }
-    // The copy this device sealed under the old passphrase holds the key just
-    // replaced, and that passphrase would restore it, so it goes, and its record
-    // with it; then the roots are sealed under the passphrase chosen for this
-    // device, and the policy records it. All before the answer: a device whose
-    // roots are held only in memory loses them to a restart or an auto-lock.
-    // A step that fails here answers failure, never success, and says the key is
-    // already rotated, because recovering again climbs a rung of the ladder.
-    let rotated = |what: &str, e: anyhow::Error| {
-        anyhow!(
-            "'{user_id}' is rotated onto this device's key, and {what}: {e:#}. Recovering \
-             again would rotate again, a rung further up the phrase's ladder; set a \
-             passphrase with `kotton id set-passphrase {user_id}` instead."
-        )
-    };
-    let sealed_copy_removed = kotton_identity::provisioning::remove_sealed_copy(runtime, user_id)
-        .and_then(|removed| {
-            kotton_session::lock_policy::forget_credential(base, user_id)?;
-            Ok(removed)
-        })
-        .map_err(|e| rotated("the copy sealed under the old passphrase could not be removed", e))?;
-    let auto_lock_minutes = kotton_session::lock_policy::load(base, user_id)
-        .map(|p| p.auto_lock_minutes)
-        .map_err(|e| rotated("its lock policy could not be read", e.into()))?;
-    // Judged and hashed before the seal, recorded after it: the order every door
-    // that sets a passphrase keeps, so the record never names one this device
-    // holds nothing under.
-    let policy = kotton_session::lock_policy::prepare_policy(
-        kotton_wire::ipc::LockMode::Passphrase,
-        auto_lock_minutes,
-        Some(passphrase),
+    Ok(Fetched {
+        user_id: user_id.to_string(),
+        recovery_key: Zeroizing::new(recovery_key.to_string()),
+        credential: Zeroizing::new(passphrase.to_string()),
+        seed32,
         limiting,
-    )
-    .map_err(|e| rotated("the new passphrase could not be hashed", e.into()))?;
-    kotton_identity::provisioning::set_user_pin(runtime, user_id, passphrase)
-        .await
-        .map_err(|e| rotated("no sealed copy is held on this device", e))?;
-    policy.record(base, user_id).map_err(|e| {
-        rotated(
-            "its keys are sealed under the new passphrase, which could not be recorded",
-            e.into(),
-        )
-    })?;
+        device_key,
+        material,
+        nodes,
+        vault: None,
+    })
+}
 
-    set_registry_did(base, user_id, &did)?;
-    // Reloaded with its keys and installed as one act of the host's, under the person's
-    // lock, which a recovery's door already holds and lends to it.
-    users
-        .reload_and_install(runtime, user_id, Box::new(|| Ok(())))
-        .await
-        .context("reopen the user's store with its keys")?;
-
+/// The third of a recovery's three calls (module doc), made once the door has let the
+/// person's lock go: each node is dialled to be admitted on the rotation, through the
+/// runtime's dialer for people ([`admissions_dialer`]), and then the line's vault is recorded
+/// as the person's drive. A node that does not admit, a dial refused because the person's
+/// unlock has ended among them, is counted as not admitting: the device is recovered, and a
+/// node is admitted later by dialling it. It writes nothing the person's lock orders.
+pub async fn admit(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, installed: Installed) -> Recovered {
+    let user_id = installed.user_id.as_str();
+    let dialer = admissions_dialer(runtime);
     // 5. Be admitted where the data is.
     let mut nodes_admitted = 0;
-    for node in nodes {
+    for node in &installed.nodes {
         let label = node.id.clone();
-        match admit_at(&dialer, node, user_id, &rotation).await {
+        #[cfg(any(test, feature = "test-support"))]
+        runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id).await;
+        let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation).await;
+        #[cfg(any(test, feature = "test-support"))]
+        runtime.recovery_dials.went(dial_holds::Dial::Admission, user_id, &admitted);
+        match admitted {
             Ok(()) => nodes_admitted += 1,
             Err(e) => tracing::warn!(user_id, node = %label, error = %e, "recover: node did not admit this device"),
         }
     }
-    // The dialer holds the key and is bound by no time: it goes before the answer.
     drop(dialer);
-    let new_key_hex = hex::encode(device_key.public_bytes());
-    drop(device_key);
-
-    Ok(Recovered {
-        did,
-        new_key_hex,
+    // The phrase proved: the vault the person's line names is one of theirs.
+    let drive_not_recorded = match &installed.vault {
+        Some(vault) => kotton_peer::daemon::drives::record(db, user_id, &vault.key)
+            .await
+            .err()
+            .map(|e| format!("the vault at '{}' was not recorded as one of yours ({e})", vault.node.label)),
+        None => None,
+    };
+    Recovered {
+        did: installed.did.clone(),
+        new_key_hex: installed.new_key_hex.clone(),
         nodes_admitted,
-        sealed_copy_removed,
-        drive_not_recorded: None,
-    })
+        sealed_copy_removed: installed.sealed_copy_removed,
+        drive_not_recorded,
+    }
+}
+
+/// The dialer a recovery's admissions dial with: the runtime's dialer for people
+/// ([`DeviceRuntime::dialer`]), which reads the person's device key as custody holds it at
+/// each dial and is refused before any address where none reads. It holds no key in hand.
+fn admissions_dialer(runtime: &DeviceRuntime) -> kotton_peer::dialer::Dialer {
+    runtime.dialer()
 }
 
 /// A recovery authority, held here, that makes a circuit's claim: one claim for the
@@ -497,17 +534,21 @@ impl MakesClaim for AuthorityClaim {
     }
 }
 
-/// Step 1: the chain and copy, from the first node that serves them.
+/// Step 1: the chain and copy, from the first node that serves them, dialled with
+/// `device_key` in hand ([`fetch_dialer`]). The dialer, and every client it made, is
+/// dropped before this returns.
 ///
 /// Every refusal a node gives is the same string by design (`admit_by_proof`), so
 /// this cannot tell "wrong rung" from "wrong node" — it tries the next and reports
 /// the last. That opacity is the node's, not an inconvenience to route around.
 async fn fetch_material(
-    dialer: &kotton_peer::dialer::Dialer,
+    runtime: &DeviceRuntime,
+    device_key: &Arc<kotton_device_key::DeviceKey>,
     nodes: &[PairedNode],
     user_id: &str,
     seed32: &[u8; 32],
 ) -> Result<(Vec<KelEvent>, Option<String>, String)> {
+    let dialer = fetch_dialer(runtime, device_key, user_id);
     let mut last_err: Option<anyhow::Error> = None;
     for node in nodes {
         for rung in 0..CLAIM_RUNGS {
@@ -515,7 +556,12 @@ async fn fetch_material(
                 &kotton_crypto::kdf::derive_kel_recovery_key(seed32, rung),
             );
             let dialer = dialer.clone().with_recovery_claim(Arc::new(AuthorityClaim(reserve)));
-            let client = match dialer.connect(node.clone(), user_id).await {
+            #[cfg(any(test, feature = "test-support"))]
+            runtime.recovery_dials.at(dial_holds::Dial::Fetch, user_id).await;
+            let connected = dialer.connect(node.clone(), user_id).await;
+            #[cfg(any(test, feature = "test-support"))]
+            runtime.recovery_dials.went(dial_holds::Dial::Fetch, user_id, &connected);
+            let client = match connected {
                 Ok(c) => c,
                 Err(e) => {
                     last_err = Some(anyhow!("{}: {e}", node.id));
@@ -591,7 +637,7 @@ fn rotation_recorded(answer: UserResponse, rotation: &KelEvent) -> Result<()> {
 
 /// A cold `login` registered the name with no identity behind it; the fetched chain
 /// says which identity that is.
-fn set_registry_did(base: &std::path::Path, user_id: &str, did: &str) -> Result<()> {
+pub(super) fn set_registry_did(base: &std::path::Path, user_id: &str, did: &str) -> Result<()> {
     let system_dir = base.join("system");
     let mut registry = crate::registry::load_users(&system_dir)?;
     let record = registry
@@ -609,11 +655,95 @@ fn set_registry_did(base: &std::path::Path, user_id: &str, did: &str) -> Result<
     Ok(())
 }
 
+/// Where a case holds a recovery at its dials, so a case reads what the person's other doors
+/// do while it dials, and is red by what it reads, not by timing. Each fetch and each admission
+/// comes here where it is about to dial, and is held there where a case armed a hold for it,
+/// until the case releases it. Compiled for cases alone: no daemon's build holds a dial.
+#[cfg(any(test, feature = "test-support"))]
+pub mod dial_holds {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::watch;
+
+    /// Which of a recovery's dials.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Dial {
+        /// A dial of the fetch, for the key log the device does not hold.
+        Fetch,
+        /// A dial of the admissions, offering the rotation.
+        Admission,
+    }
+
+    /// One hold: reached once, then waits for its release.
+    pub struct Hold {
+        reached: watch::Sender<bool>,
+        released: watch::Sender<bool>,
+    }
+
+    impl Hold {
+        /// Wait until a dial reaches the hold.
+        pub async fn reached(&self) {
+            let mut rx = self.reached.subscribe();
+            rx.wait_for(|r| *r).await.unwrap();
+        }
+
+        /// Let the dial go on.
+        pub fn release(&self) {
+            self.released.send_replace(true);
+        }
+    }
+
+    /// How a dial ended: `Ok` where it connected (and, for an admission, was admitted),
+    /// and otherwise what it was refused with; `None` while it has not.
+    pub type Ended = Option<Result<(), String>>;
+
+    /// The holds a case armed on a runtime, and the dials that came to them.
+    #[derive(Default)]
+    pub struct DialHolds {
+        armed: Mutex<HashMap<(Dial, String), Arc<Hold>>>,
+        came: Mutex<Vec<(String, Dial, Ended)>>,
+    }
+
+    impl DialHolds {
+        /// Hold the next dial of `dial`'s kind of a recovery of `user_id`.
+        pub fn hold(&self, dial: Dial, user_id: &str) -> Arc<Hold> {
+            let hold = Arc::new(Hold { reached: watch::channel(false).0, released: watch::channel(false).0 });
+            self.armed.lock().unwrap().insert((dial, user_id.to_owned()), Arc::clone(&hold));
+            hold
+        }
+
+        /// Every dial of a recovery of `user_id` that came here, held or not, in order, with
+        /// how it ended ([`Ended`]).
+        pub fn came(&self, user_id: &str) -> Vec<(Dial, Ended)> {
+            let came = self.came.lock().unwrap();
+            came.iter().filter(|(who, ..)| who == user_id).map(|(_, dial, ended)| (*dial, ended.clone())).collect()
+        }
+
+        pub(crate) async fn at(&self, dial: Dial, user_id: &str) {
+            self.came.lock().unwrap().push((user_id.to_owned(), dial, None));
+            let hold = self.armed.lock().unwrap().remove(&(dial, user_id.to_owned()));
+            if let Some(hold) = hold {
+                let mut released = hold.released.subscribe();
+                hold.reached.send_replace(true);
+                released.wait_for(|r| *r).await.unwrap();
+            }
+        }
+
+        pub(crate) fn went<T>(&self, dial: Dial, user_id: &str, ended: &anyhow::Result<T>) {
+            let mut came = self.came.lock().unwrap();
+            if let Some(last) = came.iter_mut().rev().find(|(who, d, e)| who == user_id && *d == dial && e.is_none()) {
+                last.2 = Some(ended.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::users::residency::Residency;
     use crate::users::DeviceUsers as _;
-    use crate::users::commands::{add_recovery_phrase, create_user};
+    use crate::users::commands::{add_recovery_phrase, create_user, key_being_retired};
     use kotton_identity::provisioning::{
         open_vault_under, stage_rotated_vault, STAGED_VAULT_FILE, VAULT_FILE,
     };
@@ -633,21 +763,18 @@ mod tests {
         assert!(said.contains("`VaultKeepsAlready`"), "the answer was not named: {said}");
     }
 
-    /// **A recovery's dials are dials for its person.** The dialer every fetch and admission
-    /// of a recovery clones proves the key its rotation names, for that person and for nobody
-    /// else, and where a relay carries its dial it presents what a dial for that person
-    /// presents: the relay key that person holds there, not another's.
+    /// **A recovery's fetch proves its key in hand, and its admissions read it.** The dialer
+    /// the fetch dials with proves the key the rotation names, for alice and for nobody else,
+    /// and where a relay carries its dial it presents what a dial for alice presents: the relay
+    /// key she holds there, not another's. After the install, the dialer the admissions dial
+    /// with proves for alice the key that reads for her, which is the key the fetch made; once
+    /// her unlock has ended it proves nothing for her, and the admission that dials then is
+    /// refused before any address is dialled.
     #[tokio::test]
-    async fn a_recoverys_dials_are_dials_for_its_person() {
+    async fn a_recoverys_fetch_proves_its_key_in_hand_and_its_admissions_read_it() {
         use kotton_net::rendezvous::AdmissionKey;
         let temp = tempfile::tempdir().unwrap();
-        let rt = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            crate::config::RuntimeConfig::default(),
-            Arc::new(kotton_secret::MemorySecrets::new()),
-        )
-        .await
-        .unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
         let (relay_id, relay_url) = ([7u8; 32], "ws://127.0.0.1:9".to_string());
         let nat = kotton_peer::nat::NatNetworkConfig { relay_url: relay_url.clone(), relay_key: Some(hex::encode(relay_id)), ..Default::default() };
         rt.reconfigure_network(nat).await.unwrap();
@@ -657,9 +784,9 @@ mod tests {
         keys.hold_as_operator("bob", &relay_id, Some(&relay_url), key(3), Some(key(4)));
 
         let device_key = Arc::new(kotton_identity::provisioning::make_device_key());
-        let dialer = recovery_dialer(&rt, &device_key, "alice");
-        assert_eq!(dialer.proves_for("alice"), Some(device_key.public_bytes()), "a recovery's dial proves another key");
-        assert_eq!(dialer.proves_for("bob"), None, "a recovery's dialer dials for another person");
+        let dialer = fetch_dialer(&rt, &device_key, "alice");
+        assert_eq!(dialer.proves_for("alice"), Some(device_key.public_bytes()), "the fetch's dial proves another key");
+        assert_eq!(dialer.proves_for("bob"), None, "the fetch's dialer dials for another person");
         let vault = PairedNode {
             id: "vault".into(),
             device_did: kotton_wire::did::Did::new("key", "vault"),
@@ -670,17 +797,87 @@ mod tests {
             posture: None,
         };
         let presented = dialer.presents_on_a_relayed_dial_to(&vault, "alice");
-        assert!(presented.is_some(), "a recovery's dial carried by the device's relay presents nothing");
+        assert!(presented.is_some(), "the fetch's dial carried by the device's relay presents nothing");
         assert_eq!(presented, rt.dialer().presents_on_a_relayed_dial_to(&vault, "alice"), "not what a dial for alice presents");
         assert_ne!(presented, rt.dialer().presents_on_a_relayed_dial_to(&vault, "bob"), "what a dial for bob presents");
+        drop(dialer);
+
+        let pool = agent_db().await;
+        let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(self::key(9), ADDR)).await.unwrap();
+        let installed = install(&rt, &NobodyResident, &pool, fetched).await.unwrap();
+        let made = *rt.device_public_key("alice").expect("the made key reads for her").as_bytes();
+        assert_eq!(hex::encode(made), installed.new_key_hex, "the key that reads for her is the one the fetch made");
+        assert_eq!(admissions_dialer(&rt).proves_for("alice"), Some(made), "the admissions prove another key");
+
+        assert!(rt.custody().lock_identity("alice"), "the premise: her unlock was open");
+        assert_eq!(admissions_dialer(&rt).proves_for("alice"), None, "the admissions prove a key once her unlock has ended");
+        let done = admit(&rt, &pool, installed).await;
+        assert_eq!(done.nodes_admitted, 0);
+        let came = rt.recovery_dials.came("alice");
+        assert_eq!(came.len(), 1, "{came:?}");
+        let (dial, ended) = &came[0];
+        assert_eq!(*dial, dial_holds::Dial::Admission);
+        let refused = ended.clone().expect("the admission ended").expect_err("the admission was admitted");
+        assert!(refused.contains("nothing is dialled"), "the admission dialled an address: {refused}");
+    }
+
+    /// **A fetch writes nothing the person's lock orders.** On a device that holds alice's key
+    /// log, `fetch` answers with her key log, recovery copy, sealed copy, lock policy and the
+    /// device's registry byte for byte as they were, and custody and the platform's store
+    /// answering what they answered for her; it is handed no host to install a store in. The
+    /// node the line names is paired.
+    #[tokio::test]
+    async fn a_fetch_writes_nothing_the_lock_orders() {
+        use kotton_sys::secret::SecretsStore as _;
+        let temp = tempfile::tempdir().unwrap();
+        let platform = Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
+            .await
+            .unwrap();
+        create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
+        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let dir = rt.base_dir().join("users").join("alice");
+        let files = [
+            dir.join("identity").join("kel.json"),
+            kotton_identity::provisioning::recovery_bundle_path(rt.base_dir(), "alice"),
+            dir.join(VAULT_FILE),
+            rt.base_dir().join("system").join("users.json"),
+        ];
+        let read = |files: &[std::path::PathBuf]| files.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>();
+        let policy = || format!("{:?}", lock_policy::load(rt.base_dir(), "alice").unwrap());
+        let labels = [
+            kdf_labels::master_secret_keychain_key("alice"),
+            kdf_labels::identity_signing_key("alice"),
+            kdf_labels::operational_cek("alice"),
+            kdf_labels::seed32_keychain_key("alice"),
+        ];
+        let answered = || {
+            let custody: Vec<_> = labels.iter().map(|l| rt.custody().held(l)).collect();
+            let on_the_platform: Vec<_> = labels.iter().map(|l| platform.get_secret(l).unwrap()).collect();
+            (custody, on_the_platform, rt.device_public_key("alice").map(|k| *k.as_bytes()))
+        };
+        let (bytes, policy_before, answered_before) = (read(&files), policy(), answered());
+        assert!(answered_before.0[1].is_some(), "the premise: custody holds her identity key");
+        let pool = agent_db().await;
+
+        let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await;
+        let fetched = fetched.expect("the fetch answers");
+
+        assert!(read(&files) == bytes, "the fetch wrote a file the lock orders");
+        assert_eq!(policy(), policy_before, "the fetch changed her lock policy");
+        assert!(answered() == answered_before, "custody or the platform's store answers otherwise after the fetch");
+        assert!(fetched.material.is_none(), "the premise: the device held her key log, so nothing was fetched");
+        let left = rows(&pool).await;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!((left[0].public_key, left[0].addresses[0]), (key(9), ADDR.parse().unwrap()), "{left:?}");
     }
 
     /// Five BIP-39 words, above the bar `create_user` holds a credential to.
-    const OLD_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+    pub(in crate::users) const OLD_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
     /// The passphrase chosen for this device at the recovery.
-    const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
+    pub(in crate::users) const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
 
-    struct NobodyResident;
+    pub(in crate::users) struct NobodyResident;
     #[async_trait::async_trait]
     impl Residency for NobodyResident {
         async fn install(&self, _: &str, _: Arc<UserStore>) -> std::io::Result<()> {
@@ -700,7 +897,7 @@ mod tests {
         }
     }
 
-    async fn a_device_that_kept_its_sealed_copy(temp: &tempfile::TempDir) -> (DeviceRuntime, String) {
+    pub(in crate::users) async fn a_device_that_kept_its_sealed_copy(temp: &tempfile::TempDir) -> (DeviceRuntime, String) {
         let rt = DeviceRuntime::new_with_secrets(
             temp.path().to_path_buf(),
             crate::config::RuntimeConfig::default(),
@@ -819,7 +1016,7 @@ mod tests {
         );
     }
 
-    async fn agent_db() -> Arc<SqlitePool> {
+    pub(in crate::users) async fn agent_db() -> Arc<SqlitePool> {
         let pool = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         crate::db::MIGRATOR.run(pool.as_ref()).await.unwrap();
         pool
@@ -1143,9 +1340,9 @@ mod tests {
                               abandon abandon abandon art";
     /// Where the test lines say their vault is: nothing listens there, and nothing
     /// here dials it.
-    const ADDR: &str = "127.0.0.1:9";
+    pub(in crate::users) const ADDR: &str = "127.0.0.1:9";
 
-    fn key(seed: u8) -> [u8; 32] {
+    pub(in crate::users) fn key(seed: u8) -> [u8; 32] {
         ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes()
     }
 
@@ -1153,18 +1350,37 @@ mod tests {
         kotton_crypto::DidKeyMethod::from_public_key_bytes(key).unwrap().to_string()
     }
 
-    fn line_of(key: [u8; 32], addr: &str) -> String {
+    pub(in crate::users) fn line_of(key: [u8; 32], addr: &str) -> String {
         InstanceLine::new(OperatedService::Vault, addr, key).unwrap().to_text()
     }
 
-    async fn rows(pool: &Arc<SqlitePool>) -> Vec<PairedNode> {
+    pub(in crate::users) async fn rows(pool: &Arc<SqlitePool>) -> Vec<PairedNode> {
         kotton_peer::daemon::db::list_paired_nodes(pool, "alice").await.unwrap()
     }
 
-    /// Steps 1 to 5 alone, for a device that holds the log and pairs no node: what
-    /// the sealing tests are about, with no vault to add or record.
+    /// Steps 1 to 5 alone, by the three calls, for a device that holds the log and pairs no
+    /// node: what the sealing tests are about, with no vault to add or record.
     async fn proved(rt: &DeviceRuntime, pool: &Arc<SqlitePool>, phrase: &str) -> Result<Recovered> {
         let asked = what_was_asked(rt, "alice", phrase, NEW_PASSPHRASE)?;
-        prove_and_rotate(rt, &NobodyResident, pool, "alice", phrase, NEW_PASSPHRASE, asked).await
+        let fetched = gather(rt, pool, "alice", phrase, NEW_PASSPHRASE, asked).await?;
+        let installed = install(rt, &NobodyResident, pool, fetched).await?;
+        Ok(admit(rt, pool, installed).await)
+    }
+
+    /// A recovery's three calls one after the other, with no lock: for the cases about what
+    /// a whole recovery leaves. No door calls them so; the `Recover` door takes the person's
+    /// lock between them.
+    async fn recover(
+        rt: &DeviceRuntime,
+        users: &dyn Residency,
+        pool: &Arc<SqlitePool>,
+        user_id: &str,
+        phrase: &str,
+        passphrase: &str,
+        line: &str,
+    ) -> Result<Recovered> {
+        let fetched = fetch(rt, pool, user_id, phrase, passphrase, line).await?;
+        let installed = install(rt, users, pool, fetched).await?;
+        Ok(admit(rt, pool, installed).await)
     }
 }

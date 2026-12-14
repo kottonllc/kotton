@@ -451,15 +451,22 @@ pub(crate) async fn login_with_recovery_key(
 
 /// `Recover`: the verb that makes a cold `login`'s claim good, from the words
 /// and the line of the vault that keeps the person's things. The body is
-/// `kotton_device::users::recover` — the vault added, the proof, the rotation,
-/// the drive recorded after the proof and the node taken back on a refusal, in
-/// this one request for every door; this is the daemon's part — the registry it
-/// hands over, the event it publishes, the response it shapes.
+/// `kotton_device::users::recover`, given as three calls — the fetch, the local
+/// section, the admissions — with the vault added, the proof, the rotation, the
+/// drive recorded after the proof and the node taken back on a refusal, in this
+/// one request for every door; this is the daemon's part — the person's lock,
+/// the registry it hands over, the arm and the stand, the event it publishes,
+/// the response it shapes.
 ///
-/// Under the person's lock from the call into `core/device` to the arm: that
-/// call seals the roots, adopts them and installs the store it reloads with
-/// them, so no close or unlock of the person falls between that install and
-/// the window it arms. The lock is the door's, not `core/device`'s.
+/// Under the person's lock from the local section to the stand, and dialling no
+/// node under it: the fetch, which dials for the key log where the device holds
+/// none and writes nothing the lock orders, runs before the lock is taken; the
+/// local section, which rotates, seals the roots, adopts them and installs the
+/// store it reloads with them, the arm and the stand run under it, so no close
+/// or unlock of the person falls between that install and the window it arms;
+/// and the admissions, which dial each node as dials for the person, run after
+/// it is let go. The lock is the door's, not `core/device`'s, and it is taken
+/// once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover(
     runtime: &DeviceRuntime,
@@ -472,12 +479,21 @@ pub(crate) async fn recover(
     passphrase: String,
     vault_line: String,
 ) -> io::Result<UserResponse> {
+    use kotton_device::users::recover;
+    // The fetch: what was asked read, the line's vault pointed at, and the key log
+    // fetched where the device holds none. Nothing the person's lock orders is
+    // written, so no lock is held while it dials.
+    let fetched = recover::fetch(runtime, db, &user_id, &recovery_key, &passphrase, &vault_line).await;
+    let fetched = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) => return Ok(recovery_failed(runtime, &user_id, &e)),
+    };
     // A recovery of a person this device holds is given their lock as every
     // door that acts on a person here is; a recovery onto a device that holds
     // nothing of them is given the lock of the name it brings on, whose entry
     // goes with it where the list does not hold the name when it returns. A
-    // list that could not be read is neither: the recovery is refused and
-    // changes nothing.
+    // list that could not be read is neither: the recovery is refused, and the
+    // node its fetch added for the line is taken back.
     use crate::agent::custody_window::{listed, Listed, Refused};
     let taken = match listed(runtime.base_dir(), &user_id) {
         Listed::No => gates.hold(&user_id).await,
@@ -486,24 +502,20 @@ pub(crate) async fn recover(
     };
     let held = match taken {
         Ok(held) => held,
-        Err(refused) => return Ok(refused.answer(&user_id)),
+        Err(refused) => {
+            return Ok(match recover::withdraw(runtime, db, fetched).await {
+                Ok(()) => refused.answer(&user_id),
+                Err(left) => UserResponse::Error { message: format!("{left:#}") },
+            });
+        }
     };
-    // Its install is made under the lock this door holds, lent to the host it
-    // hands over, which installs for this person and no other.
-    let recovered = kotton_device::users::recover::recover(
-        runtime,
-        &crate::residency::LentLock::new(users, &held),
-        db,
-        &user_id,
-        &recovery_key,
-        &passphrase,
-        &vault_line,
-    )
-    .await;
+    // The local section's install is made under the lock this door holds, lent to
+    // the host it hands over, which installs for this person and no other.
+    let installed = recover::install(runtime, &crate::residency::LentLock::new(users, &held), db, fetched).await;
     #[cfg(test)]
     gates.at(crate::agent::custody_window::holds::RECOVER_INSTALLED, &user_id).await;
-    match recovered {
-        Ok(done) => {
+    match installed {
+        Ok(installed) => {
             // The roots were sealed under the new passphrase and taken into
             // custody; arm the window from the policy just written, as
             // `SetLockPolicy` does, rather than the default the take applied.
@@ -514,6 +526,10 @@ pub(crate) async fn recover(
             // made: where they stood under another, that standing is replaced, and one is left.
             stands.stands(&user_id).await;
             held.arrived(runtime.base_dir());
+            // The admissions, with the lock let go: each dial reads the person's
+            // device key as custody holds it then, and where their unlock has ended
+            // by a dial, that node is counted as not admitting.
+            let done = recover::admit(runtime, db, installed).await;
             let _ = device_users::register(runtime.base_dir(), &user_id, &done.did, None);
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
@@ -546,16 +562,21 @@ pub(crate) async fn recover(
         }
         Err(e) => {
             held.arrived(runtime.base_dir());
-            let _ = runtime.event_bus().publish(Event::with_payload(
-                EventCategory::Auth,
-                EventLevel::Warn,
-                format!("Recovery failed: {e}"),
-                json!({ "user_id": user_id, "error": e.to_string() }),
-            ));
-            Ok(UserResponse::Error {
-                message: e.to_string(),
-            })
+            Ok(recovery_failed(runtime, &user_id, &e))
         }
+    }
+}
+
+/// What a refused recovery answers, with the event it publishes.
+fn recovery_failed(runtime: &DeviceRuntime, user_id: &str, e: &anyhow::Error) -> UserResponse {
+    let _ = runtime.event_bus().publish(Event::with_payload(
+        EventCategory::Auth,
+        EventLevel::Warn,
+        format!("Recovery failed: {e}"),
+        json!({ "user_id": user_id, "error": e.to_string() }),
+    ));
+    UserResponse::Error {
+        message: e.to_string(),
     }
 }
 
