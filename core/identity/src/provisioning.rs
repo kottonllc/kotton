@@ -3241,6 +3241,13 @@ mod credential_ladder_tests {
         fn take_from_copy(&self, _: &str, _: &str) -> Result<()> {
             Ok(())
         }
+        /// Memory holds nothing here: no identity key is held, and none is replaced.
+        fn held_identity_key(&self, _: &str) -> Option<(zeroize::Zeroizing<String>, i64)> {
+            None
+        }
+        fn replace_held_identity_key(&self, _: &str, _: &str) -> Result<bool> {
+            Ok(false)
+        }
         fn clear_on_platform(&self, _: &str) -> Result<()> {
             Ok(())
         }
@@ -3557,6 +3564,12 @@ mod device_key_tests {
         fn restore_device_routes(&self, _: HashMap<String, String>) {}
         fn take_from_copy(&self, label: &str, value: &str) -> Result<()> {
             Ok(self.custody.take_from_copy(label, value)?)
+        }
+        fn held_identity_key(&self, user_id: &str) -> Option<(zeroize::Zeroizing<String>, i64)> {
+            self.custody.held(&kdf_labels::identity_signing_key(user_id)).map(|(key, until)| (zeroize::Zeroizing::new(key), until))
+        }
+        fn replace_held_identity_key(&self, user_id: &str, value: &str) -> Result<bool> {
+            Ok(self.custody.replace_held(&kdf_labels::identity_signing_key(user_id), value)?)
         }
         fn clear_on_platform(&self, label: &str) -> Result<()> {
             Ok(self.custody.clear_on_platform(label)?)

@@ -42,7 +42,10 @@
 //! Roots come into memory from a sealed copy by [`SealedCustody::take_from_copy`],
 //! which takes the value it is handed and reads nothing, and the platform's
 //! entries go by [`SealedCustody::clear_on_platform`], which deletes and reads
-//! nothing.
+//! nothing. A root its owner is held for is replaced in memory, and nowhere
+//! else, by [`SealedCustody::replace_held`], which places nothing where the
+//! owner is not held: how a rotation keeps the new identity key of a person
+//! with a sealed copy.
 //!
 //! **A sealed copy's other entries come in beside the roots.** A copy of the
 //! listed form, which a device that joined holds, may seal the person's share of
@@ -498,6 +501,40 @@ impl SealedCustody {
         }
         let owner = kdf_labels::root_owner(label)?;
         self.held_root(owner, label).map(|(root, until)| (root.as_str().to_owned(), until))
+    }
+
+    /// Replace the root `label` names in its owner's entry in memory, where custody
+    /// holds that owner and their entry holds the label: answers `true`, and the
+    /// value is replaced. Answers `false` otherwise, with memory and the
+    /// platform's store as they were. **It never reaches the platform's store**,
+    /// whatever the answer: a value it does not place in memory is placed nowhere.
+    ///
+    /// Made under custody's write lock, after the step that drops an owner past
+    /// their deadline ([`Self::evict_if_expired`]), and an owner whose deadline
+    /// passes between the two is not held: the end is met where every end is met,
+    /// and this call removes nothing of its own. What a rotation places the new
+    /// identity key of a person with a sealed copy through: their copy holds it
+    /// already, and the next unlock restores it where this answers `false`.
+    ///
+    /// Refuses, changing nothing, a label that reads as a person's device key's
+    /// or a copy secret's, as the general write does, and a label that is not a
+    /// root; no error names the value.
+    pub fn replace_held(&self, label: &str, value: &str) -> SecretsResult<bool> {
+        if kdf_labels::reads_as_a_device_key(label) || kdf_labels::reads_as_a_copy_secret(label) {
+            return Err(held_by_name());
+        }
+        let owner = kdf_labels::root_owner(label).ok_or_else(|| {
+            SecretsError::Storage(format!("{label} is not an operational root; custody replaces those alone"))
+        })?;
+        self.evict_if_expired(owner, now_secs());
+        let mut unlocked = self.unlocked.write().unwrap();
+        match unlocked.get_mut(owner) {
+            Some(held) if held.live(now_secs()) && held.roots.contains_key(label) => {
+                held.roots.insert(label.to_string(), Zeroizing::new(value.to_string()));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `label`'s value in `owner`'s entry and their deadline, read together
@@ -1049,7 +1086,10 @@ impl SecretsStore for SealedCustody {
     /// data has, so writing a root there is correct — and a seal, which takes the
     /// roots it sealed into memory ([`SealedCustody::take_from_copy`]) and clears
     /// the platform's entries ([`SealedCustody::clear_on_platform`]), is the
-    /// deliberate, credential-gated moment that stops being true.
+    /// deliberate, credential-gated moment that stops being true. The write that
+    /// never reaches the platform's store is [`SealedCustody::replace_held`]: it
+    /// replaces a root its owner holds in memory, and places nothing anywhere
+    /// where they are not held.
     ///
     /// Refused, with an error that names no label and no value, for a label that
     /// reads as a person's device key's, and nothing is written to memory or to
@@ -2752,5 +2792,46 @@ mod tests {
         let _ = custody.delete_secret(&master);
         assert_eq!(calls.read_copy_secret(&label).unwrap().unwrap().open_copy_secret().as_str(), "5e".repeat(32));
         assert!(platform.inner.get_secret(&label).unwrap().is_none());
+    }
+
+    /// **A root its owner holds is replaced in memory, and the platform's store is
+    /// never written.** Avery's identity key is taken from a copy: the replace
+    /// answers `true`, and the held read answers the new value under her
+    /// deadline. Past her deadline it answers `false`: memory holds nothing of
+    /// hers, her end is named once and taken once. For sam, whose key the
+    /// platform's store keeps and memory does not, it answers `false` and that
+    /// copy is as it was. A device key's label and a label that is not a root are
+    /// refused. Across all of it the platform's store is asked nothing.
+    #[test]
+    fn a_held_root_is_replaced_in_memory_and_the_platform_is_never_written() {
+        let avery = kdf_labels::identity_signing_key("avery");
+        let sam = kdf_labels::identity_signing_key("sam");
+        let platform = Counting::holding(&[(sam.as_str(), "5a5a")]);
+        let (custody, _calls) = SealedCustody::new(platform.clone() as Arc<dyn SecretsStore + Send + Sync>);
+        custody.take_from_copy(&avery, &"a1".repeat(32)).unwrap();
+        let until = custody.open_until("avery").expect("avery is held");
+
+        assert!(custody.replace_held(&avery, &"a2".repeat(32)).unwrap(), "held: replaced");
+        assert_eq!(custody.held(&avery), Some(("a2".repeat(32), until)), "the new value, under her deadline");
+
+        let now = now_secs();
+        assert!(custody.set_open_until("avery", now - 1));
+        assert!(!custody.replace_held(&avery, &"a3".repeat(32)).unwrap(), "past her deadline: not held");
+        assert!(!custody.unlocked.read().unwrap().contains_key("avery"), "memory holds nothing of hers");
+        assert_eq!(custody.ending(now), vec!["avery".to_string()], "her end is named once");
+        assert!(custody.take_end("avery", now), "and taken once");
+        assert!(!custody.take_end("avery", now));
+        assert_eq!(custody.ending(now), Vec::<String>::new());
+
+        assert!(!custody.replace_held(&sam, &"5b".repeat(32)).unwrap(), "sam is not held");
+        assert_eq!(platform.inner.get_secret(&sam).unwrap(), Some("5a5a".into()), "the platform's copy is as it was");
+        assert!(!custody.unlocked.read().unwrap().contains_key("sam"), "and memory took nothing of his");
+
+        let device_key = format!("{}:{}:avery", "kotton", "device_key");
+        assert!(custody.replace_held(&device_key, &"d1".repeat(32)).is_err(), "a device key's label");
+        assert!(custody.replace_held("kotton:not_a_root:avery", "7").is_err(), "not a root");
+        assert!(custody.replace_held(&kdf_labels::frost_share("avery"), "7").is_err(), "a copy's entry is not a root");
+
+        assert_eq!(*platform.calls.lock().unwrap(), Vec::<(&str, String)>::new(), "the platform's store was asked");
     }
 }

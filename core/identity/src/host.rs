@@ -38,6 +38,13 @@
 //! [`ProvisioningHost::remove_copy_secret`]), at the device's store alone, the
 //! read with the read's token and the other two with the other.
 //!
+//! A rotation reaches one more root by name, the identity key it retires and
+//! replaces: custody's read of it from memory
+//! ([`ProvisioningHost::held_identity_key`]) and its replacement of it in memory
+//! ([`ProvisioningHost::replace_held_identity_key`]), each for that person's
+//! identity key alone, and neither reaching the platform's store. There is
+//! still no general read of a root from memory.
+//!
 //! **The keep, the adoption, the take, the clear and the removal are called
 //! from provisioning alone.** Each takes a token ([`FromProvisioning`]) that only
 //! `core/identity`'s provisioning can make: it has no public constructor and is
@@ -110,6 +117,23 @@ pub trait ProvisioningHost: Send + Sync {
     /// roots a sealed copy seals and no others. Refuses a label that is not a
     /// root and one that reads as a person's device key's.
     fn take_from_copy(&self, label: &str, value: &str) -> Result<()>;
+
+    /// `user_id`'s identity key as memory custody holds it, and when custody
+    /// stops holding them (`SealedCustody::held`), the two read together; `None`
+    /// where memory holds none, whatever the platform's store holds under the
+    /// label, and where their deadline has passed, which is then met where every
+    /// end is. Read from memory alone: the read a rotation of a person with a
+    /// sealed copy takes of the key it retires, which proves the person held.
+    fn held_identity_key(&self, user_id: &str) -> Option<(zeroize::Zeroizing<String>, i64)>;
+
+    /// Replace `user_id`'s identity key in their entry in memory custody with
+    /// `value` (`SealedCustody::replace_held`): `true` where custody holds them
+    /// and the key, and it is replaced; `false` otherwise, with memory and the
+    /// platform's store as they were. Never reaches the platform's store. Where a
+    /// rotation of a person with a sealed copy places the new key once its key
+    /// log names it: their staged copy seals it, and an unlock restores it where
+    /// this answers `false`.
+    fn replace_held_identity_key(&self, user_id: &str, value: &str) -> Result<bool>;
 
     /// Delete the platform's entry under the root `label` names, asking the
     /// platform for nothing and leaving memory as it was
