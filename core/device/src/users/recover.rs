@@ -77,12 +77,13 @@
 //! REPL's door never said it (#76). Both are gone: the drive is recorded where the
 //! proof is.
 
-use crate::users::commands::{phrase_holds_authority, rotate_identity_to_key};
+use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes};
 use crate::users::residency::Residency;
 use crate::DeviceRuntime;
 use anyhow::{anyhow, Context, Result};
 use kotton_crypto::kel_verify::{resolve_current_key, LocalArbiter};
 use kotton_crypto::{try_mnemonic_to_seed32, OperationalRoots};
+use kotton_common::crypto::kdf_labels;
 use kotton_identity::kel_store;
 use kotton_identity::provisioning::{
     read_recovery_bundle, store_operational_roots, write_recovery_bundle,
@@ -374,10 +375,24 @@ async fn prove_and_rotate(
     })?;
 
     // 4. Rotate onto the person's device key on this device. From here the identity signs
-    // with the same key this device presents for them to every peer.
-    let rotation =
-        rotate_identity_to_key(base, runtime.secrets(), user_id, recovery_key, device_key.signing_key())
-            .await?;
+    // with the same key this device presents for them to every peer. The key it retires
+    // is read here, once, and handed to the rotation, which keeps it sealed to the new
+    // key: a read that cannot answer refuses, and none is a device that held no key to
+    // keep. The new key is written through the store, and again with the other roots
+    // below, which the seal then takes.
+    let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
+    let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
+    let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
+    let rotation = rotate_identity_to_key(
+        base,
+        runtime.secrets(),
+        user_id,
+        recovery_key,
+        device_key.signing_key(),
+        retiring.as_ref(),
+        NewKeyGoes::Store,
+    )
+    .await?;
     let roots = OperationalRoots {
         master_secret: data.master_secret,
         identity_key: device_key.signing_key().to_bytes(),
@@ -780,6 +795,28 @@ mod tests {
         for label in &four {
             assert_eq!(platform.get_secret(label).unwrap(), None, "after the recovery the platform holds {label}");
         }
+    }
+
+    /// **A recovery where the device held the person keeps the key it retires.**
+    /// On a device that kept alice's sealed copy with her unlock open, the key
+    /// held before the recovery is among the retired keys the recovered key opens.
+    #[tokio::test]
+    async fn a_recovery_where_the_device_held_the_person_keeps_the_key_it_retires() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let label = kdf_labels::identity_signing_key("alice");
+        let (before, _) = rt.custody().held(&label).expect("the premise: her unlock is open");
+        let pool = agent_db().await;
+
+        proved(&rt, &pool, &phrase).await.unwrap();
+
+        let (after, _) = rt.custody().held(&label).expect("the recovered key is held");
+        assert_ne!(after, before, "the premise: the recovery rotated");
+        let kept = kotton_identity::retired_keys::open(rt.base_dir(), "alice", &key_being_retired(&after).unwrap()).unwrap();
+        assert!(
+            kept.iter().any(|key| hex::encode(key.to_bytes()) == before),
+            "the key held before the recovery is kept"
+        );
     }
 
     async fn agent_db() -> Arc<SqlitePool> {
