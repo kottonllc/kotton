@@ -316,7 +316,8 @@ mod tests {
     /// local section can dial no node whichever way it would.
     #[test]
     fn the_local_sections_source_names_no_connection() {
-        let whole = include_str!("recover_local.rs");
+        // A checkout may end its lines in CRLF (Git for Windows does by default).
+        let whole = include_str!("recover_local.rs").replace("\r\n", "\n");
         let code = &whole[..whole.find("#[cfg(test)]\nmod tests").expect("the cases are where they are")];
         let lower = code.to_lowercase();
         for word in ["dialer", ".connect(", "send_sealed", "fetch_material", "admit_at"] {
