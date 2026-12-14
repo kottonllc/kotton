@@ -2690,6 +2690,11 @@ async fn answer_request(
                         .is_some();
                     if in_platform {
                         kotton_wire::ipc::CustodyState::InPlatformStore
+                    } else if session.is_some() && kotton_identity::provisioning::nothing_kept(runtime.as_ref(), &user_id) {
+                        // A statement about what this device keeps of one person, so answered
+                        // as the copy half is: only where this connection's live session is
+                        // theirs. To any other it reads as locked.
+                        kotton_wire::ipc::CustodyState::NothingKept
                     } else {
                         kotton_wire::ipc::CustodyState::Locked
                     }

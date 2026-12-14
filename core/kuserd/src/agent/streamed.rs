@@ -312,6 +312,7 @@ fn opening<'a>(
             user_id,
             ttl_seconds,
             as_name,
+            passphrase,
         } => Box::pin(async move {
             // A person comes onto the device under the name the invite names,
             // so a name the rule refuses is refused first, before anything is
@@ -344,6 +345,7 @@ fn opening<'a>(
                 // The person the invite is for joins: their device key is announced, and the
                 // invite's reservation presents their relay key.
                 kotton_peer::relay_keys::StandsAs::Person(user_id.clone()),
+                passphrase.clone(),
             )
             .await
             .map(|rx| standing_at_the_end(ctx.stands.clone(), user_id.clone(), rx))
@@ -352,6 +354,7 @@ fn opening<'a>(
             user_id,
             code,
             as_name,
+            passphrase,
         } => Box::pin(async move {
             // A person comes onto the device under the name the join names,
             // so a name the rule refuses is refused first, before anything is
@@ -372,6 +375,7 @@ fn opening<'a>(
                 pairing::JoinPolicy::Any,
                 // The person the join names joins, under their own device key here.
                 kotton_peer::relay_keys::StandsAs::Person(user_id.clone()),
+                passphrase.clone(),
             )
             .await
             .map(|rx| standing_at_the_end(ctx.stands.clone(), user_id.clone(), rx))
@@ -528,8 +532,13 @@ mod tests {
                 posture: Default::default(),
                 operator_of: None,
             },
-            UserRequest::DeviceInvite { user_id: alice(), ttl_seconds: 60, as_name: None },
-            UserRequest::DeviceJoin { user_id: alice(), code: code(), as_name: None },
+            UserRequest::DeviceInvite {
+                user_id: alice(),
+                ttl_seconds: 60,
+                as_name: None,
+                passphrase: Some(SecretText::new(ALICES_PASSPHRASE)),
+            },
+            UserRequest::DeviceJoin { user_id: alice(), code: code(), as_name: None, passphrase: Some(SecretText::new(ALICES_PASSPHRASE)) },
             UserRequest::WebShellPair { user_id: alice(), ttl_seconds: 60 },
             UserRequest::BrowserOutbound { channel: "c".to_string() },
         ]
@@ -735,7 +744,7 @@ mod tests {
         let endpoint = an_endpoint(dir.path(), "door.sock");
         let door = tokio::spawn(a_door(daemon.agent_context(), endpoint.clone(), || None));
 
-        let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
+        let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None, passphrase: None };
         let frames = read_to_the_end(&endpoint, &request).await;
         let [UserResponse::Error { message }] = frames.as_slice() else {
             panic!("expected the one refusal, got {frames:?}");
@@ -769,7 +778,12 @@ mod tests {
             .expect("the daemon boots");
             let endpoint = an_endpoint(dir.path(), "door.sock");
             let door = tokio::spawn(a_door(daemon.agent_context(), endpoint.clone(), || None));
-            let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
+            let request = UserRequest::DeviceInvite {
+                user_id: "alice".into(),
+                ttl_seconds: 60,
+                as_name: None,
+                passphrase: Some(SecretText::new(ALICES_PASSPHRASE)),
+            };
             let frames = read_to_the_end(&endpoint, &request).await;
             door.abort();
             let [UserResponse::Error { message }] = frames.as_slice() else {
@@ -875,7 +889,7 @@ mod tests {
             );
         }
 
-        let invite = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
+        let invite = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None, passphrase: None };
         let passed = dispatch::stream_entry(&ctx.sessions, &Mutex::new(None), &invite);
         assert!(matches!(passed, dispatch::Entry::Sessionless), "a session-less verb hands nothing on");
     }
@@ -1229,8 +1243,8 @@ mod tests {
                     posture: kotton_schemas::membership::Posture::BlindStorage,
                     operator_of,
                 },
-                UserRequest::DeviceJoin { user_id, as_name, .. } => {
-                    UserRequest::DeviceJoin { user_id, code: SecretText::new(code), as_name }
+                UserRequest::DeviceJoin { user_id, as_name, passphrase, .. } => {
+                    UserRequest::DeviceJoin { user_id, code: SecretText::new(code), as_name, passphrase }
                 }
                 other => other,
             })
@@ -1373,7 +1387,7 @@ mod tests {
         let daemon = a_daemon(dir.path()).await;
         let ctx = daemon.agent_context();
         let conn_session = alices_connection(&ctx);
-        let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None };
+        let request = UserRequest::DeviceInvite { user_id: "alice".into(), ttl_seconds: 60, as_name: None, passphrase: None };
         let stream = opened(&ctx, &conn_session, &request).await;
 
         sessions::remove_user(&ctx.sessions, "alice");

@@ -343,6 +343,8 @@ PairingComplete
     relay_offer: Option<String>
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     not_handed: Vec<crate::note::RowNote>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nothing_sealed: Option<String>
 Pins
     pins: crate::ipc::PinReadout
 QuicGatewayStatusResult

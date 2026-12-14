@@ -863,7 +863,7 @@ pub async fn enroll_streamed_as(
             panic!("no code reached the joiner: the issuer's stream gave none (the issuer says why)");
         };
         let rx = client_n
-            .device_join_stream(&user_j, &code, Some(&joiner_name))
+            .device_join_stream(&user_j, &code, Some(&joiner_name), Some(TEST_PASSPHRASE))
             .await
             .expect("device_join_stream");
         let (client, user) = (&client_n, user_j.as_str());

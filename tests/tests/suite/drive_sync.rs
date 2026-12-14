@@ -349,7 +349,7 @@ async fn a_join_to_its_end(
         }
     }
     let mut joiner = client_b
-        .device_join_stream(USER, &code.unwrap(), Some("device-b"))
+        .device_join_stream(USER, &code.unwrap(), Some("device-b"), Some(crate::common::TEST_PASSPHRASE))
         .await
         .expect("device join");
     async fn to_the_end(

@@ -120,6 +120,7 @@ async fn enroll_then_threshold_sign_across_two_nodes() {
     let op_port_n = crate::common::peer_port(&daemon_n.runtime());
     let daemon_n =
         Arc::try_unwrap(daemon_n).unwrap_or_else(|_| panic!("sole arc owner for daemon_n"));
+    let runtime_n = daemon_n.runtime();
 
     // Kept as an `Arc`, so the test can coordinate the round on E in process.
     let daemon_e = Arc::new(daemon_e);
@@ -152,15 +153,22 @@ async fn enroll_then_threshold_sign_across_two_nodes() {
         "the joined device adopts the issuer's did:kel AID as its user identity"
     );
 
-    // Both sides persisted a FROST share (distinct) + the group public-key package.
+    // Both sides hold a FROST share (distinct) + the group public-key package: the
+    // issuer's retained one in its platform's store, the joiner's in memory, sealed in
+    // its copy, and none of it in the joiner's platform's store.
     let share_e = secrets_e
         .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
         .unwrap();
-    let share_n = secrets_n
+    let share_n = runtime_n
+        .secrets()
         .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
         .unwrap();
     assert!(share_e.is_some(), "issuer persisted its 2-of-2 share");
-    assert!(share_n.is_some(), "joiner persisted its 2-of-2 share");
+    assert!(share_n.is_some(), "joiner holds its 2-of-2 share");
+    assert!(
+        secrets_n.get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice")).unwrap().is_none(),
+        "the joiner's platform store holds its share"
+    );
     assert_ne!(share_e, share_n, "the two shares are distinct");
 
     // ── 3. Provide N's operational address to E (loopback harness stand-in for

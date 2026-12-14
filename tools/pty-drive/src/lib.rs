@@ -139,3 +139,91 @@ pub fn run_on_a_terminal(
 
     Transcript { text, ok: status.success(), unasked: remaining.count() }
 }
+
+/// A command running at a pseudo-terminal, read while it runs and typed at when its
+/// caller decides: what [`run_on_a_terminal`] does, for a caller that must read what
+/// the child shows before it exits — a code or digits to carry to another process — and
+/// answer by what it read.
+///
+/// The environment is as [`run_on_a_terminal`] gives it. The child is killed if this is
+/// dropped before [`Live::finish`].
+pub struct Live {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    writer: Option<Box<dyn std::io::Write + Send>>,
+    text: std::sync::Arc<std::sync::Mutex<String>>,
+    pump: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Live {
+    /// Start `program` at a pseudo-terminal.
+    pub fn start(program: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 24, cols: 120, pixel_width: 0, pixel_height: 0 })
+            .expect("open a pty");
+        let mut cmd = CommandBuilder::new(program);
+        for a in args {
+            cmd.arg(a);
+        }
+        cmd.env_clear();
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.env("NO_COLOR", "1");
+        cmd.env("TERM", "dumb");
+        cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
+        let child = pair.slave.spawn_command(cmd).expect("spawn at a terminal");
+        // As in `run_on_a_terminal`: the child's side closed here, so the read ends
+        // when the child does.
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("read the terminal");
+        let writer = pair.master.take_writer().expect("type at the terminal");
+        let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let into = std::sync::Arc::clone(&text);
+        let pump = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                into.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Self { child, master: Some(pair.master), writer: Some(writer), text, pump: Some(pump) }
+    }
+
+    /// Everything the child has written to the terminal so far.
+    pub fn text(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+
+    /// Type `line` and Enter at the terminal.
+    pub fn type_line(&mut self, line: &str) {
+        let writer = self.writer.as_mut().expect("the terminal is open");
+        writeln!(writer, "{line}").expect("type at the terminal");
+        writer.flush().expect("type at the terminal");
+    }
+
+    /// Whether the child has exited, and if so whether it succeeded.
+    pub fn exited(&mut self) -> Option<bool> {
+        self.child.try_wait().expect("poll the child").map(|status| status.success())
+    }
+
+    /// Once the child has exited: close the terminal and answer everything it wrote.
+    pub fn finish(mut self) -> String {
+        self.writer.take();
+        self.master.take();
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        self.text()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if self.pump.is_some() {
+            let _ = self.child.kill();
+        }
+    }
+}

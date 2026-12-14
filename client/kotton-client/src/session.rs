@@ -177,6 +177,15 @@ pub struct UnlockState {
     pub copy: Option<CopyState>,
 }
 
+/// What a person is told where this device keeps nothing of their identity
+/// ([`CustodyState::NothingKept`]): no unlock opens it, so the two ways it comes here.
+fn nothing_kept(user_id: &str) -> String {
+    format!(
+        "nothing of this identity is kept on this device — join it from a device that holds it \
+         (`kotton id join {user_id}`) or recover it (`kotton id recover {user_id}`)"
+    )
+}
+
 impl UnlockState {
     /// The session and vault lines of `whoami`, as label/value pairs, each
     /// value carrying its own remedy, and a line for whether the person's other
@@ -198,6 +207,7 @@ impl UnlockState {
                 "open, in the keychain, with no passphrase to close it — set one with \
                  `kotton id set-passphrase {user_id}`"
             ),
+            CustodyState::NothingKept => nothing_kept(user_id),
         };
         let mut lines = vec![("session".to_string(), session), ("vault".to_string(), vault)];
         let behind = match self.copy {
@@ -227,6 +237,9 @@ impl UnlockState {
                 (StandingState::NoEnd, _) => "answered here for your other devices, with no unlock".to_string(),
                 (StandingState::NotStanding, CustodyState::Locked) => {
                     format!("not answered here — run `kotton id unlock {user_id}`")
+                }
+                (StandingState::NotStanding, CustodyState::NothingKept) => {
+                    format!("not answered here — {}", nothing_kept(user_id))
                 }
                 (StandingState::NotStanding, CustodyState::Open { .. } | CustodyState::InPlatformStore) => format!(
                     "not answered here — this device holds no device key of yours it can read; unlock \
@@ -622,12 +635,25 @@ mod tests {
                 CustodyState::InPlatformStore => "open, in the keychain, with no passphrase to close it — set one with \
                                                   `kotton id set-passphrase alice`"
                     .to_string(),
+                CustodyState::NothingKept => unreachable!("not asked here"),
             };
             vec![("session".to_string(), "yes, expires in 1h 0m".to_string()), ("vault".to_string(), vault)]
         };
         for custody in [open, CustodyState::Locked, CustodyState::InPlatformStore] {
             assert_eq!(state(custody.clone(), None).readout("alice", NOW), as_before(custody), "the field absent");
         }
+    }
+
+    /// **The readout says where nothing of the identity is kept here**, with the two ways
+    /// it comes, in the vault's line and the devices', and no unlock offered.
+    #[test]
+    fn the_readout_says_nothing_is_kept_and_how_it_comes_here() {
+        let words = "nothing of this identity is kept on this device — join it from a device that holds it \
+                     (`kotton id join alice`) or recover it (`kotton id recover alice`)";
+        let lines = state(CustodyState::NothingKept, Some(StandingState::NotStanding)).readout("alice", NOW);
+        assert_eq!(lines[1], ("vault".to_string(), words.to_string()));
+        assert_eq!(lines[2], ("devices".to_string(), format!("not answered here — {words}")));
+        assert!(lines.iter().all(|(_, said)| !said.contains("id unlock")), "an unlock was offered: {lines:?}");
     }
 
     /// **The readout says a copy that is not shown current, and what brings it up

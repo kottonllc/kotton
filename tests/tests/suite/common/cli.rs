@@ -289,6 +289,21 @@ impl Cli {
     }
 }
 
+impl Cli {
+    /// Start `kotton <args…>` **with a terminal on its stdio**, to be read while it runs
+    /// and typed at by what it shows ([`kotton_pty_drive::Live`]): for a command whose
+    /// answers depend on what another process shows meanwhile, which
+    /// [`Cli::run_on_a_terminal`], answering in turn and read once it exits, cannot give.
+    pub fn live_on_a_terminal(&self, args: &[&str]) -> kotton_pty_drive::Live {
+        let base = ("KOTTON_BASE_DIR", self.base.to_str().unwrap_or_default());
+        #[cfg(windows)]
+        let envs: Vec<(&str, &str)> = vec![base, ("KUSERD_IPC_NAME", self.pipe.as_str())];
+        #[cfg(not(windows))]
+        let envs: Vec<(&str, &str)> = vec![base];
+        kotton_pty_drive::Live::start(std::path::Path::new(kotton_bin()), args, &envs)
+    }
+}
+
 /// Everything the child printed, both streams, for an assertion message.
 pub fn said(out: &Output) -> String {
     format!(

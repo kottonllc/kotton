@@ -852,10 +852,11 @@ pub async fn threshold_sign(
         .map_err(|e| anyhow::anyhow!("cannot choose who signs with this node: {e:#}"))?;
 
     // This node's own share + the group public-key package (both persisted at
-    // enrollment). Absence means this node is not enrolled in the threshold.
+    // enrollment, or taken from its sealed copy at an unlock). Absence means this node is
+    // locked, or not enrolled in the threshold.
     let local_share = match secrets.get_secret(&kdf_labels::frost_share(&user_id)) {
         Ok(Some(s)) => s,
-        Ok(None) => anyhow::bail!("no FROST share on this node — not enrolled in the threshold"),
+        Ok(None) => anyhow::bail!("no FROST share is held on this node: it is locked, or not enrolled in the threshold"),
         Err(e) => anyhow::bail!("keychain read failed: {e}"),
     };
     let pubkey_package = match secrets.get_secret(&kdf_labels::frost_pubkey_package(&user_id)) {

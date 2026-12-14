@@ -488,3 +488,102 @@ async fn locking_custody_on_request_seals_the_vault_and_leaves_the_session() {
     );
     assert_eq!(fresh.read_file(USER, PATH).await.expect("reads again"), b"back in five");
 }
+
+/// `USER` held by an issuing device and joined to another under `TEST_PASSPHRASE`: the
+/// joined device's environment and a client holding the session the join opened.
+async fn a_joined_device() -> (TestEnv, TestEnv, KottonClient) {
+    crate::common::pair_local_only();
+    let mut issuer = TestEnv::spawn().await;
+    issuer.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let issuing =
+        std::mem::replace(&mut issuer.client, crate::common::connect_when_ready(&issuer.endpoint, "issuer").await);
+    let joiner = TestEnv::spawn().await;
+    let joining = crate::common::connect_when_ready(&joiner.endpoint, "joiner").await;
+    let (_issuing, joined, _) = crate::common::enroll_streamed(
+        issuing,
+        joining,
+        USER,
+        "device-n",
+        kotton_schemas::membership::Posture::Full,
+    )
+    .await;
+    (issuer, joiner, joined)
+}
+
+/// What a join hands a device, by the labels an earlier join kept them under.
+fn handed_labels() -> Vec<String> {
+    use kotton_common::crypto::kdf_labels;
+    vec![
+        kdf_labels::frost_share(USER),
+        kdf_labels::frost_pubkey_package(USER),
+        kdf_labels::operational_cek(USER),
+        kdf_labels::operational_cek_epoch(USER),
+        kdf_labels::master_secret_keychain_key(USER),
+    ]
+}
+
+/// **The passphrase given at the join opens the joined device.** Restarted, the device's
+/// vault reads locked; another passphrase is refused and the one the join was given opens
+/// it on a connection holding nothing, whose session then acts.
+#[tokio::test]
+async fn the_passphrase_given_at_the_join_opens_the_joined_device() {
+    let (_issuer, joiner, _joined) = a_joined_device().await;
+    joiner.lock_as_a_restart_would(USER).await;
+
+    let mut fresh = KottonClient::connect_to(joiner.endpoint.clone()).await.expect("connect_to");
+    assert_eq!(fresh.get_unlock_methods(USER).await.expect("pre-auth"), (true, true), "the joined device's methods");
+    assert!(
+        !matches!(fresh.unlock_with_pin(USER, PASSPHRASE).await, Ok(PinUnlock::Unlocked)),
+        "a passphrase the join was not given opened the joined device"
+    );
+    assert_eq!(
+        fresh.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock"),
+        PinUnlock::Unlocked
+    );
+    let state = fresh.get_unlock_state(USER).await.expect("the state");
+    assert!(matches!(state.custody, CustodyState::Open { .. }), "the opened vault: {:?}", state.custody);
+    assert!(fresh.list_users().await.expect("list_users").contains(&USER.to_string()), "the session acts");
+}
+
+/// **`id set-passphrase` on a device joined the earlier way seals what it holds and gives
+/// it a locked state and an end.** The joined device's copy is removed and what the join
+/// handed it, with the warm key and its delegation, is put in its platform's store, as an
+/// earlier join left them. The passphrase set seals a copy that lists what it holds, the
+/// platform's store keeps none of it, the person stands until a time, and once the device
+/// restarts its vault reads locked until that passphrase opens it.
+#[tokio::test]
+async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it_an_end() {
+    use kotton_wire::ipc::StandingState;
+    use kotton_common::crypto::kdf_labels;
+    let (_issuer, joiner, mut joined) = a_joined_device().await;
+    let copy = joiner.base_dir.join("users").join(USER).join("vault.json");
+    let mut earlier = handed_labels();
+    earlier.extend([kdf_labels::warm_signing_key(USER), kdf_labels::warm_key_delegation(USER)]);
+    for label in &earlier {
+        let value = joiner.runtime.secrets().get_secret(label).unwrap().unwrap_or_else(|| "00".repeat(32));
+        joiner.secrets.set_secret(label, &value).unwrap();
+    }
+    std::fs::remove_file(&copy).expect("the joined device's copy is removed");
+
+    joined
+        .set_lock_policy(USER, LockMode::Passphrase, 0, Some(PASSPHRASE))
+        .await
+        .expect("set-passphrase on the earlier-joined device");
+    for label in &earlier {
+        assert_eq!(joiner.secrets.get_secret(label).unwrap(), None, "the platform's store keeps {label}");
+    }
+    let sealed: kotton_crypto::AtRestVault =
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy is sealed")).unwrap();
+    assert_eq!(
+        sealed.entries.as_deref(),
+        Some(&["master_secret", "cek", "device_key", "threshold_share", "threshold_package"].map(String::from)[..]),
+        "the copy lists what the device holds"
+    );
+    let state = joined.get_unlock_state(USER).await.expect("the state");
+    assert!(matches!(state.custody, CustodyState::Open { .. }), "the vault: {:?}", state.custody);
+    assert!(matches!(state.standing, Some(StandingState::Until { .. })), "the person's standing: {:?}", state.standing);
+
+    joiner.lock_as_a_restart_would(USER).await;
+    assert_eq!(joined.get_unlock_state(USER).await.expect("the state").custody, CustodyState::Locked);
+    assert_eq!(joined.unlock_with_pin(USER, PASSPHRASE).await.expect("unlock"), PinUnlock::Unlocked);
+}

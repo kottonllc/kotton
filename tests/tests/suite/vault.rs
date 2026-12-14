@@ -1648,7 +1648,7 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_
     // handed out, so nobody is handed a code they would be refused on.
     let keyless = within("a vault told no keys", spawn_vault_at(&bx.relay_addr, "keyless")).await;
     let keyless_door = within("its door", connect_when_ready(&keyless.ipc, "keyless door")).await;
-    let mut frames = keyless_door.device_invite_stream("jo", 60, Some("vault")).await.expect("the door answers");
+    let mut frames = keyless_door.device_invite_stream("jo", 60, Some("vault"), None).await.expect("the door answers");
     match within("the keyless vault's answer", frames.recv()).await {
         Some(UserResponse::Error { message }) => assert!(
             message.contains("refused this node's reservation") && message.contains("nothing was minted"),
@@ -3318,7 +3318,7 @@ async fn a_vault_with_no_reach_set_and_a_stale_relay_url_in_its_environment_stan
         UserResponse::NodeRelayResult { relay_url, relay_key, .. } => assert_eq!((relay_url, relay_key), (None, None)),
         other => panic!("{other:?}"),
     }
-    let mut rx = door.device_invite_stream("sam", 60, None).await.expect("the door takes the ask");
+    let mut rx = door.device_invite_stream("sam", 60, None, None).await.expect("the door takes the ask");
     match within("the invite's answer", rx.recv()).await {
         Some(UserResponse::Error { message }) => {
             assert_eq!(message, kvaultd::control::NO_RELAY);
@@ -3762,7 +3762,7 @@ async fn a_vault_that_is_not_the_credentials_is_refused_at_the_operators_admit()
 
     // The other vault's invite, confirmed on sight at its door.
     let other_door = within("the other vault's door", connect_when_ready(&other.ipc, "other door")).await;
-    let mut rx_v = other_door.device_invite_stream("lee", 120, Some("vault")).await.expect("device_invite_stream");
+    let mut rx_v = other_door.device_invite_stream("lee", 120, Some("vault"), None).await.expect("device_invite_stream");
     let invite = match within("the other vault's invite", rx_v.recv()).await {
         Some(UserResponse::PairAdvertising { code, .. }) => code.expose().to_string(),
         other => panic!("the first frame is the invite, got {other:?}"),
@@ -4628,7 +4628,7 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
     // The landlord mints the invite. Its first frame is the invite itself.
     let door = connect_when_ready(&vault.ipc, "vault door").await;
     let mut rx_v = door
-        .device_invite_stream("alice", 120, Some("vault"))
+        .device_invite_stream("alice", 120, Some("vault"), None)
         .await
         .expect("device_invite_stream");
     let invite = match rx_v.recv().await {
@@ -4802,7 +4802,7 @@ async fn an_invite_for(
 ) -> (String, tokio::task::JoinHandle<()>, tokio::sync::watch::Receiver<Option<u32>>) {
     let door = connect_when_ready(&vault.ipc, "vault door").await;
     let mut rx_v = door
-        .device_invite_stream(pool, 120, Some("vault"))
+        .device_invite_stream(pool, 120, Some("vault"), None)
         .await
         .expect("device_invite_stream");
     let invite = match within("the vault's invite", rx_v.recv()).await {
@@ -6440,7 +6440,7 @@ async fn vault_mints_an_invite(
     let door = within("connecting to the vault's door", connect_when_ready(ipc, "vault door")).await;
     let mut rx = within(
         "asking the vault for an invite",
-        door.device_invite_stream(user, INVITE_TTL_SECONDS, Some(label)),
+        door.device_invite_stream(user, INVITE_TTL_SECONDS, Some(label), None),
     )
     .await
     .expect("device_invite_stream");

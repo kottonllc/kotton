@@ -76,7 +76,8 @@ pub use pin_wrap::{unwrap_seed, wrap_seed, WrappedSeed};
 pub use suite::Ed25519Suite;
 pub use suite::ED25519_LIBRARY_TAG;
 pub use vault::{
-    open_vault, seal_vault, AtRestVault, EntryWrap, FourthEntry, Opened, OperationalRoots, SealedFourth, SealedRoot,
-    SealsTheFourth, AN_EARLIER_FORM_IS_REFUSED,
+    open_listed_vault, open_vault, seal_listed_vault, seal_vault, AtRestVault, EntryWrap, FourthEntry, ListedEntries,
+    ListedSealed, Opened, OpenedListed, OperationalRoots, SealedFourth, SealedRoot, SealedUnderTheEntryKey,
+    SealsTheFourth, SealsUnderTheEntryKey, AN_EARLIER_FORM_IS_REFUSED, THRESHOLD_PACKAGE_MAX, THRESHOLD_SHARE_MAX,
 };
 pub use warm_key::{verify_warm_key_delegation, WarmKeyDenied};

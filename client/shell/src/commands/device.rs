@@ -324,7 +324,7 @@ impl Command for DeviceCommand {
             }
         };
         let (code, as_name) = join_args(&args[1..]);
-        Some(join_identity(&client, user, &code, as_name.as_deref()).await)
+        Some(join_identity(&client, user, &code, as_name.as_deref(), &mut crate::Asking::here()).await)
     }
 }
 
@@ -402,7 +402,7 @@ impl DeviceCommand {
         let (code, as_name) = join_args(args);
         let user_id = state.user_id.clone();
         let client = state.client.lock().await;
-        join_identity(&client, &user_id, &code, as_name.as_deref()).await
+        join_identity(&client, &user_id, &code, as_name.as_deref(), &mut state.asking).await
     }
 
     /// `device name [NAME]` — show or set this device's announced name.
@@ -690,19 +690,29 @@ fn still_acts_line(acting: &str, user: &str) -> String {
 /// It sends only `DeviceJoin` and `PairConfirmCode`, which the daemon answers before
 /// anyone is signed in, so `client` may present no session; the session the
 /// ceremony issues is kept by `device_join_stream` itself.
+///
+/// The keys the join is handed are sealed on this device under a passphrase, asked
+/// first ([`join_passphrase`]); where nobody is here to answer, or the one typed is
+/// refused, nothing is dialled.
 pub(crate) async fn join_identity(
     client: &KottonClient,
     user: &str,
     code: &str,
     as_name: Option<&str>,
+    asking: &mut crate::Asking,
 ) -> Result<CommandOutput> {
+    let held = client.keeps_a_passphrase_for(user).await?;
+    let passphrase = match join_passphrase(asking, user, held)? {
+        Ok(passphrase) => passphrase,
+        Err(refused) => return Ok(refused),
+    };
     if code.is_empty() {
         ui::body("looking for a device offering to pair on this network…");
     } else {
         ui::body("connecting to your other device…");
     }
     let mut rx = client
-        .device_join_stream(user, code, as_name)
+        .device_join_stream(user, code, as_name, Some(&passphrase))
         .await
         .map_err(|e| anyhow::anyhow!("device join: {e}"))?;
     // The joiner dials out; there's no offer window to count down against.
@@ -718,6 +728,50 @@ pub(crate) async fn join_identity(
         }
     }
     Ok(outcome)
+}
+
+/// Ask for the passphrase a join seals the person's keys under on this device, as every
+/// passphrase is chosen ([`crate::secret::choose_new_passphrase`]). Where this device
+/// already keeps their keys it is the passphrase they are kept under, which the daemon
+/// checks. `Err` is the refusal to answer, with nothing dialled: nobody is here to answer,
+/// or what was typed is refused.
+pub(crate) fn join_passphrase(
+    asking: &mut crate::Asking,
+    user: &str,
+    held: bool,
+) -> std::io::Result<Result<String, CommandOutput>> {
+    use crate::secret::{choose_new_passphrase, NewPassphrase};
+    let chosen = if held {
+        let mut said = vec![Out::Note(
+            "This device already keeps your keys under a passphrase; the keys this join is handed are sealed \
+             under it too."
+                .to_string(),
+        )];
+        match asking.hidden_after(&mut said, &format!("passphrase for '{user}' on this device (hidden)"))? {
+            Some(given) if given.is_empty() => NewPassphrase::Refused("no passphrase was given".to_string()),
+            Some(given) => NewPassphrase::Chosen(given),
+            None => NewPassphrase::NobodyToAsk,
+        }
+    } else {
+        let mut said = vec![Out::Note(
+            "Choose the passphrase that unlocks your keys on this device: the keys this join is handed are \
+             sealed under it."
+                .to_string(),
+        )];
+        let question = format!("passphrase for '{user}' on this device (hidden, Enter to accept the suggestion)");
+        choose_new_passphrase(asking, &mut said, &question)?
+    };
+    Ok(match chosen {
+        NewPassphrase::Chosen(passphrase) => Ok(passphrase),
+        NewPassphrase::NobodyToAsk => Err(CommandOutput::fail(
+            format!(
+                "a join seals your keys on this device under a passphrase, and nobody is here to choose one; \
+                 run `kotton id join {user}` at a terminal. Nothing was dialled"
+            ),
+            None,
+        )),
+        NewPassphrase::Refused(why) => Err(CommandOutput::fail(format!("{why}; nothing was dialled"), None)),
+    })
 }
 
 pub(crate) async fn run_ceremony(
@@ -800,7 +854,7 @@ pub(crate) async fn run_ceremony_to(
             }
             UserResponse::PairAwaitingPeer => ui::body("waiting for the other device to confirm…"),
             UserResponse::PairTransferring => ui::body("setting things up…"),
-            UserResponse::PairingComplete { node, relay_offer, not_handed, .. } => {
+            UserResponse::PairingComplete { node, relay_offer, not_handed, nothing_sealed, .. } => {
                 ui::blank();
                 let (words, name) = greeting(role, Some(&node.id));
                 ui::greet(words, &name);
@@ -813,6 +867,9 @@ pub(crate) async fn run_ceremony_to(
                 }
                 for line in not_handed_lines(&node.id, &not_handed) {
                     ui::body(&line);
+                }
+                if let Some(words) = nothing_sealed {
+                    ui::body(&words);
                 }
                 let mut taken = None;
                 if let Some(line) = relay_offer {
@@ -2289,6 +2346,7 @@ mod tests {
                 user_id: "alice".into(),
                 code: SecretText::new(""),
                 as_name: None,
+                passphrase: Some(SecretText::new("")),
             },
             UserRequest::PairConfirmCode {
                 user_id: "alice".into(),
@@ -2298,6 +2356,31 @@ mod tests {
         ] {
             assert!(!request.requires_session(), "{} needs a session", request.variant_name());
         }
+    }
+
+    /// **A join asks for the passphrase it seals the keys under before it dials.** Nobody
+    /// here to answer is refused with the command to run at a terminal; a typed one that
+    /// does not clear the bar is refused; the suggestion is taken with Enter.
+    #[test]
+    fn a_join_asks_for_its_passphrase_before_it_dials() {
+        for held in [false, true] {
+            let refused = super::join_passphrase(&mut crate::Asking::Nobody, "alice", held).unwrap().unwrap_err();
+            let said = format!("{:?}", refused.out);
+            assert!(said.contains("kotton id join alice") && said.contains("Nothing was dialled"), "{said}");
+        }
+
+        let given = |answers: &[&str]| crate::Asking::Given(answers.iter().map(|a| a.to_string()).collect());
+        let weak = super::join_passphrase(&mut given(&["abc", "abc"]), "alice", false).unwrap().unwrap_err();
+        assert!(format!("{:?}", weak.out).contains("nothing was dialled"), "{:?}", weak.out);
+        let taken = super::join_passphrase(&mut given(&[""]), "alice", false).unwrap().expect("the suggestion is taken");
+        assert!(!taken.is_empty());
+
+        // Where this device already keeps the person's keys, the passphrase they are kept
+        // under is asked for once, and no new one is offered.
+        let kept = super::join_passphrase(&mut given(&["the one it keeps"]), "alice", true).unwrap().expect("asked");
+        assert_eq!(kept, "the one it keeps");
+        let none = super::join_passphrase(&mut given(&[""]), "alice", true).unwrap().unwrap_err();
+        assert!(format!("{:?}", none.out).contains("nothing was dialled"), "{:?}", none.out);
     }
 
     /// At a terminal, `device join` is the one `device` line that runs without a

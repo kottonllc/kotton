@@ -181,6 +181,8 @@ async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<Han
                 // A vault joins as itself: it announces and proves its own key, whichever
                 // tenant the join is for, and keeps no person's key.
                 kotton_peer::relay_keys::StandsAs::Node,
+                // Nothing a vault's join keeps is sealed under a passphrase.
+                None,
             )
             .await
             .map(HandlerOutput::Stream)
@@ -437,6 +439,8 @@ pub async fn mint_invite(
         // A vault stands as itself: it announces its own key, and the invite's reservation
         // presents the key held under the vault's own name, whichever tenant the invite is for.
         kotton_peer::relay_keys::StandsAs::Node,
+        // Nothing a vault's join keeps is sealed under a passphrase.
+        None,
     )
     .await
 }

@@ -260,7 +260,7 @@ impl FrostSigner {
             Ok(Some(s)) => s,
             Ok(None) => {
                 return UserResponse::Error {
-                    message: "no FROST share on this node — not enrolled in the threshold"
+                    message: "no FROST share is held on this node: it is locked, or not enrolled in the threshold"
                         .to_string(),
                 };
             }

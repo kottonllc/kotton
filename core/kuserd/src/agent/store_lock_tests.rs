@@ -274,7 +274,7 @@ fn spawn_join(ctx: &AgentContext) -> JoinHandle<UserResponse> {
             &ctx.db,
             &ctx.sessions,
             "alice",
-            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            None,
             None,
             joined,
         )
@@ -496,4 +496,40 @@ async fn a_list_that_cannot_be_read_skips_no_close_and_changes_nothing_else() {
 
     std::fs::write(&list, &as_it_was).unwrap();
     assert!(custody_window::registered_exactly(&ctx.base, "alice"), "the device's list lost alice");
+}
+
+/// **That nothing of a person is kept here is said only to that person's own session.**
+/// Alice is created and unlocked, then locked on request, and her copy removed: the device
+/// keeps nothing of hers. On her connection the unlock state says nothing is kept; on a
+/// connection holding no session, and on bob's, it reads as locked, as for anyone who is.
+/// While her copy stands, her own connection reads locked.
+#[tokio::test]
+async fn that_nothing_is_kept_is_said_only_to_the_persons_own_session() {
+    let temp = a_base();
+    let daemon = created_then_booted(temp.path(), &["alice", "bob"]).await;
+    let ctx = daemon.agent_context();
+    let alices = unlocked(&ctx, "alice").await;
+    let bobs = unlocked(&ctx, "bob").await;
+    let locked = send(&ctx, &alices, UserRequest::LockCustody { user_id: "alice".into() }).await;
+    assert!(matches!(locked, UserResponse::CustodyLocked), "the lock on request: {locked:?}");
+    let custody = |answer: UserResponse| match answer {
+        UserResponse::UnlockState { custody, .. } => custody,
+        other => panic!("the unlock state: {other:?}"),
+    };
+    let state = || UserRequest::GetUnlockState { user_id: "alice".into() };
+    assert_eq!(custody(send(&ctx, &alices, state()).await), kotton_wire::ipc::CustodyState::Locked, "her copy stands");
+
+    std::fs::remove_file(temp.path().join("users").join("alice").join("vault.json")).expect("her copy is removed");
+    assert_eq!(
+        custody(send(&ctx, &alices, state()).await),
+        kotton_wire::ipc::CustodyState::NothingKept,
+        "her own session is not told that nothing of hers is kept"
+    );
+    for (who, conn) in [("no session", conn()), ("bob's session", bobs)] {
+        assert_eq!(
+            custody(send(&ctx, &conn, state()).await),
+            kotton_wire::ipc::CustodyState::Locked,
+            "{who} is told what this device keeps of alice"
+        );
+    }
 }

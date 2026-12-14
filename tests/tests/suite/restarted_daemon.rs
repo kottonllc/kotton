@@ -689,3 +689,53 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
         }
     }
 }
+
+/// **A joined device that restarts holds nothing of what the join handed until its
+/// passphrase opens it.** A device joins `USER` under the passphrase chosen for it; once it
+/// restarts, its vault reads locked and its person is not answered for their other
+/// devices, and its platform's store holds none of what it was handed.
+/// Unlocked under that passphrase, the vault opens, the person is answered again and the
+/// share reads, from memory.
+#[tokio::test]
+async fn a_joined_device_restarted_is_locked_and_unanswered_until_its_passphrase_opens_it() {
+    use kotton_common::crypto::kdf_labels;
+    use kotton_wire::ipc::{CustodyState, StandingState};
+    crate::common::pair_local_only();
+    let mut issuer = TestEnv::spawn().await;
+    issuer.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let issuing = std::mem::replace(&mut issuer.client, crate::common::connect_when_ready(&issuer.endpoint, "issuer").await);
+    let joiner = TestEnv::spawn().await;
+    let joining = crate::common::connect_when_ready(&joiner.endpoint, "joiner").await;
+    let (_issuing, mut joined, _) =
+        crate::common::enroll_streamed(issuing, joining, USER, "device-n", kotton_schemas::membership::Posture::Full).await;
+
+    let open = joined.get_unlock_state(USER).await.expect("the joined device's state");
+    assert!(matches!(open.custody, CustodyState::Open { .. }), "the join left the vault {:?}", open.custody);
+
+    joiner.lock_as_a_restart_would(USER).await;
+    let cold = joined.get_unlock_state(USER).await.expect("the restarted device's state");
+    assert_eq!(cold.custody, CustodyState::Locked, "the restarted device's vault");
+    assert_eq!(cold.standing, Some(StandingState::NotStanding), "the restarted device answers for its person");
+    for label in [
+        kdf_labels::frost_share(USER),
+        kdf_labels::frost_pubkey_package(USER),
+        kdf_labels::operational_cek(USER),
+        kdf_labels::operational_cek_epoch(USER),
+        kdf_labels::master_secret_keychain_key(USER),
+        kdf_labels::warm_signing_key(USER),
+        kdf_labels::warm_key_delegation(USER),
+    ] {
+        assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
+        assert_eq!(joiner.runtime.secrets().get_secret(&label).unwrap(), None, "{label} reads while locked");
+    }
+
+    assert_eq!(
+        joined.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock"),
+        PinUnlock::Unlocked
+    );
+    let opened = joined.get_unlock_state(USER).await.expect("the unlocked device's state");
+    assert!(matches!(opened.custody, CustodyState::Open { .. }), "the unlocked vault {:?}", opened.custody);
+    assert!(matches!(opened.standing, Some(StandingState::Until { .. })), "unanswered after the unlock: {:?}", opened.standing);
+    assert!(joiner.runtime.secrets().get_secret(&kdf_labels::frost_share(USER)).unwrap().is_some(), "the share reads");
+    assert_eq!(joiner.secrets.get_secret(&kdf_labels::frost_share(USER)).unwrap(), None, "the unlock wrote the share");
+}

@@ -205,7 +205,7 @@ async fn join_identity(client: &mut KottonClient) -> anyhow::Result<Option<Strin
     let code = code.trim().to_string();
 
     ui::blank();
-    let outcome = crate::commands::join_identity(client, &name, &code, None).await?;
+    let outcome = crate::commands::join_identity(client, &name, &code, None, &mut crate::Asking::Terminal).await?;
     if outcome.exit_code != crate::commands::ExitCode::Success {
         anyhow::bail!(
             "{}",
