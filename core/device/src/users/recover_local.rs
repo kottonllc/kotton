@@ -219,7 +219,7 @@ mod tests {
     /// held for alice, `install` returns for a device that holds her key log, and no dial came
     /// to the hold; the admissions that follow it come to the hold. A dial made other than
     /// through those points is held off by
-    /// `the_local_sections_source_names_no_connection`.
+    /// `the_local_sections_source_names_no_connection`, in `recover`'s cases.
     #[tokio::test]
     async fn a_recoverys_local_section_dials_nobody() {
         let temp = tempfile::tempdir().unwrap();
@@ -308,20 +308,6 @@ mod tests {
             assert!(format!("{e:#}").contains(said) && format!("{e:#}").contains(unchanged), "{case}: {e:#}");
             assert_eq!(rt.device_public_key("alice").map(|k| *k.as_bytes()), read_before, "{case}: another device key reads for her");
             assert!(rows(&pool).await.is_empty(), "{case}: the node the line added was left");
-        }
-    }
-
-    /// **The local section's source names no connection.** The file's code above its cases
-    /// names no dialer, no connect, no sealed verb, and neither of the calls that dial, so the
-    /// local section can dial no node whichever way it would.
-    #[test]
-    fn the_local_sections_source_names_no_connection() {
-        // A checkout may end its lines in CRLF (Git for Windows does by default).
-        let whole = include_str!("recover_local.rs").replace("\r\n", "\n");
-        let code = &whole[..whole.find("#[cfg(test)]\nmod tests").expect("the cases are where they are")];
-        let lower = code.to_lowercase();
-        for word in ["dialer", ".connect(", "send_sealed", "fetch_material", "admit_at"] {
-            assert!(!lower.contains(word), "the local section names `{word}`");
         }
     }
 

@@ -160,11 +160,29 @@ pub async fn peer_readdress(
     Ok(Some(node))
 }
 
+/// What [`take_back_added`] did with the node row it was asked to take back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakenBack {
+    /// There was no such row.
+    Absent,
+    /// The row was used since it was added, and is left as it is: its posture is set, or a
+    /// drive of the person's is recorded through it.
+    Kept,
+    /// The row was as added, and is removed.
+    Removed,
+}
+
 /// Take back a node row that a request added and nothing has used since: the
 /// row, and its key from the live allowlist unless another row on this
 /// machine (another person's, say, who keeps a drive on the same vault) still
 /// pairs it. What the daemon's `Recover` runs when the words are refused, for
 /// the node it added for the line (`kotton_device::users::recover`).
+///
+/// A row used since it was added is left, and the answer says so: one whose posture is
+/// set, or that a drive of the person's is recorded through. Whether it was used and its
+/// removal are one immediate transaction, the kind [`super::drives::record`] takes, so a
+/// drive recorded through the row comes wholly before the take-back, which then leaves the
+/// row, or wholly after it, which then finds no row and records nothing.
 ///
 /// Unlike a revoke ([`revoke_named`]) it touches no membership record: a node added by
 /// address was never a member, and the person's set may not be open here.
@@ -175,15 +193,19 @@ pub async fn take_back_added(
     paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
     user_id: &str,
     device_did: &str,
-) -> io::Result<()> {
-    let Some(node) = network_db::get_paired_node(db, user_id, device_did).await? else {
-        return Ok(());
+) -> io::Result<TakenBack> {
+    let key = match network_db::delete_unused_paired_node(db, user_id, device_did).await? {
+        network_db::UnusedRow::Absent => return Ok(TakenBack::Absent),
+        network_db::UnusedRow::Kept => return Ok(TakenBack::Kept),
+        network_db::UnusedRow::Deleted(key) => key,
     };
-    network_db::delete_paired_node(db, user_id, device_did).await?;
-    if !still_paired(db, &node.public_key).await? {
-        unadmit(paired_keys, &node.public_key);
+    // Bytes of another length were never a key on the allowlist.
+    if let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) {
+        if !still_paired(db, &key).await? {
+            unadmit(paired_keys, &key);
+        }
     }
-    Ok(())
+    Ok(TakenBack::Removed)
 }
 
 /// Take `key` off the live allowlist. Bytes the Ed25519 rule refuses are no key, so they
@@ -3836,5 +3858,55 @@ mod a_cosigners_answer {
         assert!(unread.starts_with("the co-signer's round reply did not read: `"), "{unread}");
         assert!(!unread.contains('\n') && !unread.contains("no `round`"), "{unread}");
         assert_eq!(said(UserResponse::VaultFull { held: 17, quota: 9 }), "the co-signer answered `VaultFull`");
+    }
+}
+
+#[cfg(test)]
+mod take_back {
+    use super::*;
+
+    /// **A take-back leaves a row used since it was added, and says so; a row as added is
+    /// removed.** Three of alice's rows: one as added, one whose posture is set, and one a
+    /// drive is recorded through with no posture on it. Only the first is removed, and only
+    /// its key leaves the allowlist; the drive stands.
+    #[tokio::test]
+    async fn a_take_back_leaves_a_row_used_since_and_removes_one_as_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("agent.db"))
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate!("../device/migrations").run(&pool).await.unwrap();
+        let db = Arc::new(pool);
+
+        let key = |n: u8| VerifyingKey::from_bytes(&SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()).unwrap();
+        let did = |k: &VerifyingKey| kotton_crypto::DidKeyMethod::from_public_key_bytes(k.as_bytes()).unwrap().to_string();
+        let (as_added, postured, driven) = (key(31), key(32), key(33));
+        network_db::insert_paired_node(&db, "as-added", "alice", &as_added, "[]", 0, None).await.unwrap();
+        network_db::insert_paired_node(&db, "postured", "alice", &postured, "[]", 0, Some("gateway")).await.unwrap();
+        network_db::insert_paired_node(&db, "driven", "alice", &driven, "[]", 0, None).await.unwrap();
+        super::super::drives::record(&db, "alice", driven.as_bytes()).await.unwrap();
+        // The drive alone, with the posture its record set taken off again.
+        sqlx::query("UPDATE paired_nodes SET posture = NULL WHERE user_id = 'alice' AND public_key = ?")
+            .bind(driven.as_bytes().as_slice())
+            .execute(db.as_ref())
+            .await
+            .unwrap();
+        let paired_keys = Arc::new(RwLock::new(HashSet::from([as_added, postured, driven])));
+
+        for (k, want) in [(&postured, TakenBack::Kept), (&driven, TakenBack::Kept), (&as_added, TakenBack::Removed)] {
+            let taken = take_back_added(&db, &paired_keys, "alice", &did(k)).await.unwrap();
+            assert_eq!(taken, want, "the take-back of {}", did(k));
+        }
+        assert_eq!(take_back_added(&db, &paired_keys, "alice", &did(&as_added)).await.unwrap(), TakenBack::Absent);
+
+        assert!(network_db::get_paired_node(&db, "alice", &did(&as_added)).await.unwrap().is_none());
+        for k in [&postured, &driven] {
+            assert!(network_db::get_paired_node(&db, "alice", &did(k)).await.unwrap().is_some(), "a used row was removed");
+        }
+        let drives = super::super::drives::list(&db, "alice").await.unwrap();
+        assert!(drives.iter().any(|d| d.node.public_key == *driven.as_bytes()), "the drive went with the take-back");
+        let admitted = paired_keys.read().unwrap().clone();
+        assert_eq!(admitted, HashSet::from([postured, driven]), "the allowlist after the take-backs");
     }
 }

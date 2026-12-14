@@ -98,7 +98,9 @@
 //!   re-addressed is left at the line's address, and the refusal says so. A row added and
 //!   since used is kept: one whose posture is set, or that a drive is recorded through,
 //!   as another recovery of the person may have done while this one fetched; the refusal
-//!   says it is kept. The claim a door made is the door's to take back.
+//!   says it is kept. Whether the row was used and its removal are one transaction, the
+//!   kind a drive's record takes, so a drive is recorded wholly before a take-back or
+//!   wholly after it. The claim a door made is the door's to take back.
 //! - **Proved: the vault is recorded as the person's drive**, by [`install`], through the one writer
 //!   ([`kotton_peer::daemon::drives::record`]), with the row's posture `blind-storage`,
 //!   the record enrolling the vault writes. Only after the proof, so words that prove
@@ -123,6 +125,7 @@ use kotton_crypto::try_mnemonic_to_seed32;
 use kotton_identity::kel_store;
 use kotton_net::transport::{AwaitingAnswer, MakesClaim};
 use kotton_wire::ipc::{SealedVerb, UserResponse};
+use kotton_peer::daemon::nodes::TakenBack;
 use kotton_wire::kel::KelEvent;
 use kotton_wire::peer::PairedNode;
 use sqlx::SqlitePool;
@@ -314,7 +317,7 @@ fn said_of(left: Result<Left>) -> String {
     match left {
         Ok(Left::Nothing) => String::new(),
         Ok(Left::Kept(label)) => format!(
-            "; the node '{label}' this recovery added for the line is kept, because a drive of yours is reached through it"
+            "; the node '{label}' this recovery added for the line is kept, because it has been used since this recovery added it"
         ),
         Err(e) => format!("; and {e:#}"),
     }
@@ -323,7 +326,8 @@ fn said_of(left: Result<Left>) -> String {
 /// Take back the node a recovery added for the line, where it added one and it is as it was
 /// added ([`kotton_peer::daemon::nodes::take_back_added`]); a node it re-addressed or found is
 /// left. A row added and used since is kept: one whose posture is set, which recording a
-/// drive through it sets, or that a drive of the person's is recorded through.
+/// drive through it sets, or that a drive of the person's is recorded through. Whether it
+/// was used and its removal are one transaction there; nothing is read here.
 async fn take_back(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, vault: Option<&LineVault>) -> Result<Left> {
     let Some(node) = vault.map(|v| &v.node).filter(|n| n.added) else {
         return Ok(Left::Nothing);
@@ -336,18 +340,13 @@ async fn take_back(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str,
             node.label
         )
     };
-    let row = kotton_peer::daemon::db::get_paired_node(db, user_id, &node.did).await.map_err(|e| still_paired(&e))?;
-    let Some(row) = row else {
-        return Ok(Left::Nothing);
-    };
-    let drives = kotton_peer::daemon::drives::list(db, user_id).await.map_err(|e| still_paired(&e))?;
-    if row.posture.is_some() || drives.iter().any(|d| d.node.device_did == row.device_did) {
-        return Ok(Left::Kept(node.label.clone()));
-    }
-    kotton_peer::daemon::nodes::take_back_added(db, &set_of(runtime, user_id), user_id, &node.did)
+    let taken = kotton_peer::daemon::nodes::take_back_added(db, &set_of(runtime, user_id), user_id, &node.did)
         .await
         .map_err(|e| still_paired(&e))?;
-    Ok(Left::Nothing)
+    Ok(match taken {
+        TakenBack::Kept => Left::Kept(node.label.clone()),
+        TakenBack::Absent | TakenBack::Removed => Left::Nothing,
+    })
 }
 
 /// What [`fetch`] reads before anything is written: the words as a phrase's seed, with the
@@ -892,6 +891,18 @@ pub(super) mod tests {
         assert_eq!(*dial, dial_holds::Dial::Admission);
         let refused = ended.clone().expect("the admission ended").expect_err("the admission was admitted");
         assert!(refused.contains("nothing is dialled"), "the admission dialled an address: {refused}");
+    }
+
+    /// **The local section's source names no connection.** `recover_local.rs`, its cases
+    /// included, names no dialer, no connect, no sealed verb, and neither of the calls that
+    /// dial, so the local section can dial no node whichever way it would. The case is here,
+    /// beside the calls that dial, so the file it reads holds none of the words it looks for.
+    #[test]
+    fn the_local_sections_source_names_no_connection() {
+        let lower = include_str!("recover_local.rs").to_lowercase();
+        for word in ["dialer", ".connect(", "send_sealed", "fetch_material", "admit_at"] {
+            assert!(!lower.contains(word), "the local section names `{word}`");
+        }
     }
 
     /// **A fetch writes nothing the person's lock orders.** On a device that holds alice's key
