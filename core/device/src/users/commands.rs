@@ -905,8 +905,9 @@ pub async fn add_recovery_phrase(
 ///
 /// **The vault follows the key.** A person with a vault keeps the durable copy of
 /// their roots there, and every unlock restores what it seals; a rotation that
-/// left it sealing the retired key would be undone by the next restart. So the
-/// vault is re-sealed under `credential` once the new key is stored. Custody
+/// left it sealing the retired key would be undone by the next restart. So a
+/// staged vault is sealed around the new key under `credential` before the key
+/// log is appended. Custody
 /// holds the roots and never the credential, nor the key derived from it, so the
 /// credential is asked for — the same reason `bind_device` asks — and proved by
 /// opening the vault **before** anything irreversible. The new vault is sealed
@@ -914,8 +915,8 @@ pub async fn add_recovery_phrase(
 /// either lands with its vault or leaves nothing changed; a crash between the two
 /// is finished by the next unlock. Two refusals, both with
 /// nothing changed: a person with a vault and no credential, and a person with a
-/// vault who is locked, whose retiring key reads as absent and would otherwise be
-/// kept by nobody.
+/// vault who is locked, for whom memory custody holds no identity key, which
+/// would otherwise be kept by nobody.
 ///
 /// **The key it retires is read once.** For a person with a vault it is read
 /// from memory custody alone ([`ProvisioningHost::held_identity_key`]), whatever
@@ -1037,8 +1038,9 @@ pub async fn rotate_identity_via_mnemonic(
         ) {
             Ok(true) => {
                 if let Err(e) = kotton_identity::provisioning::commit_staged_vault(rt, user_id) {
-                    // The key is rotated and stored; the sealed copy of it is
-                    // whole beside the vault, and the next unlock renames it in.
+                    // The key log installs the new key, and the staged vault
+                    // sealing it is whole beside the vault; the next unlock
+                    // renames it in.
                     tracing::warn!(
                         user_id = %user_id,
                         "the key was rotated and its vault is staged; the next unlock \

@@ -14,9 +14,10 @@
 //! The two calls for a person's identity key go to custody's read and
 //! replacement of a root held in memory. The six calls for a person's device
 //! key, and the three for a sealed copy's copy secret, go to the runtime's own
-//! handle of custody's calls for them, which the runtime keeps private, and each is handed a token only `core/identity`'s
-//! provisioning makes, which it does nothing with: the reads their own, and the
-//! keeps, the adoption, the take, the clear and the removals another.
+//! handle of custody's calls for them, which the runtime keeps private, and
+//! each is handed a token only `core/identity`'s provisioning makes, which it
+//! does nothing with: the reads their own, and the keeps, the adoption, the
+//! take, the clear and the removals another.
 
 use kotton_common::crypto::kdf_labels;
 use kotton_identity::provisioning::{FromProvisioning, ReadFromProvisioning};

@@ -377,8 +377,8 @@ async fn prove_and_rotate(
     // 4. Rotate onto the person's device key on this device. From here the identity signs
     // with the same key this device presents for them to every peer. The key it retires
     // is read here, once, and handed to the rotation, which keeps it sealed to the new
-    // key: a read that cannot answer refuses, and none is a device that held no key to
-    // keep. The new key is written through the store, and again with the other roots
+    // key: a read that cannot answer refuses, and where the store answers none for the
+    // person there is no key to keep. The new key is written through the store, and again with the other roots
     // below, which the seal then takes.
     let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
     let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
