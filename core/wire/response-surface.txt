@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 194
+# variants: 193
 ActiveSession
     user_id: String
 AppBundlePath
@@ -155,8 +155,6 @@ FrameCarried
     carried: u32
     carrying: Vec<crate::ipc::Carrying>
     room: u32
-FrostSignReply
-    payload: String
 GatewayBytes
     #[serde(with = "crate::base64_bytes")]
     bytes: Vec<u8>

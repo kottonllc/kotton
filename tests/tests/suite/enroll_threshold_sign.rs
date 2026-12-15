@@ -1,29 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! End-to-end: FROST device enrollment + distributed threshold signing across two
-//! daemons (sprint-08). Drives the RFC-0040 committed-SAS pairing ceremony (via the
-//! shared `enroll_streamed` helper) to set up a two-node identity, then a
-//! distributed `threshold_sign` across the two enrolled nodes.
+//! End-to-end: a device joins a person's identity across two daemons. Drives the
+//! RFC-0040 committed-SAS pairing ceremony (via the shared `enroll_streamed` helper)
+//! between an issuer E and a joiner N, then holds what the join leaves: N adopts E's
+//! `did:kel` identity from the delivered log, and E reaches N afterwards as one of the
+//! person's own devices, at the address it holds for N or over the relay.
 //!
-//! Flow:
-//!   1. Issuer E creates user "alice" (1-of-1 seed root) and runs `device add`.
-//!   2. Joiner N runs `device join`, completing the FROST 2-of-2 split; both persist
-//!      their share + the group `PublicKeyPackage`; both record membership.
-//!   3. E learns N's operational listener address (the harness provides it on
-//!      loopback — in production this is presence/relay) and coordinates a
-//!      threshold signature over a message: E co-signs with N over the operational
-//!      peer channel. The round is driven in process
-//!      (`common::threshold_sign_in_process`): no request on any door of a daemon's
-//!      build asks the person's group key to sign bytes the caller supplies, and the
-//!      round is what the `test-support` features of kotton-peer and kuserd compile.
-//!      N answers it over the peer channel through the `FrostSignRound` responder,
-//!      which the suite's daemons are built with.
-//!   4. The 64-byte aggregate verifies as a standard Ed25519 signature under the
-//!      group DID (the DID-preserving split keeps it equal to alice's user DID).
-//!
-//! Self-contained: two in-process daemons on loopback, direct QUIC, no relay.
-//! Reachability over a relay is covered separately by `introduction`.
+//! Self-contained: two in-process daemons on loopback, direct QUIC, and a relay the
+//! case spawns where it says so. The introduction a relay makes between two devices
+//! is `introduction`'s.
 
-use kotton_crypto::ed25519::{Signature, VerifyingKey};
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::remote::RemoteBackend;
 use kotton_secret::MemorySecrets;
@@ -35,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    connect_when_ready, enroll_streamed, init_crypto, threshold_sign_in_process, unique_ipc,
+    connect_when_ready, enroll_streamed, init_crypto, reach_paired_device_in_process, unique_ipc,
     wait_for_daemon,
 };
 
@@ -67,25 +52,12 @@ async fn assert_recorded_at(
 }
 
 
-/// The identity's current group verifying key, read from its key history.
-///
-/// Under `did:kel` (RFC-0038) the user DID is the inception AID, not the key, so the
-/// aggregate threshold signature is checked against the chain's group key — which the
-/// DID-preserving FROST split keeps equal to the identity key.
-///
-/// This used to be `group_vk_from_mnemonic`, rebuilding the inception from the
-/// phrase and taking its key-state — which only worked while the identity key was
-/// mnemonic-derived. It is random now, so the phrase cannot produce it and the
-/// chain is the source. That is also what a real verifier uses: the group key is
-/// public and lives in the KEL, not in anybody's secret.
-fn group_vk_from_chain(base_dir: &std::path::Path, user_id: &str) -> VerifyingKey {
-    kotton_identity::kel_store::resolve_current_key_for(base_dir, user_id, false)
-        .expect("reading the key history")
-        .expect("an identity with a key-state")
-}
-
+/// **A device joins across two nodes, and is reached afterwards as one of the
+/// person's own.** N adopts E's `did:kel` identity from the log E delivered, and E,
+/// given N's peer address, dials the row the join recorded for N and N answers it as
+/// one of alice's devices.
 #[tokio::test]
-async fn enroll_then_threshold_sign_across_two_nodes() {
+async fn a_device_joins_across_two_nodes_and_is_reached_as_one_of_the_persons_own() {
     init_crypto();
 
     // ── Issuer E ──────────────────────────────────────────────────────────────
@@ -100,7 +72,7 @@ async fn enroll_then_threshold_sign_across_two_nodes() {
     .await
     .expect("daemon E");
 
-    // ── Joiner N — runs an operational peer listener so E can co-sign with it ──
+    // ── Joiner N — runs an operational peer listener so E can reach it ────────
     let base_n = tempfile::tempdir().expect("base_n");
     let ipc_n = unique_ipc();
     let secrets_n: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
@@ -122,7 +94,7 @@ async fn enroll_then_threshold_sign_across_two_nodes() {
         Arc::try_unwrap(daemon_n).unwrap_or_else(|_| panic!("sole arc owner for daemon_n"));
     let runtime_n = daemon_n.runtime();
 
-    // Kept as an `Arc`, so the test can coordinate the round on E in process.
+    // Kept as an `Arc`, so the test can dial from E in process.
     let daemon_e = Arc::new(daemon_e);
     let serving_e = Arc::clone(&daemon_e);
     let _task_e = tokio::spawn(async move { serving_e.run().await });
@@ -185,38 +157,19 @@ async fn enroll_then_threshold_sign_across_two_nodes() {
         .await
         .expect("inject N operational address");
 
-    // ── 4. E coordinates a 2-of-2 threshold signature with N. ─────────────────
-    let message = b"sprint-08: a constitutional act co-signed across two enrolled nodes";
-    let sig = threshold_sign_in_process(&daemon_e, "alice", message)
+    // ── 4. E reaches N as one of alice's own devices. ─────────────────────────
+    let reached = reach_paired_device_in_process(&daemon_e, "alice", &node_n.public_key)
         .await
-        .expect("a threshold signature across two nodes");
-
-    assert_eq!(sig.len(), 64, "aggregate is a 64-byte Ed25519 signature");
-
-    // The aggregate verifies under the group key (the DID-preserving split keeps it
-    // equal to alice's identity key; her did:kel AID is the inception, not the key).
-    let group_vk = group_vk_from_chain(base_e.path(), "alice");
-    let sig_arr: [u8; 64] = sig.as_slice().try_into().unwrap();
-    group_vk.verify(message, &Signature::from_bytes(&sig_arr))
-        .expect("distributed threshold signature verifies under the group key");
+        .expect("E reaches the device that joined");
+    assert_eq!(reached.direct, Some(n_op_addr), "E reached N at the address it holds for N");
 }
 
-/// A locked coordinator says it is locked — not that its other devices are missing.
-///
-/// The same two-node enrolment as the test above, then E is taken to the state a
-/// restart leaves it in and asked to sign. Until 2026-09-26 `threshold_sign`
-/// resolved its co-signers with `list_members().await.unwrap_or_default()`, so the
-/// locked store's refusal to list became *no co-signers*, nothing was dialled, and
-/// the round failed for want of a quorum: the person was told N was missing when
-/// the truth was that E could not look. N is here and listening throughout, so
-/// *missing* would be false rather than merely unhelpful.
-///
-/// It ends by unlocking E with the daily credential and signing again, with N
-/// unchanged — so the refusal is shown to be about E's lock, and not about the
-/// enrolment having gone
-/// (`TASK-a-locked-node-reports-no-co-signers-rather-than-that-it-is-locked`).
+/// **A join stands across the issuer's restart and unlock.** The same two-node join,
+/// with a daily credential set on E; then E is taken to the state a restart leaves it
+/// in, unlocked with the daily credential, and reaches N as one of alice's own devices,
+/// with N unchanged throughout.
 #[tokio::test]
-async fn a_locked_coordinator_says_it_is_locked_rather_than_that_it_has_no_co_signers() {
+async fn a_join_stands_across_the_issuers_restart_and_unlock() {
     init_crypto();
     /// Five distinct wordlist words, above the RFC-0053 bar — `restarted_daemon`'s.
     const PASSPHRASE: &str = "abandon-ability-able-about-above";
@@ -288,52 +241,31 @@ async fn a_locked_coordinator_says_it_is_locked_rather_than_that_it_has_no_co_si
         .await
         .expect("inject N operational address");
 
-    let message = b"a quorum that is there, asked for by a node that cannot look";
-
-    // E is the node that restarted. N is untouched: still enrolled, still listening.
+    // E is the node that restarted. N is untouched: still joined, still listening.
     crate::common::lock_as_a_restart_would(&daemon_e, "alice").await;
-
-    let refusal = threshold_sign_in_process(&daemon_e, "alice", message)
-        .await
-        .expect_err("a locked node must refuse to sign, not produce a signature");
-    assert!(
-        refusal.contains("it is locked"),
-        "the refusal says the node is locked, got: {refusal}"
-    );
-    assert!(
-        !refusal.contains("threshold signing failed") && !refusal.contains("co-signer"),
-        "the refusal is the lock, not a failed round or a missing co-signer: {refusal}"
-    );
 
     assert_eq!(
         client_e.unlock_with_pin("alice", PASSPHRASE).await.expect("unlock"),
         kotton::PinUnlock::Unlocked
     );
-    let sig = threshold_sign_in_process(&daemon_e, "alice", message)
+    let reached = reach_paired_device_in_process(&daemon_e, "alice", &node_n.public_key)
         .await
-        .expect("once unlocked, the same two nodes sign");
-    let group_vk = group_vk_from_chain(base_e.path(), "alice");
-    let sig_arr: [u8; 64] = sig.as_slice().try_into().unwrap();
-    group_vk.verify(message, &Signature::from_bytes(&sig_arr))
-        .expect("the signature after the unlock verifies under the group key");
+        .expect("once unlocked, E reaches the device that joined");
+    assert_eq!(reached.direct, Some(n_op_addr), "E reached N at the address it holds for N");
 }
 
-/// The same enroll → threshold-sign flow, but the coordinator reaches the
-/// co-signer **purely over the relay** — no address injection. After enrollment
-/// the only recorded address for the co-signer is the dead bootstrap address, so
-/// `threshold_sign`'s dial falls through the NAT ladder to the relayed tier,
-/// which routes by the co-signer's operational DID (the same op-key DID
-/// enrollment recorded and the co-signer registers its presence/reservation
-/// under). This is the cross-network reachability proof for distributed signing,
-/// the companion to `introduction` (which proves a relayed circuit between two
-/// devices and the introduction that takes them direct).
+/// **A device joins with a relay, and is reached over it when its address is dead.**
+/// Both daemons are told one relay. After the join, E's row for N holds only a dead
+/// address, so E's dial falls through the ladder to the relay, which reaches N by the
+/// operational DID the join recorded and N reserves under. N answers as one of alice's
+/// own devices, naming the relay it reserves at. The companion to `introduction`,
+/// which holds what a relayed circuit goes on to: the introduction that takes two
+/// devices direct.
 ///
-/// Requires a running `kotton-relay` (set `KOTTON_RELAY_ADDR`, e.g. via
-/// `just dev_services`); `#[ignore]`d otherwise, matching the other relay tests.
-/// Run: `KOTTON_RELAY_ADDR=127.0.0.1:7700 cargo test -p kotton-integration-tests \
-///   --test enroll_threshold_sign -- --ignored --nocapture`.
+/// Each run spawns its own `kotton-relay` (`common::relay`); `just e2e_relay` runs
+/// this with the other relay cases.
 #[tokio::test]
-async fn enroll_then_threshold_sign_over_relay() {
+async fn a_device_joins_with_a_relay_and_is_reached_over_it() {
     init_crypto();
 
     let (_relay, relay_addr) = crate::common::relay::spawn().await;
@@ -382,7 +314,7 @@ async fn enroll_then_threshold_sign_over_relay() {
     let daemon_n =
         Arc::try_unwrap(daemon_n).unwrap_or_else(|_| panic!("sole arc owner for daemon_n"));
 
-    // Kept as an `Arc`, so the test can coordinate the round on E in process.
+    // Kept as an `Arc`, so the test can dial from E in process.
     let daemon_e = Arc::new(daemon_e);
     let serving_e = Arc::clone(&daemon_e);
     let _task_e = tokio::spawn(async move { serving_e.run().await });
@@ -396,20 +328,24 @@ async fn enroll_then_threshold_sign_over_relay() {
     let client_n = connect_when_ready(&ipc_n, "client_n").await;
 
     let (_did_e, _f) = client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user E");
-    let (_client_e, _client_n, _node_n) =
+    let (mut client_e, _client_n, node_n) =
         enroll_streamed(client_e, client_n, "alice", "device-n", Posture::Full).await;
 
-    // No peer_add / address injection — reach is entirely via the relay.
-    let message = b"sprint-08: threshold-signed across two nodes, reached via the relay";
-    let sig = threshold_sign_in_process(&daemon_e, "alice", message)
+    // The join recorded N's live address; a dead one in its place leaves E the relay.
+    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    client_e
+        .peer_add("alice", "device-n", &node_n.device_did.to_string(), &hex::encode(node_n.public_key), dead)
         .await
-        .expect("a threshold signature over the relay");
-    assert_eq!(sig.len(), 64);
-
-    let group_vk = group_vk_from_chain(base_e.path(), "alice");
-    let sig_arr: [u8; 64] = sig.as_slice().try_into().unwrap();
-    group_vk.verify(message, &Signature::from_bytes(&sig_arr))
-        .expect("relay-reached threshold signature verifies under the group key");
+        .expect("a dead address for N");
+    let reached = reach_paired_device_in_process(&daemon_e, "alice", &node_n.public_key)
+        .await
+        .expect("E reaches the device that joined, over the relay");
+    assert_eq!(
+        reached.relay_url.as_deref(),
+        Some(format!("http://{relay_addr}").as_str()),
+        "N names the relay it reserves at"
+    );
+    assert_eq!(reached.direct, None, "E reached N directly, not over the relay");
 }
 
 /// A device that completes the FROST join is issued a **working session** — it
@@ -1179,14 +1115,10 @@ async fn blind_enroll_delivers_the_chain_but_no_key_material_e2e() {
 }
 
 /// End-to-end `Cosigner` enrollment (RFC-0036): the issuer enrolls a node
-/// `--cosigner` — it receives a FROST **share** (so it can co-sign with the
-/// quorum) but **no** operational CEK (so it cannot decrypt). The two-axis
-/// posture: identity capability without data capability. Verified two ways: the
-/// joiner holds a share but no CEK, and a `threshold_sign` driven by the issuer
-/// succeeds by co-signing with the cosigner — proving its share is live in the
-/// quorum while it remains data-blind.
+/// `--cosigner`, and it keeps a FROST **share** but **no** operational CEK, so it
+/// cannot decrypt.
 #[tokio::test]
-async fn cosigner_holds_a_share_but_no_data_keys_and_can_co_sign() {
+async fn cosigner_holds_a_share_but_no_data_keys() {
     init_crypto();
 
     let base_e = tempfile::tempdir().expect("base_e");
@@ -1216,14 +1148,10 @@ async fn cosigner_holds_a_share_but_no_data_keys_and_can_co_sign() {
         .start_peer_listener_background(0)
         .await
         .expect("start N operational listener");
-    let op_port_n = crate::common::peer_port(&daemon_n.runtime());
     let daemon_n =
         Arc::try_unwrap(daemon_n).unwrap_or_else(|_| panic!("sole arc owner for daemon_n"));
 
-    // Kept as an `Arc`, so the test can coordinate the round on E in process.
-    let daemon_e = Arc::new(daemon_e);
-    let serving_e = Arc::clone(&daemon_e);
-    let _task_e = tokio::spawn(async move { serving_e.run().await });
+    let _task_e = tokio::spawn(async move { std::sync::Arc::new(daemon_e).run().await });
     let _task_n = tokio::spawn(async move { std::sync::Arc::new(daemon_n).run().await });
     wait_for_daemon(&ipc_e, "daemon E").await;
     wait_for_daemon(&ipc_n, "daemon N").await;
@@ -1232,7 +1160,7 @@ async fn cosigner_holds_a_share_but_no_data_keys_and_can_co_sign() {
     let client_n = connect_when_ready(&ipc_n, "client_n").await;
 
     let (_did_e, _f) = client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user E");
-    let (mut client_e, _client_n, node_n) = enroll_streamed(
+    let (_client_e, _client_n, _node_n) = enroll_streamed(
         client_e,
         client_n,
         "alice",
@@ -1241,7 +1169,7 @@ async fn cosigner_holds_a_share_but_no_data_keys_and_can_co_sign() {
     )
     .await;
 
-    // The cosigner holds a SHARE (can co-sign) but NO CEK (cannot decrypt).
+    // The cosigner holds a share but NO CEK (cannot decrypt).
     use kotton_common::crypto::kdf_labels;
     assert!(
         secrets_n
@@ -1257,30 +1185,6 @@ async fn cosigner_holds_a_share_but_no_data_keys_and_can_co_sign() {
             .is_none(),
         "cosigner holds NO operational CEK — it cannot decrypt"
     );
-
-    // Provide the cosigner's operational address (loopback harness stand-in), then
-    // the issuer co-signs with it: the cosigner's share is live in the quorum.
-    let n_op_addr: SocketAddr = format!("127.0.0.1:{op_port_n}").parse().unwrap();
-    client_e
-        .peer_add(
-            "alice",
-            "cosigner-vps",
-            &node_n.device_did.to_string(),
-            &hex::encode(node_n.public_key),
-            n_op_addr,
-        )
-        .await
-        .expect("inject cosigner operational address");
-
-    let message = b"sprint-08: constitutional act co-signed by a data-blind cosigner";
-    let sig = threshold_sign_in_process(&daemon_e, "alice", message)
-        .await
-        .expect("a threshold signature co-signed with the cosigner");
-    assert_eq!(sig.len(), 64);
-    let group_vk = group_vk_from_chain(base_e.path(), "alice");
-    let sig_arr: [u8; 64] = sig.as_slice().try_into().unwrap();
-    group_vk.verify(message, &Signature::from_bytes(&sig_arr))
-        .expect("cosigner-co-signed threshold signature verifies under the group key");
 }
 
 /// RFC-0038 fleet re-establishment: after a mnemonic rotation, re-enrolling a

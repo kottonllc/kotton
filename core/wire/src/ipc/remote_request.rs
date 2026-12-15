@@ -87,10 +87,6 @@ pub enum RemoteRequest {
         user_id: String,
         path: String,
     },
-    FrostSignRound {
-        user_id: String,
-        payload: String,
-    },
     GatewayBytes {
         link: String,
         #[serde(with = "crate::base64_bytes")]
@@ -556,7 +552,6 @@ impl From<RemoteRequest> for UserRequest {
             RemoteRequest::ConfirmMnemonic { user_id } => UserRequest::ConfirmMnemonic { user_id },
             RemoteRequest::DaemonStatus => UserRequest::DaemonStatus,
             RemoteRequest::DeleteFile { user_id, path } => UserRequest::DeleteFile { user_id, path },
-            RemoteRequest::FrostSignRound { user_id, payload } => UserRequest::FrostSignRound { user_id, payload },
             RemoteRequest::GatewayBytes { link, bytes } => UserRequest::GatewayBytes { link, bytes },
             RemoteRequest::GatewayOpen => UserRequest::GatewayOpen,
             RemoteRequest::GetActiveSession => UserRequest::GetActiveSession,

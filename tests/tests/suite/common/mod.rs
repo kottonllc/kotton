@@ -715,12 +715,10 @@ impl TestEnv {
 
 /// [`TestEnv::lock_as_a_restart_would`] for a daemon a test built itself.
 ///
-/// The two-daemon tests — an enrolment, a threshold signature — construct their
-/// daemons directly rather than through [`TestEnv`], and the restarted state is
-/// no less real for them. One body, so the recipe and its warnings live once:
-/// the method above is this call with the env's own daemon.
-/// (`TASK-a-locked-node-reports-no-co-signers-rather-than-that-it-is-locked`
-/// is the first caller that needed it outside a `TestEnv`.)
+/// The two-daemon tests of a join construct their daemons directly rather than
+/// through [`TestEnv`], and the restarted state is no less real for them. One body,
+/// so the recipe and its warnings live once: the method above is this call with the
+/// env's own daemon.
 pub async fn lock_as_a_restart_would(daemon: &DeviceDaemon, user_id: &str) {
     assert!(
         daemon.lock_custody(user_id).await,
@@ -729,39 +727,45 @@ pub async fn lock_as_a_restart_would(daemon: &DeviceDaemon, user_id: &str) {
     );
 }
 
-/// A threshold signature over `message` that `daemon` coordinates for `user_id` with
-/// every co-signer it is enrolled with: its own share here, each other share-holder's
-/// over the peer channel, where that daemon's `FrostSignRound` responder answers.
-///
-/// In process, through `kotton_peer::daemon::nodes::threshold_sign`, with what the
-/// daemon itself would hand it: its dialer, the key domain it declares, the person's
-/// resident store for the membership set, its machine database for the paired nodes,
-/// and its keychain. No request on any door of a daemon's build asks the person's group
-/// key to sign bytes the caller supplies; the round, coordinator and `FrostSignRound`
-/// responder, is what the `test-support` features of kotton-peer and kuserd compile, so
-/// a test of it reaches it here. `Err` is what the round said instead.
-pub async fn threshold_sign_in_process(
+/// `daemon` reaches the device of `user_id`'s whose key is `public_key`, as one of the
+/// person's own devices reaches another: its dialer dials the row the daemon keeps for
+/// that key, and the device is asked where it reserves (`NodeRelay`), which it answers
+/// for a paired device of the person's. In process, with the dialer the daemon itself holds.
+/// `Ok` is the relay the device said it reserves at, `None` where it named none, with the
+/// address the connection came up on directly (`None` over a relayed circuit); `Err` is
+/// why no answer came.
+pub async fn reach_paired_device_in_process(
     daemon: &DeviceDaemon,
     user_id: &str,
-    message: &[u8],
-) -> Result<Vec<u8>, String> {
-    use kotton_device::users::DeviceUsers as _;
-    let runtime = daemon.runtime();
-    let Some(store) = daemon.users().get(user_id) else {
-        return Err(format!("user runtime '{user_id}' is not loaded"));
+    public_key: &[u8; 32],
+) -> Result<Reached, String> {
+    let rows = kotton_peer::daemon::db::list_paired_nodes(&daemon.machine_db(), user_id)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let Some(row) = kotton_peer::daemon::db::reached_through(&rows, public_key).cloned() else {
+        return Err(format!("{user_id} has no row for the key"));
     };
-    let domain_id = runtime.user_cek_domain_id(user_id, Some(store.as_ref()));
-    kotton_peer::daemon::nodes::threshold_sign(
-        &runtime.dialer(),
-        domain_id,
-        store.as_ref(),
-        &daemon.machine_db(),
-        user_id.to_string(),
-        message,
-        runtime.secrets_arc().as_ref(),
-    )
-    .await
-    .map_err(|e| format!("{e:#}"))
+    let conn = daemon.runtime().dialer().connect(row, user_id).await.map_err(|e| format!("{e:#}"))?;
+    let answer = conn
+        .send_sealed(kotton_wire::ipc::SealedVerb::NodeRelay { user_id: user_id.to_string() })
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    match answer {
+        kotton_wire::UserResponse::NodeRelayResult { relay_url, .. } => Ok(Reached {
+            relay_url: relay_url.filter(|u| !u.is_empty()),
+            direct: conn.observed_direct_addr(),
+        }),
+        other => Err(format!("the device answered {}", kotton_wire::ipc::unasked(&other))),
+    }
+}
+
+/// What [`reach_paired_device_in_process`] found at the other end.
+#[derive(Debug)]
+pub struct Reached {
+    /// The relay the device said it reserves at.
+    pub relay_url: Option<String>,
+    /// The device's own address, where the connection came up directly.
+    pub direct: Option<std::net::SocketAddr>,
 }
 
 impl Drop for TestEnv {

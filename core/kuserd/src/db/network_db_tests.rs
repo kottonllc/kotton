@@ -8,8 +8,8 @@
 //! daemon tier owns its own tables* holds for the code and not yet for the
 //! migrations.
 //!
-//! The repo already has this shape: `05_runtime` keeps `pair_channel_tests.rs`
-//! and `frost_signing_tests.rs` for code that moved to `peer` and `org`.
+//! The repo already has this shape: `kotton-peer` keeps `pair_channel_tests.rs`
+//! for code that moved there.
 
 #[cfg(test)]
 mod tests {

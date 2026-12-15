@@ -705,7 +705,7 @@ pub fn still_paired_as(rows: &[PairedNode], key: &[u8; 32]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Distributed FROST signing — coordinator side
+// What a connect teaches of a paired node
 // ---------------------------------------------------------------------------
 
 /// Best-effort refresh of a paired node's stored address after a successful
@@ -757,199 +757,6 @@ pub async fn refresh_observed_peer_address(
             "failed to refresh paired-node address after connect",
         );
     }
-}
-
-/// The person's `paired_nodes` rows a threshold round dials: each row whose key
-/// is the key of a member that holds a share (`Full` or `Cosigner`).
-///
-/// **A co-signer is chosen by its key.** A `paired_nodes` row is its bytes',
-/// and the DID stored beside them is never read as the key's name
-/// (kottonllc/kotton#597, 5B): a row under another spelling of a member's
-/// `did:key` is that member's row, and a row whose stored DID is a member's
-/// beside a different key is not. This is how the membership projection reads
-/// an own device ([`project_membership_into_allowlist`]).
-///
-/// A member whose bytes the Ed25519 rule refuses chooses no row: nothing is
-/// dialled for a signature under bytes that are no key. A key held by more than
-/// one row is dialled once, through the row the key is reached through
-/// ([`network_db::reached_through`], kottonllc/kotton#622), so no share is
-/// asked for twice in one round. The rows come back in the order `rows` lists
-/// them, one per key.
-#[cfg(any(test, feature = "test-support"))]
-fn cosigner_nodes(members: &[Member], rows: Vec<PairedNode>) -> Vec<PairedNode> {
-    let keys: HashSet<[u8; 32]> = members
-        .iter()
-        // Any share-holding member can co-sign: `Full` and `Cosigner` both
-        // hold a FROST share. Only `BlindStorage` is excluded.
-        .filter(|m| matches!(m.posture, Some(Posture::Full | Posture::Cosigner)))
-        .filter(|m| VerifyingKey::from_bytes(&m.public_key).is_ok())
-        .map(|m| m.public_key)
-        .collect();
-    let chosen: Vec<String> = keys
-        .iter()
-        .filter_map(|k| network_db::reached_through(&rows, k))
-        .map(|n| n.device_did.to_string())
-        .collect();
-    rows.into_iter().filter(|n| chosen.contains(&n.device_did.to_string())).collect()
-}
-
-/// A co-signer's answer to a signing round: its reply, or why not. The
-/// co-signer's `Error`, and what its reply did not read as, are printed as data
-/// to a bounded length ([`kotton_wire::note::quoted_cut`]; how another node's
-/// text is printed); an answer not asked for by its name and no field of it
-/// ([`kotton_wire::ipc::unasked`]).
-#[cfg(any(test, feature = "test-support"))]
-fn round_reply_in(resp: UserResponse) -> anyhow::Result<kotton_org::frost_signing::FrostRoundReply> {
-    match resp {
-        UserResponse::FrostSignReply { payload } => serde_json::from_str(&payload).map_err(|e| {
-            anyhow::anyhow!("the co-signer's round reply did not read: {}", kotton_wire::note::quoted_cut(&e.to_string()))
-        }),
-        UserResponse::Error { message } => {
-            Err(anyhow::anyhow!("the co-signer answered: {}", kotton_wire::note::quoted_cut(&message)))
-        }
-        other => Err(anyhow::anyhow!("the co-signer answered {}", kotton_wire::ipc::unasked(&other))),
-    }
-}
-
-/// Coordinate a threshold signature over `message` across this node's own
-/// network. This node contributes its own FROST share locally and co-signs with
-/// every **Full** own-device member reached over the authenticated peer channel
-/// — each runs the `FrostSignRound` responder, so their shares never leave their
-/// nodes. Returns the aggregate 64-byte Ed25519 signature, which verifies under
-/// the group (identity) DID.
-///
-/// Co-signers are resolved from the membership set (the source of truth):
-/// a paired node is included iff its key is the key of a member that holds a
-/// share — a `Full` or `Cosigner` membership record — which is precisely what
-/// excludes a `BlindStorage` (no share) from the quorum. The match is by the
-/// key's bytes ([`cosigner_nodes`]).
-///
-/// **Compiled only under `test-support`: this is the test-only round.** No request on
-/// any door of a daemon's build asks the person's group key to sign bytes the caller
-/// supplies: this coordinator is not in a daemon's build, and neither is the
-/// `FrostSignRound` responder that answers it (kuserd's `test-support`). The
-/// integration suite turns both features on, to drive a distributed round between two
-/// enrolled daemons in process, over the peer channel and the responder each
-/// co-signer serves. Each error says why no signature came: the store is locked, this
-/// node holds no share, a co-signer could not be reached, or the round failed.
-#[cfg(feature = "test-support")]
-pub async fn threshold_sign(
-    // Not the machine handle: this wants a way to dial co-signers and the key
-    // domain to declare, not the whole machine. Naming those two is what lets
-    // this file live in `peer` at all — a handler that names the runtime type
-    // could not, because `peer -> runtime -> device -> peer` is a cycle.
-    //
-    // The type is deliberately not spelled in this comment: the criterion is
-    // checked with `grep -c`, and a mention here would be a false positive.
-    dialer: &crate::dialer::Dialer,
-    domain_id: Option<String>,
-    member_store: &dyn crate::membership::MemberStore,
-    db: &Arc<SqlitePool>,
-    user_id: String,
-    message: &[u8],
-    secrets: &dyn SecretsStore,
-) -> anyhow::Result<Vec<u8>> {
-    use kotton_org::frost_signing::{
-        coordinate_threshold_sign, FrostRound, FrostRoundReply, FrostRoundTrip, FrostSigner,
-        LocalFrostSigner, PeerFrostSigner,
-    };
-
-    // Resolve Full own-device co-signers from membership, then map each to its
-    // paired-node record (for its address) to dial.
-    //
-    // **First, and refused rather than emptied.** A node restarted and not yet
-    // unlocked holds a store with no key, and its membership set cannot be listed.
-    // Read with `unwrap_or_default()`, that refusal would become *no
-    // co-signers*: nothing dialled, the round failed for want of a quorum, and
-    // the person told their other devices were missing when the truth is that
-    // this one is locked — the one answer with a remedy they can perform. The
-    // store's own refusal says so, and it is passed on whole.
-    //
-    // It comes before the share is read so that a locked node's answer is the lock
-    // and nothing else: it touches no signing material to say it, and says the
-    // same whether or not it is enrolled.
-    let members = member_store
-        .list_members()
-        .await
-        .map_err(|e| anyhow::anyhow!("cannot choose who signs with this node: {e:#}"))?;
-
-    // This node's own share + the group public-key package (both persisted at
-    // enrollment, or taken from its sealed copy at an unlock). Absence means this node is
-    // locked, or not enrolled in the threshold.
-    let local_share = match secrets.get_secret(&kdf_labels::frost_share(&user_id)) {
-        Ok(Some(s)) => s,
-        Ok(None) => anyhow::bail!("no FROST share is held on this node: it is locked, or not enrolled in the threshold"),
-        Err(e) => anyhow::bail!("keychain read failed: {e}"),
-    };
-    let pubkey_package = match secrets.get_secret(&kdf_labels::frost_pubkey_package(&user_id)) {
-        Ok(Some(s)) => s,
-        Ok(None) => anyhow::bail!("no group public-key package on this node"),
-        Err(e) => anyhow::bail!("keychain read failed: {e}"),
-    };
-
-    let cosigner_nodes = cosigner_nodes(&members, network_db::list_paired_nodes(db, &user_id).await?);
-
-    // Open a peer client per co-signer and build a request/response FrostSigner
-    // over it. The session id correlates this co-signer's two rounds.
-    let mut clients = Vec::new();
-    for node in cosigner_nodes {
-        let label = node.device_did.to_string();
-        let prev_addr = node.addresses.first().copied();
-        let prev_relay = node.relay_url.clone();
-        match dialer.connect(node, &user_id).await.map(|c| match domain_id.clone() {
-            Some(d) => c.with_domain_id(d),
-            None => c,
-        }) {
-            Ok(c) => {
-                refresh_observed_peer_address(
-                    db,
-                    &user_id,
-                    &label,
-                    prev_addr,
-                    c.observed_direct_addr(),
-                )
-                .await;
-                refresh_peer_relay(db, &user_id, &label, prev_relay.as_deref(), c.learned_relay()).await;
-                clients.push(Arc::new(c));
-            }
-            Err(e) => anyhow::bail!("could not reach co-signer {label}: {e}"),
-        }
-    }
-
-    let mut peer_signers: Vec<PeerFrostSigner> = Vec::with_capacity(clients.len());
-    for (i, client) in clients.iter().enumerate() {
-        let client = Arc::clone(client);
-        let uid = user_id.clone();
-        let round_trip: FrostRoundTrip = Box::new(move |round: FrostRound| {
-            let client = Arc::clone(&client);
-            let uid = uid.clone();
-            Box::pin(async move {
-                let payload = serde_json::to_string(&round)
-                    .map_err(|e| anyhow::anyhow!("serialize round: {e}"))?;
-                let resp = client
-                    .send(&kotton_wire::ipc::UserRequest::FrostSignRound {
-                        user_id: uid,
-                        payload,
-                    })
-                    .await?;
-                round_reply_in(resp)
-            })
-                as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = anyhow::Result<FrostRoundReply>> + Send>,
-                >
-        });
-        peer_signers.push(PeerFrostSigner::new(format!("sign-{i}"), round_trip));
-    }
-
-    let local = LocalFrostSigner::new(local_share);
-    let mut signers: Vec<&dyn FrostSigner> = vec![&local];
-    for ps in &peer_signers {
-        signers.push(ps);
-    }
-
-    coordinate_threshold_sign(&signers, &pubkey_package, message)
-        .await
-        .map_err(|e| anyhow::anyhow!("threshold signing failed: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2956,9 +2763,9 @@ mod streaming_confirmer {
     }
 }
 
-/// Who a threshold round dials, and what `peer add` stores beside a key
-/// (kottonllc/kotton#609): a co-signer is chosen by its key's bytes, and the DID
-/// a row is added under is the derivation's string for those bytes.
+/// What `peer add` and a re-address do beside a key: the DID a row is added under
+/// is the derivation's string for the key's bytes, and a row under bytes the
+/// Ed25519 rule refuses is not re-addressed.
 #[cfg(test)]
 mod chosen_by_key {
     use super::*;
@@ -2966,119 +2773,6 @@ mod chosen_by_key {
 
     fn key(seed: u8) -> VerifyingKey {
         kotton_crypto::ed25519::verifying_key(&SigningKey::from_bytes(&[seed; 32]))
-    }
-
-    fn member(did: &Did, public_key: [u8; 32], posture: Posture) -> Member {
-        Member {
-            did: did.to_string(),
-            public_key,
-            role: Role::OwnDevice,
-            admitted_by: Ceremony::DeviceEnroll,
-            added_at: "2026-11-17T00:00:00Z".to_string(),
-            posture: Some(posture),
-            label: None,
-            reach: None,
-        }
-    }
-
-    fn row(id: &str, did: Did, public_key: [u8; 32]) -> PairedNode {
-        PairedNode {
-            id: id.to_string(),
-            device_did: did,
-            public_key,
-            paired_at: 0,
-            addresses: Vec::new(),
-            relay_url: None,
-            posture: None,
-        }
-    }
-
-    fn ids(nodes: &[PairedNode]) -> Vec<&str> {
-        nodes.iter().map(|n| n.id.as_str()).collect()
-    }
-
-    /// **A row stored under another spelling of a member's key is that member's
-    /// co-signer.** The member is named by its key's `did:key`; the row holds
-    /// the same key's bytes beside another spelling of it. A `Cosigner` member
-    /// is chosen the same way; a `BlindStorage` member holds no share and is not.
-    #[test]
-    fn a_row_under_another_spelling_of_a_members_key_is_chosen() {
-        let (full, cosigner, blind) = (key(31), key(32), key(33));
-        let members = vec![
-            member(&DidKeyMethod::from_public_key(&full), *full.as_bytes(), Posture::Full),
-            member(&DidKeyMethod::from_public_key(&cosigner), *cosigner.as_bytes(), Posture::Cosigner),
-            member(&DidKeyMethod::from_public_key(&blind), *blind.as_bytes(), Posture::BlindStorage),
-        ];
-        let rows = vec![
-            row("laptop", DidKeyMethod::spelled_otherwise(full.as_bytes()), *full.as_bytes()),
-            row("phone", DidKeyMethod::spelled_otherwise(cosigner.as_bytes()), *cosigner.as_bytes()),
-            row("vault", DidKeyMethod::from_public_key(&blind), *blind.as_bytes()),
-        ];
-        assert_eq!(ids(&cosigner_nodes(&members, rows)), vec!["laptop", "phone"]);
-    }
-
-    /// **A row whose stored DID names a member, beside a different key, is not
-    /// chosen.** The DID beside a row's bytes is not read as a key's name, so
-    /// the member's own DID on a row holding another key dials no one.
-    #[test]
-    fn a_row_under_a_members_did_beside_another_key_is_not_chosen() {
-        let (signer, other) = (key(34), key(35));
-        let signer_did = DidKeyMethod::from_public_key(&signer);
-        let members = vec![member(&signer_did, *signer.as_bytes(), Posture::Full)];
-        let rows = vec![row("not-the-signer", signer_did, *other.as_bytes())];
-        assert!(cosigner_nodes(&members, rows).is_empty());
-    }
-
-    /// **A member under bytes the Ed25519 rule refuses chooses no row**, for
-    /// every vector in `kotton_ed25519::refused`, even a row stored under the
-    /// same bytes and the same string: nothing is dialled for a signature under
-    /// bytes that are no key.
-    #[test]
-    fn a_member_under_bytes_the_rule_refuses_chooses_no_row() {
-        for (name, bytes) in kotton_crypto::ed25519::refused_keys() {
-            let did = DidKeyMethod::spelled_over(&bytes);
-            let members = vec![member(&did, bytes, Posture::Full)];
-            let rows = vec![row("old", did, bytes)];
-            assert!(cosigner_nodes(&members, rows).is_empty(), "{name}: a row was chosen");
-        }
-    }
-
-    /// **A key held by two rows is dialled once**, through the row the key is
-    /// reached through ([`network_db::reached_through`], kottonllc/kotton#622),
-    /// in whichever order the rows are handed: one co-signer is one share in
-    /// the round. Paired at one time, that is the row under the lower DID.
-    #[test]
-    fn a_key_held_by_two_rows_is_dialled_once() {
-        let signer = key(36);
-        let members = vec![member(&DidKeyMethod::from_public_key(&signer), *signer.as_bytes(), Posture::Full)];
-        let (derived, spelled) = (DidKeyMethod::from_public_key(&signer), DidKeyMethod::spelled_otherwise(signer.as_bytes()));
-        let want = if derived.to_string() < spelled.to_string() { "derived" } else { "spelled" };
-        let rows = vec![row("derived", derived, *signer.as_bytes()), row("spelled", spelled, *signer.as_bytes())];
-        assert_eq!(ids(&cosigner_nodes(&members, rows.clone())), vec![want]);
-        assert_eq!(ids(&cosigner_nodes(&members, rows.into_iter().rev().collect())), vec![want]);
-    }
-
-    /// **The first row the store lists is the one dialled**, against the store's
-    /// own order rather than a list put in order by hand: two rows for one key
-    /// written through the store, the more recently paired written first, and
-    /// the round dials the one `list_paired_nodes` lists first, the more
-    /// recently paired, once.
-    #[tokio::test]
-    async fn a_key_held_by_two_stored_rows_is_dialled_through_the_one_the_store_lists_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = agent_db(&dir).await;
-        let signer = key(40);
-        let members = vec![member(&DidKeyMethod::from_public_key(&signer), *signer.as_bytes(), Posture::Full)];
-        let (newer, older) = (
-            DidKeyMethod::spelled_otherwise(signer.as_bytes()).to_string(),
-            DidKeyMethod::from_public_key(&signer).to_string(),
-        );
-        network_db::seed_paired_node_as_stored(&db, "newer", "alice", &newer, signer.as_bytes(), "[]", 200, None).await.unwrap();
-        network_db::seed_paired_node_as_stored(&db, "older", "alice", &older, signer.as_bytes(), "[]", 100, None).await.unwrap();
-
-        let listed = network_db::list_paired_nodes(&db, "alice").await.unwrap();
-        assert_eq!(ids(&listed), vec!["newer", "older"], "the premise: the store lists the more recently paired first");
-        assert_eq!(ids(&cosigner_nodes(&members, listed)), vec!["newer"]);
     }
 
     /// **A row under bytes the Ed25519 rule refuses is not re-addressed**, for
@@ -3541,7 +3235,7 @@ mod one_row_for_a_key {
     /// more recently paired with no address and the higher DID, the other with
     /// an address and the lower DID, written to the store in both orders. The
     /// row `paired_node_for_key` gives, the first `list_paired_nodes` lists for
-    /// the key, the co-signer dialled, the drive's node and the row whose
+    /// the key, the drive's node and the row whose
     /// posture the drive record reads and sets, the row a write rewrites and
     /// the row a re-address re-addresses are one row, the newer.
     #[tokio::test]
@@ -3568,22 +3262,6 @@ mod one_row_for_a_key {
             assert!(for_key.addresses.is_empty(), "{case}: the premise: the row reached has no address");
             let listed = network_db::list_paired_nodes(&db, "alice").await.unwrap();
             assert_eq!(listed[0].id, "newer", "{case}: list_paired_nodes");
-
-            let members = vec![Member {
-                did: DidKeyMethod::from_public_key(&k).to_string(),
-                public_key: *k.as_bytes(),
-                role: Role::OwnDevice,
-                admitted_by: Ceremony::DeviceEnroll,
-                added_at: "2026-11-21T00:00:00Z".to_string(),
-                posture: Some(Posture::Full),
-                label: None,
-                reach: None,
-            }];
-            let dialled = cosigner_nodes(&members, listed.clone());
-            assert_eq!(dialled.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["newer"], "{case}: co-signer");
-            // Over the rows in the other order too: selection does not lean on the listing.
-            let dialled = cosigner_nodes(&members, listed.into_iter().rev().collect());
-            assert_eq!(dialled.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["newer"], "{case}: co-signer, reversed");
 
             super::super::drives::record(&db, "alice", k.as_bytes()).await.unwrap();
             let drives = super::super::drives::list(&db, "alice").await.unwrap();
@@ -3823,41 +3501,6 @@ mod narrowest_of_a_keys_rows {
             );
             sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
         }
-    }
-}
-
-#[cfg(test)]
-mod a_cosigners_answer {
-    use super::*;
-    use kotton_wire::note::{quoted_cut, MAX_SAID_CHARS};
-
-    fn said(resp: UserResponse) -> String {
-        match round_reply_in(resp) {
-            Ok(_) => panic!("a refusal was read as a round reply"),
-            Err(e) => e.to_string(),
-        }
-    }
-
-    /// **A co-signer's `Error`, and a reply that does not read, are printed as
-    /// data and to the bound; an answer not asked for by its name and no
-    /// field** (how another node's text is printed; how an answer not asked
-    /// for is said).
-    #[test]
-    fn a_cosigners_refusal_is_printed_as_data_and_to_the_bound() {
-        let long = "c".repeat(MAX_SAID_CHARS + 4);
-        for text in ["no `round`\nhere", long.as_str()] {
-            let refused = said(UserResponse::Error { message: text.to_string() });
-            assert_eq!(refused, format!("the co-signer answered: {}", quoted_cut(text)));
-            assert!(!refused.contains('\n') && !refused.contains(text), "{refused}");
-        }
-        assert_eq!(
-            said(UserResponse::Error { message: "no `round`\nhere".into() }),
-            "the co-signer answered: `no \\u{60}round\\u{60}\\nhere`"
-        );
-        let unread = said(UserResponse::FrostSignReply { payload: "\"no `round`\\nhere\"".into() });
-        assert!(unread.starts_with("the co-signer's round reply did not read: `"), "{unread}");
-        assert!(!unread.contains('\n') && !unread.contains("no `round`"), "{unread}");
-        assert_eq!(said(UserResponse::VaultFull { held: 17, quota: 9 }), "the co-signer answered `VaultFull`");
     }
 }
 

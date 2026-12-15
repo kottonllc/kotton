@@ -159,7 +159,7 @@ impl KottonPeerObjectStorage {
     /// **Not for a verb a vault answers.** The six a device says alike to a
     /// device and a vault go through [`Self::send_sealed`], and a vault's own
     /// verbs through [`Self::send_to_vault`]. What is left here is the device
-    /// peer's own verbs (the plaintext file verbs below, a cosigner's round)
+    /// peer's own verbs (the plaintext file verbs below)
     /// and one sealed caller this change could not move: `RecoveryStore` in
     /// kuserd's recovery-copy delivery. Retiring this, so no peer client can
     /// send an arbitrary `UserRequest`, takes a device-side `send_to_device`

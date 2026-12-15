@@ -171,14 +171,6 @@ pub(super) fn peer_context_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option
         recovery: peer_reach::Recovery::new(ctx.base.clone(), chains),
         db: Arc::clone(&ctx.db),
         sync_wake: ctx.sync_engine.waker(),
-        // One shared participant for the lifetime of this handler: a distributed-signing
-        // round-1 stashes its secret nonces here and the matching round-2 (a later, separate
-        // peer request) consumes them. Compiled for tests only, with the round it answers.
-        #[cfg(feature = "test-support")]
-        signer: peer_reach::FrostSigner::new(
-            runtime.secrets_arc(),
-            Arc::new(kotton_org::frost_signing::FrostParticipant::new()),
-        ),
         // Reassembly buffers for chunked sealed writes, shared for the handler's lifetime.
         sealed_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     }))

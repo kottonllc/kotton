@@ -11,8 +11,8 @@
 //! recording's, `core/wire/wire-surface.txt`, not this doc's.)
 //!
 //! Assigning them is not mechanical. **Many variants do not carry their domain in
-//! their name:** `ReadFile` is `fs`, `Authenticate` is `session`, `TrustAdd` and
-//! `ContactList` are `peer`, `FrostSignRound` is `org`. A name that does not say
+//! their name:** `ReadFile` is `fs`, `Authenticate` is `session`, and `TrustAdd`
+//! and `ContactList` are `peer`. A name that does not say
 //! where a variant belongs is exactly how they ended up in one enum without anyone
 //! deciding to put them there.
 //!
@@ -295,7 +295,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "OrgFrostSignBegin",
             "OrgFrostSignContribute",
             "OrgFrostSignFinalize",
-            "FrostSignRound",
         ],
     ),
     (

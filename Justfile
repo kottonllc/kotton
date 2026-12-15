@@ -513,4 +513,4 @@ e2e_relay:
     cargo xtask build-relay
     cargo test -p kotton-integration-tests -- --nocapture \
       relay_circuit introduction rendezvous_handles \
-      enroll_then_threshold_sign_over_relay
+      a_device_joins_with_a_relay_and_is_reached_over_it

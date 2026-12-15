@@ -6,9 +6,9 @@
 //! identity, and B given a dead direct address for A so its dial falls through to
 //! the relayed circuit. What this adds is the step after: over that circuit B asks
 //! A for an introduction, A opens a listener that hears B's address and token and
-//! nothing else, and what B asks of A — a co-signature, since devices sync by way
-//! of a drive and never from each other — goes direct. The listener is gone when
-//! the session is.
+//! nothing else, and what B asks of A as one of the person's own devices — where it
+//! reserves, the question every dial asks first, since devices sync by way of a drive
+//! and never from each other — goes direct. The listener is gone when the session is.
 //!
 //! Under `KOTTON_PAIR_LOCAL_ONLY` (which `bind-check`, and so `just test`, sets)
 //! both ends bind loopback; without it they bind the machine's own address on its
@@ -20,8 +20,8 @@ use std::time::Duration;
 use crate::common::{connect_when_ready, enroll_streamed, unique_ipc, wait_for_daemon};
 
 /// B reaches A only through the relay; the relay introduces them; B's request of
-/// A — a co-signature — lands over the introduced connection; and A's introduced
-/// listener is closed once the session ends.
+/// A lands over the introduced connection; and A's introduced listener is closed
+/// once the session ends.
 #[tokio::test]
 async fn a_relay_introduces_two_devices_and_they_go_direct() {
     use kotton_secret::MemorySecrets;
@@ -73,7 +73,7 @@ async fn a_relay_introduces_two_devices_and_they_go_direct() {
     let daemon_a =
         Arc::try_unwrap(daemon_a).unwrap_or_else(|_| panic!("sole arc owner for daemon_a"));
     let _task_a = tokio::spawn(async move { Arc::new(daemon_a).run().await });
-    // Kept as an `Arc`, so the test can coordinate the round on B in process.
+    // Kept as an `Arc`, so the test can dial from B in process.
     let daemon_b = Arc::new(daemon_b);
     let serving_b = Arc::clone(&daemon_b);
     let _task_b = tokio::spawn(async move { serving_b.run().await });
@@ -122,27 +122,28 @@ async fn a_relay_introduces_two_devices_and_they_go_direct() {
         .expect("inject a dead address for A into B");
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // B speaks to A as one of the person's own devices does: a threshold
-    // signature B coordinates, which A co-signs over the peer channel. Devices
-    // do not sync from each other — what they replicate goes by way of a drive —
-    // so a co-signature, and not a pull, is what B asks of A here. B's half is
-    // driven in process; A's is its peer listener's, as for any co-signer.
+    // B speaks to A as one of the person's own devices does: it dials A and asks
+    // where A reserves. Devices do not sync from each other — what they replicate
+    // goes by way of a drive — so that question, and not a pull, is what B asks of
+    // A here. B's dial is driven in process; A's answer is its peer listener's.
     let before = runtime_a.introduced_requests();
-    let signature =
-        crate::common::threshold_sign_in_process(&daemon_b, "alice", b"introduced, then direct")
-            .await
-            .expect("B and A co-sign after an introduction");
-    assert_eq!(signature.len(), 64, "an Ed25519 signature");
+    let a_pubkey: [u8; 32] = hex::decode(&a_pubkey_hex)
+        .expect("A's key is hex")
+        .try_into()
+        .expect("A's key is 32 bytes");
+    crate::common::reach_paired_device_in_process(&daemon_b, "alice", &a_pubkey)
+        .await
+        .expect("B reaches A after an introduction");
 
-    // The rounds went over a session A's introduced listener accepted: the relay
+    // B's requests went over a session A's introduced listener accepted: the relay
     // carried the introduction and the pair went direct. Counted in requests rather
-    // than sessions because B's first dial to A — and so the introduction — can come
-    // before the rounds, which then reuse the connection; what matters is that the
-    // rounds' own requests were served there.
+    // than sessions because B's dial asks A where it reserves before the question
+    // above, on the same connection; what matters is that B's requests were served
+    // there.
     assert!(runtime_a.introduced_sessions() >= 1, "no introduced session was opened on A");
     assert!(
         runtime_a.introduced_requests() > before,
-        "the co-signing rounds were not served over an introduced session ({} before, {} after)",
+        "B's requests were not served over an introduced session ({} before, {} after)",
         before,
         runtime_a.introduced_requests()
     );
