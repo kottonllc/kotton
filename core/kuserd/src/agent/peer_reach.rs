@@ -15,14 +15,9 @@
 //! The introductions are the device's own lent handle,
 //! `kotton_device::Introducer`: the listeners open now and the key they present.
 //!
-//! None of these holds the keychain in a daemon's build. One handle outside this
-//! module does, `file_host::PeerStoreHost`, for a mount's key domain. Under
-//! kuserd's `test-support` feature, which the integration suite turns on and no
-//! daemon's build does, a second is compiled here: `FrostSigner`, which reads
-//! this node's FROST share for a person and answers one round of the test-only
-//! threshold signature with it. It hands neither the keychain nor the share
-//! back, and reads only `frost_share` — but that is true of its method, not its
-//! type. `PeerStoreHost` reads and writes
+//! None of these holds the keychain, in any build. One handle outside this
+//! module does, `file_host::PeerStoreHost`, for a mount's key domain.
+//! `PeerStoreHost` reads and writes
 //! `sealed_mount_domain` and reads `operational_cek` — or the person's **root
 //! seed** `seed32` when no CEK is stored — and it holds the keychain beside
 //! the resident stores, each of which answers its base directory
@@ -43,8 +38,6 @@
 //! them is reached.
 use crate::device_users::UserId;
 use kotton_device::users::admission::{Chains, PeerStanding};
-#[cfg(feature = "test-support")]
-use kotton_sys::secret::SecretsStore;
 use kotton_wire::ipc::UserResponse;
 use kotton_wire::peer::EphemeralSession;
 use sqlx::SqlitePool;
@@ -215,75 +208,3 @@ impl Recovery {
     }
 }
 
-/// This node's part in a person's threshold signature: it reads its FROST share
-/// for that person from the keychain, under the one label that names it, and
-/// answers one round. The share never leaves this handle. It holds the whole
-/// keychain; that no other secret is read through it is this method's
-/// discipline, not its type's (kotton #256).
-///
-/// Compiled under `test-support` only: the round it answers signs the message its
-/// coordinator hands it, and the one coordinator,
-/// `kotton_peer::daemon::nodes::threshold_sign`, is compiled for tests only.
-#[cfg(feature = "test-support")]
-pub(super) struct FrostSigner {
-    secrets: Arc<dyn SecretsStore + Send + Sync>,
-    /// Holds a round-1's secret nonces until the matching round-2, a later and
-    /// separate peer request.
-    participant: Arc<kotton_org::frost_signing::FrostParticipant>,
-}
-
-#[cfg(feature = "test-support")]
-impl FrostSigner {
-    pub(super) fn new(
-        secrets: Arc<dyn SecretsStore + Send + Sync>,
-        participant: Arc<kotton_org::frost_signing::FrostParticipant>,
-    ) -> Self {
-        Self { secrets, participant }
-    }
-
-    /// Answer one round of `user_id`'s signing, `payload` a serialized
-    /// `FrostRound`.
-    pub(super) fn answer(&self, user_id: &UserId, payload: &str) -> UserResponse {
-        use kotton_org::frost_signing::FrostRound;
-        let round: FrostRound = match serde_json::from_str(payload) {
-            Ok(r) => r,
-            Err(e) => {
-                return UserResponse::Error {
-                    message: format!("invalid FrostSignRound payload: {e}"),
-                };
-            }
-        };
-        let share = match self
-            .secrets
-            .get_secret(&kotton_common::crypto::kdf_labels::frost_share(user_id.as_str()))
-        {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return UserResponse::Error {
-                    message: "no FROST share is held on this node: it is locked, or not enrolled in the threshold"
-                        .to_string(),
-                };
-            }
-            Err(e) => {
-                return UserResponse::Error {
-                    message: format!("keychain read failed: {e}"),
-                };
-            }
-        };
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        match self.participant.handle(&share, round, now_secs) {
-            Ok(reply) => match serde_json::to_string(&reply) {
-                Ok(payload) => UserResponse::FrostSignReply { payload },
-                Err(e) => UserResponse::Error {
-                    message: format!("serialize FrostSignReply: {e}"),
-                },
-            },
-            Err(e) => UserResponse::Error {
-                message: format!("frost signing round failed: {e}"),
-            },
-        }
-    }
-}

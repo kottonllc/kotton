@@ -15,9 +15,9 @@ name = "kuserd"
 path = "src/main.rs"
 
 [features]
-# The `FrostSignRound` responder: a co-signer's part in a round over a message its
-# coordinator hands it, read with the person's share. The integration suite turns it
-# on, with kotton-peer's round it answers; no daemon's build does.
+# `residency::UserRegistry::install_for_a_case`: a registry a case builds by hand. The
+# integration suite turns it on; no daemon's build does, and `cargo xtask ship-check`
+# refuses a packed binary whose closure turns it on.
 test-support = []
 
 [dependencies]

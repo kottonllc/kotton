@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 15
+# variants: 14
 BrowserFrame
     #[serde(with = "crate::base64_bytes")]
     bytes: Vec<u8>
@@ -13,9 +13,6 @@ BrowserFrame
 DeleteFile
     user_id: String
     path: String
-FrostSignRound
-    user_id: String
-    payload: String
 Introduce
     user_id: String
     addr: String

@@ -12,7 +12,7 @@ build = "build.rs"
 [dev-dependencies]
 workspace-hack = { path = "../tools/workspace-hack" }
 kotton-pty-drive = { path = "../tools/pty-drive" }
-# `test-support`: the `FrostSignRound` responder each in-process co-signer serves.
+# `test-support`: `UserRegistry::install_for_a_case`, a registry `kuid_surface` builds by hand.
 kuserd         = { path = "../core/kuserd", features = ["test-support"] }
 kvaultd        = { path = "../core/kvaultd" }
 kdeviced       = { path = "../core/kdeviced" }
@@ -27,7 +27,7 @@ kotton-sys = { path = "../core/sys" }
 kotton-device = { path = "../core/device", features = ["test-support"] }
 # `test-support`: `kel_store::save_chain`, which `vault` uses to plant a key log.
 kotton-identity = { path = "../core/identity", features = ["test-support"] }
-# `test-support`: `daemon::nodes::threshold_sign`, driven in process by the suite.
+# `test-support`: `daemon::db::seed_paired_node_as_stored`, a row as an earlier build stored it.
 kotton-peer = { path = "../core/peer", features = ["test-support"] }
 kotton-org = { path = "../core/org" }
 kotton-wire = { path = "../core/wire" }

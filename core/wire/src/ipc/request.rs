@@ -1075,30 +1075,6 @@ pub enum UserRequest {
         node_id: String,
     },
 
-    /// One round of a distributed FROST threshold-signing ceremony, sent by a
-    /// coordinator node to a co-signer over the authenticated peer connection
-    /// (RFC-0036). `payload` is the JSON-serialised round message (round 1 opens a
-    /// nonce session keyed by an id the coordinator chose; round 2 carries the
-    /// signing package). The co-signer's FROST share and its round-1 nonces never
-    /// leave its process — only a commitment and a signature share are returned.
-    ///
-    /// Its tier is `Remote`, so it decodes as a
-    /// [`RemoteRequest`](crate::ipc::remote_request::RemoteRequest), but the user door
-    /// does not answer it: `kuserd`'s dispatch refuses it on every connection, as it
-    /// refuses the peer-only sync notifications. Only the peer acceptor's
-    /// [`PeerRequest::FrostSignRound`](crate::ipc::PeerRequest::FrostSignRound)
-    /// reaches a responder, and that responder is compiled under kuserd's
-    /// `test-support` feature only, with the one coordinator of the round
-    /// (`kotton_peer::daemon::nodes::threshold_sign`, under kotton-peer's). A
-    /// daemon's build answers the round with a refusal.
-    ///
-    /// Answered with `FrostSignReply` where it is answered.
-    FrostSignRound {
-        user_id: String,
-        /// JSON of the runtime `FrostRound` message.
-        payload: String,
-    },
-
     /// Add a peer node by explicit DID, public key, and address — bypassing the
     /// pairing ceremony.  Used by the demo recipe, the `two_node_transfer`
     /// integration test, and any future tooling that exchanges identity out-of-band.
@@ -2874,7 +2850,6 @@ impl UserRequest {
             Self::Introduce { user_id, .. } => Some(user_id),
             Self::VaultCapacity { user_id } => Some(user_id),
             Self::NodeRevoke { user_id, .. } => Some(user_id),
-            Self::FrostSignRound { user_id, .. } => Some(user_id),
             Self::PeerAdd { user_id, .. } => Some(user_id),
             Self::SyncConfigure { user_id, .. } => Some(user_id),
             Self::SyncRuleList { user_id } => Some(user_id),
@@ -3216,7 +3191,6 @@ impl UserRequest {
             Self::Introduce { .. } => "Introduce",
             Self::VaultCapacity { .. } => "VaultCapacity",
             Self::NodeRevoke { .. } => "NodeRevoke",
-            Self::FrostSignRound { .. } => "FrostSignRound",
             Self::PeerAdd { .. } => "PeerAdd",
             Self::GetNodeIdentity => "GetNodeIdentity",
             Self::SyncConfigure { .. } => "SyncConfigure",
@@ -3392,7 +3366,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "ConfirmMnemonic",
     "DaemonStatus",
     "DeleteFile",
-    "FrostSignRound",
     "GatewayBytes",
     "GatewayOpen",
     "GetActiveSession",
@@ -4006,7 +3979,6 @@ impl UserRequest {
             // (RFC-0084 V3); the answer names nothing the vault cannot see.
             | Self::VaultCapacity { .. }
             | Self::NodeRevoke { .. }
-            | Self::FrostSignRound { .. }
             | Self::GetNodeIdentity { .. }
             | Self::SyncConfigure { .. }
             | Self::SyncRuleList { .. }
@@ -4999,7 +4971,6 @@ mod target_user_id_tests {
             UserRequest::Introduce { user_id: u(), addr: s(), token: secret(), router: None },
             UserRequest::VaultCapacity { user_id: u() },
             UserRequest::NodeRevoke { user_id: u(), node_id: s() },
-            UserRequest::FrostSignRound { user_id: u(), payload: s() },
             UserRequest::PeerAdd { user_id: u(), label: s(), peer_did: s(), peer_pubkey_hex: s(), peer_addr: ([127, 0, 0, 1], 1).into() },
             UserRequest::SyncConfigure { user_id: u(), drive: s(), direction: None, watch: false },
             UserRequest::SyncRuleList { user_id: u() },

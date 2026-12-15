@@ -1431,14 +1431,6 @@ pub enum UserResponse {
     /// acknowledged the notification and has woken its sync engine.
     SyncAck,
 
-    /// Answer to [`crate::UserRequest::FrostSignRound`]: one round of a
-    /// distributed FROST signing ceremony. `payload` is the JSON-serialised
-    /// runtime `FrostRoundReply` (a commitment for round 1, a signature share for
-    /// round 2).
-    FrostSignReply {
-        payload: String,
-    },
-
     // -- VFS watch subscription (RFC-0017) ------------------------------------
     /// Answer to [`crate::UserRequest::VfsWatch`], the first frame of its stream:
     /// the watch is **established**, and a change made from here on is delivered.
@@ -1646,7 +1638,7 @@ variant_names!(UserResponse {
     OrgFrostCreated, OrgFrostJoined, OrgFrostSignSession, OrgFrostContributed, OrgFrostSigned,
     AppList, AppRole, AppRoleSet, AppLaunched, AppNotFound, AppBundlePath, AppBundleRegistered,
     AppMessageDelivered, EventList, EventStream, EventStreamEnd, EventLogIntegrity,
-    DaemonStatusInfo, SyncAck, FrostSignReply, VfsWatchReady, VfsWatchFailed, VfsChanged,
+    DaemonStatusInfo, SyncAck, VfsWatchReady, VfsWatchFailed, VfsChanged,
     VfsWatchEnd, DaemonSidecarsResult, IpcSessionsResult, SyncStatusResult, NetworkStatusResult,
     ReachStatusResult, SurfaceOk, SurfaceInputEvent, SurfaceClosed,
 });

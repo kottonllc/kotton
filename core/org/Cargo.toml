@@ -15,9 +15,6 @@ kotton-schemas = { path = "../schemas" }
 
 anyhow = "1.0"
 ed25519-dalek = { workspace = true }
-async-trait = { workspace = true }
-tokio = { workspace = true }
-quinn = "0.11"
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = "0.4"
@@ -30,7 +27,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
 ed25519-dalek = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

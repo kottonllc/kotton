@@ -13,10 +13,6 @@
 pub mod daemon;
 pub mod devices;
 
-// Tests that live with the code they exercise: `pairing` is this crate's, so
-// `frost_signing_tests` is too.
-#[cfg(test)]
-mod frost_signing_tests;
 #[cfg(test)]
 mod pair_channel_tests;
 #[cfg(test)]

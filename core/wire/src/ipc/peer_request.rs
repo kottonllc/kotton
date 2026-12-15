@@ -23,7 +23,6 @@
 //! | `ReadSealed`, `ListSealed`, `WriteSealed` | a paired device | the same store's sealed objects, verbatim |
 //! | `SyncAvailable`, `RecordSyncAvailable` | a paired device | a wake of this device's own sync pass; they carry no object and no record |
 //! | `RecoveryFetch`, `RecoveryStore` | a paired device, or (fetch only) one admitted on a recovery claim | the public key-event chain and the phrase-sealed recovery copy |
-//! | `FrostSignRound` | a paired cosigner, in tests | one round over this node's FROST share |
 //! | `NodeRelay` | a paired device, or a gateway | where this node reserves |
 //! | `Introduce` | a paired device | a listener for one introduced address |
 //! | `BrowserFrame` | a gateway, for the person whose row pairs it as theirs | the browser's sealed channel — see below |
@@ -34,10 +33,9 @@
 //! carries no record. The test at the bottom holds that no record verb of the
 //! door's decodes as this type.
 //!
-//! **`FrostSignRound` is answered only in a test build.** The responder is compiled
-//! under kuserd's `test-support` feature, with the round's one coordinator under
-//! kotton-peer's; a daemon's build refuses the verb. No request on any door of a
-//! daemon's build asks the person's group key to sign bytes the caller supplies.
+//! **No verb here asks a key of the person's to sign.** A peer's request reaches a
+//! store, a wake, the recovery copy, a relay or a listener, and no verb, in any
+//! build, asks the person's key to sign in rounds.
 //!
 //! **`BrowserFrame` is the exception in kind, not in type.** A frame is
 //! ciphertext the gateway cannot read; once the browser's channel is
@@ -148,15 +146,6 @@ pub enum PeerRequest {
     },
 
     // -- Membership: the node's own answers --------------------------------------
-    /// [`UserRequest::FrostSignRound`]. On the wire in every build; answered by
-    /// the co-signer's responder only in a build with kuserd's `test-support`
-    /// feature, the round being compiled for tests only. A daemon's build refuses
-    /// it: no request on any door of a daemon's build asks the person's group key to
-    /// sign bytes the caller supplies.
-    FrostSignRound {
-        user_id: String,
-        payload: String,
-    },
     /// [`UserRequest::NodeRelay`].
     NodeRelay {
         user_id: String,
@@ -197,7 +186,6 @@ impl PeerRequest {
             Self::RecordSyncAvailable { .. } => "RecordSyncAvailable",
             Self::RecoveryFetch { .. } => "RecoveryFetch",
             Self::RecoveryStore { .. } => "RecoveryStore",
-            Self::FrostSignRound { .. } => "FrostSignRound",
             Self::NodeRelay { .. } => "NodeRelay",
             Self::Introduce { .. } => "Introduce",
             Self::BrowserFrame { .. } => "BrowserFrame",
@@ -252,7 +240,6 @@ mod tests {
             UserRequest::RecordSyncAvailable { user_id: user_id(), nsids: vec!["did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes".into()] },
             UserRequest::RecoveryFetch { user_id: user_id() },
             UserRequest::RecoveryStore { user_id: user_id(), bundle: "b".into(), kel: vec![] },
-            UserRequest::FrostSignRound { user_id: user_id(), payload: "{}".into() },
             UserRequest::NodeRelay { user_id: user_id() },
             UserRequest::Introduce {
                 user_id: user_id(),

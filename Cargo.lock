@@ -3111,7 +3111,6 @@ name = "kotton-org"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
@@ -3121,12 +3120,10 @@ dependencies = [
  "kotton-schemas",
  "kotton-sys",
  "kotton-wire",
- "quinn",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sqlx",
- "tokio",
  "tracing",
  "uuid",
  "workspace-hack",

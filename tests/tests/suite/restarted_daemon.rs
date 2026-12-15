@@ -20,7 +20,7 @@
 //! unlock and the contact list in `daily_credential`, and which app is the shell in
 //! `daily_credential` and `app_lifecycle`.
 
-use crate::common::{threshold_sign_in_process, TestEnv};
+use crate::common::TestEnv;
 use kotton::PinUnlock;
 use kotton_peer::membership::Membership as _;
 use kotton_record::open::LOCKED;
@@ -364,40 +364,6 @@ async fn the_window_closing_closes_what_the_account_had_open() {
 #[tokio::test]
 async fn the_window_closing_after_a_read_closes_what_the_account_had_open() {
     a_lock_closes_what_the_account_had_open(HowItLocks::WindowElapsedAfterARead).await;
-}
-
-/// **A threshold signature, asked of a locked node that is not enrolled in one.** The
-/// answer is the lock, not *"no FROST share on this node"*.
-///
-/// `threshold_sign` reads the membership set before it reads the share, so a locked
-/// node refuses before it touches any signing material, and says the same thing
-/// whether or not it holds a share. The two-node case — an enrolled node, a co-signer
-/// listening, the signature produced again after the unlock — is
-/// `enroll_threshold_sign::a_locked_coordinator_says_it_is_locked_rather_than_that_it_has_no_co_signers`;
-/// this is the half that asks about the order
-/// (`TASK-a-locked-node-reports-no-co-signers-rather-than-that-it-is-locked`).
-#[tokio::test]
-async fn a_restarted_daemon_refuses_a_threshold_round_with_the_lock_first() {
-    let mut env = TestEnv::spawn().await;
-    a_person_with_a_passphrase(&mut env).await;
-
-    let before = threshold_sign_in_process(&env.daemon, USER, b"asked of a node with no share")
-        .await
-        .expect_err("a node enrolled in no threshold cannot sign");
-    assert!(
-        before.contains("no FROST share"),
-        "while open, the refusal is the missing share, got: {before}"
-    );
-
-    env.lock_as_a_restart_would(USER).await;
-
-    let after = threshold_sign_in_process(&env.daemon, USER, b"asked of a node with no share")
-        .await
-        .expect_err("a locked node cannot sign");
-    assert!(
-        after.contains("it is locked") && !after.contains("FROST share"),
-        "once locked, the refusal is the lock and not the share, got: {after}"
-    );
 }
 
 /// Put one line of `USER`'s activity on the daemon's bus, as any verb of theirs would.

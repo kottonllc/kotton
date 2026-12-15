@@ -3585,8 +3585,7 @@ async fn answer_request(
         // These are only dispatched via handle_peer_request; local IPC callers
         // cannot send them.
         UserRequest::SyncAvailable { .. }
-        | UserRequest::RecordSyncAvailable { .. }
-        | UserRequest::FrostSignRound { .. } => Ok(UserResponse::Error {
+        | UserRequest::RecordSyncAvailable { .. } => Ok(UserResponse::Error {
             message: "sync notifications are only accepted over peer connections".to_string(),
         }),
         // -- Display server / kuid --------------------------------------------

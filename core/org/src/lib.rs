@@ -17,4 +17,3 @@
 /// ceremony; the ceremony is peer business and the share is org business.
 pub mod daemon;
 pub mod enrollment;
-pub mod frost_signing;
