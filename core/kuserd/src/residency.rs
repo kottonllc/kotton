@@ -267,7 +267,7 @@ mod tests {
         // one — so "not there" is an answer, not a failure.
         let reg = UserRegistry::new();
         let gates = PersonGates::default();
-        let held = gates.hold("alice").await.unwrap();
+        let held = gates.hold("alice", &crate::agent::custody_window::Asking::NoSession).await.unwrap();
         assert!(!reg.remove(&held));
     }
 
@@ -502,18 +502,26 @@ pub struct Installs {
     users: UserRegistry,
     gates: PersonGates,
     base: std::path::PathBuf,
+    /// Whose request the ceremony runs for: a session's is read again once the
+    /// person's lock is given, and an install on a session that ended is refused.
+    asking: crate::agent::custody_window::Asking,
 }
 
 impl Installs {
-    /// The host for a ceremony of this daemon's: its registry, its locks, and the
-    /// directory its list of people is read from.
-    pub fn new(users: &UserRegistry, gates: &PersonGates, base: &Path) -> Self {
-        Self { users: users.clone(), gates: gates.clone(), base: base.to_path_buf() }
+    /// The host for a ceremony of this daemon's: its registry, its locks, the
+    /// directory its list of people is read from, and whose request it runs for.
+    pub(crate) fn new(
+        users: &UserRegistry,
+        gates: &PersonGates,
+        base: &Path,
+        asking: crate::agent::custody_window::Asking,
+    ) -> Self {
+        Self { users: users.clone(), gates: gates.clone(), base: base.to_path_buf(), asking }
     }
 
     async fn held(&self, user_id: &str) -> std::io::Result<PersonHeld> {
         self.gates
-            .hold_here(&self.base, user_id)
+            .hold_here(&self.base, user_id, &self.asking)
             .await
             .map_err(|refused| std::io::Error::other(refused.message(user_id)))
     }

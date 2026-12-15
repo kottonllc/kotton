@@ -727,6 +727,58 @@ pub(crate) async fn delete_paired_node(
     Ok(true)
 }
 
+/// **Every row this device keeps under `user_id`**, in every table of `db` with a
+/// `user_id` column, removed in one transaction, and by `user_id` alone: a person's
+/// removal, and a claim's, which a recovery onto the name asks for. The tables are read
+/// from the schema, so a table added later is swept without anyone remembering it (the
+/// rule a vault's drop of a tenant keeps). The one row kept is the paired-node row under
+/// `keep`, where one is given: the line's vault, which a recovery dials and offers its
+/// rotation to. Of that row only that it stands, its key, its address and its label are kept:
+/// its posture and its relay, which a claim may have written, are cleared in the same
+/// transaction, so what stands is the row an add would have written, under the label it has.
+/// Returns the rows removed per table.
+pub async fn remove_every_row_of(
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    keep: Option<&[u8; 32]>,
+) -> io::Result<Vec<(String, u64)>> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT m.name FROM sqlite_master AS m, pragma_table_info(m.name) AS p
+         WHERE m.type = 'table' AND p.name = 'user_id' ORDER BY m.name",
+    )
+    .fetch_all(db.as_ref())
+    .await
+    .map_err(db_err)?;
+    let mut tx = kotton_record::immediate::Immediate::begin(db).await?;
+    let mut removed = Vec::with_capacity(tables.len());
+    for table in tables {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let n = match keep {
+            Some(key) if table == "paired_nodes" => sqlx::query(&format!(
+                "DELETE FROM {quoted} WHERE user_id = ? AND public_key IS NOT ?"
+            ))
+            .bind(user_id)
+            .bind(key.as_slice())
+            .execute(tx.conn())
+            .await,
+            _ => sqlx::query(&format!("DELETE FROM {quoted} WHERE user_id = ?")).bind(user_id).execute(tx.conn()).await,
+        }
+        .map_err(db_err)?
+        .rows_affected();
+        removed.push((table, n));
+    }
+    if let Some(key) = keep {
+        sqlx::query("UPDATE paired_nodes SET posture = NULL, relay_url = NULL WHERE user_id = ? AND public_key = ?")
+            .bind(user_id)
+            .bind(key.as_slice())
+            .execute(tx.conn())
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await?;
+    Ok(removed)
+}
+
 /// What [`delete_unused_paired_node`] did with the row it was asked to take back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UnusedRow {

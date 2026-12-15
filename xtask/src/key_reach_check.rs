@@ -177,6 +177,9 @@ pub const ROWS: &[Row] = &[
             "make_device_key",
             "read_device_key",
             "store_device_key",
+            // A recovery's hold of its roots and the device key it rotated onto, in memory
+            // custody alone, in place of `store_device_key`.
+            "hold_recovered",
             "stand_person",
             "device_key_of",
             "device_key_label",

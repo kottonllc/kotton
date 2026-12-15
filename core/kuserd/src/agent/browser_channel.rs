@@ -854,7 +854,8 @@ async fn dispatch_inner(
                 "this channel has no way to carry a ceremony's frames — reopen it and try again",
             ));
         }
-        let residency = std::sync::Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base))
+        let asking = super::custody_window::Asking::of(session.as_ref(), &ctx.sessions);
+        let residency = std::sync::Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, asking))
             as std::sync::Arc<dyn kotton_device::users::residency::Residency>;
         let started = match call.request {
             UserRequest::ContactPairStart {

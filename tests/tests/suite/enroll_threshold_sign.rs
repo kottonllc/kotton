@@ -1553,6 +1553,11 @@ async fn a_user_who_loses_every_device_recovers_everything_from_the_phrase() {
         recovered_did.starts_with("did:kel:"),
         "recovery restores the identity, not a name: {recovered_did}"
     );
+    // The recovery ended the claim's session; the passphrase it sealed under opens one.
+    assert_eq!(
+        client_c.unlock_with_pin("alice", crate::common::TEST_PASSPHRASE).await.expect("unlock"),
+        kotton::PinUnlock::Unlocked
+    );
     client_c
         .schema_register("alice", &schema_json)
         .await

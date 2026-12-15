@@ -73,7 +73,8 @@
 //! `kotton id recover` and the REPL's `id recover` send the same request:
 //!
 //! - **Before anything is written**, the words are read as a phrase, the passphrase is
-//!   held to the bar, and the line is read as a vault's, its key put to the Ed25519
+//!   held to the bar, the words are proved against the person's key log where this
+//!   device holds one, and the line is read as a vault's, its key put to the Ed25519
 //!   rule before any row is read: a line under bytes the rule refuses changes nothing,
 //!   whatever this device pairs under them. A line whose key this device
 //!   pairs for the person under a posture other than `blind-storage` (one of their own
@@ -100,7 +101,12 @@
 //!   as another recovery of the person may have done while this one fetched; the refusal
 //!   says it is kept. Whether the row was used and its removal are one transaction, the
 //!   kind a drive's record takes, so a drive is recorded wholly before a take-back or
-//!   wholly after it. The claim a door made is the door's to take back.
+//!   wholly after it. No door claims the name first: a recovery runs with no session,
+//!   and the local section records a person the device held no record of. Every recovery
+//!   ends every session held for the name once its rotation is written and before the
+//!   person's keys are held ([`crate::users::residency::Sessions`]), so a session opened
+//!   before it, by a claim or under the passphrase it replaces, is never answered for the
+//!   person.
 //! - **Proved: the vault is recorded as the person's drive**, by [`install`], through the one writer
 //!   ([`kotton_peer::daemon::drives::record`]), with the row's posture `blind-storage`,
 //!   the record enrolling the vault writes. Only after the proof, so words that prove
@@ -219,6 +225,13 @@ pub(super) struct LineVault {
     key: [u8; 32],
 }
 
+impl LineVault {
+    /// The vault's key: the line's, which the row the recovery dials it through carries.
+    pub(super) fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
 /// The first of a recovery's three calls (module doc): read the words, the passphrase and the
 /// line, point a paired-node row at the line's vault, make the person's device key, and, where
 /// the device holds no key log for `user_id`, fetch it from their paired nodes and check it.
@@ -227,7 +240,9 @@ pub(super) struct LineVault {
 ///
 /// The words, the passphrase and the line are read, and the passphrase held to the
 /// bar, before anything is fetched or written, so a refusal of any of them changes
-/// nothing.
+/// nothing. Where the device holds the person's key log, the words are proved against
+/// it first, before the line is read: a recovery is asked under its words and no
+/// session, so words that do not prove read no row, write none and dial nobody.
 ///
 /// **Not idempotent, deliberately.** A second recovery rotates again and climbs the
 /// reserve ladder a rung; the first one's local state is complete on its own, so
@@ -241,6 +256,18 @@ pub async fn fetch(
     vault_line: &str,
 ) -> Result<Fetched> {
     let asked = what_was_asked(runtime, user_id, recovery_key, passphrase)?;
+    // Where this device holds the person's key log, the words are proved against it
+    // before the line is read, a paired-node row is read or written, or anything is
+    // dialled: a recovery needs no session, so the words are what it is asked under.
+    let held = kel_store::load_chain(runtime.base_dir(), user_id)?;
+    if !held.is_empty() && !phrase_holds_authority(&held, &asked.seed32) {
+        return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; nothing was changed"));
+    }
+    // Where the device holds no key log of the name (no record of it, or a claim's), the name
+    // is not held here: the recovery plans from the line alone, and reads no row standing
+    // under the name but the one under the line's key, dials the line's vault and nobody else,
+    // and carries that vault alone to the admissions.
+    let from_the_line = held.is_empty();
     let (vault_key, vault_addr) =
         kotton_wire::line::InstanceLine::vault(vault_line).map_err(|why| anyhow!("{why}; nothing was changed"))?;
     // The line's key is put to the Ed25519 rule before any row is read
@@ -249,8 +276,16 @@ pub async fn fetch(
     kotton_crypto::ed25519::VerifyingKey::from_bytes(&vault_key)
         .map_err(|e| anyhow!("the line's key is not a vault's key: {e}; nothing was changed"))?;
 
-    let vault = LineVault { node: point_at_the_vault(runtime, db, user_id, vault_key, vault_addr).await?, key: vault_key };
-    match gather(runtime, db, user_id, recovery_key, passphrase, asked).await {
+    let vault = LineVault {
+        node: point_at_the_vault(runtime, db, user_id, vault_key, vault_addr, from_the_line).await?,
+        key: vault_key,
+    };
+    let fetched = gather(runtime, db, user_id, recovery_key, passphrase, asked, from_the_line.then_some(&vault_key)).await;
+    #[cfg(any(test, feature = "test-support"))]
+    if fetched.is_ok() {
+        runtime.recovery_dials.held_at(dial_holds::Dial::Fetched, user_id).await;
+    }
+    match fetched {
         Ok(fetched) => Ok(Fetched { vault: Some(vault), ..fetched }),
         Err(refused) => Err(taken_back(runtime, db, user_id, Some(&vault), refused).await),
     }
@@ -290,7 +325,8 @@ pub(super) fn unchanged(user_id: &str, vault: Option<&LineVault>) -> String {
     }
 }
 
-/// The node the line added, taken back after `refused`, which is answered with what was left.
+/// The node the line added, taken back after `refused`, which is answered with what was left:
+/// where the device then holds nothing of the person, the refusal says so.
 pub(super) async fn taken_back(
     runtime: &DeviceRuntime,
     db: &Arc<SqlitePool>,
@@ -299,9 +335,20 @@ pub(super) async fn taken_back(
     refused: anyhow::Error,
 ) -> anyhow::Error {
     match take_back(runtime, db, user_id, vault).await {
+        Ok(Left::Nothing) if holds_nothing_of(runtime, user_id) => {
+            anyhow!("{refused:#}; nothing of '{user_id}' is left on this device")
+        }
         Ok(Left::Nothing) => refused,
         left => anyhow!("{refused:#}{}", said_of(left)),
     }
+}
+
+/// Whether this device holds nothing of `user_id`: no record of them, and no directory of
+/// theirs. A registry that cannot be read is not nothing.
+pub(super) fn holds_nothing_of(runtime: &DeviceRuntime, user_id: &str) -> bool {
+    let recorded = crate::registry::load_users(&runtime.base_dir().join("system"))
+        .map_or(true, |registry| registry.users.iter().any(|u| u.user_id == user_id));
+    !recorded && !runtime.base_dir().join("users").join(user_id).exists()
 }
 
 /// What a take-back left of the node the line added.
@@ -389,8 +436,11 @@ async fn point_at_the_vault(
     user_id: &str,
     key: [u8; 32],
     addr: std::net::SocketAddr,
+    from_the_line: bool,
 ) -> Result<VaultNode> {
-    let nodes = kotton_peer::daemon::db::list_paired_nodes(db, user_id).await.context("list paired nodes")?;
+    // A name not held here is planned from the line alone: the one row read is the one under
+    // the line's key. Otherwise every row of the person's is read, for the label too.
+    let nodes = rows_read(db, user_id, from_the_line.then_some(&key)).await?;
     // The row the key is reached through, by the one function: the row whose
     // posture is read is the row re-addressed and the row the drive is then
     // recorded through (`drives::record`).
@@ -443,6 +493,30 @@ async fn point_at_the_vault(
     }
 }
 
+/// The paired-node rows a recovery of `user_id` reads, dials and offers its rotation to: for a
+/// name this device holds no key log of, the one row under the line's key (`line_key`) and no
+/// other, so nothing a claim of the name paired is read, asked or offered anything; otherwise
+/// every row the person pairs.
+///
+/// Of that one row only that it stands, its key and its label are read: on a name with no
+/// key log it is a claim's or nobody's, and records no device or choice of a person. So its
+/// posture refuses nothing, and its relay is not dialled: the line's address is.
+pub(super) async fn rows_read(db: &Arc<SqlitePool>, user_id: &str, line_key: Option<&[u8; 32]>) -> Result<Vec<PairedNode>> {
+    match line_key {
+        Some(key) => Ok(kotton_peer::daemon::db::paired_node_for_key(db, user_id, key)
+            .await
+            .context("read the row under the line's key")?
+            .into_iter()
+            .map(|mut row| {
+                row.posture = None;
+                row.relay_url = None;
+                row
+            })
+            .collect()),
+        None => kotton_peer::daemon::db::list_paired_nodes(db, user_id).await.context("list paired nodes"),
+    }
+}
+
 /// The set `user_id`'s paired keys are admitted from ([`DeviceRuntime::set_for`]): their
 /// standing's where they stand, and otherwise one shared with no door, since the rows a
 /// recovery writes seed their set when they next stand.
@@ -492,6 +566,7 @@ async fn gather(
     recovery_key: &str,
     passphrase: &str,
     asked: Asked,
+    line_key: Option<&[u8; 32]>,
 ) -> Result<Fetched> {
     let Asked { seed32 } = asked;
     // The person's device key on this device, made before the first dial: every dial of the
@@ -499,9 +574,9 @@ async fn gather(
     // only once the rotation is written. A recovery that ends before then keeps none of it.
     let device_key = Arc::new(kotton_identity::provisioning::make_device_key());
 
-    let nodes = kotton_peer::daemon::db::list_paired_nodes(db, user_id)
-        .await
-        .context("list paired nodes")?;
+    // The nodes asked and offered the rotation: for a name not held here, the line's vault
+    // alone (`line_key`), read by its key; otherwise every node the person pairs.
+    let nodes = rows_read(db, user_id, line_key).await?;
 
     // 1–2. The chain: whatever this device already holds, which the local section reads
     // again, else fetched and proven, and carried to it.
@@ -556,7 +631,7 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
     for node in &installed.nodes {
         let label = node.id.clone();
         #[cfg(any(test, feature = "test-support"))]
-        runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id).await;
+        runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id, &label).await;
         let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation).await;
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.went(dial_holds::Dial::Admission, user_id, &admitted);
@@ -629,7 +704,7 @@ async fn fetch_material(
             );
             let dialer = dialer.clone().with_recovery_claim(Arc::new(AuthorityClaim(reserve)));
             #[cfg(any(test, feature = "test-support"))]
-            runtime.recovery_dials.at(dial_holds::Dial::Fetch, user_id).await;
+            runtime.recovery_dials.at(dial_holds::Dial::Fetch, user_id, &node.id).await;
             let connected = dialer.connect(node.clone(), user_id).await;
             #[cfg(any(test, feature = "test-support"))]
             runtime.recovery_dials.went(dial_holds::Dial::Fetch, user_id, &connected);
@@ -707,16 +782,48 @@ fn rotation_recorded(answer: UserResponse, rotation: &KelEvent) -> Result<()> {
     }
 }
 
-/// A cold `login` registered the name with no identity behind it; the fetched chain
-/// says which identity that is.
-pub(super) fn set_registry_did(base: &std::path::Path, user_id: &str, did: &str) -> Result<()> {
-    let system_dir = base.join("system");
+/// Record the person recovered as `did`: on the device's record of them, where it holds
+/// one (a cold `login` may have registered the name with no identity behind it, and the
+/// fetched chain says which identity that is); otherwise in a record made now, with their
+/// directory, their store and this machine on their list of devices, as a claim made them, since a
+/// recovery runs with no claim before it.
+pub(super) fn record_the_person(runtime: &DeviceRuntime, user_id: &str, did: &str) -> Result<()> {
+    let system_dir = runtime.base_dir().join("system");
     let mut registry = crate::registry::load_users(&system_dir)?;
+    if !registry.users.iter().any(|u| u.user_id == user_id) {
+        let now = std::time::SystemTime::now();
+        registry.users.push(crate::registry::UserRecord {
+            user_id: user_id.to_string(),
+            did: did.to_string(),
+            did_method: "kel".to_string(),
+            aliases: vec![],
+            created_at: now,
+            last_active: now,
+            versions: crate::registry::ComponentVersions::default(),
+        });
+        crate::registry::save_users(&system_dir, &registry)?;
+        crate::registry::create_user_directory(runtime.base_dir(), user_id)
+            .with_context(|| format!("make the directory of '{user_id}'"))?;
+        // The person's store, made under their DID with no keys, as a claim made it: the
+        // reload that follows opens it with the keys just sealed.
+        let user_dir = runtime.base_dir().join("users").join(user_id);
+        crate::users::commands::create_user_store(
+            runtime.shelves(),
+            user_id,
+            did,
+            user_dir,
+            kotton_store::runtime::UserKeys::new(None),
+        )
+        .with_context(|| format!("make the store of '{user_id}'"))?
+        .save_config()?;
+        crate::users::commands::register_this_device(runtime, user_id, None)?;
+        return Ok(());
+    }
     let record = registry
         .users
         .iter_mut()
         .find(|u| u.user_id == user_id)
-        .ok_or_else(|| anyhow!("'{user_id}' is not registered on this device"))?;
+        .expect("the record was found above");
     if !record.did.is_empty() && record.did != did {
         return Err(anyhow!(
             "'{user_id}' on this device is a different identity than the one recovered"
@@ -744,6 +851,8 @@ pub mod dial_holds {
         Fetch,
         /// A dial of the admissions, offering the rotation.
         Admission,
+        /// Not a dial: the fetch, returned, before the door takes the person's lock.
+        Fetched,
     }
 
     /// One hold: reached once, then waits for its release.
@@ -774,6 +883,7 @@ pub mod dial_holds {
     pub struct DialHolds {
         armed: Mutex<HashMap<(Dial, String), Arc<Hold>>>,
         came: Mutex<Vec<(String, Dial, Ended)>>,
+        nodes: Mutex<Vec<(String, Dial, String)>>,
     }
 
     impl DialHolds {
@@ -791,8 +901,27 @@ pub mod dial_holds {
             came.iter().filter(|(who, ..)| who == user_id).map(|(_, dial, ended)| (*dial, ended.clone())).collect()
         }
 
-        pub(crate) async fn at(&self, dial: Dial, user_id: &str) {
+        /// The labels of the nodes each dial of `dial`'s kind of a recovery of `user_id` was
+        /// about to dial, in order, one for each dial.
+        pub fn nodes_dialled(&self, user_id: &str, dial: Dial) -> Vec<String> {
+            let nodes = self.nodes.lock().unwrap();
+            nodes.iter().filter(|(who, d, _)| who == user_id && *d == dial).map(|(.., node)| node.clone()).collect()
+        }
+
+        /// Held where a case armed a hold for `dial`, recording nothing: for a point that is
+        /// not a dial ([`Dial::Fetched`]).
+        pub(crate) async fn held_at(&self, dial: Dial, user_id: &str) {
+            let hold = self.armed.lock().unwrap().remove(&(dial, user_id.to_owned()));
+            if let Some(hold) = hold {
+                let mut released = hold.released.subscribe();
+                hold.reached.send_replace(true);
+                released.wait_for(|r| *r).await.unwrap();
+            }
+        }
+
+        pub(crate) async fn at(&self, dial: Dial, user_id: &str, node: &str) {
             self.came.lock().unwrap().push((user_id.to_owned(), dial, None));
+            self.nodes.lock().unwrap().push((user_id.to_owned(), dial, node.to_owned()));
             let hold = self.armed.lock().unwrap().remove(&(dial, user_id.to_owned()));
             if let Some(hold) = hold {
                 let mut released = hold.released.subscribe();
@@ -876,7 +1005,7 @@ pub(super) mod tests {
 
         let pool = agent_db().await;
         let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(self::key(9), ADDR)).await.unwrap();
-        let installed = install(&rt, &NobodyResident, &pool, fetched).await.unwrap();
+        let installed = install(&rt, &NobodyResident, &crate::users::residency::NoSessions, &crate::users::residency::NoClaims, &pool, fetched).await.unwrap();
         let made = *rt.device_public_key("alice").expect("the made key reads for her").as_bytes();
         assert_eq!(hex::encode(made), installed.new_key_hex, "the key that reads for her is the one the fetch made");
         assert_eq!(admissions_dialer(&rt).proves_for("alice"), Some(made), "the admissions prove another key");
@@ -1178,14 +1307,15 @@ pub(super) mod tests {
         assert!(rows(&pool).await.is_empty(), "a refusal before the recovery added a node");
     }
 
-    /// **Words that prove nothing take back the node the line added, and add no
-    /// drive.** The device holds alice's log, so the words are checked against it
-    /// and refused before any node is dialled. The node `Recover` added for the
-    /// line is gone afterwards, its key off the live allowlist; a node the person
-    /// already paired under the line's key at another address is left, at the
-    /// line's address, and is no drive.
+    /// **Words that prove nothing, where the device holds the person's key log,
+    /// touch no row and add no drive.** The device holds alice's log, so the words
+    /// are checked against it and refused before the line is read, any row is read or
+    /// written, or any node is dialled. No node is added for the line and its key is
+    /// not on the live allowlist; a node the person already paired under the line's
+    /// key at another address is left at that address, and is no drive. A line that
+    /// is no line at all is refused for the words, which are checked first.
     #[tokio::test]
-    async fn words_that_prove_nothing_take_back_the_node_the_line_added() {
+    async fn words_that_prove_nothing_against_the_key_log_here_touch_no_row() {
         let temp = tempfile::tempdir().unwrap();
         let (rt, _phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
         let pool = agent_db().await;
@@ -1208,10 +1338,12 @@ pub(super) mod tests {
         .await
         .unwrap();
         let refused = recover(&rt, &NobodyResident, &pool, "alice", NOT_THEIRS, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await;
-        assert!(refused.is_err(), "words that prove nothing recovered");
+        assert!(refused.expect_err("words that prove nothing recovered").to_string().contains("not an authority"));
         let left = rows(&pool).await;
         assert_eq!(left.len(), 1, "{left:?}");
-        assert_eq!((left[0].id.as_str(), left[0].addresses[0]), ("home", ADDR.parse().unwrap()), "{left:?}");
+        assert_eq!((left[0].id.as_str(), left[0].addresses[0]), ("home", "127.0.0.1:7000".parse().unwrap()), "the row was re-addressed: {left:?}");
+        let refused = recover(&rt, &NobodyResident, &pool, "alice", NOT_THEIRS, NEW_PASSPHRASE, "no line at all").await;
+        assert!(refused.expect_err("words that prove nothing recovered").to_string().contains("not an authority"), "the line was read before the words");
         assert!(kotton_peer::daemon::drives::list(&pool, "alice").await.unwrap().is_empty(), "a refusal recorded a drive");
         assert_eq!(kel_store::load_chain(rt.base_dir(), "alice").unwrap().len(), chain_before, "a rotation was appended");
     }
@@ -1243,15 +1375,15 @@ pub(super) mod tests {
     /// whatever that DID is** (kottonllc/kotton#597, 5B). Three rows hold the keys
     /// of three lines, each paired somewhere other than its line's address: one
     /// under another spelling of its key's `did:key`, one under a DID of another
-    /// method, one with no address at all. A recovery with each line reaches the
-    /// proof step (the words prove nothing, so it stops there), and afterwards the
-    /// key is held by exactly one row, under the DID it was stored under, at the
-    /// line's address, with its label and posture kept; no row is added, and the
-    /// key is on the live allowlist.
+    /// method, one with no address at all. A recovery's fetch with each line and the
+    /// right words, withdrawn as a door withdraws it, re-addresses the row, and
+    /// afterwards the key is held by exactly one row, under the DID it was stored
+    /// under, at the line's address, with its label and posture kept; no row is
+    /// added, and the key is on the live allowlist.
     #[tokio::test]
     async fn a_row_under_any_did_beside_the_lines_key_is_re_addressed_as_it_stands() {
         let temp = tempfile::tempdir().unwrap();
-        let (rt, _phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
         let pool = agent_db().await;
         let elsewhere = serde_json::to_string(&["127.0.0.1:7000".parse::<std::net::SocketAddr>().unwrap()]).unwrap();
         let stood = [
@@ -1266,9 +1398,9 @@ pub(super) mod tests {
         }
 
         for (label, did, k, _, posture) in &stood {
-            let refused = recover(&rt, &NobodyResident, &pool, "alice", NOT_THEIRS, NEW_PASSPHRASE, &line_of(*k, ADDR)).await;
-            let e = refused.expect_err("words that prove nothing recovered");
-            assert!(e.to_string().contains("not an authority"), "{label}: stopped before the proof step: {e:#}");
+            let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(*k, ADDR)).await;
+            let said = withdraw(&rt, &pool, fetched.expect("the fetch")).await;
+            assert!(said.contains("re-address") || said.contains("line's address"), "{label}: the withdrawal says: {said}");
 
             let all = rows(&pool).await;
             assert_eq!(all.len(), stood.len(), "{label}: a row was added or removed: {all:?}");
@@ -1449,8 +1581,8 @@ pub(super) mod tests {
     /// node: what the sealing tests are about, with no vault to add or record.
     async fn proved(rt: &DeviceRuntime, pool: &Arc<SqlitePool>, phrase: &str) -> Result<Recovered> {
         let asked = what_was_asked(rt, "alice", phrase, NEW_PASSPHRASE)?;
-        let fetched = gather(rt, pool, "alice", phrase, NEW_PASSPHRASE, asked).await?;
-        let installed = install(rt, &NobodyResident, pool, fetched).await?;
+        let fetched = gather(rt, pool, "alice", phrase, NEW_PASSPHRASE, asked, None).await?;
+        let installed = install(rt, &NobodyResident, &crate::users::residency::NoSessions, &crate::users::residency::NoClaims, pool, fetched).await?;
         Ok(admit(rt, installed).await)
     }
 
@@ -1467,7 +1599,7 @@ pub(super) mod tests {
         line: &str,
     ) -> Result<Recovered> {
         let fetched = fetch(rt, pool, user_id, phrase, passphrase, line).await?;
-        let installed = install(rt, users, pool, fetched).await?;
+        let installed = install(rt, users, &crate::users::residency::NoSessions, &crate::users::residency::NoClaims, pool, fetched).await?;
         Ok(admit(rt, installed).await)
     }
 }

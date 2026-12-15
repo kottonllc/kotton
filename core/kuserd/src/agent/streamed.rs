@@ -88,8 +88,17 @@ pub(super) async fn answer(
     vfs: VfsWatchSource<'_>,
 ) -> Option<io::Result<mpsc::Receiver<UserResponse>>> {
     use dispatch::Entry;
-    let opening = opening(ctx, request, conn_session, vfs)?;
-    let (session, run) = match (dispatch::stream_entry(&ctx.sessions, conn_session, request), opening) {
+    // The gate's one read, made before the arms are built, so the installs an arm
+    // makes under the person's lock carry the session it was passed on
+    // (`custody_window::Asking`). The read changes nothing: a request that is not
+    // streamed is answered by `handle_request`, which reads the gate itself.
+    let entry = dispatch::stream_entry(&ctx.sessions, conn_session, request);
+    let asking = match &entry {
+        Entry::Session(session) => super::custody_window::Asking::of(Some(session), &ctx.sessions),
+        Entry::Refused(_) | Entry::Sessionless => super::custody_window::Asking::NoSession,
+    };
+    let opening = opening(ctx, request, conn_session, vfs, asking)?;
+    let (session, run) = match (entry, opening) {
         // Dropped unpolled: the verb's opening never ran.
         (Entry::Refused(refusal), _) => return Some(Ok(one_frame(*refusal))),
         (Entry::Sessionless, Opening::Ready(run)) => (None, run),
@@ -190,10 +199,12 @@ fn opening<'a>(
     request: &'a UserRequest,
     conn_session: &'a ConnSession,
     vfs: VfsWatchSource<'a>,
+    asking: super::custody_window::Asking,
 ) -> Option<Opening<'a>> {
     use kotton_device::users::residency::Residency;
     use kotton_device::users::{contacts, pairing};
-    let residency = || Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base)) as Arc<dyn Residency>;
+    let residency =
+        move || Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, asking.clone())) as Arc<dyn Residency>;
     Some(Opening::Ready(match request {
         // The session user's events only (#393): built from the user the gate
         // read, never the device's bus and never a second read of the session.

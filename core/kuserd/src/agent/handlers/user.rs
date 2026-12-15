@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! User lifecycle IPC handlers: CreateUser, LogoutUser, LoginWithRecoveryKey, ListUsers.
+use crate::agent::custody_window::Asking;
 use crate::device_users;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
@@ -60,7 +61,7 @@ pub(crate) async fn create_user(
             message: e.to_string(),
         });
     }
-    let held = match gates.hold(&user_id).await {
+    let held = match gates.hold(&user_id, &Asking::NoSession).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
@@ -217,6 +218,70 @@ async fn created_answer(
     }
 }
 
+/// What the daemon holds of people that a removal of one lets go of.
+pub(crate) struct Holders<'a> {
+    pub(crate) runtime: &'a DeviceRuntime,
+    pub(crate) users: &'a crate::residency::UserRegistry,
+    pub(crate) record_stores: &'a crate::residency::RecordStores,
+    pub(crate) user_dbs: &'a crate::db::user_db::UserDbMap,
+    pub(crate) event_log_tasks: &'a crate::event_log::EventLogTasks,
+    pub(crate) sessions: &'a sessions::SessionMap,
+    pub(crate) db: &'a std::sync::Arc<sqlx::SqlitePool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) gates: &'a crate::agent::custody_window::PersonGates,
+}
+
+/// **The removal of a person from this device**, under their lock (`held`), which the caller
+/// keeps: the one sequence a removal of a person (`LogoutUser`) and a recovery's removal of a
+/// claim of a name run, so neither drifts from the other. It dials nobody.
+///
+/// Ordering matters on Windows, where an open file blocks the directory delete the removal
+/// ends with. Every holder of a handle to users/{id}/ has to let go, innermost first:
+///
+///   1. the event-log task, which owns a *clone* of the user's pool and lives in neither the
+///      runtime nor the pool cache — the holder that no eviction path could reach;
+///   2. the runtime, so background services stop enumerating them;
+///   3. the pool cache, which closes the pool itself.
+///
+/// Then the removal does its disk work against a directory nobody holds.
+///
+/// A removal is a close first: their end is taken from custody — held roots and an end a read
+/// met alike — so no pass names a person who is gone, and no close or unlock that was waiting
+/// installs a store for them, and they leave their standing at once, before anything of
+/// theirs is stopped, removed or deleted. Then their record, their routes, their directory,
+/// their lock policy and their keys go (`DeviceRuntime::logout_user`), their entry in the device's list, every
+/// session of theirs, and every row this device keeps under the name but the paired-node row
+/// under `keep` (`kotton_peer::daemon::db::remove_every_row_of`).
+pub(crate) async fn remove_person(
+    holders: &Holders<'_>,
+    held: &crate::agent::custody_window::PersonHeld,
+    keep: Option<&[u8; 32]>,
+) -> io::Result<UserResponse> {
+    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, .. } = holders;
+    let user_id = held.user_id().to_owned();
+    runtime.custody().lock_identity(&user_id);
+    runtime.person_leaves(&user_id);
+    #[cfg(test)]
+    holders.gates.at(crate::agent::custody_window::holds::REMOVAL_STOPPING, &user_id).await;
+    crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
+    record_stores.remove(&user_id);
+    users.remove(held);
+    crate::db::user_db::evict(user_dbs, &user_id).await;
+    let mut result = logout_user(runtime, user_id.clone(), sessions).await;
+    if matches!(result, Ok(UserResponse::UserLoggedOut)) {
+        if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {
+            result = Ok(UserResponse::Error {
+                message: format!("'{user_id}' was removed and the rows this device keeps under the name were not: {e}"),
+            });
+        }
+    }
+    // The directory is gone (or the attempt failed); either way the name is free to be
+    // opened again, so the marker comes off.
+    crate::db::user_db::release(user_dbs, &user_id);
+    runtime.person_removed(&user_id);
+    result
+}
+
 pub(crate) async fn logout_user(
     runtime: &DeviceRuntime,
     user_id: String,
@@ -252,10 +317,11 @@ pub(crate) async fn logout_user(
 pub(crate) async fn add_recovery_phrase(
     runtime: &DeviceRuntime,
     gates: &crate::agent::custody_window::PersonGates,
+    asking: &Asking,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
 ) -> io::Result<UserResponse> {
-    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+    let held = match gates.hold_here(runtime.base_dir(), &user_id, asking).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
@@ -346,9 +412,10 @@ fn recovery_copy_taken(answer: UserResponse) -> Result<(), String> {
 }
 
 /// `LoginWithRecoveryKey`: one held section. The person's lock is taken before
-/// the call into `core/device`, which writes the roots and the identity label,
-/// and held until the store is installed and the record written, so a login and
-/// a close, an unlock or a removal of the same person run one at a time. Where
+/// the call into `core/device`, which keeps no key and refuses where the person's
+/// roots are not open here, and held until the store is installed and the record
+/// written, so a login and a close, an unlock or a removal of the same person run
+/// one at a time. Where
 /// the request names nobody, `core/device` is first asked whose log on this
 /// device commits the phrase, by a call that reads and writes nothing else
 /// (`commands::whose_log_commits`); the lock of that name is taken and the login
@@ -367,9 +434,8 @@ pub(crate) async fn login_with_recovery_key(
     sessions: &sessions::SessionMap,
 ) -> io::Result<UserResponse> {
     // A name given here can become a user on this device — a cold device's
-    // locked claim, then `Recover`, which acts for the session this opens — so
-    // it is held to the rule `CreateUser` holds, before anything is read or
-    // written under it. A user id this device registers is one the peer path
+    // locked claim — so it is held to the rule `CreateUser` holds, before
+    // anything is read or written under it. A user id this device registers is one the peer path
     // can parse back (`device_users::UserId`, kotton #262).
     if let Some(name) = user_id.as_deref() {
         if let Err(e) = device_users::validate_user_id(name) {
@@ -383,7 +449,7 @@ pub(crate) async fn login_with_recovery_key(
         None => kotton_device::users::commands::whose_log_commits(runtime.base_dir(), &recovery_key),
     };
     let held = match &name {
-        Ok(name) => match gates.hold(name).await {
+        Ok(name) => match gates.hold(name, &Asking::NoSession).await {
             Ok(held) => Some(held),
             Err(refused) => return Ok(refused.answer(name)),
         },
@@ -475,6 +541,8 @@ pub(crate) async fn recover(
     gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     stands: &crate::agent::standing::Stands,
+    sessions: &sessions::SessionMap,
+    holders: &Holders<'_>,
     user_id: String,
     recovery_key: String,
     passphrase: String,
@@ -497,8 +565,8 @@ pub(crate) async fn recover(
     // node its fetch added for the line is taken back.
     use crate::agent::custody_window::{listed, Listed, Refused};
     let taken = match listed(runtime.base_dir(), &user_id) {
-        Listed::No => gates.hold(&user_id).await,
-        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id).await,
+        Listed::No => gates.hold(&user_id, &Asking::NoSession).await,
+        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id, &Asking::NoSession).await,
         Listed::Unread => Err(Refused::ListUnread),
     };
     let held = match taken {
@@ -511,9 +579,22 @@ pub(crate) async fn recover(
             return Ok(UserResponse::Error { message: format!("{changed}: {}", refused.why(&user_id)) });
         }
     };
+    #[cfg(test)]
+    gates.at(crate::agent::custody_window::holds::RECOVER_LOCKED, &user_id).await;
     // The local section's install is made under the lock this door holds, lent to
     // the host it hands over, which installs for this person and no other.
-    let installed = recover::install(runtime, &crate::residency::LentLock::new(users, &held), db, fetched).await;
+    // The recovery ends every session held for the name here, under this lock and before
+    // the person's keys are held; a request on one waiting for this lock is refused when it
+    // is given (`custody_window::Asking`).
+    let installed = recover::install(
+        runtime,
+        &crate::residency::LentLock::new(users, &held),
+        &SessionsHere(sessions),
+        &ClaimsHere { holders, held: &held },
+        db,
+        fetched,
+    )
+    .await;
     #[cfg(test)]
     gates.at(crate::agent::custody_window::holds::RECOVER_INSTALLED, &user_id).await;
     match installed {
@@ -594,11 +675,12 @@ fn recovery_failed(runtime: &DeviceRuntime, user_id: &str, e: &anyhow::Error) ->
 pub(crate) async fn rotate_identity(
     runtime: &DeviceRuntime,
     gates: &crate::agent::custody_window::PersonGates,
+    asking: &Asking,
     user_id: String,
     recovery_key: String,
     credential: Option<String>,
 ) -> io::Result<UserResponse> {
-    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+    let held = match gates.hold_here(runtime.base_dir(), &user_id, asking).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
@@ -641,6 +723,42 @@ pub(crate) async fn list_users(users: &crate::residency::UserRegistry) -> io::Re
     Ok(UserResponse::UserList { users: users.ids() })
 }
 
+/// The daemon's sessions, as a recovery asks them ([`kotton_device::users::residency::Sessions`]):
+/// ending a person's sessions removes every token of theirs, so a connection that held one
+/// is answered as one that holds no session.
+struct SessionsHere<'a>(&'a sessions::SessionMap);
+
+/// The daemon's removal of a claim, as a recovery asks it
+/// ([`kotton_device::users::residency::Claims`]): [`remove_person`], under the lock the
+/// recovery's door holds, lent here, and only for the person whose lock it is.
+struct ClaimsHere<'a> {
+    holders: &'a Holders<'a>,
+    held: &'a crate::agent::custody_window::PersonHeld,
+}
+
+#[async_trait::async_trait]
+impl kotton_device::users::residency::Claims for ClaimsHere<'_> {
+    async fn remove_claim(&self, user_id: &str, keep: Option<&[u8; 32]>) -> io::Result<()> {
+        if user_id != self.held.user_id() {
+            return Err(io::Error::other(format!(
+                "nothing was removed: a recovery of '{}' removes no one else",
+                self.held.user_id()
+            )));
+        }
+        match remove_person(self.holders, self.held, keep).await? {
+            UserResponse::UserLoggedOut => Ok(()),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("the removal answered {}", kotton_wire::ipc::unasked(&other)))),
+        }
+    }
+}
+
+impl kotton_device::users::residency::Sessions for SessionsHere<'_> {
+    fn end_every_session_of(&self, user_id: &str) {
+        sessions::remove_user(self.0, user_id);
+    }
+}
+
 #[cfg(test)]
 mod a_blind_nodes_answer_to_the_recovery_copy {
     use super::*;
@@ -665,3 +783,4 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
         assert_eq!(said, "the node answered `VaultFull`");
     }
 }
+

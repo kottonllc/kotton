@@ -101,9 +101,11 @@ pub enum UserRequest {
     /// Take the account back on a device that holds nothing but the phrase
     /// (`RFC-0081`, the ruling on `IDEA-what-a-phrase-login-should-rotate`).
     ///
-    /// `LoginWithRecoveryKey` is non-destructive and stays that way: on a device
-    /// that has never held the identity it only *claims* a locked slot. This is
-    /// the verb that makes the claim good. It asks the user's paired nodes for
+    /// `LoginWithRecoveryKey` keeps no key and stays that way; this is the verb
+    /// that restores the person's keys, under a passphrase. It is asked under the
+    /// phrase and needs no session and no claim before it: where this device
+    /// holds the person's key log, the phrase is proved against it before the
+    /// line is read or anything is written. Otherwise it asks the user's paired nodes for
     /// the identity's public chain and phrase-sealed recovery copy, proves the
     /// phrase against the chain, installs the data roots, and rotates the
     /// identity onto **this device's key** — the rotation is what every node then
@@ -123,6 +125,11 @@ pub enum UserRequest {
     /// All of it here, in one request, so every door that recovers records the
     /// drive the same way (`kotton_device::users::recover`). Required: a
     /// `Recover` without the line is not on the wire.
+    ///
+    /// A recovery ends every session held for the name before the person's keys
+    /// are held: a connection that held one is answered as one that holds none,
+    /// a request on one that was waiting for the person's lock included, and the
+    /// person's own session comes from an unlock under the passphrase just sealed.
     ///
     /// Answered with `Recovered`.
     Recover {
@@ -2841,7 +2848,6 @@ impl UserRequest {
             // RotateIdentity is authorized by the mnemonic (revealing K_rec) AND
             // gated to an authenticated local session — a sensitive identity op.
             Self::RotateIdentity { user_id, .. } => Some(user_id),
-            Self::Recover { user_id, .. } => Some(user_id),
             Self::RecoveryFetch { user_id } => Some(user_id),
             Self::RecoveryStore { user_id, .. } => Some(user_id),
             Self::BrowserOutbound { .. } => None,
@@ -3006,6 +3012,11 @@ impl UserRequest {
             // Session-less bootstrap: these mint the identity and its first
             // session, so there is no session yet to hold the name to.
             Self::CreateUser { .. } | Self::LoginWithRecoveryKey { .. } => None,
+            // Session-less too: a recovery establishes the person on this device
+            // and their first session after it, and is asked under its words, which
+            // are proved against the person's key log before anything is read or
+            // written for them; a session would add no authority to the words.
+            Self::Recover { .. } => None,
             // Checked against its own token: the bootstrap token names the person
             // on the local path, and a frame naming another is refused there.
             Self::BrowserFrame { .. } => None,
@@ -3100,6 +3111,11 @@ impl UserRequest {
             // or the enrollment ceremony) rather than a session token.
             Self::CreateUser { .. }             // mints the identity + first session
                 | Self::LoginWithRecoveryKey { .. } // mnemonic → session
+                // The words, proved against the person's key log (where this
+                // device holds one) before the line is read or anything written,
+                // and against the chain a paired node serves otherwise; the
+                // session follows, by an unlock under the passphrase it sealed.
+                | Self::Recover { .. }
                 | Self::Authenticate { .. }         // sets the connection's session token
                 | Self::UnlockWithPin { .. }        // re-authentication after a lock
                 | Self::DeviceJoin { .. }           // RFC-0040 fresh-device join (bootstrap)
@@ -4929,7 +4945,6 @@ mod target_user_id_tests {
             UserRequest::AddRecoveryPhrase { user_id: u() },
             UserRequest::LogoutUser { user_id: u() },
             UserRequest::RotateIdentity { user_id: u(), recovery_key: secret(), credential: None },
-            UserRequest::Recover { user_id: u(), recovery_key: secret(), passphrase: secret(), vault_line: s() },
             UserRequest::ReadFile { user_id: u(), path: s(), offset: 0, length: 0 },
             UserRequest::WriteFile { user_id: u(), path: s(), data: vec![], offset: 0, total_size: 0, content_hash: s() },
             UserRequest::ListFiles { user_id: u(), prefix: s() },
@@ -5076,6 +5091,7 @@ mod target_user_id_tests {
         vec![
             UserRequest::CreateUser { user_id: u(), passphrase: secret() },
             UserRequest::LoginWithRecoveryKey { recovery_key: secret(), device_name: None, user_id: Some(u()) },
+            UserRequest::Recover { user_id: u(), recovery_key: secret(), passphrase: secret(), vault_line: s() },
             UserRequest::BrowserFrame { bytes: vec![], user_id: Some(u()), channel: None },
             UserRequest::SetQuota { user_id: u(), quota: 0 },
             UserRequest::DropTenant { user_id: u() },

@@ -107,6 +107,16 @@ fn policy_path(base: &Path, user_id: &str) -> PathBuf {
         .join("auth.json")
 }
 
+/// Remove the lock policy kept for `user_id`, and the directory that holds it, where there is
+/// one: part of a person's removal from the device, so that nothing of their lock policy
+/// outlives them for whoever next holds the name.
+pub fn remove(base: &Path, user_id: &str) -> Result<(), kotton_common::fs::HeldOpen> {
+    match policy_path(base, user_id).parent() {
+        Some(dir) => kotton_common::fs::remove_dir_all_retrying(dir),
+        None => Ok(()),
+    }
+}
+
 // ── Load / save ───────────────────────────────────────────────────────────────
 
 pub fn load(base: &Path, user_id: &str) -> io::Result<LockPolicy> {

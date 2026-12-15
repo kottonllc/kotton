@@ -11,10 +11,11 @@
 //! proof, and takes the node back on a refusal (`kotton_device::users::recover`).
 //!
 //! **One path, two doors.** `kotton id recover` at a terminal (`kotton_cli`'s
-//! `commands::recover`) claims the name first, then runs these two, then makes the
-//! name the identity the machine acts as and syncs. The REPL's `id recover`
-//! ([`crate::commands::id`]) runs these two for the identity it runs as, on the
-//! session `kotton id login` opened on the claim. Neither door adds the vault
+//! `commands::recover`) runs these two, unlocks with the passphrase the recovery
+//! sealed under, then makes the name the identity the machine acts as and syncs.
+//! The REPL's `id recover` ([`crate::commands::id`]) runs these two for the identity
+//! it runs as, and unlocks the same way. `Recover` needs no session: it is asked
+//! under the words. Neither door adds the vault
 //! itself, and neither says what a drive is: until #80 the one-shot added the vault
 //! and then marked it a drive with a flag any local session could set, and the REPL's
 //! door, which added the vault with `peer add`, never marked it (#76).
@@ -98,8 +99,8 @@ pub fn ask(name: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<R
     Ok(Ok(Card { phrase, line, passphrase }))
 }
 
-/// Send the card as one `Recover` for `name`, on the session `client` holds — the
-/// claim's, or the identity's own. The one place either door sends it.
+/// Send the card as one `Recover` for `name`, which needs no session. The one place
+/// either door sends it.
 pub async fn send(client: &mut kotton::KottonClient, name: &str, card: &Card) -> io::Result<kotton::Recovery> {
     client.recover(name, &card.phrase, &card.passphrase, &card.line).await
 }

@@ -612,7 +612,7 @@ pub(super) enum Entry {
 /// session that opened it (#397). The token is never handed out and never
 /// printed; `Debug` shows the user alone.
 #[derive(Clone)]
-pub(super) struct SessionUser {
+pub(crate) struct SessionUser {
     user: String,
     token: String,
 }
@@ -636,7 +636,7 @@ impl SessionUser {
     /// the same [`sessions::live_user`] the gate read, so a token revoked
     /// (removed from the map) and a token past its expiry are both `false`,
     /// and there is no second notion of "live" to disagree with the first.
-    pub(super) fn is_still_live(&self, sessions: &sessions::SessionMap) -> bool {
+    pub(crate) fn is_still_live(&self, sessions: &sessions::SessionMap) -> bool {
         sessions::live_user(sessions, &self.token).as_deref() == Some(self.user.as_str())
     }
 }
@@ -906,6 +906,11 @@ async fn answer_request(
     let session_db = move || async move {
         user_db_for_session(runtime, user_dbs, base, handed(handed_user)?).await
     };
+    // Whose asking a person's lock is taken under: the gate's session, read again
+    // once the lock is given (`custody_window::Asking`), or none.
+    let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
+    // What a removal of a person lets go of (`handlers::user::remove_person`).
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
 
     let request_name = request.variant_name();
     match request {
@@ -938,7 +943,7 @@ async fn answer_request(
             if let Some(refused) = not_a_user_id(&user_id) {
                 return Ok(refused);
             }
-            handlers::user::add_recovery_phrase(runtime, gates, db, user_id).await
+            handlers::user::add_recovery_phrase(runtime, gates, &asking, db, user_id).await
         }
         UserRequest::LogoutUser { user_id } => {
             // A person the device's list names exactly is removed whatever the
@@ -951,42 +956,14 @@ async fn answer_request(
                     return Ok(refused);
                 }
             }
-            // Ordering matters on Windows, where an open file blocks the
-            // directory delete logout ends with. Every holder of a handle to
-            // users/{id}/ has to let go, innermost first:
-            //
-            //   1. the event-log task, which owns a *clone* of the user's pool
-            //      and lives in neither the runtime nor the pool cache — the
-            //      holder that no eviction path could reach;
-            //   2. the runtime, so background services stop enumerating them;
-            //   3. the pool cache, which closes the pool itself.
-            //
-            // Then logout does its disk work against a directory nobody holds.
-            //
-            // A removal is a close first: under the person's lock, their end
-            // is taken from custody — held roots and an end a read met alike —
-            // so no pass names a person who is gone, and no close or unlock
-            // that was waiting installs a store for them, and they leave their
-            // standing at once, before anything of theirs is stopped, removed
-            // or deleted. Their lock goes with them, and so, last, does the
-            // lock a read of their key and its change of the table share.
-            let held = match gates.hold_here(base, &user_id).await {
+            // The removal, under the person's lock (`handlers::user::remove_person`, the one a
+            // recovery's removal of a claim runs). Their lock goes with them, and so, last,
+            // does the lock a read of their key and its change of the table share.
+            let held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
-            runtime.custody().lock_identity(&user_id);
-            runtime.person_leaves(&user_id);
-            #[cfg(test)]
-            gates.at(custody_window::holds::REMOVAL_STOPPING, &user_id).await;
-            crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
-            record_stores.remove(&user_id);
-            users.remove(&held);
-            crate::db::user_db::evict(user_dbs, &user_id).await;
-            let result = handlers::user::logout_user(runtime, user_id.clone(), sessions).await;
-            // The directory is gone (or the attempt failed); either way the
-            // name is free to be opened again, so the marker comes off.
-            crate::db::user_db::release(user_dbs, &user_id);
-            runtime.person_removed(&user_id);
+            let result = handlers::user::remove_person(&holders, &held, None).await;
             held.remove();
             // Their peers stopped being admitted when they left: each person's
             // set is their own standing's, and went with it.
@@ -1019,6 +996,7 @@ async fn answer_request(
             handlers::user::rotate_identity(
                 runtime,
                 gates,
+                &asking,
                 user_id,
                 recovery_key.expose().to_owned(),
                 credential.map(|c| c.expose().to_owned()),
@@ -1041,17 +1019,26 @@ async fn answer_request(
                     gates,
                     db,
                     stands,
+                    sessions,
+                    &holders,
                     user_id.clone(),
                     recovery_key.expose().to_owned(),
                     passphrase.expose().to_owned(),
                     vault_line,
                 )
                     .await?;
-            // The session that ran this was opened on a locked claim (no CEK).
-            // Recovery is what put the keys back, so the connection stops being
-            // told it has none — the same refresh an unlock does.
+            // A recovery needs no session. Where this connection holds one of the
+            // person recovered (opened on a locked claim, with no CEK), the recovery
+            // is what put the keys back, so the connection stops being told it has
+            // none — the same refresh an unlock does. A session of anyone else's on
+            // the connection is left as it is.
             if matches!(resp, UserResponse::Recovered { .. }) {
-                if let Some(s) = conn_session.lock().unwrap().as_mut() {
+                if let Some(s) = conn_session
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|s| sessions::live_user(sessions, &s.token).as_deref() == Some(user_id.as_str()))
+                {
                     s.cek_available =
                         kotton_peer::daemon::nodes::user_has_cek(&user_id, runtime.secrets());
                 }
@@ -2566,7 +2553,7 @@ async fn answer_request(
             // From the seal to the arm, under the person's lock: the seal adopts
             // the roots it seals, and no close or unlock of this person falls
             // between the seal, the record and the window it arms.
-            let held = match gates.hold_here(base, &user_id).await {
+            let held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
@@ -2733,7 +2720,7 @@ async fn answer_request(
             }
             // For a name the device does not hold no lock is made and nothing
             // closed, and the answer is a locked person's, as for one here.
-            match custody_window::lock_on_request(ctx.residence(), &user_id).await {
+            match custody_window::lock_on_request(ctx.residence(), &user_id, &asking).await {
                 Ok(_) | Err(custody_window::Refused::NotHere) => Ok(UserResponse::CustodyLocked),
                 Err(refused) => Ok(refused.answer(&user_id)),
             }
@@ -2776,7 +2763,7 @@ async fn answer_request(
             }
             // The binding seals the person's roots under the bound key and
             // adopts them: under the person's lock, as every seal is.
-            let _held = match gates.hold_here(base, &user_id).await {
+            let _held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };

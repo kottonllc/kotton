@@ -47,7 +47,7 @@ impl Stands {
             tracing::warn!(user_id, "a person was to stand before the daemon's context was bound; they stand on nothing");
             return false;
         };
-        let Ok(held) = ctx.gates.hold_here(&ctx.base, user_id).await else {
+        let Ok(held) = ctx.gates.hold_here(&ctx.base, user_id, &super::custody_window::Asking::NoSession).await else {
             return false;
         };
         let stood = stands(&ctx, user_id).await;
