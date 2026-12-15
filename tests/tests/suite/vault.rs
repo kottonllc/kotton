@@ -561,6 +561,165 @@ async fn a_recovery_onto_a_claimed_name_ends_the_claims_session() {
     owner.write_file("alice", "/hers.txt", b"hers").await.expect("alice's own session acts for her");
 }
 
+/// The key of the node a claim pairs: not the key of any vault in these cases.
+fn the_claims_node() -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]).verifying_key().to_bytes()
+}
+
+/// On `claimant`'s session for alice on `cold`, which holds a claim of the name, write each
+/// thing a claim's session is answered: a paired node at a key that is not the line's, a lock
+/// policy with no passphrase, and a remote. A passphrase is refused a claim, which holds no
+/// device key to seal under it, and a file written through the store is refused it, which
+/// holds no content key; a file under the name's directory is put there by hand, for what
+/// else may land there.
+async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonClient) {
+    let node = the_claims_node();
+    let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&node).unwrap().to_string();
+    claimant
+        .peer_add("alice", "the-claims-node", &did, &hex::encode(node), "127.0.0.1:9".parse().unwrap())
+        .await
+        .expect("the claim's session pairs a node");
+    claimant
+        .set_lock_policy("alice", kotton::LockMode::None, 15, None)
+        .await
+        .expect("the claim's session sets a lock policy");
+    claimant
+        .remote_add("alice", "the-claims-remote", RemoteBackend::Local { path: std::env::temp_dir().join("the-claims-remote") }, None)
+        .await
+        .expect("the claim's session adds a remote");
+    claimant
+        .set_lock_policy("alice", kotton::LockMode::Passphrase, 0, Some("the claim's passphrase"))
+        .await
+        .expect_err("a claim's session set a passphrase");
+    claimant.write_file("alice", "/claimed.txt", b"the claim's").await.expect_err("a claim's session wrote through the store");
+    std::fs::write(cold._base.path().join("users").join("alice").join("claimed.txt"), b"the claim's")
+        .expect("a file under the claimed name's directory");
+}
+
+/// Every path of the name's on `device`: under `users/alice`, where the person's store and
+/// keys are, and under `device/users/alice`, where their lock policy is, relative to the base.
+fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> {
+    let base = device._base.path();
+    let mut tree = std::collections::BTreeSet::new();
+    let mut stack: Vec<_> = [base.join("users").join("alice"), base.join("device").join("users").join("alice")]
+        .into_iter()
+        .filter(|root| root.exists())
+        .collect();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the name's directory") {
+            let path = entry.expect("an entry").path();
+            tree.insert(path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"));
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    tree
+}
+
+/// A person with things and a vault, and every device of theirs lost.
+async fn a_person_whose_devices_are_lost() -> (RunningVault, String, VaultIdentity) {
+    let vault = spawn_vault("vault").await;
+    let (phrase, identity) = {
+        let device = spawn_device("device E").await;
+        let mut client = connect_when_ready(&device.ipc, "client E").await;
+        let phrase = a_person_with_things(&mut client, "alice", NOTE).await;
+        let (_client, identity) = enrol_vault(client, &vault, "alice", "vault").await;
+        (phrase, identity)
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (vault, phrase, identity)
+}
+
+/// What a recovery onto a device that held nothing of the name leaves under its directory,
+/// read from such a recovery of a person of the same things.
+async fn what_a_recovery_onto_nothing_leaves() -> (std::collections::BTreeSet<String>, String) {
+    let (_vault, phrase, identity) = a_person_whose_devices_are_lost().await;
+    let cold = spawn_device("a device that held nothing").await;
+    let mut owner = connect_when_ready(&cold.ipc, "owner").await;
+    owner.recover("alice", &phrase, NEW_PASSPHRASE, &identity.line()).await.expect("recover onto nothing");
+    assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+    (the_names_tree(&cold), format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")))
+}
+
+/// After alice's recovery onto `cold`, where a claim wrote: the directory lists what a
+/// recovery onto nothing leaves and no more, its lock policy is the one such a recovery
+/// leaves, the only row under the name is the line's
+/// vault's, and the rotation was offered to that vault alone.
+async fn nothing_of_the_claim_is_left(cold: &RunningDevice, owner: &mut kotton::KottonClient, identity: &VaultIdentity) {
+    use kotton_device::users::recover::dial_holds::Dial;
+    let (tree, policy) = what_a_recovery_onto_nothing_leaves().await;
+    assert_eq!(the_names_tree(cold), tree, "the name's directory kept what the claim wrote");
+    assert_eq!(format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")), policy, "the lock policy kept the claim's");
+    let rows = kotton_peer::daemon::db::list_paired_nodes(&cold.daemon.machine_db(), "alice").await.expect("the rows");
+    let keys: Vec<String> = rows.iter().map(|n| hex::encode(n.public_key)).collect();
+    assert_eq!(keys, vec![identity.pubkey_hex.clone()], "a row under the name is not the line's vault's");
+    let offered = cold.daemon.runtime().recovery_dials.nodes_dialled("alice", Dial::Admission);
+    assert_eq!(offered, vec![rows[0].id.clone()], "the rotation was offered to a node the claim paired");
+}
+
+/// **A recovery onto a claimed name begins from a device that holds nothing of the name.**
+/// On a device that never held alice, a phrase that is not hers claims the name, and on the
+/// claim's session pairs a node, sets a lock policy, adds a remote and writes a file. Alice
+/// then recovers with her own phrase and her vault's line. Afterwards the name's directory
+/// lists what a recovery onto a device that held nothing leaves, and no more; the only row
+/// under the name is her vault's; and the rotation was offered to her vault alone, not to
+/// the node the claim paired.
+#[tokio::test]
+async fn a_recovery_onto_a_claimed_name_keeps_nothing_the_claim_wrote() {
+    use kotton_sys::crypto::MnemonicProvider as _;
+    init_crypto();
+    let (_vault, phrase, identity) = a_person_whose_devices_are_lost().await;
+
+    let cold = spawn_device("cold device").await;
+    let mut claimant = connect_when_ready(&cold.ipc, "claimant").await;
+    let other = kotton_crypto::Bip39MnemonicProvider.generate().expect("a phrase that is not alice's");
+    claimant.login_with_recovery_key(&other, Some("alice".to_string()), None).await.expect("the name is claimed");
+    the_claim_writes(&cold, &mut claimant).await;
+
+    let mut owner = connect_when_ready(&cold.ipc, "owner").await;
+    owner.recover("alice", &phrase, NEW_PASSPHRASE, &identity.line()).await.expect("alice recovers onto the claimed name");
+    assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+
+    nothing_of_the_claim_is_left(&cold, &mut owner, &identity).await;
+}
+
+/// **A claim made while a recovery is held between its fetch and its lock is removed the
+/// same way.** Alice's recovery onto a device that holds nothing of her is held where its
+/// fetch has returned and the door has not yet taken her lock. A phrase that is not hers
+/// then claims the name and writes on the claim's session. Released, the recovery leaves what
+/// a recovery onto nothing leaves, her vault's row alone, and offered the rotation to her
+/// vault alone.
+#[tokio::test]
+async fn a_claim_made_between_a_recoverys_fetch_and_its_lock_is_removed() {
+    use kotton_device::users::recover::dial_holds::Dial;
+    use kotton_sys::crypto::MnemonicProvider as _;
+    init_crypto();
+    let (_vault, phrase, identity) = a_person_whose_devices_are_lost().await;
+
+    let cold = spawn_device("cold device").await;
+    let hold = cold.daemon.runtime().recovery_dials.hold(Dial::Fetched, "alice");
+    let mut owner = connect_when_ready(&cold.ipc, "owner").await;
+    let line = identity.line();
+    let recovering = tokio::spawn(async move {
+        let recovered = owner.recover("alice", &phrase, NEW_PASSPHRASE, &line).await;
+        (owner, recovered)
+    });
+    tokio::time::timeout(Duration::from_secs(60), hold.reached()).await.expect("the fetch returned");
+
+    let mut claimant = connect_when_ready(&cold.ipc, "claimant").await;
+    let other = kotton_crypto::Bip39MnemonicProvider.generate().expect("a phrase that is not alice's");
+    claimant.login_with_recovery_key(&other, Some("alice".to_string()), None).await.expect("the name is claimed");
+    the_claim_writes(&cold, &mut claimant).await;
+    hold.release();
+
+    let (mut owner, recovered) = recovering.await.expect("the recovery's task");
+    recovered.expect("alice recovers onto the name claimed while she was held");
+    assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+
+    nothing_of_the_claim_is_left(&cold, &mut owner, &identity).await;
+}
+
 /// **A chain fetched for a recovery whose event carries a set it does not commit is refused,
 /// and teaches the device's index nothing.** The vault serves alice's chain with her
 /// inception, which commits nothing, carrying a set that does not make its commitment. An event

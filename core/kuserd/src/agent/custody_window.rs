@@ -2486,6 +2486,7 @@ mod tests {
                 match dial {
                     Dial::Fetch => assert!(matches!(answered, UserResponse::Error { .. }), "(a): no node served her key log: {answered:?}"),
                     Dial::Admission => assert!(matches!(answered, UserResponse::Recovered { .. }), "(b): she is recovered: {answered:?}"),
+                    Dial::Fetched => unreachable!("not one of the two dials held here"),
                 }
             }
         }

@@ -95,6 +95,23 @@ pub trait Sessions: Send + Sync {
     fn end_every_session_of(&self, user_id: &str);
 }
 
+/// A claim's removal, as a recovery asks its host for it. A claim is a record of a name with
+/// no identity behind it, where the device holds no key log of the name and keeps nothing of
+/// it. A recovery onto a claimed name proves its words against the key log it carries and
+/// then asks the host, under the person's lock, to remove the claim before it writes
+/// anything, so it begins from a device that holds nothing of the name. The removal is the
+/// host's because the host holds the open handles on the name's directory and must let them
+/// go innermost first; it is the one removal a person's removal runs.
+#[async_trait::async_trait]
+pub trait Claims: Send + Sync {
+    /// Remove everything the device holds under `user_id`, as a removal of a person does: its
+    /// sessions, what the host runs and holds open for it, its record, its directory, its
+    /// entry in the device's list, and every row under the name, but the paired-node row
+    /// under `keep` (the line's vault, which the recovery dials and offers the rotation to).
+    /// It dials nobody.
+    async fn remove_claim(&self, user_id: &str, keep: Option<&[u8; 32]>) -> std::io::Result<()>;
+}
+
 /// A host that keeps no sessions: for cases of a recovery that ask nothing of them.
 #[cfg(test)]
 pub(crate) struct NoSessions;
@@ -102,6 +119,18 @@ pub(crate) struct NoSessions;
 #[cfg(test)]
 impl Sessions for NoSessions {
     fn end_every_session_of(&self, _: &str) {}
+}
+
+/// A host asked for no claim's removal: for cases of a recovery onto a name no claim holds.
+#[cfg(test)]
+pub(crate) struct NoClaims;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Claims for NoClaims {
+    async fn remove_claim(&self, user_id: &str, _: Option<&[u8; 32]>) -> std::io::Result<()> {
+        Err(std::io::Error::other(format!("a case with no claim of '{user_id}' was asked to remove one")))
+    }
 }
 
 /// A host that keeps nobody resident: it runs a ceremony's step and reloads, and

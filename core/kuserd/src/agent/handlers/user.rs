@@ -218,6 +218,70 @@ async fn created_answer(
     }
 }
 
+/// What the daemon holds of people that a removal of one lets go of.
+pub(crate) struct Holders<'a> {
+    pub(crate) runtime: &'a DeviceRuntime,
+    pub(crate) users: &'a crate::residency::UserRegistry,
+    pub(crate) record_stores: &'a crate::residency::RecordStores,
+    pub(crate) user_dbs: &'a crate::db::user_db::UserDbMap,
+    pub(crate) event_log_tasks: &'a crate::event_log::EventLogTasks,
+    pub(crate) sessions: &'a sessions::SessionMap,
+    pub(crate) db: &'a std::sync::Arc<sqlx::SqlitePool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) gates: &'a crate::agent::custody_window::PersonGates,
+}
+
+/// **The removal of a person from this device**, under their lock (`held`), which the caller
+/// keeps: the one sequence a removal of a person (`LogoutUser`) and a recovery's removal of a
+/// claim of a name run, so neither drifts from the other. It dials nobody.
+///
+/// Ordering matters on Windows, where an open file blocks the directory delete the removal
+/// ends with. Every holder of a handle to users/{id}/ has to let go, innermost first:
+///
+///   1. the event-log task, which owns a *clone* of the user's pool and lives in neither the
+///      runtime nor the pool cache — the holder that no eviction path could reach;
+///   2. the runtime, so background services stop enumerating them;
+///   3. the pool cache, which closes the pool itself.
+///
+/// Then the removal does its disk work against a directory nobody holds.
+///
+/// A removal is a close first: their end is taken from custody — held roots and an end a read
+/// met alike — so no pass names a person who is gone, and no close or unlock that was waiting
+/// installs a store for them, and they leave their standing at once, before anything of
+/// theirs is stopped, removed or deleted. Then their record, their routes, their directory,
+/// their lock policy and their keys go (`DeviceRuntime::logout_user`), their entry in the device's list, every
+/// session of theirs, and every row this device keeps under the name but the paired-node row
+/// under `keep` (`kotton_peer::daemon::db::remove_every_row_of`).
+pub(crate) async fn remove_person(
+    holders: &Holders<'_>,
+    held: &crate::agent::custody_window::PersonHeld,
+    keep: Option<&[u8; 32]>,
+) -> io::Result<UserResponse> {
+    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, .. } = holders;
+    let user_id = held.user_id().to_owned();
+    runtime.custody().lock_identity(&user_id);
+    runtime.person_leaves(&user_id);
+    #[cfg(test)]
+    holders.gates.at(crate::agent::custody_window::holds::REMOVAL_STOPPING, &user_id).await;
+    crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
+    record_stores.remove(&user_id);
+    users.remove(held);
+    crate::db::user_db::evict(user_dbs, &user_id).await;
+    let mut result = logout_user(runtime, user_id.clone(), sessions).await;
+    if matches!(result, Ok(UserResponse::UserLoggedOut)) {
+        if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {
+            result = Ok(UserResponse::Error {
+                message: format!("'{user_id}' was removed and the rows this device keeps under the name were not: {e}"),
+            });
+        }
+    }
+    // The directory is gone (or the attempt failed); either way the name is free to be
+    // opened again, so the marker comes off.
+    crate::db::user_db::release(user_dbs, &user_id);
+    runtime.person_removed(&user_id);
+    result
+}
+
 pub(crate) async fn logout_user(
     runtime: &DeviceRuntime,
     user_id: String,
@@ -478,6 +542,7 @@ pub(crate) async fn recover(
     db: &std::sync::Arc<sqlx::SqlitePool>,
     stands: &crate::agent::standing::Stands,
     sessions: &sessions::SessionMap,
+    holders: &Holders<'_>,
     user_id: String,
     recovery_key: String,
     passphrase: String,
@@ -525,6 +590,7 @@ pub(crate) async fn recover(
         runtime,
         &crate::residency::LentLock::new(users, &held),
         &SessionsHere(sessions),
+        &ClaimsHere { holders, held: &held },
         db,
         fetched,
     )
@@ -661,6 +727,31 @@ pub(crate) async fn list_users(users: &crate::residency::UserRegistry) -> io::Re
 /// ending a person's sessions removes every token of theirs, so a connection that held one
 /// is answered as one that holds no session.
 struct SessionsHere<'a>(&'a sessions::SessionMap);
+
+/// The daemon's removal of a claim, as a recovery asks it
+/// ([`kotton_device::users::residency::Claims`]): [`remove_person`], under the lock the
+/// recovery's door holds, lent here, and only for the person whose lock it is.
+struct ClaimsHere<'a> {
+    holders: &'a Holders<'a>,
+    held: &'a crate::agent::custody_window::PersonHeld,
+}
+
+#[async_trait::async_trait]
+impl kotton_device::users::residency::Claims for ClaimsHere<'_> {
+    async fn remove_claim(&self, user_id: &str, keep: Option<&[u8; 32]>) -> io::Result<()> {
+        if user_id != self.held.user_id() {
+            return Err(io::Error::other(format!(
+                "nothing was removed: a recovery of '{}' removes no one else",
+                self.held.user_id()
+            )));
+        }
+        match remove_person(self.holders, self.held, keep).await? {
+            UserResponse::UserLoggedOut => Ok(()),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("the removal answered {}", kotton_wire::ipc::unasked(&other)))),
+        }
+    }
+}
 
 impl kotton_device::users::residency::Sessions for SessionsHere<'_> {
     fn end_every_session_of(&self, user_id: &str) {

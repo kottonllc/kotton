@@ -312,17 +312,18 @@ enum Door {
     /// identity and pairs the vault.
     Held,
     /// `kotton id recover` on a device that pairs the vault for the name already, added
-    /// by address and key alone (`kotton peer add`) under a claim since removed: a
-    /// row that says nothing of what the node keeps.
+    /// by address and key alone (`kotton peer add`) under a claim of the name: a row
+    /// that says nothing of what the node keeps.
     AddedByHand,
 }
 
 /// **`kotton id recover` makes the vault a drive on a device where it was added by
-/// hand, and only once the phrase proves.** The person claimed the name, added the
-/// line's vault with a plain `kotton peer add` — a row with no posture, and no drive —
-/// and removed the claim, which leaves the row. Words that prove nothing are refused
-/// and leave it so. The words then recover, and the vault, already paired, is
-/// recorded as the person's drive — the record enrolling the vault writes.
+/// hand, and only once the phrase proves.** The person claimed the name and added the
+/// line's vault with a plain `kotton peer add` — a row with no posture, and no drive.
+/// Words that prove nothing are refused and leave it so. The words then recover: the
+/// claim is removed with every row under the name but the one under the line's key,
+/// and the vault, already paired by that row, is recorded as the person's drive — the
+/// record enrolling the vault writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_vault_added_by_hand_becomes_a_drive_when_the_words_recover_and_not_before() {
     recover_from_the_card(None, Door::AddedByHand).await;
@@ -584,12 +585,8 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
                 every_drive_row_of(&fresh.daemon, &name).await.is_empty(),
                 "a plain `peer add` recorded a drive"
             );
-            // The claim goes; the name's node rows stay (`id recover`'s module doc), so
-            // the vault is paired here, by hand, when the recovery begins. The claim
-            // must go before the one-shot runs: `kotton id recover` after a by-hand
-            // `id login` refuses the right words at its own claim (#78, open).
-            let out = new_cli.run(&["id", "rm", &name, "--force"]);
-            assert!(out.status.success(), "`kotton id rm --force` failed.\n{}", said(&out));
+            // The claim stays: the recovery removes it, and every row under the name
+            // but the one under the line's key, which is this one.
 
             // Words that prove nothing: refused, and the vault is still no drive.
             let refused = new_cli.run_on_a_terminal(
@@ -609,7 +606,8 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             );
             assert!(recovered.ok, "recovery failed on a device that added its vault by hand.\n{recovered}");
             // The vault paired by hand is the person's vault, and the recovery's pass
-            // found `personal` there, reached through the row the person added.
+            // found `personal` there, reached through the row the person added, the one
+            // row under the line's key the recovery keeps.
             assert_eq!(
                 vault_rows_of(&fresh.daemon, &name).await,
                 the_lines_vault(&line, &name, "home"),

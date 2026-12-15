@@ -1259,6 +1259,11 @@ pub async fn logout_user(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()>
     remove_person_secrets_named(rt, user_id, copy_secrets)
         .context("the person's directory was removed and their keys were not all")?;
 
+    // Their lock policy is kept apart from their directory, under the device's; it goes with
+    // them, or it would stand for whoever next holds the name.
+    kotton_session::lock_policy::remove(rt.base_dir(), user_id)
+        .map_err(|e| anyhow::Error::new(e).context(format!("the lock policy of '{user_id}' was not removed")))?;
+
     Ok(())
 }
 
@@ -3701,6 +3706,28 @@ mod tests {
 
         let routing = storage::load_device_routing(&system_dir).unwrap();
         assert_eq!(routing.routes.len(), 0);
+    }
+
+    /// **A person's removal takes their lock policy with it.** The policy is kept under the
+    /// device's directory, apart from the person's; after the removal nothing of it stands
+    /// for whoever next holds the name.
+    #[tokio::test]
+    async fn a_removal_leaves_no_lock_policy_of_the_name() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let kept = temp.path().join("device").join("users").join("alice");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("auth.json"), br#"{"mode":"none","auto_lock_minutes":15}"#).unwrap();
+
+        logout_user(&rt, "alice").await.unwrap();
+
+        assert!(!kept.exists(), "the lock policy of a removed person stands");
+        assert_eq!(
+            format!("{:?}", kotton_session::lock_policy::load(temp.path(), "alice").unwrap()),
+            format!("{:?}", kotton_session::lock_policy::LockPolicy::default()),
+            "the name's lock policy is not the one a name never held has"
+        );
     }
 
     /// Removing a user leaves NO trace in the keychain — every per-user label is

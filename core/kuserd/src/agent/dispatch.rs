@@ -909,6 +909,8 @@ async fn answer_request(
     // Whose asking a person's lock is taken under: the gate's session, read again
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
+    // What a removal of a person lets go of (`handlers::user::remove_person`).
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
 
     let request_name = request.variant_name();
     match request {
@@ -954,42 +956,14 @@ async fn answer_request(
                     return Ok(refused);
                 }
             }
-            // Ordering matters on Windows, where an open file blocks the
-            // directory delete logout ends with. Every holder of a handle to
-            // users/{id}/ has to let go, innermost first:
-            //
-            //   1. the event-log task, which owns a *clone* of the user's pool
-            //      and lives in neither the runtime nor the pool cache — the
-            //      holder that no eviction path could reach;
-            //   2. the runtime, so background services stop enumerating them;
-            //   3. the pool cache, which closes the pool itself.
-            //
-            // Then logout does its disk work against a directory nobody holds.
-            //
-            // A removal is a close first: under the person's lock, their end
-            // is taken from custody — held roots and an end a read met alike —
-            // so no pass names a person who is gone, and no close or unlock
-            // that was waiting installs a store for them, and they leave their
-            // standing at once, before anything of theirs is stopped, removed
-            // or deleted. Their lock goes with them, and so, last, does the
-            // lock a read of their key and its change of the table share.
+            // The removal, under the person's lock (`handlers::user::remove_person`, the one a
+            // recovery's removal of a claim runs). Their lock goes with them, and so, last,
+            // does the lock a read of their key and its change of the table share.
             let held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
-            runtime.custody().lock_identity(&user_id);
-            runtime.person_leaves(&user_id);
-            #[cfg(test)]
-            gates.at(custody_window::holds::REMOVAL_STOPPING, &user_id).await;
-            crate::event_log::stop_user_log(event_log_tasks, &user_id).await;
-            record_stores.remove(&user_id);
-            users.remove(&held);
-            crate::db::user_db::evict(user_dbs, &user_id).await;
-            let result = handlers::user::logout_user(runtime, user_id.clone(), sessions).await;
-            // The directory is gone (or the attempt failed); either way the
-            // name is free to be opened again, so the marker comes off.
-            crate::db::user_db::release(user_dbs, &user_id);
-            runtime.person_removed(&user_id);
+            let result = handlers::user::remove_person(&holders, &held, None).await;
             held.remove();
             // Their peers stopped being admitted when they left: each person's
             // set is their own standing's, and went with it.
@@ -1046,6 +1020,7 @@ async fn answer_request(
                     db,
                     stands,
                     sessions,
+                    &holders,
                     user_id.clone(),
                     recovery_key.expose().to_owned(),
                     passphrase.expose().to_owned(),
