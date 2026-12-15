@@ -126,11 +126,10 @@ pub enum UserRequest {
     /// drive the same way (`kotton_device::users::recover`). Required: a
     /// `Recover` without the line is not on the wire.
     ///
-    /// A recovery that establishes the person on the name, where the device held
-    /// no record of it or a claim's record with no identity behind it, ends every
-    /// session held for the name before the person's keys are held: a connection
-    /// that held one is answered as one that holds none, and the person's own
-    /// session comes from an unlock under the passphrase just sealed.
+    /// A recovery ends every session held for the name before the person's keys
+    /// are held: a connection that held one is answered as one that holds none,
+    /// a request on one that was waiting for the person's lock included, and the
+    /// person's own session comes from an unlock under the passphrase just sealed.
     ///
     /// Answered with `Recovered`.
     Recover {

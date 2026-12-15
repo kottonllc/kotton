@@ -281,11 +281,12 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
     let ctx = daemon.agent_context();
     let rule = |name: &str| crate::device_users::validate_user_id(name).expect_err("the rule refuses it").to_string();
     let conn = Arc::new(Mutex::new(None));
+    // A live session of the name's, as the gate would have handed it on: the removal reads
+    // it again once the person's lock is given (`custody_window::Asking`).
     let removal = |user_id: &str| {
-        (
-            UserRequest::LogoutUser { user_id: user_id.into() },
-            Some(SessionUser { user: user_id.to_owned(), token: "handed".to_owned() }),
-        )
+        let token = format!("handed-{user_id}");
+        sessions::insert(&ctx.sessions, token.clone(), user_id.to_owned());
+        (UserRequest::LogoutUser { user_id: user_id.into() }, Some(SessionUser { user: user_id.to_owned(), token }))
     };
 
     let (request, handed) = removal(SPELLED);

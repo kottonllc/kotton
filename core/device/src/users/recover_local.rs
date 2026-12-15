@@ -30,9 +30,8 @@ use std::sync::Arc;
 /// checked against it again. It reads what attempts are limited to here again, and holds the
 /// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
 /// in this order: the key log and recovery copy fetched are saved, where there were any; the
-/// identity is rotated onto the device key the fetch made; where the recovery establishes the
-/// person on the name (the device held no record of it, or a claim's record with no identity
-/// behind it), every session `sessions` holds for the name ends; the roots and the device key
+/// identity is rotated onto the device key the fetch made; every session `sessions` holds for
+/// the name ends; the roots and the device key
 /// are held in memory custody; the copy sealed under the old passphrase is removed and the roots sealed under the
 /// new one; the policy is recorded; the person is recorded with their DID; the store is reloaded and
 /// installed in `users`, which installs under the lock its door holds; and the line's vault is
@@ -95,16 +94,9 @@ async fn section(
     let user_id = fetched.user_id.as_str();
     let seed32: &[u8; 32] = &fetched.seed32;
     let unchanged = || unchanged(user_id, fetched.vault.as_ref());
-    // The device's record of the name, read before anything is written: whether it holds
-    // one at all, and whether one with an identity behind it. A recovery onto no record,
-    // or onto a claim's record with none, establishes the person on the name.
-    let record = crate::registry::load_users(&base.join("system"))?
-        .users
-        .into_iter()
-        .find(|u| u.user_id == user_id)
-        .map(|u| u.did);
-    let held_a_record = record.is_some();
-    let establishes = record.as_deref().is_none_or(str::is_empty);
+    // Whether the device holds a record of the name, read before anything is written.
+    let held_a_record =
+        crate::registry::load_users(&base.join("system"))?.users.iter().any(|u| u.user_id == user_id);
 
     // What attempts are limited to here, read again, and the passphrase held to its bar
     // before anything is written: a hardware binding is changed under the person's lock.
@@ -171,12 +163,11 @@ async fn section(
     )
     .await?;
     *rotated = true;
-    // Where this recovery establishes the person on the name, every session opened for the
-    // name before it ends here, under the person's lock and before their keys are held, so
-    // no request on one is answered for the person from here on.
-    if establishes {
-        sessions.end_every_session_of(user_id);
-    }
+    // Every session opened for the name before this recovery ends here, under the person's
+    // lock and before their keys are held: a session a claim opened, and one opened under the
+    // passphrase this recovery replaces. A request on one that waited for the lock is refused
+    // when it is given (the host reads its session again), so none is answered for the person.
+    sessions.end_every_session_of(user_id);
     // What runs once the identity is rotated and a later step fails: where the device held
     // a record of the person, their roots are held here and a login by recovery key opens
     // the session `kotton id set-passphrase` seals them on; where it held none, nothing

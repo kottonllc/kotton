@@ -215,6 +215,49 @@ pub enum Refused {
     ListUnread,
     /// The daemon is shutting down ([`PersonGates::close`]).
     ShuttingDown,
+    /// The request was passed on a session that ended while it waited for the
+    /// lock ([`Asking::OnSession`]): it is answered as a request with no session.
+    SessionEnded,
+}
+
+/// Whose request asks for a person's lock. Every taking of a lock says which, so
+/// no door that holds a session can take one without its session being read again.
+#[derive(Clone)]
+pub(crate) enum Asking {
+    /// A request the session gate passed on this session. Once the lock is given
+    /// the session is read again, by the gate's own read
+    /// ([`super::dispatch::SessionUser::is_still_live`]), and where it has ended
+    /// (a recovery ends every session of the name under this lock) the request is
+    /// refused ([`Refused::SessionEnded`]), so nothing is answered for the person
+    /// on a session that ended while the request waited.
+    OnSession {
+        session: super::dispatch::SessionUser,
+        sessions: kotton_session::service::tokens::SessionMap,
+    },
+    /// A door that holds no session: a bootstrap (a create, a login, a recovery,
+    /// an unlock, a join), the unlock state, the clock's close, the desk.
+    NoSession,
+}
+
+impl Asking {
+    /// The asking of a request the gate handed `session`, or of one it handed none.
+    pub(crate) fn of(
+        session: Option<&super::dispatch::SessionUser>,
+        sessions: &kotton_session::service::tokens::SessionMap,
+    ) -> Self {
+        match session {
+            Some(session) => Self::OnSession { session: session.clone(), sessions: sessions.clone() },
+            None => Self::NoSession,
+        }
+    }
+
+    /// Whether the session this was asked on has ended.
+    fn ended(&self) -> bool {
+        match self {
+            Self::OnSession { session, sessions } => !session.is_still_live(sessions),
+            Self::NoSession => false,
+        }
+    }
 }
 
 impl Refused {
@@ -224,7 +267,11 @@ impl Refused {
     /// not come here; this is the answer of a door that would have changed
     /// something.
     pub fn answer(self, user_id: &str) -> kotton_wire::ipc::UserResponse {
-        kotton_wire::ipc::UserResponse::Error { message: self.message(user_id) }
+        match self {
+            // The gate's own answer to a request with no session.
+            Self::SessionEnded => kotton_wire::ipc::UserResponse::NoActiveSession,
+            _ => kotton_wire::ipc::UserResponse::Error { message: self.message(user_id) },
+        }
     }
 
     /// What [`Self::answer`] says.
@@ -240,6 +287,7 @@ impl Refused {
             Self::NotHere => format!("this device does not hold '{user_id}'"),
             Self::ListUnread => "the device's list of people could not be read".to_string(),
             Self::ShuttingDown => "the daemon is shutting down".to_string(),
+            Self::SessionEnded => "this connection's session has ended".to_string(),
         }
     }
 }
@@ -306,8 +354,8 @@ impl PersonGates {
     /// the device, which hands the lock back with [`PersonHeld::arrived`].
     /// Refused once a shutdown has begun, whether it began before this asked or
     /// while it waited.
-    pub async fn hold(&self, user_id: &str) -> Result<PersonHeld, Refused> {
-        self.take(user_id, Given::Any, false).await
+    pub(crate) async fn hold(&self, user_id: &str, asking: &Asking) -> Result<PersonHeld, Refused> {
+        self.take(user_id, Given::Any, false, asking).await
     }
 
     /// Take the lock of a person the device holds, for a door that acts on a
@@ -317,8 +365,8 @@ impl PersonGates {
     /// waited behind the removal of the person is given the name's next lock
     /// only where the list holds the name again. Where the list could not be
     /// read the door is refused ([`Refused::ListUnread`]) and changes nothing.
-    pub async fn hold_here(&self, base: &Path, user_id: &str) -> Result<PersonHeld, Refused> {
-        self.take(user_id, Given::Here(base), false).await
+    pub(crate) async fn hold_here(&self, base: &Path, user_id: &str, asking: &Asking) -> Result<PersonHeld, Refused> {
+        self.take(user_id, Given::Here(base), false, asking).await
     }
 
     /// Take the lock of a person the device holds, for a door that closes them
@@ -327,20 +375,24 @@ impl PersonGates {
     /// given and the close is made: a person who asks to be closed is never told
     /// they are while custody holds them open. The door hands it back with
     /// [`PersonHeld::arrived`].
-    pub async fn hold_to_close(&self, base: &Path, user_id: &str) -> Result<PersonHeld, Refused> {
-        self.take(user_id, Given::ToClose(base), false).await
+    pub(crate) async fn hold_to_close(&self, base: &Path, user_id: &str, asking: &Asking) -> Result<PersonHeld, Refused> {
+        self.take(user_id, Given::ToClose(base), false, asking).await
     }
 
     /// Take `user_id`'s lock for the shutdown, which closes the locks first
     /// ([`Self::close`]) and then takes one person's at a time.
     pub(crate) async fn hold_at_shutdown(&self, user_id: &str) -> PersonHeld {
-        match self.take(user_id, Given::Any, true).await {
+        match self.take(user_id, Given::Any, true, &Asking::NoSession).await {
             Ok(held) => held,
             Err(_) => unreachable!("the shutdown's own take is not refused"),
         }
     }
 
-    async fn take(&self, user_id: &str, given: Given<'_>, shutdown: bool) -> Result<PersonHeld, Refused> {
+    /// Every door's taking of a person's lock, and the one place a request passed on a
+    /// session has that session read again once the lock is given ([`Asking`]): a
+    /// request that waited behind a recovery, which ends every session of the name
+    /// under this lock, is refused where its session ended while it waited.
+    async fn take(&self, user_id: &str, given: Given<'_>, shutdown: bool, asking: &Asking) -> Result<PersonHeld, Refused> {
         let closed = || !shutdown && self.closed.load(std::sync::atomic::Ordering::SeqCst);
         loop {
             if closed() {
@@ -373,6 +425,8 @@ impl PersonGates {
                 }
                 // Not read: the person may be here, so their entry stays.
                 Some(refused) => return Err(refused),
+                // The session the request was passed on ended while it waited.
+                None if asking.ended() => return Err(Refused::SessionEnded),
                 None => return Ok(held),
             }
         }
@@ -640,7 +694,7 @@ enum End {
 /// the list does not hold.
 async fn close_person(residence: Residence<'_>, user_id: &str, end: End) -> bool {
     let runtime = residence.runtime;
-    let Ok(mut held) = residence.gates.hold(user_id).await else {
+    let Ok(mut held) = residence.gates.hold(user_id, &Asking::NoSession).await else {
         return false;
     };
     let closed = close_held(&mut held, residence, end).await;
@@ -707,9 +761,9 @@ pub async fn lock_now(residence: Residence<'_>, user_id: &str) -> bool {
 /// nothing, and the door answers as it does for a person here who is locked.
 /// Where the list could not be read it takes the lock and closes, so the door
 /// answers locked only for a person who is closed.
-pub async fn lock_on_request(residence: Residence<'_>, user_id: &str) -> Result<bool, Refused> {
+pub(crate) async fn lock_on_request(residence: Residence<'_>, user_id: &str, asking: &Asking) -> Result<bool, Refused> {
     let base = residence.runtime.base_dir();
-    let mut held = residence.gates.hold_to_close(base, user_id).await?;
+    let mut held = residence.gates.hold_to_close(base, user_id, asking).await?;
     let closed = close_held(&mut held, residence, End::OnRequest).await;
     held.arrived(base);
     Ok(closed)
@@ -746,7 +800,7 @@ pub async fn answered_after_close(
     user_id: &str,
 ) -> Result<(Option<i64>, kotton_wire::ipc::StandingState), Refused> {
     let base = residence.runtime.base_dir();
-    let mut held = match residence.gates.hold_to_close(base, user_id).await {
+    let mut held = match residence.gates.hold_to_close(base, user_id, &Asking::NoSession).await {
         Ok(held) => held,
         Err(Refused::NotHere) => return Ok((None, kotton_wire::ipc::StandingState::NotStanding)),
         Err(refused) => return Err(refused),
@@ -845,7 +899,7 @@ pub async fn open_person(
 ) -> std::io::Result<(PersonHeld, Option<Vec<String>>)> {
     let mut held = residence
         .gates
-        .hold_here(base, user_id)
+        .hold_here(base, user_id, &Asking::NoSession)
         .await
         .map_err(|refused| std::io::Error::other(refused.message(user_id)))?;
     #[cfg(test)]
@@ -1141,6 +1195,8 @@ pub(crate) mod holds {
     pub const STATE_READ: &str = "state-read";
     /// The unlock state's read of the platform's store.
     pub const PLATFORM_READ: &str = "platform-read";
+    /// A recovery, holding the person's lock, before its local section.
+    pub const RECOVER_LOCKED: &str = "recover-locked";
     /// A recovery, after its install and before it arms.
     pub const RECOVER_INSTALLED: &str = "recover-installed";
     /// A stand, after its registration and before its seed.
@@ -2466,6 +2522,51 @@ mod tests {
             }
         }
 
+        /// **A request on a session the recovery ended is not answered for the person,
+        /// whether it arrived before or after the ending.** Alice is open, and holds a
+        /// session on a connection of her own opened before the recovery. Her `Recover`
+        /// is held once it holds her lock, before its section: an added recovery phrase
+        /// and a removal of alice, each sent on that earlier session, pass the gate and
+        /// wait on her lock. Released, the recovery answers `Recovered`, and each of the
+        /// two is answered as a request with no session: no phrase is handed out and
+        /// alice is still on the device, open under the passphrase the recovery sealed.
+        /// A request sent on that session afterwards is answered the same.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_request_waiting_behind_a_recovery_on_a_session_it_ended_is_refused() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+
+            let locked = ctx.gates.holds.hold(holds::RECOVER_LOCKED, "alice");
+            let mut recover = spawn_send(&ctx, &conn(), recover_request(&phrase));
+            reached(&locked, &mut recover).await;
+            let phrase_added = waits_and_has_not_returned(&ctx, "alice", "the added phrase", || {
+                spawn_send(&ctx, &earlier, UserRequest::AddRecoveryPhrase { user_id: "alice".into() })
+            })
+            .await;
+            let removal = waits_and_has_not_returned(&ctx, "alice", "the removal", || {
+                spawn_send(&ctx, &earlier, UserRequest::LogoutUser { user_id: "alice".into() })
+            })
+            .await;
+
+            locked.release();
+            let recovered = recover.await.unwrap();
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+            let added = phrase_added.await.unwrap();
+            assert!(
+                matches!(added, UserResponse::NoActiveSession),
+                "a phrase was added on a session the recovery ended: {added:?}"
+            );
+            let removed = removal.await.unwrap();
+            assert!(matches!(removed, UserResponse::NoActiveSession), "alice was removed on a session the recovery ended: {removed:?}");
+            assert!(registered_exactly(&ctx.base, "alice"), "alice is still on the device");
+            unlocked_ok(&send(&ctx, &conn(), unlock_under_the_new_passphrase()).await);
+            let after = send(&ctx, &earlier, UserRequest::AddRecoveryPhrase { user_id: "alice".into() }).await;
+            assert!(matches!(after, UserResponse::NoActiveSession), "the earlier session outlived the recovery: {after:?}");
+        }
+
         /// **When a recovery returns, the sealed copy, the key log and custody name
         /// one identity key, whichever of a close or an unlock ran while it dialled.**
         /// Alice's recovery is held at its first admission. In the first run a lock
@@ -2592,8 +2693,6 @@ mod tests {
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
-            let removers = conn();
-            unlocked_ok(&send(&ctx, &removers, unlock_request("alice")).await);
             let rows = || async {
                 let nodes = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap();
                 let drives = kotton_peer::daemon::drives::list(&ctx.db, "alice").await.unwrap();
@@ -2606,6 +2705,10 @@ mod tests {
                 crate::device_users::load(ctx.runtime.base_dir()).unwrap().contains_key("alice"),
                 "the premise: the recovery recorded her under its lock"
             );
+            // The recovery ended every session of hers under its lock; the removal is
+            // asked on one opened after it, under the passphrase it sealed.
+            let removers = conn();
+            unlocked_ok(&send(&ctx, &removers, unlock_under_the_new_passphrase()).await);
 
             let removed = returns_without_waiting(&ctx, "alice", "the removal", || {
                 spawn_send(&ctx, &removers, UserRequest::LogoutUser { user_id: "alice".into() })
@@ -2918,7 +3021,7 @@ mod tests {
         .record(temp.path(), "alice")
         .unwrap();
         let gates = PersonGates::default();
-        let held = gates.hold("alice").await.unwrap();
+        let held = gates.hold("alice", &Asking::NoSession).await.unwrap();
         let armed = arm(&held, &runtime, temp.path()).expect("her roots are held");
 
         let after = runtime.person_standing("alice").expect("alice still stands");

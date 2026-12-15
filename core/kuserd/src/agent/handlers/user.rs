@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! User lifecycle IPC handlers: CreateUser, LogoutUser, LoginWithRecoveryKey, ListUsers.
+use crate::agent::custody_window::Asking;
 use crate::device_users;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
@@ -60,7 +61,7 @@ pub(crate) async fn create_user(
             message: e.to_string(),
         });
     }
-    let held = match gates.hold(&user_id).await {
+    let held = match gates.hold(&user_id, &Asking::NoSession).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
@@ -252,10 +253,11 @@ pub(crate) async fn logout_user(
 pub(crate) async fn add_recovery_phrase(
     runtime: &DeviceRuntime,
     gates: &crate::agent::custody_window::PersonGates,
+    asking: &Asking,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
 ) -> io::Result<UserResponse> {
-    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+    let held = match gates.hold_here(runtime.base_dir(), &user_id, asking).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
@@ -383,7 +385,7 @@ pub(crate) async fn login_with_recovery_key(
         None => kotton_device::users::commands::whose_log_commits(runtime.base_dir(), &recovery_key),
     };
     let held = match &name {
-        Ok(name) => match gates.hold(name).await {
+        Ok(name) => match gates.hold(name, &Asking::NoSession).await {
             Ok(held) => Some(held),
             Err(refused) => return Ok(refused.answer(name)),
         },
@@ -498,8 +500,8 @@ pub(crate) async fn recover(
     // node its fetch added for the line is taken back.
     use crate::agent::custody_window::{listed, Listed, Refused};
     let taken = match listed(runtime.base_dir(), &user_id) {
-        Listed::No => gates.hold(&user_id).await,
-        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id).await,
+        Listed::No => gates.hold(&user_id, &Asking::NoSession).await,
+        Listed::Yes => gates.hold_here(runtime.base_dir(), &user_id, &Asking::NoSession).await,
         Listed::Unread => Err(Refused::ListUnread),
     };
     let held = match taken {
@@ -512,10 +514,13 @@ pub(crate) async fn recover(
             return Ok(UserResponse::Error { message: format!("{changed}: {}", refused.why(&user_id)) });
         }
     };
+    #[cfg(test)]
+    gates.at(crate::agent::custody_window::holds::RECOVER_LOCKED, &user_id).await;
     // The local section's install is made under the lock this door holds, lent to
     // the host it hands over, which installs for this person and no other.
-    // Where the recovery establishes the person on the name, it ends every session held for
-    // the name here, under this lock and before the person's keys are held.
+    // The recovery ends every session held for the name here, under this lock and before
+    // the person's keys are held; a request on one waiting for this lock is refused when it
+    // is given (`custody_window::Asking`).
     let installed = recover::install(
         runtime,
         &crate::residency::LentLock::new(users, &held),
@@ -604,11 +609,12 @@ fn recovery_failed(runtime: &DeviceRuntime, user_id: &str, e: &anyhow::Error) ->
 pub(crate) async fn rotate_identity(
     runtime: &DeviceRuntime,
     gates: &crate::agent::custody_window::PersonGates,
+    asking: &Asking,
     user_id: String,
     recovery_key: String,
     credential: Option<String>,
 ) -> io::Result<UserResponse> {
-    let held = match gates.hold_here(runtime.base_dir(), &user_id).await {
+    let held = match gates.hold_here(runtime.base_dir(), &user_id, asking).await {
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };

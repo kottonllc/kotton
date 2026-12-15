@@ -612,7 +612,7 @@ pub(super) enum Entry {
 /// session that opened it (#397). The token is never handed out and never
 /// printed; `Debug` shows the user alone.
 #[derive(Clone)]
-pub(super) struct SessionUser {
+pub(crate) struct SessionUser {
     user: String,
     token: String,
 }
@@ -636,7 +636,7 @@ impl SessionUser {
     /// the same [`sessions::live_user`] the gate read, so a token revoked
     /// (removed from the map) and a token past its expiry are both `false`,
     /// and there is no second notion of "live" to disagree with the first.
-    pub(super) fn is_still_live(&self, sessions: &sessions::SessionMap) -> bool {
+    pub(crate) fn is_still_live(&self, sessions: &sessions::SessionMap) -> bool {
         sessions::live_user(sessions, &self.token).as_deref() == Some(self.user.as_str())
     }
 }
@@ -906,6 +906,9 @@ async fn answer_request(
     let session_db = move || async move {
         user_db_for_session(runtime, user_dbs, base, handed(handed_user)?).await
     };
+    // Whose asking a person's lock is taken under: the gate's session, read again
+    // once the lock is given (`custody_window::Asking`), or none.
+    let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
 
     let request_name = request.variant_name();
     match request {
@@ -938,7 +941,7 @@ async fn answer_request(
             if let Some(refused) = not_a_user_id(&user_id) {
                 return Ok(refused);
             }
-            handlers::user::add_recovery_phrase(runtime, gates, db, user_id).await
+            handlers::user::add_recovery_phrase(runtime, gates, &asking, db, user_id).await
         }
         UserRequest::LogoutUser { user_id } => {
             // A person the device's list names exactly is removed whatever the
@@ -970,7 +973,7 @@ async fn answer_request(
             // standing at once, before anything of theirs is stopped, removed
             // or deleted. Their lock goes with them, and so, last, does the
             // lock a read of their key and its change of the table share.
-            let held = match gates.hold_here(base, &user_id).await {
+            let held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
@@ -1019,6 +1022,7 @@ async fn answer_request(
             handlers::user::rotate_identity(
                 runtime,
                 gates,
+                &asking,
                 user_id,
                 recovery_key.expose().to_owned(),
                 credential.map(|c| c.expose().to_owned()),
@@ -2574,7 +2578,7 @@ async fn answer_request(
             // From the seal to the arm, under the person's lock: the seal adopts
             // the roots it seals, and no close or unlock of this person falls
             // between the seal, the record and the window it arms.
-            let held = match gates.hold_here(base, &user_id).await {
+            let held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
@@ -2741,7 +2745,7 @@ async fn answer_request(
             }
             // For a name the device does not hold no lock is made and nothing
             // closed, and the answer is a locked person's, as for one here.
-            match custody_window::lock_on_request(ctx.residence(), &user_id).await {
+            match custody_window::lock_on_request(ctx.residence(), &user_id, &asking).await {
                 Ok(_) | Err(custody_window::Refused::NotHere) => Ok(UserResponse::CustodyLocked),
                 Err(refused) => Ok(refused.answer(&user_id)),
             }
@@ -2784,7 +2788,7 @@ async fn answer_request(
             }
             // The binding seals the person's roots under the bound key and
             // adopts them: under the person's lock, as every seal is.
-            let _held = match gates.hold_here(base, &user_id).await {
+            let _held = match gates.hold_here(base, &user_id, &asking).await {
                 Ok(held) => held,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };

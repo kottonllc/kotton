@@ -135,7 +135,7 @@ fn keyed(ctx: &AgentContext, user_id: &str) -> bool {
 /// A lock on request of `user_id`, by a task of its own, through the door's own call.
 fn spawn_lock(ctx: &AgentContext, user_id: &str) -> JoinHandle<Result<bool, Refused>> {
     let (ctx, user_id) = (ctx.clone(), user_id.to_owned());
-    tokio::spawn(async move { lock_on_request(ctx.residence(), &user_id).await })
+    tokio::spawn(async move { lock_on_request(ctx.residence(), &user_id, &custody_window::Asking::NoSession).await })
 }
 
 /// Custody holds nothing of `user_id`'s and no keyed store is resident for them: what a
@@ -271,7 +271,7 @@ fn spawn_join(ctx: &AgentContext) -> JoinHandle<UserResponse> {
         let joined = alice_joins_again(&ctx);
         kotton_device::users::pairing::finalize_joined_node(
             &ctx.runtime,
-            &crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base),
+            &crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, custody_window::Asking::NoSession),
             &ctx.db,
             &ctx.sessions,
             "alice",
@@ -400,7 +400,7 @@ async fn a_door_makes_no_lock_for_a_name_the_device_does_not_hold() {
     let carols = send(&ctx, &conn(), state("carol")).await;
     assert!(matches!(carols, UserResponse::UnlockState { .. }), "the unlock state for carol: {carols:?}");
     assert_eq!(format!("{carols:?}"), format!("{alices:?}"), "carol's answer differs from a person here who is locked");
-    assert_eq!(lock_on_request(ctx.residence(), "carol").await, Err(Refused::NotHere), "a lock on request for carol");
+    assert_eq!(lock_on_request(ctx.residence(), "carol", &custody_window::Asking::NoSession).await, Err(Refused::NotHere), "a lock on request for carol");
     assert!(!ctx.gates.has_lock_for("carol"), "a lock was made for a name the device does not hold");
     let at_the_door = send(&ctx, &a_session_for(&ctx, "carol"), UserRequest::LockCustody { user_id: "carol".into() }).await;
     assert!(matches!(at_the_door, UserResponse::CustodyLocked), "the lock on request's door for carol: {at_the_door:?}");
@@ -492,7 +492,7 @@ async fn a_list_that_cannot_be_read_skips_no_close_and_changes_nothing_else() {
     assert!(ctx.runtime.custody().is_unlocked_for("alice"), "a removal refused closed alice");
     assert!(keyed(&ctx, "alice"), "a removal refused took her store");
 
-    assert_eq!(lock_on_request(ctx.residence(), "alice").await, Ok(true), "a lock on request over an unread list");
+    assert_eq!(lock_on_request(ctx.residence(), "alice", &custody_window::Asking::NoSession).await, Ok(true), "a lock on request over an unread list");
     closed(&ctx, "alice");
 
     std::fs::write(&list, &as_it_was).unwrap();

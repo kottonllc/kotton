@@ -206,7 +206,7 @@ impl Ceremonies {
 
         let out = kotton_device::users::pairing::handle_device_admit(
             Arc::clone(&self.runtime),
-            Arc::new(crate::residency::Installs::new(&self.users, &self.gates, self.runtime.base_dir()))
+            Arc::new(crate::residency::Installs::new(&self.users, &self.gates, self.runtime.base_dir(), super::custody_window::Asking::NoSession))
                 as Arc<dyn kotton_device::users::residency::Residency>,
             Arc::clone(&self.db),
             Arc::clone(&self.device_db),

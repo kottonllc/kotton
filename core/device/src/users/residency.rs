@@ -84,10 +84,11 @@ pub trait Residency: Send + Sync {
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>>;
 }
 
-/// The sessions a host keeps for people, as a recovery asks them: a recovery that
-/// establishes a person on a name, where the device held no record of that name or held
-/// one with no identity behind it (a claim), ends every session the host holds for the
-/// name before the person's keys are held, so none opened before it acts for the person.
+/// The sessions a host keeps for people, as a recovery asks them: every recovery ends every
+/// session the host holds for the name before the person's keys are held, so none opened
+/// before it (by a claim, or under the passphrase it replaces) acts for the person. A host
+/// that takes the person's lock for a request on a session reads that session again once
+/// the lock is given, so a request that waited behind the recovery is not answered either.
 pub trait Sessions: Send + Sync {
     /// End every session the host holds for `user_id`. A request on one is then answered
     /// as on a connection that holds no session.

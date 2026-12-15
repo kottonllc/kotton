@@ -102,11 +102,11 @@
 //!   says it is kept. Whether the row was used and its removal are one transaction, the
 //!   kind a drive's record takes, so a drive is recorded wholly before a take-back or
 //!   wholly after it. No door claims the name first: a recovery runs with no session,
-//!   and the local section records a person the device held no record of. A recovery that
-//!   establishes the person on the name (no record, or a claim's record with no identity
-//!   behind it) ends every session held for the name once its rotation is written and
-//!   before the person's keys are held ([`crate::users::residency::Sessions`]), so a session
-//!   opened before it is never answered for the person.
+//!   and the local section records a person the device held no record of. Every recovery
+//!   ends every session held for the name once its rotation is written and before the
+//!   person's keys are held ([`crate::users::residency::Sessions`]), so a session opened
+//!   before it, by a claim or under the passphrase it replaces, is never answered for the
+//!   person.
 //! - **Proved: the vault is recorded as the person's drive**, by [`install`], through the one writer
 //!   ([`kotton_peer::daemon::drives::record`]), with the row's posture `blind-storage`,
 //!   the record enrolling the vault writes. Only after the proof, so words that prove
