@@ -550,7 +550,7 @@ mod tests {
 
     /// The vault view is the blind own devices, and revoking one takes it out.
     ///
-    /// A full device, a co-signer, a contact and a relay are each a member and
+    /// A full device, a gateway, a contact and a relay are each a member and
     /// none of them is a vault; the two blind own devices are, in DID order.
     /// Removing one is the revocation `device revoke` performs
     /// (`daemon::nodes::revoke_named`), and the view follows it with nothing
@@ -565,7 +565,7 @@ mod tests {
         for m in [
             one,
             own(6, Posture::Full),
-            own(7, Posture::Cosigner),
+            own(7, Posture::Gateway),
             two,
             member("did:key:zContact", Role::Contact, None),
             member("did:key:zRelay", Role::Relay, None),

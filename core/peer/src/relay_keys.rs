@@ -495,7 +495,7 @@ fn supplied(
 /// included. Both ends read it: `kuserd`'s `NodeRelay` arm hands an `offer`
 /// only to an asker of whom this says yes, and the dialling end learns one only
 /// from a node of whom it says yes ([`crate::dialer::WhatKeyIs`]). A vault
-/// hands none to anyone, so an `offer` from a cosigner or a blind storage is a
+/// hands none to anyone, so an `offer` from a gateway or a blind storage is a
 /// false answer — and either may be a host's machine.
 pub fn offers_from(answer: Option<Option<&str>>) -> bool {
     match answer {
@@ -723,7 +723,7 @@ impl RelayKeyring {
     /// ([`Self::admitted`]). A key that does not parse teaches nothing.
     ///
     /// **An `offer` is learned only from a node that `offers`: one the
-    /// person's rows say holds their keys** ([`offers_from`]). From a cosigner or a blind storage an
+    /// person's rows say holds their keys** ([`offers_from`]). From a gateway or a blind storage an
     /// answer carrying one is a false answer, and its admission teaches nothing
     /// at all — not *mine*, not the offer, not even the key that opens in their
     /// place, and no key for a relayed dial to it — so it changes nothing this
@@ -1183,7 +1183,7 @@ pub(crate) mod tests {
 
     /// **A relay key offered on is learned only from a node the person's rows
     /// say is *full*.**
-    /// A cosigner and a blind storage are paired to this person and may be a
+    /// A gateway and a blind storage are paired to this person and may be a
     /// host's machine; a row whose posture this build does not recognise is
     /// read as neither *full* nor as none recorded; and a node the person has
     /// no row for is none of their devices. Each answers `NodeRelay` at this device's own relay,
@@ -1204,7 +1204,7 @@ pub(crate) mod tests {
         let url = proving(own).await;
         let desktop: Paired = ([3u8; 32], Some(Some("full")));
         let hosts: [Paired; 4] = [
-            ([4u8; 32], Some(Some("cosigner"))),
+            ([4u8; 32], Some(Some("gateway"))),
             ([5u8; 32], Some(Some("blind-storage"))),
             // A posture this build does not recognise: not full.
             ([6u8; 32], Some(Some("steward"))),
@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
         }
         assert!(offers_from(Some(None)) && offers_from(Some(Some("full"))));
         assert!(!offers_from(None), "no row is not full");
-        assert!(![Posture::Cosigner, Posture::BlindStorage, Posture::Gateway].into_iter().any(|p| offers_from(Some(Some(p.as_str())))));
+        assert!(![Posture::BlindStorage, Posture::Gateway].into_iter().any(|p| offers_from(Some(Some(p.as_str())))));
         assert!(!offers_from(Some(Some("steward"))) && !offers_from(Some(Some(""))) && !offers_from(Some(Some("Full"))), "text that is not `full` is not full");
     }
 

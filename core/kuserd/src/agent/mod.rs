@@ -2294,6 +2294,17 @@ async fn peer_ask(
     request: &PeerRequest,
 ) -> Result<PeerAsk, String> {
     let user_id = named(request)?;
+    // A row of the person's for this key paired as a kind of device this build
+    // does not have is answered nothing, before anything else of theirs is read:
+    // the refusal is the sentence `device list` prints beside that row.
+    if let Some(pk) = pk {
+        if let Some(note) = kotton_peer::daemon::db::kind_not_known_for_key(db, pk, user_id.as_str())
+            .await
+            .map_err(|e| format!("authorization check failed: {e}"))?
+        {
+            return Err(kotton_wire::note::sentence(&note, PEER_REFUSAL_REVOKE));
+        }
+    }
     let gateway = match pk {
         Some(pk) => kotton_peer::daemon::db::paired_posture_for_user(db, pk, user_id.as_str())
             .await
@@ -2313,6 +2324,10 @@ async fn peer_ask(
     }
     Ok(PeerAsk::Person(user_id))
 }
+
+/// The verb a peer's refusal names for removing the row it was refused under:
+/// the one `device list` names in the same row's note.
+const PEER_REFUSAL_REVOKE: &str = "device revoke";
 
 /// The person a peer's request names, parsed once: everything below — a row, a chain, a
 /// database, a keychain label, a path — is reached with a `UserId`, never the wire's string.
@@ -2748,7 +2763,7 @@ async fn handle_peer_request(
         // row sets the rule.
         //
         // Only to a device that holds the person's keys (`Posture::Full`, or a
-        // row from before postures, which is one): a cosigner or blind storage
+        // row from before postures, which is one): a gateway or blind storage
         // is paired to this person and may be a host's machine, so it is told
         // where this node reserves and handed no key of the person's.
         PeerRequest::NodeRelay { .. } => {

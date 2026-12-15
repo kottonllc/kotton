@@ -86,10 +86,9 @@ pub fn listed_before(a: &PairedNode, b: &PairedNode) -> std::cmp::Ordering {
 /// takes one row for a key goes through it: the writer and the re-address
 /// ([`insert_paired_node`], [`add_paired_node_if_absent`],
 /// [`readdress_paired_node_for_key`]), [`paired_node_for_key`] and so the drive
-/// record's node ([`super::drives`]), a recovery's row for its line
-/// (`kotton_device::users::recover`), and co-signer selection
-/// (`super::nodes`). So the row a write reaches, the row a drive is reached
-/// through and the row dialled are one row. Where two rows hold a key, which
+/// record's node ([`super::drives`]), and a recovery's row for its line
+/// (`kotton_device::users::recover`). So the row a write reaches and the row a
+/// drive is reached through are one row. Where two rows hold a key, which
 /// only an earlier build can have stored, the other is left as it is (5B), and
 /// the first is chosen whether or not it has an address.
 pub fn reached_through<'a>(rows: impl IntoIterator<Item = &'a PairedNode>, key: &[u8; 32]) -> Option<&'a PairedNode> {
@@ -674,12 +673,15 @@ pub fn name_of(rows: &[PairedNode], row: &PairedNode) -> String {
 /// or `None` for a row whose DID is its key's `did:key`
 /// ([`kotton_wire::note`]): a row whose bytes the Ed25519 rule refuses names no
 /// key; a row whose bytes pass under a `did:key` that is not theirs stands by
-/// them (5B). A DID of another method beside a key is not read here. Made
-/// from the row and nothing else.
+/// them (5B). A DID of another method beside a key is not read here. A row
+/// whose bytes are a key and whose posture is text this build does not know is
+/// answered nothing ([`kind_not_known_for_key`]), and its note says that before
+/// anything of its key. Made from the row and nothing else.
 pub fn note_of(rows: &[PairedNode], row: &PairedNode) -> Option<kotton_wire::note::RowNote> {
     use kotton_wire::note::{NoteKind, RowNote};
     match kotton_crypto::DidKeyMethod::from_public_key_bytes(&row.public_key) {
         Err(_) => Some(RowNote::names_no_key(name_of(rows, row))),
+        Ok(_) if kind_not_known(row) => Some(RowNote { name: name_of(rows, row), is: NoteKind::KindNotKnown }),
         Ok(did_key) if row.device_did.method() == "key" && did_key.to_string() != row.device_did.to_string() => {
             Some(RowNote {
                 name: name_of(rows, row),
@@ -688,6 +690,30 @@ pub fn note_of(rows: &[PairedNode], row: &PairedNode) -> Option<kotton_wire::not
         }
         Ok(_) => None,
     }
+}
+
+/// Whether `row`'s posture is text this build does not know as a kind of
+/// device. A row naming no posture is not: it is the person's own full device.
+fn kind_not_known(row: &PairedNode) -> bool {
+    row.posture.as_deref().is_some_and(|text| Posture::parse(text).is_none())
+}
+
+/// The note for `user_id`'s row of `public_key` whose posture is text this build
+/// does not know as a kind of device ([`kotton_wire::note::NoteKind::KindNotKnown`]),
+/// or `None` when no row of theirs for the key is one. A key with such a row is
+/// answered no peer verb for this person, whatever another row of theirs for it
+/// says: the peer path asks this before anything else of the person's
+/// (`kuserd`'s `peer_ask`), and its refusal is the note's sentence, the one
+/// `device list` prints beside the row. Reads the person's rows and nothing else.
+pub async fn kind_not_known_for_key(
+    db: &Arc<SqlitePool>,
+    public_key: &[u8; 32],
+    user_id: &str,
+) -> io::Result<Option<kotton_wire::note::RowNote>> {
+    let rows = list_paired_nodes(db, user_id).await?;
+    Ok(rows.iter().find(|r| r.public_key == *public_key && kind_not_known(r)).map(|row| {
+        kotton_wire::note::RowNote { name: name_of(&rows, row), is: kotton_wire::note::NoteKind::KindNotKnown }
+    }))
 }
 
 /// [`note_of`] for every row of `rows`, in their order.
@@ -882,8 +908,8 @@ pub async fn paired_posture_for_user(
 
 /// The narrowest of the postures a person's rows for one key say, `None` for
 /// no rows; `Some(None)` where the narrowest is a row naming none. Narrowest
-/// first: `gateway`; `blind-storage`; `cosigner`; text this build does not
-/// recognise, the least by its bytes; `full`; no posture.
+/// first: `gateway`; `blind-storage`; text this build does not recognise, the
+/// least by its bytes; `full`; no posture.
 ///
 /// `gateway` is first because a gateway holds nothing and is postured so
 /// pairing gives it no reach (`Posture::Gateway`). The postures after it up to
@@ -897,10 +923,9 @@ pub fn narrowest<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> Opt
         match posture.map(|text| (Posture::parse(text), text)) {
             Some((Some(Posture::Gateway), _)) => (0, ""),
             Some((Some(Posture::BlindStorage), _)) => (1, ""),
-            Some((Some(Posture::Cosigner), _)) => (2, ""),
-            Some((None, text)) => (3, text),
-            Some((Some(Posture::Full), _)) => (4, ""),
-            None => (5, ""),
+            Some((None, text)) => (2, text),
+            Some((Some(Posture::Full), _)) => (3, ""),
+            None => (4, ""),
         }
     }
     postures.into_iter().min_by(|a, b| place(*a).cmp(&place(*b)))

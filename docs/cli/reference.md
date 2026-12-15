@@ -483,7 +483,7 @@ RETIRED:
 
 ###### **Arguments:**
 
-* `<ARGS>` — Arguments to the verb: `add [--as NAME] [--blind|--cosigner]` | `add --browser` | `add --gateway <code>` | `join [code] [--as NAME]` | `list` | `revoke <id>` | `revoke --browser <name>` | `name [NAME]` | `reset [--yes]`
+* `<ARGS>` — Arguments to the verb: `add [--as NAME] [--blind]` | `add --browser` | `add --gateway <code>` | `join [code] [--as NAME]` | `list` | `revoke <id>` | `revoke --browser <name>` | `name [NAME]` | `reset [--yes]`
 
 ###### **Options:**
 

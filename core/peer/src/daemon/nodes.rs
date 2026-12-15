@@ -941,7 +941,7 @@ pub fn load_seed32_opt(
 /// Whether this node can decrypt `user_id`'s data — i.e. holds a content
 /// encryption key. True for the bootstrap device (has `seed32`, from which the CEK
 /// derives) **and** for a `Full`-enrolled device (which holds a delivered
-/// operational CEK but no seed32). False for blind storage nodes and cosigners, which
+/// operational CEK but no seed32). False for blind storage nodes and gateways, which
 /// hold no data keys. Used by the dispatch NoCek guard —
 /// keying it on seed32 alone wrongly blocks a Full-joined device from its own data.
 pub fn user_has_cek(user_id: &str, secrets: &dyn SecretsStore) -> bool {
@@ -1004,8 +1004,8 @@ fn read_secret(secrets: &dyn SecretsStore, label: &str) -> io::Result<Option<Str
 /// `Ok(None)` when *either* root is missing, because half of it is not a posture —
 /// a device holding the CEK without `master_secret` reads objects but derives a
 /// different `K_log` and cannot open the fleet's record log. Callers enrolling a
-/// `Full` device must therefore treat `None` as an error, not as "enroll a
-/// cosigner instead" (see [`handle_device_add`]). A store that could not be read
+/// `Full` device must therefore treat `None` as an error, not as an enrolment
+/// of some other kind (see [`handle_device_add`]). A store that could not be read
 /// is an error, never a capability built from fallbacks.
 pub fn resolve_data_keys(user_id: &str, secrets: &dyn SecretsStore) -> io::Result<Option<DataKeys>> {
     let Some(cek) = resolve_cek(user_id, secrets)? else {
@@ -1734,7 +1734,7 @@ pub async fn finalize_enrolled_node(
     if let Some(why) = network_db::row_refused_for(db, user_id, &key).await? {
         return Err(NotRecorded::Refused(why));
     }
-    // Full/Cosigner: persist the issuer's retained 2-of-2 share + group key. Blind
+    // Full: persist the issuer's retained 2-of-2 share + group key. Blind
     // retains nothing.
     if let Some((issuer_share, _root_did)) = &enrolled.issuer_share {
         secrets
@@ -2974,10 +2974,10 @@ mod named_by_key {
             vec![("laptop".into(), stored.clone(), k.as_bytes().to_vec(), AT.into(), 10, Some("full".into()), relay.clone())]
         );
 
-        network_db::insert_paired_node(&db, "laptop", "alice", &k, AT, 11, Some("cosigner")).await.unwrap();
+        network_db::insert_paired_node(&db, "laptop", "alice", &k, AT, 11, Some("blind-storage")).await.unwrap();
         assert_eq!(
             rows(&db, "alice").await,
-            vec![("laptop".into(), stored, k.as_bytes().to_vec(), AT.into(), 11, Some("cosigner".into()), relay)]
+            vec![("laptop".into(), stored, k.as_bytes().to_vec(), AT.into(), 11, Some("blind-storage".into()), relay)]
         );
     }
 
@@ -3117,7 +3117,7 @@ mod named_by_key {
         let dir = tempfile::tempdir().unwrap();
         let db = agent_db(&dir).await;
         let k = key(62);
-        network_db::seed_paired_node_as_stored(&db, "old-laptop", "alice", &spelled(&k), k.as_bytes(), AT, 5, Some("cosigner")).await.unwrap();
+        network_db::seed_paired_node_as_stored(&db, "old-laptop", "alice", &spelled(&k), k.as_bytes(), AT, 5, Some("blind-storage")).await.unwrap();
         let before = rows(&db, "alice").await;
         let members = Members::default();
         members.write_member(&own_device(&derived(&k), &k, Some("laptop"))).await.unwrap();
@@ -3247,8 +3247,8 @@ mod one_row_for_a_key {
             let dir = tempfile::tempdir().unwrap();
             let db = agent_db(&dir).await;
             // The newer row was added by address (no posture); the older says
-            // it is a co-signer, so a drive recorded through it is refused.
-            let seeds = [("newer", high.as_str(), "[]", 200, None), ("older", low.as_str(), at.as_str(), 100, Some("cosigner"))];
+            // it is a full device, so a drive recorded through it is refused.
+            let seeds = [("newer", high.as_str(), "[]", 200, None), ("older", low.as_str(), at.as_str(), 100, Some("full"))];
             let order: Vec<_> = if newer_first { seeds.iter().collect() } else { seeds.iter().rev().collect() };
             for (id, did, addresses, paired_at, posture) in order {
                 network_db::seed_paired_node_as_stored(&db, id, "alice", did, k.as_bytes(), addresses, *paired_at, *posture)
@@ -3270,7 +3270,7 @@ mod one_row_for_a_key {
                 sqlx::query_as("SELECT id, posture FROM paired_nodes WHERE user_id = 'alice' ORDER BY id").fetch_all(db.as_ref()).await.unwrap();
             assert_eq!(
                 postures,
-                vec![("newer".to_string(), Some("blind-storage".to_string())), ("older".to_string(), Some("cosigner".to_string()))],
+                vec![("newer".to_string(), Some("blind-storage".to_string())), ("older".to_string(), Some("full".to_string()))],
                 "{case}: the drive record read or set another row's posture"
             );
 
@@ -3417,10 +3417,10 @@ mod narrowest_of_a_keys_rows {
     /// Text no build of this one's recognises as a posture.
     const UNRECOGNISED: &str = "posture-of-a-later-build";
 
-    /// The six things a row can say, narrowest first, as the addendum orders
+    /// The five things a row can say, narrowest first, as the addendum orders
     /// them; stated here apart from the function under test.
-    const NARROWEST_FIRST: [Option<&str>; 6] =
-        [Some("gateway"), Some("blind-storage"), Some("cosigner"), Some(UNRECOGNISED), Some("full"), None];
+    const NARROWEST_FIRST: [Option<&str>; 5] =
+        [Some("gateway"), Some("blind-storage"), Some(UNRECOGNISED), Some("full"), None];
 
     fn key(seed: u8) -> VerifyingKey {
         kotton_crypto::ed25519::verifying_key(&SigningKey::from_bytes(&[seed; 32]))
@@ -3444,7 +3444,7 @@ mod narrowest_of_a_keys_rows {
         if a < b { (a, b) } else { (b, a) }
     }
 
-    /// **Every pair of the six, in all four arrangements of DID and time.**
+    /// **Every pair of the five, in all four arrangements of DID and time.**
     /// Rows `a` and `b` of alice's under one key: `a` under the lower DID or
     /// the higher, paired before `b` or after. The answer is whichever of the
     /// two comes first in [`NARROWEST_FIRST`], in every arrangement. Each case

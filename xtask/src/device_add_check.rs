@@ -8,7 +8,7 @@
 //! shell's `parse_add` and usage line walk it over every posture, and so do the daemon's hints
 //! that name a `device add` (`adds_instead`, `core/device/src/users/pairing.rs`, read by the
 //! invite's refusal and by the vault's refusal in `handle_device_join`).
-//! A hint that spelled `device add --cosigner` by hand would print a command the shell might
+//! A hint that spelled `device add --blind` by hand would print a command the shell might
 //! no longer parse, and a test can only catch that after it is written. This holds that, in
 //! the text it reads, it is not written.
 //!
@@ -23,7 +23,7 @@
 //! ## What a text check cannot see
 //!
 //! It reads text, one line at a time. It does not see a flag composed so that the words never
-//! sit together: `format!("device add {}", "--cosigner")`, `concat!`, or a flag held in a
+//! sit together: `format!("device add {}", "--blind")`, `concat!`, or a flag held in a
 //! constant of its own and interpolated. It does not see a literal split across lines with a
 //! `\` continuation between `device add` and its flag. It skips any line that starts with
 //! `//`, which is a comment almost always and a string literal's continuation line almost
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn composed_lines_test_inputs_and_comments_pass() {
         let src = "/// names `\"device add --` in prose\nfn f() {\n    let g = format!(\"device add {GATEWAY} <code>\");\n}\n\n#[cfg(test)]\nmod t {\n    \
-                   fn x() { p(\"device add --blind --cosigner\"); }\n}\n";
+                   fn x() { p(\"device add --blind --full\"); }\n}\n";
         let sites = findings(&one(PAIRING, src));
         assert!(sites.is_empty(), "{sites:?}");
     }
@@ -120,7 +120,7 @@ mod tests {
     /// A hand-spelled flag is a finding in any file, the gateway's word included.
     #[test]
     fn a_hand_spelled_flag_or_gateway_is_a_finding() {
-        let src = "fn f() {\n    let g = \"device add --gateway <code>\";\n    let c = \"device add --cosigner\";\n}\n";
+        let src = "fn f() {\n    let g = \"device add --gateway <code>\";\n    let c = \"device add --full\";\n}\n";
         let sites = findings(&one(PAIRING, src));
         assert_eq!(sites.iter().map(|u| u.1).collect::<Vec<_>>(), vec![2, 3]);
 
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(sites.len(), 1, "{sites:?}");
 
         // Two on one line are one finding, the line.
-        let twice = "fn f() { (\"device add --blind\", \"device add --cosigner\"); }\n";
+        let twice = "fn f() { (\"device add --blind\", \"device add --full\"); }\n";
         assert_eq!(findings(&one(PAIRING, twice)).len(), 1);
     }
 
