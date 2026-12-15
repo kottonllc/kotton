@@ -296,6 +296,11 @@ pub(crate) async fn recover_from(
         .recover(user, phrase, crate::common::TEST_PASSPHRASE, &vault.line())
         .await
         .expect("recover from the phrase and the vault's line alone");
+    // The recovery ended the claim's session; the passphrase it sealed under opens one.
+    assert_eq!(
+        client.unlock_with_pin(user, crate::common::TEST_PASSPHRASE).await.expect("unlock"),
+        kotton::PinUnlock::Unlocked
+    );
     assert!(recovered.did.starts_with("did:kel:"), "{}", recovered.did);
     assert_eq!(recovered.drive_not_recorded, None, "the line's vault was not recorded as the drive");
     client.schema_register(user, &notes_schema()).await.expect("schema on cold");
@@ -502,6 +507,58 @@ async fn recovering_on_a_fresh_device_seals_under_the_passphrase_chosen_there() 
     assert!(!recovered.sealed_copy_removed, "a device that never held the identity had a copy to replace");
 
     only_the_chosen_passphrase_unlocks(&cold, "alice", &recovered.new_key_hex).await;
+}
+
+/// **A recovery that establishes a person on a claimed name ends the claim's session.** On a
+/// device that never held alice, a phrase that is not hers claims the name, and the claim's
+/// connection holds a session for it. Alice then recovers with her own phrase and her vault's
+/// line on a connection holding no session, and unlocks there. The claim's connection holds
+/// no session for the name any more: the daemon says so, and a request that needs one is
+/// answered as on a connection that holds none. Alice's own connection acts for her.
+#[tokio::test]
+async fn a_recovery_onto_a_claimed_name_ends_the_claims_session() {
+    use kotton_sys::crypto::MnemonicProvider as _;
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (phrase, identity) = {
+        let device = spawn_device("device E").await;
+        let mut client = connect_when_ready(&device.ipc, "client E").await;
+        let phrase = a_person_with_things(&mut client, "alice", NOTE).await;
+        let (_client, identity) = enrol_vault(client, &vault, "alice", "vault").await;
+        (phrase, identity)
+        // Every device is lost here.
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let cold = spawn_device("cold device").await;
+    let mut claimant = connect_when_ready(&cold.ipc, "claimant").await;
+    let other = kotton_crypto::Bip39MnemonicProvider.generate().expect("a phrase that is not alice's");
+    claimant
+        .login_with_recovery_key(&other, Some("alice".to_string()), None)
+        .await
+        .expect("a phrase claims a name the device holds nothing under");
+    assert!(
+        claimant.get_unlock_state("alice").await.expect("the state").session_live,
+        "the premise: the claim's connection holds a session for the name"
+    );
+
+    let mut owner = connect_when_ready(&cold.ipc, "owner").await;
+    owner
+        .recover("alice", &phrase, NEW_PASSPHRASE, &identity.line())
+        .await
+        .expect("alice recovers onto the claimed name with no session");
+    assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+
+    assert!(
+        !claimant.get_unlock_state("alice").await.expect("the state").session_live,
+        "the claim's session outlived the recovery"
+    );
+    let refused = claimant
+        .write_file("alice", "/claimed.txt", b"not hers")
+        .await
+        .expect_err("the claim's connection acted for alice after her recovery");
+    assert!(refused.to_string().contains("no authenticated session"), "{refused}");
+    owner.write_file("alice", "/hers.txt", b"hers").await.expect("alice's own session acts for her");
 }
 
 /// **A chain fetched for a recovery whose event carries a set it does not commit is refused,

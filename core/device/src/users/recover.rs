@@ -102,7 +102,11 @@
 //!   says it is kept. Whether the row was used and its removal are one transaction, the
 //!   kind a drive's record takes, so a drive is recorded wholly before a take-back or
 //!   wholly after it. No door claims the name first: a recovery runs with no session,
-//!   and the local section records a person the device held no record of.
+//!   and the local section records a person the device held no record of. A recovery that
+//!   establishes the person on the name (no record, or a claim's record with no identity
+//!   behind it) ends every session held for the name once its rotation is written and
+//!   before the person's keys are held ([`crate::users::residency::Sessions`]), so a session
+//!   opened before it is never answered for the person.
 //! - **Proved: the vault is recorded as the person's drive**, by [`install`], through the one writer
 //!   ([`kotton_peer::daemon::drives::record`]), with the row's posture `blind-storage`,
 //!   the record enrolling the vault writes. Only after the proof, so words that prove
@@ -931,7 +935,7 @@ pub(super) mod tests {
 
         let pool = agent_db().await;
         let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(self::key(9), ADDR)).await.unwrap();
-        let installed = install(&rt, &NobodyResident, &pool, fetched).await.unwrap();
+        let installed = install(&rt, &NobodyResident, &crate::users::residency::NoSessions, &pool, fetched).await.unwrap();
         let made = *rt.device_public_key("alice").expect("the made key reads for her").as_bytes();
         assert_eq!(hex::encode(made), installed.new_key_hex, "the key that reads for her is the one the fetch made");
         assert_eq!(admissions_dialer(&rt).proves_for("alice"), Some(made), "the admissions prove another key");
@@ -1508,7 +1512,7 @@ pub(super) mod tests {
     async fn proved(rt: &DeviceRuntime, pool: &Arc<SqlitePool>, phrase: &str) -> Result<Recovered> {
         let asked = what_was_asked(rt, "alice", phrase, NEW_PASSPHRASE)?;
         let fetched = gather(rt, pool, "alice", phrase, NEW_PASSPHRASE, asked).await?;
-        let installed = install(rt, &NobodyResident, pool, fetched).await?;
+        let installed = install(rt, &NobodyResident, &crate::users::residency::NoSessions, pool, fetched).await?;
         Ok(admit(rt, installed).await)
     }
 
@@ -1525,7 +1529,7 @@ pub(super) mod tests {
         line: &str,
     ) -> Result<Recovered> {
         let fetched = fetch(rt, pool, user_id, phrase, passphrase, line).await?;
-        let installed = install(rt, users, pool, fetched).await?;
+        let installed = install(rt, users, &crate::users::residency::NoSessions, pool, fetched).await?;
         Ok(admit(rt, installed).await)
     }
 }

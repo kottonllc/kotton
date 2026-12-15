@@ -84,6 +84,25 @@ pub trait Residency: Send + Sync {
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>>;
 }
 
+/// The sessions a host keeps for people, as a recovery asks them: a recovery that
+/// establishes a person on a name, where the device held no record of that name or held
+/// one with no identity behind it (a claim), ends every session the host holds for the
+/// name before the person's keys are held, so none opened before it acts for the person.
+pub trait Sessions: Send + Sync {
+    /// End every session the host holds for `user_id`. A request on one is then answered
+    /// as on a connection that holds no session.
+    fn end_every_session_of(&self, user_id: &str);
+}
+
+/// A host that keeps no sessions: for cases of a recovery that ask nothing of them.
+#[cfg(test)]
+pub(crate) struct NoSessions;
+
+#[cfg(test)]
+impl Sessions for NoSessions {
+    fn end_every_session_of(&self, _: &str) {}
+}
+
 /// A host that keeps nobody resident: it runs a ceremony's step and reloads, and
 /// installs nothing. For cases of a ceremony that asks for no store back.
 #[cfg(test)]

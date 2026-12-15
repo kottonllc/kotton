@@ -631,6 +631,11 @@ async fn a_model_comes_back_from_the_phrase_after_every_device_is_lost() {
         .recover(USER, &recovery_phrase, crate::common::TEST_PASSPHRASE, &b_line)
         .await
         .expect("recover from the phrase and the blind node alone");
+    // The recovery ended the claim's session; the passphrase it sealed under opens one.
+    assert_eq!(
+        client_c.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock"),
+        kotton::PinUnlock::Unlocked
+    );
     client_c
         .remote_add(
             USER,

@@ -475,6 +475,7 @@ pub(crate) async fn recover(
     gates: &crate::agent::custody_window::PersonGates,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     stands: &crate::agent::standing::Stands,
+    sessions: &sessions::SessionMap,
     user_id: String,
     recovery_key: String,
     passphrase: String,
@@ -513,7 +514,16 @@ pub(crate) async fn recover(
     };
     // The local section's install is made under the lock this door holds, lent to
     // the host it hands over, which installs for this person and no other.
-    let installed = recover::install(runtime, &crate::residency::LentLock::new(users, &held), db, fetched).await;
+    // Where the recovery establishes the person on the name, it ends every session held for
+    // the name here, under this lock and before the person's keys are held.
+    let installed = recover::install(
+        runtime,
+        &crate::residency::LentLock::new(users, &held),
+        &SessionsHere(sessions),
+        db,
+        fetched,
+    )
+    .await;
     #[cfg(test)]
     gates.at(crate::agent::custody_window::holds::RECOVER_INSTALLED, &user_id).await;
     match installed {
@@ -641,6 +651,17 @@ pub(crate) async fn list_users(users: &crate::residency::UserRegistry) -> io::Re
     Ok(UserResponse::UserList { users: users.ids() })
 }
 
+/// The daemon's sessions, as a recovery asks them ([`kotton_device::users::residency::Sessions`]):
+/// ending a person's sessions removes every token of theirs, so a connection that held one
+/// is answered as one that holds no session.
+struct SessionsHere<'a>(&'a sessions::SessionMap);
+
+impl kotton_device::users::residency::Sessions for SessionsHere<'_> {
+    fn end_every_session_of(&self, user_id: &str) {
+        sessions::remove_user(self.0, user_id);
+    }
+}
+
 #[cfg(test)]
 mod a_blind_nodes_answer_to_the_recovery_copy {
     use super::*;
@@ -665,3 +686,4 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
         assert_eq!(said, "the node answered `VaultFull`");
     }
 }
+

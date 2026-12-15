@@ -1041,6 +1041,7 @@ async fn answer_request(
                     gates,
                     db,
                     stands,
+                    sessions,
                     user_id.clone(),
                     recovery_key.expose().to_owned(),
                     passphrase.expose().to_owned(),
