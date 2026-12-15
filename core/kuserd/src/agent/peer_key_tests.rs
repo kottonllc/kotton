@@ -296,18 +296,19 @@ async fn rows_that_cannot_be_read_are_unreadable_to_the_dialler() {
 }
 
 /// **A row of the person's paired as a kind of device this build does not have
-/// is answered nothing, in the sentence `device list` prints beside it**
-/// (decision c of the removal of the co-signer kind). A key alice pairs under
-/// such text — the retired `cosigner`, or a later build's word — is refused
-/// every peer verb for alice at [`peer_ask`], before anything else of hers is
-/// read, with one sentence naming `device revoke` and the row's name; the node
-/// listing's note for that row is the same sentence. Bob's own row for the same
+/// is answered nothing, and the listing names it** (decision c of the removal of
+/// the co-signer kind). A key alice pairs under such text — the retired
+/// `cosigner`, or a later build's word — is refused every peer verb for alice at
+/// [`peer_ask`], before anything else of hers is read, with one sentence naming
+/// `device revoke` and neither the row's label nor its DID: the asker holds no
+/// row here. The node listing's note for that row names it, with `device revoke
+/// <label>`. Bob's own row for the same
 /// key, which says `full`, is his device as before; and a key alice pairs as a
 /// gateway, a blind storage, a full device, or with no posture is answered
 /// exactly as before.
 #[tokio::test]
 async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
-    use kotton_wire::note::{sentence, NoteKind, RowNote};
+    use kotton_wire::note::{kind_not_known_to_its_key, sentence, NoteKind, RowNote};
     let dir = tempfile::tempdir().unwrap();
     let db = machine_db(dir.path()).await;
     let verbs = || {
@@ -319,17 +320,23 @@ async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
         ]
     };
     for (seed, text) in [(201u8, "cosigner"), (202, "posture-of-a-later-build")] {
-        let (key, _) = key_and_did(seed);
+        let (key, did) = key_and_did(seed);
         network_db::insert_paired_node(&db, "phone", "alice", &vk(&key), "[]", 0, Some(text)).await.unwrap();
         network_db::insert_paired_node(&db, "desk", "bob", &vk(&key), "[]", 0, Some("full")).await.unwrap();
-        let said = sentence(&RowNote { name: "phone".into(), is: NoteKind::KindNotKnown }, "device revoke");
-        assert!(said.contains("`device revoke phone`"), "{said}");
+        let told = kind_not_known_to_its_key("device revoke");
         for request in verbs() {
-            assert_eq!(peer_ask(&db, Some(&key), &request).await, Err(said.clone()), "{text}: {request:?}");
+            let said = peer_ask(&db, Some(&key), &request).await.expect_err(&format!("{text}: {request:?} was answered"));
+            for kept in ["phone", "desk", did.as_str()] {
+                assert!(!said.contains(kept), "{text}: the refusal names {kept:?}, which this device keeps: {said}");
+            }
+            assert!(said.contains("`device revoke`"), "{text}: the refusal names no verb: {said}");
+            assert_eq!(said, told, "{text}: {request:?}");
         }
         let listed = network_db::notes_of(&network_db::list_paired_nodes(&db, "alice").await.unwrap());
         let listed: Vec<String> = listed.iter().map(|n| sentence(n, "device revoke")).collect();
-        assert_eq!(listed, vec![said.clone()], "{text}: device list's note is not the refusal");
+        let named = sentence(&RowNote { name: "phone".into(), is: NoteKind::KindNotKnown }, "device revoke");
+        assert!(named.contains("`device revoke phone`"), "{named}");
+        assert_eq!(listed, vec![named], "{text}: device list's note does not name the row");
         assert_eq!(
             peer_ask(&db, Some(&key), &other_for("bob")).await,
             Ok(PeerAsk::Person(uid("bob"))),

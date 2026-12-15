@@ -18,7 +18,7 @@ lands; a vault holds only fixed-size packs and superblocks under blinded keys.
 - **`BlindedObjectStorage`** (`provider/blinded.rs`): the key the shelf sees is a keyed
   derivation of the path; the path travels inside the sealed body.
 - **`EncryptedObjectStorage`** (`provider/encrypted.rs`): every object under a fresh DEK, the
-  DEK wrapped with the person's CEK. On a node that holds no data keys (a vault, a cosigner)
+  DEK wrapped with the person's CEK. On a node that holds no data keys (a vault)
   **`SealedOnlyStorage`** (`provider/sealed_only.rs`) stands in its place: it carries what was
   sealed elsewhere, verbatim, and refuses to put or get content, so it cannot write any in the
   clear.

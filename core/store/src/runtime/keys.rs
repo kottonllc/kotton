@@ -52,8 +52,8 @@ impl UserKeys {
 
     /// Keys for a node that holds **none**.
     ///
-    /// Two situations produce this, and they are not the same: a blind storage node or
-    /// cosigner, keyless by design so it can hold a user's data without reading
+    /// Two situations produce this, and they are not the same: a blind storage
+    /// node, keyless by design so it can hold a user's data without reading
     /// it; or a device whose keys are simply absent because
     /// it is locked. A runtime built this way refuses VFS content either way —
     /// see `SealedOnlyStorage` — and can move only material sealed elsewhere.

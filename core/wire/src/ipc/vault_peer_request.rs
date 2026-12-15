@@ -18,8 +18,8 @@
 //! **Why not [`PeerRequest`](super::peer_request::PeerRequest).** The two
 //! acceptors share six verbs — the sealed read, write and list, the recovery
 //! copy fetched and kept, and where the node reserves — and nothing else. A
-//! device's peer answers plaintext file verbs, sync wakes, an introduction,
-//! a cosigner's round and a gateway's frame; a vault answers none of those and
+//! device's peer answers plaintext file verbs, sync wakes, an introduction
+//! and a gateway's frame; a vault answers none of those and
 //! seventeen a device does not. One type for both would put each acceptor's
 //! verbs on the other's wire, which is the widening this type exists to undo.
 //!

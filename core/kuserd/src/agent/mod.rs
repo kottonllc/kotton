@@ -2294,23 +2294,22 @@ async fn peer_ask(
     request: &PeerRequest,
 ) -> Result<PeerAsk, String> {
     let user_id = named(request)?;
-    // A row of the person's for this key paired as a kind of device this build
-    // does not have is answered nothing, before anything else of theirs is read:
-    // the refusal is the sentence `device list` prints beside that row.
-    if let Some(pk) = pk {
-        if let Some(note) = kotton_peer::daemon::db::kind_not_known_for_key(db, pk, user_id.as_str())
-            .await
-            .map_err(|e| format!("authorization check failed: {e}"))?
-        {
-            return Err(kotton_wire::note::sentence(&note, PEER_REFUSAL_REVOKE));
-        }
-    }
+    // One read of the person's rows for this key answers both questions. A row
+    // of theirs paired as a kind of device this build does not have is answered
+    // nothing, before anything else of theirs is read; the key is told so in a
+    // sentence that names no row, and `device list` names the row.
     let gateway = match pk {
-        Some(pk) => kotton_peer::daemon::db::paired_posture_for_user(db, pk, user_id.as_str())
-            .await
-            .map_err(|e| format!("authorization check failed: {e}"))?
-            .flatten()
-            .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str()),
+        Some(pk) => {
+            let postures = kotton_peer::daemon::db::paired_postures_for_user(db, pk, user_id.as_str())
+                .await
+                .map_err(|e| format!("authorization check failed: {e}"))?;
+            if kotton_peer::daemon::db::kind_not_known_among(postures.iter().map(Option::as_deref)) {
+                return Err(kotton_wire::note::kind_not_known_to_its_key(PEER_REFUSAL_REVOKE));
+            }
+            kotton_peer::daemon::db::narrowest(postures.iter().map(Option::as_deref))
+                .flatten()
+                .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str())
+        }
         None => false,
     };
     if gateway {
@@ -2325,8 +2324,9 @@ async fn peer_ask(
     Ok(PeerAsk::Person(user_id))
 }
 
-/// The verb a peer's refusal names for removing the row it was refused under:
-/// the one `device list` names in the same row's note.
+/// The verb a peer's refusal names for removing the row it was refused under,
+/// run on the device that paired it: the one `device list` names in that row's
+/// note.
 const PEER_REFUSAL_REVOKE: &str = "device revoke";
 
 /// The person a peer's request names, parsed once: everything below — a row, a chain, a

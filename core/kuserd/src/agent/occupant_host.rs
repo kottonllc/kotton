@@ -428,7 +428,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             // label is unreadable is the failure mode Article IV is about.
             let member = user_rt.read_member(&did).await.ok().flatten();
             // Whether it opens the person's files is the member record's
-            // posture and nothing else: a vault, a cosigner and the gateway are
+            // posture and nothing else: a vault and the gateway are
             // paired, so they are rows here, and none of them holds a root a
             // person reads. The share sheet lists only the rows this is true
             // of: *a device of your own*. A record that cannot

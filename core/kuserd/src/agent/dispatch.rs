@@ -1074,7 +1074,7 @@ async fn answer_request(
                     }
                     // A node can decrypt if it holds a CEK: the bootstrap seed32 OR a
                     // delivered operational CEK (a Full-enrolled device). Blind relays
-                    // and cosigners have neither. (Keying this on seed32 alone wrongly
+                    // have neither. (Keying this on seed32 alone wrongly
                     // blocked a Full-joined device from its own data.)
                     let cek_available =
                         kotton_peer::daemon::nodes::user_has_cek(&user_id, runtime.secrets());

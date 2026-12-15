@@ -124,7 +124,7 @@
 //! drive is reached through, the tenancy is the person's name, and the row's
 //! posture is `blind-storage`, set in the same transaction as the record on a
 //! row that named none. [`record`] never relabels a row: a node paired under
-//! another posture (one of the person's own devices, a cosigner) is refused,
+//! another posture (one of the person's own devices, a gateway) is refused,
 //! not made a vault. Enrolment and the projection record only `BlindStorage`
 //! members, and `Recover` and the join refuse, before they write anything, a
 //! vault whose key is paired under another posture; the join also refuses a
@@ -673,7 +673,8 @@ mod tests {
     }
 
     /// **A node paired under another posture is refused, and its row is left
-    /// as it was.** One of the person's own devices (`full`) and a cosigner are
+    /// as it was.** One of the person's own devices (`full`) and a row an
+    /// earlier build paired as a `cosigner`, text this build does not know, are
     /// not vaults: recording either as a drive would make it a sync target and
     /// relabel what the row says it is.
     #[tokio::test]
@@ -1072,9 +1073,9 @@ mod tests {
     /// second row under it says** (kottonllc/kotton#597: the narrowest of a
     /// key's rows answers what it may ask). Two rows of alice's for the vault's
     /// key; the drive is recorded through the newer, which names no posture
-    /// and is made `blind-storage`. The older says `full`, `cosigner`, text
-    /// this build does not recognise, or nothing, and holds the lower DID or
-    /// the higher. In every case the key is read as `blind-storage`.
+    /// and is made `blind-storage`. The older says `full`, an earlier build's
+    /// `cosigner` or other text this build does not recognise, or nothing, and
+    /// holds the lower DID or the higher. In every case the key is read as `blind-storage`.
     #[tokio::test]
     async fn a_key_recorded_as_a_drive_is_read_as_blind_storage_whatever_its_other_row_says() {
         for (seed, older_says) in [(41u8, Some("full")), (42, Some("cosigner")), (43, Some("posture-of-a-later-build")), (44, None)] {

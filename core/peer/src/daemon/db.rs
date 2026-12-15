@@ -675,8 +675,8 @@ pub fn name_of(rows: &[PairedNode], row: &PairedNode) -> String {
 /// key; a row whose bytes pass under a `did:key` that is not theirs stands by
 /// them (5B). A DID of another method beside a key is not read here. A row
 /// whose bytes are a key and whose posture is text this build does not know is
-/// answered nothing ([`kind_not_known_for_key`]), and its note says that before
-/// anything of its key. Made from the row and nothing else.
+/// answered nothing (`kuserd`'s `peer_ask`, by [`kind_not_known_among`]), and
+/// its note says that before anything of its key. Made from the row and nothing else.
 pub fn note_of(rows: &[PairedNode], row: &PairedNode) -> Option<kotton_wire::note::RowNote> {
     use kotton_wire::note::{NoteKind, RowNote};
     match kotton_crypto::DidKeyMethod::from_public_key_bytes(&row.public_key) {
@@ -698,22 +698,15 @@ fn kind_not_known(row: &PairedNode) -> bool {
     row.posture.as_deref().is_some_and(|text| Posture::parse(text).is_none())
 }
 
-/// The note for `user_id`'s row of `public_key` whose posture is text this build
-/// does not know as a kind of device ([`kotton_wire::note::NoteKind::KindNotKnown`]),
-/// or `None` when no row of theirs for the key is one. A key with such a row is
-/// answered no peer verb for this person, whatever another row of theirs for it
-/// says: the peer path asks this before anything else of the person's
-/// (`kuserd`'s `peer_ask`), and its refusal is the note's sentence, the one
-/// `device list` prints beside the row. Reads the person's rows and nothing else.
-pub async fn kind_not_known_for_key(
-    db: &Arc<SqlitePool>,
-    public_key: &[u8; 32],
-    user_id: &str,
-) -> io::Result<Option<kotton_wire::note::RowNote>> {
-    let rows = list_paired_nodes(db, user_id).await?;
-    Ok(rows.iter().find(|r| r.public_key == *public_key && kind_not_known(r)).map(|row| {
-        kotton_wire::note::RowNote { name: name_of(&rows, row), is: kotton_wire::note::NoteKind::KindNotKnown }
-    }))
+/// Whether any of the postures a person's rows for one key say is text this
+/// build does not know as a kind of device. A key with such a row is answered no
+/// peer verb for this person, whatever another row of theirs for it says: the
+/// peer path asks this of [`paired_postures_for_user`] before anything else of
+/// the person's (`kuserd`'s `peer_ask`), and the key is told so in a sentence
+/// that names no row ([`kotton_wire::note::kind_not_known_to_its_key`]); `device
+/// list` prints the row's note ([`note_of`]).
+pub fn kind_not_known_among<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    postures.into_iter().any(|p| p.is_some_and(|text| Posture::parse(text).is_none()))
 }
 
 /// [`note_of`] for every row of `rows`, in their order.
@@ -896,14 +889,24 @@ pub async fn paired_posture_for_user(
     public_key: &[u8; 32],
     user_id: &str,
 ) -> io::Result<Option<Option<String>>> {
-    let postures: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT posture FROM paired_nodes WHERE public_key = ? AND user_id = ?")
-            .bind(public_key.as_slice())
-            .bind(user_id)
-            .fetch_all(db.as_ref())
-            .await
-            .map_err(db_err)?;
+    let postures = paired_postures_for_user(db, public_key, user_id).await?;
     Ok(narrowest(postures.iter().map(Option::as_deref)).map(|p| p.map(str::to_string)))
+}
+
+/// What each of `user_id`'s rows for `public_key` says of its posture, in no
+/// order: one read that [`narrowest`] and [`kind_not_known_among`] both answer
+/// from.
+pub async fn paired_postures_for_user(
+    db: &Arc<SqlitePool>,
+    public_key: &[u8; 32],
+    user_id: &str,
+) -> io::Result<Vec<Option<String>>> {
+    sqlx::query_scalar("SELECT posture FROM paired_nodes WHERE public_key = ? AND user_id = ?")
+        .bind(public_key.as_slice())
+        .bind(user_id)
+        .fetch_all(db.as_ref())
+        .await
+        .map_err(db_err)
 }
 
 /// The narrowest of the postures a person's rows for one key say, `None` for
@@ -915,7 +918,11 @@ pub async fn paired_posture_for_user(
 /// pairing gives it no reach (`Posture::Gateway`). The postures after it up to
 /// `full` are those its readers take as not `full`, and so are given no key at
 /// `NodeRelay`; text this build does not recognise is among them, as every
-/// reader already reads it (`kotton_peer::relay_keys::offers_from`).
+/// reader already reads it (`kotton_peer::relay_keys::offers_from`). The peer
+/// door asks before this order is read whether any of the rows is of a kind this
+/// build does not know ([`kind_not_known_among`]), and refuses the key if one is,
+/// a gateway's row beside it included; so this order decides only among rows of
+/// kinds this build has.
 pub fn narrowest<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> Option<Option<&'a str>> {
     /// Where `posture` stands, narrowest first; ties only between texts this
     /// build does not recognise, which the text itself orders.

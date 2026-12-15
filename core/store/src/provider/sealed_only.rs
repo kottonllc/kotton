@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A store for a node that holds no data keys.
 //!
-//! Some nodes legitimately cannot encrypt: a blind storage node or a cosigner is
+//! Some nodes legitimately cannot encrypt: a blind storage node is
 //! paired without a content encryption key precisely so it can hold a user's
 //! data without being able to read it. What such a node
 //! stores is material *already sealed elsewhere*, moved through the sealed
