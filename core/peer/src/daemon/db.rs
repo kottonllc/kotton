@@ -733,7 +733,10 @@ pub(crate) async fn delete_paired_node(
 /// from the schema, so a table added later is swept without anyone remembering it (the
 /// rule a vault's drop of a tenant keeps). The one row kept is the paired-node row under
 /// `keep`, where one is given: the line's vault, which a recovery dials and offers its
-/// rotation to. Returns the rows removed per table.
+/// rotation to. Of that row only that it stands, its key, its address and its label are kept:
+/// its posture and its relay, which a claim may have written, are cleared in the same
+/// transaction, so what stands is the row an add would have written, under the label it has.
+/// Returns the rows removed per table.
 pub async fn remove_every_row_of(
     db: &Arc<SqlitePool>,
     user_id: &str,
@@ -763,6 +766,14 @@ pub async fn remove_every_row_of(
         .map_err(db_err)?
         .rows_affected();
         removed.push((table, n));
+    }
+    if let Some(key) = keep {
+        sqlx::query("UPDATE paired_nodes SET posture = NULL, relay_url = NULL WHERE user_id = ? AND public_key = ?")
+            .bind(user_id)
+            .bind(key.as_slice())
+            .execute(tx.conn())
+            .await
+            .map_err(db_err)?;
     }
     tx.commit().await?;
     Ok(removed)

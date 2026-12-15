@@ -497,12 +497,21 @@ async fn point_at_the_vault(
 /// name this device holds no key log of, the one row under the line's key (`line_key`) and no
 /// other, so nothing a claim of the name paired is read, asked or offered anything; otherwise
 /// every row the person pairs.
+///
+/// Of that one row only that it stands, its key and its label are read: on a name with no
+/// key log it is a claim's or nobody's, and records no device or choice of a person. So its
+/// posture refuses nothing, and its relay is not dialled: the line's address is.
 pub(super) async fn rows_read(db: &Arc<SqlitePool>, user_id: &str, line_key: Option<&[u8; 32]>) -> Result<Vec<PairedNode>> {
     match line_key {
         Some(key) => Ok(kotton_peer::daemon::db::paired_node_for_key(db, user_id, key)
             .await
             .context("read the row under the line's key")?
             .into_iter()
+            .map(|mut row| {
+                row.posture = None;
+                row.relay_url = None;
+                row
+            })
             .collect()),
         None => kotton_peer::daemon::db::list_paired_nodes(db, user_id).await.context("list paired nodes"),
     }

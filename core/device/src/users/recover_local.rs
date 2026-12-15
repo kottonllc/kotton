@@ -754,6 +754,59 @@ mod tests {
         assert!(open_vault_under(&cold, "alice", NEW_PASSPHRASE).is_ok(), "her copy does not open under the new passphrase");
     }
 
+    /// **Of a row under the line's key on a claimed name, only that it stands, its key and its
+    /// label are kept.** The row under the line's key carries a posture that is not a vault's
+    /// and a relay, as a claim may have written them. A fetch on the claimed name is not
+    /// refused for that posture, and reads the row with neither, at the line's address, so it
+    /// dials that address and not the relay. Once the section has removed the claim, the row
+    /// stands under its label with no relay, and with the posture recording her drive writes,
+    /// as on a row the line added.
+    #[tokio::test]
+    async fn a_claims_row_under_the_lines_key_keeps_no_posture_and_no_relay() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let chain = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let bundle = std::fs::read_to_string(kotton_identity::provisioning::recovery_bundle_path(rt.base_dir(), "alice")).unwrap();
+        let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        fetched.material = Some((chain, Some(zeroize::Zeroizing::new(bundle))));
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold = a_claim_of_alice(&cold_dir, &pool).await;
+        sqlx::query("UPDATE paired_nodes SET posture = 'full', relay_url = 'https://relay.invalid', addresses = '[\"127.0.0.1:7000\"]' WHERE user_id = 'alice' AND public_key = ?")
+            .bind(key(9).as_slice())
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+
+        let held = cold.recovery_dials.hold(Dial::Fetch, "alice");
+        let line = line_of(key(9), ADDR);
+        let fetching = fetch(&cold, &pool, "alice", &phrase, NEW_PASSPHRASE, &line);
+        tokio::pin!(fetching);
+        tokio::select! {
+            () = held.reached() => {}
+            ended = &mut fetching => panic!("the fetch ended before it dialled, on the claim's posture: {:?}", ended.err()),
+        }
+        let read = crate::users::recover::rows_read(&pool, "alice", Some(&key(9))).await.unwrap();
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!((read[0].posture.as_deref(), read[0].relay_url.as_deref()), (None, None), "the fetch read the claim's posture or relay");
+        assert_eq!(read[0].addresses, vec![ADDR.parse().unwrap()], "the fetch does not dial the line's address");
+        held.release();
+        let _ = fetching.await;
+
+        let claims = RemovesClaims::new(&cold, &pool);
+        install(&cold, &NobodyResident, &NoSessions, &claims, &pool, fetched).await.expect("the recovery installs");
+        let left = rows(&pool).await;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id, "vault", "the row's label was not kept");
+        assert_eq!(left[0].public_key, key(9), "the row kept is not the line's");
+        // The posture is the one recording her drive writes, as on a row the line added.
+        assert_eq!(
+            (left[0].posture.as_deref(), left[0].relay_url.as_deref()),
+            (Some(kotton_schemas::membership::Posture::BlindStorage.as_str()), None),
+            "the claim's posture or relay stands"
+        );
+    }
+
     /// **A refusal before the rotation, after a claim was removed, leaves nothing of the name
     /// and says so.** The section proves her words and removes the claim; her key log is
     /// carried with no recovery copy, so it is refused before the rotation. The device then
