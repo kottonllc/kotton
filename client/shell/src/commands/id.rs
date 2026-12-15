@@ -10,9 +10,10 @@ use crate::state::ShellState;
 /// `rotate` — by `kotton id <sub> <name>` too, which runs this same command
 /// through the bridge (terminal UX Pillar 4: one command, two doors). `id recover`
 /// here is the piece for the identity the REPL runs as; `kotton id recover` at a
-/// terminal claims the name, sends the same `Recover` with the vault's line
-/// ([`crate::recover`]) and syncs, in one command, because before it runs there is
-/// no identity for a REPL to run as.
+/// terminal sends the same `Recover` with the vault's line ([`crate::recover`]) on a
+/// connection holding no session, unlocks under the passphrase the recovery sealed
+/// under, and syncs, in one command, because before it runs there is no identity for
+/// a REPL to run as.
 ///
 /// `id use <name>` requests a switch; the REPL loop performs it after the command
 /// returns (reconnecting the session and swapping to the new identity's history).
@@ -281,20 +282,18 @@ async fn rotate(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput> 
 /// vault, proved, and rotated onto this device's key. The phrase is asked at a
 /// hidden prompt.
 ///
-/// This is the piece the REPL runs, for the identity it runs as: on a new machine
-/// the session is the one `kotton id login <name>` opened on the claim. It asks for
-/// the card as `kotton id recover` does and sends the same one `Recover`
-/// ([`crate::recover`]): the daemon adds the vault the line names, proves the words,
-/// and records the vault as the person's drive once they have proved, so no `peer
-/// add` comes first. `kotton id recover` at a terminal is the whole of it in one
-/// command — the claim, this recovery and the first sync (`kotton_cli`'s `id
-/// recover`).
+/// This is the piece the REPL runs, for the identity it runs as. It asks for the
+/// card as `kotton id recover` does and sends the same one `Recover`
+/// ([`crate::recover`]), which needs no session: the daemon proves the words, adds
+/// the vault the line names, and records the vault as the person's drive once they
+/// have proved, so no `peer add` comes first. `kotton id recover` at a terminal is
+/// the whole of it in one command — this recovery, the unlock and the first sync
+/// (`kotton_cli`'s `id recover`).
 ///
-/// **The session this shell runs on comes back with the keys.** It was opened on
-/// the claim, which holds no data key; the daemon puts the keys back and tells
-/// the connection that sent `Recover` it now holds one, as an unlock does, and
-/// reopens the identity's store under them. This shell sends every command on that
-/// connection, so the next one reads the person's data with nothing re-established.
+/// **The session this shell runs on comes back with the keys.** Once the recovery
+/// answers, this door unlocks with the passphrase it sealed under, on the connection
+/// this shell sends every command on, so the next one reads the person's data with
+/// nothing re-established.
 ///
 /// **Everything is asked before the recovery begins.** A recovery rotates the
 /// identity onto this device's key, and on a device the person used before the copy
@@ -321,9 +320,22 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
     };
     let recovered = {
         let mut client = state.client.lock().await;
-        crate::recover::send(&mut client, &username, &card)
+        let recovered = crate::recover::send(&mut client, &username, &card)
             .await
-            .map_err(|e| anyhow::anyhow!("id recover: {e}"))?
+            .map_err(|e| anyhow::anyhow!("id recover: {e}"))?;
+        match client.unlock_with_pin(&username, &card.passphrase).await {
+            Ok(kotton::PinUnlock::Unlocked) => {}
+            _ => {
+                return Ok(CommandOutput::error(
+                    1,
+                    format!(
+                        "id recover: '{username}' is recovered on this device, and the passphrase it was sealed \
+                         under did not open it — `id unlock` opens it; do not recover again"
+                    ),
+                ))
+            }
+        }
+        recovered
     };
     let mut said = vec![
         Out::Confirm { action: "recovered onto this device".to_string(), subject: username },

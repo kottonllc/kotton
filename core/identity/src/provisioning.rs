@@ -373,9 +373,10 @@ fn open_bundle(bundle: &RecoveryBundle, seed32: &[u8; 32]) -> Result<DataRoots> 
 
 /// Store the three operational roots through the general write of the store:
 /// where custody holds a person's roots in memory they are replaced there, and
-/// otherwise they go to the platform's store. A create and a recovery write them
-/// so; a login by recovery key, an unlock and a seal never do, and the last two
-/// take the roots a sealed copy seals into memory instead ([`take_roots_from_copy`]).
+/// otherwise they go to the platform's store. A create writes them so; a login by
+/// recovery key, a recovery, an unlock and a seal never do: a recovery holds them in
+/// memory ([`hold_recovered`]), and an unlock and a seal take the roots a sealed copy
+/// seals into memory ([`take_roots_from_copy`]).
 ///
 /// Not the device key, which a sealed copy may carry: that is taken into
 /// memory by `hold_device_key_from_copy`, through custody's own calls for its
@@ -1940,6 +1941,20 @@ fn copy_roots(user_id: &str, roots: &OperationalRoots) -> [(String, zeroize::Zer
         (kdf_labels::identity_signing_key(user_id), zeroize::Zeroizing::new(hex::encode(roots.identity_key))),
         (kdf_labels::operational_cek(user_id), zeroize::Zeroizing::new(hex::encode(roots.cek))),
     ]
+}
+
+/// Hold a recovery's three roots and the device key its identity was rotated onto in
+/// `user_id`'s entry in memory custody, under their window or the default where none is
+/// open, and write none of them to the platform's store, where the general write would put
+/// them for a person memory does not hold. The seal the recovery makes next in the same act
+/// ([`set_user_pin`]) reads them from memory and writes the copy that seals them; until it
+/// does they are in memory alone, so a restart between the two loses them and the person
+/// recovers again. A take custody refuses is an error naming no value.
+pub fn hold_recovered(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots, device_key: &DeviceKey) -> Result<()> {
+    take_roots_from_copy(rt, user_id, roots)?;
+    let hex_key = zeroize::Zeroizing::new(hex::encode(device_key.signing_key().to_bytes()));
+    rt.take_device_key_from_copy(&device_key_label(user_id), &hex_key, &from_provisioning())
+        .map_err(|_| anyhow!("could not hold the device key of '{user_id}' in memory custody"))
 }
 
 /// Take the three roots a sealed copy seals, the copy just written or just

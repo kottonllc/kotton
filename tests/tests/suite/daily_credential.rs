@@ -626,3 +626,156 @@ async fn a_name_claimed_by_a_login_by_recovery_key_says_nothing_is_kept() {
         assert_eq!(env.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
     }
 }
+
+/// A platform's store that records each operational root's label written to it, so a case
+/// holds that a root was never written there, not only that none is there at its end.
+#[derive(Default)]
+struct RecordsRoots {
+    inner: kotton_secret::MemorySecrets,
+    written: std::sync::Mutex<Vec<String>>,
+}
+
+impl kotton_sys::secret::SecretsStore for RecordsRoots {
+    fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
+        self.inner.get_secret(key)
+    }
+    fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
+        if kotton_common::crypto::kdf_labels::is_operational_root(key) {
+            self.written.lock().unwrap().push(key.to_string());
+        }
+        self.inner.set_secret(key, value)
+    }
+    fn delete_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<()> {
+        self.inner.delete_secret(key)
+    }
+}
+
+/// `USER` created under `TEST_PASSPHRASE` and given a recovery phrase on a daemon over a
+/// recording store, then locked as a restart would, with nothing yet recorded: the
+/// environment, the store and the phrase.
+async fn locked_on_a_recording_store() -> (TestEnv, std::sync::Arc<RecordsRoots>, String) {
+    let platform = std::sync::Arc::new(RecordsRoots::default());
+    let mut env = TestEnv::spawn_over(platform.clone()).await;
+    env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let phrase = env.client.add_recovery_phrase(USER).await.expect("add_recovery_phrase");
+    env.lock_as_a_restart_would(USER).await;
+    platform.written.lock().unwrap().clear();
+    (env, platform, phrase)
+}
+
+/// The login by recovery key, at the daemon's door on a connection holding nothing: it is
+/// refused, the refusal says it keeps no key and names each of `names` and none of
+/// `names_not`, the connection holds no session, and the person's vault stays locked.
+async fn a_login_by_recovery_key_is_refused(env: &TestEnv, phrase: &str, names: &[&str], names_not: &[&str]) {
+    let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
+    let refused = fresh
+        .login_with_recovery_key(phrase, Some(USER.to_string()), None)
+        .await
+        .expect_err("a login by recovery key for a locked person opened a session")
+        .to_string();
+    assert!(refused.contains("a login by recovery key keeps no key"), "the refusal: {refused}");
+    for name in names {
+        assert!(refused.contains(name), "the refusal does not name {name}: {refused}");
+    }
+    for name in names_not {
+        assert!(!refused.contains(name), "the refusal names {name}: {refused}");
+    }
+    let state = fresh.get_unlock_state(USER).await.expect("the state");
+    assert!(!state.session_live, "the refused login left a session on the connection");
+    assert_eq!(state.custody, CustodyState::Locked, "the refused login opened the vault");
+}
+
+/// The command the refusal named has left `USER` sealed under `passphrase` and open, the
+/// sealed copy opens again after a restart under it, and no root was ever written to the
+/// platform's store.
+async fn sealed_under(env: &TestEnv, platform: &RecordsRoots, passphrase: &str) {
+    let copy = env.base_dir.join("users").join(USER).join("vault.json");
+    assert!(copy.exists(), "no sealed copy stands");
+    let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
+    assert_eq!(fresh.unlock_with_pin(USER, passphrase).await.expect("unlock"), PinUnlock::Unlocked);
+    assert!(
+        matches!(fresh.get_unlock_state(USER).await.expect("the state").custody, CustodyState::Open { .. }),
+        "the vault is not open"
+    );
+    env.lock_as_a_restart_would(USER).await;
+    assert_eq!(fresh.unlock_with_pin(USER, passphrase).await.expect("unlock again"), PinUnlock::Unlocked);
+    assert_eq!(
+        *platform.written.lock().unwrap(),
+        Vec::<String>::new(),
+        "a root label was written to the platform's store"
+    );
+}
+
+/// A vault line at an address nothing answers on: the recovery points at it, and its
+/// admission is counted as not admitting.
+fn a_line_nobody_answers() -> String {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+    kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, "127.0.0.1:9", key)
+        .unwrap()
+        .to_text()
+}
+
+/// **Where a sealed copy stands, the refusal's `id unlock` opens it.** A login by recovery
+/// key for a locked person is refused at the daemon's door, naming `id unlock` and
+/// `id recover`; the unlock it names opens the copy under the passphrase it is sealed under,
+/// and no root is ever written to the platform's store.
+#[tokio::test]
+async fn where_a_copy_stands_the_refusals_unlock_opens_it_and_writes_no_root() {
+    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    a_login_by_recovery_key_is_refused(
+        &env,
+        &phrase,
+        &[&format!("`kotton id unlock {USER}`"), &format!("`kotton id recover {USER}`")],
+        &["set-passphrase"],
+    )
+    .await;
+    sealed_under(&env, &platform, crate::common::TEST_PASSPHRASE).await;
+}
+
+/// **Where a sealed copy stands, the refusal's `id recover` restores the keys under a new
+/// passphrase.** Refused as above, the recovery runs on a connection holding no session,
+/// seals under the passphrase chosen there, and no root is ever written to the platform's
+/// store.
+#[tokio::test]
+async fn where_a_copy_stands_the_refusals_recover_seals_under_a_new_passphrase_and_writes_no_root() {
+    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    a_login_by_recovery_key_is_refused(
+        &env,
+        &phrase,
+        &[&format!("`kotton id unlock {USER}`"), &format!("`kotton id recover {USER}`")],
+        &["set-passphrase"],
+    )
+    .await;
+    let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
+    fresh
+        .recover(USER, &phrase, PASSPHRASE, &a_line_nobody_answers())
+        .await
+        .expect("a recovery on a connection holding no session");
+    sealed_under(&env, &platform, PASSPHRASE).await;
+}
+
+/// **Where no sealed copy stands, the refusal names `id recover` alone, and it restores the
+/// keys under a passphrase.** The copy is removed once the person is locked; the login is
+/// refused naming the recovery and not the unlock, the recovery runs on a connection
+/// holding no session, and no root is ever written to the platform's store.
+#[tokio::test]
+async fn where_no_copy_stands_the_refusals_recover_seals_under_a_passphrase_and_writes_no_root() {
+    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    assert!(
+        kotton_identity::provisioning::remove_sealed_copy(env.runtime.as_ref(), USER).expect("remove the copy"),
+        "the premise: a sealed copy stood"
+    );
+    a_login_by_recovery_key_is_refused(
+        &env,
+        &phrase,
+        &[&format!("`kotton id recover {USER}`")],
+        &["id unlock", "set-passphrase"],
+    )
+    .await;
+    let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
+    fresh
+        .recover(USER, &phrase, PASSPHRASE, &a_line_nobody_answers())
+        .await
+        .expect("a recovery on a connection holding no session");
+    sealed_under(&env, &platform, PASSPHRASE).await;
+}

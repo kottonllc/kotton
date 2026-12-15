@@ -189,13 +189,14 @@ async fn a_create_and_a_removal_of_one_name_run_one_at_a_time() {
     assert!(!custody_window::registered_exactly(&ctx.base, "bob"), "the device's list names bob after his removal");
 }
 
-/// **A login by recovery key installs under the person's lock.** Alice is open and has a
+/// **A login by recovery key waits on the person's lock.** Alice is open and has a
 /// recovery phrase. With a close of hers held inside its reload, a login by her phrase,
 /// named and in its own run unnamed, waits on her lock and does not return, and while it
 /// waits custody and the platform's store hold what the close left; released, both return,
-/// and custody and the resident store agree.
+/// and custody and the resident store agree. The login finds her closed, so it keeps no
+/// key and installs nothing.
 #[tokio::test]
-async fn a_login_by_recovery_key_installs_under_the_persons_lock() {
+async fn a_login_by_recovery_key_waits_on_the_persons_lock() {
     let temp = a_base();
     let daemon = created_then_booted(temp.path(), &["alice"]).await;
     let ctx = daemon.agent_context();

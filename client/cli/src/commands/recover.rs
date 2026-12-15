@@ -8,38 +8,31 @@
 //! line, and a passphrase for this machine, all before it sends anything. Then, on one
 //! connection:
 //!
-//! 1. **Claim the name** (`LoginWithRecoveryKey`). On a machine that holds the name the
-//!    phrase is proved against the name's log there, and a phrase that does not prove is
-//!    refused with nothing opened or written. On a machine that holds nothing under it,
-//!    the name is claimed locked: a name with no key.
-//! 2. **Recover** (`Recover`, with the line), the one request both doors send
-//!    (`kotton_shell::recover::send`). The daemon does the rest of what recovering is,
-//!    in that one request (`kotton_device::users::recover`): it adds the vault the line
-//!    names as the node to dial, unless a node with its key is paired for the name
-//!    already; fetches the log and the sealed copy, proves the phrase, rotates onto
-//!    this machine's key, seals under the passphrase and is admitted at the vault;
-//!    and then, the phrase proved, **records the vault as the person's drive**
-//!    (`kotton_peer::daemon::drives`), the record enrolling the vault writes. On a
-//!    refusal it takes back the node it added. Neither door adds the vault or says it
-//!    is a drive: that is where the proof is.
+//! 1. **Recover** (`Recover`, with the line), the one request both doors send
+//!    (`kotton_shell::recover::send`). It needs no session and no claim of the name
+//!    before it: it is asked under the words. The daemon does the rest of what
+//!    recovering is, in that one request (`kotton_device::users::recover`): on a
+//!    machine that holds the name's key log it proves the words against it first,
+//!    and words that do not prove are refused with nothing read or written for the
+//!    name; it adds the vault the line names as the node to dial, unless a node with
+//!    its key is paired for the name already; fetches the log and the sealed copy
+//!    where the machine holds none, proves the phrase, rotates onto this machine's
+//!    key, seals under the passphrase, records the person where the machine held no
+//!    record of them, and is admitted at the vault; and then, the phrase proved,
+//!    **records the vault as the person's drive** (`kotton_peer::daemon::drives`),
+//!    the record enrolling the vault writes. On a refusal it takes back the node it
+//!    added. Neither door adds the vault or says it is a drive: that is where the
+//!    proof is.
+//! 2. **Unlock** with the passphrase the recovery just sealed under, which opens the
+//!    session the rest runs on.
 //! 3. **Make the name the identity this machine acts as.**
 //! 4. **Sync** this machine's drives, as `kotton sync` does.
 //!
-//! **A recovery that is refused takes back what this command wrote.** On a machine that
-//! held nothing under the name, the claim is written before the vault is asked,
-//! because `Recover` runs for a claimed name on the session the claim opened. The vault
-//! answers words that prove nothing by refusing the dial, and everything `Recover` can
-//! fail on comes before it presents the rotation to the vault, so a refused recovery
-//! has changed nothing anywhere but here; the daemon has removed the node it added,
-//! and this command then removes the claim it made, and the machine holds nothing of
-//! the name, as before. The claim is taken back only once the node is gone: `kotton
-//! peer --user <name> revoke` runs on the claim's session, and removing a claim leaves
-//! the name's node rows, so when the daemon says it could not remove the node, the
-//! claim is kept and the refusal names the revoke and then `kotton id rm <name>`, in
-//! the order they run.
-//!
-//! On a machine that held the name, the claim is the person's own and is never taken
-//! back.
+//! **A recovery that is refused writes nothing of the name here.** This command
+//! writes nothing before the daemon's answer, and everything `Recover` can fail on
+//! comes before it presents the rotation to the vault, so a refused recovery has
+//! changed nothing anywhere but here, and here the daemon has removed the node it
+//! added. Its refusal is this command's.
 //!
 //! **One thing a refusal does not put back: a vault paired here at another address.**
 //! When the name already pairs a node with the line's key, at an address other than
@@ -124,25 +117,29 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
 async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32> {
     let name = a.name.as_str();
     let refused = |e: String| io::Error::other(format!("id recover: {e}"));
-    let held_before = client.list_users().await?.iter().any(|u| u == name);
-    let (vault_key, _) = InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
+    InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
 
-    // 1. Claim the name. A phrase that does not prove against a log this machine holds
-    // is refused here, with nothing opened or written.
-    client
-        .login_with_recovery_key(&a.card.phrase, Some(name.to_string()), None)
-        .await
-        .map_err(|e| refused(e.to_string()))?;
-    let paired_before = client.list_nodes(name).await?.iter().any(|n| n.public_key == vault_key);
+    // 1. Recover, with the line, under the words and no session: the vault added, the
+    // proof, the drive recorded after it, or the node taken back — all in the daemon,
+    // as for the REPL's door.
+    let recovered = kotton_shell::recover::send(client, name, &a.card).await.map_err(|e| refused(e.to_string()))?;
 
-    // 2. Recover, with the line: the vault added, the proof, the drive recorded after
-    // it, or the node taken back — all in the daemon, as for the REPL's door.
-    let recovered = match kotton_shell::recover::send(client, name, &a.card).await {
-        Ok(recovered) => recovered,
-        Err(e) => {
-            return Err(refused(take_back(client, name, &vault_key, paired_before, !held_before, e.to_string()).await))
+    // 2. The session, by the unlock the passphrase just sealed under opens.
+    match client.unlock_with_pin(name, &a.card.passphrase).await {
+        Ok(kotton::PinUnlock::Unlocked) => {}
+        Ok(_) => {
+            return Err(refused(format!(
+                "'{name}' is recovered on this machine, and the passphrase it was sealed under did not open \
+                 it — `kotton id unlock {name}` opens it; do not recover again"
+            )))
         }
-    };
+        Err(e) => {
+            return Err(refused(format!(
+                "'{name}' is recovered on this machine, and it could not be opened ({e}) — `kotton id unlock \
+                 {name}` opens it; do not recover again"
+            )))
+        }
+    }
 
     // 3. The identity this machine acts as.
     kotton::active_identity::set(name)?;
@@ -176,103 +173,10 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32>
     Ok(pulled)
 }
 
-/// Take back what this command wrote when the recovery is refused, and say so in the
-/// refusal: when the machine held nothing under the name before, the claim, with the
-/// session it cached. The daemon took back the node it added for the line, and says
-/// in `why` when it could not; a node under the line's key that was not paired
-/// before the recovery and is paired after is that node, and the claim is kept so
-/// the revoke `why` names can run.
-async fn take_back(
-    client: &mut KottonClient,
-    name: &str,
-    vault_key: &[u8; 32],
-    paired_before: bool,
-    claimed: bool,
-    why: String,
-) -> String {
-    let mut left = Vec::new();
-    if claimed {
-        let node_left = !paired_before
-            && client.list_nodes(name).await.map_or(true, |nodes| nodes.iter().any(|n| n.public_key == *vault_key));
-        if node_left {
-            left.push(Left::ClaimKept);
-        } else {
-            match client.logout_user(name).await {
-                Ok(()) => kotton::session_cache::clear(name),
-                Err(e) => left.push(Left::Claim { why: e.to_string() }),
-            }
-        }
-    }
-    refusal(name, claimed, &left, why)
-}
-
-/// Something a refused recovery wrote and did not take back.
-#[derive(Debug)]
-enum Left {
-    /// The claim this command made, which `logout_user` refused to remove.
-    Claim { why: String },
-    /// The claim this command made, kept on purpose because the node the daemon added
-    /// for the line is left: the revoke that removes it, which the daemon's refusal
-    /// names, runs on the claim's session.
-    ClaimKept,
-}
-
-/// The refusal's one sentence. With nothing left, a machine that held nothing of the
-/// name says so; a machine that held it says only what refused. Each thing left names
-/// the line that removes it, after the line `why` names for a node left: a node is a
-/// `peer revoke`, which needs the claim, and `id rm` is named only for a claim this
-/// command made, never on a machine that held the name, where it would remove an
-/// identity this command did not claim.
-fn refusal(name: &str, claimed: bool, left: &[Left], why: String) -> String {
-    if left.is_empty() {
-        return if claimed {
-            format!(
-                "the vault did not give '{name}' back for these words ({why}), and nothing of '{name}' is left \
-                 on this machine — check the name, the words and the line against what you wrote down"
-            )
-        } else {
-            why
-        };
-    }
-    let remedies: Vec<String> = left
-        .iter()
-        .map(|l| match l {
-            Left::Claim { why } => format!("the name '{name}' ({why}) — `kotton id rm {name}` removes what it claimed"),
-            Left::ClaimKept => format!("the name '{name}', kept so that line can run — then `kotton id rm {name}` removes what it claimed"),
-        })
-        .collect();
-    format!("{why}; and this machine still holds {}", remedies.join(", and "))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use kotton_wire::ipc::OperatedService;
-
-    /// A refusal names, for each thing it did not take back, the line that removes it,
-    /// after the revoke the daemon's refusal names for a node it could not remove. On a
-    /// machine where this command made the claim, the claim is kept so that revoke can
-    /// run, and `id rm` is named after it. `id rm` alone is named only when the claim
-    /// itself could not be taken back, and never on a machine that held the name.
-    #[test]
-    fn a_refusal_names_the_line_that_removes_what_is_left_and_never_more() {
-        let daemon_said = "refused; and the node 'vault' this recovery added for the line is still paired here (busy) \
-                           — `kotton peer --user alice revoke vault` removes it";
-        let held = refusal("alice", false, &[], daemon_said.into());
-        assert_eq!(held, daemon_said);
-        assert!(!held.contains("id rm"), "{held}");
-
-        let fresh = refusal("alice", true, &[Left::ClaimKept], daemon_said.into());
-        let revoke = fresh.find("`kotton peer --user alice revoke vault`").expect(&fresh);
-        let rm = fresh.find("`kotton id rm alice`").expect(&fresh);
-        assert!(revoke < rm, "{fresh}");
-
-        let claim_only = refusal("alice", true, &[Left::Claim { why: "busy".into() }], "refused".into());
-        assert!(claim_only.contains("`kotton id rm alice`") && !claim_only.contains("revoke"), "{claim_only}");
-
-        assert_eq!(refusal("alice", false, &[], "refused".into()), "refused");
-        assert!(refusal("alice", true, &[], "refused".into()).contains("nothing of 'alice' is left"));
-    }
 
     /// Twenty-four words of the list, with the checksum right: the phrase every test
     /// vector of BIP-39 starts from.

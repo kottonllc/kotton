@@ -506,7 +506,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
                 );
                 assert!(!refused.ok, "words that prove nothing recovered.\n{refused}");
                 assert!(
-                    refused.transcript.contains(&format!("nothing of '{name}' is left on this machine")),
+                    refused.transcript.contains(&format!("nothing of '{name}' is left on this device")),
                     "the refusal does not say the machine was left as it was.\n{refused}"
                 );
                 let out = new_cli.run(&["id", "list"]);
@@ -515,11 +515,11 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
                     "a refused recovery left '{name}' on the machine.\n{}",
                     said(&out)
                 );
-                // The session the claim cached is taken back with the claim.
+                // No session is cached for the name: a recovery makes no claim.
                 let cached = crate::common::cli::session_file(&fresh.base_dir, &name);
                 assert!(
                     !cached.exists(),
-                    "a refused recovery left the claim's session cached at {}",
+                    "a refused recovery left a session cached at {}",
                     cached.display()
                 );
                 assert!(

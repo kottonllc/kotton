@@ -457,6 +457,22 @@ impl TestEnv {
     }
 
     async fn spawn_placed(runner: PathBuf, placement: Placement, relay: RelayChoice) -> Self {
+        Self::spawn_placed_over(runner, placement, relay, Arc::new(MemorySecrets::new())).await
+    }
+
+    /// [`Self::spawn`], over `secrets` as the daemon's platform store: a test that
+    /// reads what the daemon writes there hands it a store that records it.
+    pub async fn spawn_over(secrets: Arc<dyn SecretsStore + Send + Sync>) -> Self {
+        Self::spawn_placed_over(PathBuf::from(mock_runner_bin()), Placement::Isolated, RelayChoice::Configured, secrets)
+            .await
+    }
+
+    async fn spawn_placed_over(
+        runner: PathBuf,
+        placement: Placement,
+        relay: RelayChoice,
+        secrets: Arc<dyn SecretsStore + Send + Sync>,
+    ) -> Self {
         let base = a_base();
 
         // Unique IPC name per test so parallel invocations don't collide.
@@ -495,8 +511,6 @@ impl TestEnv {
         #[cfg(windows)]
         let kdeviced_door = Door::pipe(format!("kotton-test-kdeviced-{}", Uuid::new_v4().simple()));
         let kdeviced = kdeviced_door.clone();
-
-        let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
 
         // The daemon gets its **own** runtime, and is both built and run on it.
         //

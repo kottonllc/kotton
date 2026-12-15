@@ -5,7 +5,9 @@
 //! trusts nothing the fetch read of the person's key log.
 
 use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes};
-use crate::users::recover::{record_the_drive, set_registry_did, taken_back, unchanged, wiped, Fetched, Installed};
+use crate::users::recover::{
+    holds_nothing_of, record_the_drive, record_the_person, taken_back, unchanged, wiped, Fetched, Installed,
+};
 use crate::users::residency::Residency;
 use crate::DeviceRuntime;
 use anyhow::{anyhow, Context, Result};
@@ -13,7 +15,7 @@ use kotton_common::crypto::kdf_labels;
 use kotton_crypto::OperationalRoots;
 use kotton_identity::kel_store;
 use kotton_identity::provisioning::{
-    read_recovery_bundle, store_operational_roots, write_recovery_bundle, write_recovery_bundle_raw,
+    read_recovery_bundle, write_recovery_bundle, write_recovery_bundle_raw,
 };
 use kotton_wire::kel::KelEvent;
 use sqlx::SqlitePool;
@@ -30,19 +32,25 @@ use std::sync::Arc;
 /// in this order: the key log and recovery copy fetched are saved, where there were any; the
 /// identity is rotated onto the device key the fetch made; the roots and the device key are
 /// stored; the copy sealed under the old passphrase is removed and the roots sealed under the
-/// new one; the policy is recorded; the registry's DID is set; the store is reloaded and
+/// new one; the policy is recorded; the person is recorded with their DID; the store is reloaded and
 /// installed in `users`, which installs under the lock its door holds; and the line's vault is
 /// recorded as the person's drive. It arms nothing and stands nobody.
 ///
 /// On a refusal it wipes what the fetch carried and takes back the node the fetch added for
-/// the line, keeping it where it has been used since.
+/// the line, keeping it where it has been used since. Where the device held nothing of the
+/// person and the refusal comes before the rotation, what the section wrote for them is
+/// removed, and the refusal says the device holds nothing of them.
 pub async fn install(
     runtime: &DeviceRuntime,
     users: &dyn Residency,
     db: &Arc<SqlitePool>,
     mut fetched: Fetched,
 ) -> Result<Installed> {
-    match section(runtime, users, &mut fetched).await {
+    // A person this device holds nothing of: what the section writes for them before the
+    // rotation is removed where it refuses there, so the device holds nothing of them again.
+    let held_nothing = holds_nothing_of(runtime, &fetched.user_id);
+    let mut rotated = false;
+    match section(runtime, users, &mut fetched, &mut rotated).await {
         Ok(Section { did, rotation, sealed_copy_removed }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
@@ -53,6 +61,14 @@ pub async fn install(
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
+            if held_nothing && !rotated {
+                let theirs = runtime.base_dir().join("users").join(&user_id);
+                if let Err(e) = std::fs::remove_dir_all(&theirs) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(user_id = %user_id, "a refused recovery could not remove what it wrote for a person this device held nothing of: {e}");
+                    }
+                }
+            }
             Err(taken_back(runtime, db, &user_id, vault.as_ref(), refused).await)
         }
     }
@@ -65,7 +81,12 @@ struct Section {
     sealed_copy_removed: bool,
 }
 
-async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut Fetched) -> Result<Section> {
+async fn section(
+    runtime: &DeviceRuntime,
+    users: &dyn Residency,
+    fetched: &mut Fetched,
+    rotated: &mut bool,
+) -> Result<Section> {
     let base = runtime.base_dir();
     let user_id = fetched.user_id.as_str();
     let seed32: &[u8; 32] = &fetched.seed32;
@@ -119,8 +140,8 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
     // with the same key this device presents for them to every peer. The key it retires
     // is read here, once, and handed to the rotation, which keeps it sealed to the new
     // key: a read that cannot answer refuses, and where the store answers none for the
-    // person there is no key to keep. The new key is written through the store, and again with the other roots
-    // below, which the seal then takes.
+    // person there is no key to keep. The rotation places the new key nowhere: it is held
+    // with the other roots below, in memory custody alone, and the seal then takes them.
     let device_key = Arc::clone(&fetched.device_key);
     let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
     let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
@@ -132,18 +153,19 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
         &fetched.recovery_key,
         device_key.signing_key(),
         retiring.as_ref(),
-        NewKeyGoes::Store,
+        NewKeyGoes::WithTheRoots,
     )
     .await?;
+    *rotated = true;
     let roots = OperationalRoots {
         master_secret: data.master_secret,
         identity_key: device_key.signing_key().to_bytes(),
         cek: data.cek,
     };
-    store_operational_roots(runtime.secrets(), user_id, &roots);
-    // The device key, kept now the rotation onto it is written, through custody's own write
-    // of it; the seal below takes it into the sealed copy and out of the platform's store.
-    kotton_identity::provisioning::store_device_key(runtime, user_id, &device_key)?;
+    // The roots and the device key, held now the rotation onto it is written, in memory
+    // custody alone: nothing of them is written to the platform's store, whether or not
+    // memory held the person before, and the seal below reads them from memory.
+    kotton_identity::provisioning::hold_recovered(runtime, user_id, &roots, &device_key)?;
     // Re-seal the copy this device keeps: the same two data roots, and — if the
     // fetched copy was an old one that carried a signing key — without it.
     write_recovery_bundle(base, user_id, seed32, &roots.master_secret, &roots.cek)?;
@@ -194,7 +216,7 @@ async fn section(runtime: &DeviceRuntime, users: &dyn Residency, fetched: &mut F
         )
     })?;
 
-    set_registry_did(base, user_id, &did)?;
+    record_the_person(runtime, user_id, &did)?;
     // Reloaded with its keys and installed as one act of the host's, under the person's
     // lock, which a recovery's door holds across this section and lends to it.
     users
@@ -239,6 +261,39 @@ mod tests {
         }
         held[1].release();
         let _ = admitting.await;
+    }
+
+    /// **A refused recovery on a device that held nothing of the person leaves nothing of
+    /// them.** A `Fetched` for alice, carrying the key log a node served and no recovery copy,
+    /// is installed on a device that holds no record and no directory of hers: the section
+    /// writes the key log and is refused before the rotation, for want of a copy. Her
+    /// directory is gone, the device's registry holds no record of her, and the refusal says
+    /// nothing of her is left on this device.
+    #[tokio::test]
+    async fn a_refused_recovery_on_a_device_that_held_nothing_of_the_person_leaves_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let written = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        fetched.material = Some((written, None));
+
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold = DeviceRuntime::new_with_secrets(
+            cold_dir.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        assert!(holds_nothing_of(&cold, "alice"), "the premise: the device holds nothing of her");
+
+        let refused = install(&cold, &NobodyResident, &pool, fetched).await;
+        let said = format!("{:#}", refused.err().expect("a recovery with no copy to open was installed"));
+        assert!(said.contains("no recovery copy"), "{said}");
+        assert!(!cold.base_dir().join("users").join("alice").exists(), "her directory is left: {said}");
+        assert!(holds_nothing_of(&cold, "alice"), "the device holds something of her");
+        assert!(said.ends_with("nothing of 'alice' is left on this device"), "{said}");
     }
 
     /// **A key log that appeared while a recovery fetched refuses it.** A `Fetched` that carries

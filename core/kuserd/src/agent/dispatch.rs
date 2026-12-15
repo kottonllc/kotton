@@ -1047,11 +1047,18 @@ async fn answer_request(
                     vault_line,
                 )
                     .await?;
-            // The session that ran this was opened on a locked claim (no CEK).
-            // Recovery is what put the keys back, so the connection stops being
-            // told it has none — the same refresh an unlock does.
+            // A recovery needs no session. Where this connection holds one of the
+            // person recovered (opened on a locked claim, with no CEK), the recovery
+            // is what put the keys back, so the connection stops being told it has
+            // none — the same refresh an unlock does. A session of anyone else's on
+            // the connection is left as it is.
             if matches!(resp, UserResponse::Recovered { .. }) {
-                if let Some(s) = conn_session.lock().unwrap().as_mut() {
+                if let Some(s) = conn_session
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|s| sessions::live_user(sessions, &s.token).as_deref() == Some(user_id.as_str()))
+                {
                     s.cek_available =
                         kotton_peer::daemon::nodes::user_has_cek(&user_id, runtime.secrets());
                 }

@@ -285,8 +285,8 @@ impl KottonClient {
     /// person's drive once the phrase has proved; a refusal takes back the node
     /// it added (`kotton_device::users::recover`).
     ///
-    /// Run after `login_with_recovery_key` claimed the name. Rotates every time
-    /// it runs, so run it once.
+    /// Needs no session and no claim before it: the phrase is what it is asked
+    /// under. Rotates every time it runs, so run it once.
     pub async fn recover(
         &mut self,
         user_id: &str,
