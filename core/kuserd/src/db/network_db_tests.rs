@@ -49,28 +49,28 @@ mod tests {
 
     /// **A paired node is read with the posture its row records**, so a paired
     /// node that is no device of yours cannot hand a relay key your device
-    /// presents: the dialler weighs a node's answer to `NodeRelay` by it, so a cosigner
+    /// presents: the dialler weighs a node's answer to `NodeRelay` by it, so a gateway
     /// read back as a node of no posture would be taken for a full device. A row
     /// with none is read as none, and a later write that knows none keeps it.
     #[tokio::test]
     async fn a_paired_node_is_read_with_the_posture_its_row_records() {
         let dir = tempfile::tempdir().unwrap();
         let db = migrated_pool(&dir.path().join("net.db")).await;
-        let rows = [(7u8, "cosigner", Some("cosigner")), (8, "vault", Some("blind-storage")), (9, "desktop", Some("full")), (10, "old", None)];
+        let rows = [(7u8, "gateway", Some("gateway")), (8, "vault", Some("blind-storage")), (9, "desktop", Some("full")), (10, "old", None)];
         for (seed, id, posture) in rows {
             let (pk, _) = key_and_did(seed);
             insert_paired_node(&db, id, "alice", &vk(&pk), "[]", 0, posture).await.unwrap();
         }
         let (pk, _) = key_and_did(7);
-        insert_paired_node(&db, "cosigner", "alice", &vk(&pk), "[]", 1, None).await.unwrap();
+        insert_paired_node(&db, "gateway", "alice", &vk(&pk), "[]", 1, None).await.unwrap();
 
         let read = |id: &str, nodes: &[kotton_wire::peer::PairedNode]| nodes.iter().find(|n| n.id == id).unwrap().posture.clone();
         let nodes = list_paired_nodes(&db, "alice").await.unwrap();
-        assert_eq!(read("cosigner", &nodes).as_deref(), Some("cosigner"), "a write that knew no posture erased it");
+        assert_eq!(read("gateway", &nodes).as_deref(), Some("gateway"), "a write that knew no posture erased it");
         assert_eq!(read("vault", &nodes).as_deref(), Some("blind-storage"));
         assert_eq!(read("desktop", &nodes).as_deref(), Some("full"));
         assert_eq!(read("old", &nodes), None);
-        for id in ["cosigner", "vault", "desktop", "old"] {
+        for id in ["gateway", "vault", "desktop", "old"] {
             let one = paired_node_named(&db, "alice", id).await.unwrap().unwrap();
             assert_eq!(one.posture, read(id, &nodes), "{id} by its label");
         }

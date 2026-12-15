@@ -53,12 +53,6 @@ pub enum Posture {
     /// can decrypt and sync all data.
     #[default]
     Full,
-    /// Holds a FROST **share** (can co-sign with the quorum) but **no** data keys —
-    /// no CEK, so it cannot decrypt (RFC-0036). Strengthens identity
-    /// availability/recovery using untrusted hardware (e.g. a hosted node) without
-    /// expanding the data-trust boundary: identity authority and data access are
-    /// separable material.
-    Cosigner,
     /// Ciphertext-only sync target — holds no key material and can decrypt nothing.
     ///
     /// Named `BlindStorage` and not `BlindReplica`, which it was until 2026-08-28.
@@ -91,7 +85,6 @@ impl Posture {
     /// (see `ordinal` for the one case that is left to discipline).
     pub const ALL: &'static [Posture] = &[
         Posture::Full,
-        Posture::Cosigner,
         Posture::BlindStorage,
         Posture::Gateway,
     ];
@@ -124,10 +117,6 @@ const fn ordinal(posture: Posture) -> usize {
     match posture {
         Posture::Full => {
             const AT: usize = place(Posture::Full);
-            AT
-        }
-        Posture::Cosigner => {
-            const AT: usize = place(Posture::Cosigner);
             AT
         }
         Posture::BlindStorage => {
@@ -208,7 +197,6 @@ impl DeviceAddValue {
 pub const fn device_add_word(posture: Posture) -> DeviceAddWord {
     match posture {
         Posture::Full => DeviceAddWord::Bare,
-        Posture::Cosigner => DeviceAddWord::Flag("--cosigner"),
         Posture::BlindStorage => DeviceAddWord::Flag("--blind"),
         Posture::Gateway => DeviceAddWord::FlagWithValue {
             flag: "--gateway",
@@ -266,7 +254,6 @@ impl Posture {
     pub fn as_str(&self) -> &'static str {
         match self {
             Posture::Full => "full",
-            Posture::Cosigner => "cosigner",
             Posture::BlindStorage => "blind-storage",
             Posture::Gateway => "gateway",
         }
@@ -276,7 +263,6 @@ impl Posture {
     pub fn parse(s: &str) -> Option<Posture> {
         match s {
             "full" => Some(Posture::Full),
-            "cosigner" => Some(Posture::Cosigner),
             "blind-storage" => Some(Posture::BlindStorage),
             "gateway" => Some(Posture::Gateway),
             _ => None,

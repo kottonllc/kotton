@@ -548,10 +548,10 @@ pub struct JoinedNode {
     /// The quorum-signed warm-key delegation — `None` for a blind enrollment.
     pub warm_key_delegation: Option<WarmKeyDelegation>,
     /// The operational data-domain roots (the `data` axis) — `None` for a
-    /// blind or co-signer enrollment (no decryption, no record sync).
+    /// blind enrollment (no decryption, no record sync).
     pub data_keys: Option<DataKeys>,
-    /// The group `PublicKeyPackage` (hex) — `None` for a blind enrollment. Needed
-    /// to co-sign threshold signatures (a prerequisite of distributed signing).
+    /// The group `PublicKeyPackage` (hex) — `None` for a blind enrollment. Kept
+    /// beside the share; no signing round reads it.
     pub pubkey_package: Option<String>,
     /// The issuer's root identity DID (always learned from the enrollment code).
     pub root_did: kotton_wire::did::Did,
@@ -1606,8 +1606,6 @@ where
     W: AsyncWrite + Unpin + Send,
     R: AsyncRead + Unpin + Send,
 {
-    use kotton_schemas::membership::Posture;
-
     let Transport { send, recv, observed, pake, pinned } = transport;
 
     // The committed handshake + human SAS confirmation. Aborts (and transfers
@@ -1693,60 +1691,18 @@ where
         return Err(RefusedBeforeHanding(said_here).into());
     }
 
-    // Build the posture-appropriate payload (identical to the seal path).
-    let issuer_seed = issuer_identity_key.to_bytes();
-    let (payload, issuer_share, pubkey_package) = match posture {
-        // A gateway holds nothing and is minted by the node (`GatewayMint`), never
-        // enrolled by ceremony: there is no payload a ceremony could hand it.
-        // A gateway is handed whom it serves and where the node is, and nothing
-        // that opens anything. Only the dialing issuer carries a handout; the
-        // accepting path never reaches this arm with one.
-        Posture::Gateway => match gateway {
-            Some(handout) => (PairingPayload::Gateway(handout), None, None),
-            None => return Err(anyhow!("a gateway is enrolled by the node dialing it, not the other way")),
-        },
-        // A blind storage node gets the chain, so it can later admit a
-        // device that proves control of the user's root. No key material moves —
-        // see the variant's own doc comment for why this leaves the posture blind.
-        Posture::BlindStorage => (
-            PairingPayload::BlindRelay {
-                kel: issuer_kel,
-                recovery_bundle: issuer_recovery_bundle,
-            },
-            None,
-            None,
-        ),
-        Posture::Full | Posture::Cosigner => {
-            // Only a `Full` (trusted-hardware, `data`) posture
-            // receives the data domain; a `Cosigner` holds the share alone.
-            let keys_for_posture = if matches!(posture, Posture::Full) {
-                data_keys
-            } else {
-                None
-            };
-            let issued = kotton_org::enrollment::build_frost_enrollment(
-                &issuer_seed,
-                &warm_pubkey,
-                keys_for_posture,
-                warm_key_expires_at,
-                issuer_kel,
-            )?;
-            // A `Full` device keeps the person's things, and so is handed the
-            // drives they live on (`PairingPayload::FrostShare::drives`); a
-            // `Cosigner` keeps nothing and is handed none.
-            let mut payload = issued.payload;
-            if matches!(posture, Posture::Full) {
-                if let PairingPayload::FrostShare { drives: handed, .. } = &mut payload {
-                    *handed = drives;
-                }
-            }
-            (
-                payload,
-                Some((issued.issuer_share, issued.root_did)),
-                Some(issued.pubkey_package),
-            )
-        }
-    };
+    // Build the posture-appropriate payload.
+    let (payload, issuer_share, pubkey_package) = payload_for(
+        posture,
+        &issuer_identity_key.to_bytes(),
+        &warm_pubkey,
+        data_keys,
+        warm_key_expires_at,
+        issuer_kel,
+        issuer_recovery_bundle,
+        drives,
+        gateway,
+    )?;
 
     // Transfer the payload, then the identity attestation over the transcript.
     let payload_bytes = serde_json::to_vec(&payload).context("serialize enrollment payload")?;
@@ -1790,6 +1746,78 @@ where
         issuer_share,
         pubkey_package,
         node,
+    })
+}
+
+/// A payload, the issuer's retained share with the root DID, and the group's
+/// public package, as [`payload_for`] answers them.
+type PayloadAndKept = (PairingPayload, Option<(FrostSharePayload, kotton_wire::did::Did)>, Option<String>);
+
+/// What the issuing side hands a joiner of `posture`, and what it keeps of it:
+/// the payload, the issuer's retained share with the root DID, and the group's
+/// public package. **A device a person adds is handed their data keys or no
+/// key:** a `Full` device is handed the data domain with its share and the
+/// drives it syncs with, and is refused here when this side has no data keys to
+/// hand, so no payload carries a share without them; a blind storage is handed
+/// the chain and the recovery bundle, and no key; a gateway is handed whom it
+/// serves and where, and no key.
+#[allow(clippy::too_many_arguments)]
+fn payload_for(
+    posture: kotton_schemas::membership::Posture,
+    issuer_seed: &[u8; 32],
+    warm_pubkey: &[u8; 32],
+    data_keys: Option<DataKeys>,
+    warm_key_expires_at: i64,
+    issuer_kel: Vec<kotton_wire::kel::KelEvent>,
+    issuer_recovery_bundle: Option<String>,
+    drives: Vec<kotton_wire::peer::DriveHandout>,
+    gateway: Option<kotton_wire::peer::GatewayHandout>,
+) -> Result<PayloadAndKept> {
+    use kotton_schemas::membership::Posture;
+    Ok(match posture {
+        // A gateway holds nothing and is minted by the node (`GatewayMint`), never
+        // enrolled by ceremony: there is no payload a ceremony could hand it.
+        // A gateway is handed whom it serves and where the node is, and nothing
+        // that opens anything. Only the dialing issuer carries a handout; the
+        // accepting path never reaches this arm with one.
+        Posture::Gateway => match gateway {
+            Some(handout) => (PairingPayload::Gateway(handout), None, None),
+            None => return Err(anyhow!("a gateway is enrolled by the node dialing it, not the other way")),
+        },
+        // A blind storage node gets the chain, so it can later admit a
+        // device that proves control of the user's root. No key material moves —
+        // see the variant's own doc comment for why this leaves the posture blind.
+        Posture::BlindStorage => (
+            PairingPayload::BlindRelay {
+                kel: issuer_kel,
+                recovery_bundle: issuer_recovery_bundle,
+            },
+            None,
+            None,
+        ),
+        Posture::Full => {
+            // A `Full` device receives the data domain, and keeps the person's
+            // things, and so is handed the drives they live on
+            // (`PairingPayload::FrostShare::drives`). Without the data domain to
+            // hand it is no full device, and nothing is handed.
+            let Some(data_keys) = data_keys else {
+                return Err(anyhow!(
+                    "a full device is handed this person's data keys, and this device has none to hand"
+                ));
+            };
+            let issued = kotton_org::enrollment::build_frost_enrollment(
+                issuer_seed,
+                warm_pubkey,
+                Some(data_keys),
+                warm_key_expires_at,
+                issuer_kel,
+            )?;
+            let mut payload = issued.payload;
+            if let PairingPayload::FrostShare { drives: handed, .. } = &mut payload {
+                *handed = drives;
+            }
+            (payload, Some((issued.issuer_share, issued.root_did)), Some(issued.pubkey_package))
+        }
     })
 }
 
@@ -2541,6 +2569,67 @@ mod tests {
             let bytes = serde_json::to_vec(payload).unwrap();
             assert!(serde_json::from_slice::<PairingPayload>(&bytes).is_ok(), "{name} does not parse as a payload");
             assert!(serde_json::from_slice::<Answer>(&bytes).is_err(), "{name} parses as an answer");
+        }
+    }
+
+    /// **Every posture a person can add is handed the data keys or no key**, by
+    /// what each payload holds: a full device is handed the data domain, its
+    /// share and the drives it syncs with, and with no data keys to hand is
+    /// handed nothing; a blind storage is handed the chain and no key; a gateway
+    /// is handed whom it serves and no key — each offered the data keys, which
+    /// only the full device's payload carries. The match is over every posture,
+    /// so a kind added without a payload here does not compile.
+    #[test]
+    fn every_posture_a_person_can_add_is_handed_the_data_keys_or_no_key() {
+        use kotton_schemas::membership::Posture;
+        let seed = [11u8; 32];
+        let warm = SigningKey::from_bytes(&[2u8; 32]).verifying_key().to_bytes();
+        let vault = SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+        let drives = || {
+            vec![kotton_wire::peer::DriveHandout {
+                vault_key: vault,
+                tenancy: "alice".to_string(),
+                node: PairedNode {
+                    id: "attic".to_string(),
+                    device_did: did_key(&vault).unwrap(),
+                    public_key: vault,
+                    paired_at: 1,
+                    addresses: vec![],
+                    relay_url: None,
+                    posture: Some(Posture::BlindStorage.as_str().to_string()),
+                },
+            }]
+        };
+        let handout = kotton_wire::peer::GatewayHandout {
+            user_id: "alice".to_string(),
+            relay_url: "https://relay.example".to_string(),
+            node_label: "laptop".to_string(),
+        };
+        let offered = |posture, data_keys| {
+            payload_for(posture, &seed, &warm, data_keys, 9_999_999_999, vec![], Some("{}".to_string()), drives(), Some(handout.clone()))
+        };
+        for &posture in Posture::ALL {
+            let (payload, kept, package) = offered(posture, Some(full_keys([3u8; 32]))).unwrap();
+            match posture {
+                Posture::Full => {
+                    let PairingPayload::FrostShare { data_keys: Some(keys), drives: handed, .. } = &payload else {
+                        panic!("a full device was not handed the data keys")
+                    };
+                    assert_eq!((keys.cek, keys.master_secret), (full_keys([3u8; 32]).cek, full_keys([3u8; 32]).master_secret));
+                    assert_eq!(handed.len(), 1, "a full device was not handed its drives");
+                    assert!(kept.is_some() && package.is_some());
+                    let refused = offered(posture, None).map(|_| ()).unwrap_err().to_string();
+                    assert!(refused.contains("data keys"), "a full device was handed a share and no data keys: {refused}");
+                }
+                Posture::BlindStorage => {
+                    assert!(matches!(&payload, PairingPayload::BlindRelay { recovery_bundle: Some(_), .. }), "{posture:?}");
+                    assert!(kept.is_none() && package.is_none(), "{posture:?}");
+                }
+                Posture::Gateway => {
+                    assert!(matches!(&payload, PairingPayload::Gateway(h) if *h == handout), "{posture:?}");
+                    assert!(kept.is_none() && package.is_none(), "{posture:?}");
+                }
+            }
         }
     }
 

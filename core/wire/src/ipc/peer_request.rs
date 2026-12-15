@@ -3,7 +3,7 @@
 //! standing, and the type `kuserd`'s peer acceptor decodes.
 //!
 //! The peer acceptor is reached by any key the handshake admits: the person's
-//! own devices, a vault, a cosigner, a gateway, a guest holding a session, a
+//! own devices, a vault, a gateway, a guest holding a session, a
 //! device presenting a recovery claim. It decoded the local door's whole
 //! [`UserRequest`] until this type existed, every door verb in it —
 //! `RecordInsert`, `RecordQuery` and some two hundred more — and then refused

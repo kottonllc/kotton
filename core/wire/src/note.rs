@@ -14,6 +14,13 @@
 //! registers, so every surface says it the same way and none names a verb it
 //! does not have.
 //!
+//! One note is about what a row's posture says rather than its key: a row
+//! paired as a kind of device this build does not have ([`NoteKind::KindNotKnown`]).
+//! Such a row is answered no peer verb, and the note says so and how it is removed.
+//! The key such a row is for is told it is refused in a sentence of its own,
+//! [`kind_not_known_to_its_key`], which names no row: the note, with the name
+//! this device keeps for the row, is given only in the listing.
+//!
 //! Where a note may travel has two bounds (kottonllc/kotton#597, 22A):
 //!
 //! - **In an answer a remote asker may be given, a note is made from a row of
@@ -50,7 +57,7 @@ pub struct RowNote {
     pub is: NoteKind,
 }
 
-/// What a [`RowNote`] says of its row. Two kinds and no third: a third is a
+/// What a [`RowNote`] says of its row. Three kinds and no fourth: a fourth is a
 /// change to the local messages, with its own review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +76,10 @@ pub enum NoteKind {
         /// The DID as stored beside the bytes.
         stored: String,
     },
+    /// The row's posture is text this build does not know as a kind of device:
+    /// a peer asking under its key is answered nothing, and the surface's
+    /// removal verb removes it by `name`.
+    KindNotKnown,
 }
 
 impl RowNote {
@@ -296,6 +307,13 @@ pub fn sentence(note: &RowNote, verb: &str) -> String {
         NoteKind::NamesNoKey => format!(
             "{name} names no Ed25519 key, so nothing is reached or checked under it; `{verb}` is the verb that removes it, by this name, as recorded"
         ),
+        NoteKind::KindNotKnown if one_plain_word(&note.name) => format!(
+            "{name} was paired as a kind of device this build does not have, so it is answered nothing; `{verb} {}` removes it",
+            shown(&note.name)
+        ),
+        NoteKind::KindNotKnown => format!(
+            "{name} was paired as a kind of device this build does not have, so it is answered nothing; `{verb}` is the verb that removes it, by this name, as recorded"
+        ),
         NoteKind::StandsByBytes { did_key, stored } => {
             let takes = if *stored == note.name {
                 "that recorded name".to_string()
@@ -314,6 +332,20 @@ pub fn sentence(note: &RowNote, verb: &str) -> String {
             )
         }
     }
+}
+
+/// What a peer asking under a key is told when a row of the person's for that
+/// key is of a kind of device this build does not have
+/// ([`NoteKind::KindNotKnown`]): that it is answered nothing, and the verb
+/// that removes it, run on the device that paired it. It names no row: the
+/// asker holds no row here, so it is not told the label or the DID this device
+/// keeps for it (the first bound on where a note travels, above). The listing's
+/// note ([`sentence`]) names the row.
+pub fn kind_not_known_to_its_key(verb: &str) -> String {
+    format!(
+        "this key was paired as a kind of device this build does not have, so it is answered nothing; \
+         `{verb}` on the device that paired it removes it"
+    )
 }
 
 /// A listing's rows as a client hands them to its caller, with the notes the

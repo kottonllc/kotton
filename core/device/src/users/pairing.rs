@@ -134,7 +134,6 @@ use crate::users::DeviceUsers as _;
 use crate::DeviceRuntime;
 use crate::runtime::people::CeremonyEnd;
 use kotton_schemas::membership::Posture;
-use kotton_common::crypto::kdf_labels;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::io;
@@ -181,9 +180,7 @@ fn not_joined(why: &str) -> UserResponse {
 /// told that saving there failed, and where the copy could not be put back,
 /// that; which file and which step are said to this device's person and its log
 /// alone ([`outcome_of_the_join`]). The warm key and its delegation are not kept.
-/// A join handed a share and no data keys (a co-signer) keeps them, and a device
-/// key it made, as before, with no passphrase, and its answer says so
-/// ([`KEPT_OPEN`]); one handed nothing where a copy of the person's keys already
+/// A join handed none of the person's keys to keep where a copy of theirs already
 /// stands keeps what stood ([`NOTHING_HANDED`]).
 ///
 /// The single joiner-completion path for the pairing ceremony. What it answers
@@ -301,13 +298,11 @@ pub async fn finalize_joined_node(
             };
             Some((None, under, passphrase, policy))
         }
-        (Handed::Kept, _, _) | (Handed::Nothing, _, _) => None,
+        (Handed::Nothing, _, _) => None,
     };
-    let kept_open = if sealed.is_none() { take_kept_open(&mut joined, device_key) } else { None };
     // What a person's join that sealed nothing says of the passphrase it was given.
-    let nothing_sealed = match (&sealed, &kept_open, passphrase) {
-        (None, Some(_), Some(_)) => Some(KEPT_OPEN),
-        (None, None, Some(_)) => Some(NOTHING_HANDED),
+    let nothing_sealed = match (&sealed, passphrase) {
+        (None, Some(_)) => Some(NOTHING_HANDED),
         _ => None,
     };
     // Provision BEFORE writing anything else: this creates the user directory,
@@ -343,20 +338,7 @@ pub async fn finalize_joined_node(
         .map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
     }
 
-    // A join handed no data keys (a co-signer) keeps its share and the group's package as
-    // before, with no passphrase; its answer says so. The warm key and its delegation are
-    // not kept.
-    if let Some((share, package)) = kept_open.as_ref() {
-        let secrets = runtime.secrets();
-        secrets
-            .set_secret(&kdf_labels::frost_share(user_id), share)
-            .map_err(|e| io::Error::other(format!("persist frost share: {e}")))?;
-        secrets
-            .set_secret(&kdf_labels::frost_pubkey_package(user_id), package)
-            .map_err(|e| io::Error::other(format!("persist group public-key package: {e}")))?;
-    }
-
-    // A node that was handed no data keys — a vault, a co-signer, a blind payload — cannot
+    // A node that was handed no data keys — a vault, a blind payload — cannot
     // write the membership set, which is sealed under them; the allowlist row below is
     // the whole of what it keeps about the issuer, and that is by design.
     let keyless = sealed.as_ref().is_none_or(|(keys, ..)| keys.is_none());
@@ -572,12 +554,6 @@ impl From<UserResponse> for JoinOutcome {
     }
 }
 
-/// What a join that was handed a threshold share and no data keys answers: the
-/// passphrase was not used, and the share is kept here with none.
-pub const KEPT_OPEN: &str = "this device was handed a threshold share and none of your data keys, so the \
-     passphrase given was not used: the share is kept on this device with no passphrase, and so is the key \
-     this join made for this device, where it made one";
-
 /// What a person's join that was handed none of their keys answers, where a copy of theirs
 /// already stands here: the passphrase was not used, and what stood is kept as it was.
 pub const NOTHING_HANDED: &str = "this device was handed none of your keys, so the passphrase given was not used";
@@ -596,10 +572,9 @@ fn let_go_of_the_join(runtime: &DeviceRuntime, user_id: &str) {
 enum Handed {
     /// The data keys, the share and the group's package: sealed under the passphrase.
     Sealed(kotton_identity::provisioning::HandedKeys),
-    /// A share and package with no data keys: kept as before ([`take_kept_open`]).
-    Kept,
     /// None of the person's keys to keep: a blind payload, or one that hands the data keys
-    /// without the share and package, or a share without its package, which are not kept.
+    /// without the share and package, or the share and package without the data keys, or a
+    /// share without its package, none of which is kept.
     Nothing,
 }
 
@@ -610,7 +585,6 @@ fn take_what_was_handed(joined: &mut kotton_peer::pairing::JoinedNode) -> Handed
     use zeroize::Zeroize as _;
     match (joined.data_keys.is_some(), joined.frost_share.is_some(), joined.pubkey_package.is_some()) {
         (true, true, true) => {}
-        (false, true, true) => return Handed::Kept,
         _ => return Handed::Nothing,
     }
     let (Some(mut keys), Some(share), Some(package)) =
@@ -629,22 +603,6 @@ fn take_what_was_handed(joined: &mut kotton_peer::pairing::JoinedNode) -> Handed
     keys.cek.zeroize();
     joined.warm_key_delegation = None;
     Handed::Sealed(handed)
-}
-
-/// The share and package a join handed with no data keys, taken out of the payload, for a
-/// person's join: kept as before, with no passphrase. `None` where it handed none, and for the
-/// node's own join.
-fn take_kept_open(
-    joined: &mut kotton_peer::pairing::JoinedNode,
-    device_key: Option<kotton_identity::provisioning::JoinedUnder<'_>>,
-) -> Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)> {
-    device_key?;
-    if joined.data_keys.is_some() {
-        return None;
-    }
-    let (share, package) = (joined.frost_share.take()?, joined.pubkey_package.take()?);
-    joined.warm_key_delegation = None;
-    Some((zeroize::Zeroizing::new(share.0), zeroize::Zeroizing::new(package)))
 }
 
 /// The passphrase a person's join keeps their keys under on this device, judged before
@@ -1494,9 +1452,9 @@ fn not_the_invited_relay(refused: &kotton_peer::pairing::NotTheInvitedRelay) -> 
 
 /// Admit a vault by its invite, or a node **listening** for this one by its
 /// code, under `posture`. Only `BlindStorage` is
-/// admitted this way today — a vault. A Full or co-signing device joins the
-/// other way round, dialling this node, because what those receive is not
-/// something to send to whoever printed a code.
+/// admitted this way today — a vault. A Full device joins the other way round,
+/// dialling this node, because what it receives is not something to send to
+/// whoever printed a code.
 ///
 /// **An invite is held to the two keys its code names**: the meeting relay must prove its key before it is dialled
 /// ([`kotton_peer::pairing::NotTheInvitedRelay`]), and the vault must prove its
@@ -1780,20 +1738,19 @@ fn recorded_nothing_of(what: &str, why: &str) -> String {
 
 /// The one posture an admit by code takes, refused before anything else runs.
 /// It is also why [`refused_as`] says a vault's verb only to a vault: the admit
-/// is its one caller, and a Full or Cosigner admit never reaches the ceremony,
+/// is its one caller, and a Full admit never reaches the ceremony,
 /// so it never reaches the check after it. That check holds no posture test of its
 /// own, since this one is what makes it unnecessary.
 ///
 /// A refusal says why and names the command that adds such a device instead —
-/// carrying the posture asked for, so a person who typed `--cosigner` is not
-/// sent to a bare `device add`, which hands over more, and a gateway is not
-/// sent to `device join`, since it prints the code and this node admits it.
+/// carrying the posture asked for, so a gateway is not sent to `device join`,
+/// since it prints the code and this node admits it.
 /// One match decides both, so the posture it admits never reaches a sentence
 /// and every posture it refuses has one; a new posture fails to compile here.
 fn admits_by_code(posture: Posture) -> io::Result<()> {
     let instead = match posture {
         Posture::BlindStorage => return Ok(()),
-        Posture::Full | Posture::Cosigner => format!(
+        Posture::Full => format!(
             "A device that would hold keys joins the other way round: run `{}` here and \
              `device join <code>` on it",
             adds_instead(posture)
@@ -2263,7 +2220,7 @@ fn names_no_key(did: &kotton_wire::did::Did, no_key: &kotton_crypto::NoKey) -> S
 /// `blind-storage`. `Ok(Err)` says which drive and why.
 ///
 /// - **The vault's key, paired here as something else** — one of the person's
-///   devices, a cosigner — is not made a vault on the issuer's word: the row
+///   devices, a gateway — is not made a vault on the issuer's word: the row
 ///   keeps its posture, and the join is refused. `drives::record` refuses the
 ///   same row; checking here refuses before anything is written.
 /// - **The drive's DID, paired here beside another key**, is not rewritten to
@@ -3190,39 +3147,54 @@ mod handed_drive_tests {
         assert_eq!(read.key.signing_key().to_bytes(), held.signing_key().to_bytes(), "the key held is the one sealed");
     }
 
-    /// **A join handed no data keys keeps its share as before, and says the passphrase was
-    /// not used**: no copy is written and no passphrase recorded.
+    /// **A join handed a share and no data keys keeps none of it, and is answered as a join
+    /// handed none of the person's keys**: there is no kind of device that keeps a share
+    /// without the data keys, so neither the share, the group's package, the warm key nor
+    /// its delegation is written to the platform's store, and the answer, what is written
+    /// and the copy are those of the same join with the share and package taken out.
     #[tokio::test]
-    async fn a_join_handed_no_data_keys_says_the_passphrase_was_not_used() {
-        let temp = tempfile::tempdir().unwrap();
-        let (_db_dir, db) = machine_db().await;
-        let store = Arc::new(Recording::default());
-        let runtime = over(temp.path(), &store).await;
-        let made = kotton_identity::provisioning::make_device_key();
-        let mut joined = a_join_carrying_keys(&a_node("issuer", 1));
-        joined.data_keys = None;
-        let answer = super::finalize_joined_node(
-            &runtime,
-            &NobodyResident,
-            &db,
-            &Default::default(),
-            "alice",
-            Some(kotton_identity::provisioning::JoinedUnder::Made(&made)),
-            Some(&a_passphrase()),
-            joined,
-        )
-        .await
-        .unwrap();
-        let UserResponse::PairingComplete { nothing_sealed: Some(words), .. } = answer else {
-            panic!("the join did not say the passphrase was not used: {answer:?}");
-        };
-        assert_eq!(words, super::KEPT_OPEN);
-        assert!(store.inner.get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice")).unwrap().is_some());
-        let written = store.written.lock().unwrap().clone();
-        for label in [kotton_common::crypto::kdf_labels::warm_signing_key("alice"), kotton_common::crypto::kdf_labels::warm_key_delegation("alice")] {
+    async fn a_join_handed_a_share_and_no_data_keys_keeps_none_of_it() {
+        async fn join(joined: kotton_peer::pairing::JoinedNode) -> (Option<String>, Vec<String>, bool) {
+            let temp = tempfile::tempdir().unwrap();
+            let (_db_dir, db) = machine_db().await;
+            let store = Arc::new(Recording::default());
+            let runtime = over(temp.path(), &store).await;
+            let made = kotton_identity::provisioning::make_device_key();
+            let answer = super::finalize_joined_node(
+                &runtime,
+                &NobodyResident,
+                &db,
+                &Default::default(),
+                "alice",
+                Some(kotton_identity::provisioning::JoinedUnder::Made(&made)),
+                Some(&a_passphrase()),
+                joined,
+            )
+            .await
+            .unwrap();
+            let UserResponse::PairingComplete { nothing_sealed, .. } = answer else {
+                panic!("the join was not complete: {answer:?}");
+            };
+            let written = store.written.lock().unwrap().clone();
+            (nothing_sealed, written, temp.path().join("users").join("alice").join("vault.json").exists())
+        }
+        let mut share_only = a_join_carrying_keys(&a_node("issuer", 1));
+        share_only.data_keys = None;
+        let mut nothing = a_join_carrying_keys(&a_node("issuer", 1));
+        nothing.data_keys = None;
+        nothing.frost_share = None;
+        nothing.pubkey_package = None;
+        nothing.warm_key_delegation = None;
+        let (said, written, copy) = join(share_only).await;
+        for label in [
+            kotton_common::crypto::kdf_labels::frost_share("alice"),
+            kotton_common::crypto::kdf_labels::frost_pubkey_package("alice"),
+            kotton_common::crypto::kdf_labels::warm_signing_key("alice"),
+            kotton_common::crypto::kdf_labels::warm_key_delegation("alice"),
+        ] {
             assert!(!written.contains(&label), "{label} was written");
         }
-        assert!(!temp.path().join("users").join("alice").join("vault.json").exists());
+        assert_eq!((said, written, copy), join(nothing).await, "not answered as a join handed none of the keys");
     }
 
     /// Join alice on `runtime` under `under` and `passphrase`, with what `joined` hands.
@@ -3971,12 +3943,10 @@ mod admit_tests {
     #[test]
     fn two_posture_flags_are_no_posture_to_the_hint_reader() {
         use kotton_schemas::membership::{DEVICE_AS_WORD, DEVICE_BROWSER_WORD};
-        assert_eq!(device_add_parses("device add --blind --cosigner"), None);
-        assert_eq!(device_add_parses("device add --cosigner --blind"), None);
         assert_eq!(device_add_parses("device add --blind --blind"), None);
         assert_eq!(device_add_parses(&format!("device add {DEVICE_BROWSER_WORD}")), None);
         assert_eq!(device_add_parses(&format!("device add {DEVICE_AS_WORD} phone")), None);
-        assert_eq!(device_add_parses("device add --cosigner"), Some(Posture::Cosigner));
+        assert_eq!(device_add_parses("device add --blind"), Some(Posture::BlindStorage));
     }
 
     /// Every posture has, through `adds_instead` (what the vault's refusal and the invite's
@@ -4047,7 +4017,8 @@ mod admit_tests {
             .unwrap(),
         );
         let pool = Arc::new(sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap());
-        for posture in [Posture::Full, Posture::Cosigner] {
+        {
+            let posture = Posture::Full;
             let refused = super::handle_device_admit(
                 runtime.clone(),
                 Arc::new(NobodyResident),
@@ -4066,10 +4037,7 @@ mod admit_tests {
             let said = e.to_string();
             assert!(said.contains("keeps what it cannot read"), "{posture:?}: {said}");
             assert!(said.contains("`device join <code>` on it"), "{posture:?}: {said}");
-            // The fix it names carries the posture asked for: a bare `device add`
-            // is Full, and would hand a co-signer more than was asked.
-            let add = if posture == Posture::Cosigner { "`device add --cosigner`" } else { "`device add`" };
-            assert!(said.contains(add), "{posture:?}: {said}");
+            assert!(said.contains("`device add`"), "{posture:?}: {said}");
         }
     }
 

@@ -2294,12 +2294,22 @@ async fn peer_ask(
     request: &PeerRequest,
 ) -> Result<PeerAsk, String> {
     let user_id = named(request)?;
+    // One read of the person's rows for this key answers both questions. A row
+    // of theirs paired as a kind of device this build does not have is answered
+    // nothing, before anything else of theirs is read; the key is told so in a
+    // sentence that names no row, and `device list` names the row.
     let gateway = match pk {
-        Some(pk) => kotton_peer::daemon::db::paired_posture_for_user(db, pk, user_id.as_str())
-            .await
-            .map_err(|e| format!("authorization check failed: {e}"))?
-            .flatten()
-            .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str()),
+        Some(pk) => {
+            let postures = kotton_peer::daemon::db::paired_postures_for_user(db, pk, user_id.as_str())
+                .await
+                .map_err(|e| format!("authorization check failed: {e}"))?;
+            if kotton_peer::daemon::db::kind_not_known_among(postures.iter().map(Option::as_deref)) {
+                return Err(kotton_wire::note::kind_not_known_to_its_key(PEER_REFUSAL_REVOKE));
+            }
+            kotton_peer::daemon::db::narrowest(postures.iter().map(Option::as_deref))
+                .flatten()
+                .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str())
+        }
         None => false,
     };
     if gateway {
@@ -2313,6 +2323,11 @@ async fn peer_ask(
     }
     Ok(PeerAsk::Person(user_id))
 }
+
+/// The verb a peer's refusal names for removing the row it was refused under,
+/// run on the device that paired it: the one `device list` names in that row's
+/// note.
+const PEER_REFUSAL_REVOKE: &str = "device revoke";
 
 /// The person a peer's request names, parsed once: everything below — a row, a chain, a
 /// database, a keychain label, a path — is reached with a `UserId`, never the wire's string.
@@ -2748,7 +2763,7 @@ async fn handle_peer_request(
         // row sets the rule.
         //
         // Only to a device that holds the person's keys (`Posture::Full`, or a
-        // row from before postures, which is one): a cosigner or blind storage
+        // row from before postures, which is one): a gateway or blind storage
         // is paired to this person and may be a host's machine, so it is told
         // where this node reserves and handed no key of the person's.
         PeerRequest::NodeRelay { .. } => {

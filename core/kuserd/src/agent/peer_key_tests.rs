@@ -182,18 +182,20 @@ async fn the_asking_persons_own_row_decides_whether_a_key_is_their_device() {
 /// of them** (kottonllc/kotton#597: the narrowest of a key's rows answers what
 /// it may ask). For every pair of what a row can say, under both arrangements
 /// of DID and of time: the key is the person's own device at `NodeRelay` only
-/// where both rows say `full` or nothing, and is the person's gateway, held to
-/// the gateway's verb, where either says `gateway`.
+/// where both rows say `full` or nothing; is answered nothing where either says
+/// a kind of device this build does not have; and is otherwise the person's
+/// gateway, held to the gateway's verb, where either says `gateway`.
 #[tokio::test]
 async fn of_two_rows_under_one_key_the_peer_path_reads_the_narrowest() {
     let dir = tempfile::tempdir().unwrap();
     let db = machine_db(dir.path()).await;
-    let says = [Some("gateway"), Some("blind-storage"), Some("cosigner"), Some("posture-of-a-later-build"), Some("full"), None];
+    let says = [Some("gateway"), Some("blind-storage"), Some("posture-of-a-later-build"), Some("full"), None];
     let mut seed = 100u8;
     for a in says {
         for b in says {
             let own = [a, b].iter().all(|p| matches!(p, None | Some("full")));
             let gateway = [a, b].contains(&Some("gateway"));
+            let not_known = [a, b].contains(&Some("posture-of-a-later-build"));
             for (a_derived, a_first) in [(true, true), (true, false), (false, true), (false, false)] {
                 seed = seed.wrapping_add(1);
                 let (key, derived) = key_and_did(seed);
@@ -207,7 +209,12 @@ async fn of_two_rows_under_one_key_the_peer_path_reads_the_narrowest() {
                 assert_eq!(asks_as_own_device(&db, &key, "alice").await, own, "{case}: NodeRelay's own-device check");
                 let other = peer_ask(&db, Some(&key), &other_for("alice")).await;
                 let frame = peer_ask(&db, Some(&key), &frame_for(Some("alice"))).await;
-                if gateway {
+                if not_known {
+                    for said in [other, frame] {
+                        let said = said.expect_err(&format!("{case}: answered under a row of a kind this build does not have"));
+                        assert!(said.contains("a kind of device this build does not have"), "{case}: {said}");
+                    }
+                } else if gateway {
                     assert_eq!(other, Ok(PeerAsk::Gateway(uid("alice"))), "{case}: not held to the gateway's verb");
                     assert_eq!(frame, Ok(PeerAsk::Gateway(uid("alice"))), "{case}: the gateway's frame was refused");
                 } else {
@@ -230,7 +237,7 @@ async fn the_dialling_end_and_the_listening_end_read_one_answer_for_a_key() {
     let dir = tempfile::tempdir().unwrap();
     let db = machine_db(dir.path()).await;
     let asked = MachineRows(Arc::clone(&db));
-    let says = [Some("gateway"), Some("blind-storage"), Some("cosigner"), Some("posture-of-a-later-build"), Some("full"), None];
+    let says = [Some("gateway"), Some("blind-storage"), Some("posture-of-a-later-build"), Some("full"), None];
     let both = |own: bool| if own { RowsSay::Offer } else { RowsSay::NoOffer };
 
     // No row.
@@ -286,4 +293,79 @@ async fn rows_that_cannot_be_read_are_unreadable_to_the_dialler() {
     db.close().await;
     assert_eq!(asked.to_person(&key, "alice").await, RowsSay::Unreadable, "a failed read was answered");
     assert!(!asks_as_own_device(&db, &key, "alice").await);
+}
+
+/// **A row of the person's paired as a kind of device this build does not have
+/// is answered nothing, and the listing names it** (decision c of the removal of
+/// the co-signer kind). A key alice pairs under such text — the retired
+/// `cosigner`, or a later build's word — is refused every peer verb for alice at
+/// [`peer_ask`], before anything else of hers is read, with one sentence naming
+/// `device revoke` and neither the row's label nor its DID: the asker holds no
+/// row here. The node listing's note for that row names it, with `device revoke
+/// <label>`. Bob's own row for the same
+/// key, which says `full`, is his device as before; and a key alice pairs as a
+/// gateway, a blind storage, a full device, or with no posture is answered
+/// exactly as before.
+#[tokio::test]
+async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
+    use kotton_wire::note::{kind_not_known_to_its_key, sentence, NoteKind, RowNote};
+    let dir = tempfile::tempdir().unwrap();
+    let db = machine_db(dir.path()).await;
+    let verbs = || {
+        vec![
+            other_for("alice"),
+            frame_for(Some("alice")),
+            PeerRequest::NodeRelay { user_id: "alice".into() },
+            PeerRequest::ListFiles { user_id: "alice".into(), prefix: "/".into() },
+        ]
+    };
+    for (seed, text) in [(201u8, "cosigner"), (202, "posture-of-a-later-build")] {
+        let (key, did) = key_and_did(seed);
+        network_db::insert_paired_node(&db, "phone", "alice", &vk(&key), "[]", 0, Some(text)).await.unwrap();
+        network_db::insert_paired_node(&db, "desk", "bob", &vk(&key), "[]", 0, Some("full")).await.unwrap();
+        let told = kind_not_known_to_its_key("device revoke");
+        for request in verbs() {
+            let said = peer_ask(&db, Some(&key), &request).await.expect_err(&format!("{text}: {request:?} was answered"));
+            for kept in ["phone", "desk", did.as_str()] {
+                assert!(!said.contains(kept), "{text}: the refusal names {kept:?}, which this device keeps: {said}");
+            }
+            assert!(said.contains("`device revoke`"), "{text}: the refusal names no verb: {said}");
+            assert_eq!(said, told, "{text}: {request:?}");
+        }
+        let listed = network_db::notes_of(&network_db::list_paired_nodes(&db, "alice").await.unwrap());
+        let listed: Vec<String> = listed.iter().map(|n| sentence(n, "device revoke")).collect();
+        let named = sentence(&RowNote { name: "phone".into(), is: NoteKind::KindNotKnown }, "device revoke");
+        assert!(named.contains("`device revoke phone`"), "{named}");
+        assert_eq!(listed, vec![named], "{text}: device list's note does not name the row");
+        assert_eq!(
+            peer_ask(&db, Some(&key), &other_for("bob")).await,
+            Ok(PeerAsk::Person(uid("bob"))),
+            "{text}: alice's row was read for bob"
+        );
+        sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
+    }
+
+    // A known posture, and no posture, are answered as before.
+    for (seed, posture) in [(211u8, Some("gateway")), (212, Some("blind-storage")), (213, Some("full")), (214, None)] {
+        let (key, _) = key_and_did(seed);
+        network_db::insert_paired_node(&db, "phone", "alice", &vk(&key), "[]", 0, posture).await.unwrap();
+        let gateway = posture == Some("gateway");
+        for request in verbs() {
+            let frame = matches!(request, PeerRequest::BrowserFrame { .. });
+            let said = peer_ask(&db, Some(&key), &request).await;
+            match (gateway, frame) {
+                (true, _) => assert_eq!(said, Ok(PeerAsk::Gateway(uid("alice"))), "{posture:?}: {request:?}"),
+                (false, false) => assert_eq!(said, Ok(PeerAsk::Person(uid("alice"))), "{posture:?}: {request:?}"),
+                (false, true) => assert!(
+                    said.as_ref().is_err_and(|e| e.contains("does not pair this key as one")),
+                    "{posture:?}: {said:?}"
+                ),
+            }
+        }
+        assert!(
+            network_db::notes_of(&network_db::list_paired_nodes(&db, "alice").await.unwrap()).is_empty(),
+            "{posture:?}: a known posture was noted"
+        );
+        sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
+    }
 }

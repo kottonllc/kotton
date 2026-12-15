@@ -86,10 +86,9 @@ pub fn listed_before(a: &PairedNode, b: &PairedNode) -> std::cmp::Ordering {
 /// takes one row for a key goes through it: the writer and the re-address
 /// ([`insert_paired_node`], [`add_paired_node_if_absent`],
 /// [`readdress_paired_node_for_key`]), [`paired_node_for_key`] and so the drive
-/// record's node ([`super::drives`]), a recovery's row for its line
-/// (`kotton_device::users::recover`), and co-signer selection
-/// (`super::nodes`). So the row a write reaches, the row a drive is reached
-/// through and the row dialled are one row. Where two rows hold a key, which
+/// record's node ([`super::drives`]), and a recovery's row for its line
+/// (`kotton_device::users::recover`). So the row a write reaches and the row a
+/// drive is reached through are one row. Where two rows hold a key, which
 /// only an earlier build can have stored, the other is left as it is (5B), and
 /// the first is chosen whether or not it has an address.
 pub fn reached_through<'a>(rows: impl IntoIterator<Item = &'a PairedNode>, key: &[u8; 32]) -> Option<&'a PairedNode> {
@@ -674,12 +673,15 @@ pub fn name_of(rows: &[PairedNode], row: &PairedNode) -> String {
 /// or `None` for a row whose DID is its key's `did:key`
 /// ([`kotton_wire::note`]): a row whose bytes the Ed25519 rule refuses names no
 /// key; a row whose bytes pass under a `did:key` that is not theirs stands by
-/// them (5B). A DID of another method beside a key is not read here. Made
-/// from the row and nothing else.
+/// them (5B). A DID of another method beside a key is not read here. A row
+/// whose bytes are a key and whose posture is text this build does not know is
+/// answered nothing (`kuserd`'s `peer_ask`, by [`kind_not_known_among`]), and
+/// its note says that before anything of its key. Made from the row and nothing else.
 pub fn note_of(rows: &[PairedNode], row: &PairedNode) -> Option<kotton_wire::note::RowNote> {
     use kotton_wire::note::{NoteKind, RowNote};
     match kotton_crypto::DidKeyMethod::from_public_key_bytes(&row.public_key) {
         Err(_) => Some(RowNote::names_no_key(name_of(rows, row))),
+        Ok(_) if kind_not_known(row) => Some(RowNote { name: name_of(rows, row), is: NoteKind::KindNotKnown }),
         Ok(did_key) if row.device_did.method() == "key" && did_key.to_string() != row.device_did.to_string() => {
             Some(RowNote {
                 name: name_of(rows, row),
@@ -688,6 +690,23 @@ pub fn note_of(rows: &[PairedNode], row: &PairedNode) -> Option<kotton_wire::not
         }
         Ok(_) => None,
     }
+}
+
+/// Whether `row`'s posture is text this build does not know as a kind of
+/// device. A row naming no posture is not: it is the person's own full device.
+fn kind_not_known(row: &PairedNode) -> bool {
+    row.posture.as_deref().is_some_and(|text| Posture::parse(text).is_none())
+}
+
+/// Whether any of the postures a person's rows for one key say is text this
+/// build does not know as a kind of device. A key with such a row is answered no
+/// peer verb for this person, whatever another row of theirs for it says: the
+/// peer path asks this of [`paired_postures_for_user`] before anything else of
+/// the person's (`kuserd`'s `peer_ask`), and the key is told so in a sentence
+/// that names no row ([`kotton_wire::note::kind_not_known_to_its_key`]); `device
+/// list` prints the row's note ([`note_of`]).
+pub fn kind_not_known_among<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    postures.into_iter().any(|p| p.is_some_and(|text| Posture::parse(text).is_none()))
 }
 
 /// [`note_of`] for every row of `rows`, in their order.
@@ -870,26 +889,40 @@ pub async fn paired_posture_for_user(
     public_key: &[u8; 32],
     user_id: &str,
 ) -> io::Result<Option<Option<String>>> {
-    let postures: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT posture FROM paired_nodes WHERE public_key = ? AND user_id = ?")
-            .bind(public_key.as_slice())
-            .bind(user_id)
-            .fetch_all(db.as_ref())
-            .await
-            .map_err(db_err)?;
+    let postures = paired_postures_for_user(db, public_key, user_id).await?;
     Ok(narrowest(postures.iter().map(Option::as_deref)).map(|p| p.map(str::to_string)))
+}
+
+/// What each of `user_id`'s rows for `public_key` says of its posture, in no
+/// order: one read that [`narrowest`] and [`kind_not_known_among`] both answer
+/// from.
+pub async fn paired_postures_for_user(
+    db: &Arc<SqlitePool>,
+    public_key: &[u8; 32],
+    user_id: &str,
+) -> io::Result<Vec<Option<String>>> {
+    sqlx::query_scalar("SELECT posture FROM paired_nodes WHERE public_key = ? AND user_id = ?")
+        .bind(public_key.as_slice())
+        .bind(user_id)
+        .fetch_all(db.as_ref())
+        .await
+        .map_err(db_err)
 }
 
 /// The narrowest of the postures a person's rows for one key say, `None` for
 /// no rows; `Some(None)` where the narrowest is a row naming none. Narrowest
-/// first: `gateway`; `blind-storage`; `cosigner`; text this build does not
-/// recognise, the least by its bytes; `full`; no posture.
+/// first: `gateway`; `blind-storage`; text this build does not recognise, the
+/// least by its bytes; `full`; no posture.
 ///
 /// `gateway` is first because a gateway holds nothing and is postured so
 /// pairing gives it no reach (`Posture::Gateway`). The postures after it up to
 /// `full` are those its readers take as not `full`, and so are given no key at
 /// `NodeRelay`; text this build does not recognise is among them, as every
-/// reader already reads it (`kotton_peer::relay_keys::offers_from`).
+/// reader already reads it (`kotton_peer::relay_keys::offers_from`). The peer
+/// door asks before this order is read whether any of the rows is of a kind this
+/// build does not know ([`kind_not_known_among`]), and refuses the key if one is,
+/// a gateway's row beside it included; so this order decides only among rows of
+/// kinds this build has.
 pub fn narrowest<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> Option<Option<&'a str>> {
     /// Where `posture` stands, narrowest first; ties only between texts this
     /// build does not recognise, which the text itself orders.
@@ -897,10 +930,9 @@ pub fn narrowest<'a>(postures: impl IntoIterator<Item = Option<&'a str>>) -> Opt
         match posture.map(|text| (Posture::parse(text), text)) {
             Some((Some(Posture::Gateway), _)) => (0, ""),
             Some((Some(Posture::BlindStorage), _)) => (1, ""),
-            Some((Some(Posture::Cosigner), _)) => (2, ""),
-            Some((None, text)) => (3, text),
-            Some((Some(Posture::Full), _)) => (4, ""),
-            None => (5, ""),
+            Some((None, text)) => (2, text),
+            Some((Some(Posture::Full), _)) => (3, ""),
+            None => (4, ""),
         }
     }
     postures.into_iter().min_by(|a, b| place(*a).cmp(&place(*b)))

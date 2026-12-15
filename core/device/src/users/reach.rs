@@ -78,7 +78,7 @@ pub async fn current_note<S: Membership + ?Sized>(
 pub struct OtherDevices {
     /// Whether the person has one: an own device that holds their keys — *full*,
     /// or a member recorded before postures were — other than this device. A
-    /// vault, a cosigner and a gateway sign no note and put no relay on one.
+    /// vault and a gateway sign no note and put no relay on one.
     pub any: bool,
     /// The relays those devices last told this device they reserve at
     /// (`RelayKeyring::told_relay`, learned from `NodeRelay` on every connect),

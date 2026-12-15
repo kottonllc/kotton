@@ -203,7 +203,7 @@ fn valued_words() -> impl Iterator<Item = (DeviceAddWord, DeviceAddValue)> {
 }
 
 /// The posture flags of `device add` as one bracket's contents, sorted and joined with `|`
-/// (`--blind|--cosigner`): every [`DeviceAddWord::Flag`] [`device_add_word`] yields, for
+/// (`--blind`, the one there is): every [`DeviceAddWord::Flag`] [`device_add_word`] yields, for
 /// [`device_grammar`].
 fn device_add_posture_bracket() -> String {
     let mut flags: Vec<&str> = Posture::ALL
@@ -1083,15 +1083,14 @@ pub(crate) async fn enrol_vault(
 /// in default (blind here, [`ADD_DEFAULT_POSTURE`] full there) and in set (`--full` is a word
 /// only here), so one table would have to carry both and say which door is asking.
 ///
-/// The table is grammar and a map, not a judgement. `--cosigner` and `--full` are *sent*
-/// for the daemon to refuse (`handle_device_admit`); there is no client-side posture check,
+/// The table is grammar and a map, not a judgement. `--full` is *sent* for the daemon to
+/// refuse (`handle_device_admit`); there is no client-side posture check,
 /// because a second copy of that refusal in the client would be a guard with nothing behind
 /// it that the first does not hold. The daemon remains the only guard on posture; the
 /// client's tables are grammar. `--blind` is the default and is still read so a line
 /// typed from an older guide works.
-pub(crate) const ENROL_POSTURES: [(&str, Posture); 3] = [
+pub(crate) const ENROL_POSTURES: [(&str, Posture); 2] = [
     ("--blind", Posture::BlindStorage),
-    ("--cosigner", Posture::Cosigner),
     ("--full", Posture::Full),
 ];
 
@@ -1377,15 +1376,15 @@ mod tests {
         let words = ["attic", did];
         let verbs = names_beginning_with_a_verb();
         for name in NOT_ONE_WORD.iter().copied().chain(words).chain([base45]).chain(verbs.iter().map(String::as_str)) {
-            let note = RowNote::names_no_key(name);
-            let mut lines: Vec<String> = super::notes_said(std::slice::from_ref(&note))
+            let notes = [RowNote::names_no_key(name), RowNote { name: name.into(), is: NoteKind::KindNotKnown }];
+            let mut lines: Vec<String> = super::notes_said(&notes)
                 .into_iter()
                 .map(|o| match o {
                     crate::out::Out::Note(t) => t,
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            lines.extend(super::not_handed_lines("laptop", std::slice::from_ref(&note)));
+            lines.extend(super::not_handed_lines("laptop", &notes));
             for line in &lines {
                 match command_in(line) {
                     Some(typed) => assert_eq!(read_as_typed(&typed), super::Revoke::Node(Some(name.to_owned())), "{line}"),
@@ -1612,11 +1611,10 @@ mod tests {
         let device = |as_name: Option<&str>, posture| Add::Device { as_name: as_name.map(String::from), posture };
         assert_eq!(parse_add(&args(&[])).unwrap(), device(None, Posture::Full));
         assert_eq!(parse_add(&args(&["--blind"])).unwrap(), device(None, Posture::BlindStorage));
-        assert_eq!(parse_add(&args(&["--cosigner"])).unwrap(), device(None, Posture::Cosigner));
         assert_eq!(parse_add(&args(&["--as", "phone"])).unwrap(), device(Some("phone"), Posture::Full));
         assert_eq!(
-            parse_add(&args(&["--as", "phone", "--cosigner"])).unwrap(),
-            device(Some("phone"), Posture::Cosigner)
+            parse_add(&args(&["--as", "phone", "--blind"])).unwrap(),
+            device(Some("phone"), Posture::BlindStorage)
         );
         assert_eq!(parse_add(&args(&["--browser"])).unwrap(), Add::Browser);
         assert_eq!(
@@ -1630,8 +1628,8 @@ mod tests {
     #[test]
     fn parse_add_refuses_two_posture_flags_a_repeat_and_an_unknown_flag() {
         for line in [
-            &["--blind", "--cosigner"][..],
-            &["--cosigner", "--as", "x", "--blind"],
+            &["--blind", "--full"][..],
+            &["--full", "--as", "x", "--blind"],
             &["--blind", "--blind"],
             &["--as", "a", "--as", "b"],
             &["--full"],
@@ -1689,7 +1687,7 @@ mod tests {
         };
         assert_eq!(
             what,
-            "usage: device add [--as NAME] [--blind|--cosigner] | device add --browser | \
+            "usage: device add [--as NAME] [--blind] | device add --browser | \
              device add --gateway <code> | device join [code] [--as NAME] | device list | \
              device revoke <id> | device revoke --browser <name> | \
              device name [NAME]   (`kotton device reset` starts this device fresh)"
@@ -1742,7 +1740,7 @@ mod tests {
     #[tokio::test]
     async fn a_device_add_line_that_does_not_parse_is_refused_before_a_session() {
         let refused = DeviceCommand
-            .execute_without_session(&args(&["add", "--blind", "--cosigner"]), Some("nobody"))
+            .execute_without_session(&args(&["add", "--blind", "--blind"]), Some("nobody"))
             .await
             .expect("answered without a session")
             .unwrap();
@@ -2222,6 +2220,7 @@ mod tests {
                 for name in &names {
                     let kinds = [
                         RowNote::names_no_key(*name),
+                        RowNote { name: (*name).into(), is: NoteKind::KindNotKnown },
                         RowNote { name: (*name).into(), is: NoteKind::StandsByBytes { did_key: DID.into(), stored: DID.into() } },
                         RowNote { name: (*name).into(), is: NoteKind::StandsByBytes { did_key: DID.into(), stored: (*name).into() } },
                     ];
@@ -2229,7 +2228,10 @@ mod tests {
                         let handed = sentence(&note, verb);
                         let lines = rendered(&handed, width, &[name, DID]);
                         let Some(typed) = command_for(&handed, verb) else {
-                            assert!(!matches!(note.is, NoteKind::NamesNoKey) || !one_plain_word(name), "{handed}");
+                            assert!(
+                                !matches!(note.is, NoteKind::NamesNoKey | NoteKind::KindNotKnown) || !one_plain_word(name),
+                                "{handed}"
+                            );
                             continue;
                         };
                         let at = spans(&handed).len() - 1;
@@ -2263,8 +2265,9 @@ mod tests {
         let plain = names.iter().filter(|n| one_plain_word(n)).count();
         assert_eq!(
             note_commands,
-            2 * (ROLES.len() * names.len() + VERBS.len() * plain),
-            "the not-handed line's command for each role and label, and each plain name's for each verb, at each width"
+            2 * (ROLES.len() * names.len() + 2 * VERBS.len() * plain),
+            "the not-handed line's command for each role and label, and each plain name's for each verb and each of the \
+             two kinds that give one (no key, a kind this build does not have), at each width"
         );
     }
 

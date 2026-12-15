@@ -470,7 +470,7 @@ async fn an_unknown_device_word_at_the_repl_is_the_usage_line_with_exit_two() {
     let mut state = ShellState::new(USER.to_string(), Arc::new(Mutex::new(client)));
 
     let executor = kotton_cli::bridge::repl_executor();
-    for line in [&["admitx"][..], &["frob", "--as", "x"], &[], &["add", "--blind", "--cosigner"], &["add", "--blind", "--blind"]] {
+    for line in [&["admitx"][..], &["frob", "--as", "x"], &[], &["add", "--cosigner"], &["add", "--blind", "--blind"]] {
         let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
         let out = executor
             .registry()
@@ -481,7 +481,7 @@ async fn an_unknown_device_word_at_the_repl_is_the_usage_line_with_exit_two() {
         let [Out::Fail { what, .. }] = out.out.as_slice() else {
             panic!("`device {line:?}`: not one failure: {:?}", out.out)
         };
-        assert!(what.starts_with("usage: device add [--as NAME] [--blind|--cosigner]"), "{line:?}: {what}");
+        assert!(what.starts_with("usage: device add [--as NAME] [--blind] |"), "{line:?}: {what}");
     }
 }
 

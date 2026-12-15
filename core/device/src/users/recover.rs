@@ -78,7 +78,7 @@
 //!   rule before any row is read: a line under bytes the rule refuses changes nothing,
 //!   whatever this device pairs under them. A line whose key this device
 //!   pairs for the person under a posture other than `blind-storage` (one of their own
-//!   devices, a cosigner) is refused here: a drive is a vault, and this recovery
+//!   devices, a gateway) is refused here: a drive is a vault, and this recovery
 //!   relabels no row.
 //! - **The node to dial.** Unless the person pairs a node under the line's key already,
 //!   the vault is added under `vault` (or `vault-` and eight hex of its key, when that

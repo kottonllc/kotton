@@ -391,7 +391,7 @@ mod tests {
             let refused = parse(&words(line)).expect_err(line);
             assert_eq!(refused.exit_code, ExitCode::Code(2), "`drive {line}`");
         }
-        for line in ["enrol CODE --blind", "enrol --cosigner CODE", "enrol CODE --full"] {
+        for line in ["enrol CODE --blind", "enrol --blind CODE", "enrol CODE --full"] {
             assert!(parse(&words(line)).is_ok(), "`drive {line}` did not parse");
         }
     }
@@ -418,15 +418,13 @@ mod tests {
             parse(&words("enrol CODE")).ok(),
             Some(Line::Enrol { invite: "CODE".into(), posture: None })
         );
-        // Posture flags that would hold keys still reach the ceremony: the daemon refuses them.
-        for (flag, posture) in [("--cosigner", Posture::Cosigner), ("--full", Posture::Full)] {
-            for line in [format!("enrol CODE {flag}"), format!("enrol {flag} CODE")] {
-                assert_eq!(
-                    parse(&words(&line)).ok(),
-                    Some(Line::Enrol { invite: "CODE".into(), posture: Some(posture) }),
-                    "{line}"
-                );
-            }
+        // A posture flag that would hold keys still reaches the ceremony: the daemon refuses it.
+        for line in ["enrol CODE --full", "enrol --full CODE"] {
+            assert_eq!(
+                parse(&words(line)).ok(),
+                Some(Line::Enrol { invite: "CODE".into(), posture: Some(Posture::Full) }),
+                "{line}"
+            );
         }
     }
 
@@ -444,7 +442,7 @@ mod tests {
     /// One posture flag at most: two, or the same one twice, is usage, exit 2, before any session.
     #[test]
     fn enrol_with_two_posture_flags_is_usage_exit_two() {
-        for line in ["enrol CODE --blind --cosigner", "enrol --full CODE --blind", "enrol CODE --blind --blind"] {
+        for line in ["enrol CODE --blind --full", "enrol --full CODE --blind", "enrol CODE --blind --blind"] {
             let refused = parse(&words(line)).expect_err(line);
             assert_eq!(refused.exit_code, ExitCode::Code(2), "{line}");
         }

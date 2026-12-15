@@ -73,7 +73,7 @@ pub struct PairConfirm {
 /// ceremony to full cryptographic authentication with no human comparison.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairAttestation {
-    /// The issuer's identity public key (Ed25519). For a `Full`/`Cosigner`
+    /// The issuer's identity public key (Ed25519). For a `Full`
     /// enrollment the joiner additionally checks this equals `resolve_current_key`
     /// of the delivered KEL; for a blind enrollment it *is* the learned root key.
     pub identity_pubkey: [u8; 32],
