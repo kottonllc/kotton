@@ -802,8 +802,17 @@ pub async fn handle_device_add(
              recovery mnemonic on this device first, then retry.",
         ));
     }
+    // A `Full` device is handed the person's log with their data keys, and
+    // every identity has an inception: a log that cannot be read, or none,
+    // fails the ceremony before anything is offered.
     let issuer_kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), &user_id)
-        .unwrap_or_default();
+        .map_err(|e| io::Error::other(format!("read this person's log to hand: {e:#}")))?;
+    if matches!(posture, Posture::Full) && issuer_kel.is_empty() {
+        return Err(io::Error::other(
+            "cannot enroll a Full device: this device holds no log for this person, and a \
+             device handed their data keys is handed their log with them",
+        ));
+    }
     // The phrase-sealed recovery copy rides along to a blind node so a device
     // holding only the phrase can get it back from there. Only the
     // blind posture carries it — see `PairingPayload::BlindRelay`.
@@ -1489,8 +1498,9 @@ pub async fn handle_device_admit(
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
     let identity_key = load_signing_key(&user_id, secrets)?;
     let (op_key, ends) = issuing_key(&runtime, &user_id)?;
+    // A log that cannot be read fails the admit; it is never handed as none.
     let issuer_kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), &user_id)
-        .unwrap_or_default();
+        .map_err(|e| io::Error::other(format!("read this person's log to hand: {e:#}")))?;
     let issuer_recovery_bundle =
         kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), &user_id)
             .unwrap_or_default();
@@ -4463,6 +4473,13 @@ mod refused_before_handing_tests {
         // the key the issuer proves, and the key a join by alice announces.
         kotton_identity::provisioning::store_device_key(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[op; 32]))
             .unwrap();
+        // Every identity has an inception, and a join that hands the data
+        // keys hands it with them.
+        if let Some(seed) = identity {
+            let identity = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::derive_identity_key(&[seed; 32]));
+            let inception = kotton_crypto::kel_verify::build_fresh_inception(&identity);
+            kotton_identity::kel_store::write_whole(base.path(), "alice", &[inception]).unwrap();
+        }
         let db = Arc::new(crate::db::open_machine_db(base.path().join("agent.db")).await.unwrap());
         Side { base, secrets, runtime, db, pending: Default::default() }
     }
@@ -4686,6 +4703,72 @@ mod refused_before_handing_tests {
         )
         .await
         .expect("the add starts")
+    }
+
+    /// **A `device add` that would hand data keys with no log fails before it
+    /// offers anything.** With alice's data keys and no log, the add of a full
+    /// device fails in one sentence and advertises no code; with a log that
+    /// cannot be read, it fails saying so, and hands it as no log neither.
+    #[tokio::test]
+    async fn a_device_add_that_would_hand_data_keys_with_no_log_fails_before_it_offers_anything() {
+        let issuer = a_side(5, Some(4)).await;
+        let log = issuer.base.path().join("users").join("alice").join("identity").join("kel.json");
+        let add = || {
+            handle_device_add(
+                Arc::clone(&issuer.runtime),
+                Arc::new(NobodyResident),
+                Arc::clone(&issuer.db),
+                Arc::clone(&issuer.db),
+                issuer.runtime.node_set(),
+                Arc::clone(&issuer.pending),
+                "alice".into(),
+                Some("laptop".into()),
+                60,
+                0,
+                Posture::Full,
+            )
+        };
+        let failed = |answer: std::io::Result<_>| match answer {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the add started"),
+        };
+
+        std::fs::remove_file(&log).expect("the fixture holds alice's log");
+        assert_eq!(
+            failed(add().await),
+            "cannot enroll a Full device: this device holds no log for this person, and a \
+             device handed their data keys is handed their log with them"
+        );
+        std::fs::write(&log, b"not a log").unwrap();
+        let unread = failed(add().await);
+        assert!(unread.starts_with("read this person's log to hand: parse"), "{unread}");
+    }
+
+    /// **An admit whose log cannot be read fails before it dials**: the log is
+    /// never handed as none.
+    #[tokio::test]
+    async fn an_admit_whose_log_cannot_be_read_fails_before_it_dials() {
+        let issuer = a_side(5, Some(4)).await;
+        let log = issuer.base.path().join("users").join("alice").join("identity").join("kel.json");
+        std::fs::write(&log, b"not a log").unwrap();
+        // A port no one listens on: the admit fails before it would dial it.
+        let dial = std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 9);
+        let admit = handle_device_admit(
+            Arc::clone(&issuer.runtime),
+            Arc::new(NobodyResident),
+            Arc::clone(&issuer.db),
+            Arc::clone(&issuer.db),
+            issuer.runtime.node_set(),
+            Arc::clone(&issuer.pending),
+            "alice".into(),
+            kotton_peer::pairing::encode_connection_code(&[3u8; 16], dial),
+            60,
+            Posture::BlindStorage,
+            None,
+        )
+        .await;
+        let Err(unread) = admit else { panic!("the admit started with a log it could not read") };
+        assert!(unread.to_string().starts_with("read this person's log to hand: parse"), "{unread}");
     }
 
     /// A `device join` by alice on `side`, to `code`.

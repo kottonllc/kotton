@@ -260,7 +260,9 @@ pub enum PairingPayload {
         /// identity — a joined device cannot reconstruct the AID itself (it never
         /// holds the mnemonic), so the KEL is delivered here. The joiner binds a
         /// log it is handed to the join by checking that it resolves to the key
-        /// that signed the issuer's attestation.
+        /// that signed the issuer's attestation. Every identity has an
+        /// inception, so the log is never empty: an issuer with none to hand
+        /// fails the join, and a joiner handed none refuses it and keeps nothing.
         kel: Vec<KelEvent>,
         /// The person's **drives**, as the admitting device records them: where
         /// a joined device syncs, since a device syncs with its person's drives
@@ -496,7 +498,8 @@ mod tests {
         Did::new("key", "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
     }
 
-    /// The payload a join hands, as committed: what a joiner reads.
+    /// The encoding of a join's payload, as committed. It holds the encoding
+    /// only: its log is empty, and a joiner refuses a join handed an empty log.
     const A_JOIN: &str = include_str!("../vectors/join-payload-v1.json");
 
     fn a_drive() -> DriveHandout {
@@ -516,6 +519,8 @@ mod tests {
         }
     }
 
+    /// The committed vector's payload. Its empty log fixes the encoding and is
+    /// not a join a joiner accepts.
     fn a_join() -> PairingPayload {
         PairingPayload::DataKeys {
             data_keys: DataKeys { cek: [7u8; 32], cek_epoch: 3, master_secret: [8u8; 32] },
@@ -534,7 +539,8 @@ mod tests {
     /// The committed encoding of a join's payload decodes as what the issuer
     /// makes, is written back byte for byte, and names those three and no other
     /// field; the data keys name the two roots and the epoch. A payload under
-    /// any other name is not read.
+    /// any other name is not read. The vector is an encoding vector, not a join
+    /// a joiner accepts: its log is empty, and a joiner refuses an empty log.
     #[test]
     fn a_join_hands_the_data_keys_the_log_and_the_drives_and_nothing_else() {
         let committed: serde_json::Value = serde_json::from_str(A_JOIN).expect("the committed payload is JSON");
