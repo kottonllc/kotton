@@ -82,9 +82,9 @@ async fn one_gateway_two_people_each_frame_reaches_the_person_it_names() {
 
 /// **A key is held to the gateway's verbs for the person who pairs it as
 /// one, and only for them.** Alice pairs the key as her full device and bob
-/// as his gateway. Asked for bob, the key is his gateway whatever it asks:
-/// his browser's frames reach him, and any other verb for him is held to the
-/// gateway's verbs. Asked for alice, it is not a gateway: a verb for her goes
+/// as his gateway. Asked for bob, the key is his gateway: his browser's frames
+/// reach him, and any other verb for him is refused, held to the gateway's
+/// verbs. Asked for alice, it is not a gateway: a verb for her goes
 /// on to her own standing, and a frame naming her is refused, since she
 /// enrolled no gateway. A key paired nowhere carries no frame for anyone.
 #[tokio::test]
@@ -96,7 +96,8 @@ async fn a_key_is_held_to_the_gateway_verb_for_the_person_who_pairs_it_as_one() 
     network_db::insert_paired_node(&db, "front-door", "bob", &vk(&key), "[]", 0, Some("gateway")).await.unwrap();
 
     assert_eq!(peer_ask(&db, Some(&key), &frame_for(Some("bob"))).await, Ok(PeerAsk::Gateway(uid("bob"))));
-    assert_eq!(peer_ask(&db, Some(&key), &other_for("bob")).await, Ok(PeerAsk::Gateway(uid("bob"))));
+    let held = peer_ask(&db, Some(&key), &other_for("bob")).await;
+    assert!(held.as_ref().is_err_and(|e| e.contains("a gateway speaks one verb")), "bob's gateway asked a recovery fetch: {held:?}");
     assert_eq!(peer_ask(&db, Some(&key), &other_for("alice")).await, Ok(PeerAsk::Person(uid("alice"))));
     assert!(peer_ask(&db, Some(&key), &frame_for(Some("alice"))).await.is_err(), "alice's full device carried a frame as her gateway");
 
@@ -183,8 +184,10 @@ async fn the_asking_persons_own_row_decides_whether_a_key_is_their_device() {
 /// it may ask). For every pair of what a row can say, under both arrangements
 /// of DID and of time: the key is the person's own device at `NodeRelay` only
 /// where both rows say `full` or nothing; is answered nothing where either says
-/// a kind of device this build does not have; and is otherwise the person's
-/// gateway, held to the gateway's verb, where either says `gateway`.
+/// a kind of device this build does not have; is otherwise the person's
+/// gateway, held to the gateway's verbs, where either says `gateway`; and is
+/// otherwise answered nothing, as a blind storage, where either says
+/// `blind-storage`.
 #[tokio::test]
 async fn of_two_rows_under_one_key_the_peer_path_reads_the_narrowest() {
     let dir = tempfile::tempdir().unwrap();
@@ -195,6 +198,7 @@ async fn of_two_rows_under_one_key_the_peer_path_reads_the_narrowest() {
         for b in says {
             let own = [a, b].iter().all(|p| matches!(p, None | Some("full")));
             let gateway = [a, b].contains(&Some("gateway"));
+            let blind = [a, b].contains(&Some("blind-storage"));
             let not_known = [a, b].contains(&Some("posture-of-a-later-build"));
             for (a_derived, a_first) in [(true, true), (true, false), (false, true), (false, false)] {
                 seed = seed.wrapping_add(1);
@@ -215,8 +219,16 @@ async fn of_two_rows_under_one_key_the_peer_path_reads_the_narrowest() {
                         assert!(said.contains("a kind of device this build does not have"), "{case}: {said}");
                     }
                 } else if gateway {
-                    assert_eq!(other, Ok(PeerAsk::Gateway(uid("alice"))), "{case}: not held to the gateway's verb");
+                    assert!(
+                        other.as_ref().is_err_and(|e| e.contains("a gateway speaks one verb")),
+                        "{case}: not held to the gateway's verbs: {other:?}"
+                    );
                     assert_eq!(frame, Ok(PeerAsk::Gateway(uid("alice"))), "{case}: the gateway's frame was refused");
+                } else if blind {
+                    for said in [other, frame] {
+                        let said = said.expect_err(&format!("{case}: a blind storage was answered"));
+                        assert!(said.contains("a blind storage is answered nothing"), "{case}: {said}");
+                    }
                 } else {
                     assert_eq!(other, Ok(PeerAsk::Person(uid("alice"))), "{case}: taken for a gateway");
                     assert!(frame.is_err(), "{case}: a frame was carried for a key no row says is a gateway");
@@ -304,8 +316,8 @@ async fn rows_that_cannot_be_read_are_unreadable_to_the_dialler() {
 /// row here. The node listing's note for that row names it, with `device revoke
 /// <label>`. Bob's own row for the same
 /// key, which says `full`, is his device as before; and a key alice pairs as a
-/// gateway, a blind storage, a full device, or with no posture is answered
-/// exactly as before.
+/// gateway, a blind storage, a full device, or with no posture is answered as
+/// its kind allows ([`super::may_ask`]), with no note in the listing.
 #[tokio::test]
 async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
     use kotton_wire::note::{kind_not_known_to_its_key, sentence, NoteKind, RowNote};
@@ -345,21 +357,23 @@ async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
         sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
     }
 
-    // A known posture, and no posture, are answered as before.
+    // A known posture, and no posture, are answered as their kind allows.
     for (seed, posture) in [(211u8, Some("gateway")), (212, Some("blind-storage")), (213, Some("full")), (214, None)] {
         let (key, _) = key_and_did(seed);
         network_db::insert_paired_node(&db, "phone", "alice", &vk(&key), "[]", 0, posture).await.unwrap();
-        let gateway = posture == Some("gateway");
         for request in verbs() {
             let frame = matches!(request, PeerRequest::BrowserFrame { .. });
+            let relay = matches!(request, PeerRequest::NodeRelay { .. });
             let said = peer_ask(&db, Some(&key), &request).await;
-            match (gateway, frame) {
-                (true, _) => assert_eq!(said, Ok(PeerAsk::Gateway(uid("alice"))), "{posture:?}: {request:?}"),
-                (false, false) => assert_eq!(said, Ok(PeerAsk::Person(uid("alice"))), "{posture:?}: {request:?}"),
-                (false, true) => assert!(
-                    said.as_ref().is_err_and(|e| e.contains("does not pair this key as one")),
-                    "{posture:?}: {said:?}"
-                ),
+            let refused_in = |words: &str| said.as_ref().is_err_and(|e| e.contains(words));
+            match posture {
+                Some("gateway") if frame || relay => {
+                    assert_eq!(said, Ok(PeerAsk::Gateway(uid("alice"))), "{posture:?}: {request:?}")
+                }
+                Some("gateway") => assert!(refused_in("a gateway speaks one verb"), "{posture:?}: {said:?}"),
+                Some("blind-storage") => assert!(refused_in("a blind storage is answered nothing"), "{posture:?}: {said:?}"),
+                _ if frame => assert!(refused_in("does not pair this key as one"), "{posture:?}: {said:?}"),
+                _ => assert_eq!(said, Ok(PeerAsk::Person(uid("alice"))), "{posture:?}: {request:?}"),
             }
         }
         assert!(
@@ -367,5 +381,168 @@ async fn a_row_of_a_kind_this_build_does_not_have_is_answered_nothing() {
             "{posture:?}: a known posture was noted"
         );
         sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
+    }
+}
+
+/// One request of each verb a peer may ask, for `user`.
+fn every_verb(user: &str) -> Vec<PeerRequest> {
+    let user_id = || user.to_string();
+    vec![
+        PeerRequest::ReadFile { user_id: user_id(), path: "/note.txt".into(), offset: 0, length: 64 },
+        PeerRequest::WriteFile {
+            user_id: user_id(),
+            path: "/note.txt".into(),
+            data: b"written".to_vec(),
+            offset: 0,
+            total_size: 7,
+            content_hash: blake3::hash(b"written").to_hex().to_string(),
+        },
+        PeerRequest::ListFiles { user_id: user_id(), prefix: "/".into() },
+        PeerRequest::DeleteFile { user_id: user_id(), path: "/note.txt".into() },
+        PeerRequest::ReadSealed { user_id: user_id(), mount: "local".into(), path: "note.txt".into(), offset: 0, length: 64 },
+        PeerRequest::ListSealed { user_id: user_id(), mount: "local".into(), prefix: String::new() },
+        PeerRequest::WriteSealed {
+            user_id: user_id(),
+            mount: "local".into(),
+            path: "sealed.bin".into(),
+            blob: vec![7; 8],
+            domain_id: "domain".into(),
+            offset: 0,
+            total_size: 8,
+            content_hash: blake3::hash(&[7; 8]).to_hex().to_string(),
+        },
+        PeerRequest::SyncAvailable { user_id: user_id(), paths: vec!["/note.txt".into()] },
+        PeerRequest::RecordSyncAvailable { user_id: user_id(), nsids: vec!["com.test.notes".into()] },
+        PeerRequest::RecoveryFetch { user_id: user_id() },
+        PeerRequest::RecoveryStore { user_id: user_id(), bundle: "a copy".into(), kel: vec![] },
+        PeerRequest::NodeRelay { user_id: user_id() },
+        PeerRequest::Introduce {
+            user_id: user_id(),
+            addr: "127.0.0.1:9".into(),
+            token: kotton_wire::ipc::SecretText::new(hex::encode([9u8; 16])),
+            router: None,
+        },
+        frame_for(Some(user)),
+    ]
+}
+
+/// A verb's place in [`every_verb`]. An exhaustive match with no catch-all, so
+/// a verb [`every_verb`] does not hold does not compile here.
+fn place(request: &PeerRequest) -> usize {
+    match request {
+        PeerRequest::ReadFile { .. } => 0,
+        PeerRequest::WriteFile { .. } => 1,
+        PeerRequest::ListFiles { .. } => 2,
+        PeerRequest::DeleteFile { .. } => 3,
+        PeerRequest::ReadSealed { .. } => 4,
+        PeerRequest::ListSealed { .. } => 5,
+        PeerRequest::WriteSealed { .. } => 6,
+        PeerRequest::SyncAvailable { .. } => 7,
+        PeerRequest::RecordSyncAvailable { .. } => 8,
+        PeerRequest::RecoveryFetch { .. } => 9,
+        PeerRequest::RecoveryStore { .. } => 10,
+        PeerRequest::NodeRelay { .. } => 11,
+        PeerRequest::Introduce { .. } => 12,
+        PeerRequest::BrowserFrame { .. } => 13,
+    }
+}
+
+/// **A paired key is answered only the verbs its kind allows** (the processes
+/// design: each is answered only the verbs its tier allows). The whole table,
+/// for every verb:
+///
+/// - one of the person's own devices, a row that says `full` or names no kind:
+///   every verb of the person's path, which is every verb but a gateway's frame;
+/// - `blind-storage`: nothing, since a blind storage is handed no key of the
+///   person's and a vault does not dial a device;
+/// - `gateway`: `BrowserFrame`, and `NodeRelay`;
+/// - a kind this build does not have: nothing;
+/// - a guest: the four file verbs, before its grant is read;
+/// - a recovery claim: the recovery fetch of its own identity.
+///
+/// Each kind of row is held at [`super::may_ask`] and at the door's first read
+/// ([`peer_ask`]), where a refusal comes before anything of the person's is
+/// read. A guest and a claim hold no row, so they are decided by their
+/// standing, after: held here at [`super::guest_reaches`] and
+/// [`super::claim_reaches`].
+#[tokio::test]
+async fn a_paired_key_is_answered_only_the_verbs_its_kind_allows() {
+    use super::{claim_reaches, guest_reaches, may_ask, peer_reach, RowKind};
+    use kotton_schemas::membership::Posture;
+
+    let verbs = every_verb("alice");
+    let mut places: Vec<usize> = verbs.iter().map(place).collect();
+    places.sort_unstable();
+    assert_eq!(places, (0..verbs.len()).collect::<Vec<_>>(), "every verb once");
+
+    /// What a row's kind may ask, as the table says it.
+    type Allows = fn(&PeerRequest) -> bool;
+    let own: Allows = |r| !matches!(r, PeerRequest::BrowserFrame { .. });
+    let nothing: Allows = |_| false;
+    let gateway: Allows = |r| matches!(r, PeerRequest::BrowserFrame { .. } | PeerRequest::NodeRelay { .. });
+    let rows: [(RowKind, Option<&str>, Allows); 5] = [
+        (RowKind::Is(Posture::Full), Some("full"), own),
+        (RowKind::Unstated, None, own),
+        (RowKind::Is(Posture::BlindStorage), Some("blind-storage"), nothing),
+        (RowKind::Is(Posture::Gateway), Some("gateway"), gateway),
+        (RowKind::NotKnown, Some("posture-of-a-later-build"), nothing),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = machine_db(dir.path()).await;
+    for (seed, (kind, says, allows)) in (60u8..).zip(rows) {
+        assert_eq!(RowKind::of(says), kind, "a row that says {says:?}");
+        let (key, _) = key_and_did(seed);
+        network_db::insert_paired_node(&db, "node", "alice", &vk(&key), "[]", 0, says).await.unwrap();
+        for request in &verbs {
+            let verb = request.variant_name();
+            assert_eq!(may_ask(kind, request), allows(request), "{says:?} asking {verb}");
+            let asked = peer_ask(&db, Some(&key), request).await;
+            assert_eq!(asked.is_ok(), allows(request), "{says:?} asking {verb} at the door: {asked:?}");
+        }
+        sqlx::query("DELETE FROM paired_nodes").execute(db.as_ref()).await.unwrap();
+    }
+
+    // A guest holds no row: the four file verbs go on to its grant, and no other.
+    for request in &verbs {
+        let file = matches!(
+            request,
+            PeerRequest::ReadFile { .. }
+                | PeerRequest::WriteFile { .. }
+                | PeerRequest::ListFiles { .. }
+                | PeerRequest::DeleteFile { .. }
+        );
+        assert_eq!(guest_reaches(request).is_some(), file, "a guest asking {}", request.variant_name());
+    }
+
+    // A claim holds no row: the recovery fetch of the identity it claimed, and
+    // nothing else, nor that fetch for another identity.
+    let base = tempfile::tempdir().unwrap();
+    let aid = "did:kel:EAlice";
+    let now = std::time::SystemTime::now();
+    let registry = kotton_device::registry::UsersRegistry {
+        users: vec![kotton_device::registry::UserRecord {
+            user_id: "alice".into(),
+            did: aid.into(),
+            did_method: "kel".into(),
+            aliases: vec![],
+            created_at: now,
+            last_active: now,
+            versions: Default::default(),
+        }],
+    };
+    let system = base.path().join("system");
+    std::fs::create_dir_all(&system).unwrap();
+    kotton_device::registry::save_users(&system, &registry).unwrap();
+    let standing = peer_reach::Standing::new(
+        Arc::clone(&db),
+        Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+        kotton_device::users::admission::Chains::new(base.path().to_path_buf(), kotton_net::transport::Admission::default()),
+    );
+    for request in &verbs {
+        let fetch = matches!(request, PeerRequest::RecoveryFetch { .. });
+        let verb = request.variant_name();
+        assert_eq!(claim_reaches(&standing, aid, &uid("alice"), request), fetch, "a claim asking {verb}");
+        assert!(!claim_reaches(&standing, "did:kel:ESomeoneElse", &uid("alice"), request), "another claim asking {verb}");
     }
 }

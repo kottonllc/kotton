@@ -2125,7 +2125,8 @@ pub(super) struct PeerContext {
 ///
 /// Two paths, by what the person's row says the key is, and two contexts:
 /// a gateway's request goes to [`handle_gateway_request`] with the agent, and
-/// every other to [`handle_peer_request`] with [`PeerContext`] alone. The
+/// every other to [`handle_peer_request`] with [`PeerContext`] alone, once
+/// [`may_ask`] has held a paired key to the verbs its kind allows. The
 /// agent is passed through here and nowhere below the person's path.
 ///
 /// A peer admitted on a recovery claim names no key (#511), so it is neither
@@ -2202,6 +2203,22 @@ fn claim_reaches(standing: &peer_reach::Standing, aid: &str, user_id: &UserId, r
     matches!(request, PeerRequest::RecoveryFetch { .. }) && standing.aid_of(user_id).as_deref() == Some(aid)
 }
 
+/// What a guest holding a session may ask, before its grant is read: the four
+/// file verbs, each with the path and the kind of capability its grant must
+/// cover. `None` for every other verb, which needs a key the person's rows pair.
+fn guest_reaches(request: &PeerRequest) -> Option<(&str, kotton_schemas::CapabilityKind)> {
+    use kotton_schemas::CapabilityKind;
+    match request {
+        PeerRequest::ReadFile { path, .. } | PeerRequest::ListFiles { prefix: path, .. } => {
+            Some((path.as_str(), CapabilityKind::Read))
+        }
+        PeerRequest::WriteFile { path, .. } | PeerRequest::DeleteFile { path, .. } => {
+            Some((path.as_str(), CapabilityKind::Write))
+        }
+        _ => None,
+    }
+}
+
 /// What a peer admitted on a claim reads for anything but its fetch.
 fn claim_refusal() -> UserResponse {
     UserResponse::Error {
@@ -2262,8 +2279,10 @@ enum PeerAsk {
     /// for them it speaks a gateway's one verb, `BrowserFrame`, and may ask
     /// `NodeRelay`, and the frames it carries are their browser's.
     Gateway(UserId),
-    /// Anything else the key is to the person — their device, a vault, a
-    /// stranger — which `peer_standing` classifies next.
+    /// One of the person's own devices, or a key no row of theirs pairs (a
+    /// guest, a stranger), which `peer_standing` classifies next. A key any
+    /// other row of theirs pairs, a blind storage's among them, is refused
+    /// before this ([`may_ask`]).
     Person(UserId),
 }
 
@@ -2294,11 +2313,11 @@ async fn peer_ask(
     request: &PeerRequest,
 ) -> Result<PeerAsk, String> {
     let user_id = named(request)?;
-    // One read of the person's rows for this key answers both questions. A row
+    // One read of the person's rows for this key answers every question. A row
     // of theirs paired as a kind of device this build does not have is answered
     // nothing, before anything else of theirs is read; the key is told so in a
     // sentence that names no row, and `device list` names the row.
-    let gateway = match pk {
+    let kind = match pk {
         Some(pk) => {
             let postures = kotton_peer::daemon::db::paired_postures_for_user(db, pk, user_id.as_str())
                 .await
@@ -2306,14 +2325,21 @@ async fn peer_ask(
             if kotton_peer::daemon::db::kind_not_known_among(postures.iter().map(Option::as_deref)) {
                 return Err(kotton_wire::note::kind_not_known_to_its_key(PEER_REFUSAL_REVOKE));
             }
-            kotton_peer::daemon::db::narrowest(postures.iter().map(Option::as_deref))
-                .flatten()
-                .is_some_and(|p| p == kotton_schemas::membership::Posture::Gateway.as_str())
+            kotton_peer::daemon::db::narrowest(postures.iter().map(Option::as_deref)).map(RowKind::of)
         }
-        None => false,
+        None => None,
     };
-    if gateway {
-        return Ok(PeerAsk::Gateway(user_id));
+    // A key the person's rows pair is answered only the verbs its kind allows
+    // ([`may_ask`]), and refused here, before anything else of theirs is read.
+    // A key with no row of theirs is not decided here: its standing is (a
+    // guest's session, a recovery claim, or none), on the person's path.
+    if let Some(kind) = kind {
+        if !may_ask(kind, request) {
+            return Err(refused(kind, request, &user_id));
+        }
+        if kind == RowKind::Is(kotton_schemas::membership::Posture::Gateway) {
+            return Ok(PeerAsk::Gateway(user_id));
+        }
     }
     if matches!(request, PeerRequest::BrowserFrame { .. }) {
         return Err(format!(
@@ -2322,6 +2348,108 @@ async fn peer_ask(
         ));
     }
     Ok(PeerAsk::Person(user_id))
+}
+
+/// What a person's rows say a key is, by the narrowest of them
+/// (`kotton_peer::daemon::db::narrowest`): the kind [`may_ask`] decides by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// A row that names no kind: one of the person's own devices, as it is
+    /// everywhere in the tree.
+    Unstated,
+    /// A row that names a kind this build has.
+    Is(kotton_schemas::membership::Posture),
+    /// A row that names a kind this build does not have.
+    NotKnown,
+}
+
+impl RowKind {
+    fn of(posture: Option<&str>) -> Self {
+        match posture {
+            None => Self::Unstated,
+            Some(text) => kotton_schemas::membership::Posture::parse(text).map_or(Self::NotKnown, Self::Is),
+        }
+    }
+}
+
+/// Whether a key whose narrowest row for the person says `kind` may ask
+/// `request` of them. Each is answered only the verbs its tier allows (the
+/// processes design, `design/processes.md`):
+///
+/// | the key's row says | it may ask |
+/// |---|---|
+/// | `full`, or no kind: one of the person's own devices | every verb of the person's path |
+/// | `blind-storage` | nothing: a blind storage is handed no key of the person's, and a vault does not dial a device |
+/// | `gateway` | `BrowserFrame`, and `NodeRelay`, which hands it no key ([`handle_gateway_request`]) |
+/// | a kind this build does not have | nothing |
+///
+/// A guest and a recovery claim hold no row for the person, so they are not
+/// decided here: a guest is answered the four file verbs within its grant
+/// ([`guest_reaches`]), and a claim the recovery fetch of its own identity
+/// ([`claim_reaches`]), by their standing on the person's path.
+///
+/// Every match here and in the two it asks is exhaustive, with no catch-all:
+/// a verb or a kind without a row does not compile.
+fn may_ask(kind: RowKind, request: &PeerRequest) -> bool {
+    match request {
+        PeerRequest::ReadFile { .. }
+        | PeerRequest::WriteFile { .. }
+        | PeerRequest::ListFiles { .. }
+        | PeerRequest::DeleteFile { .. }
+        | PeerRequest::ReadSealed { .. }
+        | PeerRequest::ListSealed { .. }
+        | PeerRequest::WriteSealed { .. }
+        | PeerRequest::SyncAvailable { .. }
+        | PeerRequest::RecordSyncAvailable { .. }
+        | PeerRequest::RecoveryFetch { .. }
+        | PeerRequest::RecoveryStore { .. }
+        | PeerRequest::Introduce { .. } => is_own_device(kind),
+        PeerRequest::NodeRelay { .. } => is_own_device(kind) || is_gateway(kind),
+        PeerRequest::BrowserFrame { .. } => is_gateway(kind),
+    }
+}
+
+/// Whether `kind` is one of the person's own devices: a row that says `full`,
+/// or one that names no kind.
+fn is_own_device(kind: RowKind) -> bool {
+    use kotton_schemas::membership::Posture;
+    match kind {
+        RowKind::Unstated | RowKind::Is(Posture::Full) => true,
+        RowKind::Is(Posture::BlindStorage) | RowKind::Is(Posture::Gateway) | RowKind::NotKnown => false,
+    }
+}
+
+/// Whether `kind` is the person's gateway.
+fn is_gateway(kind: RowKind) -> bool {
+    use kotton_schemas::membership::Posture;
+    match kind {
+        RowKind::Is(Posture::Gateway) => true,
+        RowKind::Unstated | RowKind::Is(Posture::Full) | RowKind::Is(Posture::BlindStorage) | RowKind::NotKnown => {
+            false
+        }
+    }
+}
+
+/// The sentence a key whose row says `kind` is refused `request` in, where
+/// [`may_ask`] says no.
+fn refused(kind: RowKind, request: &PeerRequest, user_id: &UserId) -> String {
+    use kotton_schemas::membership::Posture;
+    match kind {
+        // An own device is refused one verb, a gateway's frame.
+        RowKind::Unstated | RowKind::Is(Posture::Full) => format!(
+            "BrowserFrame over a peer connection is the verb of a gateway '{user_id}' pairs, \
+             and '{user_id}' does not pair this key as one"
+        ),
+        RowKind::Is(Posture::BlindStorage) => format!(
+            "a blind storage is answered nothing by a device; {} is refused",
+            request.variant_name()
+        ),
+        RowKind::Is(Posture::Gateway) => format!(
+            "a gateway speaks one verb, BrowserFrame, and may ask NodeRelay; {} is refused",
+            request.variant_name()
+        ),
+        RowKind::NotKnown => kotton_wire::note::kind_not_known_to_its_key(PEER_REFUSAL_REVOKE),
+    }
 }
 
 /// The verb a peer's refusal names for removing the row it was refused under,
@@ -2550,7 +2678,7 @@ async fn handle_peer_request(
 
     if !paired && claim_for.is_none() {
         // Not in paired_nodes â€” check for a valid ephemeral session.
-        use kotton_schemas::{CapabilityKind, CapabilitySet, CapabilityTarget};
+        use kotton_schemas::{CapabilitySet, CapabilityTarget};
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2604,21 +2732,10 @@ async fn handle_peer_request(
 
                 // Path-level grant check: the requested path must be covered by
                 // a Vfs grant with the appropriate kind.
-                let (req_path, req_kind): (&str, CapabilityKind) = match &request {
-                    PeerRequest::ReadFile { path, .. }
-                    | PeerRequest::ListFiles { prefix: path, .. } => {
-                        (path.as_str(), CapabilityKind::Read)
-                    }
-                    PeerRequest::WriteFile { path, .. } | PeerRequest::DeleteFile { path, .. } => {
-                        (path.as_str(), CapabilityKind::Write)
-                    }
-                    // Sync notification and record-push operations require a
-                    // permanent pairing, not an ephemeral guest session.
-                    _ => {
-                        return UserResponse::Error {
-                            message: "sync operations require a paired connection".to_string(),
-                        };
-                    }
+                let Some((req_path, req_kind)) = guest_reaches(&request) else {
+                    return UserResponse::Error {
+                        message: "sync operations require a paired connection".to_string(),
+                    };
                 };
 
                 // Enforce path scoping through the hardened `CapabilitySet::allows`
@@ -2663,7 +2780,8 @@ async fn handle_peer_request(
     // the raw envelope rather than the path-scoped plaintext a guest is entitled
     // to, and `WriteSealed` writes bytes that bypass sealing entirely — neither
     // belongs to a principal holding only a path-scoped grant. Permanent pairing
-    // is the check: `paired_nodes` is populated by device enrollment, so a peer
+    // is the check: a key the person's rows pair reaches here only where its
+    // kind is one of their own devices ([`may_ask`], in [`peer_ask`]), so a peer
     // that clears it is one of the user's own devices.
     if !paired
         && claim_for.is_none()
@@ -2763,9 +2881,11 @@ async fn handle_peer_request(
         // row sets the rule.
         //
         // Only to a device that holds the person's keys (`Posture::Full`, or a
-        // row from before postures, which is one): a gateway or blind storage
-        // is paired to this person and may be a host's machine, so it is told
-        // where this node reserves and handed no key of the person's.
+        // row from before postures, which is one). A gateway may be a host's
+        // machine, and is told where this node reserves and handed no key of
+        // the person's on its own path ([`handle_gateway_request`]); a blind
+        // storage is answered nothing ([`may_ask`]). The read stays so the
+        // answer here is decided by the same rows whatever reaches it.
         PeerRequest::NodeRelay { .. } => {
             let own_device = match peer_pubkey_bytes {
                 Some(pk) => asks_as_own_device(db, &pk, user_id.as_str()).await,
@@ -2775,10 +2895,11 @@ async fn handle_peer_request(
         }
 
         // -- A relay introduces your devices ---------------------------------
-        // One of the person's own devices (a claim, a guest and a gateway are each
-        // refused above: a claim may only fetch, a guest's path-grant check answers
-        // every verb but the four file verbs with a refusal, and a gateway speaks two
-        // verbs) asks for a listener that hears its address and its token
+        // One of the person's own devices (a claim, a guest, a gateway and a blind
+        // storage are each refused above: a claim may only fetch, a guest's
+        // path-grant check answers every verb but the four file verbs with a
+        // refusal, a gateway speaks two verbs and a blind storage none) asks for a
+        // listener that hears its address and its token
         // and nothing else, for one session. The ask arrived over a sealed channel;
         // the answer goes back over it, and the relay carried both unread.
         PeerRequest::Introduce { addr, token, router, .. } => {
@@ -4245,6 +4366,9 @@ mod peer_key_tests;
 
 #[cfg(test)]
 mod claim_request_tests;
+
+#[cfg(test)]
+mod kind_door_tests;
 
 #[cfg(test)]
 mod standing_tests;
