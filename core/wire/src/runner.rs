@@ -1610,8 +1610,8 @@ pub struct RunnerPairedDevice {
     pub is_this_device: bool,
     /// Whether it opens the person's files: an own device holding the data
     /// keys (`Posture::Full`), read from its member record. A vault and
-    /// the gateway are paired and answer `false` — they carry or
-    /// sign and hold no root a person reads (RFC-0071 R13, R15) — and so does
+    /// the gateway are paired and answer `false` — they carry and hold
+    /// no root a person reads (RFC-0071 R13, R15) — and so does
     /// a row whose member record could not be read.
     ///
     /// `#[serde(default)]`, so a frame written before the field existed reads

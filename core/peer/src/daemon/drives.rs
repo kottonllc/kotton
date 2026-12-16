@@ -103,7 +103,7 @@
 //!   on a drive it already reaches;
 //! - **the join** — `kotton_device::users::pairing::record_handed_drives`, for
 //!   each drive the admitting device handed the joiner in the ceremony
-//!   (`PairingPayload::FrostShare::drives`). It rests on the issuer's word
+//!   (`PairingPayload::DataKeys::drives`). It rests on the issuer's word
 //!   inside the SAS-confirmed, identity-attested ceremony, from the device that
 //!   holds the identity; a handout the joiner cannot record refuses the join on
 //!   both sides — the joiner's refusal is the join's last frame, and the issuer

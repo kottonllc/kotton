@@ -213,7 +213,7 @@ pub struct GatewayHandout {
 }
 
 /// One of the person's drives, handed by the device admitting another to the
-/// device it admits (`PairingPayload::FrostShare::drives`): the vault's key
+/// device it admits (`PairingPayload::DataKeys::drives`): the vault's key
 /// and the person's tenancy on it — what names a drive — and the node it is
 /// reached through, with that node's addresses and the relay it reserves at.
 ///
@@ -233,73 +233,41 @@ pub struct DriveHandout {
 
 /// Payload sealed inside the RFC-0004 ECDH envelope during the pairing ceremony.
 ///
-/// The initiator seals one of these variants into the ChaCha20-Poly1305 envelope
-/// (see `core/05_runtime/src/user/pairing.rs`).  The acceptor unseals it and
-/// branches:
+/// The issuer seals one of these variants into the ChaCha20-Poly1305 envelope
+/// (`kotton_peer::pairing`). The joiner unseals it and branches:
 ///
-/// - [`PairingPayload::FullAccess`]: derive CEK from `seed32`, zero `seed32`.
-/// - [`PairingPayload::FrostShare`]: store the share + any [`DataKeys`].
-/// - [`PairingPayload::BlindRelay`]: boot with `session_cek = None`.
+/// - [`PairingPayload::DataKeys`]: keeps the data keys, the log and the drives.
+/// - [`PairingPayload::Gateway`]: keeps what it needs to reach its node.
+/// - [`PairingPayload::BlindRelay`]: boots with `session_cek = None`.
+///
+/// No variant carries the identity's key or any part of it: a join hands the
+/// data keys, the log and the drives, or less.
 // `Debug` is hand-written below to redact key material — a derived `Debug` would
-// leak the root `seed32`, a FROST `share`, or a `DataKeys` root into any
-// `{payload:?}` log or error string (e.g. the node-join catch-all in pairing.rs).
-// Security audit.
+// leak a `DataKeys` root into any `{payload:?}` log or error string.
 #[derive(Clone, Serialize, Deserialize)]
-// `FrostShare` is much larger than the other variants (a delegation + share + keys),
-// but a `PairingPayload` is transient — one per pairing ceremony — so boxing's heap
-// indirection and match-site churn aren't worth it here.
-#[allow(clippy::large_enum_variant)]
 pub enum PairingPayload {
-    /// **First device only** (1-of-1 degenerate FROST group): receives the 32-byte
-    /// root `seed32` and can derive the CEK.
-    ///
-    /// `seed32` is the BIP-39 PBKDF2 output — the minimum root material from
-    /// which both the CEK and the Ed25519 identity key are derived.  It must
-    /// be zeroed from memory immediately after CEK derivation.
-    FullAccess { seed32: [u8; 32] },
-    /// **Second-or-later device** (RFC-0031 / custody): receives a FROST key
-    /// **share**, not `seed32`. The device holds one share of the threshold; no
-    /// single device (after the first) holds the root scalar. A quorum-signed
-    /// [`WarmKeyDelegation`] lets it perform routine ops, and — for a `data`
-    /// posture — the operational [`DataKeys`] ride in this payload (confidential
-    /// via the outer ECDH pairing seal; both are derived from `seed32`, which is
-    /// itself never sent).
-    FrostShare {
-        /// The new device's opaque FROST key share.
-        share: FrostSharePayload,
-        /// Warm device key delegation, signed by the existing FROST quorum.
-        warm_key_delegation: WarmKeyDelegation,
-        /// Quorum certificate binding the share + warm key to this device
-        /// (base64url Ed25519 signature by the root group over the RFC-0033
-        /// canonical message `"kotton:enroll-cert:v1\n{share_hex}\n{warm_pubkey_hex}"`).
-        quorum_certificate: String,
+    /// A device that holds the person's data: the operational [`DataKeys`], the
+    /// identity's log and the person's drives. Confidential via the outer ECDH
+    /// pairing seal; no part of the identity's key is sent.
+    DataKeys {
         /// The **data capability** (RFC-0036's `data` axis): both operational key
-        /// domains, or neither. `Some` for a `Full` device; **`None` for a
-        /// `Cosigner`** — a cosigner holds the share (can co-sign) but no data
-        /// keys, so it cannot decrypt (RFC-0036). Confidential via the outer ECDH
-        /// pairing seal, so it is not separately sealed; the mnemonic-wrapped
-        /// recovery copy lives in the VFS, never on the wire.
-        data_keys: Option<DataKeys>,
-        /// The group **`PublicKeyPackage`** (hex-serialised `frost-ed25519`), the
-        /// public half of the threshold. A signing coordinator needs it to
-        /// aggregate signature shares (`frost::aggregate`). Public material, but
-        /// delivered here so a Full device can co-sign without a separate fetch
-        /// (RFC-0036 — distributed signing prerequisite).
-        pubkey_package: String,
+        /// domains together. Confidential via the outer ECDH pairing seal, so it
+        /// is not separately sealed; the mnemonic-wrapped recovery copy lives in
+        /// the VFS, never on the wire.
+        data_keys: DataKeys,
         /// The issuer's **key event log** (RFC-0038): the identity's autonomic
         /// history. The joiner stores it and adopts the `did:kel` AID as its user
         /// identity — a joined device cannot reconstruct the AID itself (it never
-        /// holds the mnemonic), so the KEL is delivered here. The joiner binds it to
-        /// the enrollment by checking `resolve_current_key(kel)` equals the root
-        /// group key it received. Empty only from a pre-KEL issuer (none exist).
+        /// holds the mnemonic), so the KEL is delivered here. The joiner binds a
+        /// log it is handed to the join by checking that it resolves to the key
+        /// that signed the issuer's attestation.
         kel: Vec<KelEvent>,
         /// The person's **drives**, as the admitting device records them: where
         /// a joined device syncs, since a device syncs with its person's drives
         /// and never with another device. Handed over with the payload so the
         /// joiner's first `sync` has drives to reach; the admitting device tells
         /// each of them about the joiner at the same ceremony's end, so the join
-        /// carries both directions. Empty from an issuer with no drive, from one
-        /// from before this field, and for a `Cosigner`, which keeps nothing.
+        /// carries both directions. Empty from an issuer with no drive.
         #[serde(default)]
         drives: Vec<DriveHandout>,
     },
@@ -322,8 +290,8 @@ pub enum PairingPayload {
         ///
         /// This is **not** key material and does not soften the blind posture. A
         /// KEL is public by KERI construction (a key event log exists to be
-        /// witnessed); it carries key *state*, never a CEK, a FROST share, or a
-        /// data root. A `BlindRelay` still decrypts nothing.
+        /// witnessed); it carries key *state*, never a CEK or a data root. A
+        /// `BlindRelay` still decrypts nothing.
         ///
         /// Nor is it a new join key: `paired_nodes` already stores `user_id` and
         /// `device_did` in plaintext on every node, and blind enrolment already
@@ -351,10 +319,10 @@ pub enum PairingPayload {
 // `PairingPayload::name`: the variant's name and nothing of its fields, what a
 // joiner says of a payload it did not ask for (an answer not asked for is said
 // by its name and no field; `crate::ipc::unasked`).
-variant_names!(PairingPayload { FullAccess, FrostShare, Gateway, BlindRelay });
+variant_names!(PairingPayload { DataKeys, Gateway, BlindRelay });
 
 /// The two operational key-domain roots a `data`-posture node receives at
-/// enrollment (RFC-0036 "Payload: share and data keys travel independently").
+/// enrollment (RFC-0036).
 ///
 /// They are one struct rather than three optional fields because RFC-0036's
 /// `data` capability is a **single bit**: a node either holds the operational
@@ -410,24 +378,17 @@ impl std::fmt::Debug for DataKeys {
 }
 
 impl std::fmt::Debug for PairingPayload {
-    /// Redacts key material (`seed32`, the FROST `share`, `cek`) — a derived
-    /// `Debug` would leak the root of the key hierarchy into any `{:?}` log or
-    /// error. Public fields (delegation, quorum cert, pubkey package, KEL) are
-    /// summarised, not dumped; `finish_non_exhaustive` marks them elided.
+    /// Redacts key material (`cek`, `master_secret`) — a derived `Debug` would
+    /// leak the data roots into any `{:?}` log or error. The KEL and the drives
+    /// are summarised, not dumped.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::FullAccess { .. } => f
-                .debug_struct("FullAccess")
-                .field("seed32", &Redacted)
-                .finish(),
-            Self::FrostShare {
-                data_keys, kel, ..
-            } => f
-                .debug_struct("FrostShare")
-                .field("share", &Redacted)
+            Self::DataKeys { data_keys, kel, drives } => f
+                .debug_struct("DataKeys")
                 .field("data_keys", data_keys)
                 .field("kel_events", &kel.len())
-                .finish_non_exhaustive(),
+                .field("drives", &drives.len())
+                .finish(),
             Self::Gateway(handout) => f.debug_tuple("Gateway").field(handout).finish(),
             Self::BlindRelay {
                 kel,
@@ -439,47 +400,6 @@ impl std::fmt::Debug for PairingPayload {
                 if recovery_bundle.is_some() { "sealed" } else { "none" }
             ),
         }
-    }
-}
-
-/// An opaque FROST key share for one device — the serialised `KeyPackage` produced
-/// by the DKG ceremony (`kotton_crypto::frost::dkg_part3`). The device
-/// stores it in its keychain and uses it to participate in threshold signing; it is
-/// one share of the root key, never the whole key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrostSharePayload(pub String);
-
-/// A warm device key delegation (RFC-0031 / custody sprint 02): the FROST quorum's
-/// statement that `warm_pubkey` is a short-lived routine-operations key delegated
-/// from the root identity `root_did` until `expires_at`. Routine acts (signing
-/// grants, unlocking sessions) use the warm key; constitutional acts still require
-/// the FROST quorum.
-///
-/// `quorum_signature` is the root FROST group's base64url Ed25519 signature over
-/// [`signing_message`](Self::signing_message). This crate carries the data only;
-/// verification (against the root group key) lives in a higher tier that has crypto.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WarmKeyDelegation {
-    /// The warm device key's DID (`did:key:…`).
-    pub warm_did: Did,
-    /// The warm key's raw Ed25519 public key (redundant with `warm_did`, denormalised).
-    pub warm_pubkey: [u8; 32],
-    /// Unix seconds after which the warm key is invalid.
-    pub expires_at: i64,
-    /// The root identity DID this warm key is delegated from.
-    pub root_did: Did,
-    /// Base64url Ed25519 signature by the root FROST group over `signing_message()`.
-    pub quorum_signature: String,
-}
-
-impl WarmKeyDelegation {
-    /// The canonical message the quorum signs:
-    /// `"{warm_did}\n{expires_at}\n{root_did}"`.
-    ///
-    /// `warm_did` is `did:key(warm_pubkey)`, so it binds the warm key without this
-    /// tier needing a hex/base64 dependency to encode the raw bytes.
-    pub fn signing_message(&self) -> String {
-        format!("{}\n{}\n{}", self.warm_did, self.expires_at, self.root_did)
     }
 }
 
@@ -576,75 +496,12 @@ mod tests {
         Did::new("key", "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
     }
 
-    #[test]
-    fn warm_key_delegation_round_trips_and_signs_canonically() {
-        let d = WarmKeyDelegation {
-            warm_did: make_did(),
-            warm_pubkey: [9u8; 32],
-            expires_at: 1_800_000_000,
-            root_did: Did::new("key", "z6MkRootExample"),
-            quorum_signature: "c2lnbmF0dXJl".to_string(),
-        };
-        let back: WarmKeyDelegation =
-            serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
-        assert_eq!(d, back);
-        assert_eq!(
-            d.signing_message(),
-            format!("{}\n1800000000\n{}", d.warm_did, d.root_did)
-        );
-    }
+    /// The payload a join hands, as committed: what a joiner reads.
+    const A_JOIN: &str = include_str!("../vectors/join-payload-v1.json");
 
-    #[test]
-    fn frost_share_pairing_payload_round_trips() {
-        let payload = PairingPayload::FrostShare {
-            share: FrostSharePayload("deadbeef".to_string()),
-            warm_key_delegation: WarmKeyDelegation {
-                warm_did: make_did(),
-                warm_pubkey: [9u8; 32],
-                expires_at: 1_800_000_000,
-                root_did: make_did(),
-                quorum_signature: "c2ln".to_string(),
-            },
-            quorum_certificate: "cert".to_string(),
-            data_keys: Some(DataKeys {
-                cek: [7u8; 32],
-                cek_epoch: 0,
-                master_secret: [8u8; 32],
-            }),
-            pubkey_package: "pubkeypkg".to_string(),
-            kel: vec![],
-            drives: vec![],
-        };
-        let back: PairingPayload =
-            serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
-        match back {
-            PairingPayload::FrostShare {
-                share,
-                data_keys,
-                pubkey_package,
-                ..
-            } => {
-                assert_eq!(share, FrostSharePayload("deadbeef".to_string()));
-                let keys = data_keys.expect("data capability round-trips");
-                assert_eq!(keys.cek, [7u8; 32], "the operational CEK round-trips");
-                assert_eq!(keys.cek_epoch, 0);
-                assert_eq!(
-                    keys.master_secret, [8u8; 32],
-                    "the db-domain root round-trips — a joined device needs it for K_log"
-                );
-                assert_eq!(pubkey_package, "pubkeypkg", "group key round-trips");
-            }
-            other => panic!("expected FrostShare, got {other:?}"),
-        }
-    }
-
-    /// **The drives ride the payload, and a payload from before them reads as
-    /// none.** A `FrostShare` carries the person's drives to the joiner; an
-    /// issuer from before the field sends none, and its payload still decodes.
-    #[test]
-    fn a_frost_share_carries_the_drives_and_one_from_before_carries_none() {
+    fn a_drive() -> DriveHandout {
         let vault_key = [5u8; 32];
-        let drive = DriveHandout {
+        DriveHandout {
             vault_key,
             tenancy: "alice".to_string(),
             node: PairedNode {
@@ -656,77 +513,79 @@ mod tests {
                 relay_url: Some("https://relay.example".to_string()),
                 posture: Some("blind-storage".to_string()),
             },
-        };
-        let payload = PairingPayload::FrostShare {
-            share: FrostSharePayload("deadbeef".to_string()),
-            warm_key_delegation: WarmKeyDelegation {
-                warm_did: make_did(),
-                warm_pubkey: [9u8; 32],
-                expires_at: 1_800_000_000,
-                root_did: make_did(),
-                quorum_signature: "c2ln".to_string(),
-            },
-            quorum_certificate: "cert".to_string(),
-            data_keys: None,
-            pubkey_package: "pubkeypkg".to_string(),
+        }
+    }
+
+    fn a_join() -> PairingPayload {
+        PairingPayload::DataKeys {
+            data_keys: DataKeys { cek: [7u8; 32], cek_epoch: 3, master_secret: [8u8; 32] },
             kel: vec![],
-            drives: vec![drive],
-        };
-        let mut json = serde_json::to_value(&payload).unwrap();
+            drives: vec![a_drive()],
+        }
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// **A join hands the data keys, the log and the drives, and nothing else.**
+    /// The committed encoding of a join's payload decodes as what the issuer
+    /// makes, is written back byte for byte, and names those three and no other
+    /// field; the data keys name the two roots and the epoch. A payload under
+    /// any other name is not read.
+    #[test]
+    fn a_join_hands_the_data_keys_the_log_and_the_drives_and_nothing_else() {
+        let committed: serde_json::Value = serde_json::from_str(A_JOIN).expect("the committed payload is JSON");
+        assert_eq!(serde_json::to_value(a_join()).unwrap(), committed, "the issuer's payload is not the committed one");
+        assert_eq!(serde_json::to_string_pretty(&a_join()).unwrap(), A_JOIN.trim_end(), "the committed bytes are not written back");
+
+        assert_eq!(keys(&committed), ["DataKeys"], "the payload is named by what it hands");
+        let handed = &committed["DataKeys"];
+        assert_eq!(keys(handed), ["data_keys", "drives", "kel"], "a join hands a field besides the data keys, the log and the drives");
+        assert_eq!(keys(&handed["data_keys"]), ["cek", "cek_epoch", "master_secret"]);
+
+        let read: PairingPayload = serde_json::from_str(A_JOIN).expect("the committed payload decodes");
+        let PairingPayload::DataKeys { data_keys, kel, drives } = read else { panic!("not the data keys") };
+        assert_eq!((data_keys.cek, data_keys.cek_epoch, data_keys.master_secret), ([7u8; 32], 3, [8u8; 32]));
+        assert!(kel.is_empty());
+        assert_eq!((drives.len(), drives[0].tenancy.as_str(), drives[0].node.id.as_str()), (1, "alice", "vault"));
+
+        // The payload is read by three names and no other: one under any other name is
+        // refused, and the refusal names the three.
+        for other in ["FullAccess", "AnyOtherName", "datakeys"] {
+            let renamed = serde_json::json!({ other: handed.clone() });
+            let refused = serde_json::from_value::<PairingPayload>(renamed).expect_err(other).to_string();
+            assert!(refused.contains("expected one of `DataKeys`, `Gateway`, `BlindRelay`"), "{other}: {refused}");
+        }
+    }
+
+    /// **The drives ride the payload, and a payload that names none reads as
+    /// none.**
+    #[test]
+    fn a_join_carries_the_drives_and_one_that_names_none_carries_none() {
+        let mut json = serde_json::to_value(a_join()).unwrap();
         let back: PairingPayload = serde_json::from_value(json.clone()).unwrap();
-        let PairingPayload::FrostShare { drives, .. } = back else { panic!("not a FrostShare") };
+        let PairingPayload::DataKeys { drives, .. } = back else { panic!("not the data keys") };
         assert_eq!(drives.len(), 1);
-        assert_eq!((drives[0].vault_key, drives[0].tenancy.as_str(), drives[0].node.id.as_str()), (vault_key, "alice", "vault"));
+        assert_eq!((drives[0].vault_key, drives[0].tenancy.as_str(), drives[0].node.id.as_str()), ([5u8; 32], "alice", "vault"));
         assert_eq!(drives[0].node.relay_url.as_deref(), Some("https://relay.example"), "the relay route rides along");
 
-        json["FrostShare"].as_object_mut().unwrap().remove("drives");
-        let before: PairingPayload = serde_json::from_value(json).expect("a payload from before the drives decodes");
-        let PairingPayload::FrostShare { drives, .. } = before else { panic!("not a FrostShare") };
+        json["DataKeys"].as_object_mut().unwrap().remove("drives");
+        let none: PairingPayload = serde_json::from_value(json).expect("a payload that names no drives decodes");
+        let PairingPayload::DataKeys { drives, .. } = none else { panic!("not the data keys") };
         assert!(drives.is_empty());
     }
 
     #[test]
     fn debug_redacts_key_material() {
-        // The root seed must never appear in Debug output — a `{payload:?}` in an
-        // error/log (e.g. the node-join catch-all) would otherwise leak it.
-        let full = PairingPayload::FullAccess { seed32: [0xAB; 32] };
-        let d = format!("{full:?}");
-        assert!(d.contains("<redacted>"), "seed must be redacted: {d}");
-        assert!(!d.contains("171"), "raw seed bytes leaked: {d}");
-
-        // A FROST share and both data-domain roots are secret; public metadata
-        // may still show.
-        let frost = PairingPayload::FrostShare {
-            share: FrostSharePayload("deadbeefsecret".to_string()),
-            warm_key_delegation: WarmKeyDelegation {
-                warm_did: make_did(),
-                warm_pubkey: [9u8; 32],
-                expires_at: 1_800_000_000,
-                root_did: make_did(),
-                quorum_signature: "c2ln".to_string(),
-            },
-            quorum_certificate: "cert".to_string(),
-            data_keys: Some(DataKeys {
-                cek: [7u8; 32],
-                cek_epoch: 3,
-                master_secret: [5u8; 32],
-            }),
-            pubkey_package: "pubkeypkg".to_string(),
-            kel: vec![],
-            drives: vec![],
-        };
-        let d = format!("{frost:?}");
-        assert!(!d.contains("deadbeefsecret"), "FROST share leaked: {d}");
+        // Both data-domain roots are secret; the epoch and the counts may show.
+        let d = format!("{:?}", a_join());
         assert!(!d.contains("7, 7"), "CEK bytes leaked: {d}");
-        assert!(
-            !d.contains("5, 5"),
-            "master_secret bytes leaked — it is the db-domain root: {d}"
-        );
+        assert!(!d.contains("8, 8"), "master_secret bytes leaked — it is the db-domain root: {d}");
         assert!(d.contains("<redacted>"), "secrets must be redacted: {d}");
-        assert!(
-            d.contains("cek_epoch: 3"),
-            "public metadata should show: {d}"
-        );
+        assert!(d.contains("cek_epoch: 3"), "public metadata should show: {d}");
     }
 
     fn sample_node() -> PairedNode {

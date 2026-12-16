@@ -4583,6 +4583,33 @@ mod trust_origin_tests {
         assert!(!REMOTE_ELIGIBLE.contains(&"ThresholdSign"));
     }
 
+    /// **No verb asks a person's key to sign in rounds, and no answer carries a
+    /// round.** The round a peer asked of a device holding part of the person's key
+    /// (`FrostSignRound`) and its reply (`FrostSignReply`) are retired: a request by
+    /// that name does not decode as a `UserRequest`, a `PeerRequest` or a
+    /// `RemoteRequest`, and is not eligible remotely; a reply by that name does not
+    /// decode as a `UserResponse`.
+    #[test]
+    fn a_signing_round_on_a_persons_key_is_not_a_request_and_its_reply_is_not_a_response() {
+        use crate::ipc::peer_request::PeerRequest;
+        use crate::ipc::remote_request::RemoteRequest;
+        use crate::ipc::response::UserResponse;
+        let round = serde_json::json!({ "FrostSignRound": { "user_id": "alice", "payload": "{}" } });
+        let refused = serde_json::from_value::<UserRequest>(round.clone()).expect_err("FrostSignRound still decodes");
+        assert!(refused.to_string().contains("unknown variant `FrostSignRound`"), "{refused}");
+        let refused = serde_json::from_value::<PeerRequest>(round.clone())
+            .expect_err("FrostSignRound still decodes on the peer wire");
+        assert!(refused.to_string().contains("unknown variant `FrostSignRound`"), "{refused}");
+        let refused = serde_json::from_value::<RemoteRequest>(round.clone())
+            .expect_err("FrostSignRound still decodes remotely");
+        assert!(refused.to_string().contains("unknown variant `FrostSignRound`"), "{refused}");
+        assert!(!REMOTE_ELIGIBLE.contains(&"FrostSignRound"));
+
+        let reply = serde_json::json!({ "FrostSignReply": { "payload": "{}" } });
+        let refused = serde_json::from_value::<UserResponse>(reply).expect_err("FrostSignReply still decodes");
+        assert!(refused.to_string().contains("unknown variant `FrostSignReply`"), "{refused}");
+    }
+
     /// **No request makes a node a drive on the caller's word** (#80). `PeerAdd`
     /// has no `drive` field (the wire surface records its fields), and its shape
     /// round-trips. A `Recover` without the vault's line does not decode, since

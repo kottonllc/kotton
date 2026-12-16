@@ -22,7 +22,6 @@ kotton-pair = { path = "../pair" }
 # `peer` happened to contain, not a decision to stay off transports.
 kotton-net = { path = "../net" }
 kotton-diag = { path = "../diag" }
-kotton-org = { path = "../org" }
 kotton-schemas = { path = "../schemas" }
 ed25519-dalek = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }

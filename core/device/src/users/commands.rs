@@ -633,6 +633,10 @@ pub(crate) async fn load_users_on_startup(
 
     let mut loaded = Vec::new();
     for user_record in registry.users.iter().filter(|u| serving(u)) {
+        // No device keeps a share of the identity's key: the names written for a
+        // share, a package, a join's key and its delegation are deleted as the
+        // person is loaded, and nothing reads or writes them.
+        kotton_identity::provisioning::delete_what_an_earlier_build_wrote(rt.secrets(), &user_record.user_id);
         let user_dir = rt.base_dir().join("users").join(&user_record.user_id);
         // Keys the store could not read load the user **keyless** — the state a
         // locked account boots into, and nothing in it writes or
@@ -742,9 +746,8 @@ pub(crate) fn resolve_user_keys(
 ) -> Result<UserKeys> {
     let keys = UserKeys::new(resolve_operational_cek(secrets, user_id)?);
     // History is db-domain, so it needs `master_secret` rather than the CEK. A
-    // node that holds the CEK but not `master_secret` — a blind storage node, a
-    // FROST-joined device — therefore packs and reads objects but appends no
-    // history, which is the correct behaviour rather than a degradation: it
+    // node that holds the CEK but not `master_secret` therefore packs and reads
+    // objects but appends no history, which is the correct behaviour rather than a degradation: it
     // could not open a segment it wrote. Nor does a person whose device key does
     // not read here: their history is written under that key's name or not at all.
     Ok(match (resolve_master_secret(secrets, user_id)?, device_did) {
@@ -1061,7 +1064,7 @@ pub(crate) fn key_being_retired(text: &str) -> Result<ed25519_dalek::SigningKey>
 ///
 /// Two callers, one rule. `rotate_identity_via_mnemonic` passes a random key;
 /// `recover` passes **this device's own** key, because a node admits a recovered
-/// device by comparing the key its handshake proved to the chain's group key
+/// device by comparing the key its handshake proved to the chain's current key
 /// (`admits_device`) — the rotation is what turns the device into the identity's
 /// signer. Returns the event, which is what the recovering device then offers.
 ///
@@ -1191,14 +1194,11 @@ pub async fn rotate_identity_to_key(
         tracing::warn!(user_id = %user_id, "could not settle retired identity keys: {e}");
     }
 
-    // The rotation makes the identity a fresh 1-of-1 under the new key. Any prior
-    // FROST material (shares of the RETIRED key) is now stale — clear it so a
-    // stale threshold-sign cannot run against the old key-state. Devices rejoin
-    // the quorum by re-enrolling under the new key (fleet re-establishment).
-    let _ = secrets
-        .delete_secret(&kdf_labels::frost_share(user_id));
-    let _ = secrets
-        .delete_secret(&kdf_labels::frost_pubkey_package(user_id));
+    // What an earlier build wrote under for this person is deleted here too, as
+    // at a load, an unlock and a removal: nothing reads or writes it.
+    for label in kdf_labels::written_by_an_earlier_build(user_id) {
+        let _ = secrets.delete_secret(&label);
+    }
 
     Ok(rotation)
 }
@@ -1391,6 +1391,48 @@ mod tests {
         let loaded = rt.load_users().await.unwrap();
         let ids: Vec<&str> = loaded.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["alice"], "matching by DID works, and scopes just as tightly");
+    }
+
+    /// No device keeps a share of the identity's key (decision e): what an earlier build
+    /// wrote for a person's share, package, join key and delegation is deleted, by name,
+    /// when the person is loaded, from the platform's store and from what the running
+    /// store reads; an entry under any other name is left as it is.
+    #[tokio::test]
+    async fn what_an_earlier_build_wrote_for_a_share_is_deleted_when_the_person_is_loaded() {
+        let temp = TempDir::new().unwrap();
+        let platform: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
+            std::sync::Arc::new(kotton_secret::MemorySecrets::new());
+        {
+            let rt = DeviceRuntime::new_with_secrets(
+                temp.path().to_path_buf(),
+                crate::config::RuntimeConfig::default(),
+                std::sync::Arc::clone(&platform),
+            )
+            .await
+            .unwrap();
+            create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        }
+        let earlier = kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice");
+        for label in &earlier {
+            platform.set_secret(label, &"5e".repeat(32)).unwrap();
+        }
+        let other = "kotton:an_entry_of_another_name:alice";
+        platform.set_secret(other, "kept").unwrap();
+
+        let rt = DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            std::sync::Arc::clone(&platform),
+        )
+        .await
+        .unwrap();
+        let loaded = rt.load_users().await.unwrap();
+        assert!(loaded.iter().any(|(id, _)| id == "alice"), "alice is loaded");
+        for label in &earlier {
+            assert_eq!(platform.get_secret(label).unwrap(), None, "the platform's store keeps {label}");
+            assert_eq!(rt.secrets().get_secret(label).unwrap(), None, "the running store reads {label}");
+        }
+        assert_eq!(platform.get_secret(other).unwrap().as_deref(), Some("kept"), "only the four names are deleted");
     }
 
     /// A principal-scoped process does not mint other users.
@@ -2825,8 +2867,6 @@ mod tests {
                 master_secret: zeroize::Zeroizing::new(roots.master_secret),
                 cek: zeroize::Zeroizing::new(roots.cek),
                 cek_epoch: 0,
-                threshold_share: zeroize::Zeroizing::new("a-threshold-share".to_string()),
-                threshold_package: zeroize::Zeroizing::new("a-public-package".to_string()),
             };
             kotton_identity::provisioning::seal_joined_from_hand(
                 &rt,
@@ -3745,12 +3785,9 @@ mod tests {
             kdf_labels::master_secret_keychain_key("alice"),
             kdf_labels::operational_cek("alice"),
             kdf_labels::operational_cek_epoch("alice"),
-            kdf_labels::frost_share("alice"),
-            kdf_labels::frost_pubkey_package("alice"),
-            kdf_labels::warm_signing_key("alice"),
-            kdf_labels::warm_key_delegation("alice"),
             kdf_labels::user_records_db("alice"),
         ];
+        let labels: Vec<String> = labels.into_iter().chain(kdf_labels::written_by_an_earlier_build("alice")).collect();
         for l in &labels {
             rt.secrets().set_secret(l, "sensitive").unwrap();
         }

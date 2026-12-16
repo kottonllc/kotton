@@ -89,7 +89,7 @@ pub async fn create_vault(base: &std::path::Path) -> ed25519_dalek::SigningKey {
 ///
 /// **A sleep is a guess about scheduling, not a fact about the daemon.** Under the
 /// full suite the machine is oversubscribed, so 200ms is sometimes enough and
-/// sometimes not, which is the definition of a flaky test. `enroll_threshold_sign`
+/// sometimes not, which is the definition of a flaky test. `joined_device`
 /// failed exactly this way on 2026-08-20 — the joiner's `device_join_stream` call
 /// hit a listener that had not bound yet — and passed 9/9 in isolation minutes
 /// later. It cost two full gate cycles before it was fixed rather than retried.
@@ -806,7 +806,7 @@ impl Drop for TestEnv {
 }
 
 // ── Streamed pairing (RFC-0040) ───────────────────────────────────────────────
-// Moved here 2026-08-22 from `enroll_threshold_sign.rs`, whose module doc already
+// Moved here 2026-08-22 from `joined_device.rs`, whose module doc already
 // called it "the shared `enroll_streamed` helper" while it was in fact private to
 // that one binary. `introduction.rs` needs the same ceremony to put two nodes in
 // one key domain, and duplicating 80 lines of ceremony driving was the alternative.

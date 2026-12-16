@@ -11,7 +11,7 @@
 //! identity's current key in the key log it keeps (`kvaultd::devices`).
 //!
 //! Only a device holding the identity's signing key can say this: a device
-//! that joined holds a key share, and introduces nobody. That is the device
+//! that joined holds no part of the identity's key, and introduces nobody. That is the device
 //! that ran the ceremony, which is the one that calls [`introduce`].
 //!
 //! Drive by drive and bounded: a drive that is asleep is not told, and what

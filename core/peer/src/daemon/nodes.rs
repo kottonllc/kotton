@@ -1026,8 +1026,6 @@ pub fn resolve_data_keys(user_id: &str, secrets: &dyn SecretsStore) -> io::Resul
     }))
 }
 
-/// Default warm-key delegation lifetime: 30 days (a TTL-bounded warm key).
-pub const WARM_KEY_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 /// Build an `own-device` membership record for a newly enrolled node.
 ///
@@ -1688,8 +1686,9 @@ impl std::fmt::Display for NotRecorded {
 }
 
 /// Persist an issuer-side enrollment outcome (the `device add` completion): the
-/// retained FROST share + group key, the paired-node record + live allowlist, and
-/// the own-device membership + sync wiring.
+/// paired-node record + live allowlist, and the own-device membership + sync
+/// wiring. Nothing of what the ceremony handed is kept here, and no secret is
+/// written: it takes no secrets store.
 ///
 /// The single issuer-completion path for the pairing ceremony.
 ///
@@ -1706,8 +1705,8 @@ impl std::fmt::Display for NotRecorded {
 /// **It reads that row again before it keeps anything**
 /// ([`network_db::row_refused_for`]). Where the store refuses it — its key's
 /// derivation is already a row's DID beside another key — it answers
-/// [`NotRecorded::Refused`] with nothing kept: no FROST share or group key, no
-/// row, no drive, no key on the allowlist, no member. Its callers say that as
+/// [`NotRecorded::Refused`] with nothing kept: no row, no drive, no key on the
+/// allowlist, no member. Its callers say that as
 /// a refusal, never as a write that failed. A read that fails is
 /// [`NotRecorded::Failed`] with nothing kept. It is not one transaction: a
 /// write that fails for another reason after the first is
@@ -1717,7 +1716,6 @@ impl std::fmt::Display for NotRecorded {
 /// read and this one, and between this read and the write, the offending row
 /// can only be removed.
 pub async fn finalize_enrolled_node(
-    secrets: &dyn SecretsStore,
     member_store: &dyn crate::membership::MemberStore,
     db: &Arc<SqlitePool>,
     paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
@@ -1734,19 +1732,6 @@ pub async fn finalize_enrolled_node(
     if let Some(why) = network_db::row_refused_for(db, user_id, &key).await? {
         return Err(NotRecorded::Refused(why));
     }
-    // Full: persist the issuer's retained 2-of-2 share + group key. Blind
-    // retains nothing.
-    if let Some((issuer_share, _root_did)) = &enrolled.issuer_share {
-        secrets
-            .set_secret(&kdf_labels::frost_share(user_id), &issuer_share.0)
-            .map_err(|e| io::Error::other(format!("persist issuer FROST share: {e}")))?;
-    }
-    if let Some(pkg) = &enrolled.pubkey_package {
-        secrets
-            .set_secret(&kdf_labels::frost_pubkey_package(user_id), pkg)
-            .map_err(|e| io::Error::other(format!("persist group public-key package: {e}")))?;
-    }
-
     let node = enrolled.node;
     let now = now_secs();
     let addresses_json = serde_json::to_string(&node.addresses).map_err(json_err)?;
@@ -1867,6 +1852,97 @@ mod refusal_copy {
     fn any_other_failure_reads_as_before() {
         let lost = anyhow::anyhow!("nobody is waiting on that code at this relay (Connection failed: 404)");
         assert_eq!(ceremony_failure(&lost), "Lost the connection before anything was shared. Try again.");
+    }
+}
+
+#[cfg(test)]
+mod an_admit {
+    use super::*;
+    use crate::membership::MemberStore;
+
+    /// A member store that keeps what it is told.
+    #[derive(Default)]
+    struct Members(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl MemberStore for Members {
+        async fn member_write(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
+            self.0.lock().unwrap().insert(path.to_string(), data.to_vec());
+            Ok(())
+        }
+        async fn member_read(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+            self.0.lock().unwrap().get(path).cloned().ok_or_else(|| anyhow::anyhow!("no member at {path}"))
+        }
+        async fn member_delete(&self, path: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().remove(path);
+            Ok(())
+        }
+        async fn member_list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self.0.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+        }
+    }
+
+    /// Each table of the machine database, with how many rows it holds.
+    async fn rows_by_table(db: &SqlitePool) -> std::collections::BTreeMap<String, i64> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap();
+        let mut counted = std::collections::BTreeMap::new();
+        for table in tables {
+            let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM \"{table}\"")).fetch_one(db).await.unwrap();
+            counted.insert(table, rows);
+        }
+        counted
+    }
+
+    /// **An admit writes nothing to the admitting device's store but the row
+    /// for the device.** A full device admitted by the issuer's completion: its
+    /// machine database gains the device's row in `paired_nodes` and nothing in
+    /// any other table, and the person's members gain the device and no one
+    /// else. The completion takes no secrets store, and the ceremony's outcome
+    /// carries nothing the issuer could keep but the node: nothing of what was
+    /// handed is kept on the admitting side.
+    #[tokio::test]
+    async fn an_admit_writes_nothing_to_the_admitting_devices_store_but_the_row_for_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("agent.db"))
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate!("../device/migrations").run(&pool).await.unwrap();
+        let db = Arc::new(pool);
+        let paired_keys = Arc::new(RwLock::new(HashSet::new()));
+        let members = Members::default();
+        let key = *kotton_crypto::ed25519::verifying_key(&SigningKey::from_bytes(&[23u8; 32])).as_bytes();
+        let node = PairedNode {
+            id: "phone".to_string(),
+            device_did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&key).unwrap(),
+            public_key: key,
+            paired_at: 0,
+            addresses: vec![],
+            relay_url: None,
+            posture: Some(Posture::Full.as_str().to_string()),
+        };
+        let before = rows_by_table(&db).await;
+
+        let admitted = finalize_enrolled_node(&members, &db, &paired_keys, "alice", Posture::Full, crate::pairing::EnrolledNode { node })
+            .await
+            .unwrap();
+
+        let mut after = rows_by_table(&db).await;
+        assert_eq!(after.remove("paired_nodes"), before.get("paired_nodes").map(|n| n + 1), "the device's row");
+        let mut others = before.clone();
+        others.remove("paired_nodes");
+        assert_eq!(after, others, "a table besides the device's row was written");
+        let rows = network_db::list_paired_nodes(&db, "alice").await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.public_key).collect::<Vec<_>>(), vec![key]);
+        let written: Vec<Member> =
+            members.0.lock().unwrap().values().map(|b| serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!(written.iter().map(|m| m.public_key).collect::<Vec<_>>(), vec![key], "the members gained another");
+        assert_eq!(admitted.public_key, key);
     }
 }
 

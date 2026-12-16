@@ -14,7 +14,7 @@
 //! key domains must be **refused at the boundary**: pulling blobs this node's
 //! keys cannot open would store objects nobody can attribute to a key. The
 //! cross-process *happy path* — same identity on both nodes, via enrollment —
-//! lives in `enroll_threshold_sign::file_written_on_one_device_syncs_to_a_joined_device`.
+//! lives in `joined_device::file_written_on_one_device_syncs_to_a_joined_device`.
 //!
 //! History: this test once also exposed a keychain-collision defect — OS
 //! keychain entries are keyed by user_id alone and machine-global, so B's

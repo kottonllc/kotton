@@ -155,7 +155,7 @@ build-all:
 #
 # `kotton_peer::scope` owns the switch and lists what honors it. It used to live in
 # the pairing module and cover only the pairing listener, which is why the QUIC peer
-# listener — bound by peer_sync, introduction and every enroll_threshold_sign
+# listener — bound by peer_sync, introduction and every joined_device
 # case — kept raising the dialog anyway.
 #
 # `scope` is domain-tier, so primitive-tier code cannot consult it. mDNS lives in

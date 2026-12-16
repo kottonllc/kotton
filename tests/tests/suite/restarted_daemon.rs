@@ -661,7 +661,7 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
 /// restarts, its vault reads locked and its person is not answered for their other
 /// devices, and its platform's store holds none of what it was handed.
 /// Unlocked under that passphrase, the vault opens, the person is answered again and the
-/// share reads, from memory.
+/// content key reads, from memory.
 #[tokio::test]
 async fn a_joined_device_restarted_is_locked_and_unanswered_until_its_passphrase_opens_it() {
     use kotton_common::crypto::kdf_labels;
@@ -683,14 +683,13 @@ async fn a_joined_device_restarted_is_locked_and_unanswered_until_its_passphrase
     assert_eq!(cold.custody, CustodyState::Locked, "the restarted device's vault");
     assert_eq!(cold.standing, Some(StandingState::NotStanding), "the restarted device answers for its person");
     for label in [
-        kdf_labels::frost_share(USER),
-        kdf_labels::frost_pubkey_package(USER),
         kdf_labels::operational_cek(USER),
         kdf_labels::operational_cek_epoch(USER),
         kdf_labels::master_secret_keychain_key(USER),
-        kdf_labels::warm_signing_key(USER),
-        kdf_labels::warm_key_delegation(USER),
-    ] {
+    ]
+    .into_iter()
+    .chain(kdf_labels::written_by_an_earlier_build(USER))
+    {
         assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
         assert_eq!(joiner.runtime.secrets().get_secret(&label).unwrap(), None, "{label} reads while locked");
     }
@@ -702,6 +701,6 @@ async fn a_joined_device_restarted_is_locked_and_unanswered_until_its_passphrase
     let opened = joined.get_unlock_state(USER).await.expect("the unlocked device's state");
     assert!(matches!(opened.custody, CustodyState::Open { .. }), "the unlocked vault {:?}", opened.custody);
     assert!(matches!(opened.standing, Some(StandingState::Until { .. })), "unanswered after the unlock: {:?}", opened.standing);
-    assert!(joiner.runtime.secrets().get_secret(&kdf_labels::frost_share(USER)).unwrap().is_some(), "the share reads");
-    assert_eq!(joiner.secrets.get_secret(&kdf_labels::frost_share(USER)).unwrap(), None, "the unlock wrote the share");
+    assert!(joiner.runtime.secrets().get_secret(&kdf_labels::operational_cek(USER)).unwrap().is_some(), "the content key reads");
+    assert_eq!(joiner.secrets.get_secret(&kdf_labels::operational_cek(USER)).unwrap(), None, "the unlock wrote the content key");
 }

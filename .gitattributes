@@ -15,6 +15,10 @@ tests/fixtures/calendar/** -text
 # files byte for byte.
 core/schemas/schemas/kotton/** -text
 
+# The join's committed payload: compared byte for byte with what the issuer's payload
+# pretty-prints, which is LF (core/wire/src/peer.rs).
+core/wire/vectors/join-payload-v1.json -text
+
 # The pinned wire surfaces: `cargo xtask wire-check` compares them byte for byte with what
 # the enums generate, which is LF.
 core/wire/*-surface.txt text eol=lf

@@ -56,20 +56,19 @@
 //! A copy of version 7 (under the credential alone) or 8 (bound to the device as
 //! well) is a set of named entries and a list, `entries`, that names them, in
 //! this order and no other: `master_secret`, `identity_key`, `cek`,
-//! `device_key`, `threshold_share`, `threshold_package`. It holds what a person
-//! holds on a device that has no identity key, such as one that joined: a full
-//! joined device's copy is `master_secret, cek, device_key, threshold_share,
-//! threshold_package`. [`seal_listed_vault`] writes it and [`open_listed_vault`]
+//! `device_key`. It holds what a person holds on a device that has no identity
+//! key, such as one that joined: a full joined device's copy is
+//! `master_secret, cek, device_key`. [`seal_listed_vault`] writes it and [`open_listed_vault`]
 //! opens it; [`seal_vault`] and [`open_vault`] keep versions 1, 2, 5 and 6 as
 //! they were, byte for byte, and refuse the listed form, which the other two
 //! refuse in turn.
 //!
-//! - `master_secret`, `identity_key`, `cek` and `threshold_package` are sealed
-//!   under the unlock key, here. `cek` carries its epoch beside it, in the clear
-//!   (`cek_epoch`): the epoch is not a secret.
-//! - `device_key` and `threshold_share` are sealed under the entry key, by the
-//!   identity code this crate hands the entry wrap to, as the fourth entry of
-//!   versions 5 and 6 is: the credential and the copy do not open either.
+//! - `master_secret`, `identity_key` and `cek` are sealed under the unlock key,
+//!   here. `cek` carries its epoch beside it, in the clear (`cek_epoch`): the
+//!   epoch is not a secret.
+//! - `device_key` is sealed under the entry key, by the identity code this crate
+//!   hands the entry wrap to, as the fourth entry of versions 5 and 6 is: the
+//!   credential and the copy do not open it.
 //! - Every entry's associated data is `u32le(version) ‖ label ‖ 0x1f ‖ the list
 //!   joined by "," ‖ 0x1f ‖ copy_secret_id`, and `cek`'s ends with
 //!   `0x1f ‖ u32le(cek_epoch)`: an entry opens only in a copy of its version,
@@ -78,13 +77,12 @@
 //!
 //! **Which lists are a copy**, held before any key is derived, each refused by
 //! name: `device_key` and `copy_secret_id` are always present; `master_secret`
-//! and `cek` are both present or both absent; `threshold_share` and
-//! `threshold_package` are both present or both absent; `identity_key` is
-//! present only where `master_secret` and `cek` are; and a label outside the six,
-//! a label twice, a list out of order, an entry the list does not name, a listed
-//! entry that is absent, a fixed-size entry of another size and a variable one
-//! over its bound ([`THRESHOLD_SHARE_MAX`], [`THRESHOLD_PACKAGE_MAX`]) are each
-//! refused, as is an epoch with no content key or a content key with none.
+//! and `cek` are both present or both absent; `identity_key` is present only
+//! where `master_secret` and `cek` are; and a label outside the four, a label
+//! twice, a list out of order, an entry the list does not name, a listed entry
+//! that is absent and an entry of another size are each refused, as is an epoch
+//! with no content key or a content key with none. A list naming a label outside
+//! the four is refused in a sentence that says to join the device again.
 
 use anyhow::{bail, Context};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -120,19 +118,10 @@ const LABEL_IDENTITY: &[u8] = b"identity_key";
 const LABEL_CEK: &[u8] = b"cek";
 /// The fourth entry's label in its AAD: the entry holds a person's device key.
 const LABEL_DEVICE_KEY: &[u8] = b"device_key";
-/// A listed copy's entry holding this device's share of the person's threshold key.
-const LABEL_THRESHOLD_SHARE: &[u8] = b"threshold_share";
-/// A listed copy's entry holding the threshold's public package.
-const LABEL_THRESHOLD_PACKAGE: &[u8] = b"threshold_package";
-/// The six labels a listed copy may name, in the one order its list takes.
-const LISTED_LABELS: [&str; 6] =
-    ["master_secret", "identity_key", "cek", "device_key", "threshold_share", "threshold_package"];
+/// The four labels a listed copy may name, in the one order its list takes.
+const LISTED_LABELS: [&str; 4] = ["master_secret", "identity_key", "cek", "device_key"];
 /// The separator between the fields of a listed copy's associated data.
 const FIELD: u8 = 0x1f;
-/// The most bytes a listed copy's threshold share may hold in the clear.
-pub const THRESHOLD_SHARE_MAX: usize = 4 * 1024;
-/// The most bytes a listed copy's threshold package may hold in the clear.
-pub const THRESHOLD_PACKAGE_MAX: usize = 64 * 1024;
 /// HKDF domain separator mixing the device binding into the unlock key.
 const BINDING_INFO: &[u8] = b"kotton:vault:device-binding:v1";
 /// HKDF domain separator making the entry wrap from the unlock key.
@@ -141,6 +130,13 @@ const FOURTH_ENTRY_INFO: &[u8] = b"kotton:vault:fourth-entry:v1";
 /// What [`open_vault`] answers for a copy in the listed form, which
 /// [`open_listed_vault`] opens.
 const IN_THE_LISTED_FORM: &str = "this copy is in the listed form (version 7 or 8), which is opened by its list";
+
+/// What a person is told of a listed copy whose list names a label outside the
+/// four: the refusal of [`open_listed_vault`] for it, made before any key is
+/// derived, whatever the credential.
+pub const A_LIST_NO_COPY_HOLDS: &str = "this copy of the keys lists an entry no copy holds, and this build \
+     does not read it; join this device to the identity again (`kotton device add` on a device that holds it, \
+     then `kotton id join` here)";
 
 /// What a person is told of a copy in the earlier form: the refusal of
 /// [`open_vault`] for it, made before any derivation, whatever the credential.
@@ -204,12 +200,6 @@ pub struct AtRestVault {
     /// The content key's epoch, in the clear, where a listed copy holds `cek`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cek_epoch: Option<u32>,
-    /// A listed copy's threshold share, sealed under the entry key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threshold_share: Option<SealedRoot>,
-    /// A listed copy's threshold package, sealed under the unlock key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threshold_package: Option<SealedRoot>,
 }
 
 impl std::fmt::Debug for AtRestVault {
@@ -313,13 +303,6 @@ impl EntryWrap {
             Some(list) => listed_aad(self.version, LABEL_DEVICE_KEY, list, copy_secret_id, None),
             None => self.aad(),
         }
-    }
-
-    /// The associated data of the threshold share's entry in this listed copy;
-    /// `None` in a copy of version 5 or 6, which holds no share.
-    pub fn threshold_share_aad(&self, copy_secret_id: &str) -> Option<Vec<u8>> {
-        let list = self.listed.as_ref()?;
-        Some(listed_aad(self.version, LABEL_THRESHOLD_SHARE, list, copy_secret_id, None))
     }
 }
 
@@ -566,8 +549,6 @@ pub fn seal_vault(
         copy_secret_id,
         entries: None,
         cek_epoch: None,
-        threshold_share: None,
-        threshold_package: None,
     })
 }
 
@@ -604,7 +585,7 @@ pub fn open_vault(
             vault.version
         )
     };
-    if vault.entries.is_some() || vault.cek_epoch.is_some() || vault.threshold_share.is_some() || vault.threshold_package.is_some() {
+    if vault.entries.is_some() || vault.cek_epoch.is_some() {
         bail!(
             "this vault's version {} names no list and the vault carries a listed copy's field; it is refused \
              rather than opened with what its version does not name",
@@ -664,17 +645,14 @@ pub fn open_vault(
 
 /// What a listed copy seals under the unlock key, in the clear, handed to
 /// [`seal_listed_vault`]: each entry present or absent as the copy will list it,
-/// every plaintext zeroed when dropped. `threshold_share` says whether the
-/// sealer of the entries under the entry key seals a share; neither it nor the
-/// device key passes through here.
+/// every plaintext zeroed when dropped. The device key does not pass through
+/// here: the sealer of the entry under the entry key seals it.
 #[derive(Default)]
 pub struct ListedEntries {
     pub master_secret: Option<Zeroizing<[u8; 32]>>,
     pub identity_key: Option<Zeroizing<[u8; 32]>>,
     /// The content key and its epoch.
     pub cek: Option<(Zeroizing<[u8; 32]>, u32)>,
-    pub threshold_package: Option<Zeroizing<Vec<u8>>>,
-    pub threshold_share: bool,
 }
 
 impl ListedEntries {
@@ -685,19 +663,16 @@ impl ListedEntries {
             self.identity_key.is_some(),
             self.cek.is_some(),
             true,
-            self.threshold_share,
-            self.threshold_package.is_some(),
         ];
         LISTED_LABELS.iter().zip(present).filter(|(_, p)| *p).map(|(l, _)| (*l).to_string()).collect()
     }
 }
 
 /// What the sealer of a listed copy's entries under the entry key hands back:
-/// the device key's entry and, where the copy lists one, the share's, each
-/// already sealed, and the identifier of the copy secret they are sealed under.
+/// the device key's entry, already sealed, and the identifier of the copy
+/// secret it is sealed under.
 pub struct ListedSealed {
     pub device_key: SealedRoot,
-    pub threshold_share: Option<SealedRoot>,
     pub copy_secret_id: String,
 }
 
@@ -714,47 +689,30 @@ pub struct OpenedListed {
     pub identity_key: Option<Zeroizing<[u8; 32]>>,
     /// The content key and its epoch.
     pub cek: Option<(Zeroizing<[u8; 32]>, u32)>,
-    pub threshold_package: Option<Zeroizing<Vec<u8>>>,
     pub sealed: SealedUnderTheEntryKey,
 }
 
-/// A listed copy's entries under the entry key, as [`open_listed_vault`] answers
-/// them: still sealed, with the copy secret's identifier and the entry wrap,
+/// A listed copy's entry under the entry key, as [`open_listed_vault`] answers
+/// it: still sealed, with the copy secret's identifier and the entry wrap,
 /// and nothing that opens them. Its fields are private and its one method
 /// consumes it.
 pub struct SealedUnderTheEntryKey {
     device_key: SealedRoot,
-    threshold_share: Option<SealedRoot>,
     copy_secret_id: String,
     wrap: EntryWrap,
 }
 
 impl SealedUnderTheEntryKey {
-    /// The device key's entry, the share's where the copy lists one, the copy
-    /// secret's identifier and the entry wrap: this consumed.
-    pub fn into_parts(self) -> (SealedRoot, Option<SealedRoot>, String, EntryWrap) {
-        (self.device_key, self.threshold_share, self.copy_secret_id, self.wrap)
+    /// The device key's entry, the copy secret's identifier and the entry wrap:
+    /// this consumed.
+    pub fn into_parts(self) -> (SealedRoot, String, EntryWrap) {
+        (self.device_key, self.copy_secret_id, self.wrap)
     }
 }
 
-/// Whether `sealed` has the shape of one sealed entry of at most `max` bytes in
-/// the clear: a 12-byte nonce and 16 to `max + 16` bytes of ciphertext, in
-/// lowercase hex.
-fn is_a_sealed_entry_of_at_most(sealed: &SealedRoot, max: usize) -> bool {
-    let hex = |text: &str| text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    let tag = CHACHA20_POLY1305.tag_len();
-    let len = sealed.ciphertext.len();
-    sealed.nonce.len() == 24
-        && hex(&sealed.nonce)
-        && len.is_multiple_of(2)
-        && len / 2 > tag
-        && len / 2 <= max + tag
-        && hex(&sealed.ciphertext)
-}
-
 /// Seal a listed copy (version 7, or 8 where `binding` is given) under `pin`:
-/// the entries of `entries` under the unlock key here, and the device key and
-/// share by `seal`, handed the entry wrap. A fresh salt is generated. The copy's
+/// the entries of `entries` under the unlock key here, and the device key by
+/// `seal`, handed the entry wrap. A fresh salt is generated. The copy's
 /// list is the entries present, in their one order; the copy is held to the
 /// rules every listed copy is opened under before it is answered, so a seal
 /// never writes a copy its open would refuse.
@@ -771,18 +729,10 @@ pub fn seal_listed_vault(
     let version = if binding.is_some() { VERSION_BOUND_LISTED } else { VERSION_LISTED };
     let list = entries.list();
     let joined = list.join(",");
-    if let Some(package) = &entries.threshold_package {
-        if package.len() > THRESHOLD_PACKAGE_MAX {
-            bail!("the threshold package handed to the seal is over {THRESHOLD_PACKAGE_MAX} bytes");
-        }
-    }
     let u = unlock_key(pin, &salt, binding)?;
     let sealed = seal(&entry_wrap_listed(&u, version, Some(joined.clone())))?;
     if !is_one_sealed_entry(&sealed.device_key) || !is_a_copy_secret_id(&sealed.copy_secret_id) {
         bail!("the device key handed to the seal is not one sealed entry and a copy secret's identifier");
-    }
-    if sealed.threshold_share.is_some() != entries.threshold_share {
-        bail!("the seal was handed a threshold share where the copy lists none, or none where it lists one");
     }
     let id = sealed.copy_secret_id.as_str();
     let under_u = |label: &[u8], plain: &[u8], epoch: Option<u32>| {
@@ -798,12 +748,6 @@ pub fn seal_listed_vault(
         copy_secret_id: Some(sealed.copy_secret_id.clone()),
         entries: Some(list),
         cek_epoch: entries.cek.as_ref().map(|(_, epoch)| *epoch),
-        threshold_share: sealed.threshold_share,
-        threshold_package: entries
-            .threshold_package
-            .as_ref()
-            .map(|p| under_u(LABEL_THRESHOLD_PACKAGE, p, None))
-            .transpose()?,
     };
     listed_rules(&vault)?;
     Ok(vault)
@@ -812,16 +756,16 @@ pub fn seal_listed_vault(
 /// The rules a listed copy is held to before any key is derived, each broken
 /// one refused by name: the list names exactly the entries present, in their one
 /// order, each once; `device_key` and `copy_secret_id` are present; the master
-/// secret and the content key go together, the share and the package go
-/// together, and the identity key only beside the first two; the epoch goes with
-/// the content key; each entry has its shape.
+/// secret and the content key go together, and the identity key only beside
+/// them; the epoch goes with the content key; each entry has its shape. A label
+/// outside the four is refused first, in [`A_LIST_NO_COPY_HOLDS`].
 fn listed_rules(vault: &AtRestVault) -> anyhow::Result<()> {
     let Some(list) = &vault.entries else {
         bail!("this listed copy carries no list; it is refused rather than read")
     };
     for label in list {
         if !LISTED_LABELS.contains(&label.as_str()) {
-            bail!("this listed copy names an entry no copy holds ({label:?}); it is refused rather than read");
+            bail!("{A_LIST_NO_COPY_HOLDS}");
         }
     }
     for (i, label) in list.iter().enumerate() {
@@ -833,13 +777,11 @@ fn listed_rules(vault: &AtRestVault) -> anyhow::Result<()> {
     if list.windows(2).any(|pair| order(&pair[0]) > order(&pair[1])) {
         bail!("this listed copy's list is out of order; it is refused rather than read");
     }
-    let present: [(&str, bool); 6] = [
+    let present: [(&str, bool); 4] = [
         ("master_secret", vault.master_secret.is_some()),
         ("identity_key", vault.identity_key.is_some()),
         ("cek", vault.cek.is_some()),
         ("device_key", vault.device_key.is_some()),
-        ("threshold_share", vault.threshold_share.is_some()),
-        ("threshold_package", vault.threshold_package.is_some()),
     ];
     for (label, is) in present {
         let named = list.iter().any(|l| l == label);
@@ -857,9 +799,6 @@ fn listed_rules(vault: &AtRestVault) -> anyhow::Result<()> {
     if has("master_secret") != has("cek") {
         bail!("this listed copy holds one of the master secret and the content key without the other; it is refused");
     }
-    if has("threshold_share") != has("threshold_package") {
-        bail!("this listed copy holds one of the threshold share and its package without the other; it is refused");
-    }
     if has("identity_key") && !has("master_secret") {
         bail!("this listed copy holds an identity key without the master secret and the content key; it is refused");
     }
@@ -872,12 +811,6 @@ fn listed_rules(vault: &AtRestVault) -> anyhow::Result<()> {
     let fixed = [&vault.master_secret, &vault.identity_key, &vault.cek, &vault.device_key];
     if fixed.into_iter().flatten().any(|entry| !is_one_sealed_entry(entry)) {
         bail!("this listed copy holds a 32-byte entry of another size; it is refused rather than read");
-    }
-    if vault.threshold_share.as_ref().is_some_and(|e| !is_a_sealed_entry_of_at_most(e, THRESHOLD_SHARE_MAX)) {
-        bail!("this listed copy's threshold share is not one sealed entry of at most {THRESHOLD_SHARE_MAX} bytes");
-    }
-    if vault.threshold_package.as_ref().is_some_and(|e| !is_a_sealed_entry_of_at_most(e, THRESHOLD_PACKAGE_MAX)) {
-        bail!("this listed copy's threshold package is not one sealed entry of at most {THRESHOLD_PACKAGE_MAX} bytes");
     }
     Ok(())
 }
@@ -931,7 +864,6 @@ pub fn open_listed_vault(vault: &AtRestVault, pin: &str, binding: Option<&[u8; 3
         Some(epoch) => thirty_two(LABEL_CEK, &vault.cek, Some(epoch))?.map(|key| (key, epoch)),
         None => None,
     };
-    let threshold_package = vault.threshold_package.as_ref().map(|p| open(LABEL_THRESHOLD_PACKAGE, p, None)).transpose()?;
     let Some(device_key) = vault.device_key.clone() else {
         bail!("this listed copy holds no device key; a copy at a device always holds one")
     };
@@ -939,10 +871,8 @@ pub fn open_listed_vault(vault: &AtRestVault, pin: &str, binding: Option<&[u8; 3
         master_secret,
         identity_key,
         cek,
-        threshold_package,
         sealed: SealedUnderTheEntryKey {
             device_key,
-            threshold_share: vault.threshold_share.clone(),
             copy_secret_id: id,
             wrap: entry_wrap_listed(&u, vault.version, Some(list)),
         },
@@ -1380,20 +1310,12 @@ mod tests {
         }
     }
 
-    const SHARE: &[u8] = b"a share, as the join hands it";
-    const PACKAGE: &[u8] = b"the threshold's public package";
-
-    /// Seals a listed copy's device key, and its share where it lists one, under
-    /// the cases' stand-in for the entry key and `id`.
+    /// Seals a listed copy's device key under the cases' stand-in for the entry
+    /// key and `id`.
     fn listed_sealer(id: &'static str) -> impl Fn(&EntryWrap) -> anyhow::Result<ListedSealed> {
         move |wrap: &EntryWrap| {
             let key = cases_entry_key(wrap, &SECRET);
-            Ok(ListedSealed {
-                device_key: seal_bytes(&key, &wrap.device_key_aad(id), &DEVICE_KEY)?,
-                threshold_share: wrap.threshold_share_aad(id).filter(|_| wrap.listed.as_deref().unwrap().contains("threshold_share"))
-                    .map(|aad| seal_bytes(&key, &aad, SHARE)).transpose()?,
-                copy_secret_id: id.to_string(),
-            })
+            Ok(ListedSealed { device_key: seal_bytes(&key, &wrap.device_key_aad(id), &DEVICE_KEY)?, copy_secret_id: id.to_string() })
         }
     }
 
@@ -1405,15 +1327,11 @@ mod tests {
                 if identity && !data {
                     continue;
                 }
-                for threshold in [false, true] {
-                    out.push(ListedEntries {
-                        master_secret: data.then(|| Zeroizing::new([1u8; 32])),
-                        identity_key: identity.then(|| Zeroizing::new([2u8; 32])),
-                        cek: data.then(|| (Zeroizing::new([3u8; 32]), 9)),
-                        threshold_package: threshold.then(|| Zeroizing::new(PACKAGE.to_vec())),
-                        threshold_share: threshold,
-                    });
-                }
+                out.push(ListedEntries {
+                    master_secret: data.then(|| Zeroizing::new([1u8; 32])),
+                    identity_key: identity.then(|| Zeroizing::new([2u8; 32])),
+                    cek: data.then(|| (Zeroizing::new([3u8; 32]), 9)),
+                });
             }
         }
         out
@@ -1424,8 +1342,6 @@ mod tests {
             master_secret: Some(Zeroizing::new([1u8; 32])),
             identity_key: None,
             cek: Some((Zeroizing::new([3u8; 32]), 9)),
-            threshold_package: Some(Zeroizing::new(PACKAGE.to_vec())),
-            threshold_share: true,
         }
     }
 
@@ -1433,18 +1349,17 @@ mod tests {
         seal_listed_vault("123456", &joined_entries(), binding, &listed_sealer(ID)).unwrap()
     }
 
-    /// The entries under the entry key, opened as the identity code opens them.
-    fn open_under_the_entry_key(sealed: SealedUnderTheEntryKey, secret: &[u8; 32]) -> anyhow::Result<([u8; 32], Option<Vec<u8>>)> {
-        let (device_key, share, id, wrap) = sealed.into_parts();
+    /// The device key under the entry key, opened as the identity code opens it.
+    fn open_under_the_entry_key(sealed: SealedUnderTheEntryKey, secret: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
+        let (device_key, id, wrap) = sealed.into_parts();
         let key = cases_entry_key(&wrap, secret);
         let dk = open_bytes(&key, &wrap.device_key_aad(&id), &device_key)?;
-        let share = share.map(|s| open_bytes(&key, &wrap.threshold_share_aad(&id).unwrap(), &s).map(|p| p.to_vec())).transpose()?;
-        Ok((dk.as_slice().try_into().unwrap(), share))
+        Ok(dk.as_slice().try_into().unwrap())
     }
 
     /// **Versions 7 and 8 round-trip for each list the rules allow**, the copy
     /// listing what it holds in the one order, and the credential and the copy
-    /// open neither entry under the entry key.
+    /// do not open the entry under the entry key.
     #[test]
     fn a_listed_copy_round_trips_for_each_allowed_list() {
         for binding in [None, Some(&BINDING)] {
@@ -1455,19 +1370,57 @@ mod tests {
                 assert_eq!(v.entries.as_deref().unwrap(), entries.list().as_slice());
                 assert_eq!(v.entry_labels(), entries.list());
                 let text = serde_json::to_string(&v).unwrap();
-                assert!(!text.contains(&hex::encode(DEVICE_KEY)) && !text.contains(&hex::encode(SHARE)));
+                assert!(!text.contains(&hex::encode(DEVICE_KEY)));
                 let read: AtRestVault = serde_json::from_str(&text).unwrap();
                 let opened = open_listed_vault(&read, "123456", binding).unwrap();
                 assert_eq!(opened.master_secret.as_deref(), entries.master_secret.as_deref());
                 assert_eq!(opened.identity_key.as_deref(), entries.identity_key.as_deref());
                 assert_eq!(opened.cek.as_ref().map(|(k, e)| (**k, *e)), entries.cek.as_ref().map(|(k, e)| (**k, *e)));
-                assert_eq!(opened.threshold_package.as_deref().map(|p| p.to_vec()), entries.threshold_package.as_deref().map(|p| p.to_vec()));
-                let (dk, share) = open_under_the_entry_key(opened.sealed, &SECRET).unwrap();
-                assert_eq!(dk, DEVICE_KEY);
-                assert_eq!(share.as_deref(), entries.threshold_share.then_some(SHARE));
+                assert_eq!(open_under_the_entry_key(opened.sealed, &SECRET).unwrap(), DEVICE_KEY);
                 let opened = open_listed_vault(&read, "123456", binding).unwrap();
-                assert!(open_under_the_entry_key(opened.sealed, &[6u8; 32]).is_err(), "another secret opens neither");
+                assert!(open_under_the_entry_key(opened.sealed, &[6u8; 32]).is_err(), "another secret opens it");
                 assert!(open_vault(&read, "123456", binding).is_err(), "the old open refuses the listed form");
+            }
+        }
+    }
+
+    /// **A copy lists at most four entries, and any other list is refused
+    /// before a key is derived.** The labels are the master secret, the
+    /// identity key, the content key and the device key, in that order, and
+    /// every list a seal writes is of them. A list that names any label besides
+    /// them — beside a joined device's three, beside a full copy's four, before
+    /// them, or with the device key alone — is refused in the one sentence that
+    /// says to join the device again, under the credential and under a wrong
+    /// one alike, and never as an entry that did not open: no key was derived.
+    #[test]
+    fn a_copy_lists_at_most_four_entries_and_any_other_list_is_refused_before_a_key_is_derived() {
+        assert_eq!(LISTED_LABELS, ["master_secret", "identity_key", "cek", "device_key"]);
+        for entries in every_allowed_list() {
+            let v = seal_listed_vault("123456", &entries, None, &listed_sealer(ID)).unwrap();
+            let listed = v.entries.unwrap();
+            assert!(listed.len() <= 4 && listed.iter().all(|l| LISTED_LABELS.contains(&l.as_str())), "{listed:?}");
+        }
+        assert!(A_LIST_NO_COPY_HOLDS.contains("join this device to the identity again"), "{A_LIST_NO_COPY_HOLDS}");
+
+        let joined = seal_joined(None);
+        let full = seal_listed_vault("123456", &every_allowed_list().pop().unwrap(), None, &listed_sealer(ID)).unwrap();
+        let with = |v: &AtRestVault, list: &[&str]| {
+            let mut v = v.clone();
+            v.entries = Some(list.iter().map(|s| s.to_string()).collect());
+            v
+        };
+        let unknown = ["an_entry_no_copy_holds", "seed32", "another_entry"];
+        let lists = [
+            with(&joined, &["master_secret", "cek", "device_key", unknown[0], unknown[2]]),
+            with(&joined, &["master_secret", "cek", "device_key", unknown[1]]),
+            with(&full, &["master_secret", "identity_key", "cek", "device_key", unknown[0]]),
+            with(&joined, &[unknown[1], "master_secret", "cek", "device_key"]),
+            with(&joined, &["device_key", unknown[2]]),
+        ];
+        for v in lists {
+            for pin in ["123456", "654321"] {
+                let err = open_listed_vault(&v, pin, None).err().unwrap_or_else(|| panic!("{:?}: opened", v.entries)).to_string();
+                assert_eq!(err, A_LIST_NO_COPY_HOLDS, "{:?}", v.entries);
             }
         }
     }
@@ -1481,18 +1434,16 @@ mod tests {
         type Edit = Box<dyn Fn(&mut AtRestVault)>;
         let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let cases: Vec<(&str, Edit, &str)> = vec![
-            ("no device key", Box::new(move |v| { v.device_key = None; v.entries = list(&["master_secret", "cek", "threshold_share", "threshold_package"]) }), "holds no device key or names no copy secret"),
+            ("no device key", Box::new(move |v| { v.device_key = None; v.entries = list(&["master_secret", "cek"]) }), "holds no device key or names no copy secret"),
             ("no identifier", Box::new(|v| v.copy_secret_id = None), "holds no device key or names no copy secret"),
-            ("master without cek", Box::new(move |v| { v.cek = None; v.cek_epoch = None; v.entries = list(&["master_secret", "device_key", "threshold_share", "threshold_package"]) }), "master secret and the content key without the other"),
-            ("share without package", Box::new(move |v| { v.threshold_package = None; v.entries = list(&["master_secret", "cek", "device_key", "threshold_share"]) }), "threshold share and its package without the other"),
-            ("identity alone", Box::new(move |v| { v.master_secret = None; v.cek = None; v.cek_epoch = None; v.identity_key = other.identity_key.clone(); v.entries = list(&["identity_key", "device_key", "threshold_share", "threshold_package"]) }), "identity key without the master secret"),
-            ("a seventh label", Box::new(move |v| v.entries = list(&["master_secret", "cek", "device_key", "threshold_share", "threshold_package", "seed32"])), "names an entry no copy holds"),
-            ("a label twice", Box::new(move |v| v.entries = list(&["master_secret", "cek", "cek", "device_key", "threshold_share", "threshold_package"])), "names the entry cek twice"),
-            ("out of order", Box::new(move |v| v.entries = list(&["cek", "master_secret", "device_key", "threshold_share", "threshold_package"])), "list is out of order"),
-            ("an entry the list does not name", Box::new(move |v| v.entries = list(&["master_secret", "cek", "device_key"])), "holds an entry its list does not name"),
-            ("a listed entry absent", Box::new(|v| v.threshold_package = None), "names an entry it does not hold (threshold_package)"),
+            ("master without cek", Box::new(move |v| { v.cek = None; v.cek_epoch = None; v.entries = list(&["master_secret", "device_key"]) }), "master secret and the content key without the other"),
+            ("identity alone", Box::new(move |v| { v.master_secret = None; v.cek = None; v.cek_epoch = None; v.identity_key = other.identity_key.clone(); v.entries = list(&["identity_key", "device_key"]) }), "identity key without the master secret"),
+            ("a fifth label", Box::new(move |v| v.entries = list(&["master_secret", "cek", "device_key", "seed32"])), A_LIST_NO_COPY_HOLDS),
+            ("a label twice", Box::new(move |v| v.entries = list(&["master_secret", "cek", "cek", "device_key"])), "names the entry cek twice"),
+            ("out of order", Box::new(move |v| v.entries = list(&["cek", "master_secret", "device_key"])), "list is out of order"),
+            ("an entry the list does not name", Box::new(move |v| v.entries = list(&["device_key"])), "holds an entry its list does not name"),
+            ("a listed entry absent", Box::new(|v| v.master_secret = None), "names an entry it does not hold (master_secret)"),
             ("a fixed entry of another size", Box::new(|v| v.cek.as_mut().unwrap().ciphertext.push_str("00")), "32-byte entry of another size"),
-            ("a variable entry over its bound", Box::new(|v| v.threshold_share.as_mut().unwrap().ciphertext = "00".repeat(THRESHOLD_SHARE_MAX + 17)), "threshold share is not one sealed entry"),
             ("an epoch with no content key", Box::new(|v| v.cek_epoch = None), "content key and its epoch do not go together"),
             ("no list", Box::new(|v| v.entries = None), "carries no list"),
         ];
@@ -1517,35 +1468,32 @@ mod tests {
         let opens = |v: &AtRestVault| open_listed_vault(v, "123456", None).map(|_| ()).err().map(|e| e.to_string());
         assert_eq!(opens(&a), None);
 
-        // Moved: b's package into a, under the same credential and list.
+        // Moved: b's master secret into a, under the same credential and list.
         let mut moved = a.clone();
-        moved.threshold_package = b.threshold_package.clone();
-        assert!(opens(&moved).unwrap().contains("the entry threshold_package of this copy does not open"));
+        moved.master_secret = b.master_secret.clone();
+        assert!(opens(&moved).unwrap().contains("the entry master_secret of this copy does not open"));
 
         // Re-labelled: the master secret's ciphertext in the content key's place.
         let mut relabelled = a.clone();
         relabelled.cek = a.master_secret.clone();
         assert!(opens(&relabelled).unwrap().contains("the entry cek of this copy does not open"));
 
-        // The list edited: a co-signer's list over a full copy's entries is refused by the
-        // rules; a list kept in shape and rewritten around the same entries fails to open.
-        let mut listed = seal_listed_vault("123456", &every_allowed_list()[3], None, &listed_sealer(ID)).unwrap();
-        assert_eq!(listed.entries.as_deref().unwrap(), ["master_secret", "cek", "device_key", "threshold_share", "threshold_package"]);
-        let full = listed.clone();
-        listed.identity_key = seal_listed_vault("123456", &every_allowed_list()[5], None, &listed_sealer(ID)).unwrap().identity_key;
-        listed.entries = Some(["master_secret", "identity_key", "cek", "device_key", "threshold_share", "threshold_package"].map(String::from).to_vec());
+        // The list edited: a list kept in shape and rewritten around the same entries
+        // fails to open.
+        let mut listed = seal_joined(None);
+        assert_eq!(listed.entries.as_deref().unwrap(), ["master_secret", "cek", "device_key"]);
+        listed.identity_key = seal_listed_vault("123456", &every_allowed_list()[2], None, &listed_sealer(ID)).unwrap().identity_key;
+        listed.entries = Some(["master_secret", "identity_key", "cek", "device_key"].map(String::from).to_vec());
         assert!(opens(&listed).unwrap().contains("the entry master_secret of this copy does not open"), "the list is in every entry");
-        let _ = full;
 
         // The identifier edited: every entry names it.
         let mut renamed = a.clone();
         renamed.copy_secret_id = Some("cd".repeat(16));
         assert!(opens(&renamed).unwrap().contains("the entry master_secret of this copy does not open"));
         let opened = open_listed_vault(&a, "123456", None).unwrap();
-        let (dk, share, _, wrap) = opened.sealed.into_parts();
+        let (dk, _, wrap) = opened.sealed.into_parts();
         let key = cases_entry_key(&wrap, &SECRET);
         assert!(open_bytes(&key, &wrap.device_key_aad(&"cd".repeat(16)), &dk).is_err(), "nor does the device key under another identifier");
-        assert!(open_bytes(&key, &wrap.threshold_share_aad(&"cd".repeat(16)).unwrap(), &share.unwrap()).is_err());
 
         // The epoch edited: the master secret opens, and the content key, which carries the epoch, does not.
         let mut epoch = a.clone();
@@ -1561,39 +1509,19 @@ mod tests {
         assert!(open_listed_vault(&eight, "123456", None).is_err());
     }
 
-    /// The seal refuses a share where its list names none, none where it names
-    /// one, a package over its bound, and an entry or identifier of the wrong shape.
+    /// The seal refuses a device key or an identifier of the wrong shape.
     #[test]
-    fn a_listed_seal_refuses_what_its_list_does_not_name() {
-        let no_share = |wrap: &EntryWrap| -> anyhow::Result<ListedSealed> {
-            Ok(ListedSealed { threshold_share: None, ..listed_sealer(ID)(wrap)? })
-        };
-        assert!(seal_listed_vault("123456", &joined_entries(), None, &no_share).is_err());
-        let mut no_threshold = joined_entries();
-        no_threshold.threshold_share = false;
-        no_threshold.threshold_package = None;
-        let extra = |wrap: &EntryWrap| -> anyhow::Result<ListedSealed> {
-            Ok(ListedSealed { threshold_share: Some(listed_sealer(ID)(wrap)?.device_key), ..listed_sealer(ID)(wrap)? })
-        };
-        assert!(seal_listed_vault("123456", &no_threshold, None, &extra).is_err());
-        let mut big = joined_entries();
-        big.threshold_package = Some(Zeroizing::new(vec![0; THRESHOLD_PACKAGE_MAX + 1]));
-        assert!(seal_listed_vault("123456", &big, None, &listed_sealer(ID)).is_err());
+    fn a_listed_seal_refuses_an_entry_or_identifier_of_the_wrong_shape() {
         let short_id = |wrap: &EntryWrap| -> anyhow::Result<ListedSealed> {
             Ok(ListedSealed { copy_secret_id: "abab".into(), ..listed_sealer(ID)(wrap)? })
         };
         assert!(seal_listed_vault("123456", &joined_entries(), None, &short_id).is_err());
-    }
-
-    /// The bounds hold what the tree makes: a 2-of-2 split's share and package,
-    /// in the text the join hands them in, are well inside them.
-    #[test]
-    fn a_two_of_two_share_and_package_are_inside_the_bounds() {
-        let (shares, package, _did) = crate::provider::frost::split_existing_identity(&[7u8; 32], 2, 2).unwrap();
-        for (_, share) in &shares {
-            assert!(share.len() < THRESHOLD_SHARE_MAX, "{}", share.len());
-        }
-        assert!(package.len() < THRESHOLD_PACKAGE_MAX, "{}", package.len());
+        let short_key = |wrap: &EntryWrap| -> anyhow::Result<ListedSealed> {
+            let mut sealed = listed_sealer(ID)(wrap)?;
+            sealed.device_key.ciphertext.truncate(10);
+            Ok(sealed)
+        };
+        assert!(seal_listed_vault("123456", &joined_entries(), None, &short_key).is_err());
     }
 
     /// A copy's `Debug` names its version and list, and nothing sealed and no identifier.
@@ -1601,7 +1529,7 @@ mod tests {
     fn a_copys_debug_says_its_version_and_list_alone() {
         let v = seal_joined(None);
         let said = format!("{v:?}");
-        assert!(said.contains('7') && said.contains("threshold_share"), "{said}");
+        assert!(said.contains('7') && said.contains("device_key"), "{said}");
         assert!(!said.contains(ID) && !said.contains(&v.salt) && !said.contains(&v.device_key.as_ref().unwrap().ciphertext), "{said}");
     }
 

@@ -104,10 +104,9 @@ mod enrollment_tests {
     }
 
     /// The half-provisioned state is not resolvable. A device holding the CEK
-    /// alone — the shape of a device joined by FROST before distributed signing — must report
-    /// *no* data capability rather than a partial one, so a `Full` enrollment
-    /// from it fails loudly instead of producing another device that cannot
-    /// open the fleet's record log.
+    /// alone must report *no* data capability rather than a partial one, so a
+    /// `Full` enrollment from it fails loudly instead of producing another
+    /// device that cannot open the fleet's record log.
     #[test]
     fn a_cek_without_the_db_root_is_not_a_data_capability() {
         let secrets = MemorySecrets::new();

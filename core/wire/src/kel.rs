@@ -13,8 +13,7 @@
 //! tier-03 (`kotton-providers-crypto`), which owns the crypto primitives. Keeping
 //! the canonical form here means every tier produces byte-identical pre-images.
 //!
-//! The canonical form follows the codebase's existing signed-message convention
-//! (`WarmKeyDelegation::signing_message`): a **domain-tagged, newline-joined**
+//! The canonical form is a **domain-tagged, newline-joined**
 //! string of **hex-encoded** fields in a **fixed order**, so there is no
 //! map/key-order ambiguity and no dependency on a canonical serializer.
 //!
@@ -114,16 +113,17 @@ impl std::fmt::Display for Aid {
     }
 }
 
-/// The authoritative operational key-state a KEL event installs: a FROST group key
-/// (RFC-0034 resolved FROST-aggregate-under-the-AID) with its threshold `M` of `N`.
-/// A degenerate 1-of-1 (`threshold == participants == 1`) is a single-device state.
+/// The operational key-state a KEL event installs: the identity's operational
+/// Ed25519 key, the key the identity signs under, with a count `threshold` of
+/// `participants`. Every event this build writes names 1 of
+/// 1: the key is one Ed25519 key, held whole and never split.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyState {
-    /// The Ed25519 group verifying key (a FROST aggregate verifies as plain Ed25519).
+    /// The identity's operational Ed25519 verifying key.
     pub group_key: [u8; 32],
-    /// M — signatures required.
+    /// How many signatures the key state requires: 1 in every event this build writes.
     pub threshold: u16,
-    /// N — total signers.
+    /// How many keys the key state names: 1 in every event this build writes.
     pub participants: u16,
 }
 

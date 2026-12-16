@@ -40,7 +40,7 @@
 //!   - no manifest turns on a feature of the library that adds a check other than the two
 //!     methods `clippy.toml` names, or loosens the strict one ([`FEATURES`]);
 //!   - the threshold library is [`THRESHOLD_CORE`] and every package a lockfile records as
-//!     depending on it, directly or through another such package (`threshold_packages`);
+//!     depending on it, directly or through another such package (`library_packages`);
 //!     `kotton-crypto` ([`THRESHOLD_HOME_PACKAGE`]) is the one package it never passes through;
 //!   - in every lockfile it reads, no package of the tree (one with no `source`) but
 //!     `kotton-crypto` has a dependency edge to a package of the library, whatever key or path
@@ -136,7 +136,7 @@ const LIBRARY: &str = "ed25519-dalek";
 /// The core of the threshold-signing library, by its package name. The library is this package
 /// and every package a lockfile read records as depending on it, directly or through another
 /// such package, with or without a `source` and [`THRESHOLD_HOME_PACKAGE`] alone left out
-/// (`threshold_packages`): each of them reaches the core's own checks, as `frost-ed25519` and
+/// (`library_packages`): each of them reaches the core's own checks, as `frost-ed25519` and
 /// `frost-rerandomized` re-export it.
 pub(crate) const THRESHOLD_CORE: &str = "frost-core";
 
@@ -628,7 +628,7 @@ fn read_lockfiles(lockfiles: &[(String, String)]) -> Result<Vec<(String, LockPac
 
 /// The threshold library as the lockfiles read record it: the lockfiles (the root's
 /// `Cargo.lock`, then every `Cargo.lock` under the code roots), every package they record, and
-/// the library's packages among them (`threshold_packages`). `ed25519-check` and
+/// the library's packages among them (`library_packages`). `ed25519-check` and
 /// `threshold-surface-check` both read the library through this, so a package one counts as
 /// the library the other does too. A lockfile missing at the root, unreadable or not parsing is
 /// the error, naming the file.
@@ -651,7 +651,7 @@ pub(crate) fn threshold_library(root: &Path) -> Result<ThresholdLibrary, String>
         lockfiles.push((rel(root, path), text));
     }
     let packages = read_lockfiles(&lockfiles)?;
-    let library = threshold_packages(&packages);
+    let library = library_packages(&packages);
     Ok(ThresholdLibrary { lockfiles, packages, library })
 }
 
@@ -670,7 +670,7 @@ pub(crate) struct ThresholdLibrary {
 /// reaches the core through another is one. Every package is read, with or without a `source`,
 /// so a path or `[patch]` copy of the library is the library; [`THRESHOLD_HOME_PACKAGE`] alone
 /// is never added, so its dependents are not the library.
-fn threshold_packages(packages: &[(String, LockPackage)]) -> BTreeSet<String> {
+fn library_packages(packages: &[(String, LockPackage)]) -> BTreeSet<String> {
     let mut library = BTreeSet::from([THRESHOLD_CORE.to_string()]);
     loop {
         let before = library.len();
@@ -706,7 +706,7 @@ fn edge_findings(packages: &[(String, LockPackage)], threshold: &BTreeSet<String
 }
 
 /// No manifest but [`THRESHOLD_HOME`] lists a package of the threshold library (`threshold`,
-/// from `threshold_packages`), in any dependency table, inline or table form, renamed or not,
+/// from `library_packages`), in any dependency table, inline or table form, renamed or not,
 /// or inherited (`workspace = true`) from the `[workspace.dependencies]` of an enclosing
 /// manifest with a `[workspace]` under a key that names one. A workspace encloses a manifest
 /// here by path, its directory being the workspace's or under it, not by cargo's `members` and
@@ -1525,7 +1525,7 @@ dependencies = [
 
         let root = crate::out::root();
         let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-        let library = threshold_packages(&read_lockfiles(&[("Cargo.lock".to_string(), lock)]).unwrap());
+        let library = library_packages(&read_lockfiles(&[("Cargo.lock".to_string(), lock)]).unwrap());
         for p in ["frost-core", "frost-ed25519", "frost-rerandomized"] {
             assert!(library.contains(p), "{p}: {library:?}");
         }
@@ -1561,7 +1561,7 @@ dependencies = [
     /// depends on kotton-crypto, which is the provider the rule sends every caller to.
     #[test]
     fn a_package_of_the_tree_is_not_the_threshold_library() {
-        let library = threshold_packages(&read_lockfiles(&[("Cargo.lock".to_string(), FIXTURE_LOCK.to_string())]).unwrap());
+        let library = library_packages(&read_lockfiles(&[("Cargo.lock".to_string(), FIXTURE_LOCK.to_string())]).unwrap());
         let expected: BTreeSet<String> = ["frost-core", "frost-ed25519", "frost-rerandomized"].map(str::to_string).into();
         assert_eq!(library, expected);
         let member = "[package]\nname = \"kotton-org\"\n\n[dependencies]\nkotton-crypto = { path = \"../crypto\" }\n";
@@ -1654,7 +1654,7 @@ dependencies = [
         assert!(found.iter().any(|f| f.starts_with("Cargo.lock: frost-ed25519 depends on frost-core")), "{found:#?}");
         assert!(found.iter().any(|f| f.starts_with("Cargo.lock: frost-ed25519 depends on frost-rerandomized")), "{found:#?}");
         assert!(found.iter().any(|f| f.starts_with("Cargo.lock: kotton-vault depends on frost-ed25519")), "{found:#?}");
-        let library = threshold_packages(&read_lockfiles(&[("Cargo.lock".to_string(), lock)]).unwrap());
+        let library = library_packages(&read_lockfiles(&[("Cargo.lock".to_string(), lock)]).unwrap());
         assert!(library.contains("frost-ed25519"), "{library:?}");
     }
 

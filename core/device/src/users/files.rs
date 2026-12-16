@@ -263,7 +263,7 @@ pub async fn read_sealed(
 /// arrives as a run of `WriteSealed` chunks. The content hash in the key means
 /// two writers pushing *different* content to one path never share a buffer, so
 /// they cannot interleave; identical content shares one buffer (idempotent).
-/// Shared for the peer listener's lifetime, like the FROST participant.
+/// Shared for the peer listener's lifetime.
 pub type SealedReassembly =
     Arc<tokio::sync::Mutex<HashMap<(String, String, String, String), ReassemblyBuf>>>;
 

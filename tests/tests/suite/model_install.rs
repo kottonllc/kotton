@@ -12,7 +12,7 @@
 //! | *"is recovered from the phrase after both are lost"* | `a_model_comes_back_from_the_phrase_after_every_device_is_lost` |
 //!
 //! The last two are deliberately built out of the same daemons and the same
-//! sync and recovery calls as `enroll_threshold_sign`'s file and record tests.
+//! sync and recovery calls as `joined_device`'s file and record tests.
 //! That is the claim being made: a model rides the paths the store already has,
 //! and if it needed a path of its own the two tests would not look alike.
 //!
@@ -403,7 +403,7 @@ async fn removing_a_model_takes_the_record_and_the_weights_together() {
 /// A model installed on one device reaches another device of the same identity
 /// — both halves of it, the manifest record and the sealed weights.
 ///
-/// Built out of the same calls as `enroll_threshold_sign`'s file and record
+/// Built out of the same calls as `joined_device`'s file and record
 /// tests, on purpose: a model is content, so the sync it gets is the sync
 /// everything else gets, and nothing in the model surface is a sync path.
 #[tokio::test]
@@ -499,7 +499,7 @@ async fn an_installed_model_reaches_a_second_paired_device() {
 /// Every device is lost, and the model comes back from the phrase.
 ///
 /// The same arrangement as
-/// `enroll_threshold_sign::a_user_who_loses_every_device_recovers_everything_from_the_phrase`:
+/// `joined_device::a_user_who_loses_every_device_recovers_everything_from_the_phrase`:
 /// a blind node that holds ciphertext it cannot read, a phrase, and a cold
 /// device. A model is in that "everything" because it is a record and a sealed
 /// object, and for no other reason.

@@ -29,7 +29,6 @@ kotton-device = { path = "../core/device", features = ["test-support"] }
 kotton-identity = { path = "../core/identity", features = ["test-support"] }
 # `test-support`: `daemon::db::seed_paired_node_as_stored`, a row as an earlier build stored it.
 kotton-peer = { path = "../core/peer", features = ["test-support"] }
-kotton-org = { path = "../core/org" }
 kotton-wire = { path = "../core/wire" }
 # The relay's channel, spoken byte by byte by `relay_channel`'s cases, over the WebSocket
 # its route upgrades to.

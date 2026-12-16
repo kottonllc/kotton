@@ -130,7 +130,7 @@ pub const COMMENT_TREES: &[&str] = crate::host_word_check::RUST_TREES;
 /// How many paths [`COMMENTS_NOT_READ`] holds. The check refuses a list whose length is not
 /// this, so the list does not grow in length unnoticed; a stage that sweeps files lowers it by
 /// as many. It does not catch a swap: one path off and another on leaves the length as it was.
-pub const UNSWEPT_FILES: usize = 254;
+pub const UNSWEPT_FILES: usize = 252;
 
 /// Files under [`COMMENT_TREES`] whose comments still cite a record or narrate a date, and are
 /// not read in them until they are swept. A path joins the list only as a line in the diff,
@@ -200,7 +200,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/crypto/src/provider/recovery.rs",
     "core/crypto/src/provider/suite.rs",
     "core/crypto/src/provider/vault.rs",
-    "core/crypto/src/provider/warm_key.rs",
     "core/crypto/src/provider/x25519.rs",
     "core/crypto/src/reach_note.rs",
     "core/diag/src/lib.rs",
@@ -281,7 +280,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/org/src/daemon/frost_orgs.rs",
     "core/org/src/daemon/mod.rs",
     "core/org/src/daemon/orgs.rs",
-    "core/org/src/enrollment.rs",
     "core/org/src/lib.rs",
     "core/outbound/src/lib.rs",
     "core/outbound/src/policy.rs",
