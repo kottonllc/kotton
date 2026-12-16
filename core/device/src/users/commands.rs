@@ -746,9 +746,8 @@ pub(crate) fn resolve_user_keys(
 ) -> Result<UserKeys> {
     let keys = UserKeys::new(resolve_operational_cek(secrets, user_id)?);
     // History is db-domain, so it needs `master_secret` rather than the CEK. A
-    // node that holds the CEK but not `master_secret` — a blind storage node, a
-    // FROST-joined device — therefore packs and reads objects but appends no
-    // history, which is the correct behaviour rather than a degradation: it
+    // node that holds the CEK but not `master_secret` therefore packs and reads
+    // objects but appends no history, which is the correct behaviour rather than a degradation: it
     // could not open a segment it wrote. Nor does a person whose device key does
     // not read here: their history is written under that key's name or not at all.
     Ok(match (resolve_master_secret(secrets, user_id)?, device_did) {

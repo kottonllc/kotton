@@ -347,8 +347,8 @@ pub mod kdf_labels {
     }
     /// The names an earlier build wrote under for `user_id`, which no device
     /// holds anything under now: this build deletes each by name when a person
-    /// is loaded, at an unlock and at a person's removal, and never reads or
-    /// writes one. This holds the rule that no Kotton secret rests in a
+    /// is loaded, at an unlock, at the settle of a listed seal, at the identity
+    /// key's rotation and at a person's removal, and never reads or writes one. This holds the rule that no Kotton secret rests in a
     /// platform's store on a machine that ran an earlier build.
     pub fn written_by_an_earlier_build(user_id: &str) -> [String; 4] {
         ["frost_share", "frost_pubkey", "warm_key", "warm_delegation"].map(|kind| format!("kotton:{kind}:{user_id}"))

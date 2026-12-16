@@ -248,8 +248,7 @@ pub struct DriveHandout {
 pub enum PairingPayload {
     /// A device that holds the person's data: the operational [`DataKeys`], the
     /// identity's log and the person's drives. Confidential via the outer ECDH
-    /// pairing seal; both data keys are derived from `seed32`, which is itself
-    /// never sent.
+    /// pairing seal; no part of the identity's key is sent.
     DataKeys {
         /// The **data capability** (RFC-0036's `data` axis): both operational key
         /// domains together. Confidential via the outer ECDH pairing seal, so it
