@@ -161,8 +161,7 @@ pub const ROWS: &[Row] = &[
     // names (`copy_secrets_of`, `remove_copy_secrets`), are not guarded: they answer labels and
     // remove, and hand out no key, as a person's removal in `core/device` needs them.
     //
-    // The entry key seals two entries of a copy in the listed form: the device key and the
-    // threshold share. The share's seal and open ride this row because they share its key: the
+    // The entry key seals one entry of a copy in the listed form, the device key: the
     // functions that seal and open under it (`seal_under_the_entry_key`,
     // `open_one_under_the_entry_key`, `open_listed_under_the_entry_key`) are confined to
     // `core/identity` beside the fourth entry's. A join's seal from hand

@@ -9,11 +9,4 @@
 //! produced, not what authority means — which is why they are one domain rather
 //! than two (RFC-0054).
 
-/// Node enrollment — the security gate on the FROST accept side.
-///
-/// Moved here from `05_runtime` (RFC-0060). It verifies a received FROST key
-/// share and the quorum-signed delegation binding it to this device, which is
-/// FROST material, and FROST lives here. `peer` calls into it during a pairing
-/// ceremony; the ceremony is peer business and the share is org business.
 pub mod daemon;
-pub mod enrollment;

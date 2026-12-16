@@ -8,12 +8,12 @@
 //! [`kotton_crypto::pair_handshake`]), asks the local human to compare
 //! the six-digit SAS, exchanges mutual confirmation MACs, and hands back an
 //! [`EstablishedChannel`] over which the caller AEAD-transfers the enrollment
-//! payload. It is **payload-agnostic** — enrollment (`FrostShare`), blind relay,
-//! and future rungs all ride the same channel.
+//! payload. It is **payload-agnostic** — a full device's data keys, a blind
+//! relay's chain and a gateway's handout all ride the same channel.
 //!
 //! Why not a static–static ECDH seal: that seal keys the envelope off both
 //! devices' *long-term* keys, so a recorded ceremony plus a later key compromise
-//! decrypts the transferred share/CEK. The
+//! decrypts the transferred data keys. The
 //! ephemeral keys here give the channel **forward secrecy**; the commitment round
 //! makes the six-digit SAS worth exactly one-in-a-million to a MITM.
 //!

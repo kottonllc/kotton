@@ -123,7 +123,7 @@ impl std::fmt::Display for FrostPart {
 pub type FrostResult<T> = Result<T, FrostError>;
 
 /// Output of generating or splitting a group key:
-/// `(shares as (index, key_package_hex), pubkey_package_hex, did)`.
+/// `(shares as (index, key_package_hex), public_key_package_hex, did)`.
 pub type KeyShares = FrostResult<(Vec<(u16, String)>, String, String)>;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -231,7 +231,7 @@ pub fn generate_key_shares(
 ) -> KeyShares {
     let rng = rand::rngs::OsRng;
 
-    let (shares_map, pubkey_package) = frost::keys::generate_with_dealer(
+    let (shares_map, public_key_package) = frost::keys::generate_with_dealer(
         total,
         threshold,
         frost::keys::IdentifierList::Default,
@@ -239,13 +239,13 @@ pub fn generate_key_shares(
     )
     .map_err(library)?;
 
-    let vk_bytes = *group_key(pubkey_package.verifying_key())?.as_bytes();
+    let vk_bytes = *group_key(public_key_package.verifying_key())?.as_bytes();
 
     let org_did = DidKeyMethod::from_public_key_bytes(&vk_bytes)
         .map_err(|_| FrostError::Serialise(FrostPart::GroupDid))?
         .to_string();
 
-    let pubkey_hex = serialise(&pubkey_package, FrostPart::PublicKeyPackage)?;
+    let pubkey_hex = serialise(&public_key_package, FrostPart::PublicKeyPackage)?;
 
     let mut out = Vec::with_capacity(total as usize);
     for idx in 1..=total {
@@ -260,65 +260,6 @@ pub fn generate_key_shares(
     Ok((out, pubkey_hex, org_did))
 }
 
-/// Split an **existing** Ed25519 identity (the device-1 / 1-of-1 root) into a
-/// `threshold`-of-`total` FROST sharing that **preserves the group public key — and
-/// therefore the DID**.
-///
-/// `ed25519_seed` is the 32-byte seed the identity key was created from
-/// (`derive_identity_key`'s output; the input to `Ed25519Keypair::from_seed`). The
-/// bridge takes that key's secret scalar (`clamp(SHA512(seed)[..32]) mod L`) and
-/// builds a FROST `SigningKey` from it; FROST's group key is `g^scalar`, which equals
-/// the original Ed25519 public key (proven by
-/// `spike_ed25519_identity_bridges_to_frost_preserving_did`). This is the `keys::split`
-/// 1→2 enrollment path (RFC-0033): adding a second device does **not** churn the
-/// identifier.
-///
-/// Returns `(shares, pubkey_hex, did)` in the same shape as [`generate_key_shares`];
-/// the caller keeps share 1 and distributes shares 2..=n to the new devices.
-pub fn split_existing_identity(
-    ed25519_seed: &[u8; 32],
-    threshold: u16,
-    total: u16,
-) -> KeyShares {
-    use sha2::{Digest, Sha512};
-
-    // Ed25519 secret scalar = clamp(SHA512(seed)[..32]); reduce to a canonical
-    // FROST scalar (g^clamped == g^(clamped mod L) since g has order L).
-    let hash = Sha512::digest(ed25519_seed);
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&hash[..32]);
-    s[0] &= 248;
-    s[31] &= 127;
-    s[31] |= 64;
-    let scalar_bytes = curve25519_dalek::Scalar::from_bytes_mod_order(s).to_bytes();
-
-    let signing_key = frost::SigningKey::deserialize(&scalar_bytes)
-        .map_err(|_| FrostError::Deserialise(FrostPart::SigningKey))?;
-
-    let mut rng = rand::rngs::OsRng;
-    let (shares_map, pubkey_package) = frost::keys::split(
-        &signing_key,
-        total,
-        threshold,
-        frost::keys::IdentifierList::Default,
-        &mut rng,
-    )
-    .map_err(library)?;
-
-    let vk_bytes = *group_key(pubkey_package.verifying_key())?.as_bytes();
-    let did = DidKeyMethod::from_public_key_bytes(&vk_bytes)
-        .map_err(|_| FrostError::Serialise(FrostPart::GroupDid))?
-        .to_string();
-    let pubkey_hex = serialise(&pubkey_package, FrostPart::PublicKeyPackage)?;
-
-    let mut out = Vec::with_capacity(total as usize);
-    for (idx, (_id, secret_share)) in shares_map.iter().enumerate() {
-        let key_package = KeyPackage::try_from(secret_share.clone()).map_err(library)?;
-        out.push(((idx + 1) as u16, serialise(&key_package, FrostPart::KeyPackage)?));
-    }
-    Ok((out, pubkey_hex, did))
-}
-
 /// Deserialise and validate a `KeyPackage` hex blob received from the dealer.
 ///
 /// Returns the same hex if valid (noop from the perspective of the caller; the
@@ -326,23 +267,6 @@ pub fn split_existing_identity(
 pub fn validate_key_package(key_package_hex: &str) -> FrostResult<String> {
     let _kp: KeyPackage = deserialise(key_package_hex, FrostPart::KeyPackage)?;
     Ok(key_package_hex.to_string())
-}
-
-/// Extract the **group verifying key** embedded in a `KeyPackage` (the FROST
-/// group public key — the same 32 bytes for every share of one group).
-///
-/// A `KeyPackage` carries the group verifying key alongside the participant's
-/// own share, so a recipient can confirm — without any external attestation —
-/// that a received share belongs to the identity it expects: derive the DID
-/// from these bytes and compare it to the expected root DID. The enrollment
-/// accept gate uses this to bind the share to the root cryptographically rather
-/// than trusting the issuer's certificate alone.
-///
-/// The group key is constructed as [`VerifyingKey`], so it is a key that passed the Ed25519 rule;
-/// a package whose group key the rule refuses yields [`FrostError::Refused`].
-pub fn key_package_verifying_key(key_package_hex: &str) -> FrostResult<VerifyingKey> {
-    let kp: KeyPackage = deserialise(key_package_hex, FrostPart::KeyPackage)?;
-    group_key(kp.verifying_key())
 }
 
 // ── Signing — round 1 (commit) ────────────────────────────────────────────────
@@ -414,11 +338,11 @@ pub fn signing_sign(
 /// this is [`FrostError::Refused`].
 pub fn aggregate(
     signing_package_hex: &str,
-    pubkey_package_hex: &str,
+    public_key_package_hex: &str,
     shares: &[(String, String)],
 ) -> FrostResult<Vec<u8>> {
     let pkg: SigningPackage = deserialise(signing_package_hex, FrostPart::SigningPackage)?;
-    let pubkey: PublicKeyPackage = deserialise(pubkey_package_hex, FrostPart::PublicKeyPackage)?;
+    let pubkey: PublicKeyPackage = deserialise(public_key_package_hex, FrostPart::PublicKeyPackage)?;
 
     let mut map = BTreeMap::new();
     for (id_hex, share_hex) in shares {
@@ -501,9 +425,9 @@ pub fn dkg_part2(
 /// package; `round2_packages` is the round-2 packages addressed **to** this
 /// participant (keyed by sender).
 ///
-/// Returns `(key_package_hex, pubkey_package_hex, org_did)`. After this the
+/// Returns `(key_package_hex, public_key_package_hex, org_did)`. After this the
 /// participant holds a FROST share; no participant holds the full key, and all
-/// participants derive the same group `pubkey_package` / `org_did`.
+/// participants derive the same group `public_key_package` / `org_did`.
 pub fn dkg_part3(
     round2_secret_hex: &str,
     round1_packages: &[(String, String)],
@@ -525,16 +449,16 @@ pub fn dkg_part3(
             deserialise(pkg_hex, FrostPart::Round2Package)?,
         );
     }
-    let (key_package, pubkey_package) = dkg::part3(&round2_secret, &r1, &r2).map_err(library)?;
+    let (key_package, public_key_package) = dkg::part3(&round2_secret, &r1, &r2).map_err(library)?;
 
-    let vk_bytes = *group_key(pubkey_package.verifying_key())?.as_bytes();
+    let vk_bytes = *group_key(public_key_package.verifying_key())?.as_bytes();
     let org_did = DidKeyMethod::from_public_key_bytes(&vk_bytes)
         .map_err(|_| FrostError::Serialise(FrostPart::GroupDid))?
         .to_string();
 
     Ok((
         serialise(&key_package, FrostPart::KeyPackage)?,
-        serialise(&pubkey_package, FrostPart::PublicKeyPackage)?,
+        serialise(&public_key_package, FrostPart::PublicKeyPackage)?,
         org_did,
     ))
 }
@@ -642,7 +566,7 @@ mod tests {
     }
 
     /// The pieces of one 2-of-2 ceremony up to aggregation, by the trusted dealer:
-    /// `(signing_package_hex, pubkey_package_hex, shares, key_package_hex of participant 1)`.
+    /// `(signing_package_hex, public_key_package_hex, shares, key_package_hex of participant 1)`.
     fn ceremony(message: &[u8]) -> (String, String, Vec<(String, String)>, String) {
         let (shares, pubkey_hex, _did) = generate_key_shares(2, 2).unwrap();
         let mut commitments = Vec::new();
@@ -702,23 +626,6 @@ mod tests {
         assert!(accepted.is_empty(), "aggregate accepted a group key the rule refuses: {accepted:?}");
     }
 
-    /// Where the group key enters from a received share: the key package. A package naming any
-    /// refused key yields no key.
-    #[test]
-    fn a_key_package_whose_group_key_the_rule_refuses_yields_no_key() {
-        let (_pkg, pubkey_hex, _shares, kp_hex) = ceremony(b"unused");
-        let honest = ceremony_key(&pubkey_hex);
-        assert_eq!(key_package_verifying_key(&with_group_key(&kp_hex, honest.as_bytes())).unwrap(), honest);
-        assert_eq!(key_package_verifying_key(&kp_hex).unwrap(), honest);
-
-        let accepted: Vec<String> = refused_keys()
-            .into_iter()
-            .filter(|(_, key)| key_package_verifying_key(&with_group_key(&kp_hex, key)).is_ok())
-            .map(|(name, _)| name)
-            .collect();
-        assert!(accepted.is_empty(), "a key package yielded a group key the rule refuses: {accepted:?}");
-    }
-
     /// The signature `aggregate` returns, from a real ceremony, with the group order added to
     /// its `S`: `released` gives out the real one and refuses the variant.
     #[test]
@@ -732,14 +639,13 @@ mod tests {
     }
 
     /// A signature under the group key whose `R` is the identity, with the `S` that completes
-    /// the equation. The group key is a split of a known seed, so the test can make it;
+    /// the equation. The group key is the key of a known seed, so the test can make it;
     /// `released` refuses it.
     #[test]
     fn released_refuses_a_signature_under_the_group_key_whose_r_is_of_small_order() {
         let seed = [11u8; 32];
-        let (_shares, pubkey_hex, _did) = split_existing_identity(&seed, 2, 2).unwrap();
-        let key = ceremony_key(&pubkey_hex);
         let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let key = VerifyingKey::from_bytes(signer.verifying_key().as_bytes()).unwrap();
         assert_eq!(key.as_bytes(), signer.verifying_key().as_bytes());
 
         let message = b"a quorum signs";
@@ -1018,24 +924,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_existing_identity_preserves_did_and_threshold_signs() {
-        let seed = [11u8; 32];
-        let ed_did = crate::did::DidKeyMethod::from_public_key(
-            &crate::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&seed)),
-        )
-        .to_string();
-
-        let (shares, pubkey_hex, did) = split_existing_identity(&seed, 2, 2).unwrap();
-        assert_eq!(shares.len(), 2, "2-of-2 split yields two shares");
-        assert_eq!(did, ed_did, "split preserves the existing identity's DID");
-
-        // The split shares threshold-sign and verify against the (preserved) group key.
-        let msg = b"split-existing-identity threshold signs";
-        let sig = sign_with_shares(&shares, &pubkey_hex, 2, msg).unwrap();
-        verify_group_sig(&sig, &pubkey_hex, msg);
-    }
-
     /// A failure of the threshold library comes back as [`FrostError::Frost`] saying the
     /// library's own text for it, and two different failures come back told apart: a threshold
     /// under two and a group under two are not the same error.
@@ -1056,10 +944,6 @@ mod tests {
             "a group under two does not say the library's words for it"
         );
         assert!(threshold != group, "a threshold under two and a group under two say the same words");
-        assert!(
-            said(split_existing_identity(&[7; 32], 1, 3)) == threshold,
-            "splitting an identity under a threshold of one does not say what generating does"
-        );
     }
 
     /// What each [`FrostError`] says, and that none says the input it failed on. Every input
@@ -1200,7 +1084,6 @@ mod tests {
             assert!(aggregate(&pkg, &pk, &sig_shares).is_ok());
 
             reads_marked(FrostPart::KeyPackage, Some(kp1), validate_key_package);
-            reads_marked(FrostPart::KeyPackage, Some(kp1), key_package_verifying_key);
             reads_marked(FrostPart::KeyPackage, Some(kp1), signing_commit);
             reads_marked(FrostPart::Nonces, Some(&n1), |x| signing_sign(kp1, x, &pkg));
             reads_marked(FrostPart::SigningPackage, Some(&pkg), |x| signing_sign(kp1, &n1, x));
@@ -1272,18 +1155,21 @@ mod tests {
                     }
                 }
             };
-            let (shares, _pk, _did) = generate_key_shares(2, 2).unwrap();
+            let (pkg_hex, pubkey_hex, sig_shares, _kp) = ceremony(b"a quorum signs");
             for (name, key) in refused_keys() {
-                let e = failure(&name, key_package_verifying_key(&with_group_key(&shares[0].1, &key)));
+                let e = failure(&name, aggregate(&pkg_hex, &with_group_key(&pubkey_hex, &key), &sig_shares));
                 not_in(&name, &e, &key);
                 match e {
                     FrostError::Refused(_) => {
                         assert!(e.to_string() == "FROST: refused by the Ed25519 rule", "{name}: the refusal does not say so")
                     }
-                    FrostError::Deserialise(FrostPart::KeyPackage) => {
-                        assert!(e.to_string() == "could not read a key package", "{name}: the unread key package does not say so")
+                    FrostError::Deserialise(FrostPart::PublicKeyPackage) => {
+                        assert!(
+                            e.to_string() == "could not read a public key package",
+                            "{name}: the unread public key package does not say so"
+                        )
                     }
-                    _ => panic!("{name}: neither refused by the rule nor unread as a key package"),
+                    _ => panic!("{name}: neither refused by the rule nor unread as a public key package"),
                 }
             }
 

@@ -14,7 +14,7 @@
 //! identity and enrols a vault as the drive, N joins it through the real
 //! streamed ceremony (`enroll_streamed`, `Posture::Full`), and N takes what E
 //! sent to the drive from there, exactly as
-//! `enroll_threshold_sign::file_written_on_one_device_syncs_to_a_joined_device`
+//! `joined_device::file_written_on_one_device_syncs_to_a_joined_device`
 //! does. A device does not sync from another device. The name is set through Settings' door — `DaemonOccupantHost::set_display_name`,
 //! which is what the shell's account row reaches.
 

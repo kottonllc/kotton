@@ -2788,7 +2788,7 @@ mod tests {
                 "precondition: alice keeps a sealed copy"
             );
 
-            *platform.label.lock().unwrap() = Some(kotton_common::crypto::kdf_labels::frost_share("alice"));
+            *platform.label.lock().unwrap() = Some(kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice")[0].clone());
             let mut reached = platform.reached.as_ref().unwrap().subscribe();
             let mut rotation = spawn_send(
                 &ctx,

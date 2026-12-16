@@ -36,7 +36,6 @@ pub mod recovery;
 pub mod sha256;
 pub mod suite;
 pub mod vault;
-pub mod warm_key;
 pub mod x25519;
 
 pub use self::blake3::Blake3Hasher;
@@ -78,6 +77,5 @@ pub use suite::ED25519_LIBRARY_TAG;
 pub use vault::{
     open_listed_vault, open_vault, seal_listed_vault, seal_vault, AtRestVault, EntryWrap, FourthEntry, ListedEntries,
     ListedSealed, Opened, OpenedListed, OperationalRoots, SealedFourth, SealedRoot, SealedUnderTheEntryKey,
-    SealsTheFourth, SealsUnderTheEntryKey, AN_EARLIER_FORM_IS_REFUSED, THRESHOLD_PACKAGE_MAX, THRESHOLD_SHARE_MAX,
+    SealsTheFourth, SealsUnderTheEntryKey, A_LIST_NO_COPY_HOLDS, AN_EARLIER_FORM_IS_REFUSED,
 };
-pub use warm_key::{verify_warm_key_delegation, WarmKeyDenied};

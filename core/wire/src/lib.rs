@@ -91,8 +91,8 @@ pub use ipc::{SyncDirection, UserRequest, UserResponse};
 pub use ipc::remote_request::RemoteRequest;
 pub use ipc::request::{ConnTrustOrigin, REMOTE_ELIGIBLE};
 pub use peer::{
-    EphemeralSession, FrostSharePayload, GuestAccess, GuestAccessToken, MountConfig, PairedNode,
-    DriveHandout, PairingPayload, SessionPermissions, SyncRule, WarmKeyDelegation,
+    EphemeralSession, GuestAccess, GuestAccessToken, MountConfig, PairedNode,
+    DriveHandout, PairingPayload, SessionPermissions, SyncRule,
 };
 pub use remote::{RemoteBackend, RemoteConfig, SyncResult};
 pub use rendezvous::RendezvousStatusInfo;

@@ -252,10 +252,7 @@ fn alice_joins_again(ctx: &AgentContext) -> kotton_peer::pairing::JoinedNode {
     kotton_peer::pairing::JoinedNode {
         root_did: issuer.device_did.clone(),
         peer: issuer,
-        frost_share: None,
-        warm_key_delegation: None,
         data_keys: None,
-        pubkey_package: None,
         kel: kotton_identity::kel_store::load_chain(ctx.runtime.base_dir(), "alice").unwrap(),
         recovery_bundle: None,
         gateway: None,

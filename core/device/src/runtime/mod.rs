@@ -621,8 +621,8 @@ impl DeviceRuntime {
     /// Get an owned, cloneable handle to the secrets store.
     ///
     /// Use when a `'static` background task must outlive the borrow from
-    /// [`secrets`](Self::secrets) — e.g. the node-enrollment ceremony task that
-    /// persists the issuer's retained FROST share after the joiner connects.
+    /// [`secrets`](Self::secrets) — e.g. a background task that reads the
+    /// person's keys after the call that started it has returned.
     pub fn secrets_arc(&self) -> Arc<dyn SecretsStore + Send + Sync> {
         self.secrets.clone()
     }

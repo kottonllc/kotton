@@ -29,8 +29,8 @@
 //! ceremony asks its own store whether it would refuse the joiner's row
 //! ([`JoinerRow`]). Where it would, the issuer sends, in the payload's place,
 //! the joiner's own refusal frame (`refused`, with this side's reason) and
-//! then the attestation as on every ceremony, and ends: no share is split and
-//! nothing that opens anything crosses. The joiner reads the refusal only once
+//! then the attestation as on every ceremony, and ends: nothing that opens
+//! anything crosses. The joiner reads the refusal only once
 //! the attestation verifies, keeps nothing, since it was handed nothing, and
 //! says the issuer's reason as another node's text
 //! ([`kotton_wire::note::quoted_cut`]; how another node's text is printed).
@@ -66,9 +66,7 @@ use ed25519_dalek::{Signer, SigningKey};
 pub use kotton_net::transport::quic::beneath::Ceremony;
 use kotton_net::transport::quic::beneath;
 use kotton_net::transport::{rendezvous_dial, rendezvous_reserve};
-use kotton_wire::peer::{
-    DataKeys, FrostSharePayload, PairedNode, PairingPayload, WarmKeyDelegation,
-};
+use kotton_wire::peer::{DataKeys, PairedNode, PairingPayload};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -531,28 +529,22 @@ pub async fn open_pair_listener(
 }
 
 // ---------------------------------------------------------------------------
-// FROST node enrollment ceremony (the split-path live flow)
+// Node enrollment ceremony
 // ---------------------------------------------------------------------------
 
 /// What the new device (N) obtains from a successful node enrollment join.
 ///
-/// The key-material fields are `None` for a **blind** (`BlindStorage`) enrollment
-/// — a hosted/untrusted node receives a transport identity and a membership
-/// relationship but **no** FROST share and **no** data keys, so the provider
-/// cannot decrypt. For a `Full` enrollment they are all `Some`.
+/// A `Full` join is handed the data keys, the log and the drives; a **blind**
+/// (`BlindStorage`) join a transport identity and a membership relationship,
+/// the log and the recovery copy, and **no** data keys, so the provider cannot
+/// decrypt; a gateway whom it serves and where. No join is handed the
+/// identity's key or any part of it.
 pub struct JoinedNode {
     /// N's view of the issuer as a paired node.
     pub peer: PairedNode,
-    /// N's FROST key-package share — `None` for a blind enrollment.
-    pub frost_share: Option<FrostSharePayload>,
-    /// The quorum-signed warm-key delegation — `None` for a blind enrollment.
-    pub warm_key_delegation: Option<WarmKeyDelegation>,
     /// The operational data-domain roots (the `data` axis) — `None` for a
     /// blind enrollment (no decryption, no record sync).
     pub data_keys: Option<DataKeys>,
-    /// The group `PublicKeyPackage` (hex) — `None` for a blind enrollment. Kept
-    /// beside the share; no signing round reads it.
-    pub pubkey_package: Option<String>,
     /// The issuer's root identity DID (always learned from the enrollment code).
     pub root_did: kotton_wire::did::Did,
     /// The issuer's key event log. The joiner stores it and adopts the
@@ -566,22 +558,14 @@ pub struct JoinedNode {
     /// Present when the joiner was admitted as a gateway.
     pub gateway: Option<kotton_wire::peer::GatewayHandout>,
     /// The person's drives, handed by the admitting device for a `Full` join
-    /// (`PairingPayload::FrostShare::drives`); empty on every other posture.
+    /// (`PairingPayload::DataKeys::drives`); empty on every other posture.
     /// The joiner records each before it answers `PairingComplete`.
     pub drives: Vec<kotton_wire::peer::DriveHandout>,
 }
 
-/// Issuer-side outcome of an enrollment ceremony.
-///
-/// `issuer_share` is `Some` only for a `Full` enrollment (the issuer retains its
-/// half of the new threshold). A **blind** enrollment performs no FROST split, so
-/// there is nothing for the issuer to retain — `issuer_share` is `None`.
+/// Issuer-side outcome of an enrollment ceremony: the joiner, and nothing the
+/// issuer keeps of what it handed, whatever the posture.
 pub struct EnrolledNode {
-    /// The issuer's retained share + the preserved root DID (`Full` only).
-    pub issuer_share: Option<(FrostSharePayload, kotton_wire::did::Did)>,
-    /// The group `PublicKeyPackage` (hex) — `Some` for `Full`, `None` for blind.
-    /// The issuer persists it so it can later coordinate a threshold signature.
-    pub pubkey_package: Option<String>,
     /// The issuer's `PairedNode` view of the joiner.
     pub node: PairedNode,
 }
@@ -879,8 +863,8 @@ impl JoinAnswer {
 /// `issuer_op_key` is this device's operational key: it crosses inside the channel, signed
 /// over its transcript after the confirmation ([`OpKeyRecord`]), and is what the joiner
 /// records as the dialable `PairedNode`. `listener` is pairing's socket, opened for
-/// [`Ceremony::IssuerListens`]. `issuer_identity_key` is the root that the FROST split
-/// preserves *and* that signs the attestation.
+/// [`Ceremony::IssuerListens`]. `issuer_identity_key` is the identity's key, which
+/// signs the attestation.
 /// `issuer_name` is **this device's own** name: it is announced to
 /// the joiner over the encrypted channel (so the joiner's screen names the device
 /// it is joining), never typed by the joiner. The joiner symmetrically announces
@@ -898,7 +882,6 @@ pub async fn run_enroll_issuer_committed(
     peer_listen_addr: Option<SocketAddr>,
     listener: PairListener,
     ttl_seconds: u64,
-    warm_key_expires_at: i64,
     issuer_kel: Vec<kotton_wire::kel::KelEvent>,
     issuer_recovery_bundle: Option<String>,
     drives: Vec<kotton_wire::peer::DriveHandout>,
@@ -928,7 +911,6 @@ pub async fn run_enroll_issuer_committed(
         posture,
         issuer_name,
         peer_listen_addr,
-        warm_key_expires_at,
         issuer_kel,
         issuer_recovery_bundle,
         drives,
@@ -987,7 +969,6 @@ pub async fn run_enroll_issuer_dialing(
         posture,
         issuer_name,
         peer_listen_addr,
-        0,
         issuer_kel,
         issuer_recovery_bundle,
         drives,
@@ -1387,7 +1368,6 @@ pub async fn run_enroll_issuer_relayed(
         posture,
         issuer_name,
         peer_listen_addr,
-        0,
         issuer_kel,
         issuer_recovery_bundle,
         drives,
@@ -1463,7 +1443,6 @@ pub async fn reserve_invite(
 pub async fn run_enroll_join_relayed(
     invite: &Invite,
     reserved: ReservedInvite,
-    warm_key: &SigningKey,
     node_key: &SigningKey,
     ttl_seconds: u64,
     joiner_name: &str,
@@ -1483,7 +1462,6 @@ pub async fn run_enroll_join_relayed(
             op_key: node_key,
             relay_url: invite.relay_url.clone(),
         },
-        warm_key,
         rv.sid,
         joiner_name,
         peer_listen_addr,
@@ -1581,8 +1559,8 @@ fn dialable_addr(announced: Option<SocketAddr>, observed: Option<SocketAddr>) ->
 /// **It reads the joiner's row in `rows` before it builds the payload.** A row
 /// the store would refuse ends the ceremony there: the refusal goes in the
 /// payload's frame, the attestation follows it, and this returns
-/// [`RefusedBeforeHanding`] once the joiner lets go, having split no share and
-/// handed nothing (see the module's header).
+/// [`RefusedBeforeHanding`] once the joiner lets go, having handed nothing (see
+/// the module's header).
 #[allow(clippy::too_many_arguments)]
 async fn issuer_over<W, R>(
     transport: Transport<W, R>,
@@ -1593,7 +1571,6 @@ async fn issuer_over<W, R>(
     posture: kotton_schemas::membership::Posture,
     issuer_name: &str,
     peer_listen_addr: Option<SocketAddr>,
-    warm_key_expires_at: i64,
     issuer_kel: Vec<kotton_wire::kel::KelEvent>,
     issuer_recovery_bundle: Option<String>,
     drives: Vec<kotton_wire::peer::DriveHandout>,
@@ -1640,14 +1617,6 @@ where
         verified
     };
 
-    // The joiner sends its fresh warm pubkey over the encrypted channel; the
-    // delegation + certificate bind to it.
-    let warm_bytes = channel.recv_encrypted().await?;
-    let warm_pubkey: [u8; 32] = warm_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("joiner warm pubkey must be 32 bytes"))?;
-
     // The joiner announces its own device name; the issuer records it as the
     // joiner's label (never types the peer's name).
     let joiner_name = String::from_utf8(channel.recv_encrypted().await?)
@@ -1692,17 +1661,7 @@ where
     }
 
     // Build the posture-appropriate payload.
-    let (payload, issuer_share, pubkey_package) = payload_for(
-        posture,
-        &issuer_identity_key.to_bytes(),
-        &warm_pubkey,
-        data_keys,
-        warm_key_expires_at,
-        issuer_kel,
-        issuer_recovery_bundle,
-        drives,
-        gateway,
-    )?;
+    let payload = payload_for(posture, data_keys, issuer_kel, issuer_recovery_bundle, drives, gateway)?;
 
     // Transfer the payload, then the identity attestation over the transcript.
     let payload_bytes = serde_json::to_vec(&payload).context("serialize enrollment payload")?;
@@ -1742,37 +1701,24 @@ where
         relay_url: joiner_relay,
         posture: Some(posture.as_str().to_string()),
     };
-    Ok(EnrolledNode {
-        issuer_share,
-        pubkey_package,
-        node,
-    })
+    Ok(EnrolledNode { node })
 }
 
-/// A payload, the issuer's retained share with the root DID, and the group's
-/// public package, as [`payload_for`] answers them.
-type PayloadAndKept = (PairingPayload, Option<(FrostSharePayload, kotton_wire::did::Did)>, Option<String>);
-
-/// What the issuing side hands a joiner of `posture`, and what it keeps of it:
-/// the payload, the issuer's retained share with the root DID, and the group's
-/// public package. **A device a person adds is handed their data keys or no
-/// key:** a `Full` device is handed the data domain with its share and the
-/// drives it syncs with, and is refused here when this side has no data keys to
-/// hand, so no payload carries a share without them; a blind storage is handed
-/// the chain and the recovery bundle, and no key; a gateway is handed whom it
-/// serves and where, and no key.
-#[allow(clippy::too_many_arguments)]
+/// What the issuing side hands a joiner of `posture`; it keeps nothing of it.
+/// **A device a person adds is handed their data keys or no key, and never the
+/// identity's key or any part of it:** a `Full` device is handed the data
+/// domain, the log and the drives it syncs with, and is refused here when this
+/// side has no data keys to hand; a blind storage is handed the chain and the
+/// recovery bundle, and no key; a gateway is handed whom it serves and where,
+/// and no key.
 fn payload_for(
     posture: kotton_schemas::membership::Posture,
-    issuer_seed: &[u8; 32],
-    warm_pubkey: &[u8; 32],
     data_keys: Option<DataKeys>,
-    warm_key_expires_at: i64,
     issuer_kel: Vec<kotton_wire::kel::KelEvent>,
     issuer_recovery_bundle: Option<String>,
     drives: Vec<kotton_wire::peer::DriveHandout>,
     gateway: Option<kotton_wire::peer::GatewayHandout>,
-) -> Result<PayloadAndKept> {
+) -> Result<PairingPayload> {
     use kotton_schemas::membership::Posture;
     Ok(match posture {
         // A gateway holds nothing and is minted by the node (`GatewayMint`), never
@@ -1781,42 +1727,27 @@ fn payload_for(
         // that opens anything. Only the dialing issuer carries a handout; the
         // accepting path never reaches this arm with one.
         Posture::Gateway => match gateway {
-            Some(handout) => (PairingPayload::Gateway(handout), None, None),
+            Some(handout) => PairingPayload::Gateway(handout),
             None => return Err(anyhow!("a gateway is enrolled by the node dialing it, not the other way")),
         },
         // A blind storage node gets the chain, so it can later admit a
         // device that proves control of the user's root. No key material moves —
         // see the variant's own doc comment for why this leaves the posture blind.
-        Posture::BlindStorage => (
-            PairingPayload::BlindRelay {
-                kel: issuer_kel,
-                recovery_bundle: issuer_recovery_bundle,
-            },
-            None,
-            None,
-        ),
+        Posture::BlindStorage => PairingPayload::BlindRelay {
+            kel: issuer_kel,
+            recovery_bundle: issuer_recovery_bundle,
+        },
         Posture::Full => {
-            // A `Full` device receives the data domain, and keeps the person's
-            // things, and so is handed the drives they live on
-            // (`PairingPayload::FrostShare::drives`). Without the data domain to
-            // hand it is no full device, and nothing is handed.
+            // A `Full` device receives the data domain and the identity's log,
+            // and keeps the person's things, and so is handed the drives they
+            // live on (`PairingPayload::DataKeys::drives`). Without the data
+            // domain to hand it is no full device, and nothing is handed.
             let Some(data_keys) = data_keys else {
                 return Err(anyhow!(
                     "a full device is handed this person's data keys, and this device has none to hand"
                 ));
             };
-            let issued = kotton_org::enrollment::build_frost_enrollment(
-                issuer_seed,
-                warm_pubkey,
-                Some(data_keys),
-                warm_key_expires_at,
-                issuer_kel,
-            )?;
-            let mut payload = issued.payload;
-            if let PairingPayload::FrostShare { drives: handed, .. } = &mut payload {
-                *handed = drives;
-            }
-            (payload, Some((issued.issuer_share, issued.root_did)), Some(issued.pubkey_package))
+            PairingPayload::DataKeys { data_keys, kel: issuer_kel, drives }
         }
     })
 }
@@ -1944,7 +1875,6 @@ async fn dial_pairing_listener(ceremony: Ceremony, peer_addrs: &[SocketAddr]) ->
 #[allow(clippy::too_many_arguments)]
 pub async fn run_enroll_join_committed(
     node_key: &SigningKey,
-    warm_key: &SigningKey,
     sid: [u8; 16],
     peer_addrs: &[SocketAddr],
     joiner_name: &str,
@@ -1961,7 +1891,6 @@ pub async fn run_enroll_join_committed(
     let (joined, channel) = joiner_over(
         transport,
         SelfAnnounce { op_key: node_key, relay_url: String::new() },
-        warm_key,
         sid,
         joiner_name,
         peer_listen_addr,
@@ -1980,7 +1909,6 @@ pub async fn run_enroll_join_committed(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_enroll_join_listening(
     node_key: &SigningKey,
-    warm_key: &SigningKey,
     sid: [u8; 16],
     listener: PairListener,
     ttl_seconds: u64,
@@ -2005,7 +1933,6 @@ pub async fn run_enroll_join_listening(
     let (joined, channel) = joiner_over(
         transport,
         SelfAnnounce { op_key: node_key, relay_url: String::new() },
-        warm_key,
         sid,
         joiner_name,
         peer_listen_addr,
@@ -2025,7 +1952,6 @@ pub async fn run_enroll_join_listening(
 async fn joiner_over<W, R>(
     transport: Transport<W, R>,
     me: SelfAnnounce<'_>,
-    warm_key: &SigningKey,
     sid: [u8; 16],
     joiner_name: &str,
     peer_listen_addr: Option<SocketAddr>,
@@ -2061,12 +1987,9 @@ where
         verify_op_key(&transcript, &theirs)?
     };
 
-    // Send our warm pubkey, then announce our own device name (the issuer records
-    // it as this device's label). The issuer's name arrived over the channel
-    // during establish (`channel.peer_label()`), so neither side types the other's.
-    channel
-        .send_encrypted(&warm_key.verifying_key().to_bytes())
-        .await?;
+    // Announce our own device name (the issuer records it as this device's
+    // label). The issuer's name arrived over the channel during establish
+    // (`channel.peer_label()`), so neither side types the other's.
     channel
         .send_encrypted(clean_device_name(joiner_name).as_bytes())
         .await?;
@@ -2143,108 +2066,73 @@ where
         // (`finalize_joined_node`): read as a row from before postures.
         posture: None,
     };
-    let warm_pubkey = warm_key.verifying_key().to_bytes();
-
     let joined = match payload {
-        PairingPayload::FrostShare {
-            share,
-            warm_key_delegation,
-            quorum_certificate,
-            data_keys,
-            pubkey_package,
-            kel,
-            drives,
-        } => {
-            kotton_org::enrollment::verify_received_frost_share(
-                &warm_key_delegation,
-                &share,
-                &quorum_certificate,
-                &warm_pubkey,
-                &root_did,
-                now,
-            )?;
-            // The delivered KEL must resolve to the SAME key that signed the
-            // attestation — otherwise a sender could pair a KEL for identity A while
-            // signing with key B. Binds the FROST/KEL bundle to the attested identity.
+        PairingPayload::DataKeys { data_keys, kel, drives } => {
+            // The log a join hands must resolve to the key that signed the
+            // attestation: a sender must not be able to hand over a log for
+            // identity A while signing the transcript with key B. An empty log
+            // is "no proof available", as for a blind node.
             if !kel.is_empty() {
-                let current = kotton_crypto::kel_verify::resolve_current_key(
-                    &kel,
-                    &kotton_crypto::kel_verify::LocalArbiter,
-                    false,
-                )
-                .map_err(|e| anyhow!("delivered KEL failed to replay: {e}"))?;
-                if *current.as_bytes() != attestation.identity_pubkey {
-                    return Err(anyhow!(
-                        "delivered KEL resolves to a different key than the attestation"
-                    ));
-                }
+                log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
             }
-            Ok(JoinedNode {
+            JoinedNode {
                 peer: issuer_node,
-                frost_share: Some(share),
-                warm_key_delegation: Some(warm_key_delegation),
-                data_keys,
-                pubkey_package: Some(pubkey_package),
+                data_keys: Some(data_keys),
                 root_did,
                 kel,
                 recovery_bundle: None,
                 gateway: None,
                 drives,
-            })
+            }
         }
-        PairingPayload::Gateway(handout) => Ok(JoinedNode {
+        PairingPayload::Gateway(handout) => JoinedNode {
             peer: issuer_node,
-            frost_share: None,
-            warm_key_delegation: None,
             data_keys: None,
-            pubkey_package: None,
             root_did,
             kel: Vec::new(),
             recovery_bundle: None,
             gateway: Some(handout),
             drives: Vec::new(),
-        }),
+        },
         PairingPayload::BlindRelay {
             kel,
             recovery_bundle,
         } => {
-            // The same binding check the FrostShare arm makes, and for the same
+            // The same binding check the data keys' arm makes, and for the same
             // reason: a sender must not be able to hand over a KEL for identity A
             // while signing the transcript with key B. A blind node that stored an
             // unbound chain would later admit devices for an identity that never
             // enrolled it — the exact hole recovery admission exists to close,
-            // reopened at the other end.
+            // reopened at the other end. An empty chain is "no proof available"
+            // (the variant's own doc).
             if !kel.is_empty() {
-                let current = kotton_crypto::kel_verify::resolve_current_key(
-                    &kel,
-                    &kotton_crypto::kel_verify::LocalArbiter,
-                    false,
-                )
-                .map_err(|e| anyhow!("delivered KEL failed to replay: {e}"))?;
-                if *current.as_bytes() != attestation.identity_pubkey {
-                    return Err(anyhow!(
-                        "delivered KEL resolves to a different key than the attestation"
-                    ));
-                }
+                log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
             }
-            Ok(JoinedNode {
+            JoinedNode {
                 peer: issuer_node,
-                frost_share: None,
-                warm_key_delegation: None,
                 data_keys: None,
-                pubkey_package: None,
                 root_did,
                 kel,
                 recovery_bundle,
                 gateway: None,
                 drives: Vec::new(),
-            })
+            }
         }
-        // A payload no ceremony hands a joiner: said by its name and no field
-        // (an answer not asked for is said by its name and no field).
-        other => Err(anyhow!("unexpected enrollment payload: the issuer handed {}", kotton_wire::ipc::unasked(&other))),
     };
-    Ok((joined?, channel))
+    Ok((joined, channel))
+}
+
+/// That the log a join hands resolves to the key that signed the issuer's
+/// attestation: a log for one identity handed under another's signature is
+/// refused, as is a log that does not replay.
+fn log_resolves_to_the_signer(kel: &[kotton_wire::kel::KelEvent], signer: &[u8; 32]) -> Result<()> {
+    let current =
+        kotton_crypto::kel_verify::resolve_current_key(kel, &kotton_crypto::kel_verify::LocalArbiter, false)
+            .map_err(|e| anyhow!("delivered KEL failed to replay: {e}"))?;
+    if current.as_bytes() != signer {
+        return Err(anyhow!("delivered KEL resolves to a different key than the attestation"));
+    }
+    Ok(())
 }
 
 
@@ -2415,6 +2303,11 @@ mod tests {
 
     /// A `Full` posture's data capability, derived from one test byte so the two
     /// domain roots stay distinguishable in assertions.
+    /// The log of an identity whose key is `key`: its inception alone.
+    fn kel_of(key: &SigningKey) -> Vec<kotton_wire::kel::KelEvent> {
+        vec![kotton_crypto::kel_verify::build_fresh_inception(key)]
+    }
+
     fn full_keys(cek: [u8; 32]) -> DataKeys {
         DataKeys {
             cek,
@@ -2474,7 +2367,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
         let store = RefusesEvery::new("this person pairs 'attic' under did:key:zJ beside another key");
 
@@ -2492,8 +2384,7 @@ mod tests {
                 None,
                 endpoint,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_identity),
                 None,
                 Vec::new(),
                 &AutoConfirm,
@@ -2501,7 +2392,7 @@ mod tests {
             )
             .await
         };
-        let joiner = run_enroll_join_committed(&n_node, &n_warm, sid, &dial, "phone", None, &AutoConfirm, None);
+        let joiner = run_enroll_join_committed(&n_node, sid, &dial, "phone", None, &AutoConfirm, None);
         let (e, j) = tokio::join!(issuer, joiner);
 
         assert_eq!(store.asked(), Some(n_node.verifying_key().to_bytes()), "the store was not asked of the joiner's key");
@@ -2533,24 +2424,8 @@ mod tests {
                 .unwrap();
         assert!(serde_json::from_slice::<PairingPayload>(&refused).is_err(), "the refusal parses as a payload");
 
-        let did = did_key(&SigningKey::from_bytes(&[1u8; 32]).verifying_key().to_bytes()).unwrap();
         let payloads = [
-            PairingPayload::FullAccess { seed32: [0xAB; 32] },
-            PairingPayload::FrostShare {
-                share: FrostSharePayload("share".to_string()),
-                warm_key_delegation: WarmKeyDelegation {
-                    warm_did: did.clone(),
-                    warm_pubkey: [9u8; 32],
-                    expires_at: 1_800_000_000,
-                    root_did: did,
-                    quorum_signature: "c2ln".to_string(),
-                },
-                quorum_certificate: "cert".to_string(),
-                data_keys: Some(full_keys([3u8; 32])),
-                pubkey_package: "pubkeypkg".to_string(),
-                kel: vec![],
-                drives: vec![],
-            },
+            PairingPayload::DataKeys { data_keys: full_keys([3u8; 32]), kel: vec![], drives: vec![] },
             PairingPayload::Gateway(kotton_wire::peer::GatewayHandout {
                 user_id: "alice".to_string(),
                 relay_url: "https://relay.example".to_string(),
@@ -2561,8 +2436,7 @@ mod tests {
         ];
         for payload in &payloads {
             let name = match payload {
-                PairingPayload::FullAccess { .. } => "FullAccess",
-                PairingPayload::FrostShare { .. } => "FrostShare",
+                PairingPayload::DataKeys { .. } => "DataKeys",
                 PairingPayload::Gateway(_) => "Gateway",
                 PairingPayload::BlindRelay { .. } => "BlindRelay",
             };
@@ -2573,8 +2447,8 @@ mod tests {
     }
 
     /// **Every posture a person can add is handed the data keys or no key**, by
-    /// what each payload holds: a full device is handed the data domain, its
-    /// share and the drives it syncs with, and with no data keys to hand is
+    /// what each payload holds: a full device is handed the data domain, the
+    /// log and the drives it syncs with, and with no data keys to hand is
     /// handed nothing; a blind storage is handed the chain and no key; a gateway
     /// is handed whom it serves and no key — each offered the data keys, which
     /// only the full device's payload carries. The match is over every posture,
@@ -2582,8 +2456,6 @@ mod tests {
     #[test]
     fn every_posture_a_person_can_add_is_handed_the_data_keys_or_no_key() {
         use kotton_schemas::membership::Posture;
-        let seed = [11u8; 32];
-        let warm = SigningKey::from_bytes(&[2u8; 32]).verifying_key().to_bytes();
         let vault = SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
         let drives = || {
             vec![kotton_wire::peer::DriveHandout {
@@ -2606,44 +2478,41 @@ mod tests {
             node_label: "laptop".to_string(),
         };
         let offered = |posture, data_keys| {
-            payload_for(posture, &seed, &warm, data_keys, 9_999_999_999, vec![], Some("{}".to_string()), drives(), Some(handout.clone()))
+            payload_for(posture, data_keys, kel_of(&SigningKey::from_bytes(&[11u8; 32])), Some("{}".to_string()), drives(), Some(handout.clone()))
         };
         for &posture in Posture::ALL {
-            let (payload, kept, package) = offered(posture, Some(full_keys([3u8; 32]))).unwrap();
+            let payload = offered(posture, Some(full_keys([3u8; 32]))).unwrap();
             match posture {
                 Posture::Full => {
-                    let PairingPayload::FrostShare { data_keys: Some(keys), drives: handed, .. } = &payload else {
+                    let PairingPayload::DataKeys { data_keys: keys, kel, drives: handed } = &payload else {
                         panic!("a full device was not handed the data keys")
                     };
                     assert_eq!((keys.cek, keys.master_secret), (full_keys([3u8; 32]).cek, full_keys([3u8; 32]).master_secret));
+                    assert_eq!(kel.len(), 1, "a full device was not handed the log");
                     assert_eq!(handed.len(), 1, "a full device was not handed its drives");
-                    assert!(kept.is_some() && package.is_some());
                     let refused = offered(posture, None).map(|_| ()).unwrap_err().to_string();
-                    assert!(refused.contains("data keys"), "a full device was handed a share and no data keys: {refused}");
+                    assert!(refused.contains("data keys"), "a full device was handed something and no data keys: {refused}");
                 }
                 Posture::BlindStorage => {
                     assert!(matches!(&payload, PairingPayload::BlindRelay { recovery_bundle: Some(_), .. }), "{posture:?}");
-                    assert!(kept.is_none() && package.is_none(), "{posture:?}");
                 }
                 Posture::Gateway => {
                     assert!(matches!(&payload, PairingPayload::Gateway(h) if *h == handout), "{posture:?}");
-                    assert!(kept.is_none() && package.is_none(), "{posture:?}");
                 }
             }
         }
     }
 
-    /// Full committed-handshake enrollment over loopback QUIC: the issuer splits
-    /// its identity and transfers the FrostShare over the forward-secret channel,
-    /// signing the transcript with its identity key; the joiner verifies the
-    /// attestation, installs the share, and records the issuer by its op key. This
-    /// exercises the whole replacement for the static–static seal.
+    /// Full committed-handshake enrollment over loopback QUIC: the issuer hands
+    /// the data keys and its log over the forward-secret channel, signing the
+    /// transcript with its identity key; the joiner verifies the attestation and
+    /// that the log resolves to the key that signed it, and records the issuer by
+    /// its op key. This exercises the whole replacement for the static–static seal.
     #[tokio::test]
     async fn committed_enroll_join_loopback() {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let cek = [3u8; 32];
         let sid = [9u8; 16];
 
@@ -2664,8 +2533,7 @@ mod tests {
                 None,
                 endpoint,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_identity_task),
                 None,
                 Vec::new(),
                 &AutoConfirm,
@@ -2675,12 +2543,11 @@ mod tests {
         });
 
         let (joined, answer) =
-            run_enroll_join_committed(&n_node, &n_warm, sid, &[dial], "issuer", None, &AutoConfirm, None)
+            run_enroll_join_committed(&n_node, sid, &[dial], "issuer", None, &AutoConfirm, None)
                 .await
                 .expect("committed join succeeds");
         answer.kept().await.expect("the issuer hears the join kept");
-        let enrolled = e.await.unwrap().expect("committed enroll succeeds");
-        let (issuer_share, root_did) = enrolled.issuer_share.expect("Full retains a share");
+        e.await.unwrap().expect("committed enroll succeeds");
 
         let issuer_did = kotton_crypto::DidKeyMethod::from_public_key_bytes(
             &issuer_identity.verifying_key().to_bytes(),
@@ -2690,7 +2557,7 @@ mod tests {
             joined.root_did, issuer_did,
             "joiner binds to the issuer identity DID"
         );
-        assert_eq!(joined.root_did, root_did, "both agree on the root DID");
+        assert_eq!(joined.kel, kel_of(&issuer_identity), "the log the issuer handed");
         assert_eq!(
             joined.peer.public_key,
             op_key.verifying_key().to_bytes(),
@@ -2708,11 +2575,6 @@ mod tests {
             full_keys(cek).master_secret,
             "db-domain root delivered too — the joiner needs it for a matching K_log"
         );
-        assert_ne!(
-            issuer_share.0,
-            joined.frost_share.expect("Full join holds a share").0,
-            "issuer and new device hold different shares"
-        );
     }
 
     /// Rung 2/4: with the issuer's identity key pinned out-of-band (a QR / code),
@@ -2724,7 +2586,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
         let issuer_pub = issuer_identity.verifying_key().to_bytes();
 
@@ -2744,8 +2605,7 @@ mod tests {
                 None,
                 endpoint,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_task),
                 None,
                 Vec::new(),
                 &AutoConfirm,
@@ -2755,7 +2615,6 @@ mod tests {
         });
         let (joined, answer) = run_enroll_join_committed(
             &n_node,
-            &n_warm,
             sid,
             &[dial],
             "issuer",
@@ -2789,8 +2648,7 @@ mod tests {
                 None,
                 endpoint2,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_task2),
                 None,
                 Vec::new(),
                 &AutoConfirm,
@@ -2803,7 +2661,6 @@ mod tests {
             .to_bytes();
         let rejected = run_enroll_join_committed(
             &n_node,
-            &n_warm,
             sid,
             &[dial2],
             "issuer",
@@ -2834,7 +2691,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
 
         let (listen_addr, _expires, endpoint) = open_pair_listener(Ceremony::IssuerListens, 0, 30).await.unwrap();
@@ -2850,8 +2706,7 @@ mod tests {
                 None,
                 endpoint,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_identity),
                 None,
                 Vec::new(),
                 &AutoConfirm,
@@ -2860,10 +2715,10 @@ mod tests {
             .await
         });
         let (joined, answer) =
-            run_enroll_join_committed(&n_node, &n_warm, sid, &[dial], "issuer", None, &AutoConfirm, None)
+            run_enroll_join_committed(&n_node, sid, &[dial], "issuer", None, &AutoConfirm, None)
                 .await
                 .expect("the joiner is handed the payload");
-        assert!(joined.frost_share.is_some(), "the payload reached the joiner before it refused");
+        assert!(joined.data_keys.is_some(), "the payload reached the joiner before it refused");
         answer.refused("the drive at 'vault' cannot be recorded here").await.expect("the issuer hears the refusal");
         let refused = e.await.unwrap().err().expect("the issuer committed a join the joiner refused");
         assert_eq!(
@@ -2882,7 +2737,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
         let bound = Duration::from_millis(300);
 
@@ -2901,7 +2755,6 @@ mod tests {
                 kotton_schemas::membership::Posture::Full,
                 "new-device",
                 None,
-                9_999_999_999,
                 vec![],
                 None,
                 Vec::new(),
@@ -2915,7 +2768,7 @@ mod tests {
             enrolled.map(|_| ())
         });
         let (_joined, answer) =
-            run_enroll_join_committed(&n_node, &n_warm, sid, &[dial], "issuer", None, &AutoConfirm, None)
+            run_enroll_join_committed(&n_node, sid, &[dial], "issuer", None, &AutoConfirm, None)
                 .await
                 .expect("the joiner is handed the payload");
         let gave_up = e.await.unwrap().expect_err("the issuer committed a join nobody answered");
@@ -2940,7 +2793,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let op_key = SigningKey::from_bytes(&[42u8; 32]);
         let n_node = SigningKey::from_bytes(&[20u8; 32]);
-        let n_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
 
         let (listen_addr, _expires, endpoint) =
@@ -2959,8 +2811,7 @@ mod tests {
                 None,
                 endpoint,
                 30,
-                9_999_999_999,
-                vec![],
+                kel_of(&issuer_identity_task),
                 None,
                 Vec::new(),
                 &AutoConfirm, // issuer would confirm; the joiner rejects
@@ -2970,7 +2821,7 @@ mod tests {
         });
 
         let joined =
-            run_enroll_join_committed(&n_node, &n_warm, sid, &[dial], "issuer", None, &RejectConfirm, None)
+            run_enroll_join_committed(&n_node, sid, &[dial], "issuer", None, &RejectConfirm, None)
                 .await;
         assert!(joined.is_err(), "a rejected SAS must fail the join");
         let enrolled = e.await.unwrap();
@@ -3138,7 +2989,6 @@ mod tests {
         let issuer_identity = SigningKey::from_bytes(&[11u8; 32]);
         let issuer_op = SigningKey::from_bytes(&[42u8; 32]);
         let joiner_op = SigningKey::from_bytes(&[20u8; 32]);
-        let joiner_warm = SigningKey::from_bytes(&[2u8; 32]);
         let sid = [9u8; 16];
         let (listen_addr, _, listener) = open_pair_listener(ceremony, 0, 30).await.unwrap();
         let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
@@ -3154,8 +3004,7 @@ mod tests {
                     None,
                     listener,
                     30,
-                    9_999_999_999,
-                    vec![],
+                    kel_of(&issuer_identity),
                     None,
                     Vec::new(),
                     &AutoConfirm,
@@ -3163,7 +3012,7 @@ mod tests {
                 );
                 let joiner = async {
                     let (joined, answer) =
-                        run_enroll_join_committed(&joiner_op, &joiner_warm, sid, &[dial], "phone", None, &AutoConfirm, None)
+                        run_enroll_join_committed(&joiner_op, sid, &[dial], "phone", None, &AutoConfirm, None)
                             .await
                             .expect("the joiner is handed the payload");
                     answer.kept().await.expect("the issuer hears the join kept");
@@ -3190,7 +3039,7 @@ mod tests {
                 );
                 let joiner = async {
                     let (joined, answer) =
-                        run_enroll_join_listening(&joiner_op, &joiner_warm, sid, listener, 30, "vault", None, &AutoConfirm)
+                        run_enroll_join_listening(&joiner_op, sid, listener, 30, "vault", None, &AutoConfirm)
                             .await
                             .expect("the joiner is handed the payload");
                     answer.kept().await.expect("the issuer hears the join kept");
@@ -3247,8 +3096,7 @@ mod tests {
             None,
             listener,
             30,
-            9_999_999_999,
-            vec![],
+            kel_of(&issuer_identity),
             None,
             Vec::new(),
             &AutoConfirm,
@@ -3283,20 +3131,19 @@ mod tests {
 
     /// **A listening joiner shows a certificate made for the connection.** Pairing's socket,
     /// opened for the ceremony where the joiner listens, shows a dialler a certificate under the
-    /// fixed subject that holds neither of the joiner's keys, and another opening shows another.
+    /// fixed subject that does not hold the joiner's key, and another opening shows another.
     #[tokio::test]
     async fn a_listening_joiner_shows_a_certificate_made_for_the_connection() {
         use kotton_net::transport::quic::beneath;
         let joiner_op = SigningKey::from_bytes(&[20u8; 32]);
-        let joiner_warm = SigningKey::from_bytes(&[2u8; 32]);
         let mut shown = Vec::new();
         for _ in 0..2 {
             let (listen_addr, _, listener) = open_pair_listener(Ceremony::JoinerListens, 0, 30).await.unwrap();
             let dial = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_addr.port());
             let joiner = tokio::spawn({
-                let (op, warm) = (joiner_op.clone(), joiner_warm.clone());
+                let op = joiner_op.clone();
                 async move {
-                    let _ = run_enroll_join_listening(&op, &warm, [9u8; 16], listener, 5, "vault", None, &AutoConfirm).await;
+                    let _ = run_enroll_join_listening(&op, [9u8; 16], listener, 5, "vault", None, &AutoConfirm).await;
                 }
             });
             let connection = dial_pairing_listener(Ceremony::JoinerListens, &[dial]).await.expect("the socket answers");
@@ -3308,10 +3155,9 @@ mod tests {
             assert_eq!(certs.len(), 1, "one certificate");
             let cert = certs[0].to_vec();
             assert!(contains(&cert, beneath::CERTIFICATE_SUBJECT.as_bytes()), "the fixed subject");
-            for (what, key) in [("operational", joiner_op.verifying_key()), ("warm", joiner_warm.verifying_key())] {
-                assert!(!contains(&cert, &key.to_bytes()), "the certificate holds the joiner's {what} key");
-                assert!(!contains(&cert, &key.to_montgomery().to_bytes()), "the certificate holds the joiner's {what} key");
-            }
+            let key = joiner_op.verifying_key();
+            assert!(!contains(&cert, &key.to_bytes()), "the certificate holds the joiner's operational key");
+            assert!(!contains(&cert, &key.to_montgomery().to_bytes()), "the certificate holds the joiner's operational key");
             shown.push(cert);
             connection.close(0u32.into(), b"");
             joiner.abort();
@@ -3447,7 +3293,6 @@ mod relayed_tests {
         let issuer_op = key();
         let vault_op = key();
         let pinned = pin(vault_op.verifying_key().to_bytes());
-        let warm = key();
         let rv_i = rendezvous_in(code_issuer, &ENROL_DOMAIN).unwrap();
         let rv_j = rendezvous_in(code_joiner, &ENROL_DOMAIN).unwrap();
         let yes_i = Yes(Mutex::new(None), Mutex::new(None));
@@ -3463,7 +3308,6 @@ mod relayed_tests {
                 Posture::BlindStorage,
                 issuer_label,
                 None,
-                0,
                 Vec::new(),
                 Some("sealed-recovery-copy".into()),
                 Vec::new(),
@@ -3479,7 +3323,6 @@ mod relayed_tests {
             let joined = joiner_over(
                 Transport::relayed(write, read, code_joiner),
                 SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() },
-                &warm,
                 rv_j.sid,
                 "vault",
                 Some("0.0.0.0:7710".parse().unwrap()),
@@ -3561,10 +3404,9 @@ mod relayed_tests {
         assert_eq!(e.node.id, "vault");
         assert_eq!(e.node.relay_url.as_deref(), Some("http://host-relay:7700"));
         assert!(e.node.addresses.is_empty(), "a vault that announced 0.0.0.0:7710 over a relay has no dialable address: {:?}", e.node.addresses);
-        assert!(e.issuer_share.is_none(), "blind: nothing to retain");
         assert_eq!(j.peer.id, "laptop");
         assert_eq!(j.peer.relay_url.as_deref(), Some("http://laptop-relay:7700"));
-        assert!(j.data_keys.is_none() && j.frost_share.is_none(), "blind: no keys crossed");
+        assert!(j.data_keys.is_none(), "blind: no keys crossed");
         assert_eq!(j.recovery_bundle.as_deref(), Some("sealed-recovery-copy"));
         assert_eq!(
             *kotton_crypto::DidKeyMethod::to_public_key(&e.node.device_did).unwrap().as_bytes(),
@@ -3860,19 +3702,14 @@ mod relayed_tests {
         }
     }
 
-    /// **An answer not asked for is said by its name and no field**: a joiner
-    /// handed a payload no ceremony hands it (`FullAccess`, which none issues)
-    /// refuses it, and its error names the payload and nothing it carries. The
-    /// issuer here is run by hand, frame by frame, as `issuer_over` runs it,
-    /// with that payload in place of its own.
-    #[tokio::test]
-    async fn a_payload_no_ceremony_hands_is_said_by_its_name_alone() {
+    /// The joiner's half against an issuer run by hand, frame by frame, as
+    /// `issuer_over` runs it, that hands `payload` (its bytes as sent) and
+    /// signs the attestation with `issuer_identity`.
+    async fn joined_against(issuer_identity: &SigningKey, payload: Vec<u8>) -> Result<JoinedNode> {
         let code = normalize_code("ripple canyon ember");
         let (a, b) = a_relay_between();
-        let issuer_identity = key();
         let issuer_op = key();
         let vault_op = key();
-        let warm = key();
         let rv = rendezvous_in(&code, &ENROL_DOMAIN).unwrap();
         let (yes_i, yes_j) = (Yes(Mutex::new(None), Mutex::new(None)), Yes(Mutex::new(None), Mutex::new(None)));
         let issuer_side = async {
@@ -3886,18 +3723,18 @@ mod relayed_tests {
             verify_op_key(&transcript, &theirs).expect("the vault proved its key");
             let me = SelfAnnounce { op_key: &issuer_op, relay_url: "http://laptop-relay:7700".into() };
             channel.send_encrypted(&serde_json::to_vec(&sign_op_key(&transcript, &me)).unwrap()).await.unwrap();
-            let _warm = channel.recv_encrypted().await.unwrap();
             let _name = channel.recv_encrypted().await.unwrap();
             let _announced = channel.recv_encrypted().await.unwrap();
             channel.send_encrypted(&announce_bytes(None)).await.unwrap();
-            let payload = PairingPayload::FullAccess { seed32: [0x5e; 32] };
-            channel.send_encrypted(&serde_json::to_vec(&payload).unwrap()).await.unwrap();
+            // A joiner that refuses the payload stops reading: what follows may
+            // not be sent, and is not this case's to hold.
+            let _ = channel.send_encrypted(&payload).await;
             let signature = issuer_identity.sign(&attest_message(channel.transcript()));
             let attestation = kotton_wire::peer::PairAttestation {
                 identity_pubkey: issuer_identity.verifying_key().to_bytes(),
                 signature: signature.to_bytes().to_vec(),
             };
-            channel.send_encrypted(&serde_json::to_vec(&attestation).unwrap()).await.unwrap();
+            let _ = channel.send_encrypted(&serde_json::to_vec(&attestation).unwrap()).await;
             let _ = channel.recv_encrypted().await;
         };
         let joiner_side = async {
@@ -3905,7 +3742,6 @@ mod relayed_tests {
             joiner_over(
                 Transport::relayed(write, read, &code),
                 SelfAnnounce { op_key: &vault_op, relay_url: "http://host-relay:7700".into() },
-                &warm,
                 rv.sid,
                 "vault",
                 None,
@@ -3913,13 +3749,55 @@ mod relayed_tests {
                 None,
             )
             .await
-            .map(|_| ())
+            .map(|(joined, _channel)| joined)
         };
         let ((), joined) = tokio::join!(issuer_side, joiner_side);
-        let said = format!("{:#}", joined.expect_err("a payload no ceremony hands is refused"));
-        assert_eq!(said, "unexpected enrollment payload: the issuer handed `FullAccess`");
-        for field in ["seed32", "{", "redacted", "5e", "94"] {
-            assert!(!said.contains(field), "a field of the payload was said ({field:?}): {said}");
+        joined
+    }
+
+    fn data_keys(kel: Vec<kotton_wire::kel::KelEvent>) -> Vec<u8> {
+        let data_keys = DataKeys { cek: [3u8; 32], cek_epoch: 0, master_secret: [4u8; 32] };
+        serde_json::to_vec(&PairingPayload::DataKeys { data_keys, kel, drives: vec![] }).unwrap()
+    }
+
+    /// **A join whose log resolves to another key than the one that signed is
+    /// refused**: the data keys handed with the log of another identity are
+    /// refused, as is a blind node's chain of another identity; the same data
+    /// keys with the signer's own log are kept.
+    #[tokio::test]
+    async fn a_join_whose_log_resolves_to_another_key_than_the_one_that_signed_is_refused() {
+        let signer = key();
+        let other = key();
+        let other_log = vec![kotton_crypto::kel_verify::build_fresh_inception(&other)];
+        let own_log = vec![kotton_crypto::kel_verify::build_fresh_inception(&signer)];
+
+        let joined = joined_against(&signer, data_keys(own_log.clone())).await.expect("the signer's own log is kept");
+        assert_eq!((joined.kel, joined.data_keys.map(|k| k.cek)), (own_log, Some([3u8; 32])));
+
+        let blind = serde_json::to_vec(&PairingPayload::BlindRelay { kel: other_log.clone(), recovery_bundle: None }).unwrap();
+        for (what, payload, words) in [
+            ("the data keys with another's log", data_keys(other_log), "resolves to a different key than the attestation"),
+            ("a blind node's chain of another", blind, "resolves to a different key than the attestation"),
+        ] {
+            let said = format!("{:#}", joined_against(&signer, payload).await.err().unwrap_or_else(|| panic!("{what}: kept")));
+            assert!(said.contains(words), "{what}: {said}");
+        }
+    }
+
+    /// **A payload under a name this build does not hand is not read**: a payload
+    /// under any name but the three this build hands is refused, the joiner
+    /// keeping nothing and saying none of what it carried.
+    #[tokio::test]
+    async fn a_payload_under_a_name_this_build_does_not_hand_is_not_read() {
+        let signer = key();
+        let earlier = [
+            serde_json::json!({ "FullAccess": { "seed32": vec![0x5e_u8; 32] } }),
+            serde_json::json!({ "AnyOtherName": { "an_entry": "5e5e", "data_keys": null, "kel": [], "drives": [] } }),
+        ];
+        for payload in earlier {
+            let said = format!("{:#}", joined_against(&signer, serde_json::to_vec(&payload).unwrap()).await.err().expect("read"));
+            assert!(said.starts_with("deserialize enrollment payload"), "{said}");
+            assert!(!said.contains("5e") && !said.contains("94"), "a field of the payload was said: {said}");
         }
     }
 }

@@ -514,8 +514,6 @@ async fn a_joined_device() -> (TestEnv, TestEnv, KottonClient) {
 fn handed_labels() -> Vec<String> {
     use kotton_common::crypto::kdf_labels;
     vec![
-        kdf_labels::frost_share(USER),
-        kdf_labels::frost_pubkey_package(USER),
         kdf_labels::operational_cek(USER),
         kdf_labels::operational_cek_epoch(USER),
         kdf_labels::master_secret_keychain_key(USER),
@@ -547,9 +545,9 @@ async fn the_passphrase_given_at_the_join_opens_the_joined_device() {
 
 /// **`id set-passphrase` on a device joined the earlier way seals what it holds and gives
 /// it a locked state and an end.** The joined device's copy is removed and what the join
-/// handed it, with the warm key and its delegation, is put in its platform's store, as an
-/// earlier join left them. The passphrase set seals a copy that lists what it holds, the
-/// platform's store keeps none of it, the person stands until a time, and once the device
+/// handed it is put in its platform's store, as an earlier join left it, with a value under
+/// each name this build deletes and never writes. The passphrase set seals a copy that lists
+/// what it holds, the platform's store keeps none of it, the person stands until a time, and once the device
 /// restarts its vault reads locked until that passphrase opens it.
 #[tokio::test]
 async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it_an_end() {
@@ -558,7 +556,7 @@ async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it
     let (_issuer, joiner, mut joined) = a_joined_device().await;
     let copy = joiner.base_dir.join("users").join(USER).join("vault.json");
     let mut earlier = handed_labels();
-    earlier.extend([kdf_labels::warm_signing_key(USER), kdf_labels::warm_key_delegation(USER)]);
+    earlier.extend(kdf_labels::written_by_an_earlier_build(USER));
     for label in &earlier {
         let value = joiner.runtime.secrets().get_secret(label).unwrap().unwrap_or_else(|| "00".repeat(32));
         joiner.secrets.set_secret(label, &value).unwrap();
@@ -576,7 +574,7 @@ async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it
         serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy is sealed")).unwrap();
     assert_eq!(
         sealed.entries.as_deref(),
-        Some(&["master_secret", "cek", "device_key", "threshold_share", "threshold_package"].map(String::from)[..]),
+        Some(&["master_secret", "cek", "device_key"].map(String::from)[..]),
         "the copy lists what the device holds"
     );
     let state = joined.get_unlock_state(USER).await.expect("the state");

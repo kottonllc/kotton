@@ -117,6 +117,7 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     .await
     .expect("daemon N");
 
+    let runtime_e = daemon_e.runtime();
     let _task_e = tokio::spawn(async move { std::sync::Arc::new(daemon_e).run().await });
     let daemon_n = std::sync::Arc::new(daemon_n);
     let runtime_n = daemon_n.runtime();
@@ -181,25 +182,24 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
         "the issuer keeps its existing session"
     );
 
-    // ── Both hold a distinct FROST share (the DID-preserving 2-of-2). The issuer
-    //    keeps the one it retains in its platform's store; the joiner holds its own
-    //    in memory, sealed in its copy under the passphrase it was given, and its
-    //    platform's store holds none of what it was handed. ─────────────────────
+    // ── A join hands no share, and no device keeps one. The joiner holds what it
+    //    was handed in memory, sealed in its copy under the passphrase it was given;
+    //    its platform's store holds none of it, and neither side holds anything under
+    //    the names written for a share, a package, a join's key or its delegation. ──
     use kotton_common::crypto::kdf_labels;
-    let share_e = secrets_e.get_secret(&kdf_labels::frost_share("alice")).unwrap();
-    let share_n = runtime_n.secrets().get_secret(&kdf_labels::frost_share("alice")).unwrap();
-    assert!(share_e.is_some(), "issuer persisted its share");
-    assert!(share_n.is_some(), "joiner holds its share");
-    assert_ne!(share_e, share_n, "the two shares are distinct");
+    for label in kdf_labels::written_by_an_earlier_build("alice") {
+        assert_eq!(secrets_e.get_secret(&label).unwrap(), None, "the issuer's platform store holds {label}");
+        assert_eq!(runtime_e.secrets().get_secret(&label).unwrap(), None, "the issuer holds {label}");
+        assert_eq!(runtime_n.secrets().get_secret(&label).unwrap(), None, "the joiner holds {label}");
+    }
     for label in [
-        kdf_labels::frost_share("alice"),
-        kdf_labels::frost_pubkey_package("alice"),
         kdf_labels::operational_cek("alice"),
         kdf_labels::operational_cek_epoch("alice"),
         kdf_labels::master_secret_keychain_key("alice"),
-        kdf_labels::warm_signing_key("alice"),
-        kdf_labels::warm_key_delegation("alice"),
-    ] {
+    ]
+    .into_iter()
+    .chain(kdf_labels::written_by_an_earlier_build("alice"))
+    {
         assert_eq!(secrets_n.get_secret(&label).unwrap(), None, "the joiner's platform store holds {label}");
     }
     let copy: kotton_crypto::AtRestVault = serde_json::from_str(
@@ -208,7 +208,7 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     .unwrap();
     assert_eq!(
         copy.entries.as_deref(),
-        Some(&["master_secret", "cek", "device_key", "threshold_share", "threshold_package"].map(String::from)[..]),
+        Some(&["master_secret", "cek", "device_key"].map(String::from)[..]),
         "the joiner's copy lists what it was handed"
     );
     assert!(

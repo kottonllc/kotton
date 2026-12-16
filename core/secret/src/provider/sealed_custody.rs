@@ -47,18 +47,15 @@
 //! owner is not held: how a rotation keeps the new identity key of a person
 //! with a sealed copy.
 //!
-//! **A sealed copy's other entries come in beside the roots.** A copy of the
-//! listed form, which a device that joined holds, may seal the person's share of
-//! their threshold key, the threshold's public package and the content key's
-//! epoch beside the roots ([`kdf_labels::copy_entry_owner`]). They are taken in
-//! by [`SealedCustody::take_from_copy`] and cleared by
+//! **A sealed copy's other entry comes in beside the roots.** A copy of the
+//! listed form, which a device that joined holds, seals the content key's epoch
+//! beside the roots ([`kdf_labels::copy_entry_owner`]). It is taken in by
+//! [`SealedCustody::take_from_copy`] and cleared by
 //! [`SealedCustody::clear_on_platform`] as roots are, held in the owner's entry
-//! in memory under the owner's one deadline, and let go with the roots. None is
-//! a root: the general read answers each from memory, then the platform's
-//! store, whether or not the owner has a sealed copy, since the share an issuer
-//! retains when it admits a device is written by the general write and rests in
-//! the platform's store as it did. A device that joined keeps none of the three
-//! there once its copy is sealed: the seal clears them.
+//! in memory under the owner's one deadline, and let go with the roots. It is
+//! not a root: the general read answers it from memory, then the platform's
+//! store, whether or not the owner has a sealed copy. A device that joined
+//! keeps none of it there once its copy is sealed: the seal clears it.
 //!
 //! **But one root, which is held by name.** A person's device key is kept under
 //! a label whose first segment is `device_key`, in its owner's entry beside
@@ -1040,8 +1037,7 @@ impl SecretsStore for SealedCustody {
     ///
     /// The fallthrough is for a person with no sealed copy here: a person who
     /// joined from another device under a build before joins sealed what they
-    /// were handed, or whose join was handed a share and no data keys, one whose
-    /// roots a login with a recovery key wrote here under a build before that
+    /// were handed, one whose roots a login with a recovery key wrote here under a build before that
     /// login kept no key, and an install that predates RFC-0053 step 4, whose
     /// roots are in the keychain until a daily credential exists to seal them
     /// under. A device that joins now seals what it was handed, and is a person
@@ -2507,21 +2503,16 @@ mod tests {
         assert_eq!(platform.inner.get_secret(&key).unwrap(), Some("e1".repeat(32)));
     }
 
-    /// **A sealed copy's entries beside the roots are taken, held and let go as
-    /// roots are, and read memory first, then the platform's store**: the share,
-    /// the package and the epoch, taken from the copy for a person with a sealed
-    /// copy, are held under their deadline with nothing written to the platform;
-    /// a lock lets them go and the read then answers the platform's store, which
-    /// for an issuer holds its retained share; the clear deletes the platform's
+    /// **A sealed copy's entry beside the roots is taken, held and let go as
+    /// roots are, and read memory first, then the platform's store**: the epoch,
+    /// taken from the copy for a person with a sealed copy, is held under its
+    /// deadline with nothing written to the platform; a lock lets it go and the
+    /// read then answers the platform's store; the clear deletes the platform's
     /// entry and reads nothing.
     #[test]
     fn a_copys_entries_beside_the_roots_are_held_as_roots_and_read_memory_then_platform() {
         let (platform, custody, _calls) = avery_sealed_and_sam_not();
-        let entries = [
-            kdf_labels::frost_share("avery"),
-            kdf_labels::frost_pubkey_package("avery"),
-            kdf_labels::operational_cek_epoch("avery"),
-        ];
+        let entries = [kdf_labels::operational_cek_epoch("avery")];
         let writes = platform.writes.load(Ordering::SeqCst);
         for (i, label) in entries.iter().enumerate() {
             custody.take_from_copy(label, &format!("taken-{i}")).unwrap();
@@ -2540,10 +2531,10 @@ mod tests {
         for label in &entries {
             assert_eq!(custody.get_secret(label).unwrap(), None, "{label} let go at the lock");
         }
-        // Not held: the platform's store answers, as for an issuer's retained share.
-        custody.set_secret(&entries[0], "retained").unwrap();
-        assert_eq!(platform.inner.get_secret(&entries[0]).unwrap(), Some("retained".into()));
-        assert_eq!(custody.get_secret(&entries[0]).unwrap(), Some("retained".into()), "memory, then the platform");
+        // Not held: the platform's store answers.
+        custody.set_secret(&entries[0], "written").unwrap();
+        assert_eq!(platform.inner.get_secret(&entries[0]).unwrap(), Some("written".into()));
+        assert_eq!(custody.get_secret(&entries[0]).unwrap(), Some("written".into()), "memory, then the platform");
         let asked = platform.reads();
         custody.clear_on_platform(&entries[0]).unwrap();
         assert_eq!(platform.reads(), asked, "the clear reads nothing");
@@ -2832,7 +2823,7 @@ mod tests {
         let device_key = format!("{}:{}:avery", "kotton", "device_key");
         assert!(custody.replace_held(&device_key, &"d1".repeat(32)).is_err(), "a device key's label");
         assert!(custody.replace_held("kotton:not_a_root:avery", "7").is_err(), "not a root");
-        assert!(custody.replace_held(&kdf_labels::frost_share("avery"), "7").is_err(), "a copy's entry is not a root");
+        assert!(custody.replace_held(&kdf_labels::operational_cek_epoch("avery"), "7").is_err(), "a copy's entry is not a root");
 
         assert_eq!(*platform.calls.lock().unwrap(), Vec::<(&str, String)>::new(), "the platform's store was asked");
     }

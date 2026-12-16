@@ -49,8 +49,7 @@ pub enum Ceremony {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Posture {
-    /// Holds the user's identity (a FROST share, or `seed32` for the first device);
-    /// can decrypt and sync all data.
+    /// Holds the person's data keys; can decrypt and sync all data.
     #[default]
     Full,
     /// Ciphertext-only sync target — holds no key material and can decrypt nothing.

@@ -252,8 +252,8 @@ pub async fn reset(args: &[String]) -> io::Result<()> {
 
     println!("This will delete:");
     println!("  - {}", base.display());
-    println!("  - this install's secrets (identity keys, CEK, FROST shares,");
-    println!("    and this device's operational and operator keys)");
+    println!("  - this install's secrets (identity keys, CEK, and this");
+    println!("    device's operational and operator keys)");
     println!();
     println!("It does NOT reach a node that keeps for you. A vault still holding your");
     println!("chain and a sealed copy will admit a device that proves the phrase,");

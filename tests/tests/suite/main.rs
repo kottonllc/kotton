@@ -35,7 +35,7 @@ mod daily_credential;
 mod device_add_join;
 mod device_operators;
 mod did_transport;
-mod enroll_threshold_sign;
+mod joined_device;
 mod extension_install;
 mod frost_org;
 mod grant_enforcement;

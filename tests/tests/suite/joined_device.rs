@@ -125,23 +125,20 @@ async fn a_device_joins_across_two_nodes_and_is_reached_as_one_of_the_persons_ow
         "the joined device adopts the issuer's did:kel AID as its user identity"
     );
 
-    // Both sides hold a FROST share (distinct) + the group public-key package: the
-    // issuer's retained one in its platform's store, the joiner's in memory, sealed in
-    // its copy, and none of it in the joiner's platform's store.
-    let share_e = secrets_e
-        .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
-        .unwrap();
-    let share_n = runtime_n
-        .secrets()
-        .get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice"))
-        .unwrap();
-    assert!(share_e.is_some(), "issuer persisted its 2-of-2 share");
-    assert!(share_n.is_some(), "joiner holds its 2-of-2 share");
-    assert!(
-        secrets_n.get_secret(&kotton_common::crypto::kdf_labels::frost_share("alice")).unwrap().is_none(),
-        "the joiner's platform store holds its share"
-    );
-    assert_ne!(share_e, share_n, "the two shares are distinct");
+    // A join hands no share, and no device keeps one: neither side holds anything
+    // under the names written for a share, a package, a join's key or its
+    // delegation, in its platform's store or in its running store.
+    let runtime_e = daemon_e.runtime();
+    for label in kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice") {
+        for (side, store) in [
+            ("the issuer's platform store", secrets_e.as_ref() as &dyn SecretsStore),
+            ("the issuer's running store", runtime_e.secrets()),
+            ("the joiner's platform store", secrets_n.as_ref() as &dyn SecretsStore),
+            ("the joiner's running store", runtime_n.secrets()),
+        ] {
+            assert!(store.get_secret(&label).unwrap().is_none(), "{side} holds nothing under {label}");
+        }
+    }
 
     // ── 3. Provide N's operational address to E (loopback harness stand-in for
     //       presence/relay), keyed by the exact DID enrollment recorded. ───────
@@ -348,7 +345,7 @@ async fn a_device_joins_with_a_relay_and_is_reached_over_it() {
     assert_eq!(reached.direct, None, "E reached N directly, not over the relay");
 }
 
-/// A device that completes the FROST join is issued a **working session** — it
+/// A device that completes the join is issued a **working session** — it
 /// authenticated by completing the ceremony, so it needs no separate login (it
 /// holds no mnemonic anyway). Verifies the runtime pivot's session-on-join: after
 /// `node_join`, the joining client is bound to the user, and the joined device can
@@ -907,7 +904,7 @@ async fn a_blind_storage_receives_ciphertext_it_cannot_read() {
     let client_b = connect_when_ready(&ipc_b, "client_b").await;
 
     client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user E");
-    // E enrols B provider-blind: no FROST share, no CEK, no master_secret.
+    // E enrols B provider-blind: no CEK, no master_secret.
     let (mut client_e, mut client_b, node_b) = enroll_streamed(
         client_e,
         client_b,
@@ -1000,8 +997,8 @@ async fn a_blind_storage_receives_ciphertext_it_cannot_read() {
 }
 
 /// End-to-end BlindStorage enrollment (RFC-0036): the issuer enrolls a node
-/// `--blind`, and the joiner installs **no** key material — no FROST share, no
-/// operational CEK, no warm key. This is the provider-blind path: enrolling an
+/// `--blind`, and the joiner installs **no** key material — no operational CEK and
+/// no master secret. This is the provider-blind path: enrolling an
 /// untrusted host hands it nothing it could decrypt with. Closes the Article I/II
 /// gap end-to-end (companion to the runtime/daemon unit tests).
 #[tokio::test]
@@ -1055,25 +1052,17 @@ async fn blind_enroll_delivers_the_chain_but_no_key_material_e2e() {
     use kotton_common::crypto::kdf_labels;
     assert!(
         secrets_n
-            .get_secret(&kdf_labels::frost_share("alice"))
-            .unwrap()
-            .is_none(),
-        "blind node holds no FROST share"
-    );
-    assert!(
-        secrets_n
             .get_secret(&kdf_labels::operational_cek("alice"))
             .unwrap()
             .is_none(),
         "blind node holds no operational CEK"
     );
-    assert!(
-        secrets_n
-            .get_secret(&kdf_labels::warm_signing_key("alice"))
-            .unwrap()
-            .is_none(),
-        "blind node holds no warm signing key"
-    );
+    for label in kdf_labels::written_by_an_earlier_build("alice") {
+        assert!(
+            secrets_n.get_secret(&label).unwrap().is_none(),
+            "the blind node holds nothing under {label}"
+        );
+    }
 
     // ── …and it DOES hold the chain (RFC-0081 criterion 1) ───────────────────
     //

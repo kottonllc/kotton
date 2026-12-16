@@ -515,7 +515,7 @@ fn init_crypto() {
 /// domains, and nothing crosses. No test records a device as a drive.
 ///
 /// The positive case — one key domain, sync by way of a drive — is covered by
-/// `enroll_threshold_sign::file_written_on_one_device_syncs_to_a_joined_device`.
+/// `joined_device::file_written_on_one_device_syncs_to_a_joined_device`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drive_serving_another_key_domain_is_refused() {
     init_crypto();
@@ -577,7 +577,7 @@ async fn a_paired_device_sending_a_retired_verb_is_refused_at_kuserds_decoder() 
     let a = spawn_device("device A").await;
     let b = spawn_device("device B").await;
     // A's peer acceptor, on a port the OS gives it, as the other two-device
-    // cases start theirs (`enroll_threshold_sign`).
+    // cases start theirs (`joined_device`).
     a.daemon.start_peer_listener_background(0).await.expect("start A's peer listener");
     let mut client_a = connect_when_ready(&a.ipc, "client A").await;
     let client_b = connect_when_ready(&b.ipc, "client B").await;
