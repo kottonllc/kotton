@@ -684,7 +684,104 @@ pub(super) async fn handle_request(
         Entry::Session(user) => Some(user),
         Entry::Sessionless => None,
     };
-    answer_request(ctx, request, caller, conn_session, session_user).await
+    match session_user {
+        Some(session) if runs_to_its_end(&request).is_none() => {
+            let watched = session.clone();
+            tokio::select! {
+                biased;
+                answered = answer_request(ctx, request, caller, conn_session, Some(session)) => answered,
+                () = session_ended(&ctx.sessions, &watched) => Ok(UserResponse::NoActiveSession),
+            }
+        }
+        session_user => answer_request(ctx, request, caller, conn_session, session_user).await,
+    }
+}
+
+/// Returns once the session the gate passed has ended: read by the gate's own
+/// read ([`SessionUser::is_still_live`]) every [`super::streamed::LIVENESS_TICK`], as a
+/// stream's session is read while no frame passes (`streamed::while_live`).
+///
+/// Work begun on a session ends with it. [`handle_request`] races a verb passed on a
+/// session against this, and where the session ends first the verb is dropped at
+/// the point it has reached and the request is answered as one with no session,
+/// `NoActiveSession`: what it had written stands, and it writes nothing more. A
+/// verb [`runs_to_its_end`] names is not raced.
+async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
+    let mut tick = tokio::time::interval(super::streamed::LIVENESS_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !session.is_still_live(sessions) {
+            return;
+        }
+    }
+}
+
+/// The verbs passed on a session that run to their end though their session ends
+/// while they run, each with why; `None` for every other verb, which ends with its
+/// session ([`handle_request`]). This is the one place a verb is kept from that.
+///
+/// A verb is named here where it writes in more than one step, with a point between
+/// two of them at which it waits and no one transaction around them: cut there, it
+/// would leave the first written and not the second. A verb that writes once, or
+/// whose writes have no such point between them, is not named, nor is one that
+/// only reads. A store's own call (one statement, one transaction, one object
+/// written through the store) is one step.
+///
+/// The verbs that take the person's lock are named too: once the lock is given they
+/// read their session again (`custody_window::Asking`), and one of them, a person's
+/// removal, ends the session itself on its way.
+pub(super) fn runs_to_its_end(request: &UserRequest) -> Option<&'static str> {
+    use UserRequest as R;
+    Some(match request {
+        // Under the person's lock, where the session is read again once it is given.
+        R::LogoutUser { .. } => "takes the person's lock, and ends the person's sessions itself on its way",
+        R::AddRecoveryPhrase { .. } => "takes the person's lock, under which its session is read again",
+        R::RotateIdentity { .. } => "takes the person's lock, under which its session is read again",
+        R::SetLockPolicy { .. } => "takes the person's lock, under which its session is read again",
+        R::LockCustody { .. } => "takes the person's lock, under which its session is read again",
+        R::BindDeviceHardware { .. } => "takes the person's lock, under which its session is read again",
+        // Writes in more than one step.
+        R::SyncMount { .. } => "may open the drive's remote, then pushes and pulls object by object",
+        R::OperatorEnrol { .. } => "keeps the credential, then tells its instance and keeps what it answered",
+        R::OperatorEnrolLines { .. } => "keeps each credential, then tells each instance and keeps what it answered",
+        R::AsOperator { .. } => "asks the instance to change, then keeps what changed here",
+        R::RendezvousSet { .. } => "writes the relay it names, then reconfigures the network to it",
+        R::RelayStand { .. } => "writes the relay and keeps the invite's keys, then reconfigures the network",
+        R::QuicGatewaySet { .. } => "writes each setting it names as a key of its own",
+        R::WebShellSet { .. } => "writes each setting it names as a key of its own, then starts the shell's server",
+        R::NodeRevoke { .. } => "withdraws the device's drives, then revokes the device",
+        R::DriveCreate { .. } => "holds the drive's mount across its writes and lets it go at the end",
+        R::DriveMove { .. } => "holds the drive's mount across its writes and lets it go at the end",
+        R::PinSet { .. } => "migrates the pins, writes this one, then claims what it keeps",
+        R::ModelRemove { .. } => "removes the model's record, then its weights",
+        R::RecordInsert { .. } => "writes the record, then the app's quota counters",
+        R::RecordDelete { .. } => "removes the record, then the app's quota counters",
+        R::Import { .. } => "declares the calendar's schema, then writes its events",
+        R::SchemaRegister { .. } => "registers the schema, then keeps it",
+        R::UnregisterHandler { .. } => "removes the handler, then names another the default",
+        R::SetDefaultHandler { .. } => "clears the default, then names the new one",
+        R::AppInstall { .. } => "writes the app's files, its row, its handlers and its grants",
+        R::AppUninstall { .. } => "stops the app, then removes its row, its files, its handlers and its grants",
+        R::ExtensionInstall { .. } => "writes the extension's files, its row and its grant",
+        R::ExtensionRemove { .. } => "removes the extension's grants, its row and its files",
+        R::AppLaunch { .. } => "starts an instance and enters it among the live ones, and the app writes through its host",
+        R::AppMessage { .. } => "takes the instance out of the live ones and puts it back, and the app writes through its host",
+        R::OrgNew { .. } => "keeps the org's key, then its row",
+        R::OrgRootCreate { .. } => "records the root, then the org's delegation on it",
+        R::OrgRootInvite { .. } => "records the member, then their grant",
+        R::OrgMemberRemove { .. } => "revokes each of the member's grants, then forgets them",
+        R::OrgFrostNew { .. } => "keeps the key share, the org's signing row, then the org's row",
+        R::OrgFrostJoin { .. } => "keeps the key share, then the org's row",
+        R::OrgFrostSignFinalize { .. } => "records the member's grant, then marks the signing done",
+        R::MessageSend { .. } => "files the message, then hands it on",
+        R::MessageChannelSend { .. } => "files the message, then hands it to each member",
+        R::MessageChannelGrantKey { .. } => "rotates the channel's members, then writes the member's grant",
+        R::MessageChannelRemoveMember { .. } => "rotates the channel's key and hands it to each member left",
+        R::MessageChannelLeave { .. } => "files the leave, hands it on, then drops the message and the grants",
+        R::BrowserDeviceRevoke { .. } => "revokes the browser, then ends its sessions and its channels",
+        _ => return None,
+    })
 }
 
 /// The gate [`handle_request`] reads: the trust floor and scope, the CEK guard,
@@ -910,7 +1007,12 @@ async fn answer_request(
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
     // What a removal of a person lets go of (`handlers::user::remove_person`).
-    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates, ceremonies };
+    // Where a case holds a request on a session once the gate has passed it, before its verb.
+    #[cfg(test)]
+    if let Some(user) = session_user.as_ref() {
+        gates.at(custody_window::holds::ANSWERING, user.as_str()).await;
+    }
 
     let request_name = request.variant_name();
     match request {

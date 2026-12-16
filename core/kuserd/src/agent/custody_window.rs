@@ -1210,6 +1210,13 @@ pub(crate) mod holds {
     pub const CREATE_INSTALLED: &str = "create-installed";
     /// A close, holding the person's lock, before it takes their end.
     pub const CLOSE_TAKING: &str = "close-taking";
+    /// A request on a session, once the gate has passed it, before its verb.
+    pub const ANSWERING: &str = "answering";
+    /// A ceremony's or a join's read, at its tick, of whether its person holds a session.
+    pub const PERSON_TICK: &str = "person-tick";
+    /// A ceremony's or a join's read, before it pushes a frame, of whether its person holds a
+    /// session.
+    pub const PERSON_FRAME: &str = "person-frame";
 
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
@@ -2566,6 +2573,93 @@ mod tests {
             unlocked_ok(&send(&ctx, &conn(), unlock_under_the_new_passphrase()).await);
             let after = send(&ctx, &earlier, UserRequest::AddRecoveryPhrase { user_id: "alice".into() }).await;
             assert!(matches!(after, UserResponse::NoActiveSession), "the earlier session outlived the recovery: {after:?}");
+        }
+
+        /// How long a request on a session that ended may run on: a tick of the read
+        /// (`streamed::LIVENESS_TICK`), and room.
+        const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// **A request on a session that a recovery ends, which takes no lock of the
+        /// person's, ends with its session.** Alice is open, with a session on a
+        /// connection of her own. A write of a file is sent on it, passes the gate and is
+        /// held before its verb; her recovery ends every session of hers and answers
+        /// `Recovered`. The write is answered as a request with no session, within a tick
+        /// of the read, while it is still held; released, it writes nothing: under the
+        /// session the new passphrase opens, the file is not there.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_request_on_a_session_a_recovery_ends_ends_with_it() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            assert_eq!(dispatch::runs_to_its_end(&write_request()), None, "the premise: a write is a verb that ends with its session");
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut write = spawn_send(&ctx, &earlier, write_request());
+            reached(&answering, &mut write).await;
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+
+            let written = tokio::time::timeout(ENDS_WITHIN, &mut write).await;
+            answering.release();
+            let written = written.expect("the write ran on after the recovery ended its session").unwrap();
+            assert!(matches!(written, UserResponse::NoActiveSession), "the write was answered on an ended session: {written:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            let later = conn();
+            unlocked_ok(&send(&ctx, &later, unlock_under_the_new_passphrase()).await);
+            let read = send(&ctx, &later, UserRequest::ReadFile { user_id: "alice".into(), path: ENDED_FILE.into(), offset: 0, length: 0 }).await;
+            assert!(!matches!(read, UserResponse::FileData { .. }), "the write went on after its session ended: {read:?}");
+        }
+
+        /// **A verb named to run to its end does, though its session ends while it runs.**
+        /// Alice registers a handler on her session. Her removal of it is held before its
+        /// verb, her recovery ends her session, and the removal, released, answers its own
+        /// answer, not the gate's: under the session the new passphrase opens, no handler
+        /// stands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_verb_named_to_run_to_its_end_does_though_its_session_ends() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            let (app_id, nsid) = ("app.handles", "com.example.note");
+            let registered = send(&ctx, &earlier, UserRequest::RegisterHandler { app_id: app_id.into(), nsid: nsid.into() }).await;
+            assert!(matches!(registered, UserResponse::HandlerRegistered), "{registered:?}");
+            let unregister = UserRequest::UnregisterHandler { app_id: app_id.into(), nsid: nsid.into() };
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut removal = spawn_send(&ctx, &earlier, unregister);
+            reached(&answering, &mut removal).await;
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(200) + crate::agent::streamed::LIVENESS_TICK).await;
+            assert!(!removal.is_finished(), "the removal was ended with its session");
+            answering.release();
+            let removed = tokio::time::timeout(ENDS_WITHIN, removal).await.expect("the removal did not return").unwrap();
+            assert!(matches!(removed, UserResponse::HandlerUnregistered), "the removal did not run to its end: {removed:?}");
+
+            let later = conn();
+            unlocked_ok(&send(&ctx, &later, unlock_under_the_new_passphrase()).await);
+            let left = send(&ctx, &later, UserRequest::GetHandlerFor { nsid: nsid.into() }).await;
+            assert!(matches!(left, UserResponse::HandlerNotFound { .. }), "the handler stands: {left:?}");
+        }
+
+        const ENDED_FILE: &str = "/ended.txt";
+
+        /// A whole write of a small file at [`ENDED_FILE`] for alice.
+        fn write_request() -> UserRequest {
+            let data = b"written on a session that ended".to_vec();
+            UserRequest::WriteFile {
+                user_id: "alice".into(),
+                path: ENDED_FILE.into(),
+                content_hash: blake3::hash(&data).to_hex().to_string(),
+                total_size: data.len() as u64,
+                offset: 0,
+                data,
+            }
         }
 
         /// **When a recovery returns, the sealed copy, the key log and custody name

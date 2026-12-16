@@ -89,10 +89,11 @@ pub trait Residency: Send + Sync {
 /// before it (by a claim, or under the passphrase it replaces) acts for the person. A host
 /// that takes the person's lock for a request on a session reads that session again once
 /// the lock is given, so a request that waited behind the recovery is not answered either.
+#[async_trait::async_trait]
 pub trait Sessions: Send + Sync {
-    /// End every session the host holds for `user_id`. A request on one is then answered
-    /// as on a connection that holds no session.
-    fn end_every_session_of(&self, user_id: &str);
+    /// End every session the host holds for `user_id`, and what was begun on them. A
+    /// request on one is then answered as on a connection that holds no session.
+    async fn end_every_session_of(&self, user_id: &str);
 }
 
 /// A claim's removal, as a recovery asks its host for it. A claim is a record of a name with
@@ -117,8 +118,9 @@ pub trait Claims: Send + Sync {
 pub(crate) struct NoSessions;
 
 #[cfg(test)]
+#[async_trait::async_trait]
 impl Sessions for NoSessions {
-    fn end_every_session_of(&self, _: &str) {}
+    async fn end_every_session_of(&self, _: &str) {}
 }
 
 /// A host asked for no claim's removal: for cases of a recovery onto a name no claim holds.

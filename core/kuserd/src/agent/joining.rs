@@ -157,7 +157,14 @@ impl Ceremonies {
         self.offered.lock().await.remove(&user_id);
         let driving = self.clone();
         let uid = user_id.clone();
-        let task = tokio::spawn(async move { driving.drive_admit(uid, invite).await });
+        // Held to the person holding a session, as a ceremony is
+        // (`Ceremonies::while_its_person_is_on`).
+        let task = tokio::spawn(async move {
+            let who = uid.clone();
+            let ending = driving.clone();
+            let end = async move { ending.join_cancel(&uid).await };
+            driving.while_its_person_is_on(&who, driving.clone().drive_admit(who.clone(), invite), end).await;
+        });
         running.insert(
             user_id,
             RunningJoin {
@@ -249,6 +256,14 @@ impl Ceremonies {
         };
 
         while let Some(frame) = rx.recv().await {
+            // A frame that comes once no session of the person's is live is not
+            // pushed: the join ends there, as at the tick.
+            #[cfg(test)]
+            self.gates.at(super::custody_window::holds::PERSON_FRAME, &user_id).await;
+            if !self.is_on(&user_id) {
+                self.join_cancel(&user_id).await;
+                return;
+            }
             // The token and the digits are taken out of the frame and kept
             // here rather than pushed: see the module doc.
             if let UserResponse::PairShowCode { token, sas, .. } = &frame {

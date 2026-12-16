@@ -65,6 +65,11 @@ pub(super) mod relay {
         pub fn holds(&self, handle: &str) -> bool {
             self.state.lock().unwrap().reserved.contains_key(handle)
         }
+
+        /// Whether any reservation is held now.
+        pub fn holds_any(&self) -> bool {
+            !self.state.lock().unwrap().reserved.is_empty()
+        }
     }
 
     pub async fn spawn() -> Relay {
@@ -491,6 +496,80 @@ async fn a_ceremony_nobody_joined_withdraws_its_reservation_when_its_stream_clos
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(ctx.pending_confirms.lock().await.is_empty(), "nothing was ever shown, and something is parked");
+}
+
+/// The desk's own ceremony for alice, as the shell's `pair_start` begins one: not on a
+/// session, and tied to alice holding one (`Ceremonies::while_its_person_is_on`). Returns
+/// once its code is reserved at `relay`.
+async fn the_desk_starts(ctx: &AgentContext, relay: &relay::Relay) {
+    ctx.ceremonies
+        .start("alice".into(), super::ceremony::Side::Start { label: None, ttl_seconds: 60 })
+        .await
+        .expect("the desk's ceremony starts");
+    let started = std::time::Instant::now();
+    while !relay.holds_any() {
+        assert!(started.elapsed() < BOUND, "the desk's ceremony reserved nothing at the relay");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ctx.ceremonies.runs_for("alice").await, (true, false), "the premise: the ceremony is entered");
+}
+
+/// The ceremony the desk began for alice has ended: it is entered no more, and its code is
+/// withdrawn from the relay within `within`.
+async fn the_desks_ceremony_ended(ctx: &AgentContext, relay: &relay::Relay, within: Duration) {
+    let ended = std::time::Instant::now();
+    while relay.holds_any() || ctx.ceremonies.runs_for("alice").await != (false, false) {
+        assert!(
+            ended.elapsed() < within,
+            "the desk's ceremony ran on {within:?} after alice's sessions ended (entered: {:?})",
+            ctx.ceremonies.runs_for("alice").await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// **A ceremony the desk began ends once its person holds no session.** The desk runs for
+/// its one person and not on a session. Alice is unlocked, so a session acts as her, and
+/// the desk starts a ceremony, which reserves its code at the relay. Every session of hers
+/// is removed from the daemon's map, by nothing that knows of ceremonies: within a tick of
+/// the read the ceremony is ended, by the abort its cancel makes, and its code is
+/// withdrawn, though its ttl is a minute.
+#[tokio::test]
+async fn a_ceremony_the_desk_began_ends_once_its_person_holds_no_session() {
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (daemon, _conn) = alice_at(temp.path(), &relay.url).await;
+    let ctx = daemon.agent_context();
+    the_desk_starts(&ctx, &relay).await;
+
+    sessions::remove_user(&ctx.sessions, "alice");
+    the_desks_ceremony_ended(&ctx, &relay, BOUND).await;
+}
+
+/// **A removal of the person ends the desk's ceremony at once, not at the next read.**
+/// The ceremony's reads of whether alice holds a session (the tick's, and the one before
+/// its first frame is pushed) are each held before they read, so no read can end it. Alice
+/// is removed on her session: when the removal has answered, the ceremony is entered no
+/// more, and its code is withdrawn from the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_of_the_person_ends_the_desks_ceremony_at_once() {
+    use super::custody_window::holds;
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (daemon, conn) = alice_at(temp.path(), &relay.url).await;
+    let ctx = daemon.agent_context();
+    let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
+    let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
+    the_desk_starts(&ctx, &relay).await;
+    tokio::time::timeout(BOUND, tick.reached()).await.expect("the ceremony's tick never read whether alice holds a session");
+    tokio::time::timeout(BOUND, frame.reached()).await.expect("the ceremony pushed no frame");
+
+    let removed = dispatch::handle_request(&ctx, UserRequest::LogoutUser { user_id: "alice".into() }, kotton_ipc::Caller::anonymous(), conn)
+        .await
+        .unwrap();
+    assert!(matches!(removed, UserResponse::UserLoggedOut), "alice is removed: {removed:?}");
+    assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the ceremony is entered after her removal");
+    the_desks_ceremony_ended(&ctx, &relay, BOUND).await;
 }
 
 /// What the shell is told when both sides meet, through this file's daemon and
