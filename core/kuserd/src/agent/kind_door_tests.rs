@@ -42,6 +42,17 @@ async fn alice_at(base: &Path) -> DeviceDaemon {
     daemon
 }
 
+/// The daemon's base, which holds its door. On Unix a directory under `/tmp` the case owns,
+/// so the socket's path fits whatever the system's temporary directory is; on Windows the
+/// door is a named pipe, and no socket joins the base.
+fn a_base() -> tempfile::TempDir {
+    #[cfg(unix)]
+    let base = tempfile::tempdir_in("/tmp");
+    #[cfg(windows)]
+    let base = tempfile::TempDir::new();
+    base.expect("the case's base is made")
+}
+
 /// `request` served at the door as `from`.
 async fn served(handler: &kotton_peer::PeerHandler, from: &Peer, request: &PeerRequest) -> UserResponse {
     let answer = handler.serve(from.clone(), serde_json::to_vec(request).unwrap()).await;
@@ -143,7 +154,7 @@ async fn what_her_device_reads(handler: &kotton_peer::PeerHandler, own: &Peer) -
 /// introduced listener is open. Her own device's key is served throughout.
 #[tokio::test]
 async fn a_blind_storage_is_answered_nothing_at_the_peer_door() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = a_base();
     let daemon = alice_at(temp.path()).await;
     let handler = daemon.peer_handler_for("alice").expect("alice stands once unlocked");
 
