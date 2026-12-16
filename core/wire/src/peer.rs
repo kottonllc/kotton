@@ -260,7 +260,9 @@ pub enum PairingPayload {
         /// identity — a joined device cannot reconstruct the AID itself (it never
         /// holds the mnemonic), so the KEL is delivered here. The joiner binds a
         /// log it is handed to the join by checking that it resolves to the key
-        /// that signed the issuer's attestation.
+        /// that signed the issuer's attestation. Every identity has an
+        /// inception, so the log is never empty: an issuer with none to hand
+        /// fails the join, and a joiner handed none refuses it and keeps nothing.
         kel: Vec<KelEvent>,
         /// The person's **drives**, as the admitting device records them: where
         /// a joined device syncs, since a device syncs with its person's drives
