@@ -998,6 +998,59 @@ async fn files_the_engine_syncs_rest_at_the_vault_only_in_packs() {
     }
 }
 
+/// **A device answers a vault nothing, and its drive there still syncs.** A
+/// vault is enrolled as alice's drive, so her device keeps a `blind-storage`
+/// row under the vault's key and admits that key at its handshake. A dialler
+/// holding the vault's key (this case holds it, having started the vault; a
+/// vault itself never dials) asks alice's device for her file, her listing and
+/// her recovery material, and each is refused in one sentence that names a
+/// blind storage: a blind storage is handed no key of the person's, nor
+/// anything of hers. Alice's push to the drive then still passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dialler_holding_a_vaults_key_is_answered_nothing_by_the_device_and_the_drive_still_syncs() {
+    use kotton_net::transport::CircuitOffer;
+    use kotton_peer::nat::{direct_dial, NatConfig};
+    use kotton_wire::ipc::PeerRequest;
+
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let device = spawn_device("device").await;
+    device.daemon.start_peer_listener_background(0).await.expect("the device's peer listener");
+    let mut client = connect_when_ready(&device.ipc, "client").await;
+    let _phrase = a_person_with_things(&mut client, "alice", NOTE).await;
+    let (mut client, identity) = enrol_vault(client, &vault, "alice", "vault").await;
+
+    // The vault's own key, from the store the case created it in.
+    let vaults_key = kotton_device::runtime::stored_machine_key(&kotton_secret::DeviceStore::for_base_dir(&vault.base_path))
+        .expect("the vault's store reads")
+        .expect("the vault keeps its key");
+    assert_eq!(hex::encode(vaults_key.verifying_key().to_bytes()), identity.pubkey_hex, "the premise: the key alice's row holds");
+
+    let (_, device_key_hex) = client.get_node_identity().await.expect("the device's identity");
+    let device_pub: [u8; 32] = hex::decode(device_key_hex).unwrap().try_into().unwrap();
+    let device_addr: SocketAddr =
+        format!("127.0.0.1:{}", crate::common::peer_port(&device.daemon.runtime())).parse().unwrap();
+    for request in [
+        PeerRequest::ReadFile { user_id: "alice".into(), path: "notes.txt".into(), offset: 0, length: 64 },
+        PeerRequest::ListFiles { user_id: "alice".into(), prefix: String::new() },
+        PeerRequest::RecoveryFetch { user_id: "alice".into() },
+    ] {
+        let verb = request.variant_name();
+        let dialled = direct_dial(&vaults_key, &CircuitOffer::default(), device_pub, Some(device_addr), &NatConfig::default(), None).await;
+        let answer = answer_on(dialled, serde_json::to_vec(&request).unwrap()).await;
+        assert!(
+            matches!(&answer, Ok(UserResponse::Error { message }) if message.contains("a blind storage is answered nothing")),
+            "the vault's key asking {verb} of alice's device: {answer:?}"
+        );
+    }
+
+    let pushed = client
+        .sync_mount("alice", "local", "vault", Some(SyncDirection::Push))
+        .await
+        .expect("alice's push to her drive");
+    assert!(pushed.pushed >= 1, "the push to the vault: {pushed:?}");
+}
+
 /// A vault answers its verbs and nothing else — at its door, and over the
 /// authenticated peer transport a paired device dials. The plaintext verbs are
 /// not refused by a check; they are absent: the door decodes `VaultRequest` and

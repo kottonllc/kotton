@@ -15,7 +15,10 @@
 //! [`super::vault_peer_request::VaultPeerRequest`] for a vault's peer acceptor,
 //! whose verbs are not these: one acceptor, one request type.
 //!
-//! **What a peer may ask, by kind:**
+//! **What a peer may ask, by kind:** a key the person's rows pair is held to
+//! the verbs its kind allows by the narrowest of those rows
+//! (`kuserd::agent::may_ask`). A paired device below is one of the person's
+//! own devices: a row that says `full`, or one that names no kind.
 //!
 //! | verbs | asked by | what they reach |
 //! |---|---|---|
@@ -26,6 +29,8 @@
 //! | `NodeRelay` | a paired device, or a gateway | where this node reserves |
 //! | `Introduce` | a paired device | a listener for one introduced address |
 //! | `BrowserFrame` | a gateway, for the person whose row pairs it as theirs | the browser's sealed channel — see below |
+//! | none | a blind storage (a vault) | nothing: it is handed no key of the person's, and a vault does not dial a device |
+//! | none | a key whose row names a kind this build does not have | nothing |
 //!
 //! **No verb here writes a record.** Records move between devices as sealed
 //! segments of the record log, which `WriteSealed` carries like any other
