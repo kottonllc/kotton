@@ -18,7 +18,7 @@ use crate::LocalObjectStorage;
 ///
 /// - **get**: check local cache first; on miss, fetch from inner and write to cache.
 /// - **put**: write to inner backend first, then update cache.
-/// - **delete**: delete from inner backend, then invalidate cache entry.
+/// - **delete**: invalidate the cache entry, then delete from the inner backend.
 /// - **list / metadata**: pass through to inner (metadata not cached).
 ///
 /// Cache invalidation is explicit — no TTL or LRU. Use `cache_dir` to find
@@ -84,18 +84,21 @@ impl<T: ObjectStorage> ObjectStorage for CachedObjectStorage<T> {
         Ok(())
     }
 
-    /// Delete an object from inner and invalidate its cache entry.
+    /// Invalidate the cache entry, then delete the object from inner.
+    ///
+    /// The cache entry goes first so the cache never answers an object the
+    /// inner store no longer holds. A delete stopped between the two leaves
+    /// the object whole — the next read misses the cache and is answered by
+    /// inner, which still holds it — and a cache that cannot be invalidated
+    /// refuses the delete before inner is touched, rather than leaving a copy
+    /// behind that a later read would serve as if it were never deleted.
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
-        self.inner.delete(key).await?;
-        // Ignore NotFound in cache — it may not have been cached yet
+        // NotFound in the cache is fine: it may never have been cached.
         match self.cache.delete(key).await {
-            Ok(_) | Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => eprintln!(
-                "WARN [CachedObjectStorage]: cache delete failed for {:?}: {e}",
-                key
-            ),
+            Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
-        Ok(())
+        self.inner.delete(key).await
     }
 
     /// List objects — always delegated to inner (lists are not cached).
@@ -134,7 +137,10 @@ impl<T: ObjectStorage + SealedObjectAccess> SealedObjectAccess for CachedObjectS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryObjectStorage;
+    use crate::stopping::{Stop, StoppingFs, StoppingStore};
+    use crate::{BlindedObjectStorage, EncryptedObjectStorage, MemoryObjectStorage, PackedObjectStorage};
+    use kotton_crypto::derive_pack_key;
+    use kotton_crypto::path_blind::derive_path_blind_key;
     use kotton_fs::OsFilesystem;
     use tempfile::tempdir;
 
@@ -227,5 +233,67 @@ mod tests {
             inner_clone.get(key).await,
             Err(ObjectStorageError::NotFound(_))
         ));
+    }
+
+    /// What the cache answers for `key`, and what the store below it answers.
+    async fn answers<T: ObjectStorage>(
+        cached: &CachedObjectStorage<T>,
+        key: &Path,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let read = |r: ObjectStorageResult<Bytes>| match r {
+            Ok(b) => Some(b.to_vec()),
+            Err(ObjectStorageError::NotFound(_)) => None,
+            Err(e) => panic!("reading {key:?}: {e}"),
+        };
+        let below = read(cached.inner.get(key).await);
+        (read(cached.get(key).await), below)
+    }
+
+    /// A cache stacked over a packed store does not answer a deleted object.
+    ///
+    /// Its delete invalidates the cache before the store below is touched: a
+    /// cache that cannot be invalidated leaves the object whole and the delete
+    /// refused, and a delete the store below stops between its two writes
+    /// leaves the object whole too. Asked again, the delete finishes, and
+    /// neither the cache nor the store below answers the object.
+    #[tokio::test]
+    async fn a_cache_over_a_packed_store_does_not_answer_a_deleted_object() {
+        const CEK: [u8; 32] = [0x42; 32];
+        let dir = tempdir().unwrap();
+        let below = StoppingStore::default();
+        let stop_below = below.stop.clone();
+        let packed = PackedObjectStorage::new(
+            BlindedObjectStorage::new(EncryptedObjectStorage::new(below, CEK), derive_path_blind_key(&CEK)),
+            derive_pack_key(&CEK),
+        );
+        let stop_cache = Stop::default();
+        let cache = LocalObjectStorage::new(
+            dir.path().to_path_buf(),
+            StoppingFs { fs: OsFilesystem, stop: stop_cache.clone() },
+        );
+        let cached = CachedObjectStorage::new(packed, cache, dir.path().to_path_buf());
+
+        let key = Path::new("notes/plan.md");
+        let latest = b"v2, the latest write".to_vec();
+        cached.put(key, b"v1, packed").await.unwrap();
+        cached.inner.pack_loose().await.unwrap();
+        cached.put(key, &latest).await.unwrap();
+        let whole = (Some(latest.clone()), Some(latest.clone()));
+        assert_eq!(answers(&cached, key).await, whole, "before any delete");
+
+        stop_cache.after(0);
+        let refused = cached.delete(key).await;
+        stop_cache.resume();
+        assert_eq!(answers(&cached, key).await, whole, "after a delete whose cache could not be invalidated");
+        assert!(refused.is_err(), "a delete whose cache could not be invalidated was answered {refused:?}");
+
+        stop_below.after(1);
+        let stopped = cached.delete(key).await;
+        stop_below.resume();
+        assert_eq!(answers(&cached, key).await, whole, "after a delete the store below stopped partway");
+        assert!(stopped.is_err(), "the delete was not stopped: {stopped:?}");
+
+        cached.delete(key).await.unwrap();
+        assert_eq!(answers(&cached, key).await, (None, None), "once the delete finished");
     }
 }

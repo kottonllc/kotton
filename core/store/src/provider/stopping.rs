@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A store, and a filesystem, that a test can stop partway through a call.
+//!
+//! Both share one [`Stop`]. Armed with [`Stop::after`], the next `n` writes go
+//! through and every write after them is refused, as if the process had
+//! stopped there; [`Stop::resume`] lets writes through again. Reads always go
+//! through, so a test reads exactly what a stopped call left behind. A write is
+//! anything that changes what is held: a put or a delete for the store; a
+//! write, create, delete, copy or move for the filesystem.
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use kotton_sys::fs::{FileMetadata, Filesystem, FilesystemError, FilesystemResult};
+use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::MemoryObjectStorage;
+
+/// How many more writes go through before the stop; `None` is not armed.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<Mutex<Option<usize>>>);
+
+impl Stop {
+    /// Let the next `writes` writes through, and refuse every one after.
+    pub fn after(&self, writes: usize) {
+        *self.0.lock().unwrap() = Some(writes);
+    }
+
+    /// Let every write through again.
+    pub fn resume(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    /// Whether this write goes through; counts it if it does.
+    fn admits(&self) -> bool {
+        match self.0.lock().unwrap().as_mut() {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
+
+    fn store_write(&self) -> ObjectStorageResult<()> {
+        if self.admits() {
+            Ok(())
+        } else {
+            Err(ObjectStorageError::BackendError("stopped".into()))
+        }
+    }
+
+    fn fs_write(&self) -> FilesystemResult<()> {
+        if self.admits() {
+            Ok(())
+        } else {
+            Err(FilesystemError::IoError("stopped".into()))
+        }
+    }
+}
+
+/// An in-memory store whose writes can be stopped.
+#[derive(Clone, Default)]
+pub struct StoppingStore {
+    pub objects: MemoryObjectStorage,
+    pub stop: Stop,
+}
+
+#[async_trait]
+impl ObjectStorage for StoppingStore {
+    async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        self.objects.get(key).await
+    }
+    async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        self.stop.store_write()?;
+        self.objects.put(key, data).await
+    }
+    async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+        self.stop.store_write()?;
+        self.objects.delete(key).await
+    }
+    async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.objects.list(prefix).await
+    }
+    async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+        self.objects.metadata(key).await
+    }
+    fn backend_name(&self) -> &str {
+        "stopping"
+    }
+}
+
+/// A filesystem whose writes can be stopped, over the one it wraps.
+pub struct StoppingFs<F: Filesystem> {
+    pub fs: F,
+    pub stop: Stop,
+}
+
+#[async_trait]
+impl<F: Filesystem> Filesystem for StoppingFs<F> {
+    async fn read_file(&self, path: &Path) -> FilesystemResult<Bytes> {
+        self.fs.read_file(path).await
+    }
+    async fn write_file(&self, path: &Path, contents: &[u8]) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.write_file(path, contents).await
+    }
+    async fn append_file(&self, path: &Path, contents: &[u8]) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.append_file(path, contents).await
+    }
+    async fn create_file(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.create_file(path).await
+    }
+    async fn delete_file(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.delete_file(path).await
+    }
+    async fn file_exists(&self, path: &Path) -> FilesystemResult<bool> {
+        self.fs.file_exists(path).await
+    }
+    async fn file_metadata(&self, path: &Path) -> FilesystemResult<FileMetadata> {
+        self.fs.file_metadata(path).await
+    }
+    async fn create_dir_all(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.create_dir_all(path).await
+    }
+    async fn delete_dir(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.delete_dir(path).await
+    }
+    async fn delete_dir_all(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.delete_dir_all(path).await
+    }
+    async fn list_dir(&self, path: &Path) -> FilesystemResult<Vec<FileMetadata>> {
+        self.fs.list_dir(path).await
+    }
+    async fn dir_exists(&self, path: &Path) -> FilesystemResult<bool> {
+        self.fs.dir_exists(path).await
+    }
+    async fn copy_file(&self, src: &Path, dst: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.copy_file(src, dst).await
+    }
+    async fn move_path(&self, src: &Path, dst: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.move_path(src, dst).await
+    }
+}

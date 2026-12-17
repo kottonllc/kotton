@@ -170,6 +170,10 @@
 //! the set. A loose write to a tombstoned path supersedes the tombstone —
 //! loose-first reads make the resurrection visible immediately.
 //!
+//! A delete writes the tombstone before it removes the loose copy, so a delete
+//! that stops partway leaves the file deleted or whole, never its earlier
+//! packed version standing in its place (`delete`).
+//!
 //! # What this does *not* do
 //!
 //! Pack-level sync is not built. Until it is, running `pack_loose` on a
@@ -3669,14 +3673,17 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         })))
     }
 
-    /// Removes the loose copy and/or tombstones the packed entry.
+    /// Tombstones the packed entry, then removes the loose copy.
+    ///
+    /// The order is what makes the delete one step to a reader. A file that is
+    /// both packed and loose has two writes to undo, and between them only one
+    /// order leaves an answer the person gave: with the tombstone written first,
+    /// a delete stopped before the loose copy goes leaves the file whole — the
+    /// loose copy is still the newer write and still wins, exactly as a write
+    /// after a delete does — and the delete, asked again, finishes. Removing the
+    /// loose copy first would leave the earlier packed version standing in the
+    /// file's place, an answer nobody wrote last.
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
-        let loose_existed = match self.inner.delete(key).await {
-            Ok(()) => true,
-            Err(ObjectStorageError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        };
-
         let canon = Self::canon(key);
         let tombs = self.load_tombstones().await?;
         let already_tombstoned = tombs.deleted.contains_key(&canon);
@@ -3691,6 +3698,12 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             updated.deleted.insert(canon.clone(), now_secs().unwrap_or(0));
             self.save_tombstones(&updated).await?;
         }
+
+        let loose_existed = match self.inner.delete(key).await {
+            Ok(()) => true,
+            Err(ObjectStorageError::NotFound(_)) => false,
+            Err(e) => return Err(e),
+        };
 
         if !loose_existed && !packed && !already_tombstoned {
             return Err(ObjectStorageError::NotFound(canon));
@@ -3926,6 +3939,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
 mod tests {
     use super::*;
     use crate::pack::PACK_SIZE;
+    use crate::stopping::{Stop, StoppingStore};
     use crate::{BlindedObjectStorage, EncryptedObjectStorage, MemoryObjectStorage};
     use kotton_crypto::path_blind::derive_path_blind_key;
     use kotton_crypto::derive_pack_key;
@@ -4232,6 +4246,104 @@ mod tests {
             s.delete(Path::new("never/existed")).await,
             Err(ObjectStorageError::NotFound(_))
         ));
+    }
+
+    type StoppingStack =
+        PackedObjectStorage<BlindedObjectStorage<EncryptedObjectStorage<StoppingStore>>>;
+
+    /// The real composition over a backing a test can stop partway through a
+    /// call ([`crate::stopping`]).
+    fn stopping_store() -> (StoppingStack, Stop) {
+        let backing = StoppingStore::default();
+        let stop = backing.stop.clone();
+        let enc = EncryptedObjectStorage::new(backing, CEK);
+        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
+        (PackedObjectStorage::new(blinded, derive_pack_key(&CEK)), stop)
+    }
+
+    /// A fresh store holding everything `from` offers for replication.
+    async fn replica_of<S: SealedObjectAccess + ?Sized>(from: &S) -> TestStore {
+        let to = store();
+        for m in from.list_sealed(Path::new("")).await.unwrap() {
+            if m.is_dir {
+                continue;
+            }
+            let blob = from.get_sealed(Path::new(&m.key)).await.unwrap();
+            to.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+        }
+        to
+    }
+
+    /// What a reader of `key` is answered: its bytes, its size as stat'd, and
+    /// its size as listed; `None` where it is absent.
+    async fn as_read(s: &dyn ObjectStorage, key: &str) -> (Option<Vec<u8>>, Option<u64>, Option<u64>) {
+        let bytes = match s.get(Path::new(key)).await {
+            Ok(b) => Some(b.to_vec()),
+            Err(ObjectStorageError::NotFound(_)) => None,
+            Err(e) => panic!("reading {key}: {e}"),
+        };
+        let size = match s.metadata(Path::new(key)).await {
+            Ok(m) => Some(m.size),
+            Err(ObjectStorageError::NotFound(_)) => None,
+            Err(e) => panic!("stat'ing {key}: {e}"),
+        };
+        let listed = s
+            .list(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key == key)
+            .map(|m| m.size);
+        (bytes, size, listed)
+    }
+
+    /// A delete stopped between its two writes — the tombstone, then the loose
+    /// copy — leaves the file whole: its latest write is what the store, its
+    /// listing and everything it offers for replication answer, never the
+    /// earlier packed version. Asked again, the delete finishes, and the file
+    /// is deleted wherever it is read, listed or replicated.
+    #[tokio::test]
+    async fn a_delete_stopped_between_its_two_writes_leaves_the_file_deleted_or_whole() {
+        let (s, stop) = stopping_store();
+        let key = "notes/plan.md";
+        let latest: &[u8] = b"v2, the latest write";
+        s.put(Path::new(key), b"v1, packed").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(key), latest).await.unwrap();
+
+        stop.after(1);
+        let stopped = s.delete(Path::new(key)).await;
+        stop.resume();
+
+        let whole = (Some(latest.to_vec()), Some(latest.len() as u64), Some(latest.len() as u64));
+        assert_eq!(as_read(&s, key).await, whole, "the store, after a delete stopped partway");
+        assert_eq!(
+            as_read(&replica_of(&s).await, key).await,
+            whole,
+            "a replica of what the store offers, after a delete stopped partway"
+        );
+        assert!(stopped.is_err(), "the delete was not stopped: {stopped:?}");
+
+        s.delete(Path::new(key)).await.unwrap();
+        let deleted = (None, None, None);
+        assert_eq!(as_read(&s, key).await, deleted, "the store, once the delete finished");
+        let offered: Vec<String> = s
+            .list_sealed(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .filter(|k| kind(k) == ObjectKind::File)
+            .collect();
+        assert!(offered.is_empty(), "a file is offered for replication after its delete: {offered:?}");
+        assert_eq!(
+            as_read(&replica_of(&s).await, key).await,
+            deleted,
+            "a replica of what the store offers, once the delete finished"
+        );
+
+        s.pack_loose().await.unwrap();
+        assert_eq!(as_read(&s, key).await, deleted, "the store, after the next pack pass");
     }
 
     // ── compaction ──────────────────────────────────────────────────────────
