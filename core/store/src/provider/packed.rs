@@ -4544,17 +4544,17 @@ mod tests {
         assert!(stops > 4, "the pass was stopped at only {stops} points");
     }
 
-    /// A delete that lands while a packing pass runs — after the pass has read
-    /// the tombstone set and before it saves what is left — still holds after
-    /// the pass and after the next one: of a packed file, of a loose file the
-    /// pass is packing, of a packed file whose loose rewrite it is packing, and
-    /// of a file written again after a delete the pass read.
-    #[tokio::test]
-    async fn a_delete_during_a_pack_pass_still_holds_after_it() {
-        let (s, stop) = stopping_store();
-        let put = |k: &'static str, v: &'static [u8]| {
-            let s = &s;
-            async move { s.put(Path::new(k), v).await.unwrap() }
+    /// The paths a delete lands on while a pass runs: a packed file, a loose
+    /// file the pass is packing, a packed file whose loose rewrite it is
+    /// packing, and a file written again after a delete the pass read.
+    const DELETED_DURING_A_PASS: [&str; 4] =
+        ["gone/packed.md", "gone/loose.md", "gone/rewritten.md", "gone/twice.md"];
+
+    /// A store ready for a pass that deletes will land in, and what a reader
+    /// is owed once they have.
+    async fn before_deletes_in_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
+        let put = |k: &'static str, v: &'static [u8]| async move {
+            s.put(Path::new(k), v).await.unwrap();
         };
         put("gone/packed.md", b"packed").await;
         put("gone/rewritten.md", b"packed, then rewritten").await;
@@ -4568,20 +4568,7 @@ mod tests {
         put("gone/loose.md", b"loose only").await;
         put("kept/loose.md", b"loose, kept").await;
         s.delete(Path::new("gone/before.md")).await.unwrap();
-
-        // The pass's first write comes after its read of the tombstone set.
-        stop.hold_after(0);
-        let during = async {
-            stop.held().await;
-            for key in ["gone/packed.md", "gone/loose.md", "gone/rewritten.md", "gone/twice.md"] {
-                s.delete(Path::new(key)).await.unwrap();
-            }
-            stop.release();
-        };
-        let (pass, ()) = tokio::join!(s.pack_loose(), during);
-        pass.unwrap();
-
-        let owed: Vec<(&str, Option<&[u8]>)> = vec![
+        vec![
             ("gone/packed.md", None),
             ("gone/loose.md", None),
             ("gone/rewritten.md", None),
@@ -4589,10 +4576,89 @@ mod tests {
             ("gone/twice.md", None),
             ("kept/packed.md", Some(b"packed, kept")),
             ("kept/loose.md", Some(b"loose, kept")),
-        ];
-        reads_as(&s, &owed, "after the pass a delete landed in").await;
-        s.pack_loose().await.unwrap();
-        reads_as(&s, &owed, "after the next pass").await;
+        ]
+    }
+
+    /// Run a pass with a hold armed on `stop`, and land the deletes at the
+    /// hold. Whether the pass reached it; a pass that finishes first lands
+    /// none, and the hold is disarmed.
+    async fn a_pass_with_deletes_at_the_hold(s: &StoppingStack, stop: &Stop) -> bool {
+        let pass = s.pack_loose();
+        tokio::pin!(pass);
+        let reached = tokio::select! {
+            biased;
+            done = &mut pass => {
+                done.unwrap();
+                false
+            }
+            () = stop.held() => true,
+        };
+        if !reached {
+            stop.unhold();
+            return false;
+        }
+        let deletes = async {
+            for key in DELETED_DURING_A_PASS {
+                s.delete(Path::new(key)).await.unwrap();
+            }
+        };
+        let lock_free = s.tombstone_lock.try_lock().is_ok();
+        if lock_free {
+            // The pass waits outside the tombstone lock: the deletes land now.
+            deletes.await;
+            stop.release();
+            pass.await.unwrap();
+        } else {
+            // The pass waits inside its read or save of the set; the deletes
+            // wait for the lock, and land once the pass lets it go.
+            stop.release();
+            let (done, ()) = tokio::join!(pass, deletes);
+            done.unwrap();
+        }
+        true
+    }
+
+    /// A delete that lands while a packing pass runs, at any one of the pass's
+    /// writes — before its commit, at its save of the tombstone set, while it
+    /// retires loose originals or old superblocks — still holds after the pass
+    /// and after the next one ([`DELETED_DURING_A_PASS`]).
+    #[tokio::test]
+    async fn a_delete_during_a_pack_pass_still_holds_after_it() {
+        let mut held = 0;
+        for writes in 0.. {
+            let (s, stop) = stopping_store();
+            let owed = before_deletes_in_a_pass(&s).await;
+            stop.hold_after(writes);
+            if !a_pass_with_deletes_at_the_hold(&s, &stop).await {
+                break;
+            }
+            held += 1;
+            reads_as(&s, &owed, &format!("after deletes held at write {writes} of the pass")).await;
+            s.pack_loose().await.unwrap();
+            reads_as(&s, &owed, &format!("after the next pass, write {writes}")).await;
+        }
+        assert!(held > 4, "the pass was held at only {held} writes");
+    }
+
+    /// A delete that lands while a packing pass reads — including between its
+    /// listing of loose files and its read of one of them — leaves the pass to
+    /// finish and still holds after it and after the next one.
+    #[tokio::test]
+    async fn a_delete_before_a_pack_pass_reads_the_file_still_holds_after_it() {
+        let mut held = 0;
+        for reads in 0.. {
+            let (s, stop) = stopping_store();
+            let owed = before_deletes_in_a_pass(&s).await;
+            stop.hold_read_after(reads);
+            if !a_pass_with_deletes_at_the_hold(&s, &stop).await {
+                break;
+            }
+            held += 1;
+            reads_as(&s, &owed, &format!("after deletes held at read {reads} of the pass")).await;
+            s.pack_loose().await.unwrap();
+            reads_as(&s, &owed, &format!("after the next pass, read {reads}")).await;
+        }
+        assert!(held > 2, "the pass was held at only {held} reads");
     }
 
     // ── compaction ──────────────────────────────────────────────────────────

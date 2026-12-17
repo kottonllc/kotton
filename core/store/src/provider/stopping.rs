@@ -8,10 +8,11 @@
 //! anything that changes what is held: a put or a delete for the store; a
 //! write, create, delete, copy or move for the filesystem.
 //!
-//! A store's writes can also be held: armed with [`Stop::hold_after`], the
-//! next `n` writes go through and the one after waits, at [`Stop::held`], until
-//! [`Stop::release`] lets it through, so a test can act while a call is
-//! partway.
+//! A store's writes, or its reads, can also be held: armed with
+//! [`Stop::hold_after`] (or [`Stop::hold_read_after`]), the next `n` go through
+//! and the one after waits, at [`Stop::held`], until [`Stop::release`] lets it
+//! through, so a test can act while a call is partway. A read here is a
+//! `get`.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -26,11 +27,12 @@ use crate::MemoryObjectStorage;
 #[derive(Clone, Default)]
 pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>);
 
-/// How many more store writes go through before the one that waits, and the
-/// two signals of the wait: reached, and released.
+/// How many more store writes, or reads, go through before the one that
+/// waits, and the two signals of the wait: reached, and released.
 #[derive(Default)]
 struct Hold {
     armed: Mutex<Option<usize>>,
+    reads: Mutex<Option<usize>>,
     reached: tokio::sync::Notify,
     released: tokio::sync::Notify,
 }
@@ -52,20 +54,41 @@ impl Stop {
         *self.1.armed.lock().unwrap() = Some(writes);
     }
 
-    /// Wait until a store write is held.
+    /// Let the next `reads` store reads through, and hold the one after until
+    /// [`Self::release`]; the hold is spent once it has held a read.
+    pub fn hold_read_after(&self, reads: usize) {
+        *self.1.reads.lock().unwrap() = Some(reads);
+    }
+
+    /// Disarm a hold that has not held anything yet.
+    pub fn unhold(&self) {
+        *self.1.armed.lock().unwrap() = None;
+        *self.1.reads.lock().unwrap() = None;
+    }
+
+    /// Wait until a store write or read is held.
     pub async fn held(&self) {
         self.1.reached.notified().await;
     }
 
-    /// Let the held store write through.
+    /// Let the held store write or read through.
     pub fn release(&self) {
         self.1.released.notify_one();
     }
 
     /// Wait here if this store write is the one to hold.
     async fn hold_here(&self) {
+        self.hold_on(&self.1.armed).await
+    }
+
+    /// Wait here if this store read is the one to hold.
+    async fn hold_read_here(&self) {
+        self.hold_on(&self.1.reads).await
+    }
+
+    async fn hold_on(&self, counter: &Mutex<Option<usize>>) {
         let hold = {
-            let mut armed = self.1.armed.lock().unwrap();
+            let mut armed = counter.lock().unwrap();
             match armed.as_mut() {
                 None => false,
                 Some(0) => {
@@ -123,6 +146,7 @@ pub struct StoppingStore {
 #[async_trait]
 impl ObjectStorage for StoppingStore {
     async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        self.stop.hold_read_here().await;
         self.objects.get(key).await
     }
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
