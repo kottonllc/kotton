@@ -29,7 +29,10 @@ use std::sync::Arc;
 /// nothing the person's lock orders written by it. Where the device holds one, the words are
 /// checked against it again. It reads what attempts are limited to here again, and holds the
 /// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
-/// in this order: the key log and recovery copy fetched are saved, where there were any; the
+/// in this order: where the device holds no key log of the name, a claim of it is removed,
+/// or, where it holds no record of the name, every row it keeps under the name but the line's
+/// is swept and that row's posture and relay cleared; the key log and recovery copy fetched
+/// are saved, where there were any; the
 /// identity is rotated onto the device key the fetch made; every session `sessions` holds for
 /// the name ends; the roots and the device key
 /// are held in memory custody; the copy sealed under the old passphrase is removed and the roots sealed under the
@@ -54,7 +57,7 @@ pub async fn install(
     // Read again by the section once it has removed a claim of the name.
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
-    match section(runtime, users, sessions, claims, &mut fetched, &mut held_nothing, &mut rotated).await {
+    match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
         Ok(Section { did, rotation, sealed_copy_removed }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
@@ -85,11 +88,13 @@ struct Section {
     sealed_copy_removed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn section(
     runtime: &DeviceRuntime,
     users: &dyn Residency,
     sessions: &dyn Sessions,
     claims: &dyn Claims,
+    db: &Arc<SqlitePool>,
     fetched: &mut Fetched,
     held_nothing: &mut bool,
     rotated: &mut bool,
@@ -137,6 +142,16 @@ async fn section(
                     .await
                     .map_err(|e| anyhow!("the claim of '{user_id}' on this device could not be removed ({e}); {}", unchanged()))?;
                 *held_nothing = holds_nothing_of(runtime, user_id);
+            } else if record.is_none() {
+                // A name the device holds no record of, claimed or not: every row it keeps
+                // under the name is swept, as a claim's removal sweeps them, but the row
+                // under the line's key, whose posture and relay are cleared. The fetch read
+                // that row clear of both; the machine's database now says the same. Where a
+                // claim's removal took its record and then failed to sweep, this is the sweep
+                // run again: a recovery onto the name always runs it.
+                kotton_peer::daemon::db::remove_every_row_of(db, user_id, line_key.as_ref())
+                    .await
+                    .map_err(|e| anyhow!("the rows this device keeps under '{user_id}' could not be removed ({e}); {}", unchanged()))?;
             }
             kel_store::write_whole(base, user_id, &fetched_log)?;
             if let Some(bundle) = bundle.as_deref() {
@@ -197,7 +212,7 @@ async fn section(
     // lock and before their keys are held: a session a claim opened, and one opened under the
     // passphrase this recovery replaces. A request on one that waited for the lock is refused
     // when it is given (the host reads its session again), so none is answered for the person.
-    sessions.end_every_session_of(user_id);
+    sessions.end_every_session_of(user_id).await;
     // What runs once the identity is rotated and a later step fails: where the device held
     // a record of the person, their roots are held here and a login by recovery key opens
     // the session `kotton id set-passphrase` seals them on; where it held none, nothing
@@ -601,8 +616,9 @@ mod tests {
     #[derive(Default)]
     struct RecordsEndings(std::sync::Mutex<Vec<String>>);
 
+    #[async_trait::async_trait]
     impl Sessions for RecordsEndings {
-        fn end_every_session_of(&self, user_id: &str) {
+        async fn end_every_session_of(&self, user_id: &str) {
             self.0.lock().unwrap().push(user_id.to_owned());
         }
     }
@@ -804,6 +820,62 @@ mod tests {
             (left[0].posture.as_deref(), left[0].relay_url.as_deref()),
             (Some(kotton_schemas::membership::Posture::BlindStorage.as_str()), None),
             "the claim's posture or relay stands"
+        );
+    }
+
+    /// **A recovery onto a name the device holds no record of sweeps every row under it, but
+    /// the line's, which keeps no posture and no relay.** The device holds no record of alice
+    /// and no claim of her name, and its database keeps rows under the name: a node at a key
+    /// that is not the line's, and the row under the line's key with a posture that is not a
+    /// vault's and a relay. The recovery asks for no claim's removal, and once it installs the
+    /// one row under her name is the line's, under its label, with no relay and the posture
+    /// recording her drive.
+    #[tokio::test]
+    async fn a_recovery_onto_a_name_with_no_record_sweeps_its_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let chain = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let bundle = std::fs::read_to_string(kotton_identity::provisioning::recovery_bundle_path(rt.base_dir(), "alice")).unwrap();
+        let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        fetched.material = Some((chain, Some(zeroize::Zeroizing::new(bundle))));
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold = DeviceRuntime::new_with_secrets(
+            cold_dir.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let phone = key(5);
+        kotton_peer::daemon::nodes::peer_add(
+            &pool,
+            &Default::default(),
+            "alice".into(),
+            "phone".into(),
+            kotton_crypto::DidKeyMethod::from_public_key_bytes(&phone).unwrap().to_string(),
+            hex::encode(phone),
+            ADDR.parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE paired_nodes SET posture = 'full', relay_url = 'https://relay.invalid' WHERE user_id = 'alice' AND public_key = ?")
+            .bind(key(9).as_slice())
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(record_of_alice(&cold), None, "the premise: the device holds no record of alice");
+        assert_eq!(rows(&pool).await.len(), 2, "the premise: two rows under her name");
+
+        let claims = RemovesClaims::new(&cold, &pool);
+        install(&cold, &NobodyResident, &NoSessions, &claims, &pool, fetched).await.expect("the recovery installs");
+        assert!(claims.asked().is_empty(), "a claim's removal was asked for a name no claim holds");
+        let left = rows(&pool).await;
+        assert_eq!(left.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["vault"], "the rows under her name");
+        assert_eq!(
+            (left[0].posture.as_deref(), left[0].relay_url.as_deref()),
+            (Some(kotton_schemas::membership::Posture::BlindStorage.as_str()), None),
+            "the row's posture or relay stands"
         );
     }
 

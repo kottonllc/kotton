@@ -1210,6 +1210,13 @@ pub(crate) mod holds {
     pub const CREATE_INSTALLED: &str = "create-installed";
     /// A close, holding the person's lock, before it takes their end.
     pub const CLOSE_TAKING: &str = "close-taking";
+    /// A request on a session, once the gate has passed it, before its verb.
+    pub const ANSWERING: &str = "answering";
+    /// A ceremony's or a join's read, at its tick, of whether its person holds a session.
+    pub const PERSON_TICK: &str = "person-tick";
+    /// A ceremony's or a join's read, before it pushes a frame, of whether its person holds a
+    /// session.
+    pub const PERSON_FRAME: &str = "person-frame";
 
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
@@ -2566,6 +2573,167 @@ mod tests {
             unlocked_ok(&send(&ctx, &conn(), unlock_under_the_new_passphrase()).await);
             let after = send(&ctx, &earlier, UserRequest::AddRecoveryPhrase { user_id: "alice".into() }).await;
             assert!(matches!(after, UserResponse::NoActiveSession), "the earlier session outlived the recovery: {after:?}");
+        }
+
+        /// How long a request on a session that ended may run on: a tick of the read
+        /// (`streamed::LIVENESS_TICK`), and room.
+        const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// **A request on a session that a recovery ends, which takes no lock of the
+        /// person's, ends with its session.** Alice is open, with a session on a
+        /// connection of her own. A listing of her files, a verb that writes nothing, is
+        /// sent on it, passes the gate and is held before its verb; her recovery ends every
+        /// session of hers and answers `Recovered`. The listing is answered as a request with
+        /// no session, within a tick of the read, while it is still held.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_request_on_a_session_a_recovery_ends_ends_with_it() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            let listing = UserRequest::ListFiles { user_id: "alice".into(), prefix: "/".into() };
+            assert_eq!(dispatch::kind_of(&listing), dispatch::Kind::WritesNothing, "the premise: a listing writes nothing");
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut listed = spawn_send(&ctx, &earlier, listing);
+            reached(&answering, &mut listed).await;
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+
+            let ended = tokio::time::timeout(ENDS_WITHIN, &mut listed).await;
+            answering.release();
+            let ended = ended.expect("the listing ran on after the recovery ended its session").unwrap();
+            assert!(matches!(ended, UserResponse::NoActiveSession), "the listing was answered on an ended session: {ended:?}");
+        }
+
+        /// **A verb named to run to its end does, though its session ends while it runs.**
+        /// Alice registers a handler on her session. Her removal of it is held before its
+        /// verb, her recovery ends her session, and the removal, released, answers its own
+        /// answer, not the gate's: under the session the new passphrase opens, no handler
+        /// stands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_verb_named_to_run_to_its_end_does_though_its_session_ends() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            let (app_id, nsid) = ("app.handles", "com.example.note");
+            let registered = send(&ctx, &earlier, UserRequest::RegisterHandler { app_id: app_id.into(), nsid: nsid.into() }).await;
+            assert!(matches!(registered, UserResponse::HandlerRegistered), "{registered:?}");
+            let unregister = UserRequest::UnregisterHandler { app_id: app_id.into(), nsid: nsid.into() };
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut removal = spawn_send(&ctx, &earlier, unregister);
+            reached(&answering, &mut removal).await;
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(200) + crate::agent::streamed::LIVENESS_TICK).await;
+            assert!(!removal.is_finished(), "the removal was ended with its session");
+            answering.release();
+            let removed = tokio::time::timeout(ENDS_WITHIN, removal).await.expect("the removal did not return").unwrap();
+            assert!(matches!(removed, UserResponse::HandlerUnregistered), "the removal did not run to its end: {removed:?}");
+
+            let later = conn();
+            unlocked_ok(&send(&ctx, &later, unlock_under_the_new_passphrase()).await);
+            let left = send(&ctx, &later, UserRequest::GetHandlerFor { nsid: nsid.into() }).await;
+            assert!(matches!(left, UserResponse::HandlerNotFound { .. }), "the handler stands: {left:?}");
+        }
+
+        /// **A recovery ends the desk's join at once, not at the next read.** Alice is open,
+        /// and the desk admits for her a code whose far side answers nothing. The join's
+        /// reads of whether she holds a session, at its tick and at its first frame, are each
+        /// held before they read, so no read can end it. Her recovery ends every session of
+        /// hers: when it has answered `Recovered`, the join is entered no more.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recovery_ends_the_desks_join_at_once() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let (code, _udp) = crate::agent::ceremony_ends_tests::a_code_nobody_answers().await;
+            let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
+            let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
+            crate::agent::ceremony_ends_tests::the_desk_admits(&ctx, &code, &frame).await;
+            tokio::time::timeout(ENDS_WITHIN, tick.reached()).await.expect("the join's tick never read whether alice holds a session");
+
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+            assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the join is entered after her recovery");
+        }
+
+        /// Where a case's store fetches a pack it does not keep: the packs it was handed,
+        /// and how many times it was asked.
+        struct Drive {
+            packs: std::sync::Mutex<std::collections::HashMap<String, kotton_store::fetch::Bytes>>,
+            asked: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl kotton_store::fetch::PackSource for Drive {
+            async fn fetch(&self, _user_id: &str, key: &str) -> anyhow::Result<Option<kotton_store::fetch::Bytes>> {
+                self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.packs.lock().unwrap().get(key).cloned())
+            }
+        }
+
+        /// **A read that runs to its end does, and its answer follows its session.** Alice
+        /// writes a file on her session, it is packed, and its content packs are taken off
+        /// the device to a drive it fetches from: the file is not kept here. Her read of it
+        /// is held after the gate; every session of hers is removed and the read let go.
+        /// The read runs to its end: the pack is fetched on open and kept on the shelf. Its
+        /// answer is `NoActiveSession`, as her session stands when it returns.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_read_that_runs_to_its_end_answers_as_its_session_stands() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, _phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            let data = b"fetched on open, past its session".to_vec();
+            let written = send(
+                &ctx,
+                &earlier,
+                UserRequest::WriteFile {
+                    user_id: "alice".into(),
+                    path: "/fetched.txt".into(),
+                    content_hash: blake3::hash(&data).to_hex().to_string(),
+                    total_size: data.len() as u64,
+                    offset: 0,
+                    data: data.clone(),
+                },
+            )
+            .await;
+            assert!(matches!(written, UserResponse::Ok), "the file is written: {written:?}");
+
+            let store = ctx.users.get("alice").expect("alice is resident");
+            let local = store.get_remote("local").expect("her local mount");
+            kotton_store::runtime::pack_mount(&*local, "local").await.unwrap().expect("the file is packed");
+            let drive = Arc::new(Drive { packs: Default::default(), asked: Default::default() });
+            let prefix = std::path::Path::new(kotton_store::packed::PACK_PREFIX);
+            for held in local.list_sealed(prefix).await.unwrap() {
+                if kotton_store::packed::is_content_pack(&held.key) {
+                    let key = std::path::Path::new(&held.key);
+                    let pack = local.get_sealed(key).await.unwrap();
+                    drive.packs.lock().unwrap().insert(held.key.clone(), pack);
+                    local.delete_sealed(key).await.unwrap();
+                }
+            }
+            store.lend_pack_source(Arc::clone(&drive) as Arc<dyn kotton_store::fetch::PackSource>);
+            assert!(!store.kept_here("/fetched.txt").await.unwrap(), "the premise: the file is not kept here");
+            let read = UserRequest::ReadFile { user_id: "alice".into(), path: "/fetched.txt".into(), offset: 0, length: 4096 };
+            assert!(dispatch::kind_of(&read).answer_follows_its_session(), "the premise: a read whose answer follows its session");
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut reading = spawn_send(&ctx, &earlier, read);
+            reached(&answering, &mut reading).await;
+            kotton_session::service::tokens::remove_user(&ctx.sessions, "alice");
+            answering.release();
+            let answered = tokio::time::timeout(ENDS_WITHIN, reading).await.expect("the read did not return").unwrap();
+
+            assert!(matches!(answered, UserResponse::NoActiveSession), "the read was answered on an ended session: {answered:?}");
+            assert_eq!(drive.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the read did not run to its end: nothing was fetched");
+            assert!(store.kept_here("/fetched.txt").await.unwrap(), "the read did not run to its end: what it fetched is not kept");
         }
 
         /// **When a recovery returns, the sealed copy, the key log and custody name

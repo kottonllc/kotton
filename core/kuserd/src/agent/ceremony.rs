@@ -46,6 +46,11 @@ use tokio::sync::Mutex;
 use crate::residency::{RecordStores, UserRegistry};
 use crate::surface_proxy::SurfaceProxy;
 
+/// The desk's answer to work begun for a person with no live session acting as them:
+/// a ceremony ([`Ceremonies::start`]) or a join (`Ceremonies::admit`).
+pub(super) const NOT_ON: &str =
+    "Nothing was started: you are not unlocked on this device. Unlock, then try again.";
+
 /// One ceremony in flight, as the daemon tracks it.
 struct Running {
     /// The token the digits are answered with, once both sides have met. `None`
@@ -87,7 +92,8 @@ pub struct Ceremonies {
     /// and an unlock starts the account's log again. Not used here.
     pub event_log_tasks: crate::event_log::EventLogTasks,
     /// Each person's lock, the daemon's, carried for the same reason: an unlock
-    /// at an occupant host built here is made under the person's. Not used here.
+    /// at an occupant host built here is made under the person's. Not used here,
+    /// but for the holds a case sets on a ceremony's reads of its person.
     pub gates: crate::agent::custody_window::PersonGates,
     /// kdeviced's configuration pool and the live connected-peer set, carried
     /// for one reason: a pairing frame builds an occupant host to push to, and
@@ -178,16 +184,32 @@ impl Ceremonies {
     ///
     /// Returns as soon as the task is spawned. Everything the person sees after
     /// this arrives at `on-message`.
+    ///
+    /// Refused at the door, with [`NOT_ON`], where no live session acts as `user_id`:
+    /// what the desk runs for a person is held to their sessions
+    /// ([`Self::while_its_person_is_on`]), and with none it has nothing to be held to.
     pub async fn start(&self, user_id: String, side: Side) -> Result<(), String> {
+        if !self.is_on(&user_id) {
+            return Err(NOT_ON.to_string());
+        }
         // A second ceremony replaces the first. Aborting before spawning means
         // there is never a window with two, which a person pressing the button
-        // twice would otherwise open.
-        self.cancel(&user_id).await;
+        // twice would otherwise open. The map is held across the spawn, so the
+        // task's own end (`while_its_person_is_on`) finds it entered.
+        let mut running = self.running.lock().await;
+        if let Some(prev) = running.remove(&user_id) {
+            prev.task.abort();
+        }
 
         let this = self.clone();
         let uid = user_id.clone();
-        let task = tokio::spawn(async move { this.drive(uid, side).await });
-        self.running.lock().await.insert(
+        let task = tokio::spawn(async move {
+            let who = uid.clone();
+            let ending = this.clone();
+            let end = async move { ending.cancel(&uid).await };
+            this.while_its_person_is_on(&who, this.clone().drive(who.clone(), side), end).await;
+        });
+        running.insert(
             user_id,
             Running {
                 token: None,
@@ -195,6 +217,58 @@ impl Ceremonies {
             },
         );
         Ok(())
+    }
+
+    /// **What the desk runs for a person ends with their sessions.** The desk runs for its
+    /// one person and not on a session, so what it begins (a ceremony, a join) is tied to
+    /// the person holding one: `work` runs while some live session acts as `user_id`
+    /// (`tokens::has_live_session_for`), read every [`super::streamed::LIVENESS_TICK`] and
+    /// before each frame is pushed ([`Self::is_on`]); once none does, `end` runs, which is
+    /// the abort the work's cancel makes. A removal of the person and a recovery end it at
+    /// once, where they end the person's sessions ([`Self::end_for`]).
+    pub(super) async fn while_its_person_is_on(
+        &self,
+        user_id: &str,
+        work: impl std::future::Future<Output = ()>,
+        end: impl std::future::Future<Output = ()>,
+    ) {
+        let off = async {
+            let mut tick = tokio::time::interval(super::streamed::LIVENESS_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                #[cfg(test)]
+                self.gates.at(super::custody_window::holds::PERSON_TICK, user_id).await;
+                if !self.is_on(user_id) {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = work => {}
+            () = off => end.await,
+        }
+    }
+
+    /// Whether some live session acts as `user_id`: the one read a ceremony or a join is
+    /// kept on by ([`Self::while_its_person_is_on`]).
+    pub(super) fn is_on(&self, user_id: &str) -> bool {
+        kotton_session::service::tokens::has_live_session_for(&self.sessions, user_id)
+    }
+
+    /// **End every ceremony and join the desk is running for `user_id`**, by the abort
+    /// their cancels make, and forget the relay a join offered them. Called where every
+    /// session of the person ends (`handlers::user::end_every_session_of`), so neither
+    /// waits for the next read of their sessions.
+    pub(crate) async fn end_for(&self, user_id: &str) {
+        self.cancel(user_id).await;
+        self.join_cancel(user_id).await;
+    }
+
+    /// Whether a ceremony or a join is entered for `user_id`: compiled for tests only.
+    #[cfg(test)]
+    pub(crate) async fn runs_for(&self, user_id: &str) -> (bool, bool) {
+        (self.running.lock().await.contains_key(user_id), self.joining.lock().await.contains_key(user_id))
     }
 
     /// Answer the digits for the ceremony `app_id` is running.
@@ -277,6 +351,14 @@ impl Ceremonies {
         };
 
         while let Some(frame) = rx.recv().await {
+            // A frame that comes once no session of the person's is live is not
+            // pushed: the ceremony ends there, as at the tick.
+            #[cfg(test)]
+            self.gates.at(super::custody_window::holds::PERSON_FRAME, &user_id).await;
+            if !self.is_on(&user_id) {
+                self.cancel(&user_id).await;
+                return;
+            }
             // The token is taken out of the frame and kept here rather than
             // pushed: see the module doc.
             if let UserResponse::PairShowCode { token, .. } = &frame {
