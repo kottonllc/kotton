@@ -572,6 +572,122 @@ async fn a_removal_of_the_person_ends_the_desks_ceremony_at_once() {
     the_desks_ceremony_ended(&ctx, &relay, BOUND).await;
 }
 
+/// A connection code whose far side answers nothing: a UDP socket that reads nothing,
+/// held for as long as the socket lives. An admit of it does not end of its own.
+pub(super) async fn a_code_nobody_answers() -> (String, tokio::net::UdpSocket) {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("a loopback port");
+    let code = kotton_peer::pairing::encode_connection_code(&[7u8; 16], udp.local_addr().expect("its address"));
+    (code, udp)
+}
+
+/// The desk's join for alice, as the shell's door admits one: not on a session, and tied
+/// to alice holding one. Returns once the join has its first frame, which `frame`, a hold
+/// at the frame's read, keeps from being read.
+pub(super) async fn the_desk_admits(ctx: &AgentContext, code: &str, frame: &super::custody_window::holds::Hold) {
+    ctx.ceremonies.admit("alice".into(), code.into()).await.expect("the desk's join starts");
+    tokio::time::timeout(BOUND, frame.reached()).await.expect("the join read no frame");
+    assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, true), "the premise: the join is entered");
+}
+
+/// The join the desk began for alice is entered no more, within `within`.
+pub(super) async fn the_desks_join_ended(ctx: &AgentContext, within: Duration) {
+    let ended = std::time::Instant::now();
+    while ctx.ceremonies.runs_for("alice").await != (false, false) {
+        assert!(
+            ended.elapsed() < within,
+            "the desk's join ran on {within:?} after alice's sessions ended (entered: {:?})",
+            ctx.ceremonies.runs_for("alice").await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// **A join the desk began ends once its person holds no session, at the tick.** Alice is
+/// unlocked and the desk admits a code whose far side answers nothing; the join's first
+/// frame is held before its read, so no frame can end it. Every session of hers is removed
+/// from the daemon's map: within a tick of the read the join is entered no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_the_desk_began_ends_at_the_tick_once_its_person_holds_no_session() {
+    use super::custody_window::holds;
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (daemon, _conn) = alice_at(temp.path(), &relay.url).await;
+    let ctx = daemon.agent_context();
+    let (code, _udp) = a_code_nobody_answers().await;
+    let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
+    the_desk_admits(&ctx, &code, &frame).await;
+
+    sessions::remove_user(&ctx.sessions, "alice");
+    the_desks_join_ended(&ctx, BOUND).await;
+}
+
+/// **A join the desk began ends at its next frame once its person holds no session.** The
+/// join's reads at the tick are held, so no tick can end it, and so is its first frame's
+/// read. Every session of alice's is removed and the frame's read let go: the join is
+/// entered no more within a moment, as its far side, which answers nothing, never ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_the_desk_began_ends_at_its_next_frame_once_its_person_holds_no_session() {
+    use super::custody_window::holds;
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (daemon, _conn) = alice_at(temp.path(), &relay.url).await;
+    let ctx = daemon.agent_context();
+    let (code, _udp) = a_code_nobody_answers().await;
+    let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
+    let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
+    the_desk_admits(&ctx, &code, &frame).await;
+    tokio::time::timeout(BOUND, tick.reached()).await.expect("the join's tick never read whether alice holds a session");
+
+    sessions::remove_user(&ctx.sessions, "alice");
+    frame.release();
+    the_desks_join_ended(&ctx, Duration::from_secs(3)).await;
+}
+
+/// Alice created and unlocked at a daemon meeting strangers at `relay`, and every session
+/// of hers removed: no live session acts as her.
+async fn alice_with_no_session(base: &Path, relay: &relay::Relay) -> DeviceDaemon {
+    let (daemon, _conn) = alice_at(base, &relay.url).await;
+    sessions::remove_user(&daemon.agent_context().sessions, "alice");
+    daemon
+}
+
+/// **The desk begins no ceremony for a person no live session acts as.** Every session of
+/// alice's is removed; the desk's ceremony for her is refused at the door, in a sentence
+/// that says to unlock, and nothing is entered or reserved.
+#[tokio::test]
+async fn the_desk_begins_no_ceremony_for_a_person_with_no_session() {
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let daemon = alice_with_no_session(temp.path(), &relay).await;
+    let ctx = daemon.agent_context();
+
+    let started = ctx
+        .ceremonies
+        .start("alice".into(), super::ceremony::Side::Start { label: None, ttl_seconds: 60 })
+        .await;
+    assert_eq!(started, Err(super::ceremony::NOT_ON.to_string()), "a ceremony began with no session");
+    assert!(super::ceremony::NOT_ON.contains("Unlock"), "the refusal says to unlock: {}", super::ceremony::NOT_ON);
+    assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "a ceremony is entered");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!relay.holds_any(), "a code was reserved at the relay");
+}
+
+/// **The desk begins no join for a person no live session acts as.** Every session of
+/// alice's is removed; the desk's admit of a code is refused at the door, in the same
+/// sentence, and no join is entered.
+#[tokio::test]
+async fn the_desk_begins_no_join_for_a_person_with_no_session() {
+    let relay = relay::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    let daemon = alice_with_no_session(temp.path(), &relay).await;
+    let ctx = daemon.agent_context();
+    let (code, _udp) = a_code_nobody_answers().await;
+
+    let admitted = ctx.ceremonies.admit("alice".into(), code).await;
+    assert_eq!(admitted, Err(super::ceremony::NOT_ON.to_string()), "a join began with no session");
+    assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "a join is entered");
+}
+
 /// What the shell is told when both sides meet, through this file's daemon and
 /// relay.
 #[path = "ceremony_compare_tests.rs"]

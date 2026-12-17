@@ -46,6 +46,11 @@ use tokio::sync::Mutex;
 use crate::residency::{RecordStores, UserRegistry};
 use crate::surface_proxy::SurfaceProxy;
 
+/// The desk's answer to work begun for a person with no live session acting as them:
+/// a ceremony ([`Ceremonies::start`]) or a join (`Ceremonies::admit`).
+pub(super) const NOT_ON: &str =
+    "Nothing was started: you are not unlocked on this device. Unlock, then try again.";
+
 /// One ceremony in flight, as the daemon tracks it.
 struct Running {
     /// The token the digits are answered with, once both sides have met. `None`
@@ -179,7 +184,14 @@ impl Ceremonies {
     ///
     /// Returns as soon as the task is spawned. Everything the person sees after
     /// this arrives at `on-message`.
+    ///
+    /// Refused at the door, with [`NOT_ON`], where no live session acts as `user_id`:
+    /// what the desk runs for a person is held to their sessions
+    /// ([`Self::while_its_person_is_on`]), and with none it has nothing to be held to.
     pub async fn start(&self, user_id: String, side: Side) -> Result<(), String> {
+        if !self.is_on(&user_id) {
+            return Err(NOT_ON.to_string());
+        }
         // A second ceremony replaces the first. Aborting before spawning means
         // there is never a window with two, which a person pressing the button
         // twice would otherwise open. The map is held across the spawn, so the

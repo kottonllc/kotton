@@ -2581,11 +2581,10 @@ mod tests {
 
         /// **A request on a session that a recovery ends, which takes no lock of the
         /// person's, ends with its session.** Alice is open, with a session on a
-        /// connection of her own. A write of a file is sent on it, passes the gate and is
-        /// held before its verb; her recovery ends every session of hers and answers
-        /// `Recovered`. The write is answered as a request with no session, within a tick
-        /// of the read, while it is still held; released, it writes nothing: under the
-        /// session the new passphrase opens, the file is not there.
+        /// connection of her own. A listing of her files, a verb that writes nothing, is
+        /// sent on it, passes the gate and is held before its verb; her recovery ends every
+        /// session of hers and answers `Recovered`. The listing is answered as a request with
+        /// no session, within a tick of the read, while it is still held.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_request_on_a_session_a_recovery_ends_ends_with_it() {
             let temp = tempfile::tempdir().unwrap();
@@ -2593,24 +2592,19 @@ mod tests {
             let ctx = daemon.agent_context();
             let earlier = conn();
             unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
-            assert_eq!(dispatch::runs_to_its_end(&write_request()), None, "the premise: a write is a verb that ends with its session");
+            let listing = UserRequest::ListFiles { user_id: "alice".into(), prefix: "/".into() };
+            assert_eq!(dispatch::kind_of(&listing), dispatch::Kind::WritesNothing, "the premise: a listing writes nothing");
 
             let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
-            let mut write = spawn_send(&ctx, &earlier, write_request());
-            reached(&answering, &mut write).await;
+            let mut listed = spawn_send(&ctx, &earlier, listing);
+            reached(&answering, &mut listed).await;
             let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
             assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
 
-            let written = tokio::time::timeout(ENDS_WITHIN, &mut write).await;
+            let ended = tokio::time::timeout(ENDS_WITHIN, &mut listed).await;
             answering.release();
-            let written = written.expect("the write ran on after the recovery ended its session").unwrap();
-            assert!(matches!(written, UserResponse::NoActiveSession), "the write was answered on an ended session: {written:?}");
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-            let later = conn();
-            unlocked_ok(&send(&ctx, &later, unlock_under_the_new_passphrase()).await);
-            let read = send(&ctx, &later, UserRequest::ReadFile { user_id: "alice".into(), path: ENDED_FILE.into(), offset: 0, length: 0 }).await;
-            assert!(!matches!(read, UserResponse::FileData { .. }), "the write went on after its session ended: {read:?}");
+            let ended = ended.expect("the listing ran on after the recovery ended its session").unwrap();
+            assert!(matches!(ended, UserResponse::NoActiveSession), "the listing was answered on an ended session: {ended:?}");
         }
 
         /// **A verb named to run to its end does, though its session ends while it runs.**
@@ -2647,19 +2641,25 @@ mod tests {
             assert!(matches!(left, UserResponse::HandlerNotFound { .. }), "the handler stands: {left:?}");
         }
 
-        const ENDED_FILE: &str = "/ended.txt";
+        /// **A recovery ends the desk's join at once, not at the next read.** Alice is open,
+        /// and the desk admits for her a code whose far side answers nothing. The join's
+        /// reads of whether she holds a session, at its tick and at its first frame, are each
+        /// held before they read, so no read can end it. Her recovery ends every session of
+        /// hers: when it has answered `Recovered`, the join is entered no more.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_recovery_ends_the_desks_join_at_once() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let (code, _udp) = crate::agent::ceremony_ends_tests::a_code_nobody_answers().await;
+            let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
+            let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
+            crate::agent::ceremony_ends_tests::the_desk_admits(&ctx, &code, &frame).await;
+            tokio::time::timeout(ENDS_WITHIN, tick.reached()).await.expect("the join's tick never read whether alice holds a session");
 
-        /// A whole write of a small file at [`ENDED_FILE`] for alice.
-        fn write_request() -> UserRequest {
-            let data = b"written on a session that ended".to_vec();
-            UserRequest::WriteFile {
-                user_id: "alice".into(),
-                path: ENDED_FILE.into(),
-                content_hash: blake3::hash(&data).to_hex().to_string(),
-                total_size: data.len() as u64,
-                offset: 0,
-                data,
-            }
+            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
+            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
+            assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the join is entered after her recovery");
         }
 
         /// **When a recovery returns, the sealed copy, the key log and custody name

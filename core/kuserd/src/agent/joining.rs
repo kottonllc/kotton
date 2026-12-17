@@ -99,7 +99,13 @@ pub(crate) struct Parked {
 
 impl Ceremonies {
     /// Admit a vault's invite (`kotton-invite:vault:…`) under the blind posture.
+    ///
+    /// Refused at the door, with [`super::ceremony::NOT_ON`], where no live session acts
+    /// as `user_id`, as a ceremony is ([`Ceremonies::start`]).
     pub async fn admit(&self, user_id: String, invite: String) -> Result<(), String> {
+        if !self.is_on(&user_id) {
+            return Err(super::ceremony::NOT_ON.to_string());
+        }
         let invite = invite.trim().to_string();
         if invite.is_empty() {
             return Err(NO_INVITE.to_string());
@@ -129,11 +135,15 @@ impl Ceremonies {
 
     /// Abandon whatever join this user had running, and any relay it offered.
     /// Idempotent.
+    ///
+    /// The offer is cleared before the abort: reached from inside the join's own task
+    /// (its end, `Ceremonies::while_its_person_is_on`, or a frame's read), the abort
+    /// stops that task at its next wait, and nothing after it would run.
     pub async fn join_cancel(&self, user_id: &str) {
+        self.offered.lock().await.remove(user_id);
         if let Some(prev) = self.joining.lock().await.remove(user_id) {
             prev.task.abort();
         }
-        self.offered.lock().await.remove(user_id);
     }
 
     /// Spawn the driving task and record it, replacing whatever was there.
