@@ -7,6 +7,11 @@
 //! through, so a test reads exactly what a stopped call left behind. A write is
 //! anything that changes what is held: a put or a delete for the store; a
 //! write, create, delete, copy or move for the filesystem.
+//!
+//! A store's writes can also be held: armed with [`Stop::hold_after`], the
+//! next `n` writes go through and the one after waits, at [`Stop::held`], until
+//! [`Stop::release`] lets it through, so a test can act while a call is
+//! partway.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -19,7 +24,16 @@ use crate::MemoryObjectStorage;
 
 /// How many more writes go through before the stop; `None` is not armed.
 #[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<usize>>>);
+pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>);
+
+/// How many more store writes go through before the one that waits, and the
+/// two signals of the wait: reached, and released.
+#[derive(Default)]
+struct Hold {
+    armed: Mutex<Option<usize>>,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
 
 impl Stop {
     /// Let the next `writes` writes through, and refuse every one after.
@@ -30,6 +44,44 @@ impl Stop {
     /// Let every write through again.
     pub fn resume(&self) {
         *self.0.lock().unwrap() = None;
+    }
+
+    /// Let the next `writes` store writes through, and hold the one after
+    /// until [`Self::release`]; the hold is spent once it has held a write.
+    pub fn hold_after(&self, writes: usize) {
+        *self.1.armed.lock().unwrap() = Some(writes);
+    }
+
+    /// Wait until a store write is held.
+    pub async fn held(&self) {
+        self.1.reached.notified().await;
+    }
+
+    /// Let the held store write through.
+    pub fn release(&self) {
+        self.1.released.notify_one();
+    }
+
+    /// Wait here if this store write is the one to hold.
+    async fn hold_here(&self) {
+        let hold = {
+            let mut armed = self.1.armed.lock().unwrap();
+            match armed.as_mut() {
+                None => false,
+                Some(0) => {
+                    *armed = None;
+                    true
+                }
+                Some(left) => {
+                    *left -= 1;
+                    false
+                }
+            }
+        };
+        if hold {
+            self.1.reached.notify_one();
+            self.1.released.notified().await;
+        }
     }
 
     /// Whether this write goes through; counts it if it does.
@@ -74,10 +126,12 @@ impl ObjectStorage for StoppingStore {
         self.objects.get(key).await
     }
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        self.stop.hold_here().await;
         self.stop.store_write()?;
         self.objects.put(key, data).await
     }
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+        self.stop.hold_here().await;
         self.stop.store_write()?;
         self.objects.delete(key).await
     }

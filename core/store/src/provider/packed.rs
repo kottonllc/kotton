@@ -166,9 +166,15 @@
 //! Deleting a packed file cannot rewrite bytes (packs are immutable) and must
 //! not require a 16 MiB pack write per delete. Instead the path is recorded in
 //! a small sealed **tombstone set**; reads treat a tombstoned path as absent,
-//! and the next packing pass folds the deletions into the manifest and clears
-//! the set. A loose write to a tombstoned path supersedes the tombstone —
-//! loose-first reads make the resurrection visible immediately.
+//! and the next packing pass folds the deletions into the manifest and takes
+//! them out of the set. A loose write to a tombstoned path supersedes the
+//! tombstone — loose-first reads make the resurrection visible immediately.
+//!
+//! A packing pass saves the set, less the tombstones its commit applied or
+//! superseded, before it removes any loose original, so wherever it stops
+//! every write the store acknowledged is still read. It takes out only the
+//! tombstones it read: a delete that lands while a pass runs still holds after
+//! it (`run_pack_pass`).
 //!
 //! A delete writes the tombstone before it removes the loose copy, so a delete
 //! that stops partway leaves the file deleted or whole, never its earlier
@@ -444,6 +450,46 @@ struct Tombstones {
     deleted: BTreeMap<String, u64>,
 }
 
+/// The paths one packing pass decides: the loose paths it is about to name in
+/// the manifest and the tombstoned paths it is about to apply. Held in the
+/// store's shared set while the pass may still commit; a delete of one of them
+/// takes it out, and the pass then leaves that path's tombstone standing.
+/// Dropping it takes the rest out, whether the pass finished or stopped.
+struct PackingPaths {
+    set: Arc<Mutex<BTreeSet<String>>>,
+    mine: BTreeSet<String>,
+}
+
+impl PackingPaths {
+    fn new(set: Arc<Mutex<BTreeSet<String>>>) -> Self {
+        Self { set, mine: BTreeSet::new() }
+    }
+
+    fn register(&mut self, paths: impl Iterator<Item = String>) {
+        let mut set = self.set.lock().unwrap();
+        for path in paths {
+            if set.insert(path.clone()) {
+                self.mine.insert(path);
+            }
+        }
+    }
+
+    /// Whether this pass still decides `path`: no delete has landed on it
+    /// since the pass registered it.
+    fn decides(&self, path: &str) -> bool {
+        self.mine.contains(path) && self.set.lock().unwrap().contains(path)
+    }
+}
+
+impl Drop for PackingPaths {
+    fn drop(&mut self) {
+        let mut set = self.set.lock().unwrap();
+        for path in &self.mine {
+            set.remove(path);
+        }
+    }
+}
+
 /// ChaCha20-Poly1305 nonce length for the tombstone seal.
 const NONCE_LEN: usize = 12;
 
@@ -479,6 +525,16 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// commits a generation, and the store's next read must see it.
     manifest_cache: Arc<Mutex<CacheState>>,
     tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
+    /// Held by every change to the tombstone set — a delete, a packing pass
+    /// reading the set and saving what is left of it, a streaming write
+    /// clearing its path — so none of them saves over a tombstone another
+    /// wrote. Shared with any live sink, which clears a tombstone too.
+    tombstone_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The paths a packing pass in flight decides ([`PackingPaths`]). A delete
+    /// of one takes it out, so the pass leaves that delete's tombstone
+    /// standing, and tombstones a loose one, as it would a packed file,
+    /// because by the time the pass commits it is one.
+    packing: Arc<Mutex<BTreeSet<String>>>,
     /// What this store's passes have learned of the superblock generations
     /// on its shelf, which retirement decides from ([`Known`]). Shared with
     /// any live sink, which commits and retires too.
@@ -499,6 +555,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             log: None,
             manifest_cache: Arc::new(Mutex::new(CacheState::Unloaded)),
             tombstone_cache: Arc::new(Mutex::new(None)),
+            tombstone_lock: Arc::default(),
+            packing: Arc::default(),
             known: Arc::default(),
         }
     }
@@ -742,6 +800,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     }
 
 
+    /// Whether a packing pass in flight decides `canon` and its loose copy is
+    /// still there to be packed. Either way, the pass no longer decides it.
+    async fn being_packed(&self, key: &Path, canon: &str) -> ObjectStorageResult<bool> {
+        if !self.packing.lock().unwrap().remove(canon) {
+            return Ok(false);
+        }
+        match self.inner.metadata(key).await {
+            Ok(_) => Ok(true),
+            Err(ObjectStorageError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     // ── the packing pass ────────────────────────────────────────────────────
 
     /// Run one packing pass. See the module docs; the ordering here **is** the
@@ -750,17 +821,41 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// 1. chunk + write packs (loose untouched)
     /// 2. verify every chunk the new manifest depends on for this pass's files
     /// 3. commit the superblock
-    /// 4. only then delete loose originals and clear applied tombstones
+    /// 4. save the tombstone set less what the commit applied or superseded
+    /// 5. only then delete loose originals
     ///
-    /// A crash anywhere leaves a store that opens and loses nothing: before
-    /// step 3 the previous superblock (or none) is current and loose objects
-    /// still serve; between 3 and 4 both copies exist and loose-first reads
-    /// serve identical content; a re-run deduplicates against the committed
-    /// manifest and converges.
+    /// A pass that stops anywhere leaves a store that opens and reads every
+    /// write it acknowledged: before step 3 the previous superblock (or none)
+    /// is current and loose objects and tombstones still serve; between 3 and
+    /// 4 the loose copies and the tombstones a loose write superseded are both
+    /// still there, and loose-first reads serve the loose copy; from 4 on the
+    /// committed manifest names every file whose loose original goes. A re-run
+    /// deduplicates against the committed manifest and converges.
+    ///
+    /// A delete may land while a pass runs. The pass reads the tombstone set
+    /// and the loose listing together, and afterwards removes from the set only
+    /// tombstones it read, on paths no delete has landed on since, so a
+    /// delete during the pass still holds after it; a delete of a path the pass
+    /// is packing tombstones it, since by the commit that path is packed.
     async fn run_pack_pass(&self) -> ObjectStorageResult<PackSummary> {
-        let mut loose = self.inner.list_loose().await?;
-        loose.sort_by(|a, b| a.path.cmp(&b.path));
-        let tombs = self.load_tombstones().await?;
+        // The set this pass applies and the loose objects it packs are read
+        // under the tombstone lock, and the paths it is about to name are
+        // registered before the lock goes: a delete either lands before and is
+        // read here, or after and finds its path registered.
+        let mut packing = PackingPaths::new(Arc::clone(&self.packing));
+        let (tombs, loose) = {
+            let _held = self.tombstone_lock.lock().await;
+            let tombs = self.load_tombstones().await?;
+            let mut loose = self.inner.list_loose().await?;
+            loose.sort_by(|a, b| a.path.cmp(&b.path));
+            packing.register(
+                loose
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .chain(tombs.deleted.keys().cloned()),
+            );
+            (tombs, loose)
+        };
         // One superblock load, since the pass needs both halves of the root
         // pointer: the manifest to build on, and the log head to chain to.
         let (base_gen, reading, base_manifest) = match load_committed(&*self.inner, &self.k_pack, &self.known).await? {
@@ -789,16 +884,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
         let mut new_manifest = base_manifest.clone();
 
-        // Apply pending deletes — except where a loose write has superseded
-        // the tombstone (delete-then-recreate).
-        let loose_paths: BTreeSet<&str> = loose.iter().map(|e| e.path.as_str()).collect();
-        let mut deleted_paths: Vec<(String, u64)> = Vec::new();
-        for (path, at) in &tombs.deleted {
-            if !loose_paths.contains(path.as_str()) && new_manifest.files.remove(path).is_some() {
-                deleted_paths.push((path.clone(), *at));
-            }
-        }
-
         // Chunk every loose file, filling packs as chunks accumulate so
         // memory stays bounded by one pack plus one file. Content packs: the
         // index goes in a pack of its own at the commit. (Compaction holds
@@ -808,7 +893,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
         let mut planned: Vec<String> = Vec::with_capacity(loose.len());
         for entry in &loose {
-            let data = self.inner.get(Path::new(&entry.path)).await?;
+            let data = match self.inner.get(Path::new(&entry.path)).await {
+                Ok(data) => data,
+                // Deleted since it was listed: not this pass's to pack.
+                Err(ObjectStorageError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
             let mut chunks = Vec::new();
             for (off, len) in chunk_boundaries(&data) {
                 let framed = frame_chunk(ChunkKind::Data, &data[off..off + len]);
@@ -834,6 +924,16 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             );
             planned.push(entry.path.clone());
         }
+
+        // Apply pending deletes — except where a loose write this pass packed
+        // has superseded the tombstone (delete-then-recreate).
+        let packed_now: BTreeSet<&str> = planned.iter().map(String::as_str).collect();
+        let mut deleted_paths: Vec<(String, u64)> = Vec::new();
+        for (path, at) in &tombs.deleted {
+            if !packed_now.contains(path.as_str()) && new_manifest.files.remove(path).is_some() {
+                deleted_paths.push((path.clone(), *at));
+            }
+        }
         // What this pass superseded, kept where the file keeps its versions and
         // released where it does not — including a file this pass deleted.
         keep_what_was_superseded(&base_manifest, &mut new_manifest);
@@ -856,19 +956,40 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         )
         .await?;
 
-        // The commit is durable; now — and only now — retire the loose side.
+        // The commit is durable. Record it before anything is retired: every
+        // tombstone this pass read was either applied by the commit or
+        // superseded by a loose write the commit now names, so the set keeps
+        // only what a delete wrote while the pass ran, or stood by since.
+        {
+            let _held = self.tombstone_lock.lock().await;
+            *self.manifest_cache.lock().unwrap() =
+                CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
+            let current = self.load_tombstones().await?;
+            let mut left = (*current).clone();
+            for (path, at) in &tombs.deleted {
+                if packing.decides(path) && left.deleted.get(path) == Some(at) {
+                    left.deleted.remove(path);
+                }
+            }
+            if left.deleted.len() != current.deleted.len() {
+                self.save_tombstones(&left).await?;
+            }
+            drop(packing);
+        }
+
+        // Now — and only now — retire the loose side.
         let mut loose_deleted = 0usize;
         for path in &planned {
-            self.inner.delete(Path::new(path)).await?;
-            loose_deleted += 1;
+            match self.inner.delete(Path::new(path)).await {
+                Ok(()) => loose_deleted += 1,
+                // Deleted while the pass ran; the delete's tombstone stands.
+                Err(ObjectStorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
-        self.save_tombstones(&Tombstones::default()).await?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
 
         Ok(PackSummary {
             files_packed: planned.len(),
@@ -2775,6 +2896,7 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     log: Option<Arc<LogWriter>>,
     manifest_cache: Arc<Mutex<CacheState>>,
     tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
+    tombstone_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     /// Canonical path this object commits to.
     path: String,
@@ -2894,13 +3016,16 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         // consult the tombstone set before the manifest — and a loose copy at
         // the same path would win over it outright, because a loose object is
         // normally the newer one. Here it is the older one.
-        let tombs =
-            load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
-        if tombs.deleted.contains_key(&self.path) {
-            let mut updated = (*tombs).clone();
-            updated.deleted.remove(&self.path);
-            save_tombstones_to(&*self.store, &self.k_pack, &self.tombstone_cache, &updated)
-                .await?;
+        {
+            let _held = self.tombstone_lock.lock().await;
+            let tombs =
+                load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
+            if tombs.deleted.contains_key(&self.path) {
+                let mut updated = (*tombs).clone();
+                updated.deleted.remove(&self.path);
+                save_tombstones_to(&*self.store, &self.k_pack, &self.tombstone_cache, &updated)
+                    .await?;
+            }
         }
         match self.store.delete(Path::new(&self.path)).await {
             Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
@@ -3663,6 +3788,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             log: self.log.clone(),
             manifest_cache: Arc::clone(&self.manifest_cache),
             tombstone_cache: Arc::clone(&self.tombstone_cache),
+            tombstone_lock: Arc::clone(&self.tombstone_lock),
             known: Arc::clone(&self.known),
             path: Self::canon(key),
             chunker: crate::chunker::StreamChunker::new(),
@@ -3683,15 +3809,24 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// after a delete does — and the delete, asked again, finishes. Removing the
     /// loose copy first would leave the earlier packed version standing in the
     /// file's place, an answer nobody wrote last.
+    ///
+    /// A path a packing pass in flight is packing counts as packed: the pass
+    /// is about to name it, and the tombstone is what keeps it deleted once
+    /// it has. A pass in flight leaves standing the tombstone of any path a
+    /// delete lands on, including one it read. The whole delete holds the tombstone lock, so a pass reading or
+    /// saving the set does so before it or after it, never in between.
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+        let _held = self.tombstone_lock.lock().await;
         let canon = Self::canon(key);
         let tombs = self.load_tombstones().await?;
         let already_tombstoned = tombs.deleted.contains_key(&canon);
+        let being_packed = self.being_packed(key, &canon).await?;
         let packed = !already_tombstoned
-            && match self.manifest().await? {
-                Some((_, m)) => m.files.contains_key(&canon),
-                None => false,
-            };
+            && (being_packed
+                || match self.manifest().await? {
+                    Some((_, m)) => m.files.contains_key(&canon),
+                    None => false,
+                });
 
         if packed {
             let mut updated = (*tombs).clone();
@@ -4344,6 +4479,120 @@ mod tests {
 
         s.pack_loose().await.unwrap();
         assert_eq!(as_read(&s, key).await, deleted, "the store, after the next pack pass");
+    }
+
+    /// What the store holds before a packing pass that has a tombstone to
+    /// apply and one a loose write superseded: each path with what a reader is
+    /// owed, `None` where it is deleted.
+    async fn before_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
+        let put = |k: &'static str, v: &'static [u8]| async move {
+            s.put(Path::new(k), v).await.unwrap();
+        };
+        put("kept/packed.md", b"packed, untouched").await;
+        put("kept/rewritten.md", b"packed, then rewritten").await;
+        put("gone/deleted.md", b"packed, then deleted").await;
+        put("kept/recreated.md", b"packed, deleted, then written again").await;
+        s.pack_loose().await.unwrap();
+        put("kept/rewritten.md", b"the rewrite").await;
+        s.delete(Path::new("gone/deleted.md")).await.unwrap();
+        s.delete(Path::new("kept/recreated.md")).await.unwrap();
+        put("kept/recreated.md", b"written after its delete").await;
+        put("kept/loose.md", b"loose only").await;
+        vec![
+            ("kept/packed.md", Some(b"packed, untouched")),
+            ("kept/rewritten.md", Some(b"the rewrite")),
+            ("gone/deleted.md", None),
+            ("kept/recreated.md", Some(b"written after its delete")),
+            ("kept/loose.md", Some(b"loose only")),
+        ]
+    }
+
+    async fn reads_as(s: &StoppingStack, owed: &[(&str, Option<&[u8]>)], when: &str) {
+        for (key, bytes) in owed {
+            let expect = match bytes {
+                Some(b) => (Some(b.to_vec()), Some(b.len() as u64), Some(b.len() as u64)),
+                None => (None, None, None),
+            };
+            assert_eq!(as_read(s, key).await, expect, "{key}, {when}");
+        }
+    }
+
+    /// A packing pass stopped between any two of its writes leaves every write
+    /// the store acknowledged read as it was written, and every delete
+    /// deleted — the commit's tombstones are recorded before any loose
+    /// original goes — and so does the next pass, run in full.
+    #[tokio::test]
+    async fn a_pack_pass_stopped_between_any_two_writes_reads_every_acknowledged_write() {
+        let mut stops = 0;
+        for writes in 0.. {
+            let (s, stop) = stopping_store();
+            let owed = before_a_pass(&s).await;
+
+            stop.after(writes);
+            let pass = s.pack_loose().await;
+            stop.resume();
+            reads_as(&s, &owed, &format!("after a pass stopped after {writes} writes")).await;
+
+            s.pack_loose().await.unwrap();
+            reads_as(&s, &owed, &format!("after the next pass, {writes} writes")).await;
+
+            if pass.is_ok() {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 4, "the pass was stopped at only {stops} points");
+    }
+
+    /// A delete that lands while a packing pass runs — after the pass has read
+    /// the tombstone set and before it saves what is left — still holds after
+    /// the pass and after the next one: of a packed file, of a loose file the
+    /// pass is packing, of a packed file whose loose rewrite it is packing, and
+    /// of a file written again after a delete the pass read.
+    #[tokio::test]
+    async fn a_delete_during_a_pack_pass_still_holds_after_it() {
+        let (s, stop) = stopping_store();
+        let put = |k: &'static str, v: &'static [u8]| {
+            let s = &s;
+            async move { s.put(Path::new(k), v).await.unwrap() }
+        };
+        put("gone/packed.md", b"packed").await;
+        put("gone/rewritten.md", b"packed, then rewritten").await;
+        put("gone/before.md", b"deleted before the pass").await;
+        put("gone/twice.md", b"packed, then deleted").await;
+        put("kept/packed.md", b"packed, kept").await;
+        s.pack_loose().await.unwrap();
+        s.delete(Path::new("gone/twice.md")).await.unwrap();
+        put("gone/twice.md", b"written again, then deleted again").await;
+        put("gone/rewritten.md", b"the rewrite").await;
+        put("gone/loose.md", b"loose only").await;
+        put("kept/loose.md", b"loose, kept").await;
+        s.delete(Path::new("gone/before.md")).await.unwrap();
+
+        // The pass's first write comes after its read of the tombstone set.
+        stop.hold_after(0);
+        let during = async {
+            stop.held().await;
+            for key in ["gone/packed.md", "gone/loose.md", "gone/rewritten.md", "gone/twice.md"] {
+                s.delete(Path::new(key)).await.unwrap();
+            }
+            stop.release();
+        };
+        let (pass, ()) = tokio::join!(s.pack_loose(), during);
+        pass.unwrap();
+
+        let owed: Vec<(&str, Option<&[u8]>)> = vec![
+            ("gone/packed.md", None),
+            ("gone/loose.md", None),
+            ("gone/rewritten.md", None),
+            ("gone/before.md", None),
+            ("gone/twice.md", None),
+            ("kept/packed.md", Some(b"packed, kept")),
+            ("kept/loose.md", Some(b"loose, kept")),
+        ];
+        reads_as(&s, &owed, "after the pass a delete landed in").await;
+        s.pack_loose().await.unwrap();
+        reads_as(&s, &owed, "after the next pass").await;
     }
 
     // ── compaction ──────────────────────────────────────────────────────────
