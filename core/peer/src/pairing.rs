@@ -1747,6 +1747,14 @@ fn payload_for(
                     "a full device is handed this person's data keys, and this device has none to hand"
                 ));
             };
+            // The data keys go with the log or not at all: every identity has
+            // an inception, so a log this side cannot hand fails the join
+            // rather than hand the keys without it.
+            if issuer_kel.is_empty() {
+                return Err(anyhow!(
+                    "a full device is handed this person's log with their data keys, and this device holds no log to hand"
+                ));
+            }
             PairingPayload::DataKeys { data_keys, kel: issuer_kel, drives }
         }
     })
@@ -2068,13 +2076,17 @@ where
     };
     let joined = match payload {
         PairingPayload::DataKeys { data_keys, kel, drives } => {
-            // The log a join hands must resolve to the key that signed the
-            // attestation: a sender must not be able to hand over a log for
-            // identity A while signing the transcript with key B. An empty log
-            // is "no proof available", as for a blind node.
-            if !kel.is_empty() {
-                log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
+            // A join that hands data keys hands the log, and the log must
+            // resolve to the key that signed the attestation: a log for
+            // identity A under a transcript signed with key B is refused, and
+            // so is no log at all, since every identity has an inception to
+            // hand. Refused here, before anything is kept.
+            if kel.is_empty() {
+                return Err(anyhow!(
+                    "the device that admitted this one handed its data keys without the person's log, so nothing was kept"
+                ));
             }
+            log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
             JoinedNode {
                 peer: issuer_node,
                 data_keys: Some(data_keys),
@@ -2446,6 +2458,24 @@ mod tests {
         }
     }
 
+    /// **A full device is not handed the data keys without the log**: the
+    /// admitting side, holding the data keys and no log, builds no payload and
+    /// fails the join instead.
+    #[test]
+    fn a_full_device_is_not_handed_the_data_keys_without_the_log() {
+        use kotton_schemas::membership::Posture;
+        let refused = payload_for(Posture::Full, Some(full_keys([3u8; 32])), vec![], None, vec![], None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            "a full device is handed this person's log with their data keys, and this device holds no log to hand"
+        );
+        let handed = payload_for(Posture::Full, Some(full_keys([3u8; 32])), kel_of(&SigningKey::from_bytes(&[11u8; 32])), None, vec![], None).unwrap();
+        assert!(matches!(handed, PairingPayload::DataKeys { kel, .. } if kel.len() == 1), "the log was not handed");
+    }
+
     /// **Every posture a person can add is handed the data keys or no key**, by
     /// what each payload holds: a full device is handed the data domain, the
     /// log and the drives it syncs with, and with no data keys to hand is
@@ -2755,7 +2785,7 @@ mod tests {
                 kotton_schemas::membership::Posture::Full,
                 "new-device",
                 None,
-                vec![],
+                kel_of(&issuer_identity),
                 None,
                 Vec::new(),
                 None,
@@ -3782,6 +3812,21 @@ mod relayed_tests {
             let said = format!("{:#}", joined_against(&signer, payload).await.err().unwrap_or_else(|| panic!("{what}: kept")));
             assert!(said.contains(words), "{what}: {said}");
         }
+    }
+
+    /// **A join that hands data keys and no log is refused, and keeps nothing**:
+    /// the data keys handed with an empty log are refused in one sentence, no
+    /// joined device is returned to be recorded, and the sentence says none of
+    /// what was handed.
+    #[tokio::test]
+    async fn a_join_that_hands_data_keys_and_no_log_is_refused_and_keeps_nothing() {
+        let signer = key();
+        let refused = joined_against(&signer, data_keys(vec![])).await.err().expect("the data keys with no log were kept");
+        let said = format!("{refused:#}");
+        assert_eq!(
+            said,
+            "the device that admitted this one handed its data keys without the person's log, so nothing was kept"
+        );
     }
 
     /// **A payload under a name this build does not hand is not read**: a payload
