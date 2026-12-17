@@ -1733,10 +1733,16 @@ fn payload_for(
         // A blind storage node gets the chain, so it can later admit a
         // device that proves control of the user's root. No key material moves —
         // see the variant's own doc comment for why this leaves the posture blind.
-        Posture::BlindStorage => PairingPayload::BlindRelay {
-            kel: issuer_kel,
-            recovery_bundle: issuer_recovery_bundle,
-        },
+        // Every identity has an inception, so a log this side cannot hand
+        // fails the join rather than hand an empty chain.
+        Posture::BlindStorage => {
+            if issuer_kel.is_empty() {
+                return Err(anyhow!(
+                    "a blind storage device is handed this person's log, and this device holds no log to hand"
+                ));
+            }
+            PairingPayload::BlindRelay { kel: issuer_kel, recovery_bundle: issuer_recovery_bundle }
+        }
         Posture::Full => {
             // A `Full` device receives the data domain and the identity's log,
             // and keeps the person's things, and so is handed the drives they
@@ -2110,16 +2116,19 @@ where
             kel,
             recovery_bundle,
         } => {
-            // The same binding check the data keys' arm makes, and for the same
-            // reason: a sender must not be able to hand over a KEL for identity A
-            // while signing the transcript with key B. A blind node that stored an
-            // unbound chain would later admit devices for an identity that never
-            // enrolled it — the exact hole recovery admission exists to close,
-            // reopened at the other end. An empty chain is "no proof available"
-            // (the variant's own doc).
-            if !kel.is_empty() {
-                log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
+            // The same checks the data keys' arm makes, and for the same
+            // reasons: the chain must resolve to the key that signed the
+            // attestation, since a blind node holding a chain for another
+            // identity would admit devices by it; and an empty chain is
+            // refused, since every identity has an inception to hand and a
+            // blind node holding none has nothing to admit a later device or
+            // weigh a recovery claim by. Refused here, before anything is kept.
+            if kel.is_empty() {
+                return Err(anyhow!(
+                    "the device that admitted this one handed no log for the person, so nothing was kept"
+                ));
             }
+            log_resolves_to_the_signer(&kel, &attestation.identity_pubkey)?;
             JoinedNode {
                 peer: issuer_node,
                 data_keys: None,
@@ -2474,6 +2483,21 @@ mod tests {
         );
         let handed = payload_for(Posture::Full, Some(full_keys([3u8; 32])), kel_of(&SigningKey::from_bytes(&[11u8; 32])), None, vec![], None).unwrap();
         assert!(matches!(handed, PairingPayload::DataKeys { kel, .. } if kel.len() == 1), "the log was not handed");
+    }
+
+    /// **A blind device is not handed an empty log**: the admitting side,
+    /// holding no log, builds no blind payload and fails the join instead; with
+    /// the log it hands it.
+    #[test]
+    fn a_blind_device_is_not_handed_an_empty_log() {
+        use kotton_schemas::membership::Posture;
+        let refused = payload_for(Posture::BlindStorage, None, vec![], Some("{}".to_string()), vec![], None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refused, "a blind storage device is handed this person's log, and this device holds no log to hand");
+        let handed = payload_for(Posture::BlindStorage, None, kel_of(&SigningKey::from_bytes(&[11u8; 32])), None, vec![], None).unwrap();
+        assert!(matches!(handed, PairingPayload::BlindRelay { kel, .. } if kel.len() == 1), "the log was not handed");
     }
 
     /// **Every posture a person can add is handed the data keys or no key**, by
@@ -3060,7 +3084,7 @@ mod tests {
                     "laptop",
                     None,
                     kotton_schemas::membership::Posture::BlindStorage,
-                    vec![],
+                    kel_of(&issuer_identity),
                     None,
                     Vec::new(),
                     None,
@@ -3338,7 +3362,7 @@ mod relayed_tests {
                 Posture::BlindStorage,
                 issuer_label,
                 None,
-                Vec::new(),
+                vec![kotton_crypto::kel_verify::build_fresh_inception(&issuer_identity)],
                 Some("sealed-recovery-copy".into()),
                 Vec::new(),
                 None,
@@ -3827,6 +3851,27 @@ mod relayed_tests {
             said,
             "the device that admitted this one handed its data keys without the person's log, so nothing was kept"
         );
+    }
+
+    /// **A blind join handed no log is refused, and keeps nothing**: a blind
+    /// node's payload with an empty chain is refused in one sentence, no joined
+    /// device is returned to be recorded, and the sentence says none of what
+    /// was handed, the recovery copy beside it included; the same payload with
+    /// the signer's own log is kept.
+    #[tokio::test]
+    async fn a_blind_join_handed_no_log_is_refused_and_keeps_nothing() {
+        let signer = key();
+        let blind = |kel| {
+            serde_json::to_vec(&PairingPayload::BlindRelay { kel, recovery_bundle: Some("sealed-5e5e".into()) }).unwrap()
+        };
+        let refused = joined_against(&signer, blind(vec![])).await.err().expect("the blind payload with no log was kept");
+        assert_eq!(
+            format!("{refused:#}"),
+            "the device that admitted this one handed no log for the person, so nothing was kept"
+        );
+        let own_log = vec![kotton_crypto::kel_verify::build_fresh_inception(&signer)];
+        let joined = joined_against(&signer, blind(own_log.clone())).await.expect("the signer's own log is kept");
+        assert_eq!((joined.kel, joined.data_keys.is_none()), (own_log, true));
     }
 
     /// **A payload under a name this build does not hand is not read**: a payload

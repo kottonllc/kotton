@@ -300,8 +300,10 @@ pub enum PairingPayload {
         /// carried `root_did` — a durable identifier for the same user. The node
         /// is blind to the user's *data*, not to which user it hosts.
         ///
-        /// Empty only from a pre-RFC-0081 issuer, which is why the joiner treats
-        /// an empty chain as "no proof available" rather than as an error.
+        /// Every identity has an inception, so the chain is never empty: an
+        /// issuer with none to hand fails the join, and a joiner handed none
+        /// refuses it and keeps nothing. The field still decodes when absent,
+        /// so such a join reaches that refusal rather than a decode error.
         #[serde(default)]
         kel: Vec<KelEvent>,
         /// The issuer's recovery copy — its data roots sealed under the recovery
