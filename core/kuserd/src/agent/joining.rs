@@ -99,7 +99,13 @@ pub(crate) struct Parked {
 
 impl Ceremonies {
     /// Admit a vault's invite (`kotton-invite:vault:…`) under the blind posture.
+    ///
+    /// Refused at the door, with [`super::ceremony::NOT_ON`], where no live session acts
+    /// as `user_id`, as a ceremony is ([`Ceremonies::start`]).
     pub async fn admit(&self, user_id: String, invite: String) -> Result<(), String> {
+        if !self.is_on(&user_id) {
+            return Err(super::ceremony::NOT_ON.to_string());
+        }
         let invite = invite.trim().to_string();
         if invite.is_empty() {
             return Err(NO_INVITE.to_string());
@@ -129,11 +135,15 @@ impl Ceremonies {
 
     /// Abandon whatever join this user had running, and any relay it offered.
     /// Idempotent.
+    ///
+    /// The offer is cleared before the abort: reached from inside the join's own task
+    /// (its end, `Ceremonies::while_its_person_is_on`, or a frame's read), the abort
+    /// stops that task at its next wait, and nothing after it would run.
     pub async fn join_cancel(&self, user_id: &str) {
+        self.offered.lock().await.remove(user_id);
         if let Some(prev) = self.joining.lock().await.remove(user_id) {
             prev.task.abort();
         }
-        self.offered.lock().await.remove(user_id);
     }
 
     /// Spawn the driving task and record it, replacing whatever was there.
@@ -157,7 +167,14 @@ impl Ceremonies {
         self.offered.lock().await.remove(&user_id);
         let driving = self.clone();
         let uid = user_id.clone();
-        let task = tokio::spawn(async move { driving.drive_admit(uid, invite).await });
+        // Held to the person holding a session, as a ceremony is
+        // (`Ceremonies::while_its_person_is_on`).
+        let task = tokio::spawn(async move {
+            let who = uid.clone();
+            let ending = driving.clone();
+            let end = async move { ending.join_cancel(&uid).await };
+            driving.while_its_person_is_on(&who, driving.clone().drive_admit(who.clone(), invite), end).await;
+        });
         running.insert(
             user_id,
             RunningJoin {
@@ -249,6 +266,14 @@ impl Ceremonies {
         };
 
         while let Some(frame) = rx.recv().await {
+            // A frame that comes once no session of the person's is live is not
+            // pushed: the join ends there, as at the tick.
+            #[cfg(test)]
+            self.gates.at(super::custody_window::holds::PERSON_FRAME, &user_id).await;
+            if !self.is_on(&user_id) {
+                self.join_cancel(&user_id).await;
+                return;
+            }
             // The token and the digits are taken out of the frame and kept
             // here rather than pushed: see the module doc.
             if let UserResponse::PairShowCode { token, sas, .. } = &frame {

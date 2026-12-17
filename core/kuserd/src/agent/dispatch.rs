@@ -684,7 +684,323 @@ pub(super) async fn handle_request(
         Entry::Session(user) => Some(user),
         Entry::Sessionless => None,
     };
-    answer_request(ctx, request, caller, conn_session, session_user).await
+    match session_user {
+        Some(session) if kind_of(&request).ends_with_its_session() => {
+            let watched = session.clone();
+            tokio::select! {
+                biased;
+                answered = answer_request(ctx, request, caller, conn_session, Some(session)) => answered,
+                () = session_ended(&ctx.sessions, &watched) => Ok(UserResponse::NoActiveSession),
+            }
+        }
+        // The work runs to its end; only the answer follows the session.
+        Some(session) if kind_of(&request).answer_follows_its_session() => {
+            let watched = session.clone();
+            let answered = answer_request(ctx, request, caller, conn_session, Some(session)).await;
+            if watched.is_still_live(&ctx.sessions) {
+                answered
+            } else {
+                Ok(UserResponse::NoActiveSession)
+            }
+        }
+        session_user => answer_request(ctx, request, caller, conn_session, session_user).await,
+    }
+}
+
+/// Returns once the session the gate passed has ended: read by the gate's own
+/// read ([`SessionUser::is_still_live`]) every [`super::streamed::LIVENESS_TICK`], as a
+/// stream's session is read while no frame passes (`streamed::while_live`).
+///
+/// Work begun on a session ends with it. [`handle_request`] races a verb passed on a
+/// session against this where [`kind_of`] says it ends with its session, and where the
+/// session ends first the verb is dropped at the point it has reached and answered
+/// `NoActiveSession`: the session has ended, and the work may have landed. A verb that
+/// ends this way writes nothing, or writes once and is safe to say again ([`Kind`]).
+async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
+    let mut tick = tokio::time::interval(super::streamed::LIVENESS_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if !session.is_still_live(sessions) {
+            return;
+        }
+    }
+}
+
+/// What a verb does when the session it was passed on ends while it runs, the
+/// answer [`kind_of`] gives for each verb.
+///
+/// A verb ends with its session only where a cut cannot leave it half done: where it
+/// writes nothing, or writes once, in a store call that is one step all the way down
+/// (one statement, or one write with no wait in it), with nothing after it, and said
+/// again writes the same. A dropped wait does not take back what was already sent, and
+/// one call is not one step: a call that writes beside and then renames, writes a
+/// row and then a set, or an object and then an index, is more than one. Every other
+/// verb runs to its end. A read among them that writes on its way (a fetch on open, a
+/// move of settings) answers as its session stands when it returns.
+///
+/// What is not counted here: a verb that opens a person's database for the first time
+/// runs its migrations as it opens it, each in a transaction of its own, and one that was
+/// cut is run at the next opening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The gate hands it no session ([`UserRequest::requires_session`]), so there is
+    /// none for it to end with.
+    NoSession,
+    /// It writes nothing, and ends with its session.
+    WritesNothing,
+    /// It writes once, in one step, and is safe to say again, with why; it ends with
+    /// its session, and its write has landed or it has not.
+    WritesOnce(&'static str),
+    /// It runs to its end though its session ends, with why.
+    RunsToItsEnd(&'static str),
+    /// A read that writes on its way, with why: it runs to its end as
+    /// [`Kind::RunsToItsEnd`] does, and its answer follows its session. On its return the
+    /// session is read again, and where it has ended the answer is `NoActiveSession`.
+    /// Only a read is this kind, never a verb that ends its own session.
+    ReadRunsToItsEnd(&'static str),
+    /// It takes the person's lock: once the lock is given it reads its session again
+    /// (`custody_window::Asking`), and one of them, a person's removal, ends the
+    /// session itself on its way. It runs to its end.
+    TakesTheLock,
+}
+
+impl Kind {
+    /// Whether the verb ends with its session ([`handle_request`] races it).
+    pub(super) fn ends_with_its_session(self) -> bool {
+        matches!(self, Kind::WritesNothing | Kind::WritesOnce(_))
+    }
+
+    /// Whether the verb runs to its end and its answer follows its session
+    /// ([`Kind::ReadRunsToItsEnd`]).
+    pub(super) fn answer_follows_its_session(self) -> bool {
+        matches!(self, Kind::ReadRunsToItsEnd(_))
+    }
+}
+
+/// Every verb, classified: one arm each and no other, so a verb added to the wire
+/// does not build until it is said here which it is.
+macro_rules! kinds {
+    ($($verb:ident => $kind:expr,)*) => {
+        /// What `request` does when its session ends while it runs ([`Kind`]). This is
+        /// the one place a verb is kept from ending with its session.
+        pub(super) fn kind_of(request: &UserRequest) -> Kind {
+            use Kind::*;
+            match request {
+                $(UserRequest::$verb { .. } => $kind,)*
+            }
+        }
+
+        /// Each verb's name with its [`Kind`], as [`kind_of`] answers it.
+        #[cfg(test)]
+        pub(super) const KINDS: &[(&str, Kind)] = {
+            use Kind::*;
+            &[$((stringify!($verb), $kind),)*]
+        };
+    };
+}
+
+kinds! {
+    CreateUser => NoSession,
+    AddRecoveryPhrase => TakesTheLock,
+    LogoutUser => TakesTheLock,
+    LoginWithRecoveryKey => NoSession,
+    RotateIdentity => TakesTheLock,
+    Recover => NoSession,
+    ListUsers => NoSession,
+    Authenticate => NoSession,
+    CallerInfo => NoSession,
+    GetActiveSession => NoSession,
+    LockSession => NoSession,
+    ReadFile => ReadRunsToItsEnd("fetches on open: a content pack this device does not keep is fetched, kept on the shelf, then read"),
+    WriteFile => RunsToItsEnd("a whole write puts its object beside its name, then renames it over it; a streamed one writes its packs, then commits them"),
+    ListFiles => WritesNothing,
+    DeleteFile => RunsToItsEnd("writes the pack's tombstones, then removes the loose object: two writes, which said again finish"),
+    ListConflicts => WritesNothing,
+    ResolveConflict => RunsToItsEnd("reads the kept side, writes it, then commits the manifest"),
+    PurgeFile => RunsToItsEnd("deletes the file, then purges it from each snapshot"),
+    BrowserFrame => WritesNothing,
+    GatewayEnroll => WritesNothing,
+    DeviceAdmit => WritesNothing,
+    DeviceInvite => NoSession,
+    SetQuota => WritesNothing,
+    Tenants => WritesNothing,
+    DropTenant => WritesNothing,
+    StandAt => WritesNothing,
+    InviteDigits => WritesNothing,
+    OperatorMint => RunsToItsEnd("mints a new key each time it is said"),
+    OperatorMints => WritesNothing,
+    OperatorHeld => WritesNothing,
+    OperatorForget => RunsToItsEnd("drops the credential from each place it is kept"),
+    OperatorEnrol => RunsToItsEnd("keeps the credential, then tells its instance and keeps what it answered"),
+    OperatorEnrolLines => RunsToItsEnd("keeps each credential, then tells each instance and keeps what it answered"),
+    AsOperator => RunsToItsEnd("asks the instance to change, then keeps what changed here"),
+    ReadSealed => ReadRunsToItsEnd("on the device's own mount, fetches on open: a pack it does not keep is fetched, kept on the shelf, then read"),
+    RecoveryFetch => WritesNothing,
+    RecoveryStore => WritesNothing,
+    BrowserOutbound => WritesNothing,
+    GatewayOpen => WritesNothing,
+    GatewayBytes => WritesNothing,
+    HoldDoors => WritesNothing,
+    TakeDeliveries => WritesNothing,
+    CarryFrame => WritesNothing,
+    TenantDevice => WritesNothing,
+    TenantDriveMake => WritesNothing,
+    TenantDrives => WritesNothing,
+    TenantDriveName => WritesNothing,
+    TenantDriveRetire => WritesNothing,
+    TenantDriveHold => WritesNothing,
+    TenantDriveLetGo => WritesNothing,
+    DriveCreate => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
+    DriveList => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
+    DriveShow => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
+    DriveMove => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
+    PinSet => RunsToItsEnd("migrates the pins, writes this one, then claims what it keeps"),
+    PinList => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
+    Status => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
+    ListSealed => WritesNothing,
+    WriteSealed => RunsToItsEnd("writes the sealed object beside its name, then renames it over it"),
+    RemoteAdd => RunsToItsEnd("keeps the remote's credentials, makes its directory, then adds the remote"),
+    RemoteRemove => RunsToItsEnd("forgets the remote's credentials, then removes the remote"),
+    RemoteList => WritesNothing,
+    RemoteCacheClear => WritesNothing,
+    RemoteCredentialsSet => WritesOnce("one keychain entry, set in place; said again it sets the same"),
+    StorageReload => RunsToItsEnd("rebuilds the person's mounts and puts them in place of the old"),
+    SyncMount => RunsToItsEnd("may open the drive's remote, then pushes and pulls object by object"),
+    PairNodeEphemeral => RunsToItsEnd("writes a new session row each time it is said"),
+    DeviceAdd => WritesNothing,
+    DeviceJoin => NoSession,
+    PairConfirmCode => NoSession,
+    DeviceName => NoSession,
+    NodeList => WritesNothing,
+    NodeRelay => WritesNothing,
+    Introduce => WritesNothing,
+    VaultCapacity => WritesNothing,
+    NodeRevoke => RunsToItsEnd("withdraws the device's drives, then revokes the device"),
+    PeerAdd => RunsToItsEnd("writes the peer's row, then its key into the set"),
+    GetNodeIdentity => NoSession,
+    SyncConfigure => WritesOnce("one upsert after a read; said again it writes the same row"),
+    SyncRuleList => WritesNothing,
+    SyncRuleRemove => WritesOnce("one delete; said again it deletes nothing more"),
+    SyncDrives => RunsToItsEnd("enters a sync job, then starts it"),
+    SyncAwait => WritesNothing,
+    MountPath => WritesOnce("one upsert; said again it writes the same row"),
+    MountList => WritesNothing,
+    MountEvict => WritesOnce("one delete; said again it deletes nothing more"),
+    SessionList => WritesNothing,
+    SessionEnd => RunsToItsEnd("revokes the session's row, then takes it out of the live set"),
+    RendezvousSet => RunsToItsEnd("writes the relay it names, then reconfigures the network to it"),
+    RelayStand => RunsToItsEnd("writes the relay and keeps the invite's keys, then reconfigures the network"),
+    RendezvousStatus => WritesNothing,
+    ConfigStatus => WritesNothing,
+    ModelAdd => RunsToItsEnd("creates its schema's table, then inserts the model's record under a new id"),
+    ModelWeights => RunsToItsEnd("writes the weights chunk by chunk, then commits the object"),
+    ModelList => WritesNothing,
+    ModelRemove => RunsToItsEnd("removes the model's record, then its weights"),
+    ModelUse => RunsToItsEnd("inserts a record of the model in use under a new id"),
+    InferenceSet => WritesOnce("one setting, insert or replace; said again it writes the same"),
+    LocalDoor => RunsToItsEnd("chooses the door on the running node, then keeps the answer as a setting"),
+    QuicGatewaySet => RunsToItsEnd("writes each setting it names as a key of its own"),
+    QuicGatewayStatus => WritesNothing,
+    WebShellSet => RunsToItsEnd("writes each setting it names as a key of its own, then starts the shell's server"),
+    WebShellStatus => WritesNothing,
+    WebShellPair => WritesNothing,
+    BrowserDeviceList => WritesNothing,
+    BrowserDeviceRevoke => RunsToItsEnd("revokes the browser, then ends its sessions and its channels"),
+    RecordInsert => RunsToItsEnd("writes the record, then the app's quota counters"),
+    RecordQuery => WritesNothing,
+    RecordSearch => WritesNothing,
+    RecordDelete => RunsToItsEnd("removes the record, then the app's quota counters"),
+    RecordOpen => WritesNothing,
+    Import => RunsToItsEnd("declares the calendar's schema, then writes its events"),
+    SchemaList => WritesNothing,
+    SchemaRegister => RunsToItsEnd("registers the schema, then keeps it"),
+    SchemaGet => WritesNothing,
+    SchemaGrantList => WritesNothing,
+    SchemaGrantSet => WritesOnce("one upsert; said again it writes the same row"),
+    SchemaGrantRevoke => WritesOnce("one delete; said again it deletes nothing more"),
+    SchemaQuotaSet => WritesOnce("one upsert; said again it writes the same row"),
+    RegisterHandler => WritesOnce("one upsert after a count; said again it touches only the row's time and keeps the default"),
+    UnregisterHandler => RunsToItsEnd("removes the handler, then names another the default"),
+    GetHandlerFor => WritesNothing,
+    ListHandlers => WritesNothing,
+    SetDefaultHandler => RunsToItsEnd("clears the default, then names the new one"),
+    AppInstall => RunsToItsEnd("writes the app's files, its row, its handlers and its grants"),
+    AppGrants => WritesNothing,
+    AppInstallPreview => WritesNothing,
+    AppUninstall => RunsToItsEnd("stops the app, then removes its row, its files, its handlers and its grants"),
+    AppVerify => WritesNothing,
+    ExtensionInstall => RunsToItsEnd("writes the extension's files, its row and its grant"),
+    ExtensionList => WritesNothing,
+    ExtensionRemove => RunsToItsEnd("removes the extension's grants, its row and its files"),
+    AppList => WritesNothing,
+    AppRegisterBundle => WritesOnce("one insert or replace; said again it writes the same row"),
+    AppGetBundlePath => WritesNothing,
+    AppLaunch => RunsToItsEnd("starts an instance and enters it among the live ones, and the app writes through its host"),
+    AppMessage => RunsToItsEnd("takes the instance out of the live ones and puts it back, and the app writes through its host"),
+    AppGetRole => WritesNothing,
+    AppSetRole => WritesOnce("one insert or replace after a read; said again it writes the same row"),
+    TrustAdd => WritesOnce("one insert or ignore; said again it finds its row there and leaves it"),
+    TrustRemove => WritesOnce("one delete; said again it deletes nothing more"),
+    TrustList => WritesNothing,
+    GrantRevoke => WritesOnce("one insert or ignore; said again it finds its row there and leaves it"),
+    GrantImport => WritesOnce("one insert or replace after its reads; said again it writes the same row"),
+    OrgNew => RunsToItsEnd("keeps the org's key, then its row"),
+    OrgShow => WritesNothing,
+    OrgList => WritesNothing,
+    OrgGrantIssue => RunsToItsEnd("mints a grant with a new id each time it is said"),
+    OrgGrantList => WritesNothing,
+    OrgMemberRemove => RunsToItsEnd("revokes each of the member's grants, then forgets them"),
+    OrgRootCreate => RunsToItsEnd("records the root, then the org's delegation on it"),
+    OrgRootInvite => RunsToItsEnd("records the member, then their grant"),
+    OrgFrostNew => RunsToItsEnd("keeps the key share, the org's signing row, then the org's row"),
+    OrgFrostJoin => RunsToItsEnd("keeps the key share, then the org's row"),
+    OrgFrostSignBegin => RunsToItsEnd("begins a signing with a new id each time it is said"),
+    OrgFrostSignContribute => WritesNothing,
+    OrgFrostSignFinalize => RunsToItsEnd("records the member's grant, then marks the signing done"),
+    QueryEvents => WritesNothing,
+    VerifyEventLog => WritesNothing,
+    SubscribeEvents => WritesNothing,
+    VfsWatch => WritesNothing,
+    DaemonSidecars => WritesNothing,
+    IpcSessions => WritesNothing,
+    VfsReport => WritesOnce("replaces the set of connected peers in memory with no wait in it; said again it writes the same"),
+    SyncStatus => WritesNothing,
+    NetworkStatus => WritesNothing,
+    ReachStatus => WritesNothing,
+    DaemonStatus => WritesNothing,
+    SetLockPolicy => TakesTheLock,
+    GetLockPolicy => WritesNothing,
+    UnlockWithPin => NoSession,
+    GetUnlockMethods => NoSession,
+    GetUnlockState => NoSession,
+    LockCustody => TakesTheLock,
+    BindDeviceHardware => TakesTheLock,
+    ContactAdd => RunsToItsEnd("writes the contact as a member through the drive's layers"),
+    ContactPairStart => WritesNothing,
+    ContactPairJoin => WritesNothing,
+    ContactList => WritesNothing,
+    ConfirmMnemonic => WritesOnce("one file rewritten with no wait in it; said again it writes the same"),
+    GetRecoveryStatus => WritesNothing,
+    GetKeyHealth => WritesNothing,
+    MessageSend => RunsToItsEnd("files the message, then hands it on"),
+    MessageChannelSend => RunsToItsEnd("files the message, then hands it to each member"),
+    MessageChannelCreate => RunsToItsEnd("inserts the channel's key grant as a record under a new id"),
+    MessageChannelGrantKey => RunsToItsEnd("rotates the channel's members, then writes the member's grant"),
+    MessageChannelRemoveMember => RunsToItsEnd("rotates the channel's key and hands it to each member left"),
+    MessageChannelLeave => RunsToItsEnd("files the leave, hands it on, then drops the message and the grants"),
+    MessageChannelHistory => WritesNothing,
+    MessagePollInbox => WritesNothing,
+    MessageDeliveries => WritesNothing,
+    MessageUnreadCount => WritesNothing,
+    MessageMarkRead => RunsToItsEnd("moves the read mark in the person's tree, through the drive's layers"),
+    MessageDecryptDm => WritesNothing,
+    MessageDecryptChannel => WritesNothing,
+    WindowOpened => RunsToItsEnd("writes the window into the registry, then announces it to those watching"),
+    WindowClosed => RunsToItsEnd("takes the window out of the registry, then announces it to those watching"),
+    WindowList => WritesNothing,
+    SyncAvailable => WritesNothing,
+    RecordSyncAvailable => WritesNothing,
 }
 
 /// The gate [`handle_request`] reads: the trust floor and scope, the CEK guard,
@@ -910,7 +1226,12 @@ async fn answer_request(
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
     // What a removal of a person lets go of (`handlers::user::remove_person`).
-    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates, ceremonies };
+    // Where a case holds a request on a session once the gate has passed it, before its verb.
+    #[cfg(test)]
+    if let Some(user) = session_user.as_ref() {
+        gates.at(custody_window::holds::ANSWERING, user.as_str()).await;
+    }
 
     let request_name = request.variant_name();
     match request {
@@ -3679,6 +4000,71 @@ mod vfs_watch_opening_frame_tests {
             matches!(first, UserResponse::VfsWatchReady),
             "a registered watch opens with VfsWatchReady, got {first:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod kinds_tests {
+    use super::{Kind, KINDS};
+    use std::collections::BTreeSet;
+
+    fn named(which: impl Fn(Kind) -> bool) -> BTreeSet<&'static str> {
+        KINDS.iter().filter(|(_, kind)| which(*kind)).map(|(verb, _)| *verb).collect()
+    }
+
+    /// The verbs that do not end with their session are these and no others: a verb
+    /// moved into or out of them is a change to this case.
+    #[test]
+    fn the_verbs_that_run_to_their_end_are_these() {
+        assert_eq!(KINDS.len(), named(|_| true).len(), "each verb is classified once");
+        assert_eq!(
+            named(|kind| matches!(kind, Kind::RunsToItsEnd(_))),
+            BTreeSet::from([
+                "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint",
+                "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
+                "DriveCreate", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
+                "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",
+                "SyncDrives", "SessionEnd", "RendezvousSet", "RelayStand", "ModelAdd",
+                "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
+                "WebShellSet", "BrowserDeviceRevoke", "RecordInsert", "RecordDelete", "Import",
+                "SchemaRegister", "UnregisterHandler", "SetDefaultHandler", "AppInstall",
+                "AppUninstall", "ExtensionInstall", "ExtensionRemove", "AppLaunch",
+                "AppMessage", "OrgNew", "OrgGrantIssue", "OrgMemberRemove", "OrgRootCreate",
+                "OrgRootInvite", "OrgFrostNew", "OrgFrostJoin", "OrgFrostSignBegin",
+                "OrgFrostSignFinalize", "ContactAdd", "MessageSend", "MessageChannelSend",
+                "MessageChannelCreate", "MessageChannelGrantKey", "MessageChannelRemoveMember",
+                "MessageChannelLeave", "MessageMarkRead", "WindowOpened", "WindowClosed"
+            ]),
+        );
+        assert_eq!(
+            named(|kind| matches!(kind, Kind::ReadRunsToItsEnd(_))),
+            BTreeSet::from(["ReadFile", "ReadSealed", "Status", "PinList", "DriveList", "DriveShow"]),
+            "the reads whose answer follows their session; none ends a session itself",
+        );
+        assert_eq!(
+            named(|kind| kind == Kind::TakesTheLock),
+            BTreeSet::from([
+                "LogoutUser", "AddRecoveryPhrase", "RotateIdentity", "SetLockPolicy",
+                "LockCustody", "BindDeviceHardware"
+            ]),
+        );
+        assert_eq!(
+            named(|kind| kind == Kind::NoSession),
+            BTreeSet::from([
+                "CreateUser", "LoginWithRecoveryKey", "Recover", "Authenticate",
+                "UnlockWithPin", "DeviceJoin", "DeviceInvite", "PairConfirmCode", "DeviceName",
+                "CallerInfo", "ListUsers", "GetActiveSession", "GetNodeIdentity",
+                "GetUnlockMethods", "GetUnlockState", "LockSession"
+            ]),
+        );
+        for (verb, kind) in KINDS {
+            let kept = matches!(
+                kind,
+                Kind::RunsToItsEnd(_) | Kind::ReadRunsToItsEnd(_) | Kind::TakesTheLock | Kind::NoSession
+            );
+            assert_eq!(kind.ends_with_its_session(), !kept, "{verb}");
+            assert_eq!(kind.answer_follows_its_session(), matches!(kind, Kind::ReadRunsToItsEnd(_)), "{verb}");
+        }
     }
 }
 
