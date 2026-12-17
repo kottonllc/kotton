@@ -693,6 +693,16 @@ pub(super) async fn handle_request(
                 () = session_ended(&ctx.sessions, &watched) => Ok(UserResponse::NoActiveSession),
             }
         }
+        // The work runs to its end; only the answer follows the session.
+        Some(session) if kind_of(&request).answer_follows_its_session() => {
+            let watched = session.clone();
+            let answered = answer_request(ctx, request, caller, conn_session, Some(session)).await;
+            if watched.is_still_live(&ctx.sessions) {
+                answered
+            } else {
+                Ok(UserResponse::NoActiveSession)
+            }
+        }
         session_user => answer_request(ctx, request, caller, conn_session, session_user).await,
     }
 }
@@ -726,7 +736,8 @@ async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
 /// again writes the same. A dropped wait does not take back what was already sent, and
 /// one call is not one step: a call that writes beside and then renames, writes a
 /// row and then a set, or an object and then an index, is more than one. Every other
-/// verb runs to its end.
+/// verb runs to its end. A read among them that writes on its way (a fetch on open, a
+/// move of settings) answers as its session stands when it returns.
 ///
 /// What is not counted here: a verb that opens a person's database for the first time
 /// runs its migrations as it opens it, each in a transaction of its own, and one that was
@@ -743,6 +754,11 @@ pub(super) enum Kind {
     WritesOnce(&'static str),
     /// It runs to its end though its session ends, with why.
     RunsToItsEnd(&'static str),
+    /// A read that writes on its way, with why: it runs to its end as
+    /// [`Kind::RunsToItsEnd`] does, and its answer follows its session. On its return the
+    /// session is read again, and where it has ended the answer is `NoActiveSession`.
+    /// Only a read is this kind, never a verb that ends its own session.
+    ReadRunsToItsEnd(&'static str),
     /// It takes the person's lock: once the lock is given it reads its session again
     /// (`custody_window::Asking`), and one of them, a person's removal, ends the
     /// session itself on its way. It runs to its end.
@@ -753,6 +769,12 @@ impl Kind {
     /// Whether the verb ends with its session ([`handle_request`] races it).
     pub(super) fn ends_with_its_session(self) -> bool {
         matches!(self, Kind::WritesNothing | Kind::WritesOnce(_))
+    }
+
+    /// Whether the verb runs to its end and its answer follows its session
+    /// ([`Kind::ReadRunsToItsEnd`]).
+    pub(super) fn answer_follows_its_session(self) -> bool {
+        matches!(self, Kind::ReadRunsToItsEnd(_))
     }
 }
 
@@ -790,10 +812,10 @@ kinds! {
     CallerInfo => NoSession,
     GetActiveSession => NoSession,
     LockSession => NoSession,
-    ReadFile => RunsToItsEnd("on a mount kept in a cache, fills the cache: written beside the object, then renamed over it"),
-    WriteFile => RunsToItsEnd("writes the file through the drive's layers, its object and then the pack's index, and on a cached mount the cache after them"),
+    ReadFile => ReadRunsToItsEnd("fetches on open: a content pack this device does not keep is fetched, kept on the shelf, then read"),
+    WriteFile => RunsToItsEnd("a whole write puts its object beside its name, then renames it over it; a streamed one writes its packs, then commits them"),
     ListFiles => WritesNothing,
-    DeleteFile => RunsToItsEnd("removes the loose object, then writes the pack's tombstone, and on a cached mount drops the cache's copy after them"),
+    DeleteFile => RunsToItsEnd("writes the pack's tombstones, then removes the loose object: two writes, which said again finish"),
     ListConflicts => WritesNothing,
     ResolveConflict => RunsToItsEnd("reads the kept side, writes it, then commits the manifest"),
     PurgeFile => RunsToItsEnd("deletes the file, then purges it from each snapshot"),
@@ -813,7 +835,7 @@ kinds! {
     OperatorEnrol => RunsToItsEnd("keeps the credential, then tells its instance and keeps what it answered"),
     OperatorEnrolLines => RunsToItsEnd("keeps each credential, then tells each instance and keeps what it answered"),
     AsOperator => RunsToItsEnd("asks the instance to change, then keeps what changed here"),
-    ReadSealed => WritesNothing,
+    ReadSealed => ReadRunsToItsEnd("on the device's own mount, fetches on open: a pack it does not keep is fetched, kept on the shelf, then read"),
     RecoveryFetch => WritesNothing,
     RecoveryStore => WritesNothing,
     BrowserOutbound => WritesNothing,
@@ -830,12 +852,12 @@ kinds! {
     TenantDriveHold => WritesNothing,
     TenantDriveLetGo => WritesNothing,
     DriveCreate => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
-    DriveList => RunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
-    DriveShow => RunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
+    DriveList => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
+    DriveShow => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
     DriveMove => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
     PinSet => RunsToItsEnd("migrates the pins, writes this one, then claims what it keeps"),
-    PinList => RunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
-    Status => RunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
+    PinList => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
+    Status => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
     ListSealed => WritesNothing,
     WriteSealed => RunsToItsEnd("writes the sealed object beside its name, then renames it over it"),
     RemoteAdd => RunsToItsEnd("keeps the remote's credentials, makes its directory, then adds the remote"),
@@ -3998,10 +4020,9 @@ mod kinds_tests {
         assert_eq!(
             named(|kind| matches!(kind, Kind::RunsToItsEnd(_))),
             BTreeSet::from([
-                "ReadFile", "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile",
-                "OperatorMint", "OperatorForget", "OperatorEnrol", "OperatorEnrolLines",
-                "AsOperator", "DriveCreate", "DriveList", "DriveShow", "DriveMove", "PinSet",
-                "PinList", "Status", "WriteSealed", "RemoteAdd", "RemoteRemove",
+                "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint",
+                "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
+                "DriveCreate", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
                 "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",
                 "SyncDrives", "SessionEnd", "RendezvousSet", "RelayStand", "ModelAdd",
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
@@ -4014,6 +4035,11 @@ mod kinds_tests {
                 "MessageChannelCreate", "MessageChannelGrantKey", "MessageChannelRemoveMember",
                 "MessageChannelLeave", "MessageMarkRead", "WindowOpened", "WindowClosed"
             ]),
+        );
+        assert_eq!(
+            named(|kind| matches!(kind, Kind::ReadRunsToItsEnd(_))),
+            BTreeSet::from(["ReadFile", "ReadSealed", "Status", "PinList", "DriveList", "DriveShow"]),
+            "the reads whose answer follows their session; none ends a session itself",
         );
         assert_eq!(
             named(|kind| kind == Kind::TakesTheLock),
@@ -4032,8 +4058,12 @@ mod kinds_tests {
             ]),
         );
         for (verb, kind) in KINDS {
-            let kept = matches!(kind, Kind::RunsToItsEnd(_) | Kind::TakesTheLock | Kind::NoSession);
+            let kept = matches!(
+                kind,
+                Kind::RunsToItsEnd(_) | Kind::ReadRunsToItsEnd(_) | Kind::TakesTheLock | Kind::NoSession
+            );
             assert_eq!(kind.ends_with_its_session(), !kept, "{verb}");
+            assert_eq!(kind.answer_follows_its_session(), matches!(kind, Kind::ReadRunsToItsEnd(_)), "{verb}");
         }
     }
 }

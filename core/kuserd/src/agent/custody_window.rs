@@ -2662,6 +2662,80 @@ mod tests {
             assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the join is entered after her recovery");
         }
 
+        /// Where a case's store fetches a pack it does not keep: the packs it was handed,
+        /// and how many times it was asked.
+        struct Drive {
+            packs: std::sync::Mutex<std::collections::HashMap<String, kotton_store::fetch::Bytes>>,
+            asked: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl kotton_store::fetch::PackSource for Drive {
+            async fn fetch(&self, _user_id: &str, key: &str) -> anyhow::Result<Option<kotton_store::fetch::Bytes>> {
+                self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.packs.lock().unwrap().get(key).cloned())
+            }
+        }
+
+        /// **A read that runs to its end does, and its answer follows its session.** Alice
+        /// writes a file on her session, it is packed, and its content packs are taken off
+        /// the device to a drive it fetches from: the file is not kept here. Her read of it
+        /// is held after the gate; every session of hers is removed and the read let go.
+        /// The read runs to its end: the pack is fetched on open and kept on the shelf. Its
+        /// answer is `NoActiveSession`, as her session stands when it returns.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_read_that_runs_to_its_end_answers_as_its_session_stands() {
+            let temp = tempfile::tempdir().unwrap();
+            let (daemon, _phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let ctx = daemon.agent_context();
+            let earlier = conn();
+            unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
+            let data = b"fetched on open, past its session".to_vec();
+            let written = send(
+                &ctx,
+                &earlier,
+                UserRequest::WriteFile {
+                    user_id: "alice".into(),
+                    path: "/fetched.txt".into(),
+                    content_hash: blake3::hash(&data).to_hex().to_string(),
+                    total_size: data.len() as u64,
+                    offset: 0,
+                    data: data.clone(),
+                },
+            )
+            .await;
+            assert!(matches!(written, UserResponse::Ok), "the file is written: {written:?}");
+
+            let store = ctx.users.get("alice").expect("alice is resident");
+            let local = store.get_remote("local").expect("her local mount");
+            kotton_store::runtime::pack_mount(&*local, "local").await.unwrap().expect("the file is packed");
+            let drive = Arc::new(Drive { packs: Default::default(), asked: Default::default() });
+            let prefix = std::path::Path::new(kotton_store::packed::PACK_PREFIX);
+            for held in local.list_sealed(prefix).await.unwrap() {
+                if kotton_store::packed::is_content_pack(&held.key) {
+                    let key = std::path::Path::new(&held.key);
+                    let pack = local.get_sealed(key).await.unwrap();
+                    drive.packs.lock().unwrap().insert(held.key.clone(), pack);
+                    local.delete_sealed(key).await.unwrap();
+                }
+            }
+            store.lend_pack_source(Arc::clone(&drive) as Arc<dyn kotton_store::fetch::PackSource>);
+            assert!(!store.kept_here("/fetched.txt").await.unwrap(), "the premise: the file is not kept here");
+            let read = UserRequest::ReadFile { user_id: "alice".into(), path: "/fetched.txt".into(), offset: 0, length: 4096 };
+            assert!(dispatch::kind_of(&read).answer_follows_its_session(), "the premise: a read whose answer follows its session");
+
+            let answering = ctx.gates.holds.hold(holds::ANSWERING, "alice");
+            let mut reading = spawn_send(&ctx, &earlier, read);
+            reached(&answering, &mut reading).await;
+            kotton_session::service::tokens::remove_user(&ctx.sessions, "alice");
+            answering.release();
+            let answered = tokio::time::timeout(ENDS_WITHIN, reading).await.expect("the read did not return").unwrap();
+
+            assert!(matches!(answered, UserResponse::NoActiveSession), "the read was answered on an ended session: {answered:?}");
+            assert_eq!(drive.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the read did not run to its end: nothing was fetched");
+            assert!(store.kept_here("/fetched.txt").await.unwrap(), "the read did not run to its end: what it fetched is not kept");
+        }
+
         /// **When a recovery returns, the sealed copy, the key log and custody name
         /// one identity key, whichever of a close or an unlock ran while it dialled.**
         /// Alice's recovery is held at its first admission. In the first run a lock
