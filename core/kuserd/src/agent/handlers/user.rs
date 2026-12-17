@@ -362,7 +362,9 @@ pub(crate) async fn add_recovery_phrase(
 /// Hand the copy just sealed to every node a drive of the person's is reached
 /// through (`kotton_peer::daemon::drives`) — a vault, which holds nothing it can
 /// open — so a vault enrolled before the phrase existed can serve a recovery. Best effort, node by node: one that is asleep
-/// is logged and skipped, and the caller is told which ones have it.
+/// is logged and skipped, and the caller is told which ones have it. The copy goes
+/// with the person's log or to no node ([`chain_with_the_copy`]); the phrase is
+/// handed back to the person either way.
 async fn deliver_recovery_copy(
     runtime: &DeviceRuntime,
     db: &std::sync::Arc<sqlx::SqlitePool>,
@@ -373,6 +375,17 @@ async fn deliver_recovery_copy(
     else {
         return Vec::new();
     };
+    // The events that authorize the copy travel with it, and the copy goes with
+    // them or not at all: read before any node is listed or dialled. Loaded
+    // once: it is the same chain for every node, and it is the chain as of the
+    // `add_recovery` event this function was called immediately after.
+    let chain = match chain_with_the_copy(runtime.base_dir(), user_id) {
+        Ok(chain) => chain,
+        Err(why) => {
+            tracing::warn!("{why}");
+            return Vec::new();
+        }
+    };
     let nodes = match kotton_peer::daemon::drives::nodes(db, user_id).await {
         Ok(n) => n,
         Err(e) => {
@@ -380,11 +393,6 @@ async fn deliver_recovery_copy(
             return Vec::new();
         }
     };
-    // The events that authorize the copy travel with it. Loaded once: it is the
-    // same chain for every node, and it is the chain as of the `add_recovery`
-    // event this function was called immediately after.
-    let chain =
-        kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id).unwrap_or_default();
     let mut delivered = Vec::new();
     for node in nodes {
         let label = node.id.clone();
@@ -412,6 +420,24 @@ async fn deliver_recovery_copy(
         }
     }
     delivered
+}
+
+/// The person's log, as it goes with the recovery copy to each blind node, or
+/// why the copy goes to none. A log that cannot be read is never sent as an
+/// empty one, and neither is none: the phrase was just committed to the log, so
+/// a log that holds nothing here is not the person's, and a node handed the
+/// copy without the events that authorize it holds a copy it cannot vouch for.
+fn chain_with_the_copy(base: &std::path::Path, user_id: &str) -> Result<Vec<kotton_wire::kel::KelEvent>, String> {
+    match kotton_identity::kel_store::load_chain(base, user_id) {
+        Ok(chain) if !chain.is_empty() => Ok(chain),
+        Ok(_) => Err(
+            "the recovery copy was sent to no node: this device holds no log for this person, and the copy goes with it"
+                .to_string(),
+        ),
+        Err(e) => Err(format!(
+            "the recovery copy was sent to no node: this device cannot read this person's log, and the copy goes with it: {e:#}"
+        )),
+    }
 }
 
 /// Whether the blind node took the recovery copy, read from its answer to
@@ -800,6 +826,35 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
         assert_eq!(said, "the node answered: `no \\u{60}room\\u{60}\\nhere`");
         let said = recovery_copy_taken(UserResponse::VaultFull { held: 17, quota: 9 }).unwrap_err();
         assert_eq!(said, "the node answered `VaultFull`");
+    }
+
+    /// **A recovery copy is not sent without the log that goes with it.** With
+    /// alice's log the chain to send is her log; with none, and with a log that
+    /// cannot be read, there is no chain to send, each said in one sentence,
+    /// and the copy is sent to no node.
+    #[test]
+    fn a_recovery_copy_is_not_sent_without_the_log_that_goes_with_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        assert_eq!(
+            chain_with_the_copy(base, "alice"),
+            Err("the recovery copy was sent to no node: this device holds no log for this person, and the copy goes with it"
+                .to_string())
+        );
+
+        let identity = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&[4u8; 32]));
+        let inception = kotton_crypto::kel_verify::build_fresh_inception(&identity);
+        kotton_identity::kel_store::extend(base, "alice", std::slice::from_ref(&inception)).unwrap();
+        assert_eq!(chain_with_the_copy(base, "alice"), Ok(vec![inception]));
+
+        std::fs::write(base.join("users").join("alice").join("identity").join("kel.json"), b"not a log").unwrap();
+        let unread = chain_with_the_copy(base, "alice").expect_err("a log that does not read was sent");
+        assert!(
+            unread.starts_with(
+                "the recovery copy was sent to no node: this device cannot read this person's log, and the copy goes with it: parse"
+            ),
+            "{unread}"
+        );
     }
 }
 
