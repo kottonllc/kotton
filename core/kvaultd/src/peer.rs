@@ -318,7 +318,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
             }
             resp
         }
-        TenantVerb::RecoveryFetch { user_id } => Ok(recovery_material(ctx, &user_id)),
+        TenantVerb::RecoveryFetch { user_id } => Ok(recovery_material(ctx.runtime.base_dir(), &user_id)),
         TenantVerb::RecoveryStore { user_id, bundle, kel } => {
             // The events that authorize the copy, before the copy. A vault that
             // cannot extend its chain is a vault that will refuse to serve what
@@ -431,14 +431,28 @@ async fn held_by(
     }
 }
 
-/// The identity `user_id`'s public chain and phrase-sealed copy, verbatim; the
-/// vault opens neither.
-fn recovery_material(ctx: &PeerContext, user_id: &str) -> UserResponse {
-    let base = ctx.runtime.base_dir();
-    let kel = kotton_identity::kel_store::load_chain(base, user_id).unwrap_or_default();
+/// The identity `user_id`'s public chain and phrase-sealed copy, verbatim, as
+/// this vault keeps them under `base`; the vault opens neither.
+///
+/// A log this vault cannot read is never answered as an empty one: the answer
+/// is [`UNREAD_LOG`] and no material, and why it did not read is said in this
+/// vault's own log, not to the peer. A vault that holds no log for the person
+/// answers an empty chain, which the device fetching reads as a node holding
+/// no key history for them.
+fn recovery_material(base: &std::path::Path, user_id: &str) -> UserResponse {
+    let kel = match kotton_identity::kel_store::load_chain(base, user_id) {
+        Ok(kel) => kel,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "recovery fetch: the person's log does not read; no material answered");
+            return UserResponse::Error { message: UNREAD_LOG.to_string() };
+        }
+    };
     let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(base, user_id).unwrap_or_default();
     UserResponse::RecoveryMaterial { kel, bundle }
 }
+
+/// What a recovery fetch reads when this vault cannot read the person's log.
+const UNREAD_LOG: &str = "this vault cannot read its copy of the person's log, so it answers no recovery material";
 
 /// A request from a peer admitted on a recovery claim, which names no key: its
 /// standing is the connection's (`peer_standing`), what it reaches is
@@ -469,7 +483,9 @@ async fn handle_claim(ctx: &PeerContext, from: &Peer, request: VaultPeerRequest)
     };
     let own = pool.as_deref().and_then(|p| ctx.runtime.user_aid(p));
     match (reaches(&standing, &request), own.as_deref() == Some(aid.as_str()), &request) {
-        (true, true, VaultVerb::Tenant(TenantVerb::RecoveryFetch { user_id })) => recovery_material(ctx, user_id),
+        (true, true, VaultVerb::Tenant(TenantVerb::RecoveryFetch { user_id })) => {
+            recovery_material(ctx.runtime.base_dir(), user_id)
+        }
         _ => refused(),
     }
 }
@@ -995,5 +1011,46 @@ mod one_writer_of_a_tenants_key_log {
         assert!(adopted.is_err(), "a vault's adoption began bob's log: {adopted:?}");
         assert!(kel_store::load_chain(&base, "bob").unwrap().is_empty(), "a log was written for bob");
         assert!(!base.join("users").join("bob").exists(), "the adoption made something for bob");
+    }
+}
+
+#[cfg(test)]
+mod a_recovery_fetch_answers_the_log_it_reads {
+    use super::{recovery_material, UNREAD_LOG};
+    use kotton_identity::kel_store;
+    use kotton_wire::ipc::UserResponse;
+
+    /// **A log the vault cannot read is never answered as an empty one.** The
+    /// vault holding alice's log answers it; holding none, it answers an empty
+    /// chain, which the fetching device reads as no key history here; and with
+    /// a log that does not read, it answers in one sentence and hands no
+    /// material.
+    #[test]
+    fn a_log_the_vault_cannot_read_is_never_answered_as_an_empty_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let answer = recovery_material(base, "alice");
+        assert!(
+            matches!(&answer, UserResponse::RecoveryMaterial { kel, bundle: None } if kel.is_empty()),
+            "a vault holding no log answered {answer:?}"
+        );
+
+        let identity = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&[4u8; 32]));
+        let inception = kotton_crypto::kel_verify::build_fresh_inception(&identity);
+        kel_store::extend(base, "alice", std::slice::from_ref(&inception)).unwrap();
+        match recovery_material(base, "alice") {
+            UserResponse::RecoveryMaterial { kel, .. } => assert_eq!(kel, vec![inception]),
+            other => panic!("the log held was not answered: {other:?}"),
+        }
+
+        std::fs::write(base.join("users").join("alice").join("identity").join("kel.json"), b"not a log").unwrap();
+        match recovery_material(base, "alice") {
+            UserResponse::Error { message } => assert_eq!(message, UNREAD_LOG),
+            other => panic!("a log that does not read was answered: {other:?}"),
+        }
+        assert_eq!(
+            UNREAD_LOG,
+            "this vault cannot read its copy of the person's log, so it answers no recovery material"
+        );
     }
 }
