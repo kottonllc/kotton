@@ -13,6 +13,10 @@
 //! and the one after waits, at [`Stop::held`], until [`Stop::release`] lets it
 //! through, so a test can act while a call is partway. A read here is a
 //! `get`.
+//!
+//! Two more holds have signals of their own, so they can wait beside the one
+//! above: the store's next listing ([`Stop::hold_list`]), and its next put
+//! ([`Stop::hold_put`]).
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -25,7 +29,29 @@ use crate::MemoryObjectStorage;
 
 /// How many more writes go through before the stop; `None` is not armed.
 #[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>);
+pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>, Arc<Gate>, Arc<Gate>);
+
+/// One hold with signals of its own: armed, reached, released.
+#[derive(Default)]
+struct Gate {
+    armed: Mutex<bool>,
+    reached: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+impl Gate {
+    fn arm(&self) {
+        *self.armed.lock().unwrap() = true;
+    }
+
+    async fn here(&self) {
+        let hold = std::mem::take(&mut *self.armed.lock().unwrap());
+        if hold {
+            self.reached.notify_one();
+            self.released.notified().await;
+        }
+    }
+}
 
 /// How many more store writes, or reads, go through before the one that
 /// waits, and the two signals of the wait: reached, and released.
@@ -64,6 +90,39 @@ impl Stop {
     pub fn unhold(&self) {
         *self.1.armed.lock().unwrap() = None;
         *self.1.reads.lock().unwrap() = None;
+        *self.2.armed.lock().unwrap() = false;
+        *self.3.armed.lock().unwrap() = false;
+    }
+
+    /// Hold the store's next listing until [`Self::release_list`].
+    pub fn hold_list(&self) {
+        self.2.arm();
+    }
+
+    /// Wait until a listing is held.
+    pub async fn held_list(&self) {
+        self.2.reached.notified().await;
+    }
+
+    /// Let the held listing through.
+    pub fn release_list(&self) {
+        self.2.released.notify_one();
+    }
+
+    /// Hold the store's next put, after any hold on writes, until
+    /// [`Self::release_put`].
+    pub fn hold_put(&self) {
+        self.3.arm();
+    }
+
+    /// Wait until a put is held.
+    pub async fn held_put(&self) {
+        self.3.reached.notified().await;
+    }
+
+    /// Let the held put through.
+    pub fn release_put(&self) {
+        self.3.released.notify_one();
     }
 
     /// Wait until a store write or read is held.
@@ -151,6 +210,7 @@ impl ObjectStorage for StoppingStore {
     }
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         self.stop.hold_here().await;
+        self.stop.3.here().await;
         self.stop.store_write()?;
         self.objects.put(key, data).await
     }
@@ -160,6 +220,7 @@ impl ObjectStorage for StoppingStore {
         self.objects.delete(key).await
     }
     async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.stop.2.here().await;
         self.objects.list(prefix).await
     }
     async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
