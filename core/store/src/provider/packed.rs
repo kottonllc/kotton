@@ -453,6 +453,10 @@ struct Tombstones {
 }
 
 /// What the packing passes in flight hold, shared by the store and its passes.
+///
+/// A path in either set says that some pass holds it, not which: the rules
+/// built on it rest on one pass at a time on a store, which the mount's lock
+/// gives every caller of a pass.
 #[derive(Default)]
 struct InFlight {
     /// The loose paths a pass may name in the manifest it commits.
@@ -4731,6 +4735,11 @@ mod tests {
         ("put/recreated.md", b"put while the pass packed the file written after its delete"),
     ];
 
+    /// A loose file the pass is packing that a put and then a delete land on,
+    /// and one that a delete and then a put land on.
+    const PUT_THEN_DELETED: &str = "gone/put-then-deleted.md";
+    const DELETED_THEN_PUT: (&str, &[u8]) = ("put/deleted-then-put.md", b"put after its delete, while the pass packed it");
+
     /// A store ready for a pass that puts will land in, and what a reader is
     /// owed once they have.
     async fn before_puts_in_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
@@ -4745,9 +4754,13 @@ mod tests {
         s.delete(Path::new("put/recreated.md")).await.unwrap();
         put("put/recreated.md", b"written after its delete").await;
         put("put/loose.md", b"loose, before the put").await;
+        put(PUT_THEN_DELETED, b"loose, before the put and the delete").await;
+        put(DELETED_THEN_PUT.0, b"loose, before the delete and the put").await;
         put("kept/loose.md", b"loose, kept").await;
         let mut owed: Vec<(&'static str, Option<&'static [u8]>)> =
             PUT_DURING_A_PASS.iter().map(|(k, v)| (*k, Some(*v))).collect();
+        owed.push((PUT_THEN_DELETED, None));
+        owed.push((DELETED_THEN_PUT.0, Some(DELETED_THEN_PUT.1)));
         owed.push(("kept/packed.md", Some(b"packed, kept")));
         owed.push(("kept/loose.md", Some(b"loose, kept")));
         owed
@@ -4758,15 +4771,25 @@ mod tests {
             for (key, bytes) in PUT_DURING_A_PASS {
                 s.put(Path::new(key), bytes).await.unwrap();
             }
+            s.put(Path::new(PUT_THEN_DELETED), b"put, then deleted").await.unwrap();
+            s.delete(Path::new(PUT_THEN_DELETED)).await.unwrap();
+            s.delete(Path::new(DELETED_THEN_PUT.0)).await.unwrap();
+            s.put(Path::new(DELETED_THEN_PUT.0), DELETED_THEN_PUT.1).await.unwrap();
         };
         // Held while it lists or removes a loose original, the pass holds the
-        // loose lock alone, and the puts wait for it.
-        a_pass_with_writes_at_the_hold(stop, s.pack_loose(), puts, || s.loose_lock.try_read().is_ok()).await
+        // loose lock alone, and the puts wait for it; held inside its read or
+        // save of the tombstone set, it holds that lock, and the deletes wait.
+        a_pass_with_writes_at_the_hold(stop, s.pack_loose(), puts, || {
+            s.loose_lock.try_read().is_ok() && s.tombstone_lock.try_lock().is_ok()
+        })
+        .await
     }
 
     /// A put that lands while a packing pass runs, at any one of the pass's
     /// writes or reads, on a path the pass is packing, is what the store reads
-    /// after the pass and after the next one ([`PUT_DURING_A_PASS`]).
+    /// after the pass and after the next one ([`PUT_DURING_A_PASS`]). A put and
+    /// then a delete on such a path leave it deleted, and a delete and then a
+    /// put leave the put.
     #[tokio::test]
     async fn a_put_during_a_pack_pass_is_what_the_store_reads_after_it() {
         for reads in [false, true] {
@@ -4790,6 +4813,69 @@ mod tests {
             }
             assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
         }
+    }
+
+    /// A put that begins while a packing pass lists what it packs lands after
+    /// the listing, so the pass leaves it: held at its write until the pass
+    /// has read the file the put replaces, it is still what the store reads
+    /// after the pass and after the next one.
+    #[tokio::test]
+    async fn a_put_begun_while_a_pack_pass_lists_is_what_the_store_reads_after_it() {
+        let (s, stop) = stopping_store();
+        before_puts_in_a_pass(&s).await;
+        let (key, bytes) = PUT_DURING_A_PASS[0];
+
+        // The pass, held inside its listing.
+        stop.hold_list();
+        let pass = s.pack_loose();
+        tokio::pin!(pass);
+        tokio::select! {
+            biased;
+            done = &mut pass => panic!("the pass finished without listing: {done:?}"),
+            () = stop.held_list() => {}
+        }
+
+        // The put begins, and is held at its write if it gets that far.
+        stop.hold_put();
+        let put = s.put(Path::new(key), bytes);
+        tokio::pin!(put);
+        let put_held = tokio::select! {
+            biased;
+            done = &mut put => panic!("the put went through its hold: {done:?}"),
+            () = stop.held_put() => true,
+            () = async {
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+            } => false,
+        };
+
+        // The pass lists, reads the file, and is held at its first write.
+        stop.hold_after(0);
+        stop.release_list();
+        tokio::select! {
+            biased;
+            done = &mut pass => panic!("the pass finished without writing: {done:?}"),
+            () = stop.held() => {}
+        }
+
+        // The put writes, then the pass finishes.
+        if !put_held {
+            tokio::select! {
+                biased;
+                done = &mut put => panic!("the put went through its hold: {done:?}"),
+                () = stop.held_put() => {}
+            }
+        }
+        stop.release_put();
+        put.await.unwrap();
+        stop.release();
+        pass.await.unwrap();
+
+        let owed: Vec<(&str, Option<&[u8]>)> = vec![(key, Some(bytes)), ("kept/loose.md", Some(b"loose, kept"))];
+        reads_as(&s, &owed, "after a put begun while the pass listed").await;
+        s.pack_loose().await.unwrap();
+        reads_as(&s, &owed, "after the next pass").await;
     }
 
     // ── compaction ──────────────────────────────────────────────────────────
