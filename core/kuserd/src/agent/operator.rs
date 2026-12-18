@@ -1787,7 +1787,11 @@ pub(crate) fn completes(
         return waiting(name).map(|text| Completes::Key { name: name.to_string(), text }).ok_or_else(|| {
             format!(
                 "this desktop has no key waiting for a {word} called {name_quoted} — the keys waiting for a {word} are: {}",
-                if names.is_empty() { "none".to_string() } else { names.join(", ") }, name_quoted = kotton_wire::note::quoted(name)
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.iter().map(|n| kotton_wire::note::quoted(n)).collect::<Vec<_>>().join(", ")
+                }, name_quoted = kotton_wire::note::quoted(name)
             )
         });
     }
@@ -4265,7 +4269,7 @@ mod tests {
         assert_eq!(completes(&[], &several, Some("home"), &line), Ok(key("home", &several[2])));
         assert_eq!(completes(&[], &several, Some("attic"), &line), Ok(key("attic", &several[1])));
         let nope = completes(&[], &several, Some("nope"), &line).unwrap_err();
-        assert!(nope.contains("no key waiting for a vault called `nope`") && nope.contains("attic, home"), "{nope}");
+        assert!(nope.contains("no key waiting for a vault called `nope`") && nope.contains(&format!("{}, {}", kotton_wire::note::quoted("attic"), kotton_wire::note::quoted("home"))), "{nope}");
         assert_eq!(completes(&[], &several, None, &relay_line), Ok(key("gate", &several[0])), "a relay's line is not asked about vaults");
 
         let operated = OperatorCredential { operates: Operates::Vault { vault: [9u8; 32], addr: None }, ..a_vault("old") };
@@ -4324,7 +4328,7 @@ mod tests {
         }
         let answer = enrol_lines(&runtime, &users, &stores, "lee", &[given(&vault, Some("nope"))]).await;
         let UserResponse::OperatorEnrolledLines { lines } = answer else { panic!("{answer:?}") };
-        assert!(matches!(&lines[0].came_to, LineCame::Refused { why } if why.contains("home, attic")) && !lines[0].dialled, "{lines:?}");
+        assert!(matches!(&lines[0].came_to, LineCame::Refused { why } if why.contains("`home`, `attic`")) && !lines[0].dialled, "{lines:?}");
         let UserResponse::OperatorMints { mints } = mints(&users, "lee") else { panic!() };
         assert_eq!(mints.len(), 2, "a key was spent: {mints:?}");
     }
