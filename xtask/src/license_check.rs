@@ -240,6 +240,13 @@ pub const VAULT: Shipped = Shipped {
 
 pub const ARCHIVES: [Shipped; 3] = [SYSTEM, RELAY, VAULT];
 
+/// The command that prints an archive's notices, as `NOTICES` and the usage line both say it:
+/// the archives' names, from [`ARCHIVES`].
+pub fn command() -> String {
+    let names: Vec<&str> = ARCHIVES.iter().map(|a| a.name).collect();
+    format!("cargo xtask third-party-notices {}", names.join("|"))
+}
+
 /// The file every archive carries at its top.
 pub const FILE: &str = "THIRD-PARTY-NOTICES";
 
@@ -1007,6 +1014,64 @@ pub fn spdx_header(text: &str) -> Option<&str> {
     line.split_once("SPDX-License-Identifier:").map(|(_, id)| id.trim().trim_end_matches("*/").trim())
 }
 
+/// What `NOTICES` says about the archives and the command that prints their notices, held to
+/// [`ARCHIVES`]: its command line is [`command`] and no other `third-party-notices` line is
+/// there; the archives the sentence beginning "Every release archive —" names (`the system's`,
+/// ...) are exactly [`ARCHIVES`]' names; and the `cargo xtask` commands that sentence quotes
+/// are exactly the archives' release verbs, `a|b` spelling several. Prose elsewhere in the
+/// file is not read.
+pub fn notices_page_findings(text: &str) -> Vec<String> {
+    let mut f = Vec::new();
+    let command = command();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with("cargo xtask third-party-notices")).collect();
+    if !lines.contains(&command.as_str()) {
+        f.push(format!("NOTICES: no line reads `{command}`"));
+    }
+    for l in lines.iter().filter(|l| **l != command) {
+        f.push(format!("NOTICES: the line `{l}` is not the command, `{command}`"));
+    }
+
+    let paragraphs: Vec<&str> = text.split("\n\n").filter(|p| p.starts_with("Every release archive \u{2014} ")).collect();
+    let [para] = paragraphs[..] else {
+        f.push(format!(
+            "NOTICES: {} paragraphs begin `Every release archive \u{2014} `, and the one that names the archives is one",
+            paragraphs.len()
+        ));
+        return f;
+    };
+    let words: Vec<&str> = para.split_whitespace().collect();
+    let named: BTreeSet<String> = words
+        .windows(2)
+        .filter(|w| w[0] == "the")
+        .filter_map(|w| w[1].strip_suffix("'s").or_else(|| w[1].strip_suffix("\u{2019}s")))
+        .map(str::to_string)
+        .collect();
+    let owned: BTreeSet<String> = ARCHIVES.iter().map(|a| a.name.to_string()).collect();
+    for n in named.difference(&owned) {
+        f.push(format!("NOTICES: names an archive `{n}`, and the archives are {}", ARCHIVES.map(|a| a.name).join(", ")));
+    }
+    for n in owned.difference(&named) {
+        f.push(format!("NOTICES: does not name the {n} archive"));
+    }
+    let mut said: BTreeSet<String> = BTreeSet::new();
+    for quoted in para.split('`').skip(1).step_by(2) {
+        match quoted.rsplit_once(' ') {
+            Some((head, alts)) if alts.contains('|') => said.extend(alts.split('|').map(|a| format!("{head} {a}"))),
+            _ => {
+                said.insert(quoted.to_string());
+            }
+        }
+    }
+    let verbs: BTreeSet<String> = ARCHIVES.iter().map(|a| a.verb.to_string()).collect();
+    for v in said.difference(&verbs) {
+        f.push(format!("NOTICES: quotes `{v}`, and no archive is released by it"));
+    }
+    for v in verbs.difference(&said) {
+        f.push(format!("NOTICES: does not quote `{v}`, an archive's release verb"));
+    }
+    f
+}
+
 pub fn run(repo: &Path) {
     let mut failures: Vec<String> = Vec::new();
 
@@ -1039,6 +1104,12 @@ pub fn run(repo: &Path) {
             Ok(n) => made.push(format!("{} {n}", a.name)),
             Err(e) => failures.push(e),
         }
+    }
+
+    // 2b. NOTICES names the archives and the command that prints their notices.
+    match std::fs::read_to_string(repo.join("NOTICES")) {
+        Ok(text) => failures.extend(notices_page_findings(&text)),
+        Err(e) => failures.push(format!("NOTICES: {e}")),
     }
 
     // 3. Every crate's license field: present, and one LICENSE carries.
@@ -1117,7 +1188,7 @@ pub fn run(repo: &Path) {
 /// `THIRD-PARTY-NOTICES` would be, without building it.
 pub fn print(repo: &Path, args: &[String]) {
     let Some(a) = args.first().and_then(|n| ARCHIVES.iter().find(|a| a.name == n.as_str())) else {
-        eprintln!("usage: cargo xtask third-party-notices system|relay|vault");
+        eprintln!("usage: {}", command());
         std::process::exit(2);
     };
     let rev = crate::release::revision(repo);
@@ -1454,5 +1525,70 @@ mod tests {
         assert!(check_notices(&miscounted).unwrap_err().contains("says 2 fonts and lists 1"));
         let unlicensed = format!("{head}{}{two}", fonts.replace("OFL-1.1", "GPL-3.0-only"));
         assert!(check_notices(&unlicensed).unwrap_err().contains("FONT_LICENSES"));
+    }
+
+    fn notices_page() -> String {
+        std::fs::read_to_string(repo().join("NOTICES")).unwrap()
+    }
+
+    /// The `NOTICES` this tree ships is held to [`ARCHIVES`] and the command's usage.
+    #[test]
+    fn the_notices_page_in_this_tree_is_held_to_the_archives_and_the_command() {
+        assert_eq!(notices_page_findings(&notices_page()), Vec::<String>::new());
+    }
+
+    /// A `NOTICES` whose command line is not the subcommand's usage is refused, whether the
+    /// archive list in it is stale, the line is gone, or a second one says something else.
+    #[test]
+    fn a_notices_command_line_that_is_not_the_usage_is_refused() {
+        let good = notices_page();
+        let stale = good.replace(&command(), "cargo xtask third-party-notices desktop|relay|vault");
+        assert!(stale != good);
+        let found = notices_page_findings(&stale);
+        assert!(found.iter().any(|f| f.contains("no line reads") && f.contains(&command())), "{found:?}");
+        assert!(found.iter().any(|f| f.contains("desktop|relay|vault")), "{found:?}");
+
+        let gone = good.replace(&command(), "");
+        assert!(notices_page_findings(&gone).iter().any(|f| f.contains("no line reads")));
+
+        let second = format!("{good}\n    cargo xtask third-party-notices relay\n");
+        let found = notices_page_findings(&second);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("is not the command"));
+    }
+
+    /// The usage line `print` gives is the line `NOTICES` is held to: both come from `ARCHIVES`.
+    #[test]
+    fn the_command_is_spelled_from_the_archives() {
+        assert_eq!(command(), "cargo xtask third-party-notices system|relay|vault");
+    }
+
+    /// A `NOTICES` that names an archive `ARCHIVES` does not hold, or leaves one out, or quotes
+    /// a release verb no archive has, is refused.
+    #[test]
+    fn a_notices_archive_name_that_is_not_an_archive_is_refused() {
+        let good = notices_page();
+        let renamed = good.replace("the system's (`cargo xtask release`)", "the desktop's (`cargo xtask release`)");
+        assert!(renamed != good);
+        let found = notices_page_findings(&renamed);
+        assert!(found.iter().any(|f| f.contains("names an archive `desktop`")), "{found:?}");
+        assert!(found.iter().any(|f| f.contains("does not name the system archive")), "{found:?}");
+
+        let dropped = good.replace("the relay's and\nthe vault's", "the vault's");
+        assert!(dropped != good);
+        assert!(notices_page_findings(&dropped).iter().any(|f| f.contains("does not name the relay archive")));
+
+        let verb = good.replace("`cargo xtask release`", "`cargo xtask release-desktop`");
+        assert!(verb != good);
+        let found = notices_page_findings(&verb);
+        assert!(found.iter().any(|f| f.contains("quotes `cargo xtask release-desktop`")), "{found:?}");
+        assert!(found.iter().any(|f| f.contains("does not quote `cargo xtask release`")), "{found:?}");
+
+        let verbs = good.replace("relay|vault`)", "relay`)");
+        assert!(verbs != good);
+        assert!(notices_page_findings(&verbs).iter().any(|f| f.contains("does not quote `cargo xtask release-server vault`")));
+
+        let none = good.replace("Every release archive \u{2014} ", "Every release archive, ");
+        assert!(notices_page_findings(&none).iter().any(|f| f.contains("0 paragraphs")));
     }
 }
