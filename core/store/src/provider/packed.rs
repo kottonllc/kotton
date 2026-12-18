@@ -129,8 +129,9 @@
 //!   above every superblock that load's walk listed, so a torn N and the
 //!   commit after it never share N. A commit on the cached state is numbered
 //!   above the state it cached, which a tear of that state's own superblock
-//!   does not change; a superblock that arrived since the state was cached,
-//!   such as a twin another device committed, it does not see.
+//!   does not change; a superblock above it that arrived since the state was
+//!   cached refuses the commit (`commit_on_base`), and a twin another device
+//!   committed at the same generation it does not see.
 //! - **Compaction deletes nothing a generation it keeps names** (kotton
 //!   #423). After its pass, retirement keeps two adoptable generations: with a
 //!   rewrite, the commit it made and the base it rewrote from; with none, the
@@ -181,6 +182,22 @@
 //! A delete writes the tombstone before it removes the loose copy, so a delete
 //! that stops partway leaves the file deleted or whole, never its earlier
 //! packed version standing in its place (`delete`).
+//!
+//! # One commit at a time
+//!
+//! Every commit is built on a generation, and checks as it commits that the
+//! generation is still the current one, the highest on the shelf
+//! (`commit_on_base`). A store makes its commits one at a time, so of two
+//! built on one generation, one lands and the other finds the shelf moved. A
+//! packing pass or a streamed write then builds again on the generation now
+//! current, keeping what the other commit wrote; every other commit refuses
+//! and leaves the state as it was.
+//!
+//! A streamed write takes its path out of any pass in flight as it begins to
+//! commit: the pass names no loose copy there, and applies no tombstone there
+//! that it read before. The stream then clears only the tombstone and removes
+//! only the loose copy it superseded: a put or a delete that lands on its
+//! path while it commits is what the store reads after it (`StreamClaim`).
 //!
 //! # What this does *not* do
 //!
@@ -452,18 +469,77 @@ struct Tombstones {
     deleted: BTreeMap<String, u64>,
 }
 
-/// What the packing passes in flight hold, shared by the store and its passes.
+/// What the packing passes and the streamed writes in flight hold, shared by
+/// the store, its passes and its sinks.
 ///
-/// A path in either set says that some pass holds it, not which: the rules
-/// built on it rest on one pass at a time on a store, which the mount's lock
-/// gives every caller of a pass.
+/// A path in `names` or `decides` says that some pass holds it, not which: the
+/// rules built on it rest on one pass at a time on a store, which the mount's
+/// lock gives every caller of a pass.
 #[derive(Default)]
 struct InFlight {
-    /// The loose paths a pass may name in the manifest it commits.
+    /// The loose paths a pass may name in the manifest it commits. A streamed
+    /// write committing on one takes it out: the stream names it now.
     names: BTreeSet<String>,
     /// The paths a pass decides: the loose paths it names and the tombstoned
-    /// paths it applies. A put or a delete on one takes it out.
+    /// paths it applies. A put, a delete or a streamed write committing on one
+    /// takes it out.
     decides: BTreeSet<String>,
+    /// The paths streamed writes are committing, each by the claim that holds
+    /// it ([`StreamClaim`]). A put or a delete on one takes it out.
+    streaming: BTreeMap<String, u64>,
+    /// The next claim's number.
+    next_claim: u64,
+}
+
+/// What a put or a delete took a path out of ([`InFlight`]).
+struct TakenOut {
+    /// A pass in flight names the path in the manifest it is about to commit.
+    named_by_a_pass: bool,
+    /// A streamed write was committing on the path.
+    streaming: bool,
+}
+
+/// The path a streamed write commits on, held from the start of its commit to
+/// its end. Taking it takes the path out of any pass in flight, whose commit
+/// would otherwise name or delete the path over the stream's. While the
+/// stream decides the path, it may clear the tombstone there and remove the
+/// loose copy there, which it supersedes; once a put or a delete lands on the
+/// path, it does neither, so what landed is what the store reads after the
+/// stream commits.
+struct StreamClaim {
+    shared: Arc<Mutex<InFlight>>,
+    path: String,
+    claim: u64,
+}
+
+impl StreamClaim {
+    fn take(shared: Arc<Mutex<InFlight>>, path: String) -> Self {
+        let claim = {
+            let mut in_flight = shared.lock().unwrap();
+            in_flight.names.remove(&path);
+            in_flight.decides.remove(&path);
+            in_flight.next_claim += 1;
+            let claim = in_flight.next_claim;
+            in_flight.streaming.insert(path.clone(), claim);
+            claim
+        };
+        Self { shared, path, claim }
+    }
+
+    /// Whether this stream still decides its path: no put or delete has
+    /// landed on it since the stream began to commit.
+    fn decides(&self) -> bool {
+        self.shared.lock().unwrap().streaming.get(&self.path) == Some(&self.claim)
+    }
+}
+
+impl Drop for StreamClaim {
+    fn drop(&mut self) {
+        let mut in_flight = self.shared.lock().unwrap();
+        if in_flight.streaming.get(&self.path) == Some(&self.claim) {
+            in_flight.streaming.remove(&self.path);
+        }
+    }
 }
 
 /// The paths one packing pass names and decides ([`InFlight`]). While the
@@ -483,23 +559,31 @@ impl PackingPaths {
     }
 
     /// Register the loose paths this pass packs and the tombstoned paths it
-    /// applies.
+    /// applies, less any a streamed write is committing on: the stream names
+    /// those.
     fn register(&mut self, loose: &[String], tombstoned: impl Iterator<Item = String>) {
         let mut shared = self.shared.lock().unwrap();
         for path in loose {
-            if shared.names.insert(path.clone()) {
+            if !shared.streaming.contains_key(path) && shared.names.insert(path.clone()) {
                 self.names.insert(path.clone());
             }
         }
         for path in loose.iter().cloned().chain(tombstoned) {
-            if shared.decides.insert(path.clone()) {
+            if !shared.streaming.contains_key(&path) && shared.decides.insert(path.clone()) {
                 self.decides.insert(path);
             }
         }
     }
 
-    /// Whether this pass still decides `path`: no put or delete has landed on
-    /// it since the pass registered it.
+    /// Whether this pass may still name the loose path `path` in the manifest
+    /// it commits: no streamed write has committed on it since the pass
+    /// registered it.
+    fn names(&self, path: &str) -> bool {
+        self.names.contains(path) && self.shared.lock().unwrap().names.contains(path)
+    }
+
+    /// Whether this pass still decides `path`: no put, delete or streamed
+    /// write has landed on it since the pass registered it.
     fn decides(&self, path: &str) -> bool {
         self.decides.contains(path) && self.shared.lock().unwrap().decides.contains(path)
     }
@@ -568,6 +652,11 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// the removal of the original it replaces never cross. A put waits for
     /// one listing or one removal, never for a pass.
     loose_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Held by every commit of this store from the check that its base is
+    /// still the current generation to the superblock's write
+    /// ([`commit_on_base`]), so two commits never both build on one
+    /// generation. Shared with any live sink, which commits too.
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
     /// What this store's passes have learned of the superblock generations
     /// on its shelf, which retirement decides from ([`Known`]). Shared with
     /// any live sink, which commits and retires too.
@@ -591,6 +680,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             tombstone_lock: Arc::default(),
             packing: Arc::default(),
             loose_lock: Arc::default(),
+            commit_lock: Arc::default(),
             known: Arc::default(),
         }
     }
@@ -834,18 +924,26 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     }
 
 
-    /// Take `canon` out of the hands of any packing pass in flight; whether a
-    /// pass still names it in the manifest it is about to commit.
-    fn take_out_of_a_pass(&self, canon: &str) -> bool {
+    /// Take `canon` out of the hands of any packing pass or streamed write in
+    /// flight; what held it.
+    fn take_out_of_flight(&self, canon: &str) -> TakenOut {
         let mut in_flight = self.packing.lock().unwrap();
         in_flight.decides.remove(canon);
-        in_flight.names.contains(canon)
+        TakenOut {
+            named_by_a_pass: in_flight.names.contains(canon),
+            streaming: in_flight.streaming.remove(canon).is_some(),
+        }
     }
 
-    /// Whether a packing pass in flight names `canon` and its loose copy is
-    /// still there to be packed. Either way, the pass no longer decides it.
+    /// Whether `canon` is about to be packed: a streamed write is committing
+    /// on it, or a packing pass in flight names it and its loose copy is still
+    /// there to be packed. Either way, neither decides it any more.
     async fn being_packed(&self, key: &Path, canon: &str) -> ObjectStorageResult<bool> {
-        if !self.take_out_of_a_pass(canon) {
+        let taken = self.take_out_of_flight(canon);
+        if taken.streaming {
+            return Ok(true);
+        }
+        if !taken.named_by_a_pass {
             return Ok(false);
         }
         match self.inner.metadata(key).await {
@@ -880,6 +978,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// tombstones it read, on paths no delete has landed on since, so a
     /// delete during the pass still holds after it; a delete of a path the pass
     /// is packing tombstones it, since by the commit that path is packed.
+    ///
+    /// A streamed write may commit while a pass runs. The pass commits only on
+    /// the generation it built on, and builds again on the current one when a
+    /// stream's commit has moved it; each build names no path a stream has
+    /// taken since the listing, and applies no tombstone there.
     async fn run_pack_pass(&self) -> ObjectStorageResult<PackSummary> {
         // The set this pass applies and the loose objects it packs are read
         // under the tombstone lock, and the paths it is about to name are
@@ -922,8 +1025,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
 
-        let mut new_manifest = base_manifest.clone();
-
         // Chunk every loose file, filling packs as chunks accumulate so
         // memory stays bounded by one pack plus one file. Content packs: the
         // index goes in a pack of its own at the commit. (Compaction holds
@@ -931,8 +1032,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // beside the pack it is salvaging — about three packs, where one
         // writer made it about two.)
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
-        let mut planned: Vec<String> = Vec::with_capacity(loose.len());
+        let mut packed: BTreeMap<String, FileEntry> = BTreeMap::new();
         for entry in &loose {
+            // Taken by a streamed write since it was listed: the stream
+            // names it.
+            if !packing.names(&entry.path) {
+                continue;
+            }
             let data = match self.inner.get(Path::new(&entry.path)).await {
                 Ok(data) => data,
                 // Deleted since it was listed: not this pass's to pack.
@@ -953,7 +1059,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 };
                 chunks.push(r);
             }
-            new_manifest.files.insert(
+            packed.insert(
                 entry.path.clone(),
                 FileEntry {
                     size: data.len() as u64,
@@ -962,39 +1068,81 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                     keep_versions: false,
                 },
             );
-            planned.push(entry.path.clone());
         }
 
-        // Apply pending deletes — except where a loose write this pass packed
-        // has superseded the tombstone (delete-then-recreate).
-        let packed_now: BTreeSet<&str> = planned.iter().map(String::as_str).collect();
-        let mut deleted_paths: Vec<(String, u64)> = Vec::new();
-        for (path, at) in &tombs.deleted {
-            if !packed_now.contains(path.as_str()) && new_manifest.files.remove(path).is_some() {
-                deleted_paths.push((path.clone(), *at));
+        // Build the new state on the base and commit it. A commit that lands
+        // in between — a streamed write's — moves the current generation past
+        // the base, and this one is not made over it: the pass builds again on
+        // the generation now current, so the new state keeps what that commit
+        // wrote. Each build names only the paths the pass still names, and
+        // applies only the tombstones it still decides.
+        let (mut base_gen, mut reading, mut base_manifest) = (base_gen, reading, base_manifest);
+        let mut builds = 0;
+        let (generation, packs_written, committed_key, new_manifest, planned) = loop {
+            let mut new_manifest = base_manifest.clone();
+            let mut planned: Vec<String> = Vec::with_capacity(packed.len());
+            for (path, entry) in &packed {
+                if packing.names(path) {
+                    new_manifest.files.insert(path.clone(), entry.clone());
+                    planned.push(path.clone());
+                }
             }
-        }
-        // What this pass superseded, kept where the file keeps its versions and
-        // released where it does not — including a file this pass deleted.
-        keep_what_was_superseded(&base_manifest, &mut new_manifest);
 
-        // The tail — segment, manifest, packs, verification, superblock —
-        // is `commit_new_state`, shared with the streaming ingest so the two
-        // cannot drift on the ordering that keeps a crash lossless.
-        let (generation, packs_written, committed_key) = commit_new_state(
-            &*self.inner,
-            &self.k_pack,
-            self.log.as_deref(),
-            &mut writer,
-            &base_manifest,
-            &mut new_manifest,
-            base_gen,
-            &planned,
-            &deleted_paths,
-            &BTreeMap::new(),
-            "loose originals left in place",
-        )
-        .await?;
+            // Apply pending deletes — except where a loose write this pass
+            // packed has superseded the tombstone (delete-then-recreate), and
+            // where a put, a delete or a streamed write has landed on the
+            // path since the pass read the set: what landed is newer.
+            let packed_now: BTreeSet<&str> = planned.iter().map(String::as_str).collect();
+            let mut deleted_paths: Vec<(String, u64)> = Vec::new();
+            for (path, at) in &tombs.deleted {
+                if packing.decides(path)
+                    && !packed_now.contains(path.as_str())
+                    && new_manifest.files.remove(path).is_some()
+                {
+                    deleted_paths.push((path.clone(), *at));
+                }
+            }
+            // What this pass superseded, kept where the file keeps its versions
+            // and released where it does not — including a file this pass
+            // deleted.
+            keep_what_was_superseded(&base_manifest, &mut new_manifest);
+
+            // The tail — segment, manifest, packs, verification, superblock —
+            // is `commit_new_state`, shared with the streaming ingest so the
+            // two cannot drift on the ordering that keeps a crash lossless.
+            let intact = "loose originals left in place";
+            match commit_new_state(
+                &*self.inner,
+                &self.k_pack,
+                &self.commit_lock,
+                self.log.as_deref(),
+                &mut writer,
+                &base_manifest,
+                &mut new_manifest,
+                base_gen,
+                &planned,
+                &deleted_paths,
+                &BTreeMap::new(),
+                intact,
+            )
+            .await?
+            {
+                Ok((generation, packs_written, key)) => {
+                    break (generation, packs_written, key, new_manifest, planned)
+                }
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused("packing pass", intact));
+                    }
+                    (base_gen, reading, base_manifest) =
+                        match load_committed(&*self.inner, &self.k_pack, &self.known).await? {
+                            Some(c) => (c.base_generation(), c.reading(), c.manifest),
+                            None => (0, ShelfReading::default(), Manifest::new()),
+                        };
+                }
+            }
+        };
 
         // The commit is durable. Record it before anything is retired: every
         // tombstone this pass read was either applied by the commit or
@@ -1017,8 +1165,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         }
 
         // Now — and only now — retire the loose side: each original this pass
-        // packed, and nothing a put or a delete has landed on since. A put
-        // cannot land between the check and the removal.
+        // packed, and nothing a put, a delete or a streamed write has landed
+        // on since. A put cannot land between the check and the removal.
         let mut loose_deleted = 0usize;
         for path in &planned {
             let _removing = self.loose_lock.write().await;
@@ -1424,16 +1572,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         }
 
         // 3. Commit.
-        let committed_key = commit_superblock(
-            &*self.inner,
-            &self.k_pack,
-            &Superblock {
-                version: 1,
-                generation,
-                manifest: manifest_ref,
-            },
-        )
-        .await?;
+        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+            .await?
+            .map_err(|moved| moved.refused("compaction", "no pack retired"))?;
 
         // 4. Durable; now — and only now — reclaim: what is dead to the base
         //    and named by no generation this pass keeps. The packs salvaged
@@ -1687,16 +1828,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_superblock(
-            &*self.inner,
-            &self.k_pack,
-            &Superblock {
-                version: 1,
-                generation,
-                manifest: manifest_ref,
-            },
-        )
-        .await?;
+        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+            .await?
+            .map_err(|moved| moved.refused("snapshot", "log left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -1899,16 +2033,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_superblock(
-            &*self.inner,
-            &self.k_pack,
-            &Superblock {
-                version: 1,
-                generation,
-                manifest: manifest_ref,
-            },
-        )
-        .await?;
+        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+            .await?
+            .map_err(|moved| moved.refused("reconcile", "state left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -1991,16 +2118,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_superblock(
-            &*self.inner,
-            &self.k_pack,
-            &Superblock {
-                version: 1,
-                generation,
-                manifest: manifest_ref,
-            },
-        )
-        .await?;
+        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+            .await?
+            .map_err(|moved| moved.refused("record segment", "state left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -2124,6 +2244,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // seen. Superblock keys carry a random suffix, so this cannot
             // collide with a peer's commit at the same number.
             let generation = manifest.generation.max(1);
+            // No base to check: recovery commits what it found over a shelf
+            // that would not load. It is still one commit at a time.
+            let _one_commit = self.commit_lock.lock().await;
             commit_superblock(
                 &*self.inner,
                 &self.k_pack,
@@ -2767,11 +2890,14 @@ async fn read_framed_chunk_from<S: SealedObjectAccess + ?Sized>(
 /// knows what it has not yet retired and this does not.
 ///
 /// Returns the committed generation, how many packs were written, and the
-/// superblock key it wrote, which retirement is handed ([`retire_superseded`]).
+/// superblock key it wrote, which retirement is handed ([`retire_superseded`]);
+/// or [`Superseded`], with nothing committed, when `base_gen` is no longer the
+/// current generation by the time the commit is made ([`commit_on_base`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     store: &S,
     k_pack: &[u8; 32],
+    commit_lock: &tokio::sync::Mutex<()>,
     log: Option<&LogWriter>,
     writer: &mut PackWriter<S>,
     base_manifest: &Manifest,
@@ -2781,7 +2907,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     deleted: &[(String, u64)],
     written_from: &BTreeMap<String, String>,
     intact: &str,
-) -> ObjectStorageResult<(u64, usize, String)> {
+) -> ObjectStorageResult<Result<(u64, usize, String), Superseded>> {
     // Stamped before serialization so the sealed manifest carries the
     // generation it is about to be committed at — the only thing a recovery scan
     // can order manifests by once the superblock is gone.
@@ -2897,18 +3023,75 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
         )));
     }
 
+    Ok(commit_on_base(store, k_pack, commit_lock, base_gen, manifest_ref)
+        .await?
+        .map(|key| (generation, packs_written, key)))
+}
+
+/// A commit not made because the generation it built on is no longer the
+/// current one: another commit landed on the shelf after this one read its
+/// base, and a manifest built on the older generation would drop what that
+/// commit wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Superseded {
+    built_on: u64,
+    current: u64,
+}
+
+impl Superseded {
+    /// The refusal a commit that does not build again returns.
+    fn refused(self, what: &str, intact: &str) -> ObjectStorageError {
+        ObjectStorageError::BackendError(format!(
+            "{what} not committed: built on generation {} while generation {} is current, {intact}",
+            self.built_on, self.current
+        ))
+    }
+}
+
+/// How many times a packing pass or a streamed write builds again on the
+/// current generation before it refuses. Each new build follows another
+/// commit landing while this one was made, so a store this busy refuses
+/// rather than builds without end.
+const BUILDS_ON_A_MOVED_BASE: usize = 8;
+
+/// Point the superblock at `manifest` as the generation after `base_gen`, if
+/// `base_gen` is still the current generation: the highest on the shelf, or 0
+/// when the shelf holds none, which is the generation a load of the shelf
+/// builds on (`Committed::base_generation`). Otherwise commit nothing and
+/// return [`Superseded`].
+///
+/// One commit at a time on a store: `commit_lock` is held from the check to
+/// the superblock's write, so no other commit of this store lands between
+/// them.
+async fn commit_on_base<S: SealedObjectAccess + ?Sized>(
+    store: &S,
+    k_pack: &[u8; 32],
+    commit_lock: &tokio::sync::Mutex<()>,
+    base_gen: u64,
+    manifest: PackChunkRef,
+) -> ObjectStorageResult<Result<String, Superseded>> {
+    let _one_commit = commit_lock.lock().await;
+    let current = superblock_keys(store)
+        .await?
+        .first()
+        .map_or(0, |(generation, _)| *generation);
+    if current != base_gen {
+        return Ok(Err(Superseded {
+            built_on: base_gen,
+            current,
+        }));
+    }
     let key = commit_superblock(
         store,
         k_pack,
         &Superblock {
             version: 1,
-            generation,
-            manifest: manifest_ref,
+            generation: base_gen + 1,
+            manifest,
         },
     )
     .await?;
-
-    Ok((generation, packs_written, key))
+    Ok(Ok(key))
 }
 
 /// One object being written as a stream, sealed into packs as it arrives.
@@ -2942,6 +3125,14 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     manifest_cache: Arc<Mutex<CacheState>>,
     tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
     tombstone_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The store's, so the loose copy this write supersedes is removed only
+    /// while no put on its path can land.
+    loose_lock: Arc<tokio::sync::RwLock<()>>,
+    /// The store's, where this write claims its path when it commits
+    /// ([`StreamClaim`]).
+    packing: Arc<Mutex<InFlight>>,
+    /// The store's: one commit at a time ([`commit_on_base`]).
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     /// Canonical path this object commits to.
     path: String,
@@ -2999,6 +3190,11 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
     }
 
     async fn commit(&mut self) -> ObjectStorageResult<()> {
+        // The path is this write's from here: a pass in flight no longer
+        // names it or applies a tombstone to it, and a put or a delete that
+        // lands on it from now on is what the store reads after this commit.
+        let claim = StreamClaim::take(Arc::clone(&self.packing), self.path.clone());
+
         let mut chunker = std::mem::take(&mut self.chunker);
         for chunk in chunker.finish() {
             self.place(&chunk).await?;
@@ -3006,47 +3202,60 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         let mut writer = self.writer.take().ok_or_else(|| {
             ObjectStorageError::BackendError("streaming write committed twice".into())
         })?;
+        let entry = FileEntry {
+            size: self.size,
+            modified: now_secs(),
+            chunks: std::mem::take(&mut self.chunks),
+            keep_versions: false,
+        };
+        let written = [self.path.clone()];
+        let intact = "the object's previous version is untouched";
 
         // The base is re-read here rather than remembered from `begin_stream`,
         // because a stream carrying gigabytes is open long enough for the store
         // to have moved underneath it. Building on the generation that is
         // current *now* is what makes a concurrent small write survive this
-        // one, instead of being erased by a manifest assembled minutes ago.
-        let (base_gen, reading, base_manifest) =
-            match load_committed(&*self.store, &self.k_pack, &self.known).await? {
-                Some(c) => (c.base_generation(), c.reading(), c.manifest),
-                None => (0, ShelfReading::default(), Manifest::new()),
-            };
+        // one, instead of being erased by a manifest assembled minutes ago;
+        // and a commit that lands while this one is made moves the base again,
+        // so this one builds again on that.
+        let mut builds = 0;
+        let (generation, reading, new_manifest, committed_key) = loop {
+            let (base_gen, reading, base_manifest) =
+                match load_committed(&*self.store, &self.k_pack, &self.known).await? {
+                    Some(c) => (c.base_generation(), c.reading(), c.manifest),
+                    None => (0, ShelfReading::default(), Manifest::new()),
+                };
+            let mut new_manifest = base_manifest.clone();
+            new_manifest.files.insert(self.path.clone(), entry.clone());
+            // A streamed write supersedes like any other: the file's switch
+            // decides whether what it replaced is kept.
+            keep_what_was_superseded(&base_manifest, &mut new_manifest);
 
-        let mut new_manifest = base_manifest.clone();
-        new_manifest.files.insert(
-            self.path.clone(),
-            FileEntry {
-                size: self.size,
-                modified: now_secs(),
-                chunks: std::mem::take(&mut self.chunks),
-                keep_versions: false,
-            },
-        );
-        // A streamed write supersedes like any other: the file's switch decides
-        // whether what it replaced is kept.
-        keep_what_was_superseded(&base_manifest, &mut new_manifest);
-
-        let written = [self.path.clone()];
-        let (generation, _, committed_key) = commit_new_state(
-            &*self.store,
-            &self.k_pack,
-            self.log.as_deref(),
-            &mut writer,
-            &base_manifest,
-            &mut new_manifest,
-            base_gen,
-            &written,
-            &[],
-            &BTreeMap::new(),
-            "the object's previous version is untouched",
-        )
-        .await?;
+            match commit_new_state(
+                &*self.store,
+                &self.k_pack,
+                &self.commit_lock,
+                self.log.as_deref(),
+                &mut writer,
+                &base_manifest,
+                &mut new_manifest,
+                base_gen,
+                &written,
+                &[],
+                &BTreeMap::new(),
+                intact,
+            )
+            .await?
+            {
+                Ok((generation, _, key)) => break (generation, reading, new_manifest, key),
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused("streaming write", intact));
+                    }
+                }
+            }
+        };
 
         *self.manifest_cache.lock().unwrap() =
             CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
@@ -3060,22 +3269,30 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         // A tombstone would make the freshly packed file read as absent — reads
         // consult the tombstone set before the manifest — and a loose copy at
         // the same path would win over it outright, because a loose object is
-        // normally the newer one. Here it is the older one.
+        // normally the newer one. Here it is the older one, unless a put or a
+        // delete has landed on the path since this commit began: then what
+        // landed is the newer, and both stay.
         {
             let _held = self.tombstone_lock.lock().await;
             let tombs =
                 load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
-            if tombs.deleted.contains_key(&self.path) {
+            if claim.decides() && tombs.deleted.contains_key(&self.path) {
                 let mut updated = (*tombs).clone();
                 updated.deleted.remove(&self.path);
                 save_tombstones_to(&*self.store, &self.k_pack, &self.tombstone_cache, &updated)
                     .await?;
             }
         }
-        match self.store.delete(Path::new(&self.path)).await {
-            Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        {
+            let _removing = self.loose_lock.write().await;
+            if claim.decides() {
+                match self.store.delete(Path::new(&self.path)).await {
+                    Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
+        drop(claim);
 
         if let Err(e) = retire_superseded(&*self.store, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
@@ -3304,16 +3521,16 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             )));
         }
 
-        let committed_key = commit_superblock(
-            &*self.inner,
-            &self.k_pack,
-            &Superblock {
-                version: 1,
-                generation,
-                manifest: manifest_ref,
-            },
-        )
-        .await?;
+        // Built on the cached generation: one another writer to the shelf
+        // has moved past is refused, and the cache dropped so the next ask
+        // builds on what is current.
+        let committed_key = match commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref).await? {
+            Ok(key) => key,
+            Err(moved) => {
+                *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+                return Err(moved.refused(what, "state left unchanged"));
+            }
+        };
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &ShelfReading::of_cached_state()).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -3685,9 +3902,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         );
         keep_what_was_superseded(&base, &mut next);
         let mut writer = PackWriter::new(Arc::clone(&self.inner), self.k_pack);
-        let (generation, _, committed_key) = commit_new_state(
+        let intact = "the current version is untouched";
+        let committed = commit_new_state(
             &*self.inner,
             &self.k_pack,
+            &self.commit_lock,
             self.log.as_deref(),
             &mut writer,
             &base,
@@ -3696,9 +3915,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             std::slice::from_ref(&canon),
             &[],
             &BTreeMap::from([(canon.clone(), content_id.to_owned())]),
-            "the current version is untouched",
+            intact,
         )
         .await?;
+        // Built on the cached generation: one another writer to the shelf has
+        // moved past is refused, and the cache dropped so that asking again
+        // builds on what is current.
+        let (generation, _, committed_key) = match committed {
+            Ok(committed) => committed,
+            Err(moved) => {
+                *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+                return Err(moved.refused("restore", intact));
+            }
+        };
         *self.manifest_cache.lock().unwrap() =
             CacheState::Loaded(Some((generation, Arc::new(next))));
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &ShelfReading::of_cached_state()).await {
@@ -3815,11 +4044,13 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// A put on a path a packing pass in flight decides takes it out of the
     /// pass's hands: the pass removes no loose original a put has landed on
     /// since it listed it, so the put is what the store reads after the pass.
-    /// The put waits only for the pass's listing or one removal, never for
-    /// the pass (`loose_lock`).
+    /// So does a put on a path a streamed write is committing on: the stream
+    /// leaves the put's loose copy standing ([`StreamClaim`]). The put waits
+    /// only for the pass's listing or one removal, never for the pass
+    /// (`loose_lock`).
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let _put = self.loose_lock.read().await;
-        self.take_out_of_a_pass(&Self::canon(key));
+        self.take_out_of_flight(&Self::canon(key));
         self.inner.put(key, data).await
     }
 
@@ -3842,6 +4073,9 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             manifest_cache: Arc::clone(&self.manifest_cache),
             tombstone_cache: Arc::clone(&self.tombstone_cache),
             tombstone_lock: Arc::clone(&self.tombstone_lock),
+            loose_lock: Arc::clone(&self.loose_lock),
+            packing: Arc::clone(&self.packing),
+            commit_lock: Arc::clone(&self.commit_lock),
             known: Arc::clone(&self.known),
             path: Self::canon(key),
             chunker: crate::chunker::StreamChunker::new(),
@@ -3863,9 +4097,10 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// loose copy first would leave the earlier packed version standing in the
     /// file's place, an answer nobody wrote last.
     ///
-    /// A path a packing pass in flight is packing counts as packed: the pass
-    /// is about to name it, and the tombstone is what keeps it deleted once
-    /// it has. A pass in flight leaves standing the tombstone of any path a
+    /// A path a packing pass in flight is packing, or a streamed write is
+    /// committing on, counts as packed: the pass or the stream is about to
+    /// name it, and the tombstone is what keeps it deleted once it has; the
+    /// stream leaves the tombstone standing ([`StreamClaim`]). A pass in flight leaves standing the tombstone of any path a
     /// delete lands on, including one it read. The whole delete holds the tombstone lock, so a pass reading or
     /// saving the set does so before it or after it, never in between.
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
@@ -4652,9 +4887,9 @@ mod tests {
     /// their way, and otherwise alongside the pass once it lets go. Whether
     /// the pass reached the hold; a pass that finishes first lands none, and
     /// the hold is disarmed.
-    async fn a_pass_with_writes_at_the_hold(
+    async fn a_pass_with_writes_at_the_hold<T>(
         stop: &Stop,
-        pass: impl std::future::Future<Output = ObjectStorageResult<Option<PackSummary>>>,
+        pass: impl std::future::Future<Output = ObjectStorageResult<T>>,
         writes: impl std::future::Future<Output = ()>,
         may_land_now: impl Fn() -> bool,
     ) -> bool {
@@ -4876,6 +5111,216 @@ mod tests {
         reads_as(&s, &owed, "after a put begun while the pass listed").await;
         s.pack_loose().await.unwrap();
         reads_as(&s, &owed, "after the next pass").await;
+    }
+
+    // ── one commit at a time ────────────────────────────────────────────────
+
+    /// A commit built on a generation another commit has since moved past is
+    /// refused, and commits nothing; asked again, it builds on the current
+    /// generation and commits.
+    #[tokio::test]
+    async fn a_commit_built_on_a_generation_no_longer_current_is_refused() {
+        let s = store().with_log(WRITER, K_LOG);
+        s.put(Path::new("a.md"), b"a").await.unwrap();
+        s.pack_loose().await.unwrap();
+        let (generation, _) = s.manifest().await.unwrap().unwrap();
+
+        // Another writer to the shelf commits; this store's cache has not
+        // seen it.
+        commit_edited_manifest(&s, generation + 1, |_| {}).await;
+
+        let refused = s.set_keep_versions(Path::new("a.md"), true).await;
+        assert!(
+            matches!(&refused, Err(ObjectStorageError::BackendError(e)) if e.contains("not committed")),
+            "a commit on a moved base went through: {refused:?}"
+        );
+        assert!(
+            superblocks_of(&s, generation + 1).await.len() == 1 && superblocks_of(&s, generation + 2).await.is_empty(),
+            "the refused commit wrote a superblock"
+        );
+
+        s.set_keep_versions(Path::new("a.md"), true).await.unwrap();
+        assert_eq!(superblocks_of(&s, generation + 2).await.len(), 1);
+        assert_eq!(s.get(Path::new("a.md")).await.unwrap().as_ref(), b"a");
+    }
+
+    /// Stream `bytes` to `key` and commit.
+    async fn streamed(s: &StoppingStack, key: &str, bytes: &[u8]) {
+        let mut sink = s.begin_stream(Path::new(key)).await.unwrap().unwrap();
+        sink.push(bytes).await.unwrap();
+        sink.commit().await.unwrap();
+    }
+
+    /// The path a put or a delete lands on while a streamed write to it
+    /// commits: written loose only, or packed, deleted and written again loose,
+    /// so that the stream's commit clears a tombstone and removes a loose copy
+    /// as well as committing.
+    const LANDS_DURING_A_STREAM: &str = "stream/landed.md";
+    const PUT_DURING_A_STREAM: &[u8] = b"put while the stream committed";
+    const STREAMED: &[u8] = b"the streamed write";
+
+    /// A put or a delete that lands while a streamed write to its path
+    /// commits, at any one of the commit's writes, is what the store reads
+    /// after the stream commits and after the next pass: the stream retires
+    /// only the loose copy and the tombstone it superseded.
+    #[tokio::test]
+    async fn a_put_or_a_delete_during_a_streamed_write_s_commit_is_what_the_store_reads_after_it() {
+        let key = LANDS_DURING_A_STREAM;
+        for (put, tombstoned) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut held = 0;
+            for writes in 0.. {
+                let (s, stop) = stopping_store();
+                s.put(Path::new("kept/packed.md"), b"packed, kept").await.unwrap();
+                if tombstoned {
+                    s.put(Path::new(key), b"packed").await.unwrap();
+                    s.pack_loose().await.unwrap();
+                    s.delete(Path::new(key)).await.unwrap();
+                } else {
+                    s.pack_loose().await.unwrap();
+                }
+                s.put(Path::new(key), b"written loose before the stream").await.unwrap();
+
+                let mut sink = s.begin_stream(Path::new(key)).await.unwrap().unwrap();
+                sink.push(STREAMED).await.unwrap();
+                stop.hold_after(writes);
+                let lands = async {
+                    if put {
+                        s.put(Path::new(key), PUT_DURING_A_STREAM).await.unwrap();
+                    } else {
+                        s.delete(Path::new(key)).await.unwrap();
+                    }
+                };
+                // Held while it removes the loose copy, the stream holds the
+                // loose lock alone, and a put waits for it; held while it
+                // clears the tombstone, it holds the tombstone lock, and a
+                // delete waits for it.
+                let may_land_now = || s.loose_lock.try_read().is_ok() && s.tombstone_lock.try_lock().is_ok();
+                if !a_pass_with_writes_at_the_hold(&stop, sink.commit(), lands, may_land_now).await {
+                    break;
+                }
+                held += 1;
+                let landed = if put { Some(PUT_DURING_A_STREAM) } else { None };
+                let owed: Vec<(&str, Option<&[u8]>)> = vec![(key, landed), ("kept/packed.md", Some(b"packed, kept"))];
+                let at = format!(
+                    "{} held at write {writes} of the stream's commit{}",
+                    if put { "a put" } else { "a delete" },
+                    if tombstoned { ", over a tombstone" } else { "" },
+                );
+                reads_as(&s, &owed, &format!("after {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 3, "the stream's commit was held at only {held} writes (put: {put}, tombstoned: {tombstoned})");
+        }
+    }
+
+    /// Whether nothing the pass may hold at a hold stands in the way of a
+    /// streamed write's commit.
+    fn a_stream_may_commit_now(s: &StoppingStack) -> bool {
+        s.loose_lock.try_write().is_ok() && s.tombstone_lock.try_lock().is_ok() && s.commit_lock.try_lock().is_ok()
+    }
+
+    /// Paths a streamed write commits on while a pass runs: a loose file the
+    /// pass is packing, and a packed file whose loose rewrite it is packing.
+    const STREAMED_DURING_A_PASS: [(&str, &[u8]); 2] = [
+        ("stream/loose.md", b"streamed while the pass packed the loose file"),
+        ("stream/rewritten.md", b"streamed while the pass packed the rewrite"),
+    ];
+
+    /// A store ready for a pass that streamed writes will commit in, and what
+    /// the pass alone owes a reader.
+    async fn before_streams_in_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
+        let put = |k: &'static str, v: &'static [u8]| async move {
+            s.put(Path::new(k), v).await.unwrap();
+        };
+        put("stream/rewritten.md", b"packed").await;
+        put("stream/tombstoned.md", b"packed, then deleted").await;
+        put("kept/packed.md", b"packed, kept").await;
+        put("gone/packed.md", b"packed, then deleted").await;
+        s.pack_loose().await.unwrap();
+        s.delete(Path::new("stream/tombstoned.md")).await.unwrap();
+        s.delete(Path::new("gone/packed.md")).await.unwrap();
+        put("stream/rewritten.md", b"the rewrite").await;
+        put("stream/loose.md", b"loose, before the stream").await;
+        put("kept/loose.md", b"loose, kept").await;
+        vec![
+            ("kept/packed.md", Some(b"packed, kept")),
+            ("kept/loose.md", Some(b"loose, kept")),
+            ("gone/packed.md", None),
+        ]
+    }
+
+    /// Run a pass and land streamed writes at its hold, with the hold armed
+    /// at the `n`th write, or read when `reads`.
+    async fn a_pass_with_streams_at_the_hold(
+        s: &StoppingStack,
+        stop: &Stop,
+        n: usize,
+        reads: bool,
+        streams: &[(&str, &[u8])],
+    ) -> bool {
+        if reads {
+            stop.hold_read_after(n);
+        } else {
+            stop.hold_after(n);
+        }
+        let commits = async {
+            for (key, bytes) in streams {
+                streamed(s, key, bytes).await;
+            }
+        };
+        a_pass_with_writes_at_the_hold(stop, s.pack_loose(), commits, || a_stream_may_commit_now(s)).await
+    }
+
+    /// A streamed write that commits while a packing pass runs, at any one of
+    /// the pass's writes or reads, on a path the pass is packing, is what the
+    /// store reads after the pass and after the next one, and so is
+    /// everything the pass packed and deleted ([`STREAMED_DURING_A_PASS`]).
+    #[tokio::test]
+    async fn a_streamed_write_during_a_pack_pass_and_the_pass_both_read_after_it() {
+        for reads in [false, true] {
+            let mut held = 0;
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                let mut owed = before_streams_in_a_pass(&s).await;
+                owed.extend(STREAMED_DURING_A_PASS.iter().map(|(k, v)| (*k, Some(*v))));
+                if !a_pass_with_streams_at_the_hold(&s, &stop, n, reads, &STREAMED_DURING_A_PASS).await {
+                    break;
+                }
+                held += 1;
+                let at = format!("{} {n} of the pass", if reads { "read" } else { "write" });
+                reads_as(&s, &owed, &format!("after streams committed at {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
+        }
+    }
+
+    /// A streamed write to a path whose tombstone a packing pass read, that
+    /// commits at any one of the pass's writes or reads, is what the store
+    /// reads after the pass and after the next one: the pass applies no
+    /// tombstone to a path a stream has committed on since it read the set.
+    #[tokio::test]
+    async fn a_streamed_write_to_a_tombstoned_path_during_a_pack_pass_is_what_the_store_reads_after_it() {
+        const TOMBSTONED: (&str, &[u8]) = ("stream/tombstoned.md", b"streamed over the tombstone the pass read");
+        for reads in [false, true] {
+            let mut held = 0;
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                let mut owed = before_streams_in_a_pass(&s).await;
+                owed.push((TOMBSTONED.0, Some(TOMBSTONED.1)));
+                if !a_pass_with_streams_at_the_hold(&s, &stop, n, reads, &[TOMBSTONED]).await {
+                    break;
+                }
+                held += 1;
+                let at = format!("{} {n} of the pass", if reads { "read" } else { "write" });
+                reads_as(&s, &owed, &format!("after a stream committed at {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
+        }
     }
 
     // ── compaction ──────────────────────────────────────────────────────────
