@@ -311,15 +311,17 @@ impl kotton_peer::pair_channel::SasConfirmer for Yes {
     }
 }
 
-/// Bob, the other side: a key of his own, and a reach note it signs.
+/// Bob, the other side: a key of his own, the log its inception begins, and a
+/// reach note it signs.
 fn bob() -> (ContactIdentity, ed25519_dalek::SigningKey) {
     let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let public_key = key.verifying_key().to_bytes();
-    let aid = kotton_crypto::DidKeyMethod::from_public_key_bytes(&public_key).unwrap().to_string();
+    let kel = vec![kotton_crypto::kel_verify::build_fresh_inception(&key)];
+    let aid = kel[0].aid.to_string();
     let relay = kotton_crypto::reach_note::RelayRef { key: None, addresses: kotton_crypto::reach_note::AddressList::of_relay_url("http://relay.bob.test").unwrap(), admit: None };
     let reach = kotton_crypto::reach_note::next(None, &aid, &[relay], &[], &key, kotton_peer::rendezvous::unix_now())
         .expect("bob's note");
-    (ContactIdentity { aid, public_key, display_name: "bob".into(), reach, kel: Vec::new() }, key)
+    (ContactIdentity { aid, public_key, display_name: "bob".into(), reach, kel }, key)
 }
 
 /// Bob joins alice's ceremony at `relay_url` by `code`, on a task of his own.
