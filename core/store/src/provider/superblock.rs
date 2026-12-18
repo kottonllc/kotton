@@ -374,7 +374,9 @@ where
 {
     // A walk that found every superblock it listed gone, or gone and the
     // rest not opening, was overtaken: commits landed and retired what it
-    // listed. It lists the shelf again, as many times as this.
+    // listed. It lists the shelf again, as many times as this, and then says
+    // the shelf moved under it. Only a walk in which nothing was retired
+    // under it says the store is damaged.
     const WALKS: usize = 8;
     let mut walks = 0;
     loop {
@@ -432,8 +434,14 @@ where
                 }
             }
         }
-        if gone && walks < WALKS {
-            continue;
+        if gone {
+            if walks < WALKS {
+                continue;
+            }
+            return Err(ObjectStorageError::BackendError(format!(
+                "the shelf moved under this load: commits retired what each of its {WALKS} walks \
+                 listed before it could be read. Ask again."
+            )));
         }
         return Err(ObjectStorageError::BackendError(format!(
             "superblocks exist but none open — store is damaged, scan recovery required: {}",

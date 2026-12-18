@@ -484,9 +484,10 @@ struct InFlight {
     /// paths it applies. A put, a delete or a streamed write committing on one
     /// takes it out.
     decides: BTreeSet<String>,
-    /// The paths streamed writes are committing, each by the claim that holds
-    /// it ([`StreamClaim`]). A put or a delete on one takes it out.
-    streaming: BTreeMap<String, u64>,
+    /// The paths streamed writes are committing, each with the claims held
+    /// on it ([`StreamClaim`]). A put or a delete on one takes it out, every
+    /// claim with it; a second stream to a path takes nothing from the first.
+    streaming: BTreeMap<String, BTreeSet<u64>>,
     /// The next claim's number.
     next_claim: u64,
 }
@@ -520,24 +521,33 @@ impl StreamClaim {
             in_flight.decides.remove(&path);
             in_flight.next_claim += 1;
             let claim = in_flight.next_claim;
-            in_flight.streaming.insert(path.clone(), claim);
+            in_flight.streaming.entry(path.clone()).or_default().insert(claim);
             claim
         };
         Self { shared, path, claim }
     }
 
     /// Whether this stream still decides its path: no put or delete has
-    /// landed on it since the stream began to commit.
+    /// landed on it since the stream began to commit. Another stream to the
+    /// path does not change this: each that lands clears what it superseded.
     fn decides(&self) -> bool {
-        self.shared.lock().unwrap().streaming.get(&self.path) == Some(&self.claim)
+        self.shared
+            .lock()
+            .unwrap()
+            .streaming
+            .get(&self.path)
+            .is_some_and(|claims| claims.contains(&self.claim))
     }
 }
 
 impl Drop for StreamClaim {
     fn drop(&mut self) {
         let mut in_flight = self.shared.lock().unwrap();
-        if in_flight.streaming.get(&self.path) == Some(&self.claim) {
-            in_flight.streaming.remove(&self.path);
+        if let Some(claims) = in_flight.streaming.get_mut(&self.path) {
+            claims.remove(&self.claim);
+            if claims.is_empty() {
+                in_flight.streaming.remove(&self.path);
+            }
         }
     }
 }
@@ -609,6 +619,25 @@ const NONCE_LEN: usize = 12;
 enum CacheState {
     Unloaded,
     Loaded(Option<(u64, Arc<Manifest>)>),
+}
+
+/// Record `state` as the store's committed state in `cache`, and return what
+/// the cache holds after: `state`, unless the cache already holds a later
+/// generation. A commit or a load that finishes after a later commit of the
+/// store has recorded its own never takes the cache back to an earlier one,
+/// so the cache holds the latest commit whatever order their tails run in.
+fn cache_state(
+    cache: &Mutex<CacheState>,
+    state: Option<(u64, Arc<Manifest>)>,
+) -> Option<(u64, Arc<Manifest>)> {
+    let mut cached = cache.lock().unwrap();
+    if let CacheState::Loaded(Some((held, manifest))) = &*cached {
+        if state.as_ref().is_none_or(|(generation, _)| held > generation) {
+            return Some((*held, Arc::clone(manifest)));
+        }
+    }
+    *cached = CacheState::Loaded(state.clone());
+    state
 }
 
 /// What a store needs in order to append history: who it writes as, and the
@@ -762,8 +791,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .load_state_from_disk()
             .await?
             .map(|(gen, m)| (gen, Arc::new(m)));
-        *self.manifest_cache.lock().unwrap() = CacheState::Loaded(state.clone());
-        Ok(state)
+        Ok(cache_state(&self.manifest_cache, state))
     }
 
     fn invalidate_manifest_cache(&self) {
@@ -1150,8 +1178,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // only what a delete wrote while the pass ran, or stood by since.
         {
             let _held = self.tombstone_lock.lock().await;
-            *self.manifest_cache.lock().unwrap() =
-                CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
+            cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
             let current = self.load_tombstones().await?;
             let mut left = (*current).clone();
             for (path, at) in &tombs.deleted {
@@ -1591,8 +1618,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
 
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
 
         Ok(CompactSummary {
             packs_rewritten,
@@ -1834,8 +1860,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(manifest))));
 
         Ok(Some(SnapshotSummary {
             segments_subsumed: segments.len() - retained.len(),
@@ -2039,8 +2064,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(manifest))));
 
         Ok(Some(ReconcileSummary {
             segments_adopted: adopted,
@@ -2124,8 +2148,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(manifest))));
 
         Ok(Some(generation))
     }
@@ -2174,6 +2197,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// commit a manifest whose chunks are not all present and intact: adopting
     /// one would produce a store that opens and then fails on read, which is
     /// worse than reporting that nothing could be recovered.
+    ///
+    /// It commits only over a shelf that lists no superblock: it declines
+    /// when one loads at its start, and again when one is listed by the time
+    /// it commits, a commit having landed during the scan.
     async fn run_scan_recovery(&self) -> ObjectStorageResult<Option<ScanRecovery>> {
         if load_current_superblock(&*self.inner, &self.k_pack)
             .await?
@@ -2244,9 +2271,15 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // seen. Superblock keys carry a random suffix, so this cannot
             // collide with a peer's commit at the same number.
             let generation = manifest.generation.max(1);
-            // No base to check: recovery commits what it found over a shelf
-            // that would not load. It is still one commit at a time.
+            // Recovery commits over a shelf that lists no superblock, the one
+            // its first check found. The scan is long, and a commit may have
+            // landed since: checked again under the commit lock, a shelf that
+            // now lists one is declined as at the start, its root pointer
+            // authoritative.
             let _one_commit = self.commit_lock.lock().await;
+            if !superblock_keys(&*self.inner).await?.is_empty() {
+                return Ok(None);
+            }
             commit_superblock(
                 &*self.inner,
                 &self.k_pack,
@@ -2258,6 +2291,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             )
             .await?;
             let files_recovered = manifest.files.len();
+            // What recovery commits is the state, whatever was cached before
+            // the shelf lost its superblocks.
             *self.manifest_cache.lock().unwrap() =
                 CacheState::Loaded(Some((generation, Arc::new(manifest))));
             return Ok(Some(ScanRecovery {
@@ -3138,7 +3173,9 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     path: String,
     chunker: crate::chunker::StreamChunker,
     /// `None` once committed, so a second commit is refused rather than
-    /// silently committing an empty second generation.
+    /// silently committing an empty second generation. A commit that failed or
+    /// was refused has given it up too: asked again it answers "committed
+    /// twice", and the caller streams the object again.
     writer: Option<PackWriter<S>>,
     /// The object's chunks in order, as they are placed.
     chunks: Vec<PackChunkRef>,
@@ -3257,8 +3294,7 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
             }
         };
 
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(new_manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
 
         // Only now is the new content the answer at this path, so only now are
         // the two things that would still shadow it removed. Both run after the
@@ -3534,8 +3570,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &ShelfReading::of_cached_state()).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(manifest))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(manifest))));
         Ok(())
     }
 
@@ -3928,8 +3963,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 return Err(moved.refused("restore", intact));
             }
         };
-        *self.manifest_cache.lock().unwrap() =
-            CacheState::Loaded(Some((generation, Arc::new(next))));
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(next))));
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &ShelfReading::of_cached_state()).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -5323,6 +5357,130 @@ mod tests {
         }
     }
 
+    /// A commit whose cache write comes after a later commit's — held at any
+    /// one of its writes, a keep-versions switch's retirement of old
+    /// superblocks among them, while a streamed write commits — leaves the
+    /// cache on the later commit: the stream's path reads as streamed after
+    /// both, and after the next pass.
+    #[tokio::test]
+    async fn the_cache_holds_the_latest_commit_whatever_order_commits_finish_in() {
+        const STREAMED_PATH: &str = "stream/new.md";
+        let mut held = 0;
+        for writes in 0.. {
+            let (s, stop) = stopping_store();
+            let s = s.with_log(WRITER, K_LOG);
+            // Generations enough that the switch's commit retires one.
+            for (key, bytes) in [("a.md", b"a"), ("b.md", b"b"), ("c.md", b"c")] {
+                s.put(Path::new(key), bytes).await.unwrap();
+                s.pack_loose().await.unwrap();
+            }
+            stop.hold_after(writes);
+            // Held before its superblock, the switch finds the shelf moved by
+            // the stream and is refused; held after, it commits.
+            let switch = async {
+                match s.set_keep_versions(Path::new("a.md"), true).await {
+                    Err(ObjectStorageError::BackendError(e)) if e.contains("not committed") => Ok(()),
+                    done => done,
+                }
+            };
+            let stream = streamed(&s, STREAMED_PATH, STREAMED);
+            // Held at its superblock's write, the switch holds the commit
+            // lock, and the stream's commit waits for it.
+            if !a_pass_with_writes_at_the_hold(&stop, switch, stream, || s.commit_lock.try_lock().is_ok()).await {
+                break;
+            }
+            held += 1;
+            let owed: Vec<(&str, Option<&[u8]>)> =
+                vec![(STREAMED_PATH, Some(STREAMED)), ("a.md", Some(b"a")), ("c.md", Some(b"c"))];
+            reads_as(&s, &owed, &format!("after the switch held at write {writes}")).await;
+            s.pack_loose().await.unwrap();
+            reads_as(&s, &owed, &format!("after the next pass, write {writes}")).await;
+        }
+        assert!(held > 2, "the switch was held at only {held} writes");
+    }
+
+    /// Two streamed writes to one path, the later of which begins to commit
+    /// and does not land: the earlier one's content is what the store reads
+    /// after its commit and after the next pass, over a loose copy and over a
+    /// tombstone. The later stream takes nothing from the earlier one.
+    #[tokio::test]
+    async fn the_earlier_of_two_streams_to_one_path_is_what_the_store_reads_when_the_later_does_not_land() {
+        const PATH: &str = "stream/twice.md";
+        const FIRST: &[u8] = b"the stream that lands";
+        const SECOND: &[u8] = b"the stream that does not";
+        for tombstoned in [false, true] {
+            let (s, stop) = stopping_store();
+            s.put(Path::new("kept/packed.md"), b"packed, kept").await.unwrap();
+            if tombstoned {
+                s.put(Path::new(PATH), b"packed").await.unwrap();
+                s.pack_loose().await.unwrap();
+                s.delete(Path::new(PATH)).await.unwrap();
+            } else {
+                s.pack_loose().await.unwrap();
+            }
+            s.put(Path::new(PATH), b"written loose before the streams").await.unwrap();
+
+            let mut first = s.begin_stream(Path::new(PATH)).await.unwrap().unwrap();
+            first.push(FIRST).await.unwrap();
+            let mut second = s.begin_stream(Path::new(PATH)).await.unwrap().unwrap();
+            second.push(SECOND).await.unwrap();
+
+            // The first begins to commit, and is held at its first write.
+            stop.hold_after(0);
+            let commit = first.commit();
+            tokio::pin!(commit);
+            tokio::select! {
+                biased;
+                done = &mut commit => panic!("the first stream's commit wrote nothing: {done:?}"),
+                () = stop.held() => {}
+            }
+
+            // The second begins to commit, and fails at its first write.
+            stop.after(0);
+            assert!(second.commit().await.is_err(), "the second stream landed");
+            stop.resume();
+
+            stop.release();
+            commit.await.unwrap();
+            let owed: Vec<(&str, Option<&[u8]>)> = vec![(PATH, Some(FIRST)), ("kept/packed.md", Some(b"packed, kept"))];
+            let over = if tombstoned { "over a tombstone" } else { "over a loose copy" };
+            reads_as(&s, &owed, &format!("after the first stream's commit, {over}")).await;
+            s.pack_loose().await.unwrap();
+            reads_as(&s, &owed, &format!("after the next pass, {over}")).await;
+        }
+    }
+
+    /// A commit that lands on a shelf while scan recovery scans it is the
+    /// shelf's root pointer: recovery, finding a superblock listed by the time
+    /// it would commit, declines as it does at its start, and what the commit
+    /// wrote is what the store reads.
+    #[tokio::test]
+    async fn scan_recovery_declines_when_a_commit_lands_during_its_scan() {
+        let (s, stop) = stopping_store();
+        s.put(Path::new("a.md"), b"packed, before the superblocks were lost").await.unwrap();
+        s.pack_loose().await.unwrap();
+        wipe_superblocks(&s).await;
+
+        // Recovery finds no superblock and is held at its first read of a pack.
+        stop.hold_read_after(0);
+        let recovery = s.recover_by_scan();
+        tokio::pin!(recovery);
+        tokio::select! {
+            biased;
+            done = &mut recovery => panic!("recovery read no pack: {done:?}"),
+            () = stop.held() => {}
+        }
+
+        // A write is packed and committed on the shelf meanwhile.
+        s.put(Path::new("b.md"), b"committed during the scan").await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        stop.release();
+        let recovered = recovery.await.unwrap();
+        assert!(recovered.is_none(), "recovery committed over a shelf a commit had landed on: {recovered:?}");
+        assert_eq!(s.get(Path::new("b.md")).await.unwrap().as_ref(), b"committed during the scan");
+    }
+
     // ── compaction ──────────────────────────────────────────────────────────
 
     /// Every pack currently on disk.
@@ -6498,7 +6656,7 @@ mod tests {
     }
 
     /// Lose the root pointer, keeping every pack.
-    async fn wipe_superblocks(s: &TestStore) {
+    async fn wipe_superblocks<S: LooseObjectSource + 'static>(s: &PackedObjectStorage<S>) {
         for m in s
             .inner
             .list_sealed(Path::new(SUPERBLOCK_PREFIX))
