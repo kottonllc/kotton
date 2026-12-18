@@ -530,8 +530,8 @@ fn ended_unrotated_sentence(drops: u32, name: &str) -> String {
         n => format!("{n} drops you said at vaults that stand at"),
     };
     format!(
-        "{which} the relay '{name}' waited seven days for the vault to stop listing the pool, and ended without \
-         the invited key there rotating — `relay rotate {name}` rotates it."
+        "{which} the relay {name_quoted} waited seven days for the vault to stop listing the pool, and ended without \
+         the invited key there rotating — `relay rotate {name}` rotates it.", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -540,8 +540,8 @@ fn ended_unrotated_sentence(drops: u32, name: &str) -> String {
 /// finishes it, and the verb that does.
 fn begun_unanswered_sentence(name: &str) -> String {
     format!(
-        "The relay '{name}' never answered a set of the invited key's rotation begun there, and after seven days that \
-         rotation is no longer tried on its own — `relay rotate {name}` finishes it with the key kept here."
+        "The relay {name_quoted} never answered a set of the invited key's rotation begun there, and after seven days that \
+         rotation is no longer tried on its own — `relay rotate {name}` finishes it with the key kept here.", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -1115,9 +1115,9 @@ fn stopped_lines(unread: &[Unread]) -> String {
     for u in unread {
         let name = u.name.as_deref().unwrap_or("<name>");
         let which = match (u.service, &u.name) {
-            (Some(s), Some(n)) => format!("an operator credential for the {} '{n}'", s.word()),
+            (Some(s), Some(n)) => format!("an operator credential for the {} {n_quoted}", s.word(), n_quoted = kotton_wire::note::quoted(n)),
             (Some(s), None) => format!("an operator credential for a {} that names nothing", s.word()),
-            (None, Some(n)) => format!("an operator credential named '{n}' that says no service"),
+            (None, Some(n)) => format!("an operator credential named {n_quoted} that says no service", n_quoted = kotton_wire::note::quoted(n)),
             (None, None) => "an operator credential that names nothing".to_string(),
         };
         out.push_str(&format!(
@@ -1173,12 +1173,12 @@ pub(crate) fn first_form_dropped(forms: &[FirstForm]) -> String {
     for f in forms {
         let name = if f.name.is_empty() { "<name>" } else { f.name.as_str() };
         out.push_str(&format!(
-            "This desktop kept an operator credential for the host '{name}' in the `{}` form, which named one \
+            "This desktop kept an operator credential for the host {name_quoted} in the `{}` form, which named one \
              host's vault and relay together; it no longer reads that form, so it is dropped here, with \
              any key minted in that form and the relay keys kept beside it. Re-make it as two credentials, \
              each under its own key: `mint vault {name}` and `mint relay {name}`, each enrolled at its own \
              service. ",
-            kotton_peer::operator::FIRST_FORM
+            kotton_peer::operator::FIRST_FORM, name_quoted = kotton_wire::note::quoted(name)
         ));
         match &f.key {
             Some(key) => {
@@ -1530,7 +1530,7 @@ pub(crate) async fn forget(runtime: &DeviceRuntime, users: &UserRegistry, user_i
             Some(c) => c,
             None => {
                 return refused(format!(
-                    "this desktop holds no operator credential for the {word} '{name}', so there is nothing to forget"
+                    "this desktop holds no operator credential for the {word} {name_quoted}, so there is nothing to forget", name_quoted = kotton_wire::note::quoted(name)
                 ))
             }
         },
@@ -1558,7 +1558,7 @@ pub(crate) async fn forget(runtime: &DeviceRuntime, users: &UserRegistry, user_i
     };
     let drops_no_longer_owed = match dropped {
         Ok(n) => n,
-        Err(e) => return refused(format!("the {word} '{name}' was not forgotten: {e:#}")),
+        Err(e) => return refused(format!("the {word} {name_quoted} was not forgotten: {e:#}", name_quoted = kotton_wire::note::quoted(name))),
     };
     tracing::info!(
         user_id,
@@ -1766,8 +1766,9 @@ pub(crate) fn completes(
     let word = kind.word();
     if let Some(c) = kept.iter().find(|c| c.service() == kind && instance_key(c) == Some(line.key)) {
         return Err(format!(
-            "this desktop already operates the {word} at {} as '{}' — its line completes nothing more",
-            line.hint(), c.name
+            "this desktop already operates the {word} at {} as {} — its line completes nothing more",
+            line.hint(),
+            kotton_wire::note::quoted(&c.name)
         ));
     }
     let waiting = |n: &str| minted.iter().find(|t| minted_is(t, kind, n)).cloned();
@@ -1785,8 +1786,8 @@ pub(crate) fn completes(
         }
         return waiting(name).map(|text| Completes::Key { name: name.to_string(), text }).ok_or_else(|| {
             format!(
-                "this desktop has no key waiting for a {word} called '{name}' — the keys waiting for a {word} are: {}",
-                if names.is_empty() { "none".to_string() } else { names.join(", ") }
+                "this desktop has no key waiting for a {word} called {name_quoted} — the keys waiting for a {word} are: {}",
+                if names.is_empty() { "none".to_string() } else { names.join(", ") }, name_quoted = kotton_wire::note::quoted(name)
             )
         });
     }
@@ -1820,10 +1821,10 @@ fn reused(kept: &OperatorCredential, hint: &str) -> String {
     let word = kept.service().word();
     let name = &kept.name;
     format!(
-        "this desktop already keeps the key it minted for the {word} '{name}', and that key operates the {word} it \
+        "this desktop already keeps the key it minted for the {word} {name_quoted}, and that key operates the {word} it \
          completed; the {word} at {hint} was created for the same key, so one key operates two instances, and anyone \
          who sees both can tell they are one operator's. It is not completed. {}",
-        own_key(kept)
+        own_key(kept), name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -1837,10 +1838,10 @@ fn none_waiting_and_maybe_reused(kept: &OperatorCredential, hint: &str) -> Strin
     let name = &kept.name;
     format!(
         "this desktop minted no key waiting for a {word}, so this line completes nothing here. If the {word} at {hint} \
-         was created with the command printed for the {word} '{name}' you operate, one key now operates two \
+         was created with the command printed for the {word} {name_quoted} you operate, one key now operates two \
          instances, and anyone who sees both can tell they are one operator's — {} Otherwise a {word} is created for \
          a key you mint first: `mint {word} <a new name>`, then paste the line its creation returns.",
-        own_key(kept)
+        own_key(kept), name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -1924,7 +1925,7 @@ pub(crate) fn which_at_the_door(kind: Option<OperatedService>, names: &[String])
         "This desktop has {} keys minted for a {word} and waiting — {} — and a line does not say which one its {word} \
          was created for. Paste it at the terminal's `enrol <line>`, which asks which.",
         names.len(),
-        names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
+        names.iter().map(|n| kotton_wire::note::quoted(n)).collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -2109,8 +2110,8 @@ async fn held_to_the_line(
                     matched_not: false,
                     why: format!(
                         "the vault at {} did not answer under the key its line names, admitting the key minted for the \
-                         {word} '{name}': {e:#} — {kept_nothing}",
-                        line.hint()
+                         {word} {name_quoted}: {e:#} — {kept_nothing}",
+                        line.hint(), name_quoted = kotton_wire::note::quoted(name)
                     ),
                 }),
                 Err(_) => {
@@ -2165,7 +2166,7 @@ fn held_at_the_relays_door(
             matched_not: false,
             why: format!(
                 "the relay at {hint} proved the key its line names and answered the read made under the key minted \
-                 for the relay '{name}' as a set is answered, and not with the rule — {kept_nothing}"
+                 for the relay {name_quoted} as a set is answered, and not with the rule — {kept_nothing}", name_quoted = kotton_wire::note::quoted(name)
             ),
         }),
         Some(Err(RendezvousError::NotAdmitted)) => {
@@ -2180,7 +2181,7 @@ fn held_at_the_relays_door(
             matched_not: false,
             why: format!(
                 "the relay at {hint} proved the key its line names and did not answer as its operator under the key \
-                 minted for the relay '{name}' ({e}) — {kept_nothing}"
+                 minted for the relay {name_quoted} ({e}) — {kept_nothing}", name_quoted = kotton_wire::note::quoted(name)
             ),
         }),
         None => Err(NotHeld {
@@ -2227,7 +2228,7 @@ fn held_by_the_vaults_answer(
         matched_not: false,
         why: format!(
             "the vault at {hint} proved the key its line names and did not answer as its operator under the key \
-             minted for the {word} '{name}' ({why}) — {kept_nothing}, and the key still waits"
+             minted for the {word} {name_quoted} ({why}) — {kept_nothing}, and the key still waits", name_quoted = kotton_wire::note::quoted(name)
         ),
     };
     if said.is_none() {
@@ -2246,8 +2247,8 @@ fn held_by_the_vaults_answer(
             reached: Some(true),
             matched_not: true,
             why: format!(
-                "the vault at {hint} proved the key its line names and refused the key minted for the {word} '{name}': \
-                 {presented} — it was not created for that key; {kept_nothing}, and the key still waits"
+                "the vault at {hint} proved the key its line names and refused the key minted for the {word} {name_quoted}: \
+                 {presented} — it was not created for that key; {kept_nothing}, and the key still waits", name_quoted = kotton_wire::note::quoted(name)
             ),
         }),
         Asked::Unsure(why) => Err(not_told(why)),
@@ -2362,14 +2363,14 @@ fn reach_taken(name: &str, said: Option<anyhow::Result<UserResponse>>) -> Result
     match said {
         Some(Ok(UserResponse::Ok)) => Ok(()),
         Some(Ok(UserResponse::Error { message })) => {
-            Err(not_told(format!("the vault '{name}' refused: {}", kotton_wire::note::quoted_cut(&message))))
+            Err(not_told(format!("the vault {name_quoted} refused: {}", kotton_wire::note::quoted_cut(&message), name_quoted = kotton_wire::note::quoted(name))))
         }
         Some(Ok(other)) => Err(not_told(format!(
-            "the vault '{name}' answered {} where it was told its reach set",
-            kotton_wire::ipc::unasked(&other)
+            "the vault {name_quoted} answered {} where it was told its reach set",
+            kotton_wire::ipc::unasked(&other), name_quoted = kotton_wire::note::quoted(name)
         ))),
-        Some(Err(e)) => Err(not_told(format!("the vault '{name}' could not be reached: {e:#}"))),
-        None => Err(not_told(format!("the vault '{name}' did not answer within {}s", WITHIN.as_secs()))),
+        Some(Err(e)) => Err(not_told(format!("the vault {name_quoted} could not be reached: {e:#}", name_quoted = kotton_wire::note::quoted(name)))),
+        None => Err(not_told(format!("the vault {name_quoted} did not answer within {}s", WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name)))),
     }
 }
 
@@ -2380,7 +2381,7 @@ fn reach_taken(name: &str, said: Option<anyhow::Result<UserResponse>>) -> Result
 /// none is not sent. Answers why not when nothing was sent or the vault did not
 /// take it.
 async fn tell(net: &impl Wire, store: &UserStore, vault: &OperatorCredential, relays: &[RelayId]) -> Result<(), Unstood> {
-    let v = vault_key(vault).ok_or_else(|| not_told(format!("'{}' is a relay's credential", vault.name)))?;
+    let v = vault_key(vault).ok_or_else(|| not_told(format!("{} is a relay's credential", kotton_wire::note::quoted(&vault.name))))?;
     let kept = held(store).map_err(|e| not_told(format!("the operator credentials kept here do not open: {e:#}")))?;
     let keys = kept_keys(store).map_err(|e| not_told(format!("the relay keys kept here do not open: {e:#}")))?;
     let mut set = Vec::new();
@@ -2422,7 +2423,7 @@ async fn tell(net: &impl Wire, store: &UserStore, vault: &OperatorCredential, re
         return Err(if relays.is_empty() {
             Unstood {
                 why: UnstoodWhy::NoRelay,
-                reason: format!("this desktop operates no relay to tell the vault '{name}' of"),
+                reason: format!("this desktop operates no relay to tell the vault {name_quoted} of", name_quoted = kotton_wire::note::quoted(name)),
                 relays: Vec::new(),
             }
         } else {
@@ -2454,14 +2455,14 @@ async fn tell(net: &impl Wire, store: &UserStore, vault: &OperatorCredential, re
                 (
                     UnstoodWhy::Moved,
                     format!(
-                        "the relay at {} answers under another key than the one the vault '{name}' was told to stand at",
-                        moved.join(", ")
+                        "the relay at {} answers under another key than the one the vault {name_quoted} was told to stand at",
+                        moved.join(", "), name_quoted = kotton_wire::note::quoted(name)
                     ),
                 )
             } else {
                 let mut reason = format!(
-                    "none of the relays the vault '{name}' was told to stand at ({}) is one this desktop operates now",
-                    relays.iter().map(|r| r.hint.as_str()).collect::<Vec<_>>().join(", ")
+                    "none of the relays the vault {name_quoted} was told to stand at ({}) is one this desktop operates now",
+                    relays.iter().map(|r| r.hint.as_str()).collect::<Vec<_>>().join(", "), name_quoted = kotton_wire::note::quoted(name)
                 );
                 if !moved.is_empty() {
                     reason.push_str(&format!("; the relay at {} answers under another key", moved.join(", ")));
@@ -2564,8 +2565,8 @@ fn several(store: &UserStore, vault: &str) -> Unstood {
     Unstood {
         why: UnstoodWhy::Several,
         reason: format!(
-            "this desktop runs {} relays, and where the vault '{vault}' stands is yours to choose",
-            relays.len()
+            "this desktop runs {} relays, and where the vault {vault_quoted} stands is yours to choose",
+            relays.len(), vault_quoted = kotton_wire::note::quoted(vault)
         ),
         relays,
     }
@@ -2585,18 +2586,18 @@ async fn move_to(net: &impl Wire, store: &UserStore, credential: &OperatorCreden
     };
     let Some(to) = kept.iter().find(|c| is(c, OperatedService::Relay, relay)) else {
         return refused(format!(
-            "this desktop runs no relay called '{relay}' — the vault '{name}' stands where it did"
+            "this desktop runs no relay called {relay_quoted} — the vault {name_quoted} stands where it did", name_quoted = kotton_wire::note::quoted(name), relay_quoted = kotton_wire::note::quoted(relay)
         ));
     };
     let Some(key) = relay_key(to) else {
         return refused(format!(
-            "the relay '{relay}' showed no key when it was enrolled, so no vault can be told to stand at it — \
-             the vault '{name}' stands where it did"
+            "the relay {relay_quoted} showed no key when it was enrolled, so no vault can be told to stand at it — \
+             the vault {name_quoted} stands where it did", name_quoted = kotton_wire::note::quoted(name), relay_quoted = kotton_wire::note::quoted(relay)
         ));
     };
     match tell(net, store, credential, &[key]).await {
         Ok(()) => UserResponse::Ok,
-        Err(e) => refused(format!("the vault '{name}' was not moved: {e} — {}", e.remedy(name))),
+        Err(e) => refused(format!("the vault {name_quoted} was not moved: {e} — {}", e.remedy(name), name_quoted = kotton_wire::note::quoted(name))),
     }
 }
 
@@ -2610,7 +2611,7 @@ async fn stand(net: &impl Wire, store: &UserStore, credential: &OperatorCredenti
     let name = &credential.name;
     match stand_as_told(net, store, credential).await {
         Ok(()) => UserResponse::Ok,
-        Err(e) => refused(format!("the vault '{name}' is still not standing at a relay: {e} — {}", e.remedy(name))),
+        Err(e) => refused(format!("the vault {name_quoted} is still not standing at a relay: {e} — {}", e.remedy(name), name_quoted = kotton_wire::note::quoted(name))),
     }
 }
 
@@ -2762,8 +2763,8 @@ fn name_waiting(word: &str, name: &str) -> String {
 /// What `forget` says of an instance still running under the key.
 fn forget_refused_running(word: &str, name: &str, revoke: &str) -> String {
     format!(
-        "the {word} '{name}' is still running and stands this key as its operator, so it is not forgotten — \
-         destroy it first, or revoke the key there: `{revoke}`"
+        "the {word} {name_quoted} is still running and stands this key as its operator, so it is not forgotten — \
+         destroy it first, or revoke the key there: `{revoke}`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -2771,8 +2772,8 @@ fn forget_refused_running(word: &str, name: &str, revoke: &str) -> String {
 /// still stands the key.
 fn forget_refused_unsure(word: &str, name: &str, why: &str, revoke: &str) -> String {
     format!(
-        "the {word} '{name}' answers under its own key and did not say whether it still stands this one \
-         ({why}), so it is not forgotten — say it again, or revoke the key there first: `{revoke}`"
+        "the {word} {name_quoted} answers under its own key and did not say whether it still stands this one \
+         ({why}), so it is not forgotten — say it again, or revoke the key there first: `{revoke}`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -2795,11 +2796,11 @@ fn relay_did_not_admit_the_line(hint: &str, name: &str, key: &str, chosen: bool)
     };
     format!(
         "the relay at {hint} proved the key its line names and, asked as its operator under the key minted \
-         for the relay '{name}', did not admit the request, by its own word, without saying why — \
+         for the relay {name_quoted}, did not admit the request, by its own word, without saying why — \
          {KEPT_NOTHING}. It means one of two things. This key may not be one of its operators: {another}, \
          enrol the key at its host first (`{}`), then `enrol` its line again. Or the relay may be of a build \
          before an operator's ask, which it does not know: upgrade it, then `enrol` its line again.",
-        enrol_at(OperatedService::Relay, key)
+        enrol_at(OperatedService::Relay, key), name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -2809,11 +2810,11 @@ fn relay_did_not_admit_the_line(hint: &str, name: &str, key: &str, chosen: bool)
 /// any other route.
 fn relay_did_not_admit(name: &str, key: &str) -> String {
     format!(
-        "the relay '{name}' did not admit the request, by its own word, without saying why, and nothing was said \
+        "the relay {name_quoted} did not admit the request, by its own word, without saying why, and nothing was said \
          to it by any other route. It means one of two things. This desktop's key for it may not be one of its \
          operators: enrol it at the relay's host (`{}`). Or the relay may be of a build before an operator's \
          ask, which it does not know: upgrade the relay.",
-        enrol_at(OperatedService::Relay, key)
+        enrol_at(OperatedService::Relay, key), name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -2821,58 +2822,58 @@ fn relay_did_not_admit(name: &str, key: &str) -> String {
 /// credential for.
 fn no_vault_key_for_the_admit(name: &str) -> String {
     format!(
-        "this desktop holds no operator credential for the vault '{name}', so it has no vault key to hold \
-         the admit to — `mint vault {name}` and `enrol <the vault's line>` first"
+        "this desktop holds no operator credential for the vault {name_quoted}, so it has no vault key to hold \
+         the admit to — `mint vault {name}` and `enrol <the vault's line>` first", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of an invite from a relay that showed no key when enrolled.
 fn relay_showed_no_key_for_an_invite(name: &str) -> String {
     format!(
-        "this desktop holds no key for the relay '{name}': it was enrolled by its address alone, so an invite \
-         could not name it — hold it by its line: `mint relay <a new name>`, then `enrol <its line>`"
+        "this desktop holds no key for the relay {name_quoted}: it was enrolled by its address alone, so an invite \
+         could not name it — hold it by its line: `mint relay <a new name>`, then `enrol <its line>`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of an invite from a relay with no invite key kept yet.
 fn relay_has_no_invite_key(name: &str) -> String {
     format!(
-        "the relay '{name}' has no key for the people you invite, or none to hand on to theirs, yet — \
-         `relay rule {name} people_i_invite` mints them and sets the rule that reads them"
+        "the relay {name_quoted} has no key for the people you invite, or none to hand on to theirs, yet — \
+         `relay rule {name} people_i_invite` mints them and sets the rule that reads them", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of a rotation at a relay that showed no key when enrolled.
 fn relay_showed_no_key_for_a_rotation(name: &str) -> String {
     format!(
-        "the relay '{name}' showed no key of its own when it was enrolled, so nothing can name it to rotate its \
-         key — hold it under a key of its own: `mint relay <a new name>`, then `enrol <its line>`"
+        "the relay {name_quoted} showed no key of its own when it was enrolled, so nothing can name it to rotate its \
+         key — hold it under a key of its own: `mint relay <a new name>`, then `enrol <its line>`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of a rotation at a relay with no keys kept yet.
 fn relay_has_no_key_to_rotate(name: &str) -> String {
     format!(
-        "the relay '{name}' has no key for the people you invite yet, so there is none to rotate — \
-         `relay rule {name} people_i_invite` mints it and sets the rule that reads it"
+        "the relay {name_quoted} has no key for the people you invite yet, so there is none to rotate — \
+         `relay rule {name} people_i_invite` mints it and sets the rule that reads it", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of an invite from a relay whose rule admits only the operator's devices.
 fn relay_admits_only_the_operators(name: &str) -> String {
     format!(
-        "the relay '{name}' admits only your own devices, so an invite would admit nobody — \
-         `relay rule {name} people_i_invite` first"
+        "the relay {name_quoted} admits only your own devices, so an invite would admit nobody — \
+         `relay rule {name} people_i_invite` first", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
 /// The refusal of a rule for a relay that showed no key when enrolled.
 fn relay_showed_no_key_for_a_rule(name: &str, relay: &str) -> String {
     format!(
-        "the relay '{name}' showed no key of its own when it was enrolled, so nothing can name it — a relay \
+        "the relay {name_quoted} showed no key of its own when it was enrolled, so nothing can name it — a relay \
          from before 2026-09-29 at {relay}. Upgrade it; a relay of today prints its line at every start. Hold \
          it under a key of its own — `mint relay <a new name>`, enrol the key at the relay's terminal, then \
-         `enrol <its line>`"
+         `enrol <its line>`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -2881,8 +2882,8 @@ fn relay_showed_no_key_for_a_rule(name: &str, relay: &str) -> String {
 pub(crate) fn no_credential_sentence(service: OperatedService, name: &str) -> String {
     let word = service.word();
     format!(
-        "this desktop holds no operator credential for the {word} '{name}' — `mint {word} {name}`, \
-         paste the command it prints at the {word}'s host, then `enrol <the line its creation printed>`"
+        "this desktop holds no operator credential for the {word} {name_quoted} — `mint {word} {name}`, \
+         paste the command it prints at the {word}'s host, then `enrol <the line its creation printed>`", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -3089,8 +3090,8 @@ async fn speak_by(
     let reach = told.as_ref().and_then(|t| t.relays.first()).map(|r| r.hint.as_str());
     let answer = match tokio::time::timeout(WITHIN, net.vault(&store, &credential, reach, requests_for(verb))).await {
         Ok(Ok(answer)) => from_the_vault(answer),
-        Ok(Err(e)) => return refused(format!("the vault '{name}' could not be reached: {e:#}")),
-        Err(_) => return refused(format!("the vault '{name}' did not answer within {}s", WITHIN.as_secs())),
+        Ok(Err(e)) => return refused(format!("the vault {name_quoted} could not be reached: {e:#}", name_quoted = kotton_wire::note::quoted(name))),
+        Err(_) => return refused(format!("the vault {name_quoted} did not answer within {}s", WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name))),
     };
     let _one = one_at_a_time(&store).await;
     // An invite for a name a drop waits for, answered as the invite: the
@@ -3165,7 +3166,7 @@ async fn drop_pool(
 ) -> UserResponse {
     let name = credential.name.as_str();
     let Some(vault) = vault_key(credential).map(hex::encode) else {
-        return refused(format!("'{name}' is a relay's credential, and a drop is the vault's"));
+        return refused(format!("{name_quoted} is a relay's credential, and a drop is the vault's", name_quoted = kotton_wire::note::quoted(name)));
     };
     let _one = one_at_a_time(store).await;
     let keys = match kept_keys(store) {
@@ -3205,20 +3206,20 @@ async fn drop_pool(
     let (answer, unanswered) = match tokio::time::timeout(WITHIN, net.vault(store, credential, reach, requests)).await {
         Ok(Ok(answer)) => (from_the_vault(answer), None),
         Ok(Err(e)) => (
-            refused(format!("the vault '{name}' could not be reached: {e:#}")),
+            refused(format!("the vault {name_quoted} could not be reached: {e:#}", name_quoted = kotton_wire::note::quoted(name))),
             Some(format!(
-                "the vault '{name}' could not be reached: {e:#} — the drop may not have reached it, and the invited key \
+                "the vault {name_quoted} could not be reached: {e:#} — the drop may not have reached it, and the invited key \
                  rotates when the vault is next reached within seven days and no longer lists '{pool}'; a drop still \
-                 waiting then ends, and your next verb says so, with `relay rotate`"
+                 waiting then ends, and your next verb says so, with `relay rotate`", name_quoted = kotton_wire::note::quoted(name)
             )),
         ),
         Err(_) => (
-            refused(format!("the vault '{name}' did not answer within {}s", WITHIN.as_secs())),
+            refused(format!("the vault {name_quoted} did not answer within {}s", WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name))),
             Some(format!(
-                "the vault '{name}' did not answer the drop within {}s — the drop may not have reached it, and the invited \
+                "the vault {name_quoted} did not answer the drop within {}s — the drop may not have reached it, and the invited \
                  key rotates when the vault is next reached within seven days and no longer lists '{pool}'; a drop \
                  still waiting then ends, and your next verb says so, with `relay rotate`",
-                WITHIN.as_secs()
+                WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name)
             )),
         ),
     };
@@ -3227,8 +3228,8 @@ async fn drop_pool(
     match unanswered {
         Some(_) if owed.is_empty() => answer,
         Some(_) if matches!(&looked, Looked::Read { gone, finished: true } if gone.iter().any(|g| g == pool)) => refused(format!(
-            "the vault '{name}' gave no answer to the drop, and no longer lists '{pool}': the invited key rotated at each \
-             relay it stands at that you operate"
+            "the vault {name_quoted} gave no answer to the drop, and no longer lists '{pool}': the invited key rotated at each \
+             relay it stands at that you operate", name_quoted = kotton_wire::note::quoted(name)
         )),
         Some(waits) => refused(waits),
         None => answer,
@@ -3256,16 +3257,16 @@ async fn kept_there(net: &impl Wire, store: &UserStore, credential: &OperatorCre
             if tenants.iter().any(|t| t.user_id == pool) {
                 return None;
             }
-            format!("the vault '{name}' keeps no pool named '{pool}' — nothing was dropped and nothing is kept, so no key rotates")
+            format!("the vault {name_quoted} keeps no pool named '{pool}' — nothing was dropped and nothing is kept, so no key rotates", name_quoted = kotton_wire::note::quoted(name))
         }
         Ok(Ok(other)) => format!(
-            "the drop was not sent: the vault '{name}' was asked whether it keeps '{pool}' and answered: {}",
-            kotton_wire::ipc::answer_said(&other)
+            "the drop was not sent: the vault {name_quoted} was asked whether it keeps '{pool}' and answered: {}",
+            kotton_wire::ipc::answer_said(&other), name_quoted = kotton_wire::note::quoted(name)
         ),
-        Ok(Err(e)) => format!("the drop was not sent: the vault '{name}' could not be asked whether it keeps '{pool}': {e:#}"),
+        Ok(Err(e)) => format!("the drop was not sent: the vault {name_quoted} could not be asked whether it keeps '{pool}': {e:#}", name_quoted = kotton_wire::note::quoted(name)),
         Err(_) => format!(
-            "the drop was not sent: the vault '{name}' was asked whether it keeps '{pool}' and did not answer within {}s",
-            WITHIN.as_secs()
+            "the drop was not sent: the vault {name_quoted} was asked whether it keeps '{pool}' and did not answer within {}s",
+            WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name)
         ),
     }))
 }
@@ -3630,8 +3631,8 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
     use kotton_net::rendezvous::RendezvousError;
     let not_kept = |why: &str, held: &kotton_wire::relay::RuleHeld| {
         refused(format!(
-            "the relay '{name}' did not keep the set, and nothing changed there: {why}; it holds {}",
-            rule_word(held.rule)
+            "the relay {name_quoted} did not keep the set, and nothing changed there: {why}; it holds {}",
+            rule_word(held.rule), name_quoted = kotton_wire::note::quoted(name)
         ))
     };
     match said {
@@ -3643,12 +3644,12 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
         Ok(OperatorAnswer::CouldNotKeep(held)) => not_kept("the relay could not keep it", &held),
         Err(RendezvousError::NotAdmitted) => refused(relay_did_not_admit(name, &hex::encode(key.verifying_key().to_bytes()))),
         Err(RendezvousError::NoAnswer { set: true }) => refused(format!(
-            "the relay '{name}' did not answer, so the set may have been kept there: said again, the rule is read \
-             there first"
+            "the relay {name_quoted} did not answer, so the set may have been kept there: said again, the rule is read \
+             there first", name_quoted = kotton_wire::note::quoted(name)
         )),
-        Err(RendezvousError::NoAnswer { set: false }) => refused(format!("the relay '{name}' did not answer")),
-        Err(e @ RendezvousError::NotTheRelay(_)) => refused(format!("the relay '{name}' could not be reached: {e}")),
-        Err(e @ RendezvousError::NotRecorded) => refused(format!("the relay '{name}' was not set: {e}")),
+        Err(RendezvousError::NoAnswer { set: false }) => refused(format!("the relay {name_quoted} did not answer", name_quoted = kotton_wire::note::quoted(name))),
+        Err(e @ RendezvousError::NotTheRelay(_)) => refused(format!("the relay {name_quoted} could not be reached: {e}", name_quoted = kotton_wire::note::quoted(name))),
+        Err(e @ RendezvousError::NotRecorded) => refused(format!("the relay {name_quoted} was not set: {e}", name_quoted = kotton_wire::note::quoted(name))),
     }
 }
 
@@ -3658,10 +3659,10 @@ fn rule_answer(said: Result<OperatorAnswer, kotton_net::rendezvous::RendezvousEr
 /// set left unanswered is said again only after a read there.
 fn set_not_answered_within(name: &str) -> String {
     format!(
-        "the relay '{name}' gave no answer within {}s, so the set may have been kept there, or may yet be said: \
+        "the relay {name_quoted} gave no answer within {}s, so the set may have been kept there, or may yet be said: \
          what this device says to it as its operator after that set waits until the set is answered or its wait \
          has passed, and a set it did not answer is said again only after the rule is read there",
-        WITHIN.as_secs()
+        WITHIN.as_secs(), name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -3686,7 +3687,7 @@ fn rule_word(rule: AdmissionRule) -> &'static str {
 async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorCredential) -> UserResponse {
     let name = credential.name.as_str();
     let Operates::Relay { url, key, .. } = &credential.operates else {
-        return refused(format!("'{name}' is a vault's credential, and a relay's invite is the relay's"));
+        return refused(format!("{name_quoted} is a vault's credential, and a relay's invite is the relay's", name_quoted = kotton_wire::note::quoted(name)));
     };
     let Some(id) = *key else {
         return refused(relay_showed_no_key_for_an_invite(name));
@@ -3707,7 +3708,7 @@ async fn relay_invite(net: &impl Wire, store: &UserStore, credential: &OperatorC
     // before the relay is asked anything.
     let addresses = match kotton_wire::address::AddressList::of_relay_url(url) {
         Ok(addresses) => addresses,
-        Err(why) => return refused(format!("the relay '{name}' is held at an address that is none of a relay's: {why}")),
+        Err(why) => return refused(format!("the relay {name_quoted} is held at an address that is none of a relay's: {why}", name_quoted = kotton_wire::note::quoted(name))),
     };
     match read_rule(net, store, credential).await {
         UserResponse::RelayRule { rule: AdmissionRule::OnlyMyDevices } => refused(relay_admits_only_the_operators(name)),
@@ -3765,7 +3766,7 @@ async fn rotate_invited(
 ) -> UserResponse {
     let name = credential.name.as_str();
     let Operates::Relay { key, .. } = &credential.operates else {
-        return refused(format!("'{name}' is a vault's credential, and a relay's key is the relay's"));
+        return refused(format!("{name_quoted} is a vault's credential, and a relay's key is the relay's", name_quoted = kotton_wire::note::quoted(name)));
     };
     let Some(id) = *key else {
         return refused(relay_showed_no_key_for_a_rotation(name));
@@ -3856,8 +3857,8 @@ async fn finish_begun(
             .collect(),
         Err(e) => {
             return refused(format!(
-                "the rotation begun at the relay '{name}' was not finished: the drops waiting for a rotation do not \
-                 open, and finishing it answers those marked minted there: {e:#}"
+                "the rotation begun at the relay {name_quoted} was not finished: the drops waiting for a rotation do not \
+                 open, and finishing it answers those marked minted there: {e:#}", name_quoted = kotton_wire::note::quoted(name)
             ))
         }
     };
@@ -3882,10 +3883,10 @@ async fn finish_begun(
 /// the note of drops ended is.
 fn rotation_finished_sentence(name: &str) -> String {
     format!(
-        "the relay '{name}' now holds the invited key kept here since an earlier rotation the relay had not \
+        "the relay {name_quoted} now holds the invited key kept here since an earlier rotation the relay had not \
          answered: this saying finished that rotation and minted no new key — say `relay rotate {name}` again only \
          to rotate anew, for a pool dropped since, and a rotation that follows this one refuses a device still \
-         invited that has not reconnected to its vault"
+         invited that has not reconnected to its vault", name_quoted = kotton_wire::note::quoted(name)
     )
 }
 
@@ -3931,7 +3932,7 @@ async fn found_gone(
 /// none says nothing to the relay, and names the act that mends it.
 async fn read_rule(net: &impl Wire, store: &UserStore, credential: &OperatorCredential) -> UserResponse {
     let Operates::Relay { url, key, .. } = &credential.operates else {
-        return refused(format!("'{}' is a vault's credential, and a rule is the relay's", credential.name));
+        return refused(format!("{} is a vault's credential, and a rule is the relay's", kotton_wire::note::quoted(&credential.name)));
     };
     let Some(key) = key else {
         return refused(relay_showed_no_key_for_a_rule(&credential.name, url));
@@ -3996,7 +3997,7 @@ async fn set_rule_minting(
     let runtime = net.runtime();
     let name = credential.name.as_str();
     let Operates::Relay { url: relay, key, .. } = &credential.operates else {
-        return refused(format!("'{name}' is a vault's credential, and a rule is the relay's"));
+        return refused(format!("{name_quoted} is a vault's credential, and a rule is the relay's", name_quoted = kotton_wire::note::quoted(name)));
     };
     let Some(id) = *key else {
         return refused(relay_showed_no_key_for_a_rule(name, relay));
@@ -4071,7 +4072,7 @@ async fn set_rule_minting(
             continue;
         }
         if let Err(e) = tell(net, store, vault, &set).await {
-            return refused(format!("the vault '{}' did not take the relay's keys: {e}", vault.name));
+            return refused(format!("the vault {} did not take the relay's keys: {e}", kotton_wire::note::quoted(&vault.name)));
         }
     }
     if let Some(m) = AdmissionKey::parse(&keys.mine) {
@@ -4094,7 +4095,7 @@ async fn set_rule_minting(
     // what did change.
     let key_of = |text: &str| AdmissionKey::parse(text).map(|k| k.to_bytes());
     let (Some(mine), Some(invited), Some(opens)) = (key_of(&keys.mine), key_of(&keys.invited), key_of(&keys.opens)) else {
-        return refused(format!("the relay '{name}'s keys kept here do not read, so nothing was said to it"));
+        return refused(format!("the keys kept here for the relay {name_quoted} do not read, so nothing was said to it", name_quoted = kotton_wire::note::quoted(name)));
     };
     let set = OperatorSays::Set { rule, mine: Some(mine), invited: Some(invited), opens: Some(opens) };
     let Ok(said) = tokio::time::timeout(WITHIN, net.relay(store, &relay, &id, &credential.key, &set)).await else {
@@ -4178,14 +4179,14 @@ mod tests {
         let why = || {
             Err::<(), _>(Unstood {
                 why: UnstoodWhy::NotTold,
-                reason: "the vault 'kotton' could not be reached".into(),
+                reason: "the vault `kotton` could not be reached".into(),
                 relays: Vec::new(),
             })
         };
         match kept_answer("kotton".into(), OperatedService::Vault, why()) {
             UserResponse::OperatorEnrolled { name, service, unstood } => {
                 assert_eq!((name.as_str(), service), ("kotton", OperatedService::Vault));
-                assert_eq!(unstood.map(|u| (u.why, u.reason)), Some((UnstoodWhy::NotTold, "the vault 'kotton' could not be reached".into())));
+                assert_eq!(unstood.map(|u| (u.why, u.reason)), Some((UnstoodWhy::NotTold, "the vault `kotton` could not be reached".into())));
             }
             other => panic!("a kept enrol was answered {other:?}"),
         }
@@ -4264,12 +4265,12 @@ mod tests {
         assert_eq!(completes(&[], &several, Some("home"), &line), Ok(key("home", &several[2])));
         assert_eq!(completes(&[], &several, Some("attic"), &line), Ok(key("attic", &several[1])));
         let nope = completes(&[], &several, Some("nope"), &line).unwrap_err();
-        assert!(nope.contains("no key waiting for a vault called 'nope'") && nope.contains("attic, home"), "{nope}");
+        assert!(nope.contains("no key waiting for a vault called `nope`") && nope.contains("attic, home"), "{nope}");
         assert_eq!(completes(&[], &several, None, &relay_line), Ok(key("gate", &several[0])), "a relay's line is not asked about vaults");
 
         let operated = OperatorCredential { operates: Operates::Vault { vault: [9u8; 32], addr: None }, ..a_vault("old") };
         let again = completes(&[operated], &waiting, None, &line).unwrap_err();
-        assert!(again.contains("already operates the vault at 203.0.113.9:7710 as 'old'"), "{again}");
+        assert!(again.contains("already operates the vault at 203.0.113.9:7710 as `old`"), "{again}");
 
         let kept = a_vault("kotton");
         let revoke = format!("`kvaultd operator revoke {}`", hex::encode(kept.key.verifying_key().to_bytes()));
@@ -4357,7 +4358,7 @@ mod tests {
         let chosen = held_at_the_relays_door(&credential, &line, true, not_admitted()).unwrap_err();
         assert_eq!((chosen.reached, chosen.matched_not), (Some(true), false), "{chosen:?}");
         assert!(
-            chosen.why.contains("the relay at http://203.0.113.9:7700 proved the key its line names and, asked as its operator under the key minted for the relay 'gate', did not admit the request, by its own word"),
+            chosen.why.contains("the relay at http://203.0.113.9:7700 proved the key its line names and, asked as its operator under the key minted for the relay `gate`, did not admit the request, by its own word"),
             "{}",
             chosen.why
         );
@@ -4400,7 +4401,7 @@ mod tests {
         let not_here = held_by_the_vaults_answer(&credential, &line, Some(Err(not_admitted))).unwrap_err();
         assert_eq!((not_here.reached, not_here.matched_not), (Some(true), true), "{not_here:?}");
         assert!(
-            not_here.why.contains("the vault at 203.0.113.7:7444 proved the key its line names and refused the key minted for the vault 'home'"),
+            not_here.why.contains("the vault at 203.0.113.7:7444 proved the key its line names and refused the key minted for the vault `home`"),
             "{}",
             not_here.why
         );
@@ -4456,7 +4457,7 @@ mod tests {
         let store = a_store(&temp);
         let runtime = a_runtime(&temp).await;
         let message = refusal(stand(&Live(&runtime, &UserRegistry::new()), &store, &a_vault("kotton")).await);
-        assert!(message.contains("operates no relay to tell the vault 'kotton' of"), "{message}");
+        assert!(message.contains("operates no relay to tell the vault `kotton` of"), "{message}");
         assert!(message.contains("`enrol <the relay's line>`"), "{message}");
     }
 
@@ -4637,7 +4638,7 @@ mod tests {
         };
         keep_credentials(&store, &[vault.clone(), keyless]).unwrap();
         let message = refusal(move_to(&Live(&runtime, &UserRegistry::new()), &store, &vault, "gate").await);
-        assert!(message.contains("runs no relay called 'gate'"), "{message}");
+        assert!(message.contains("runs no relay called `gate`"), "{message}");
         let message = refusal(move_to(&Live(&runtime, &UserRegistry::new()), &store, &vault, "old").await);
         assert!(message.contains("showed no key"), "{message}");
         assert!(stands(&store).unwrap().is_empty(), "nothing was told");
@@ -4688,7 +4689,7 @@ mod tests {
         let [at_vault, at_relay] = revoke_at_each_service(&old_public);
         for words in [
             "kotton-operator 1",
-            "the host 'kotton'",
+            "the host `kotton`",
             "`mint vault kotton`",
             "`mint relay kotton`",
             &format!("`{at_vault}`"),
@@ -4768,13 +4769,13 @@ mod tests {
         let [vault_revoke, _] = revoke_at_each_service(&vault_public);
         let [_, relay_revoke] = revoke_at_each_service(&porch_public);
         for words in [
-            "the vault 'kotton'",
+            "the vault `kotton`",
             "still enrolled at the vault",
             &format!("`{vault_revoke}`"),
             "`mint vault kotton`",
             "`kvaultd operator enrol <the new key>`",
             "`enrol <the vault's line>`",
-            "the relay 'porch'",
+            "the relay `porch`",
             "still enrolled at the relay",
             &format!("`{relay_revoke}`"),
             "`mint relay porch`",
@@ -4804,7 +4805,7 @@ mod tests {
         kotton_store::runtime::private::write(&store, KEPT, &serde_json::to_vec(&[first, a_vault("kotton").to_text()]).unwrap())
             .unwrap();
         let both = drop_unread(&store).unwrap().expect("both are said");
-        assert!(both.contains("the vault 'kotton'") && both.contains("the host 'attic'"), "{both}");
+        assert!(both.contains("the vault `kotton`") && both.contains("the host `attic`"), "{both}");
         assert_eq!(both.matches(SAID_AGAIN).count(), 1, "{both}");
         assert_eq!(kept_texts(&store), Vec::<String>::new());
     }
@@ -4847,7 +4848,7 @@ mod tests {
         keep_keys(&store, &[]).unwrap();
         let said = drop_unread(&store).unwrap().expect("both are said once the store opens");
         let [revoke, _] = revoke_at_each_service(&hex::encode(vault.key.verifying_key().to_bytes()));
-        assert!(said.contains(&format!("`{revoke}`")) && said.contains("the host 'attic'"), "{said}");
+        assert!(said.contains(&format!("`{revoke}`")) && said.contains("the host `attic`"), "{said}");
         assert_eq!(kept_texts(&store), Vec::<String>::new());
     }
 
@@ -5560,7 +5561,7 @@ mod tests {
                 other => panic!("a name with no credential was answered {other:?}"),
             };
             for words in [
-                format!("no operator credential for the {word} 'attic'"),
+                format!("no operator credential for the {word} `attic`"),
                 format!("`mint {word} attic`"),
                 format!("paste the command it prints at the {word}'s host"),
                 "`enrol <the line its creation printed>`".to_string(),
@@ -5591,7 +5592,7 @@ mod tests {
         keep_credentials(&store, &[home.clone(), gate.clone()]).unwrap();
 
         match forget(&runtime, &users, "lee", OperatedService::Vault, "attic").await {
-            UserResponse::Error { message } => assert!(message.contains("no operator credential for the vault 'attic'"), "{message}"),
+            UserResponse::Error { message } => assert!(message.contains(&format!("no operator credential for the vault {}", kotton_wire::note::quoted("attic"))), "{message}"),
             other => panic!("a name not held was forgotten: {other:?}"),
         }
         for (service, name, credential) in [(OperatedService::Vault, "home", &home), (OperatedService::Relay, "gate", &gate)] {
@@ -5767,6 +5768,68 @@ mod tests {
         }
     }
 
+    /// **Every refusal of an operator verb that names a credential prints the name by
+    /// `quoted`** (kottonllc/kotton#637; kottonllc/kotton#597, 43A), not between apostrophes
+    /// as stored: the verbs' refusals of a name not held, of a forget that is not done, of a
+    /// line that completes nothing or for a key already kept, of a relay or vault that did
+    /// not admit, show a key, answer or rotate, and of a credential of the other service. Over
+    /// a name of each class `shown` escapes: each line holds `quoted(name)`, and outside its
+    /// backticks the name is printed nowhere, as typed or between apostrophes.
+    #[tokio::test]
+    async fn every_refusal_of_an_operator_verb_that_names_a_credential_prints_it_by_quoted() {
+        use kotton_wire::note::quoted;
+        let names = ["\u{202e}enohp", "ph\u{200d}one", "ph\u{e000}one", "ph\u{378}one", "ph\u{115f}one", "ph\u{2800}one", "\u{301}phone", "a\\b", "a`b", "it's"];
+        let key = hex::encode([4u8; 32]);
+        let revoke = "kvaultd operator revoke <key>";
+        for name in names {
+            let temp = tempfile::tempdir().unwrap();
+            let store = std::sync::Arc::new(a_store(&temp));
+            let runtime = a_runtime(&temp).await;
+            let users = UserRegistry::new();
+            users.install_for_a_case("lee".to_string(), store.clone());
+            let vault = a_vault(name);
+            let relay = a_relay(name, "http://203.0.113.9:7700", [5u8; 32]);
+            let mut said: Vec<(&str, String)> = vec![
+                ("ended_unrotated_sentence", ended_unrotated_sentence(1, name)),
+                ("ended_unrotated_sentence", ended_unrotated_sentence(2, name)),
+                ("begun_unanswered_sentence", begun_unanswered_sentence(name)),
+                ("forget_refused_running", forget_refused_running("vault", name, revoke)),
+                ("forget_refused_unsure", forget_refused_unsure("relay", name, "it said nothing", revoke)),
+                ("relay_did_not_admit_the_line", relay_did_not_admit_the_line("203.0.113.9:7700", name, &key, true)),
+                ("relay_did_not_admit_the_line", relay_did_not_admit_the_line("203.0.113.9:7700", name, &key, false)),
+                ("relay_did_not_admit", relay_did_not_admit(name, &key)),
+                ("no_vault_key_for_the_admit", no_vault_key_for_the_admit(name)),
+                ("relay_showed_no_key_for_an_invite", relay_showed_no_key_for_an_invite(name)),
+                ("relay_has_no_invite_key", relay_has_no_invite_key(name)),
+                ("relay_showed_no_key_for_a_rotation", relay_showed_no_key_for_a_rotation(name)),
+                ("relay_has_no_key_to_rotate", relay_has_no_key_to_rotate(name)),
+                ("relay_admits_only_the_operators", relay_admits_only_the_operators(name)),
+                ("relay_showed_no_key_for_a_rule", relay_showed_no_key_for_a_rule(name, "http://203.0.113.9:7700")),
+                ("no_credential_sentence", no_credential_sentence(OperatedService::Vault, name)),
+                ("rotation_finished_sentence", rotation_finished_sentence(name)),
+                ("set_not_answered_within", set_not_answered_within(name)),
+                ("reused", reused(&vault, "203.0.113.9:7710")),
+                ("none_waiting_and_maybe_reused", none_waiting_and_maybe_reused(&relay, "http://203.0.113.9:7700")),
+                ("which_at_the_door", which_at_the_door(Some(OperatedService::Vault), &[name.to_string(), "home".to_string()])),
+            ];
+            match forget(&runtime, &users, "lee", OperatedService::Relay, name).await {
+                UserResponse::Error { message } => said.push(("forget of a name not held", message)),
+                other => panic!("{name:?}: a name not held was forgotten: {other:?}"),
+            }
+            for (from, line) in &said {
+                assert!(line.contains(&quoted(name)), "{name:?}: {from} did not print the name by quoted: {line:?}");
+                assert!(!line.contains(&format!("'{name}'")), "{name:?}: {from} printed the name between apostrophes: {line:?}");
+                let parts: Vec<&str> = line.split('`').collect();
+                if !name.contains('`') {
+                    assert!(parts.len() % 2 == 1, "{name:?}: {from}: {line:?}");
+                    for part in parts.iter().step_by(2) {
+                        assert!(!part.contains(name), "{name:?}: {from} printed the name as stored outside its backticks: {line:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// **A kept relay credential that showed no key reads as it did**: no sentence.
     #[test]
     fn a_kept_relay_that_showed_no_key_carries_no_sentence() {
@@ -5904,7 +5967,7 @@ mod tests {
             let Asked::Unsure(read) = vault_said(refused()) else { panic!("an `Error` was said as the key standing or revoked") };
             assert_eq!(read, format!("the vault answered: {}", quoted_cut(text)));
             let told = reach_taken("home", refused()).expect_err("an `Error` took the reach set").reason;
-            assert_eq!(told, format!("the vault 'home' refused: {}", quoted_cut(text)));
+            assert_eq!(told, format!("the vault `home` refused: {}", quoted_cut(text)));
             for said in [&read, &told] {
                 assert!(!said.contains('\n') && !said.contains(text), "{said}");
             }
@@ -5914,7 +5977,7 @@ mod tests {
         let unasked = || Some(Ok(UserResponse::VaultFull { held: 17, quota: 9 }));
         assert_eq!(vault_said(unasked()), Asked::Unsure("the vault answered `VaultFull`".into()));
         let told = reach_taken("home", unasked()).expect_err("an answer not asked for took the reach set").reason;
-        assert_eq!(told, "the vault 'home' answered `VaultFull` where it was told its reach set");
+        assert_eq!(told, "the vault `home` answered `VaultFull` where it was told its reach set");
         assert!(reach_taken("home", Some(Ok(UserResponse::Ok))).is_ok());
     }
 
@@ -5946,7 +6009,7 @@ mod tests {
             let key = ed25519_dalek::SigningKey::from_bytes(&[0x4b; 32]);
             let own = rule_answer(Ok(OperatorAnswer::CouldNotKeep(held)), "gate", &key);
             let said = crate::logged(|| line("gate", &own));
-            assert!(said.contains("answer=the relay 'gate' did not keep the set, and nothing changed there: the relay could not keep it"), "{said}");
+            assert!(said.contains("answer=the relay `gate` did not keep the set, and nothing changed there: the relay could not keep it"), "{said}");
             assert!(!said.contains("Error {") && !said.contains("message:"), "the answer was logged by its fields: {said}");
         }
     }
@@ -6604,7 +6667,7 @@ mod tests {
         assert_eq!(fake.said(), ["Tenants"], "a drop of a name never kept was sent");
         assert_eq!(
             refusal(answer),
-            "the vault 'home' keeps no pool named 'sam' — nothing was dropped and nothing is kept, so no key rotates"
+            "the vault `home` keeps no pool named 'sam' — nothing was dropped and nothing is kept, so no key rotates"
         );
         assert!(kotton_store::runtime::private::read(&store, DROPS).unwrap().is_none(), "a record was kept for a name never kept");
         assert_eq!(opens_kept(&store), first_opens());
@@ -6719,7 +6782,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let message = refusal(speak_by(&fake, &users, &RecordStores::new(), "lee", "home", drop_of("sam")).await);
         assert!(started.elapsed() <= WITHIN + Duration::from_secs(1), "{:?}", started.elapsed());
-        assert!(message.starts_with("the drop was not sent: the vault 'home' was asked whether it keeps 'sam'"), "{message}");
+        assert!(message.starts_with("the drop was not sent: the vault `home` was asked whether it keeps 'sam'"), "{message}");
         assert_eq!(fake.said(), ["Tenants"]);
         assert!(kotton_store::runtime::private::read(&store, DROPS).unwrap().is_none());
     }
@@ -6988,7 +7051,7 @@ mod tests {
         assert!(!kept.contains("sam") && !kept.contains("kim") && !kept.contains(&hex::encode([2u8; 32])), "{kept}");
 
         let message = refusal(speak_by(&fake, &users, &stores, "lee", "home", OperatorVerb::Pools).await);
-        assert!(message.contains("2 drops") && message.contains("the relay 'gate'"), "{message}");
+        assert!(message.contains("2 drops") && message.contains("the relay `gate`"), "{message}");
         assert!(message.contains("`relay rotate gate`") && message.ends_with(ENDED_SAID_AGAIN), "{message}");
         assert!(fake.said().is_empty(), "the verb that said it did more: {:?}", fake.said());
         assert!(ended_unrotated(&store).unwrap().is_empty(), "the note outlived its saying");

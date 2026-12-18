@@ -254,7 +254,7 @@ mod tests {
             assert!(said.contains("names no address"), "a line with no address is refused at resolve: {said}");
 
             let several = resolve(&[], &[minted(kind, "kotton", 1), minted(kind, "attic", 2)], &pasted).unwrap_err();
-            assert!(several.contains("the terminal's `enrol <line>`, which asks which") && several.contains("'kotton', 'attic'"), "{several}");
+            assert!(several.contains("the terminal's `enrol <line>`, which asks which") && several.contains("`kotton`, `attic`"), "{several}");
             assert!(!several.contains(&format!("{word} enrol")), "a verb that is gone: {several}");
         }
     }
