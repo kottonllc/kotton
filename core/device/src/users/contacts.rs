@@ -73,14 +73,24 @@ async fn own_identity(
         .ok_or_else(|| io::Error::other(format!("no identity for '{user_id}' on this device")))?;
     let key = load_signing_key(user_id, runtime.secrets())?;
     let public_key = key.verifying_key().to_bytes();
-    let kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id).unwrap_or_default();
-    if let Some(current) = runtime.user_current_key(user_id) {
-        if current != public_key {
-            return Err(io::Error::other(
-                "this device's identity key is not the one the key log resolves to — rotate or \
-                 recover before pairing",
-            ));
-        }
+    // A contact is handed this person's log, and every identity has an
+    // inception: a log that cannot be read, or none, or one that does not
+    // replay, fails the pairing here, before a code is offered or anything is
+    // dialled. The key this device signs with is held to the log it hands.
+    let kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id)
+        .map_err(|e| io::Error::other(format!("cannot pair: this device cannot read this person's log: {e:#}")))?;
+    if kel.is_empty() {
+        return Err(io::Error::other(
+            "cannot pair: this device holds no log for this person, and a contact is handed their log",
+        ));
+    }
+    let current = kotton_crypto::kel_verify::resolve_current_key(&kel, &kotton_crypto::kel_verify::LocalArbiter, false)
+        .map_err(|e| io::Error::other(format!("cannot pair: this person's log on this device does not replay: {e}")))?;
+    if *current.as_bytes() != public_key {
+        return Err(io::Error::other(
+            "this device's identity key is not the one the key log resolves to — rotate or \
+             recover before pairing",
+        ));
     }
     // Nowhere to be found is refused before a note is signed that says so.
     relay_url_of(runtime)?;
@@ -318,7 +328,7 @@ mod a_meeting_presents_tests {
 
     /// The unlock credential these people are created with, as the crate's other fixtures
     /// create them.
-    const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+    pub(super) const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
     fn k(b: u8) -> AdmissionKey {
         AdmissionKey::from_bytes([b; 32])
@@ -382,7 +392,7 @@ mod a_meeting_presents_tests {
 
     /// The one person lent to this device at a time, as a daemon lends them.
     #[derive(Default)]
-    struct Lent(Mutex<Option<(String, Arc<UserStore>)>>);
+    pub(super) struct Lent(Mutex<Option<(String, Arc<UserStore>)>>);
 
     #[async_trait::async_trait]
     impl crate::users::residency::Residency for Lent {
@@ -483,6 +493,82 @@ mod a_meeting_presents_tests {
             .await;
             assert!(minted.is_err(), "a relay that refuses this node minted {person}'s invite");
             assert_eq!(first_meeting(&stands).await, Some(key), "{person}'s invite presented another's key");
+        }
+    }
+}
+
+/// A contact pairing hands the person's log, and fails before it offers anything without one.
+#[cfg(test)]
+mod refused_without_a_log_tests {
+    use super::a_meeting_presents_tests::{Lent, PASSPHRASE};
+    use crate::runtime::DeviceRuntime;
+    use crate::users::DeviceUsers as _;
+    use kotton_common::crypto::kdf_labels;
+    use kotton_sys::secret::SecretsStore as _;
+    use std::sync::Arc;
+
+    /// Alice on a device that stands at a relay, lent as a daemon lends her, and where her
+    /// log is kept.
+    async fn alice() -> (tempfile::TempDir, Arc<DeviceRuntime>, Arc<Lent>, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        let runtime = Arc::new(
+            DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap(),
+        );
+        let users = Arc::new(Lent::default());
+        let store = runtime.create_user("alice", PASSPHRASE).await.unwrap().1;
+        crate::users::residency::Residency::install(users.as_ref(), "alice", store).await.unwrap();
+        // A port no one listens on: a pairing that got as far as the relay would offer a code
+        // and dial it.
+        runtime
+            .reconfigure_network(kotton_peer::nat::NatNetworkConfig { relay_url: "http://127.0.0.1:9".into(), ..Default::default() })
+            .await
+            .unwrap();
+        let log = temp.path().join("users").join("alice").join("identity").join("kel.json");
+        assert!(log.exists(), "the fixture holds alice's log");
+        (temp, runtime, users, log)
+    }
+
+    /// What starting and joining a contact pairing as alice each said, neither having
+    /// offered a code or dialled.
+    async fn both_refused(runtime: &Arc<DeviceRuntime>, users: &Arc<Lent>) -> [String; 2] {
+        let start = super::handle_contact_pair_start(Arc::clone(runtime), users.clone(), Default::default(), "alice".into(), None, 60).await;
+        let Err(start) = start else { panic!("the pairing offered a code with no log to hand") };
+        let join = super::handle_contact_pair_join(
+            Arc::clone(runtime),
+            users.clone(),
+            Default::default(),
+            "alice".into(),
+            "ripple canyon ember".into(),
+            None,
+        )
+        .await;
+        let Err(join) = join else { panic!("the pairing dialled with no log to hand") };
+        [start.to_string(), join.to_string()]
+    }
+
+    /// **A contact pairing with no log fails before it offers anything**: with alice's key and
+    /// no log, starting a pairing offers no code and joining one dials nothing, each failing
+    /// in one sentence.
+    #[tokio::test]
+    async fn a_contact_pairing_with_no_log_fails_before_it_offers_anything() {
+        let (_temp, runtime, users, log) = alice().await;
+        std::fs::remove_file(&log).unwrap();
+        for said in both_refused(&runtime, &users).await {
+            assert_eq!(said, "cannot pair: this device holds no log for this person, and a contact is handed their log");
+        }
+    }
+
+    /// **A contact pairing whose log cannot be read fails before it offers anything**, and is
+    /// never handed as none: with alice's log unreadable, starting a pairing offers no code and
+    /// joining one dials nothing, each saying the log could not be read.
+    #[tokio::test]
+    async fn a_contact_pairing_whose_log_cannot_be_read_fails_before_it_offers_anything() {
+        let (_temp, runtime, users, log) = alice().await;
+        std::fs::write(&log, "not a log").unwrap();
+        for said in both_refused(&runtime, &users).await {
+            assert!(said.starts_with("cannot pair: this device cannot read this person's log: parse"), "{said}");
         }
     }
 }
