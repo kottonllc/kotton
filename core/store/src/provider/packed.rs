@@ -174,7 +174,9 @@
 //! superseded, before it removes any loose original, so wherever it stops
 //! every write the store acknowledged is still read. It takes out only the
 //! tombstones it read: a delete that lands while a pass runs still holds after
-//! it (`run_pack_pass`).
+//! it (`run_pack_pass`). It removes only the loose originals it packed: a put
+//! that lands on a path while a pass is packing it is what the store reads
+//! after the pass.
 //!
 //! A delete writes the tombstone before it removes the loose copy, so a delete
 //! that stops partway leaves the file deleted or whole, never its earlier
@@ -450,42 +452,63 @@ struct Tombstones {
     deleted: BTreeMap<String, u64>,
 }
 
-/// The paths one packing pass decides: the loose paths it is about to name in
-/// the manifest and the tombstoned paths it is about to apply. Held in the
-/// store's shared set while the pass may still commit; a delete of one of them
-/// takes it out, and the pass then leaves that path's tombstone standing.
+/// What the packing passes in flight hold, shared by the store and its passes.
+#[derive(Default)]
+struct InFlight {
+    /// The loose paths a pass may name in the manifest it commits.
+    names: BTreeSet<String>,
+    /// The paths a pass decides: the loose paths it names and the tombstoned
+    /// paths it applies. A put or a delete on one takes it out.
+    decides: BTreeSet<String>,
+}
+
+/// The paths one packing pass names and decides ([`InFlight`]). While the
+/// pass decides a path, it may take out the tombstone it read there and remove
+/// the loose original it packed; once a put or a delete lands on the path, it
+/// does neither, so what landed is what the store reads after the pass.
 /// Dropping it takes the rest out, whether the pass finished or stopped.
 struct PackingPaths {
-    set: Arc<Mutex<BTreeSet<String>>>,
-    mine: BTreeSet<String>,
+    shared: Arc<Mutex<InFlight>>,
+    names: BTreeSet<String>,
+    decides: BTreeSet<String>,
 }
 
 impl PackingPaths {
-    fn new(set: Arc<Mutex<BTreeSet<String>>>) -> Self {
-        Self { set, mine: BTreeSet::new() }
+    fn new(shared: Arc<Mutex<InFlight>>) -> Self {
+        Self { shared, names: BTreeSet::new(), decides: BTreeSet::new() }
     }
 
-    fn register(&mut self, paths: impl Iterator<Item = String>) {
-        let mut set = self.set.lock().unwrap();
-        for path in paths {
-            if set.insert(path.clone()) {
-                self.mine.insert(path);
+    /// Register the loose paths this pass packs and the tombstoned paths it
+    /// applies.
+    fn register(&mut self, loose: &[String], tombstoned: impl Iterator<Item = String>) {
+        let mut shared = self.shared.lock().unwrap();
+        for path in loose {
+            if shared.names.insert(path.clone()) {
+                self.names.insert(path.clone());
+            }
+        }
+        for path in loose.iter().cloned().chain(tombstoned) {
+            if shared.decides.insert(path.clone()) {
+                self.decides.insert(path);
             }
         }
     }
 
-    /// Whether this pass still decides `path`: no delete has landed on it
-    /// since the pass registered it.
+    /// Whether this pass still decides `path`: no put or delete has landed on
+    /// it since the pass registered it.
     fn decides(&self, path: &str) -> bool {
-        self.mine.contains(path) && self.set.lock().unwrap().contains(path)
+        self.decides.contains(path) && self.shared.lock().unwrap().decides.contains(path)
     }
 }
 
 impl Drop for PackingPaths {
     fn drop(&mut self) {
-        let mut set = self.set.lock().unwrap();
-        for path in &self.mine {
-            set.remove(path);
+        let mut shared = self.shared.lock().unwrap();
+        for path in &self.names {
+            shared.names.remove(path);
+        }
+        for path in &self.decides {
+            shared.decides.remove(path);
         }
     }
 }
@@ -530,11 +553,17 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// clearing its path — so none of them saves over a tombstone another
     /// wrote. Shared with any live sink, which clears a tombstone too.
     tombstone_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The paths a packing pass in flight decides ([`PackingPaths`]). A delete
-    /// of one takes it out, so the pass leaves that delete's tombstone
-    /// standing, and tombstones a loose one, as it would a packed file,
-    /// because by the time the pass commits it is one.
-    packing: Arc<Mutex<BTreeSet<String>>>,
+    /// The paths the packing passes in flight name and decide ([`InFlight`]).
+    /// A put or a delete on a path a pass decides takes it out, so the pass
+    /// leaves what landed standing; a delete of a loose path a pass names
+    /// tombstones it, as it would a packed file, because by the time the pass
+    /// commits it is one.
+    packing: Arc<Mutex<InFlight>>,
+    /// Held shared by every put, and alone by a packing pass while it lists
+    /// what it packs and while it removes each loose original, so a put and
+    /// the removal of the original it replaces never cross. A put waits for
+    /// one listing or one removal, never for a pass.
+    loose_lock: Arc<tokio::sync::RwLock<()>>,
     /// What this store's passes have learned of the superblock generations
     /// on its shelf, which retirement decides from ([`Known`]). Shared with
     /// any live sink, which commits and retires too.
@@ -557,6 +586,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             tombstone_cache: Arc::new(Mutex::new(None)),
             tombstone_lock: Arc::default(),
             packing: Arc::default(),
+            loose_lock: Arc::default(),
             known: Arc::default(),
         }
     }
@@ -800,10 +830,18 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     }
 
 
-    /// Whether a packing pass in flight decides `canon` and its loose copy is
+    /// Take `canon` out of the hands of any packing pass in flight; whether a
+    /// pass still names it in the manifest it is about to commit.
+    fn take_out_of_a_pass(&self, canon: &str) -> bool {
+        let mut in_flight = self.packing.lock().unwrap();
+        in_flight.decides.remove(canon);
+        in_flight.names.contains(canon)
+    }
+
+    /// Whether a packing pass in flight names `canon` and its loose copy is
     /// still there to be packed. Either way, the pass no longer decides it.
     async fn being_packed(&self, key: &Path, canon: &str) -> ObjectStorageResult<bool> {
-        if !self.packing.lock().unwrap().remove(canon) {
+        if !self.take_out_of_a_pass(canon) {
             return Ok(false);
         }
         match self.inner.metadata(key).await {
@@ -822,7 +860,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// 2. verify every chunk the new manifest depends on for this pass's files
     /// 3. commit the superblock
     /// 4. save the tombstone set less what the commit applied or superseded
-    /// 5. only then delete loose originals
+    /// 5. only then delete the loose originals it packed, and no object a put
+    ///    or a delete has landed on since the pass listed it
     ///
     /// A pass that stops anywhere leaves a store that opens and reads every
     /// write it acknowledged: before step 3 the previous superblock (or none)
@@ -845,15 +884,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let mut packing = PackingPaths::new(Arc::clone(&self.packing));
         let (tombs, loose) = {
             let _held = self.tombstone_lock.lock().await;
+            let _listing = self.loose_lock.write().await;
             let tombs = self.load_tombstones().await?;
             let mut loose = self.inner.list_loose().await?;
             loose.sort_by(|a, b| a.path.cmp(&b.path));
-            packing.register(
-                loose
-                    .iter()
-                    .map(|e| e.path.clone())
-                    .chain(tombs.deleted.keys().cloned()),
-            );
+            let listed: Vec<String> = loose.iter().map(|e| e.path.clone()).collect();
+            packing.register(&listed, tombs.deleted.keys().cloned());
             (tombs, loose)
         };
         // One superblock load, since the pass needs both halves of the root
@@ -974,19 +1010,24 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             if left.deleted.len() != current.deleted.len() {
                 self.save_tombstones(&left).await?;
             }
-            drop(packing);
         }
 
-        // Now — and only now — retire the loose side.
+        // Now — and only now — retire the loose side: each original this pass
+        // packed, and nothing a put or a delete has landed on since. A put
+        // cannot land between the check and the removal.
         let mut loose_deleted = 0usize;
         for path in &planned {
+            let _removing = self.loose_lock.write().await;
+            if !packing.decides(path) {
+                continue;
+            }
             match self.inner.delete(Path::new(path)).await {
                 Ok(()) => loose_deleted += 1,
-                // Deleted while the pass ran; the delete's tombstone stands.
                 Err(ObjectStorageError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
         }
+        drop(packing);
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -3766,7 +3807,15 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     }
 
     /// Writes always land loose (the loose-then-pack model).
+    ///
+    /// A put on a path a packing pass in flight decides takes it out of the
+    /// pass's hands: the pass removes no loose original a put has landed on
+    /// since it listed it, so the put is what the store reads after the pass.
+    /// The put waits only for the pass's listing or one removal, never for
+    /// the pass (`loose_lock`).
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        let _put = self.loose_lock.read().await;
+        self.take_out_of_a_pass(&Self::canon(key));
         self.inner.put(key, data).await
     }
 
@@ -4583,7 +4632,28 @@ mod tests {
     /// hold. Whether the pass reached it; a pass that finishes first lands
     /// none, and the hold is disarmed.
     async fn a_pass_with_deletes_at_the_hold(s: &StoppingStack, stop: &Stop) -> bool {
-        let pass = s.pack_loose();
+        let deletes = async {
+            for key in DELETED_DURING_A_PASS {
+                s.delete(Path::new(key)).await.unwrap();
+            }
+        };
+        // Held inside its read or save of the set, the pass holds the
+        // tombstone lock, and the deletes wait for it.
+        a_pass_with_writes_at_the_hold(stop, s.pack_loose(), deletes, || s.tombstone_lock.try_lock().is_ok())
+            .await
+    }
+
+    /// Run `pass` with a hold armed on `stop`, and land `writes` at the hold:
+    /// at once where `may_land_now` says nothing the pass holds stands in
+    /// their way, and otherwise alongside the pass once it lets go. Whether
+    /// the pass reached the hold; a pass that finishes first lands none, and
+    /// the hold is disarmed.
+    async fn a_pass_with_writes_at_the_hold(
+        stop: &Stop,
+        pass: impl std::future::Future<Output = ObjectStorageResult<Option<PackSummary>>>,
+        writes: impl std::future::Future<Output = ()>,
+        may_land_now: impl Fn() -> bool,
+    ) -> bool {
         tokio::pin!(pass);
         let reached = tokio::select! {
             biased;
@@ -4597,22 +4667,13 @@ mod tests {
             stop.unhold();
             return false;
         }
-        let deletes = async {
-            for key in DELETED_DURING_A_PASS {
-                s.delete(Path::new(key)).await.unwrap();
-            }
-        };
-        let lock_free = s.tombstone_lock.try_lock().is_ok();
-        if lock_free {
-            // The pass waits outside the tombstone lock: the deletes land now.
-            deletes.await;
+        if may_land_now() {
+            writes.await;
             stop.release();
             pass.await.unwrap();
         } else {
-            // The pass waits inside its read or save of the set; the deletes
-            // wait for the lock, and land once the pass lets it go.
             stop.release();
-            let (done, ()) = tokio::join!(pass, deletes);
+            let (done, ()) = tokio::join!(pass, writes);
             done.unwrap();
         }
         true
@@ -4659,6 +4720,76 @@ mod tests {
             reads_as(&s, &owed, &format!("after the next pass, read {reads}")).await;
         }
         assert!(held > 2, "the pass was held at only {held} reads");
+    }
+
+    /// What a put lands while a pass runs, on a path the pass is packing: a
+    /// loose file, a packed file whose loose rewrite it is packing, and a file
+    /// written again after a delete the pass read.
+    const PUT_DURING_A_PASS: [(&str, &[u8]); 3] = [
+        ("put/loose.md", b"put while the pass packed the loose file"),
+        ("put/rewritten.md", b"put while the pass packed the rewrite"),
+        ("put/recreated.md", b"put while the pass packed the file written after its delete"),
+    ];
+
+    /// A store ready for a pass that puts will land in, and what a reader is
+    /// owed once they have.
+    async fn before_puts_in_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
+        let put = |k: &'static str, v: &'static [u8]| async move {
+            s.put(Path::new(k), v).await.unwrap();
+        };
+        put("put/rewritten.md", b"packed").await;
+        put("put/recreated.md", b"packed, then deleted").await;
+        put("kept/packed.md", b"packed, kept").await;
+        s.pack_loose().await.unwrap();
+        put("put/rewritten.md", b"the rewrite").await;
+        s.delete(Path::new("put/recreated.md")).await.unwrap();
+        put("put/recreated.md", b"written after its delete").await;
+        put("put/loose.md", b"loose, before the put").await;
+        put("kept/loose.md", b"loose, kept").await;
+        let mut owed: Vec<(&'static str, Option<&'static [u8]>)> =
+            PUT_DURING_A_PASS.iter().map(|(k, v)| (*k, Some(*v))).collect();
+        owed.push(("kept/packed.md", Some(b"packed, kept")));
+        owed.push(("kept/loose.md", Some(b"loose, kept")));
+        owed
+    }
+
+    async fn a_pass_with_puts_at_the_hold(s: &StoppingStack, stop: &Stop) -> bool {
+        let puts = async {
+            for (key, bytes) in PUT_DURING_A_PASS {
+                s.put(Path::new(key), bytes).await.unwrap();
+            }
+        };
+        // Held while it lists or removes a loose original, the pass holds the
+        // loose lock alone, and the puts wait for it.
+        a_pass_with_writes_at_the_hold(stop, s.pack_loose(), puts, || s.loose_lock.try_read().is_ok()).await
+    }
+
+    /// A put that lands while a packing pass runs, at any one of the pass's
+    /// writes or reads, on a path the pass is packing, is what the store reads
+    /// after the pass and after the next one ([`PUT_DURING_A_PASS`]).
+    #[tokio::test]
+    async fn a_put_during_a_pack_pass_is_what_the_store_reads_after_it() {
+        for reads in [false, true] {
+            let mut held = 0;
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                let owed = before_puts_in_a_pass(&s).await;
+                if reads {
+                    stop.hold_read_after(n);
+                } else {
+                    stop.hold_after(n);
+                }
+                if !a_pass_with_puts_at_the_hold(&s, &stop).await {
+                    break;
+                }
+                held += 1;
+                let at = format!("{} {n} of the pass", if reads { "read" } else { "write" });
+                reads_as(&s, &owed, &format!("after puts held at {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
+        }
     }
 
     // ── compaction ──────────────────────────────────────────────────────────
