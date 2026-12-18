@@ -187,7 +187,7 @@ pub fn rendezvous_in(code: &str, domain: &RendezvousDomain) -> Result<Rendezvous
 /// What a party presents about itself once the channel is authenticated.
 #[derive(Debug, Clone)]
 pub struct ContactIdentity {
-    /// The identity's AID (`did:kel:…`), or its `did:key` for a legacy identity.
+    /// The identity's AID (`did:kel:…`), the name its key log's inception gives it.
     pub aid: String,
     /// The current identity key — what `kel` resolves to, and what signs.
     pub public_key: [u8; 32],
@@ -197,7 +197,8 @@ pub struct ContactIdentity {
     /// admitted to and its device keys. The first one the other side's card
     /// holds; later ones arrive sealed over the relationship this makes.
     pub reach: ReachNote,
-    /// The key log the AID resolves from. Empty for a `did:key` identity.
+    /// The key log the AID resolves from. Never empty: every identity has an
+    /// inception, and a contact is handed it.
     pub kel: Vec<KelEvent>,
 }
 
@@ -272,30 +273,26 @@ fn sign_identity(transcript: &[u8], ours: &ContactIdentity, key: &SigningKey) ->
 }
 
 /// Check the other side's record: the signature is by the key it presents,
-/// over *this* transcript; and the key is the one its name resolves to — by
-/// replaying its key log for a `did:kel`, or by the name itself for a `did:key`.
+/// over *this* transcript; it carries a key log, since every identity has an
+/// inception and a card is kept with the log beside it; and the key is the one
+/// its name resolves to, by replaying that log. A record refused here returns
+/// no contact, so nothing of it is kept.
 fn verify_identity(transcript: &[u8], r: &ContactIdentityRecord) -> Result<PairedContact> {
     let vk = VerifyingKey::from_bytes(&r.public_key).context("contact public key")?;
     let sig = Signature::from_slice(&r.sig).context("contact signature")?;
     kotton_crypto::ed25519::verify(&vk, &identity_signed_bytes(transcript, r)?, &sig)
         .map_err(|_| anyhow!("the contact's identity record is not signed by the key it presents, over this ceremony"))?;
-    if r.kel.is_empty() {
-        let did_key = DidKeyMethod::from_public_key_bytes(&r.public_key)
-            .map_err(|e| anyhow!("contact did:key: {e}"))?
-            .to_string();
-        if did_key != r.aid {
-            bail!("the contact named {} but presented the key of {did_key}, with no key log to bridge them", r.aid);
-        }
-    } else {
-        let first_aid = r.kel[0].aid.to_string();
-        if first_aid != r.aid {
-            bail!("the contact named {} but its key log belongs to {first_aid}", r.aid);
-        }
-        let resolved = resolve_current_key(&r.kel, &LocalArbiter, false)
-            .map_err(|e| anyhow!("the contact's key log does not replay: {e}"))?;
-        if *resolved.as_bytes() != r.public_key {
-            bail!("the contact's key log resolves to a different key than the one it presented");
-        }
+    let Some(inception) = r.kel.first() else {
+        bail!("the contact handed no key log, so nothing was kept");
+    };
+    let first_aid = inception.aid.to_string();
+    if first_aid != r.aid {
+        bail!("the contact named {} but its key log belongs to {first_aid}", r.aid);
+    }
+    let resolved = resolve_current_key(&r.kel, &LocalArbiter, false)
+        .map_err(|e| anyhow!("the contact's key log does not replay: {e}"))?;
+    if *resolved.as_bytes() != r.public_key {
+        bail!("the contact's key log resolves to a different key than the one it presented");
     }
     if r.display_name.trim().is_empty() {
         bail!("the contact sent no name");
@@ -635,10 +632,13 @@ mod tests {
         }
     }
 
+    /// A person named `name`: a key of their own, the log its inception
+    /// begins, and a reach note it signs.
     fn identity(name: &str) -> (ContactIdentity, SigningKey) {
         let key = SigningKey::generate(&mut OsRng);
         let pk = key.verifying_key().to_bytes();
-        let aid = DidKeyMethod::from_public_key_bytes(&pk).unwrap().to_string();
+        let kel = vec![kotton_crypto::kel_verify::build_fresh_inception(&key)];
+        let aid = kel[0].aid.to_string();
         let reach = reach_note::next(
             None,
             &aid,
@@ -654,7 +654,7 @@ mod tests {
                 public_key: pk,
                 display_name: name.into(),
                 reach,
-                kel: Vec::new(),
+                kel,
             },
             key,
         )
@@ -766,6 +766,35 @@ mod tests {
         assert!(ra.is_err() && rb.is_err());
     }
 
+    /// **A contact handed no key log is refused, and keeps nothing**: bob's
+    /// record, signed by his own key over this ceremony but carrying no log, is
+    /// refused by alice in one sentence, issuing or joining, and no contact
+    /// comes back to be kept. The same ceremony with bob's log pairs both, each
+    /// keeping the other's log.
+    #[tokio::test]
+    async fn a_contact_handed_no_log_is_refused_and_keeps_nothing() {
+        let (alice, ka) = identity("alice");
+        let (mut bob, kb) = identity("bob");
+        let log = std::mem::take(&mut bob.kel);
+        let (ya, yb) = (Yes(Mutex::new(None)), Yes(Mutex::new(None)));
+        let (ra, rb) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&alice, &ka, &ya), (&bob, &kb, &yb)).await;
+        let refused = ra.expect_err("alice kept a contact that handed no log");
+        assert_eq!(format!("{refused:#}"), "the contact handed no key log, so nothing was kept");
+        assert!(rb.is_ok(), "bob, who was handed alice's log, kept her: {rb:?}");
+
+        // Bob as issuer: the joiner refuses before it sends its own record, so
+        // neither side keeps the other.
+        let (ri, rj) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&bob, &kb, &yb), (&alice, &ka, &ya)).await;
+        let refused = rj.expect_err("alice kept a contact that handed no log");
+        assert_eq!(format!("{refused:#}"), "the contact handed no key log, so nothing was kept");
+        assert!(ri.is_err(), "bob kept alice, who refused him before sending her record");
+
+        bob.kel = log;
+        let (ra, rb) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&alice, &ka, &ya), (&bob, &kb, &yb)).await;
+        let (got_bob, got_alice) = (ra.expect("bob's own log is kept"), rb.expect("alice's own log is kept"));
+        assert_eq!((got_bob.kel, got_alice.kel), (bob.kel, alice.kel));
+    }
+
     /// A record signed for one ceremony does not verify in another.
     #[tokio::test]
     async fn an_identity_record_is_bound_to_its_ceremony() {
@@ -773,7 +802,7 @@ mod tests {
         let r = sign_identity(b"transcript-one", &alice, &ka).unwrap();
         assert!(verify_identity(b"transcript-one", &r).is_ok());
         assert!(verify_identity(b"transcript-two", &r).is_err());
-        // A name that is not the key's name, with nothing to bridge them.
+        // A name that is not the one its key log gives.
         let mut forged = sign_identity(b"t", &alice, &ka).unwrap();
         forged.aid = "did:key:z6MkSomebodyElse".into();
         forged.sig = ka.sign(&identity_signed_bytes(b"t", &forged).unwrap()).to_bytes().to_vec();
