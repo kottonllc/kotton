@@ -372,59 +372,82 @@ where
     F: FnMut(Superblock) -> Fut,
     Fut: std::future::Future<Output = ObjectStorageResult<Result<T, ObjectStorageError>>>,
 {
-    let candidates = superblock_keys(store).await?;
-    if candidates.is_empty() {
-        return Ok(None);
-    }
+    // A walk that found every superblock it listed gone, or gone and the
+    // rest not opening, was overtaken: commits landed and retired what it
+    // listed. It lists the shelf again, as many times as this, and then says
+    // the shelf moved under it. Only a walk in which nothing was retired
+    // under it says the store is damaged.
+    const WALKS: usize = 8;
+    let mut walks = 0;
+    loop {
+        walks += 1;
+        let candidates = superblock_keys(store).await?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
 
-    let mut last_err = None;
-    let mut passed_over = Vec::new();
-    let mut not_opened = Vec::new();
-    for (generation, key) in candidates {
-        let blob = match store.get_sealed(Path::new(&key)).await {
-            Ok(b) => b,
-            // Listed and then gone: retired between the listing and the read.
-            // It is no longer on the shelf, so there is nothing to walk past.
-            Err(ObjectStorageError::NotFound(_)) => continue,
-            // A read that failed says nothing about the generation, as a
-            // failed read of its state does not: adopting an older one on it
-            // would build on a stale base (kotton #410).
-            Err(e) => return Err(e),
-        };
-        let sb = match open_superblock(k_pack, &key, &blob) {
-            Ok(sb) => sb,
-            Err(e) => {
-                tracing::warn!(%key, error = %e, "skipping unreadable superblock generation");
-                not_opened.push(NotOpened { generation, key });
-                last_err = Some(e);
-                continue;
-            }
-        };
-        match adopt(sb.clone()).await? {
-            Ok(state) => {
-                return Ok(Some(Adopted {
-                    superblock: sb,
-                    key,
-                    state,
-                    passed_over,
-                    not_opened,
-                }))
-            }
-            Err(e) => {
-                tracing::warn!(%key, error = %e, "skipping superblock generation whose state does not decode");
-                passed_over.push(PassedOver {
-                    generation,
-                    key,
-                    why: e.to_string(),
-                });
-                last_err = Some(e);
+        let mut last_err = None;
+        let mut gone = false;
+        let mut passed_over = Vec::new();
+        let mut not_opened = Vec::new();
+        for (generation, key) in candidates {
+            let blob = match store.get_sealed(Path::new(&key)).await {
+                Ok(b) => b,
+                // Listed and then gone: retired between the listing and the read.
+                // It is no longer on the shelf, so there is nothing to walk past.
+                Err(ObjectStorageError::NotFound(_)) => {
+                    gone = true;
+                    continue;
+                }
+                // A read that failed says nothing about the generation, as a
+                // failed read of its state does not: adopting an older one on it
+                // would build on a stale base (kotton #410).
+                Err(e) => return Err(e),
+            };
+            let sb = match open_superblock(k_pack, &key, &blob) {
+                Ok(sb) => sb,
+                Err(e) => {
+                    tracing::warn!(%key, error = %e, "skipping unreadable superblock generation");
+                    not_opened.push(NotOpened { generation, key });
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            match adopt(sb.clone()).await? {
+                Ok(state) => {
+                    return Ok(Some(Adopted {
+                        superblock: sb,
+                        key,
+                        state,
+                        passed_over,
+                        not_opened,
+                    }))
+                }
+                Err(e) => {
+                    tracing::warn!(%key, error = %e, "skipping superblock generation whose state does not decode");
+                    passed_over.push(PassedOver {
+                        generation,
+                        key,
+                        why: e.to_string(),
+                    });
+                    last_err = Some(e);
+                }
             }
         }
+        if gone {
+            if walks < WALKS {
+                continue;
+            }
+            return Err(ObjectStorageError::BackendError(format!(
+                "the shelf moved under this load: commits retired what each of its {WALKS} walks \
+                 listed before it could be read. Ask again."
+            )));
+        }
+        return Err(ObjectStorageError::BackendError(format!(
+            "superblocks exist but none open — store is damaged, scan recovery required: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        )));
     }
-    Err(ObjectStorageError::BackendError(format!(
-        "superblocks exist but none open — store is damaged, scan recovery required: {}",
-        last_err.map(|e| e.to_string()).unwrap_or_default()
-    )))
 }
 
 /// Load the current superblock: the **highest generation that opens**.
@@ -504,6 +527,41 @@ mod tests {
     use crate::MemoryObjectStorage;
 
     const K_PACK: [u8; 32] = [0x7c; 32];
+
+    /// A walk overtaken by commits, every superblock it listed retired before
+    /// it read them, lists the shelf again and adopts the current one.
+    #[tokio::test]
+    async fn a_walk_whose_listed_superblocks_were_retired_lists_the_shelf_again() {
+        let backing = crate::stopping::StoppingStore::default();
+        let stop = backing.stop.clone();
+        let store = crate::EncryptedObjectStorage::new(backing, [0x11; 32]);
+        let mut listed = Vec::new();
+        for gen in [1, 2] {
+            listed.push(commit_superblock(&store, &K_PACK, &sb(gen)).await.unwrap());
+        }
+
+        // The walk lists both and is held at its first read.
+        stop.hold_read_after(0);
+        let load = load_current_superblock(&store, &K_PACK);
+        tokio::pin!(load);
+        tokio::select! {
+            biased;
+            done = &mut load => panic!("the walk read nothing: {done:?}"),
+            () = stop.held() => {}
+        }
+
+        // A commit lands and retires both.
+        commit_superblock(&store, &K_PACK, &sb(3)).await.unwrap();
+        for key in &listed {
+            store.delete_sealed(Path::new(key)).await.unwrap();
+        }
+        stop.release();
+        let loaded = load.await;
+        assert!(
+            matches!(&loaded, Ok(Some(adopted)) if adopted.generation == 3),
+            "an overtaken walk did not adopt the current superblock: {loaded:?}"
+        );
+    }
 
     fn sb(gen: u64) -> Superblock {
         Superblock {
