@@ -260,7 +260,7 @@ impl OperatorCredential {
     /// devices. Refused for a relay's credential.
     pub fn vault_node(&self, stands_at: Option<&str>) -> Result<PairedNode> {
         let Operates::Vault { vault, addr } = &self.operates else {
-            bail!("'{}' is a relay's credential, and a relay is not dialled as a peer", self.name);
+            bail!("{} is a relay's credential, and a relay is not dialled as a peer", kotton_wire::note::quoted(&self.name));
         };
         Ok(PairedNode {
             id: self.name.clone(),
@@ -302,7 +302,7 @@ impl OperatorCredential {
 /// (kottonllc/kotton#597, 24B).
 pub fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name.chars().any(|c| c.is_control() || c == '/' || c == '=' || c.is_whitespace()) {
-        bail!("'{name}' is not a name for a vault or a relay — one word, no `/` or `=`");
+        bail!("{name_quoted} is not a name for a vault or a relay — one word, no `/` or `=`", name_quoted = kotton_wire::note::quoted(name));
     }
     Ok(())
 }
@@ -458,7 +458,7 @@ fn complete(minted: &str, half: &str) -> Result<String> {
     for line in half.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && *l != MAGIC) {
         match line.split_once('=') {
             Some(("name", v)) if v == minted_name => {}
-            Some(("name", v)) => bail!("these lines are for '{v}', and the key was minted for '{minted_name}'"),
+            Some(("name", v)) => bail!("these lines are for {v_quoted}, and the key was minted for {minted_name_quoted}", minted_name_quoted = kotton_wire::note::quoted(&minted_name), v_quoted = kotton_wire::note::quoted(v)),
             _ => {
                 out.push_str(line);
                 out.push('\n');
@@ -466,12 +466,12 @@ fn complete(minted: &str, half: &str) -> Result<String> {
         }
     }
     let whole = OperatorCredential::parse(&out)
-        .map_err(|e| anyhow!("the lines do not complete the key minted for '{minted_name}': {e:#}"))?;
+        .map_err(|e| anyhow!("the lines do not complete the key minted for {minted_name_quoted}: {e:#}", minted_name_quoted = kotton_wire::note::quoted(&minted_name)))?;
     if whole.service() != waits {
         bail!(
-            "the key for '{minted_name}' was minted for a {}, and these lines are a {}'s",
+            "the key for {minted_name_quoted} was minted for a {}, and these lines are a {}'s",
             waits.word(),
-            whole.service().word()
+            whole.service().word(), minted_name_quoted = kotton_wire::note::quoted(&minted_name)
         );
     }
     Ok(out)
@@ -492,9 +492,9 @@ pub fn complete_from_line(minted: &str, line: &kotton_wire::line::InstanceLine) 
     let name = name.ok_or_else(|| anyhow!("the minted key names nothing"))?;
     if line.kind != waits {
         bail!(
-            "the key '{name}' was minted for a {}, and this is a {}'s line",
+            "the key {name_quoted} was minted for a {}, and this is a {}'s line",
             waits.word(),
-            line.kind.word()
+            line.kind.word(), name_quoted = kotton_wire::note::quoted(&name)
         );
     }
     let hint = line.hint();
@@ -1127,5 +1127,42 @@ mod tests {
             OperatorCredential::parse(&no_addr).is_err(),
             "a relay line is no longer where a vault is reached, so a vault with no address has none"
         );
+    }
+
+    /// **A refusal that names a credential prints its name by `quoted`, as the mint's does**
+    /// (kottonllc/kotton#637; kottonllc/kotton#597, 43A). `check_name`'s refusal, the refusal of
+    /// a half-line for another name, and the refusal of a relay's credential asked for as a
+    /// peer, over a name of each class `shown` escapes and a name that holds a backtick: the
+    /// line holds `quoted(name)` and the name as stored nowhere else.
+    #[test]
+    fn a_refusal_that_names_a_credential_prints_the_name_by_quoted() {
+        let key = SigningKey::from_bytes(&[1u8; 32]);
+        // Refused by `check_name`: a control character, a line break, whitespace, `/`, `=`.
+        for name in ["bell\u{7}", "two\nlines", "tab\there", "cr\rhere", "ph\u{2029}one", "a\u{3000}b", "a/b", "a=b", "a b`c", ""] {
+            let said = check_name(name).expect_err(name).to_string();
+            let quoted = kotton_wire::note::quoted(name);
+            assert_eq!(said, format!("{quoted} is not a name for a vault or a relay — one word, no `/` or `=`"), "{name:?}");
+            assert_eq!(said.matches('`').count() % 2, 0, "{name:?}: a backtick of the name was printed as one: {said}");
+            if quoted != format!("`{name}`") {
+                assert!(!said.contains(name), "{name:?}: the name was printed as stored: {said}");
+            }
+        }
+        // A kept credential's name that `check_name` admits and `shown` escapes.
+        let minted = minted_text(OperatedService::Vault, "kotton", &key, None).unwrap();
+        let half = "name=kotton\nvault={v}\naddr=203.0.113.9:7710\n".replace("{v}", &hex::encode([7u8; 32]));
+        for other in ["\u{202e}enohp", "ph\u{200d}one", "ph\u{e000}one", "ph\u{378}one", "ph\u{115f}one", "ph\u{2800}one", "\u{301}phone", "a\\b", "a`b"] {
+            let said = complete(&minted, &half.replace("name=kotton", &format!("name={other}"))).expect_err(other).to_string();
+            let (quoted, minted_for) = (kotton_wire::note::quoted(other), kotton_wire::note::quoted("kotton"));
+            assert_eq!(said, format!("these lines are for {quoted}, and the key was minted for {minted_for}"), "{other:?}");
+            assert_eq!(said.matches('`').count() % 2, 0, "{other:?}: {said}");
+            assert!(!said.contains(other), "{other:?}: the name was printed as stored: {said}");
+            let relay = OperatorCredential {
+                name: other.to_string(),
+                key: key.clone(),
+                operates: Operates::Relay { url: "http://203.0.113.9:7700".into(), key: None, rule: None },
+            };
+            let said = relay.vault_node(None).expect_err(other).to_string();
+            assert_eq!(said, format!("{quoted} is a relay's credential, and a relay is not dialled as a peer"), "{other:?}");
+        }
     }
 }

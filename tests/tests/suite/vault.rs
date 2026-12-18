@@ -2805,7 +2805,7 @@ async fn a_key_minted_on_the_desktop_is_enrolled_at_the_vault_by_its_public_half
     let refused = within("a line for a vault never minted", env.client.operator_complete("lee", "elsewhere", &line))
         .await
         .expect_err("a line for a vault nothing was minted for is refused");
-    assert!(refused.to_string().contains("no key waiting for a vault called 'elsewhere'"), "{refused}");
+    assert!(refused.to_string().contains("no key waiting for a vault called `elsewhere`"), "{refused}");
     // The minted key is not whole until its instance's line completes it.
     let half = format!("name=kotton\nvault={vault_key_hex}\naddr=127.0.0.1:{}\n", vault.op_port);
     let refused = within("the vault's lines without its line", env.client.operator_enrol("lee", &half))
@@ -2951,7 +2951,7 @@ async fn a_vault_key_is_refused_at_the_relay_and_a_relay_key_at_the_vault() {
     {
         // A key the vault never enrolled is not let past its handshake: the
         // connection ends before any request is read.
-        UserResponse::Error { message } => assert!(message.contains("the vault 'kotton' could not be reached"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("the vault `kotton` could not be reached"), "{message}"),
         other => panic!("the vault answered the relay's key: {other:?}"),
     }
     // Under its own key, each answers.
@@ -3643,7 +3643,7 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'kotton', did not admit the request, by its own word"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay `kotton`, did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains(&format!("operator enrol {public}`")), "{why}");
@@ -3653,7 +3653,7 @@ async fn a_relays_line_completes_nothing_until_its_terminal_enrols_the_key() {
     }
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Relay).await, vec!["kotton".to_string()], "the refused line spent the key");
     match within("relay rule, with nothing kept", desk.client.as_operator("lee", "kotton", OperatorVerb::ReadRule)).await.expect("answers") {
-        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the relay 'kotton'"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the relay `kotton`"), "{message}"),
         other => panic!("a credential was kept for a relay that refused its key: {other:?}"),
     }
     let stranger = a_stand_at(&relay_url, None).await;
@@ -3732,7 +3732,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     let (said, why) = refused_line(&came);
     assert_eq!((said.dialled, said.reached, said.matched), (true, Some(true), None), "{said:?}");
     assert!(
-        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay 'porch', did not admit the request, by its own word"),
+        why.contains("proved the key its line names and, asked as its operator under the key minted for the relay `porch`, did not admit the request, by its own word"),
         "{why}"
     );
     assert!(why.contains("nothing is kept, and the key still waits") && why.contains("`enrol` its line again and choose that one"), "{why}");
@@ -3742,7 +3742,7 @@ async fn with_two_relay_keys_waiting_a_line_completed_under_the_wrong_one_keeps_
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Relay).await, both, "the wrong answer spent a mint");
     for name in ["porch", "gate"] {
         match within("relay rule, with nothing kept", desk.client.as_operator("lee", name, OperatorVerb::ReadRule)).await.expect("answers") {
-            UserResponse::Error { message } => assert!(message.contains(&format!("holds no operator credential for the relay '{name}'")), "{message}"),
+            UserResponse::Error { message } => assert!(message.contains(&format!("holds no operator credential for the relay `{name}`")), "{message}"),
             other => panic!("a credential was kept under '{name}' for a relay that refused porch's key: {other:?}"),
         }
     }
@@ -5785,7 +5785,7 @@ async fn a_stand_in_at_the_address_receives_no_reach_set() {
     assert!(why.contains("not the relay this device knows") && why.contains("nothing is kept"), "{why}");
     assert_eq!((line.dialled, line.reached, line.matched), (true, Some(true), Some(false)), "reached, and its key did not match: {line:?}");
     match within("the relay's rule, with nothing kept", desk.client.as_operator("lee", "gate", OperatorVerb::ReadRule)).await.expect("answers") {
-        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the relay 'gate'"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the relay `gate`"), "{message}"),
         other => panic!("a credential was kept for a stand-in relay: {other:?}"),
     }
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Relay).await, vec!["gate".to_string()], "the stand-in took the key");
@@ -5811,7 +5811,7 @@ async fn a_stand_in_at_the_address_receives_no_reach_set() {
     assert!(line.dialled && line.matched != Some(true), "{line:?}");
     assert_eq!(told_to(&stand_in, &relay_id), (String::new(), false), "the stand-in was handed a reach set");
     match within("the vault's people, with nothing kept", desk.client.as_operator("lee", "kotton", OperatorVerb::Pools)).await.expect("answers") {
-        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the vault 'kotton'"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the vault `kotton`"), "{message}"),
         other => panic!("a credential was kept for a stand-in vault: {other:?}"),
     }
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Vault).await, vec!["kotton".to_string()], "the stand-in took the key");
@@ -5872,7 +5872,7 @@ async fn a_key_already_kept_completes_no_second_service() {
     assert!(!line.dialled, "nothing waits, so nothing is dialled: {line:?}");
     for words in [
         "minted no key waiting for a vault",
-        "the command printed for the vault 'kotton' you operate",
+        "the command printed for the vault `kotton` you operate",
         "one key now operates two instances",
         "`mint vault <a new name>`",
         "`kvaultd operator enrol <the new key>`",
@@ -5901,7 +5901,7 @@ async fn a_key_already_kept_completes_no_second_service() {
     assert!(matches!(&came[0].came_to, LineCame::Kept { name, .. } if name == "gate"), "the first relay completes the key: {came:?}");
     let came = enrol_lines(&mut desk.client, "lee", &[&r2_line]).await;
     let (_, said) = refused_line(&came);
-    assert!(said.contains("the command printed for the relay 'gate' you operate"), "{said}");
+    assert!(said.contains("the command printed for the relay `gate` you operate"), "{said}");
     assert!(said.contains(&format!("operator revoke {relay_public}`")) && said.contains("`mint relay <a new name>`"), "{said}");
 
     // The remedy, followed at the second vault: a key of its own, completed with no name.
@@ -6003,7 +6003,7 @@ async fn enrol_at_the_repl_asks_which_between_two_vault_keys_and_nothing_else() 
     assert_eq!(said_as(&wrong, "its key"), vec!["did not match".to_string()], "{:?}", wrong.out);
     assert_eq!(waiting_for(&mut desk.client, "lee", OperatedService::Vault).await, vec!["home".to_string(), "attic".to_string()]);
     match within("home's people, nothing kept", desk.client.as_operator("lee", "home", OperatorVerb::Pools)).await.expect("answers") {
-        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the vault 'home'"), "{message}"),
+        UserResponse::Error { message } => assert!(message.contains("holds no operator credential for the vault `home`"), "{message}"),
         other => panic!("a credential was kept under the wrong mint: {other:?}"),
     }
 

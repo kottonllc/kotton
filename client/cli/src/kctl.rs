@@ -567,7 +567,8 @@ fn format_kctl_count(n: u64) -> String {
 /// a note's sentence names (`kotton_wire::note::sentence`).
 const SUDOERS_REMOVE: &str = "kctl sudoers remove";
 
-/// What `kctl sudoers list` prints: each operator, then a sentence for each row or
+/// What `kctl sudoers list` prints: each operator, every field of its row printed by
+/// [`kotton_wire::note::shown`] (kottonllc/kotton#637), then a sentence for each row or
 /// kept key the device noted as naming no key, with [`SUDOERS_REMOVE`].
 fn sudoers_list_lines(listed: &kotton_wire::note::Listed<kotton_wire::DeviceOperator>) -> Vec<String> {
     let mut lines: Vec<String> = if listed.rows.is_empty() {
@@ -577,8 +578,8 @@ fn sudoers_list_lines(listed: &kotton_wire::note::Listed<kotton_wire::DeviceOper
             .rows
             .iter()
             .map(|o| {
-                let person = o.person.as_deref().unwrap_or("(first-run key, answering for nobody yet)");
-                format!("{}  {person}  added by {}", o.did, o.added_by)
+                let person = o.person.as_deref().map_or_else(|| "(first-run key, answering for nobody yet)".to_string(), kotton_wire::note::shown);
+                format!("{}  {person}  added by {}", kotton_wire::note::shown(&o.did), kotton_wire::note::shown(&o.added_by))
             })
             .collect()
     };
@@ -630,6 +631,50 @@ mod tests {
             assert!(!said.contains(&format!("{} ", super::SUDOERS_REMOVE)), "a command was composed: {said}");
         }
     }
+    /// **A row of `kctl sudoers list` prints each of its fields by `shown`**
+    /// (kottonllc/kotton#637; kottonllc/kotton#597, 39A, 42A): the key, the person it answers
+    /// for and who added it, each holding a character of each class `shown` escapes. A row is
+    /// one line, and none of a field's characters that `shown` escapes is in it.
+    #[test]
+    fn sudoers_list_prints_each_field_of_a_row_by_shown() {
+        use kotton_wire::note::shown;
+        let classes = [
+            ("bell", "a\u{7}b", "\\u{7}"),
+            ("line break", "a\nb", "\\n"),
+            ("tab", "a\tb", "\\t"),
+            ("carriage return", "a\rb", "\\r"),
+            ("bidi override", "a\u{202e}b", "\\u{202e}"),
+            ("joiner", "a\u{200d}b", "\\u{200d}"),
+            ("private use", "a\u{e000}b", "\\u{e000}"),
+            ("unassigned", "a\u{378}b", "\\u{378}"),
+            ("paragraph separator", "a\u{2029}b", "\\u{2029}"),
+            ("filler", "a\u{115f}b", "\\u{115f}"),
+            ("braille blank", "a\u{2800}b", "\\u{2800}"),
+            ("backslash", "a\\b", "a\\\\b"),
+        ];
+        for (class, name, escaped) in classes {
+            let row = kotton_wire::DeviceOperator {
+                did: format!("did:key:{name}"),
+                person: Some(name.to_string()),
+                added_at: 0,
+                added_by: name.to_string(),
+            };
+            let lines = super::sudoers_list_lines(&kotton_wire::note::Listed { rows: vec![row], notes: vec![] });
+            assert_eq!(lines.len(), 1, "{class}: a row is one line: {lines:?}");
+            let shown_name = shown(name);
+            assert_eq!(lines[0], format!("did:key:{shown_name}  {shown_name}  added by {shown_name}"), "{class}");
+            assert_eq!(lines[0].matches(escaped).count(), 3, "{class}: each field prints the escape {escaped}: {lines:?}");
+            if class != "backslash" {
+                let odd = name.chars().find(|c| !matches!(c, 'a' | 'b')).unwrap();
+                assert!(!lines[0].contains(odd), "{class}: printed as stored: {lines:?}");
+            }
+        }
+        // A row with no person names no one, and says so as it did.
+        let row = kotton_wire::DeviceOperator { did: "did:key:zOld".into(), person: None, added_at: 0, added_by: "bootstrap".into() };
+        let lines = super::sudoers_list_lines(&kotton_wire::note::Listed { rows: vec![row], notes: vec![] });
+        assert_eq!(lines, ["did:key:zOld  (first-run key, answering for nobody yet)  added by bootstrap"]);
+    }
+
     use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
