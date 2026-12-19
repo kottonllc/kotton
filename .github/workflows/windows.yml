@@ -46,7 +46,7 @@
 #
 # What it compiled is kept between runs, as `lint.yml` keeps its own and for the reasons its
 # header gives: cargo's registry and git database and the dependencies' artefacts in
-# `out/target`, keyed by the runner's OS, the toolchain file and `Cargo.lock`, every package
+# `out/target`, keyed by the runner's OS, the toolchain file, `Cargo.lock` and this file, every package
 # built from this tree's paths cleaned out before the save (the checkout gives their files new
 # times, so they are rebuilt whatever is restored), saved after a red run too and only when no
 # exact match was restored. `CARGO_INCREMENTAL=0` for the same reason as there. The cache is
@@ -104,7 +104,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             out/target
-          key: windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}
           restore-keys: |
             windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
@@ -153,9 +153,20 @@ jobs:
       # After a red step too: what compiled before the red is what the fix round needs.
       - name: Keep only the dependencies' artefacts
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        # This tree's own packages are the lockfile's entries with no `source`, read from the
+        # lockfile rather than `cargo metadata`, which would ask for every platform's crates and
+        # the runner fetched only Windows's. None found is a red step, never a bare
+        # `cargo clean`, which would empty the directory.
         run: |
-          $meta = cargo metadata --format-version 1 --locked --offline | ConvertFrom-Json
-          $own = @($meta.packages | Where-Object { $null -eq $_.source } | ForEach-Object { '-p'; $_.name })
+          $own = @(); $name = $null; $sourced = $false
+          foreach ($line in @(Get-Content Cargo.lock) + '[[package]]') {
+            if ($line -eq '[[package]]') {
+              if ($name -and -not $sourced) { $own += '-p'; $own += $name }
+              $name = $null; $sourced = $false
+            } elseif ($line -match '^name = "(.+)"$') { $name = $Matches[1] }
+            elseif ($line -match '^source = ') { $sourced = $true }
+          }
+          if ($own.Count -eq 0) { Write-Error "no package of this tree's paths in Cargo.lock"; exit 1 }
           cargo clean --locked --offline @own
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

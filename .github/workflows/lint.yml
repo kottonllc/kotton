@@ -25,12 +25,12 @@
 # What it compiled is kept between runs (`actions/cache`): cargo's registry and git database,
 # and the dependencies' artefacts in the three target directories `just lint` builds into
 # (`out/target`, `out/relay`, `out/xtask`). Before the save, every package built from this
-# tree's own paths is cleaned out of them (`cargo clean -p`, the packages `cargo metadata`
-# lists with no source): a checkout gives each of its files a new time, so cargo rebuilds
+# tree's own paths is cleaned out of them (`cargo clean -p`, each lockfile's packages with no
+# source): a checkout gives each of its files a new time, so cargo rebuilds
 # those on the next run whatever is restored, and keeping them would only spend the
-# repository's cache on bytes no run reads. The key is the runner's OS, the toolchain file and
-# both lockfiles; a run whose key has changed starts from the closest older save of the same
-# toolchain. A run saves only when it restored no exact match, and saves after a red `just
+# repository's cache on bytes no run reads. The key is the runner's OS, the toolchain file, both
+# lockfiles and this file, so a change to what is kept is saved afresh; a run whose key has
+# changed starts from the closest older save of the same toolchain. A run saves only when it restored no exact match, and saves after a red `just
 # lint` too, so a fix round starts warm. `CARGO_INCREMENTAL=0`: a gate builds each tree once,
 # and incremental state is large, unread and not worth keeping.
 #
@@ -86,7 +86,7 @@ jobs:
             out/target
             out/relay
             out/xtask
-          key: lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'infra/relay/Cargo.lock') }}
+          key: lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'infra/relay/Cargo.lock', '.github/workflows/lint.yml') }}
           restore-keys: |
             lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
@@ -112,10 +112,19 @@ jobs:
       - name: Keep only the dependencies' artefacts
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
         run: |
+          set -euo pipefail
+          # This tree's own packages are the lockfile's entries with no `source`, read from the
+          # lockfile rather than `cargo metadata`, which would ask for every platform's crates
+          # and the runner fetched only Linux's. None found is a red step, never a bare
+          # `cargo clean`, which would empty the directory.
           prune() {
-            cargo metadata --manifest-path "$1" --format-version 1 --locked --offline \
-              | jq -r '.packages[] | select(.source == null) | "-p", .name' \
-              | xargs cargo clean --manifest-path "$1" --target-dir "$2" --locked --offline
+            local own
+            own=$(awk '/^\[\[package\]\]/ { if (n != "" && !s) print n; n = ""; s = 0 }
+              /^name = / { n = $3; gsub(/"/, "", n) } /^source = / { s = 1 }
+              END { if (n != "" && !s) print n }' "$(dirname "$1")/Cargo.lock")
+            test -n "$own" || { echo "no package of this tree's paths in $(dirname "$1")/Cargo.lock"; exit 1; }
+            # shellcheck disable=SC2046
+            cargo clean --manifest-path "$1" --target-dir "$2" --locked --offline $(printf -- '-p %s ' $own)
           }
           prune Cargo.toml out/target
           prune Cargo.toml out/xtask
