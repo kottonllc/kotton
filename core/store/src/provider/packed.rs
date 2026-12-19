@@ -211,7 +211,7 @@
 //! sync.
 
 use crate::chunker::chunk_boundaries;
-use crate::history::{Entry as HistoryEntry, Segment};
+use crate::history::{Entry as HistoryEntry, Segment, SegmentName};
 use crate::manifest::{
     chunk_digest, frame_chunk, unframe_chunk, ChunkKind, FileEntry, Manifest, ManifestDecodeError,
     PackChunkRef,
@@ -1640,11 +1640,11 @@ const COMPACT_LIVE_FRACTION: f64 = 0.5;
 /// ([`PackedObjectStorage::scan_log_and_manifests`]).
 struct ScannedLog {
     /// Each segment once, with the ref placing the first copy met and its
-    /// [name](Segment::name).
-    segments: Vec<(PackChunkRef, String, Segment)>,
+    /// [name](SegmentName).
+    segments: Vec<(PackChunkRef, SegmentName, Segment)>,
     /// Every segment chunk opened, each copy included, by its digest, to the
     /// name of the segment it holds.
-    chunk_names: BTreeMap<String, String>,
+    chunk_names: BTreeMap<String, SegmentName>,
     /// Every manifest that opened.
     manifests: Vec<Manifest>,
 }
@@ -1698,7 +1698,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // the retained tail can be rebuilt as it stands, and its name, which is
         // what the snapshot's parents say.
         let mut segments: Vec<(PackChunkRef, Segment)> = Vec::with_capacity(manifest.log.len());
-        let mut names: Vec<String> = Vec::with_capacity(manifest.log.len());
+        let mut names: Vec<SegmentName> = Vec::with_capacity(manifest.log.len());
         for r in &manifest.log {
             let framed = self.read_framed_chunk(r).await?;
             let (name, segment) = Segment::open_named(&log.k_log, &framed)?;
@@ -1892,7 +1892,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     // ── log-driven reconciliation ───────────────────────────────────────────
 
     /// Everything the pack set holds that this store can read: segments, each
-    /// with the ref placing it and its [name](Segment::name), and manifests.
+    /// with the ref placing it and its [name](SegmentName), and manifests.
     ///
     /// Both are found the same way — by kind tag inside the pack seal — because
     /// a peer's replication delivers packs, not an index. Nothing tells us which
@@ -1911,9 +1911,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// included, to the name of the segment it holds, so a manifest's log,
     /// which places segments by chunk, can be read as names.
     async fn scan_log_and_manifests(&self, k_log: &[u8; 32]) -> ObjectStorageResult<ScannedLog> {
-        let mut segments: Vec<(PackChunkRef, String, Segment)> = Vec::new();
-        let mut chunk_names: BTreeMap<String, String> = BTreeMap::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut segments: Vec<(PackChunkRef, SegmentName, Segment)> = Vec::new();
+        let mut chunk_names: BTreeMap<String, SegmentName> = BTreeMap::new();
+        let mut seen: BTreeSet<SegmentName> = BTreeSet::new();
         let mut manifests = Vec::new();
         for pack_id in self.listed_packs("scan").await?.0 {
             // A content pack holds neither a segment nor a manifest
@@ -1982,14 +1982,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             self.scan_log_and_manifests(&log.k_log).await?;
         // What this store already has is known by name, not by the chunk its
         // manifest places it in: a copy sealed again is not a segment to adopt.
-        let known: BTreeSet<&str> = manifest
-            .log
-            .iter()
-            .filter_map(|r| chunk_names.get(&r.digest).map(String::as_str))
-            .collect();
+        let known: BTreeSet<&SegmentName> =
+            manifest.log.iter().filter_map(|r| chunk_names.get(&r.digest)).collect();
         let adopted = segments
             .iter()
-            .filter(|(_, name, _)| !known.contains(name.as_str()))
+            .filter(|(_, name, _)| !known.contains(name))
             .count();
         if adopted == 0 {
             return Ok(Some(ReconcileSummary {
@@ -2982,6 +2979,19 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     // — the segment and the manifest — in packs of its own
     // ([`CONTENT_PACK_PREFIX`]), so a device can keep the index without the
     // content. `writer` may hold content chunks; the index writer holds none.
+    // The head segment's name, read before anything is written, so a head
+    // that cannot be read refuses the write with nothing left behind. A
+    // segment does not claim a parent it did not read, nor go on as though it
+    // were the first: the parent is named by what it says, so it is found
+    // however many times, and under whichever key, it is sealed again.
+    let parents = match (log, base_manifest.log.last()) {
+        (Some(log), Some(r)) => {
+            let framed = read_framed_chunk_from(store, k_pack, r).await?;
+            vec![Segment::open_named(&log.k_log, &framed)?.0]
+        }
+        _ => Vec::new(),
+    };
+
     writer.flush().await?;
     let mut index = PackWriter::new(Arc::clone(&writer.store), *k_pack);
 
@@ -3001,15 +3011,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
             // differs on the writer. Gaps are fine — the log asks for
             // monotonic, not gapless.
             let mut segment = Segment::new(log.writer_did.clone(), generation);
-            // The parent is named by what it says, so it is found however
-            // many times, and under whichever key, it is sealed again.
-            segment.parents = match base_manifest.log.last() {
-                Some(r) => {
-                    let framed = read_framed_chunk_from(store, k_pack, r).await?;
-                    vec![Segment::open_named(&log.k_log, &framed)?.0]
-                }
-                None => Vec::new(),
-            };
+            segment.parents = parents;
 
             for path in written {
                 let entry = &new_manifest.files[path];
@@ -6264,7 +6266,7 @@ mod tests {
 
         assert_eq!(second.seq, 2);
         assert_eq!(second.parents.len(), 1, "must name its predecessor");
-        assert!(!second.parents[0].is_empty());
+        assert!(!second.parents[0].hex().is_empty());
         assert_ne!(first.seq, second.seq);
     }
 
@@ -6306,6 +6308,80 @@ mod tests {
         let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         live.sort_unstable();
         assert_eq!(live, ["a.md", "b.md"]);
+    }
+
+    /// A store whose current manifest reads and places its head segment in a
+    /// pack that is gone, with the bytes under it for a second look.
+    async fn store_with_an_unreadable_head() -> (TestStore, MemoryObjectStorage) {
+        let (s, backing) = store_with_backing();
+        let s = s.with_log(WRITER, K_LOG);
+        s.put(Path::new("a.md"), b"one").await.unwrap();
+        s.pack_loose().await.unwrap();
+        let (generation, manifest) = s.manifest().await.unwrap().unwrap();
+        let head = manifest.log.last().unwrap().pack_id.clone();
+        // The next generation's manifest is in a pack of its own and places
+        // the head where it was; then that pack goes.
+        s.commit_manifest((*manifest).clone(), generation, "the fixture").await.unwrap();
+        s.inner.delete_sealed(head.as_path()).await.unwrap();
+        (s, backing)
+    }
+
+    /// What a committed store says, read cold from its bytes.
+    async fn committed(backing: &MemoryObjectStorage) -> (u64, Manifest) {
+        let (generation, manifest) = store_over(backing.clone()).with_log(WRITER, K_LOG).manifest().await.unwrap().unwrap();
+        (generation, (*manifest).clone())
+    }
+
+    /// A pack pass over a head segment that cannot be read is refused, and
+    /// leaves the generation, the manifest, the packs and the loose copy as
+    /// they were: a segment does not claim a parent it did not read, and does
+    /// not go on as though it were the first.
+    #[tokio::test]
+    async fn a_pack_pass_over_a_head_it_cannot_read_is_refused_and_changes_nothing() {
+        let (s, backing) = store_with_an_unreadable_head().await;
+        s.put(Path::new("b.md"), b"two").await.unwrap();
+        let before = committed(&backing).await;
+        let packs = pack_ids(&s).await;
+
+        assert!(s.pack_loose().await.is_err(), "a write went on over a head it did not read");
+        assert_eq!(committed(&backing).await, before, "the refused write moved the store");
+        assert_eq!(pack_ids(&s).await, packs, "the refused write left packs behind");
+        let loose: Vec<String> = s.inner.list_loose().await.unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(loose, ["b.md"], "the loose copy went");
+        assert_eq!(store_over(backing).get(Path::new("b.md")).await.unwrap().as_ref(), b"two");
+    }
+
+    /// A record append over a head segment that cannot be read is refused,
+    /// and leaves the generation, the manifest and the packs as they were.
+    #[tokio::test]
+    async fn a_record_append_over_a_head_it_cannot_read_is_refused_and_changes_nothing() {
+        let (s, backing) = store_with_an_unreadable_head().await;
+        let before = committed(&backing).await;
+        let packs = pack_ids(&s).await;
+
+        assert!(
+            s.append_record_segment(&[b"row".to_vec()]).await.is_err(),
+            "a record append went on over a head it did not read"
+        );
+        assert_eq!(committed(&backing).await, before, "the refused append moved the store");
+        assert_eq!(pack_ids(&s).await, packs, "the refused append left packs behind");
+    }
+
+    /// What clears the refusal: a reconcile that adopts rebuilds the log from
+    /// what the scan can open, and the next write goes on from it; one that
+    /// adopts nothing leaves the log, and the refusal, as they were.
+    #[tokio::test]
+    async fn a_reconcile_that_adopts_clears_a_head_that_cannot_be_read() {
+        let (s, _backing) = store_with_an_unreadable_head().await;
+        assert_eq!(s.reconcile().await.unwrap().unwrap().segments_adopted, 0);
+        assert!(s.append_record_segment(&[b"row".to_vec()]).await.is_err(), "adopting nothing cleared it");
+
+        let peer = device("did:kel:zB");
+        peer.put(Path::new("p.md"), b"peer").await.unwrap();
+        peer.pack_loose().await.unwrap();
+        ship_packs(&peer, &s).await;
+        assert_eq!(s.reconcile().await.unwrap().unwrap().segments_adopted, 1);
+        assert!(s.append_record_segment(&[b"row".to_vec()]).await.unwrap().is_some(), "adopting did not clear it");
     }
 
     /// A rewrite records the version it superseded — the parent link that makes
@@ -6419,7 +6495,7 @@ mod tests {
 
     /// Every readable segment anywhere in the pack set — what a reader
     /// reconstructing the log actually has to do.
-    async fn all_segments(s: &TestStore) -> Vec<(String, Segment)> {
+    async fn all_segments(s: &TestStore) -> Vec<(SegmentName, Segment)> {
         let mut out = Vec::new();
         for m in s.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
             if m.is_dir {
@@ -6465,7 +6541,7 @@ mod tests {
         // And the whole chain is still there, not just the head. A segment
         // the rewrite salvaged is in two packs until the pack it came from is
         // reclaimed (kotton #423), and is one segment.
-        let after: Vec<(String, Segment)> = {
+        let after: Vec<(SegmentName, Segment)> = {
             let mut seen = BTreeSet::new();
             all_segments(&s).await.into_iter().filter(|(d, _)| seen.insert(d.clone())).collect()
         };
@@ -6494,7 +6570,7 @@ mod tests {
 
         let state = crate::replay::replay(&[
             (seg2.parents[0].clone(), seg1),
-            ("head".to_string(), seg2),
+            (SegmentName::from_hex("head"), seg2),
         ]);
         let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         live.sort_unstable();
@@ -6551,7 +6627,7 @@ mod tests {
         // The snapshot alone reproduces the state, and the delete does not
         // come back — it is absent from the base rather than asserted against.
         let seg = head_segment(&s).await.unwrap();
-        let state = crate::replay::replay(&[("snap".to_string(), seg)]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), seg)]);
         let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         live.sort_unstable();
         assert_eq!(live, ["a.md", "c.md"]);
@@ -6605,7 +6681,7 @@ mod tests {
         assert!(head.snapshot, "a snapshot must say so");
         assert!(!head.parents.is_empty(), "it did subsume segments");
 
-        let state = crate::replay::replay(&[("snap".to_string(), head)]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), head)]);
         assert!(
             state.missing_segments.is_empty(),
             "collected history reported as missing: {:?}",
@@ -6700,7 +6776,7 @@ mod tests {
         ));
         assert_eq!(s.get(Path::new("other.txt")).await.unwrap().as_ref(), b"stays");
 
-        let state = crate::replay::replay(&[("snap".into(), head_segment(&s).await.unwrap())]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), head_segment(&s).await.unwrap())]);
         let live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         assert_eq!(live, ["other.txt"]);
     }

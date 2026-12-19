@@ -26,7 +26,7 @@
 //! first. It never decides *whether* a conflict happened, and the losing
 //! version is retained rather than overwritten.
 
-use crate::history::{Entry, Segment};
+use crate::history::{Entry, Segment, SegmentName};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One version of one path, as some writer recorded it.
@@ -75,13 +75,13 @@ pub struct ReplayState {
     /// Opaque record payloads, in the order encountered, for the record layer
     /// to interpret. This module deliberately does not look inside them.
     pub records: Vec<Vec<u8>>,
-    /// Segment [names](crate::history::Segment::name) named as parents by some
+    /// Segment [names](SegmentName) named as parents by some
     /// segment but never supplied.
     ///
     /// A non-empty set means the replay is over a **partial** view: it still
     /// converges, but a reader that cares should fetch these before trusting
     /// the result. Detecting this is the whole reason segments carry `parents`.
-    pub missing_segments: BTreeSet<String>,
+    pub missing_segments: BTreeSet<SegmentName>,
 }
 
 impl ReplayState {
@@ -101,14 +101,13 @@ impl ReplayState {
 
 /// Replay `segments` into state.
 ///
-/// Each segment is supplied beside its [name](crate::history::Segment::name),
-/// so `parents` pointing outside the set can be reported as missing. Order does
-/// not matter —
+/// Each segment is supplied beside its [name](SegmentName), so `parents`
+/// pointing outside the set can be reported as missing. Order does not matter:
 /// reconciliation is by causal parent and then by timestamp, never by the order
 /// segments happen to arrive in, which is what lets a device pull them in any
 /// order from any source.
-pub fn replay(segments: &[(String, Segment)]) -> ReplayState {
-    let available: BTreeSet<&str> = segments.iter().map(|(d, _)| d.as_str()).collect();
+pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
+    let available: BTreeSet<&SegmentName> = segments.iter().map(|(name, _)| name).collect();
     let mut state = ReplayState::default();
 
     for (_, seg) in segments {
@@ -118,7 +117,7 @@ pub fn replay(segments: &[(String, Segment)]) -> ReplayState {
             continue;
         }
         for parent in &seg.parents {
-            if !available.contains(parent.as_str()) {
+            if !available.contains(parent) {
                 state.missing_segments.insert(parent.clone());
             }
         }
@@ -206,10 +205,10 @@ pub fn replay(segments: &[(String, Segment)]) -> ReplayState {
 mod tests {
     use super::*;
 
-    fn seg(writer: &str, seq: u64, entries: Vec<Entry>) -> (String, Segment) {
+    fn seg(writer: &str, seq: u64, entries: Vec<Entry>) -> (SegmentName, Segment) {
         let mut s = Segment::new(writer, seq);
         s.entries = entries;
-        (format!("{writer}:{seq}"), s)
+        (SegmentName::from_hex(&format!("{writer}:{seq}")), s)
     }
 
     fn write(path: &str, digest: &str, parent: Option<&str>, at: u64) -> Entry {
@@ -319,10 +318,10 @@ mod tests {
     #[test]
     fn parents_outside_the_supplied_set_are_reported_missing() {
         let mut s = Segment::new("did:a", 2);
-        s.parents = vec!["not-here".into()];
+        s.parents = vec![SegmentName::from_hex("not-here")];
         s.entries = vec![write("f", "d", None, 10)];
-        let out = replay(&[("did:a:2".into(), s)]);
-        assert!(out.missing_segments.contains("not-here"));
+        let out = replay(&[(SegmentName::from_hex("did:a:2"), s)]);
+        assert!(out.missing_segments.contains(&SegmentName::from_hex("not-here")));
         // It still converges — a partial view is usable, just flagged.
         assert_eq!(out.current["f"].digest.as_deref(), Some("d"));
     }

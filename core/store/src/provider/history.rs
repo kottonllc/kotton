@@ -28,19 +28,46 @@
 //!
 //! # A segment's name
 //!
-//! A segment is named by a digest of what it says, taken inside its seal:
-//! [`Segment::name`]. A later segment's `parents`, and a reconcile's "have I
+//! A segment is named by a digest of what it says, taken inside its seal: a
+//! [`SegmentName`]. A later segment's `parents`, and a reconcile's "have I
 //! this one", use that name. The sealed bytes are not the name: the seal's
 //! nonce is random, so the same segment sealed twice, or sealed again under
-//! another key, is two chunks and one segment. The name is not legible
-//! outside the seal either, since it is only ever written inside one.
+//! another key, is two chunks and one segment.
+//!
+//! The name is BLAKE3 over a fixed label and the segment's **body**: the
+//! plaintext the seal carries. Which body is fixed so that every device
+//! agrees on a name, whichever build it runs:
+//!
+//! - A segment read from the store is named over the bytes that were opened
+//!   ([`Segment::open`]), never over what this build makes of them when it
+//!   serializes the parsed segment again. A field this build does not read is
+//!   still in those bytes, so a build that does not know a field names the
+//!   segment as the build that wrote it does.
+//! - Sealing a segment again carries those same bytes
+//!   ([`OpenedSegment::seal_again`]), never a re-serialization, so a copy
+//!   sealed again keeps its name on every device.
+//! - A segment this build makes is named over the bytes that get sealed
+//!   ([`Segment::seal`]), from the one serialization.
+//!
+//! **The body's serialized form is part of the name.** Field order, a field's
+//! name, a serde attribute, a field newly emitted: any change to the bytes a
+//! version 1 segment serializes to renames every segment written after it, and
+//! a device on the earlier build no longer finds a parent the later one names.
+//! Such a change takes a new [`Segment::version`] and a new name label, never a
+//! silent change under version 1; a test holds the name of a fixed segment to
+//! a literal so the change cannot land unseen.
+//!
+//! The name is written only inside the history-log seal, as an element of
+//! [`Segment::parents`]. It is a digest of plaintext, so it is not written
+//! where the pack key alone reads it (a manifest, a pack, a log line);
+//! [`SegmentName`] is a type of its own so that such a write does not compile.
 //!
 //! # Encoding
 //!
 //! Canonical CBOR is the natural format. This uses JSON with `BTreeMap`-ordered
 //! structures instead, matching [`Manifest`](crate::manifest::Manifest), which
-//! made the same call for the same reason — determinism, so two devices
-//! materialising identical state produce identical bytes and the chunk dedupes.
+//! made the same call for the same reason: determinism, so two devices
+//! materialising identical state produce identical plaintext, and so one name.
 //! No CBOR crate is in the workspace, and adding a serialization dependency
 //! under a seal is a supply-chain decision that should not be made in passing.
 //! Said here rather than left as drift.
@@ -53,13 +80,67 @@ use chacha20poly1305::{
 use kotton_sys::store::{ObjectStorageError, ObjectStorageResult};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// ChaCha20-Poly1305 nonce length.
 const NONCE_LEN: usize = 12;
 
 /// What a segment's name is taken over, ahead of the segment's body, so a
-/// name is never the digest of anything else the store hashes.
+/// name is never the digest of anything else the store hashes. Changes only
+/// with [`Segment::version`] (see the module docs).
 const NAME_LABEL: &[u8] = b"kotton history segment name v1\n";
+
+/// A segment's name: a digest of what it says (see the module docs).
+///
+/// Made only in this module, from a segment's body. It does not print: no
+/// `Display`, and `Debug` shows no digest. It is not `Serialize` either: it is
+/// written only as an element of [`Segment::parents`], inside the seal, so a
+/// field of this type anywhere else that is serialized does not compile.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentName(String);
+
+impl fmt::Debug for SegmentName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SegmentName(..)")
+    }
+}
+
+impl SegmentName {
+    /// The name of the segment whose body is `body`.
+    fn of_body(body: &[u8]) -> Self {
+        let mut said = Vec::with_capacity(NAME_LABEL.len() + body.len());
+        said.extend_from_slice(NAME_LABEL);
+        said.extend_from_slice(body);
+        Self(crate::manifest::blake3_hex(&said))
+    }
+
+    /// The digest, for a test to hold or compare.
+    #[cfg(test)]
+    pub(crate) fn hex(&self) -> &str {
+        &self.0
+    }
+
+    /// A name for a test that needs one and has no segment.
+    #[cfg(test)]
+    pub(crate) fn from_hex(hex: &str) -> Self {
+        Self(hex.to_owned())
+    }
+}
+
+/// How [`Segment::parents`] is written in a segment's body: the one place a
+/// [`SegmentName`] is serialized.
+mod parents_in_body {
+    use super::SegmentName;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(parents: &[SegmentName], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(parents.iter().map(|p| p.0.as_str()))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SegmentName>, D::Error> {
+        Ok(Vec::<String>::deserialize(d)?.into_iter().map(SegmentName).collect())
+    }
+}
 
 /// One recorded change.
 ///
@@ -158,14 +239,15 @@ pub struct Segment {
     pub writer: String,
     /// Per-writer, monotonic.
     pub seq: u64,
-    /// [Names](Segment::name) of the segments this writer had seen when it
+    /// [Names](SegmentName) of the segments this writer had seen when it
     /// wrote.
     ///
     /// Not required for convergence — the underlying reconciliation is
     /// last-write-wins and converges regardless — but it lets a reader detect
     /// that it is *missing* segments rather than silently merging a partial
     /// view.
-    pub parents: Vec<String>,
+    #[serde(with = "parents_in_body")]
+    pub parents: Vec<SegmentName>,
     /// Whether this segment carries merged base state rather than a batch of
     /// changes.
     ///
@@ -195,98 +277,144 @@ impl Segment {
         }
     }
 
-    /// This segment's name: a digest of what it says, the same however many
-    /// times, and under whichever key, it is sealed.
-    ///
-    /// Taken over the body as [`to_chunk`](Self::to_chunk) serializes it, so
-    /// a segment opened and sealed again keeps its name.
-    pub fn name(&self) -> ObjectStorageResult<String> {
-        let json = serde_json::to_vec(self)
-            .map_err(|e| ObjectStorageError::BackendError(format!("segment serialize: {e}")))?;
-        let mut said = Vec::with_capacity(NAME_LABEL.len() + json.len());
-        said.extend_from_slice(NAME_LABEL);
-        said.extend_from_slice(&json);
-        Ok(crate::manifest::blake3_hex(&said))
+    /// The body this build serializes this segment to.
+    fn body(&self) -> ObjectStorageResult<Vec<u8>> {
+        serde_json::to_vec(self)
+            .map_err(|e| ObjectStorageError::BackendError(format!("segment serialize: {e}")))
     }
 
-    /// Open a segment chunk as [`from_chunk`](Self::from_chunk) does, with the
-    /// segment's [name](Self::name): the one way a segment read from the
-    /// store is named.
-    pub fn open_named(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<(String, Self)> {
-        let segment = Self::from_chunk(k_log, framed)?;
-        Ok((segment.name()?, segment))
+    /// The name [`seal`](Self::seal) gives this segment, for a test to hold.
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> ObjectStorageResult<SegmentName> {
+        Ok(SegmentName::of_body(&self.body()?))
+    }
+
+    /// Seal a segment this build made under `k_log`, framed as a
+    /// [`ChunkKind::HistorySegment`] chunk, with its name: both from the one
+    /// body, so the name is over the bytes sealed.
+    pub fn seal(&self, k_log: &[u8; 32]) -> ObjectStorageResult<(SegmentName, Vec<u8>)> {
+        let body = self.body()?;
+        Ok((SegmentName::of_body(&body), seal_body(k_log, &body)?))
     }
 
     /// Seal under `k_log` and frame as a [`ChunkKind::HistorySegment`] chunk —
-    /// the form that goes into a pack.
+    /// the form that goes into a pack. As [`seal`](Self::seal), without the
+    /// name.
     pub fn to_chunk(&self, k_log: &[u8; 32]) -> ObjectStorageResult<Vec<u8>> {
-        let json = serde_json::to_vec(self)
-            .map_err(|e| ObjectStorageError::BackendError(format!("segment serialize: {e}")))?;
+        Ok(self.seal(k_log)?.1)
+    }
 
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let cipher = ChaCha20Poly1305::new(k_log.into());
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &json,
-                    aad: &[],
-                },
-            )
-            .map_err(|_| ObjectStorageError::BackendError("segment seal failed".into()))?;
+    /// Open a segment chunk as [`from_chunk`](Self::from_chunk) does, keeping
+    /// the body that was opened and the segment's name, taken over that body:
+    /// the one way a segment read from the store is named.
+    pub fn open(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<OpenedSegment> {
+        let body = open_body(k_log, framed)?;
+        let segment = parse_body(&body)?;
+        Ok(OpenedSegment {
+            name: SegmentName::of_body(&body),
+            segment,
+            body,
+        })
+    }
 
-        let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        sealed.extend_from_slice(&nonce_bytes);
-        sealed.extend_from_slice(&ciphertext);
-        Ok(frame_chunk(ChunkKind::HistorySegment, &sealed))
+    /// [`open`](Self::open), for a caller that will not seal it again.
+    pub fn open_named(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<(SegmentName, Self)> {
+        let OpenedSegment { name, segment, .. } = Self::open(k_log, framed)?;
+        Ok((name, segment))
     }
 
     /// Unframe and open a segment chunk, refusing a chunk of another kind.
-    ///
-    /// Refusing on kind matters more than it looks: without it, a caller
-    /// holding `K_log` could be handed a data chunk and would fail with a
-    /// decrypt error rather than a type error, which reads as corruption when
-    /// it is a routing bug.
     pub fn from_chunk(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<Self> {
-        let (kind, sealed) = unframe_chunk(framed)?;
-        if kind != ChunkKind::HistorySegment {
-            return Err(ObjectStorageError::BackendError(format!(
-                "expected a history segment chunk, found {kind:?}"
-            )));
-        }
-        if sealed.len() < NONCE_LEN {
-            return Err(ObjectStorageError::BackendError(
-                "segment chunk too short to be sealed".into(),
-            ));
-        }
-        let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
-        let cipher = ChaCha20Poly1305::new(k_log.into());
-        let json = cipher
-            .decrypt(
-                Nonce::from_slice(nonce_bytes),
-                Payload {
-                    msg: ciphertext,
-                    aad: &[],
-                },
-            )
-            .map_err(|_| {
-                ObjectStorageError::BackendError(
-                    "segment open failed (wrong key or corrupt)".into(),
-                )
-            })?;
-
-        let segment: Self = serde_json::from_slice(&json)
-            .map_err(|e| ObjectStorageError::BackendError(format!("segment parse: {e}")))?;
-        if segment.version != 1 {
-            return Err(ObjectStorageError::BackendError(format!(
-                "unsupported segment version {}",
-                segment.version
-            )));
-        }
-        Ok(segment)
+        parse_body(&open_body(k_log, framed)?)
     }
+}
+
+/// A segment as read from the store: its name, what this build reads of it,
+/// and the body that was opened, which the name is taken over.
+pub struct OpenedSegment {
+    /// The segment's name, over the body that was opened.
+    pub name: SegmentName,
+    /// What this build reads of it. A field it does not know is not here, and
+    /// is still in the body.
+    pub segment: Segment,
+    body: Vec<u8>,
+}
+
+impl OpenedSegment {
+    /// Seal the segment again under `k_log`: the body that was opened, as it
+    /// was, so the copy keeps the segment's name on every device.
+    pub fn seal_again(&self, k_log: &[u8; 32]) -> ObjectStorageResult<Vec<u8>> {
+        seal_body(k_log, &self.body)
+    }
+}
+
+/// Seal a segment's body under `k_log` and frame it.
+fn seal_body(k_log: &[u8; 32], body: &[u8]) -> ObjectStorageResult<Vec<u8>> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let cipher = ChaCha20Poly1305::new(k_log.into());
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: body,
+                aad: &[],
+            },
+        )
+        .map_err(|_| ObjectStorageError::BackendError("segment seal failed".into()))?;
+
+    let mut sealed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    sealed.extend_from_slice(&nonce_bytes);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(frame_chunk(ChunkKind::HistorySegment, &sealed))
+}
+
+/// Unframe a segment chunk and open its seal, to the body, refusing a chunk
+/// of another kind.
+///
+/// Refusing on kind matters more than it looks: without it, a caller
+/// holding `K_log` could be handed a data chunk and would fail with a
+/// decrypt error rather than a type error, which reads as corruption when
+/// it is a routing bug.
+fn open_body(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<Vec<u8>> {
+    let (kind, sealed) = unframe_chunk(framed)?;
+    if kind != ChunkKind::HistorySegment {
+        return Err(ObjectStorageError::BackendError(format!(
+            "expected a history segment chunk, found {kind:?}"
+        )));
+    }
+    if sealed.len() < NONCE_LEN {
+        return Err(ObjectStorageError::BackendError(
+            "segment chunk too short to be sealed".into(),
+        ));
+    }
+    let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
+    let cipher = ChaCha20Poly1305::new(k_log.into());
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: &[],
+            },
+        )
+        .map_err(|_| {
+            ObjectStorageError::BackendError("segment open failed (wrong key or corrupt)".into())
+        })
+}
+
+/// Read a segment's body, refusing a version this build does not read.
+fn parse_body(body: &[u8]) -> ObjectStorageResult<Segment> {
+    let segment: Segment = serde_json::from_slice(body)
+        .map_err(|e| ObjectStorageError::BackendError(format!("segment parse: {e}")))?;
+    if segment.version != 1 {
+        return Err(ObjectStorageError::BackendError(format!(
+            "unsupported segment version {}",
+            segment.version
+        )));
+    }
+    Ok(segment)
 }
 
 #[cfg(test)]
@@ -299,7 +427,7 @@ mod tests {
 
     fn sample() -> Segment {
         let mut s = Segment::new("did:kel:zAlice", 7);
-        s.parents = vec!["abc123".into()];
+        s.parents = vec![SegmentName::from_hex("abc123")];
         s.entries = vec![
             Entry::ObjectWrite {
                 path: "notes/trip.md".into(),
@@ -366,14 +494,104 @@ mod tests {
         assert_eq!(Segment::open_named(&OTHER, &elsewhere).unwrap().0, name);
         assert_eq!(sample().name().unwrap(), name, "the name is what the segment says");
         for chunk in [&once, &twice, &elsewhere] {
-            assert_ne!(chunk_digest(chunk), name, "a sealed chunk is not the segment's name");
+            assert_ne!(chunk_digest(chunk), name.hex(), "a sealed chunk is not the segment's name");
         }
+
+        // A segment this build made is named by `seal` as it is named once
+        // read back: over the one body, the bytes sealed.
+        let (sealed_as, framed) = sample().seal(&K_LOG).unwrap();
+        assert_eq!(sealed_as, name, "named at the seal as it is named when opened");
+        assert_eq!(Segment::open(&OTHER, &sample().to_chunk(&OTHER).unwrap()).unwrap().name, name);
+        assert_eq!(Segment::open(&K_LOG, &framed).unwrap().name, sealed_as);
 
         // What it says is what it is named by: a segment that says another
         // thing has another name.
         let mut other = sample();
         other.seq += 1;
         assert_ne!(other.name().unwrap(), name);
+    }
+
+    /// A segment's name is held to a literal: the body's serialized form is
+    /// part of the name, so a change to it (a field reordered or renamed, a
+    /// serde attribute) turns this red rather than renaming every segment in
+    /// every store. Such a change takes a new version and a new label (module
+    /// docs), and this case is then rewritten for them.
+    #[test]
+    fn a_segments_name_is_pinned_to_its_bytes() {
+        let mut said = sample();
+        said.parents = vec![SegmentName::from_hex("abc123"), SegmentName::from_hex("def456")];
+        said.entries.push(Entry::ObjectWrite {
+            path: "notes/trip.md".into(),
+            digest: "beefcafe".into(),
+            size: 43,
+            parent: Some("deadbeef".into()),
+            at: 1_700_000_003,
+            written_from: Some("deadbeef".into()),
+        });
+        let mut snapshot = Segment::new("did:kel:zAlice", 9);
+        snapshot.snapshot = true;
+        snapshot.parents = vec![SegmentName::from_hex("abc123")];
+        snapshot.entries = vec![Entry::ObjectWrite {
+            path: "notes/trip.md".into(),
+            digest: "beefcafe".into(),
+            size: 43,
+            parent: None,
+            at: 1_700_000_003,
+            written_from: None,
+        }];
+
+        for (segment, body, name) in [
+            (&said, PINNED_BODY, PINNED_NAME),
+            (&snapshot, PINNED_SNAPSHOT_BODY, PINNED_SNAPSHOT_NAME),
+        ] {
+            assert_eq!(std::str::from_utf8(&segment.body().unwrap()).unwrap(), body);
+            assert_eq!(segment.name().unwrap().hex(), name);
+            let opened = Segment::open(&K_LOG, &segment.to_chunk(&K_LOG).unwrap()).unwrap();
+            assert_eq!(opened.name.hex(), name);
+        }
+    }
+
+    const PINNED_BODY: &str = concat!(
+        r#"{"version":1,"writer":"did:kel:zAlice","seq":7,"parents":["abc123","def456"],"snapshot":false,"entries":["#,
+        r#"{"ObjectWrite":{"path":"notes/trip.md","digest":"deadbeef","size":42,"parent":null,"at":1700000000}},"#,
+        r#"{"ObjectDelete":{"path":"old/gone.txt","parent":"cafe","at":1700000001}},"#,
+        r#"{"Record":{"payload":[111,112,97,113,117,101,32,114,111,119],"at":1700000002}},"#,
+        r#"{"ObjectWrite":{"path":"notes/trip.md","digest":"beefcafe","size":43,"parent":"deadbeef","at":1700000003,"written_from":"deadbeef"}}]}"#,
+    );
+    /// BLAKE3 of the label and [`PINNED_BODY`], computed apart from this crate.
+    const PINNED_NAME: &str = "b328a814382c48bc5e7e7f2beff0a72d667b377067de8da0f0472ddf5c4827b1";
+    const PINNED_SNAPSHOT_BODY: &str = concat!(
+        r#"{"version":1,"writer":"did:kel:zAlice","seq":9,"parents":["abc123"],"snapshot":true,"entries":["#,
+        r#"{"ObjectWrite":{"path":"notes/trip.md","digest":"beefcafe","size":43,"parent":null,"at":1700000003}}]}"#,
+    );
+    /// BLAKE3 of the label and [`PINNED_SNAPSHOT_BODY`], computed apart from
+    /// this crate.
+    const PINNED_SNAPSHOT_NAME: &str = "5bd66f47d904bd53fc582630379056b22bc9f17b91aea5d4038e0dc2afca7bee";
+
+    /// A segment is named over the body that was opened, not over what this
+    /// build makes of it: a field this build does not read is in that body, so
+    /// the name is the one the writing build gave it, and a copy sealed again
+    /// carries the field and keeps the name.
+    #[test]
+    fn a_field_this_build_does_not_read_keeps_one_name_through_open_and_seal_again() {
+        let body = br#"{"version":1,"writer":"did:kel:zLater","seq":3,"parents":["abc123"],"snapshot":false,"entries":[{"ObjectWrite":{"path":"a.md","digest":"d1","size":1,"parent":null,"at":10,"later_entry_field":7}}],"later_field":"said by a later build"}"#;
+        let written = seal_body(&K_LOG, body).unwrap();
+
+        let opened = Segment::open(&K_LOG, &written).unwrap();
+        assert_eq!(opened.name, SegmentName::of_body(body), "named over the body as opened");
+        assert_ne!(
+            opened.segment.name().unwrap(),
+            opened.name,
+            "the fixture needs a field this build drops when it serializes again"
+        );
+
+        for key in [&K_LOG, &OTHER] {
+            let again = opened.seal_again(key).unwrap();
+            let reopened = Segment::open(key, &again).unwrap();
+            assert_eq!(reopened.name, opened.name, "sealed again, the segment was renamed");
+            assert_eq!(reopened.segment, opened.segment);
+            assert_eq!(Segment::open_named(key, &again).unwrap().0, opened.name);
+        }
     }
 
     #[test]
