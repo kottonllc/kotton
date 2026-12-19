@@ -26,6 +26,15 @@
 //! *carry* segments without reading them, and a CEK compromise does not yield
 //! the user's history.
 //!
+//! # A segment's name
+//!
+//! A segment is named by a digest of what it says, taken inside its seal:
+//! [`Segment::name`]. A later segment's `parents`, and a reconcile's "have I
+//! this one", use that name. The sealed bytes are not the name: the seal's
+//! nonce is random, so the same segment sealed twice, or sealed again under
+//! another key, is two chunks and one segment. The name is not legible
+//! outside the seal either, since it is only ever written inside one.
+//!
 //! # Encoding
 //!
 //! Canonical CBOR is the natural format. This uses JSON with `BTreeMap`-ordered
@@ -47,6 +56,10 @@ use serde::{Deserialize, Serialize};
 
 /// ChaCha20-Poly1305 nonce length.
 const NONCE_LEN: usize = 12;
+
+/// What a segment's name is taken over, ahead of the segment's body, so a
+/// name is never the digest of anything else the store hashes.
+const NAME_LABEL: &[u8] = b"kotton history segment name v1\n";
 
 /// One recorded change.
 ///
@@ -145,7 +158,8 @@ pub struct Segment {
     pub writer: String,
     /// Per-writer, monotonic.
     pub seq: u64,
-    /// Digests of the segments this writer had seen when it wrote.
+    /// [Names](Segment::name) of the segments this writer had seen when it
+    /// wrote.
     ///
     /// Not required for convergence — the underlying reconciliation is
     /// last-write-wins and converges regardless — but it lets a reader detect
@@ -179,6 +193,28 @@ impl Segment {
             snapshot: false,
             entries: Vec::new(),
         }
+    }
+
+    /// This segment's name: a digest of what it says, the same however many
+    /// times, and under whichever key, it is sealed.
+    ///
+    /// Taken over the body as [`to_chunk`](Self::to_chunk) serializes it, so
+    /// a segment opened and sealed again keeps its name.
+    pub fn name(&self) -> ObjectStorageResult<String> {
+        let json = serde_json::to_vec(self)
+            .map_err(|e| ObjectStorageError::BackendError(format!("segment serialize: {e}")))?;
+        let mut said = Vec::with_capacity(NAME_LABEL.len() + json.len());
+        said.extend_from_slice(NAME_LABEL);
+        said.extend_from_slice(&json);
+        Ok(crate::manifest::blake3_hex(&said))
+    }
+
+    /// Open a segment chunk as [`from_chunk`](Self::from_chunk) does, with the
+    /// segment's [name](Self::name): the one way a segment read from the
+    /// store is named.
+    pub fn open_named(k_log: &[u8; 32], framed: &[u8]) -> ObjectStorageResult<(String, Self)> {
+        let segment = Self::from_chunk(k_log, framed)?;
+        Ok((segment.name()?, segment))
     }
 
     /// Seal under `k_log` and frame as a [`ChunkKind::HistorySegment`] chunk —
@@ -316,6 +352,30 @@ mod tests {
         }
     }
 
+    /// Sealed twice under one key, and again under another, a segment is
+    /// three chunks and has one name, and the name is none of the chunks'.
+    #[test]
+    fn a_segment_sealed_twice_has_one_name() {
+        let once = sample().to_chunk(&K_LOG).unwrap();
+        let twice = sample().to_chunk(&K_LOG).unwrap();
+        let elsewhere = sample().to_chunk(&OTHER).unwrap();
+        assert_ne!(chunk_digest(&once), chunk_digest(&twice), "the seal is randomised");
+
+        let (name, _) = Segment::open_named(&K_LOG, &once).unwrap();
+        assert_eq!(Segment::open_named(&K_LOG, &twice).unwrap().0, name);
+        assert_eq!(Segment::open_named(&OTHER, &elsewhere).unwrap().0, name);
+        assert_eq!(sample().name().unwrap(), name, "the name is what the segment says");
+        for chunk in [&once, &twice, &elsewhere] {
+            assert_ne!(chunk_digest(chunk), name, "a sealed chunk is not the segment's name");
+        }
+
+        // What it says is what it is named by: a segment that says another
+        // thing has another name.
+        let mut other = sample();
+        other.seq += 1;
+        assert_ne!(other.name().unwrap(), name);
+    }
+
     #[test]
     fn a_data_chunk_is_not_mistaken_for_a_segment() {
         let data = frame_chunk(ChunkKind::Data, b"file bytes");
@@ -333,8 +393,7 @@ mod tests {
 
     /// Two devices materialising the same segment must produce the same
     /// *plaintext*; the sealed bytes differ because the nonce is random, which
-    /// is why segments are addressed by their chunk digest rather than expected
-    /// to dedupe against one another.
+    /// is why a segment is named by what it says rather than by its chunk.
     #[test]
     fn sealing_is_randomised_but_the_body_is_deterministic() {
         let a = sample().to_chunk(&K_LOG).unwrap();

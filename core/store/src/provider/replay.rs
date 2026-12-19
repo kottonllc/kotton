@@ -75,7 +75,8 @@ pub struct ReplayState {
     /// Opaque record payloads, in the order encountered, for the record layer
     /// to interpret. This module deliberately does not look inside them.
     pub records: Vec<Vec<u8>>,
-    /// Segment digests named as parents by some segment but never supplied.
+    /// Segment [names](crate::history::Segment::name) named as parents by some
+    /// segment but never supplied.
     ///
     /// A non-empty set means the replay is over a **partial** view: it still
     /// converges, but a reader that cares should fetch these before trusting
@@ -100,8 +101,9 @@ impl ReplayState {
 
 /// Replay `segments` into state.
 ///
-/// `available` names the digests of the segments supplied, so `parents`
-/// pointing outside the set can be reported as missing. Order does not matter —
+/// Each segment is supplied beside its [name](crate::history::Segment::name),
+/// so `parents` pointing outside the set can be reported as missing. Order does
+/// not matter —
 /// reconciliation is by causal parent and then by timestamp, never by the order
 /// segments happen to arrive in, which is what lets a device pull them in any
 /// order from any source.
