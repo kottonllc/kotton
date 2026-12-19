@@ -134,6 +134,16 @@ async fn a_drive_that_pairs_two_devices(vault: &RunningVault) -> (RunningDevice,
     (a, client_a, b, drive, node_b.id)
 }
 
+/// Ask for a pass and wait for it to end, its telling of owed withdrawals
+/// included. How it ended is not asked: a pass that finds the drive asleep
+/// ends Failed, having followed nothing, and still told what it owed first.
+async fn a_pass_has_ended(client: &mut kotton::KottonClient) {
+    let (job, _) = client.sync_drives(USER).await.expect("the pass is asked for");
+    if let Err(e) = client.sync_await(USER, job, 120).await {
+        assert!(!e.to_string().contains("timed out"), "the pass did not end: {e}");
+    }
+}
+
 /// **A drive that missed a device's withdrawal is told again by the next pass**
 /// (kottonllc/kotton#977). The drive is asleep to A when A revokes B: the
 /// revoke says so, the drive still pairs B, and the withdrawal is owed to it.
@@ -155,7 +165,7 @@ async fn a_drive_that_missed_the_withdrawal_is_told_again_by_the_next_pass() {
     assert_eq!(hex::encode(owed[0].vault_key), drive.pubkey_hex, "{owed:?}");
 
     reach_the_drive_at(&a, &drive, &awake).await;
-    client_a.sync_drives(USER).await.expect("A's next pass");
+    a_pass_has_ended(&mut client_a).await;
     assert_eq!(devices_at(&vault, USER).await, 1, "the next pass did not tell the drive the withdrawal");
     assert!(!admitted(&capacity_as(&b, &drive).await), "the drive still admits the revoked device");
     assert_eq!(owed_by(&a).await, Vec::new(), "a withdrawal the drive took is still owed");
@@ -179,7 +189,7 @@ async fn a_drive_awake_at_the_revoke_takes_the_withdrawal_and_is_owed_nothing() 
     assert_eq!(owed_by(&a).await, Vec::new(), "a withdrawal the drive took is owed to it");
 
     reach_the_drive_at(&a, &drive, "[]").await;
-    client_a.sync_drives(USER).await.expect("A's next pass");
+    a_pass_has_ended(&mut client_a).await;
     assert_eq!(owed_by(&a).await, Vec::new(), "a pass owes the drive a withdrawal it took");
 }
 

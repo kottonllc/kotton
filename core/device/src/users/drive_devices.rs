@@ -75,7 +75,9 @@ impl Told {
 
 /// Tell each of `user_id`'s drives to admit `device` from now on. A withdrawal
 /// of its key still owed to any drive is not told again: this is the person's
-/// later word ([`forgo`]).
+/// later word ([`forgo`]). Where that cannot be set aside, the introduction
+/// still goes ahead, and the next pass withdraws the device at each drive
+/// still owed it: the error is toward refusing the device, which is logged.
 pub async fn introduce(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, device: &PairedNode) -> Told {
     if let Err(e) = forgo(db, user_id, &device.public_key).await {
         tracing::warn!(user_id, error = %e, "a withdrawal still owed for a device introduced again was not set aside");
@@ -334,43 +336,114 @@ pub async fn owed(db: &SqlitePool, user_id: &str) -> std::io::Result<Vec<Owed>> 
 }
 
 /// **Tell each drive a withdrawal is still owed to, again** — what every sync
-/// pass does first for each person. Nothing owed dials nothing. Each
-/// withdrawal is signed afresh under the identity, its time as it was said;
-/// a drive that takes it is owed it no longer, and one that does not is told
-/// again at the next pass. A drive the record no longer names is not dialled,
-/// and stays owed: it is told if the record names it again. `holds_identity`
-/// is read only when something is owed.
+/// pass does first for each person. Nothing owed reads no key and dials
+/// nothing. Each withdrawal is signed afresh under the identity, its time as
+/// it was said, and the key is dropped before the first drive is dialled. A
+/// drive owed any is dialled once and told each over that connection, the
+/// whole within [`EACH_DRIVE`]; a drive that does not connect is told nothing
+/// more this pass. A drive that takes a withdrawal is owed it no longer, and
+/// one that does not is told again at the next pass. A drive the record no
+/// longer names is not dialled, and stays owed: it is told if the record
+/// names it again.
+///
+/// **A withdrawal set aside since this pass read it is not told** ([`forgo`]):
+/// each row is read again immediately before it is told, and one that is gone,
+/// or whose time is not the one signed, is passed over. What this does not
+/// cover is a withdrawal already on its way to a drive at the instant the
+/// device is introduced again; that drive refuses the device, and the
+/// introduction's telling is what admits it there again.
 pub async fn tell_owed(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str) -> Told {
-    // Nothing owed reads no key and dials nothing.
-    match owed(db, user_id).await {
+    let rows = match owed(db, user_id).await {
         Ok(o) if o.is_empty() => return Told::default(),
-        Ok(_) => {}
+        Ok(o) => o,
         Err(e) => {
             tracing::warn!(user_id, error = %e, "the withdrawals owed to the person's drives do not read");
             return Told::default();
         }
-    }
-    let identity = identity_key(runtime, user_id);
-    Box::pin(told_again(db, user_id, identity.as_ref(), |drive, request| Box::pin(ask(runtime, drive, user_id, request)))).await
+    };
+    // The key is read, used and dropped within this statement.
+    let signed = sign_owed(user_id, identity_key(runtime, user_id).as_ref(), rows);
+    let mut reach = Dialled { runtime, user_id };
+    Box::pin(told_again(db, user_id, signed, &mut reach)).await
 }
 
-/// [`tell_owed`], under `identity` when this device holds it, with `ask` the
-/// one call that reaches a drive ([`ask`]).
-async fn told_again<A, F>(db: &Arc<SqlitePool>, user_id: &str, identity: Option<&ed25519_dalek::SigningKey>, mut ask: A) -> Told
-where
-    A: FnMut(PairedNode, VaultPeerRequest) -> F,
-    F: std::future::Future<Output = Result<(), String>>,
-{
+/// The withdrawals owed, each with its signature under `identity`, or none
+/// where this device does not hold it.
+struct Signed {
+    holds_identity: bool,
+    rows: Vec<SignedRow>,
+}
+
+/// One withdrawal owed, and its signature when this device holds the identity.
+type SignedRow = (Owed, Option<Vec<u8>>);
+
+/// Sign each of `owed` under `identity`, as [`tell_owed`] tells it.
+fn sign_owed(user_id: &str, identity: Option<&ed25519_dalek::SigningKey>, owed: Vec<Owed>) -> Signed {
     use ed25519_dalek::Signer as _;
-    let mut told = Told { holds_identity: identity.is_some(), ..Told::default() };
-    let owed = match owed(db, user_id).await {
-        Ok(o) => o,
+    let rows = owed
+        .into_iter()
+        .map(|o| {
+            let signature = identity.map(|key| key.sign(&o.change.signed_bytes(user_id)).to_bytes().to_vec());
+            (o, signature)
+        })
+        .collect();
+    Signed { holds_identity: identity.is_some(), rows }
+}
+
+/// How [`told_again`] reaches a drive: dial it once, then ask it each
+/// withdrawal over that one connection. [`Dialled`] is the daemon's.
+trait Reach {
+    type Connection;
+    /// Dial `drive`.
+    async fn connect(&mut self, drive: PairedNode) -> Result<Self::Connection, String>;
+    /// Ask the drive at the end of `connection` to take `request`.
+    async fn ask(&mut self, connection: &Self::Connection, request: &VaultPeerRequest) -> Result<(), String>;
+}
+
+/// The drive dialled through this device's runtime, as [`ask`] dials it.
+struct Dialled<'a> {
+    runtime: &'a DeviceRuntime,
+    user_id: &'a str,
+}
+
+impl Reach for Dialled<'_> {
+    type Connection = kotton_peer::KottonPeerObjectStorage;
+
+    async fn connect(&mut self, drive: PairedNode) -> Result<Self::Connection, String> {
+        self.runtime.dialer().connect(drive, self.user_id).await.map_err(|e| e.to_string())
+    }
+
+    async fn ask(&mut self, connection: &Self::Connection, request: &VaultPeerRequest) -> Result<(), String> {
+        drive_took(connection.send_to_vault(request).await.map_err(|e| e.to_string())?)
+    }
+}
+
+/// Whether `o` is still owed as it was read: its row is there and its time is
+/// the one signed. A row that does not read is taken as not owed this pass;
+/// it is read again at the next.
+async fn still_owed(db: &SqlitePool, user_id: &str, o: &Owed) -> bool {
+    let said: Result<Option<i64>, _> = sqlx::query_scalar(
+        "SELECT said_at_ms FROM withdrawals_owed WHERE user_id = ? AND vault_key = ? AND public_key = ?",
+    )
+    .bind(user_id)
+    .bind(o.vault_key.as_slice())
+    .bind(o.change.public_key.as_slice())
+    .fetch_optional(db)
+    .await;
+    match said {
+        Ok(said) => said.and_then(|s| u64::try_from(s).ok()) == Some(o.change.said_at_ms),
         Err(e) => {
-            tracing::warn!(user_id, error = %e, "the withdrawals owed to the person's drives do not read");
-            return told;
+            tracing::warn!(user_id, error = %e, "a withdrawal owed did not read again, and is not told this pass");
+            false
         }
-    };
-    if owed.is_empty() {
+    }
+}
+
+/// [`tell_owed`] once the withdrawals are read and signed, with `reach` what
+/// reaches a drive.
+async fn told_again<R: Reach>(db: &Arc<SqlitePool>, user_id: &str, signed: Signed, reach: &mut R) -> Told {
+    let mut told = Told { holds_identity: signed.holds_identity, ..Told::default() };
+    if signed.rows.is_empty() {
         return told;
     }
     let drives = match kotton_peer::daemon::drives::nodes(db, user_id).await {
@@ -380,24 +453,51 @@ where
             return told;
         }
     };
-    for o in owed {
-        let Some(drive) = drives.iter().find(|d| d.public_key == o.vault_key).cloned() else {
+    // Each drive once, with every withdrawal owed to it, oldest said first.
+    let mut by_drive: Vec<([u8; 32], Vec<SignedRow>)> = Vec::new();
+    for row in signed.rows {
+        match by_drive.iter_mut().find(|(key, _)| *key == row.0.vault_key) {
+            Some((_, rows)) => rows.push(row),
+            None => by_drive.push((row.0.vault_key, vec![row])),
+        }
+    }
+    for (vault_key, rows) in by_drive {
+        let Some(drive) = drives.iter().find(|d| d.public_key == vault_key).cloned() else {
             tracing::debug!(user_id, "a withdrawal is owed to a drive the record no longer names");
             continue;
         };
         let id = drive.id.clone();
         told.drives.push(id.clone());
-        let Some(identity) = identity else {
+        if !signed.holds_identity {
             told.owed.push(id.clone());
             told.missed.push((id, "this device does not hold the identity".to_string()));
             continue;
-        };
-        let signature = identity.sign(&o.change.signed_bytes(user_id)).to_bytes().to_vec();
-        let request = VaultPeerRequest::TenantDevice { user_id: user_id.to_string(), change: o.change.clone(), signature };
-        match ask(drive, request).await {
+        }
+        let mut refused: Option<String> = None;
+        let reached = tokio::time::timeout(EACH_DRIVE, async {
+            let connection = Box::pin(reach.connect(drive)).await?;
+            for (o, signature) in rows {
+                let Some(signature) = signature else { continue };
+                // Read again: a withdrawal set aside since is not told.
+                if !still_owed(db, user_id, &o).await {
+                    tracing::debug!(user_id, drive = %id, "a withdrawal owed was set aside during the pass; not told");
+                    continue;
+                }
+                let request = VaultPeerRequest::TenantDevice { user_id: user_id.to_string(), change: o.change.clone(), signature };
+                match Box::pin(reach.ask(&connection, &request)).await {
+                    Ok(()) => settle(db, user_id, &o.vault_key, &o.change).await,
+                    Err(e) => {
+                        refused.get_or_insert(e);
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|_| Err("the drive did not answer in time".to_string()));
+        match reached.and_then(|()| refused.map_or(Ok(()), Err)) {
             Ok(()) => {
-                settle(db, user_id, &o.vault_key, &o.change).await;
-                tracing::info!(user_id, drive = %id, "a drive took a withdrawal it was owed");
+                tracing::info!(user_id, drive = %id, "a drive took the withdrawals it was owed");
                 told.took.push(id);
             }
             Err(e) => {
@@ -669,9 +769,7 @@ mod tests {
         let drives = drives_of(&db, "alice", &laptop()).await.unwrap();
         assert_eq!(drives.len(), 2, "{drives:?}");
 
-        let asked = std::sync::Mutex::new(Vec::<String>::new());
         let told = told_drives(&db, "alice", drives, change.clone(), signature, Told::default(), |drive, _| {
-            asked.lock().unwrap().push(drive.id.clone());
             async move { if drive.id == "vault" { Ok(()) } else { Err("asleep".to_string()) } }
         })
         .await;
@@ -681,33 +779,141 @@ mod tests {
         assert_eq!(owed(&db, "alice").await.unwrap(), vec![Owed { vault_key: office, change: change.clone() }]);
 
         // The next pass: `office` alone is asked, with the same withdrawal.
-        asked.lock().unwrap().clear();
-        let told = told_again(&db, "alice", Some(&identity), |drive, request| {
-            asked.lock().unwrap().push(drive.id.clone());
-            let said = match request {
-                VaultPeerRequest::TenantDevice { change: said, signature, .. } => {
-                    let signature = kotton_crypto::ed25519::Signature::from_slice(&signature).unwrap();
-                    let key = kotton_crypto::ed25519::VerifyingKey::from_bytes(&identity.verifying_key().to_bytes()).unwrap();
-                    key.verify(&said.signed_bytes("alice"), &signature).map(|_| said).ok()
+        let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
+        let mut drives = Drives::answering(|request| match request {
+            VaultPeerRequest::TenantDevice { change: said, signature, .. } => {
+                let signature = kotton_crypto::ed25519::Signature::from_slice(signature).unwrap();
+                let key = kotton_crypto::ed25519::VerifyingKey::from_bytes(&identity.verifying_key().to_bytes()).unwrap();
+                match key.verify(&said.signed_bytes("alice"), &signature) {
+                    Ok(()) if *said == change => Ok(()),
+                    _ => Err("not the withdrawal".to_string()),
                 }
-                _ => None,
-            };
-            let change = change.clone();
-            async move { if said == Some(change) { Ok(()) } else { Err("not the withdrawal".to_string()) } }
-        })
-        .await;
-        assert_eq!(*asked.lock().unwrap(), vec!["office".to_string()], "a drive that took the withdrawal was told it again");
+            }
+            _ => Err("not a device change".to_string()),
+        });
+        let told = told_again(&db, "alice", signed, &mut drives).await;
+        assert_eq!(drives.asked(), vec!["office".to_string()], "a drive that took the withdrawal was told it again");
         assert_eq!(told.took, vec!["office".to_string()], "{told:?}");
         assert_eq!(owed(&db, "alice").await.unwrap(), Vec::new());
 
-        // A pass after: nothing owed, nobody asked.
-        asked.lock().unwrap().clear();
-        let told = told_again(&db, "alice", Some(&identity), |drive, _| {
-            asked.lock().unwrap().push(drive.id.clone());
-            async { Ok(()) }
-        })
-        .await;
-        assert!(asked.lock().unwrap().is_empty(), "a pass with nothing owed asked a drive: {told:?}");
+        // A pass after: nothing owed, nobody dialled.
+        let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
+        let mut drives = Drives::answering(|_| Ok(()));
+        let told = told_again(&db, "alice", signed, &mut drives).await;
+        assert!(drives.dialled.is_empty(), "a pass with nothing owed dialled a drive: {told:?}");
+    }
+
+    /// The person's drives as a pass reaches them in a case: what each was
+    /// dialled and asked, with `answer` each drive's answer. A drive in
+    /// `asleep` does not connect; the first dial waits on `slow`, when set,
+    /// after saying it began.
+    struct Drives<F> {
+        answer: F,
+        asleep: Vec<String>,
+        slow: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        dialled: Vec<String>,
+        asks: Vec<(String, TenantDeviceChange)>,
+    }
+
+    impl<F: FnMut(&VaultPeerRequest) -> Result<(), String>> Drives<F> {
+        fn answering(answer: F) -> Self {
+            Drives { answer, asleep: Vec::new(), slow: None, dialled: Vec::new(), asks: Vec::new() }
+        }
+
+        /// The drives asked anything, in order, once each time asked.
+        fn asked(&self) -> Vec<String> {
+            self.asks.iter().map(|(drive, _)| drive.clone()).collect()
+        }
+    }
+
+    impl<F: FnMut(&VaultPeerRequest) -> Result<(), String>> Reach for Drives<F> {
+        type Connection = String;
+
+        async fn connect(&mut self, drive: PairedNode) -> Result<String, String> {
+            self.dialled.push(drive.id.clone());
+            if let Some((began, go_on)) = self.slow.take() {
+                began.notify_one();
+                go_on.notified().await;
+            }
+            if self.asleep.contains(&drive.id) {
+                return Err("asleep".to_string());
+            }
+            Ok(drive.id)
+        }
+
+        async fn ask(&mut self, connection: &String, request: &VaultPeerRequest) -> Result<(), String> {
+            if let VaultPeerRequest::TenantDevice { change, .. } = request {
+                self.asks.push((connection.clone(), change.clone()));
+            }
+            (self.answer)(request)
+        }
+    }
+
+    /// `phone` (seed 7), a second device withdrawn.
+    fn phone() -> PairedNode {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+        PairedNode { id: "phone".to_string(), public_key: key, ..laptop() }
+    }
+
+    /// **A drive owed withdrawals is dialled once a pass** (kottonllc/kotton#977).
+    /// `laptop` and `phone` are each owed to both drives. `office` does not
+    /// connect: it is dialled once, asked nothing, and owes both still. `vault`
+    /// is dialled once and told both over that one connection, and owes none.
+    #[tokio::test]
+    async fn a_drive_owed_withdrawals_is_dialled_once_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alice_with_two_drives(dir.path()).await;
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        for device in [laptop(), phone()] {
+            let drives = drives_of(&db, "alice", &device).await.unwrap();
+            owe(&db, "alice", &drives, &change_for(&device, TenantDeviceAct::Withdraw, 1_000)).await.unwrap();
+        }
+        assert_eq!(owed(&db, "alice").await.unwrap().len(), 4);
+
+        let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
+        let mut drives = Drives::answering(|_| Ok(()));
+        drives.asleep.push("office".to_string());
+        let told = told_again(&db, "alice", signed, &mut drives).await;
+        let mut dialled = drives.dialled.clone();
+        dialled.sort();
+        assert_eq!(dialled, vec!["office".to_string(), "vault".to_string()], "a drive was dialled more than once in a pass");
+        assert_eq!(drives.asked(), vec!["vault".to_string(), "vault".to_string()], "{told:?}");
+        assert_eq!(told.took, vec!["vault".to_string()], "{told:?}");
+        assert_eq!(told.owed, vec!["office".to_string()], "{told:?}");
+        let office = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]).verifying_key().to_bytes();
+        let left = owed(&db, "alice").await.unwrap();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().all(|o| o.vault_key == office), "{left:?}");
+    }
+
+    /// **A pass under way does not tell a withdrawal set aside since it read
+    /// it** (kottonllc/kotton#977). `laptop` is owed to both drives. The pass
+    /// reads both, and the first drive it dials is slow; while it waits,
+    /// `laptop` is introduced again, which sets its withdrawals aside
+    /// ([`forgo`], what [`introduce`] does first). Neither drive is then
+    /// asked to withdraw it, the slow one included.
+    #[tokio::test]
+    async fn a_pass_under_way_does_not_tell_a_withdrawal_set_aside_since_it_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alice_with_two_drives(dir.path()).await;
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let drives = drives_of(&db, "alice", &laptop()).await.unwrap();
+        owe(&db, "alice", &drives, &change_for(&laptop(), TenantDeviceAct::Withdraw, 1_000)).await.unwrap();
+
+        let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
+        assert_eq!(signed.rows.len(), 2, "the pass read both withdrawals");
+        let began = Arc::new(tokio::sync::Notify::new());
+        let go_on = Arc::new(tokio::sync::Notify::new());
+        let mut drives = Drives::answering(|_| Ok(()));
+        drives.slow = Some((began.clone(), go_on.clone()));
+        let (told, ()) = tokio::join!(told_again(&db, "alice", signed, &mut drives), async {
+            began.notified().await;
+            forgo(&db, "alice", &laptop().public_key).await.unwrap();
+            go_on.notify_one();
+        });
+        assert_eq!(drives.dialled.len(), 2, "{told:?}");
+        assert!(drives.asks.is_empty(), "a withdrawal set aside during the pass was told: {:?}", drives.asks);
+        assert_eq!(owed(&db, "alice").await.unwrap(), Vec::new());
     }
 
     /// **A drive's refusal to keep for this device is said in its sentence,

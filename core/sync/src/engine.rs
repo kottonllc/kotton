@@ -69,7 +69,9 @@
 //! a device's withdrawal still owed to it ([`SyncEngine::tell_owed`]), so a
 //! drive asleep at `device revoke` is told by the next pass after it wakes,
 //! and by each after that until it takes it. The background pass does so
-//! whatever its rules say; it dials only a drive owed one.
+//! first of all, whatever its rules say; it dials only a drive owed one. An
+//! asked-for pass does so first in its worker, after the vaults' listings
+//! are read and the answer is given, and before any drive is synced.
 //!
 //! ## Two execution paths
 //!
@@ -80,8 +82,10 @@
 //!
 //! 2. **Asked for** — the `SyncDrives` / `SyncAwait` dispatch arms. Syncs
 //!    every drive this device has, each in the direction its rule chooses and
-//!    both ways where it has none. Creates a tracked `JobId`; callers block via
-//!    `await_job` until the pass finishes, fails, or times out.
+//!    both ways where it has none. Creates a tracked `JobId` and answers; its
+//!    worker first tells each withdrawal still owed, then syncs. Callers block
+//!    via `await_job` until the pass, telling included, finishes, fails, or
+//!    times out.
 //!
 //! In both paths a running-set prevents two concurrent passes for the same
 //! drive (the vault's key and the tenancy).
@@ -470,7 +474,7 @@ impl SyncEngine {
     async fn tell_owed(&self, user_id: &str) {
         // Boxed: the dial is on the heap, and the pass's future grows by a pointer.
         let told = Box::pin(kotton_device::users::drive_devices::tell_owed(&self.runtime, &self.db, user_id)).await;
-        if !told.owed.is_empty() {
+        if !told.owed.is_empty() && told.holds_identity {
             tracing::info!(user_id, owed = told.owed.len(), "sync_engine: a withdrawal is still owed to a drive; told again at the next pass");
         }
     }
@@ -529,13 +533,12 @@ impl SyncEngine {
 
     /// Sync `user_id`'s drives now — every drive this device has, each in the
     /// direction its rule chooses — and return a trackable `(job_id,
-    /// drive_count)`. Returns once each withdrawal still owed has been told
-    /// ([`Self::tell_owed`], each drive within its bound) and the worker task
-    /// is spawned; the sync itself is not awaited. A drive already being synced
-    /// is skipped (coalescing).
+    /// drive_count)`. Non-blocking: returns as soon as the worker task is
+    /// spawned. The worker first tells each withdrawal still owed
+    /// ([`Self::tell_owed`]), then syncs; the job ends only after both, so
+    /// `await_job` waits for the telling too, whatever the pass then syncs. A
+    /// drive already being synced is skipped (coalescing).
     pub async fn enqueue(self: &Arc<Self>, user_id: &str) -> (String, u32) {
-        // 0. A withdrawal still owed to a drive is told before anything else.
-        self.tell_owed(user_id).await;
         // 1. The drives, keyed for the running set.
         let chosen = self.drive_targets(user_id, false).await;
         let targets: Vec<(SyncTarget, DriveTarget)> =
@@ -555,49 +558,40 @@ impl SyncEngine {
             },
         );
 
-        if let Some(why) = chosen.not_followed {
+        // 3. Filter out already-running targets (coalescing). What the pass
+        // ends as, where it syncs nothing, is decided here and said once the
+        // telling is done.
+        let nothing = SyncOutcome { files: 0, bytes: 0, conflicts_resolved: 0, duration_ms: 0 };
+        let (to_spawn, ends_as): (Vec<(SyncTarget, DriveTarget)>, Option<JobState>) = if let Some(why) = chosen.not_followed {
             // Where the drive lives was not learned (module doc): nothing is
             // synced, and the pass does not say it followed.
-            let _ = tx.send(JobState::Failed(why.said(user_id)));
-            return (job_id, target_count);
-        }
-
-        if targets.is_empty() {
-            // No drives — complete immediately with zero counts.
-            let _ = tx.send(JobState::Complete(SyncOutcome {
-                files: 0,
-                bytes: 0,
-                conflicts_resolved: 0,
-                duration_ms: 0,
-            }));
-            return (job_id, 0);
-        }
-
-        // 3. Filter out already-running targets (coalescing).
-        let to_spawn: Vec<(SyncTarget, DriveTarget)> = {
+            (Vec::new(), Some(JobState::Failed(why.said(user_id))))
+        } else if targets.is_empty() {
+            // No drives — complete with zero counts.
+            (Vec::new(), Some(JobState::Complete(nothing)))
+        } else {
             let mut running = self.running.lock().unwrap();
-            targets
-                .into_iter()
-                .filter(|(key, _)| running.insert(key.clone()))
-                .collect()
+            let to_spawn: Vec<_> = targets.into_iter().filter(|(key, _)| running.insert(key.clone())).collect();
+            // All targets already running — complete with zero counts.
+            let ends_as = to_spawn.is_empty().then(|| JobState::Complete(nothing.clone()));
+            (to_spawn, ends_as)
         };
-
-        if to_spawn.is_empty() {
-            // All targets already running — complete immediately.
-            let _ = tx.send(JobState::Complete(SyncOutcome {
-                files: 0,
-                bytes: 0,
-                conflicts_resolved: 0,
-                duration_ms: 0,
-            }));
-            return (job_id, target_count);
-        }
 
         // 4. Spawn aggregate worker task.
         let engine = Arc::clone(self);
         let job_id_task = job_id.clone();
+        let user = user_id.to_string();
         tokio::spawn(async move {
-            let _ = tx.send(JobState::Running);
+            // A withdrawal still owed to a drive is told before anything is synced.
+            engine.tell_owed(&user).await;
+            // `send_replace`, here and below: the state is kept whether or not
+            // anyone is waiting yet. `send` keeps nothing when no receiver is
+            // alive, and `enqueue`'s has gone by the time the worker says.
+            if let Some(state) = ends_as {
+                tx.send_replace(state);
+                return;
+            }
+            tx.send_replace(JobState::Running);
             let start = Instant::now();
             let mut agg = SyncOutcome {
                 files: 0,
@@ -636,7 +630,7 @@ impl SyncEngine {
             };
 
             if let Some(entry) = engine.jobs.lock().unwrap().get(&job_id_task) {
-                let _ = entry.tx.send(final_state);
+                entry.tx.send_replace(final_state);
             }
 
             // Evict old completed jobs (simple TTL: 120 s, cap 256 entries).
@@ -2007,6 +2001,89 @@ mod maintenance_tests {
             Arc::clone(&resources) as Arc<dyn crate::SyncHost>,
         );
         (dir, rt, engine, resources)
+    }
+
+    /// **A pass that ends before anyone waits on it is still seen to end.**
+    /// carol is not resident and owes nothing: her pass's worker tells
+    /// nothing and ends, before `await_job` is asked, and `await_job` answers
+    /// how it ended rather than waiting out its time.
+    #[tokio::test]
+    async fn a_pass_that_ended_before_anyone_waited_is_seen_to_end() {
+        let (_dir, _rt, engine, _resources) = engine().await;
+        let (job, _) = engine.enqueue("carol").await;
+        // The worker runs to its end before anything waits on the job.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        match engine.await_job(&job, Duration::from_secs(5)).await {
+            AwaitResult::Complete(_) | AwaitResult::Failed(_) => {}
+            AwaitResult::Timeout => panic!("a pass that had ended was not seen to end"),
+            AwaitResult::NotFound => panic!("the job was not kept"),
+        }
+    }
+
+    /// **`SyncDrives` answers before the telling** (kottonllc/kotton#977). bob
+    /// owes a withdrawal to a drive that is reached and never answers.
+    /// `enqueue` answers before the drive is dialled; the pass's worker dials
+    /// it, and the job ends only once that telling has, with the withdrawal
+    /// still owed.
+    #[tokio::test]
+    async fn an_asked_for_pass_answers_before_it_tells_a_withdrawal_owed() {
+        let (dir, rt, engine, _resources) = engine().await;
+        // The device tables, on the engine's own database file.
+        let db = kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.expect("migrated");
+        // bob holds his identity and a device key here, and is not resident:
+        // his pass follows no vault, and its worker still tells what is owed.
+        {
+            use kotton_device::users::DeviceUsers as _;
+            rt.create_user("bob", "canyon-orbit-velvet-fish-hospital").await.expect("bob");
+        }
+        // A drive that is reached and says nothing: a socket that reads what
+        // comes and answers none of it.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("socket");
+        let at = silent.local_addr().unwrap();
+        let (dialled_tx, mut dialled) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            while silent.recv_from(&mut buf).await.is_ok() {
+                let _ = dialled_tx.send(());
+            }
+        });
+        // The drive's vault key (RFC 8032, test 1's public key) and its DID.
+        let vault: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1,
+            0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+        ];
+        sqlx::query(
+            "INSERT INTO paired_nodes (id, user_id, device_did, public_key, addresses, paired_at, posture) \
+             VALUES ('vault', 'bob', 'did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw', ?, ?, 0, 'blind-storage')",
+        )
+        .bind(vault.as_slice())
+        .bind(format!("[\"{at}\"]"))
+        .execute(&db)
+        .await
+        .expect("the drive's row");
+        let db = Arc::new(db);
+        kotton_peer::daemon::drives::record(&db, "bob", &vault).await.expect("the drive record");
+        sqlx::query(
+            "INSERT INTO withdrawals_owed (user_id, vault_key, public_key, device_did, said_at_ms) \
+             VALUES ('bob', ?, ?, 'did:key:zLaptop', 1000)",
+        )
+        .bind(vault.as_slice())
+        .bind([6u8; 32].as_slice())
+        .execute(db.as_ref())
+        .await
+        .expect("a withdrawal owed");
+
+        let asked = Instant::now();
+        let (job, _) = engine.enqueue("bob").await;
+        let answered = asked.elapsed();
+        // Nothing has yielded since the answer: the worker has not run yet.
+        assert!(dialled.try_recv().is_err(), "the drive was dialled before SyncDrives answered");
+        assert!(answered < Duration::from_secs(1), "SyncDrives waited {answered:?} for the telling");
+        let ended = engine.await_job(&job, Duration::from_secs(60)).await;
+        assert!(!matches!(ended, AwaitResult::Timeout | AwaitResult::NotFound), "the job did not end");
+        assert!(dialled.try_recv().is_ok(), "the job ended before its worker told the drive owed");
+        let owed = kotton_device::users::drive_devices::owed(&db, "bob").await.expect("the queue reads");
+        assert_eq!(owed.len(), 1, "a drive that said nothing is owed the withdrawal still");
     }
 
     /// Age `user_id`'s maintenance clock past the interval, so a pass is due.
