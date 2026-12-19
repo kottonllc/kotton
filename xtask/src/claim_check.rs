@@ -6,9 +6,11 @@
 //! it by `docs-check` — so every page this reads is held to the reference, and through it to
 //! the binary. A page that teaches a command the binary does not have is worse than no page.
 //!
-//! **What it reads:** `README.md`, always — it is the page of commands this repository
-//! gives — and every page named on its command line, so a page added later is gated by naming
-//! it in the `just lint` line that runs this. A page that cannot be read is refused, not
+//! **What it reads:** `README.md` and `docs/try-it.md`, always — the front page, and the
+//! walkthrough that is the page of commands this repository gives — and every page named on
+//! its command line, so a page added later is gated by naming it in the `just lint` line that
+//! runs this. Every rule below holds on every page it reads, but the line that installs, which
+//! is the walkthrough's. A page that cannot be read is refused, not
 //! skipped: a gate over a page it never opened is a gate over nothing.
 //!
 //! It reads the commands, not the sentence beside them: whether a page's prose is true stays
@@ -16,9 +18,9 @@
 //!
 //! **And the line that installs.** A person installs from the distribution,
 //! `kottonllc/kotton-dist`, which holds the release tags and the assets a person installs and
-//! fetches this repository's archives by its own lock. So the README's first line is
-//! [`INSTALL`], byte for byte the line the distribution's README carries, and the README is
-//! refused without it as a line of a fenced block: a page that clones this repository to
+//! fetches this repository's archives by its own lock. So the walkthrough's first line is
+//! [`INSTALL`], byte for byte the line the distribution's README carries, and the walkthrough
+//! is refused without it as a line of a fenced block: a page that clones this repository to
 //! install gets a tag the distribution does not have, or an installer that is not the one that
 //! runs. `kotton-dist/` is the distribution's tree, which this gate cannot read; the line is
 //! held here, and the distribution holds its own README to it.
@@ -29,13 +31,17 @@
 //! line, exactly as a missing command does. This tree holds no installer of its own, so a page
 //! still telling a reader to `sh kotton/install.sh` is refused here.
 
-/// The page every run reads, whatever else it is given.
+/// The front page, which every run reads, whatever else it is given.
 const README: &str = "README.md";
 
-/// The line that installs a release, as the distribution's README gives it and the README
-/// here must carry: clone the distribution at a release's tag, and run its `install.sh`.
-/// `kotton mint host` prints its first half and the same script, held to the README by the
-/// shell's own test.
+/// The walkthrough, which every run reads beside [`README`], and the one page that must carry
+/// [`INSTALL`].
+const WALKTHROUGH: &str = "docs/try-it.md";
+
+/// The line that installs a release, as the distribution's README gives it and the
+/// walkthrough here must carry: clone the distribution at a release's tag, and run its
+/// `install.sh`. `kotton mint host` prints its first half and the same script, held to the
+/// walkthrough by the shell's own test.
 pub(crate) const INSTALL: &str =
     "git clone --depth 1 --branch <tag> https://github.com/kottonllc/kotton-dist && sh kotton-dist/install.sh";
 const CLI_REF: &str = "docs/cli/reference.md";
@@ -137,11 +143,12 @@ fn known_commands(cli_ref: &str) -> Vec<String> {
         .collect()
 }
 
-/// The pages a run reads: [`README`], then each page `args` names, in order and once each.
+/// The pages a run reads: [`README`] and [`WALKTHROUGH`], then each page `args` names, in
+/// order and once each.
 ///
 /// Repo-relative, as typed; `--` is not a page. A page named twice is read once.
 pub(crate) fn gated_pages(args: &[String]) -> Vec<String> {
-    let mut pages = vec![README.to_string()];
+    let mut pages = vec![README.to_string(), WALKTHROUGH.to_string()];
     for a in args {
         let a = a.replace('\\', "/");
         if a != "--" && !pages.contains(&a) {
@@ -174,7 +181,7 @@ fn findings(
                  no page."
             ));
         }
-        if rel == README && !carries_install(doc) {
+        if rel == WALKTHROUGH && !carries_install(doc) {
             bad.push(format!(
                 "{rel} does not give `{INSTALL}` as a line of a fenced block. A person \
                  installs from the distribution, whose README gives that line: a page that \
@@ -208,7 +215,7 @@ pub fn run(args: &[String]) {
     if bad.is_empty() {
         let names: Vec<&str> = pages.iter().map(|(rel, _)| rel.as_str()).collect();
         println!(
-            "claim-check: OK — {README} installs from the distribution, every `kotton` command {} gives is one the binary has, and every script it runs from a checkout of this tree is in it.",
+            "claim-check: OK — {WALKTHROUGH} installs from the distribution, every `kotton` command {} gives is one the binary has, and every script it runs from a checkout of this tree is in it.",
             names.join(", ")
         );
         return;
@@ -224,14 +231,16 @@ pub fn run(args: &[String]) {
 mod tests {
     use super::*;
 
-    /// **The README is always read, and a page named on the command line is read beside it**,
-    /// once, however often it is named; `--` is not a page.
+    /// **The front page and the walkthrough are always read, and a page named on the command
+    /// line is read beside them**, once, however often it is named; `--` is not a page.
     #[test]
-    fn the_readme_and_every_named_page_are_gated() {
-        assert_eq!(gated_pages(&[]), vec!["README.md"]);
-        let args: Vec<String> =
-            ["--", "docs/a.md", "README.md", "docs/a.md"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(gated_pages(&args), vec!["README.md", "docs/a.md"]);
+    fn the_readme_the_walkthrough_and_every_named_page_are_gated() {
+        assert_eq!(gated_pages(&[]), vec!["README.md", "docs/try-it.md"]);
+        let args: Vec<String> = ["--", "docs/a.md", "README.md", "docs/try-it.md", "docs/a.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(gated_pages(&args), vec!["README.md", "docs/try-it.md", "docs/a.md"]);
     }
 
     /// **A page that names a verb the binary lacks is refused, and a page that cannot be read
@@ -250,17 +259,24 @@ mod tests {
         assert!(bad[1].starts_with("docs/gone.md could not be read"), "{bad:?}");
     }
 
-    /// **This tree's README passes against this tree's generated reference.** The gate's own
-    /// run says the same; this holds it in `cargo test` too, so a verb renamed in the CLI with
-    /// the README left behind fails here as well as in `just lint`.
+    /// **This tree's front page and walkthrough pass against this tree's generated
+    /// reference.** The gate's own run says the same; this holds it in `cargo test` too, so a
+    /// verb renamed in the CLI with either page left behind fails here as well as in
+    /// `just lint`.
     #[test]
-    fn this_readme_names_only_commands_the_reference_has() {
+    fn this_readme_and_walkthrough_name_only_commands_the_reference_has() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let cli = std::fs::read_to_string(root.join(CLI_REF)).expect("the generated reference");
-        let readme = std::fs::read_to_string(root.join(README)).expect("README.md");
         let known = known_commands(&cli);
         assert!(known.len() > 10, "the reference parsed to {known:?}");
-        let pages = vec![(README.to_string(), Some(readme))];
+        let pages: Vec<(String, Option<String>)> = gated_pages(&[])
+            .into_iter()
+            .map(|rel| {
+                let doc = std::fs::read_to_string(root.join(&rel)).ok();
+                assert!(doc.is_some(), "{rel} could not be read");
+                (rel, doc)
+            })
+            .collect();
         let bad = findings(&pages, &known, |p| root.join(p).is_file());
         assert!(bad.is_empty(), "{bad:?}");
     }
@@ -310,29 +326,61 @@ mod tests {
         assert!(missing_scripts("Then sh kotton/get-kotton.sh, in prose.\n", exists).is_empty());
     }
 
-    /// **The README installs from the distribution**: a README without [`INSTALL`] as a line of
-    /// a fenced block is refused, whether it gives this repository's old line, gives
-    /// the distribution's line in prose only, or gives a near miss; and only the README is held
-    /// to it, since another page gated beside it need not install anything.
+    /// **The walkthrough installs from the distribution**: a walkthrough without [`INSTALL`] as
+    /// a line of a fenced block is refused, whether it gives this repository's old line, gives
+    /// the distribution's line in prose only, or gives a near miss; and only the walkthrough is
+    /// held to it, since another page gated beside it need not install anything.
     #[test]
-    fn the_readme_installs_from_the_distribution() {
+    fn the_walkthrough_installs_from_the_distribution() {
         let known: Vec<String> = vec!["kotton".to_string()];
-        let readme = |text: String| vec![(README.to_string(), Some(text))];
-        assert!(findings(&readme(format!("```sh\n{INSTALL}\n```\n")), &known, |_| true).is_empty());
+        let walkthrough = |text: String| vec![(WALKTHROUGH.to_string(), Some(text))];
+        assert!(findings(&walkthrough(format!("```sh\n{INSTALL}\n```\n")), &known, |_| true).is_empty());
         for wrong in [
             "```sh\ngit clone --depth 1 --branch <tag> https://github.com/kottonllc/kotton && sh kotton/install.sh\n```\n".to_string(),
             format!("Run {INSTALL} at a terminal.\n"),
             format!("```sh\n{}\n```\n", INSTALL.replace("--depth 1 ", "")),
         ] {
-            let bad = findings(&readme(wrong.clone()), &known, |_| true);
+            let bad = findings(&walkthrough(wrong.clone()), &known, |_| true);
             assert_eq!(bad.len(), 1, "{wrong}: {bad:?}");
-            assert!(bad[0].starts_with("README.md does not give `git clone"), "{bad:?}");
+            assert!(bad[0].starts_with("docs/try-it.md does not give `git clone"), "{bad:?}");
         }
         let other = vec![
-            (README.to_string(), Some(format!("```sh\n{INSTALL}\n```\n"))),
+            (WALKTHROUGH.to_string(), Some(format!("```sh\n{INSTALL}\n```\n"))),
             ("docs/a.md".to_string(), Some("```sh\nkotton --help\n```\n".to_string())),
         ];
         assert!(findings(&other, &known, |_| true).is_empty());
+    }
+
+    /// **A run with no pages named holds the walkthrough to the install line and the front page
+    /// to every other rule.** A tree whose `docs/try-it.md` lacks [`INSTALL`] is refused, naming
+    /// that page; a front page without it passes, since it installs nothing; and a front page
+    /// that tells a reader to run a verb the binary lacks is refused as before.
+    #[test]
+    fn a_default_run_holds_the_walkthrough_to_the_install_line_and_both_pages_to_the_rest() {
+        let known: Vec<String> =
+            ["kotton", "kotton id create"].iter().map(|s| s.to_string()).collect();
+        let run = |readme: &str, walkthrough: &str| {
+            let pages: Vec<(String, Option<String>)> = gated_pages(&[])
+                .into_iter()
+                .map(|rel| {
+                    let text = if rel == README { readme } else { walkthrough };
+                    (rel, Some(text.to_string()))
+                })
+                .collect();
+            findings(&pages, &known, |_| true)
+        };
+        let installs = format!("```sh\n{INSTALL}\nkotton id create alice\n```\n");
+        let front = "# Kotton\n\n**You hold the keys.**\n";
+
+        assert!(run(front, &installs).is_empty(), "{:?}", run(front, &installs));
+
+        let bad = run(&installs, "# Try Kotton\n\n```sh\nkotton id create alice\n```\n");
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].starts_with("docs/try-it.md does not give `git clone"), "{bad:?}");
+
+        let bad = run("```sh\nkotton frobnicate\n```\n", &installs);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].starts_with("README.md tells a reader to run `kotton frobnicate`"), "{bad:?}");
     }
 
     #[test]
