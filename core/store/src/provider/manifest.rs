@@ -108,7 +108,12 @@ pub struct PackChunkRef {
 
 /// The hex BLAKE3 digest a [`PackChunkRef`] carries for a framed chunk payload.
 pub fn chunk_digest(framed: &[u8]) -> String {
-    hex_encode(blake3_bytes(framed))
+    blake3_hex(framed)
+}
+
+/// The hex BLAKE3 digest of `data`.
+pub(crate) fn blake3_hex(data: &[u8]) -> String {
+    hex_encode(blake3_bytes(data))
 }
 
 fn blake3_bytes(data: &[u8]) -> [u8; 32] {
