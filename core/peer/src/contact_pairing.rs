@@ -256,9 +256,16 @@ fn identity_signed_bytes(transcript: &[u8], r: &ContactIdentityRecord) -> Result
     Ok(out)
 }
 
+/// Sign `ours` over this ceremony's transcript. An identity with no key log is
+/// refused here, whoever built it: every identity has an inception, a contact
+/// is handed it, and the other side keeps nothing without it
+/// ([`verify_identity`]), so a record without one is never signed or sent.
 fn sign_identity(transcript: &[u8], ours: &ContactIdentity, key: &SigningKey) -> Result<ContactIdentityRecord> {
     if key.verifying_key().to_bytes() != ours.public_key {
         bail!("the identity key does not match the public key being presented");
+    }
+    if ours.kel.is_empty() {
+        bail!("this identity has no key log to hand, so it is not signed for a contact");
     }
     let mut r = ContactIdentityRecord {
         aid: ours.aid.clone(),
@@ -767,32 +774,52 @@ mod tests {
     }
 
     /// **A contact handed no key log is refused, and keeps nothing**: bob's
-    /// record, signed by his own key over this ceremony but carrying no log, is
-    /// refused by alice in one sentence, issuing or joining, and no contact
-    /// comes back to be kept. The same ceremony with bob's log pairs both, each
-    /// keeping the other's log.
+    /// record, signed by his own key over this ceremony but carrying no log
+    /// (made here by hand, since [`sign_identity`] signs none), is refused by
+    /// alice in one sentence, and no contact comes back to be kept. The same
+    /// ceremony with bob's log pairs both, each keeping the other's log.
     #[tokio::test]
     async fn a_contact_handed_no_log_is_refused_and_keeps_nothing() {
         let (alice, ka) = identity("alice");
-        let (mut bob, kb) = identity("bob");
-        let log = std::mem::take(&mut bob.kel);
+        let (bob, kb) = identity("bob");
+        let mut logless = sign_identity(b"t", &bob, &kb).unwrap();
+        logless.kel.clear();
+        logless.sig = kb.sign(&identity_signed_bytes(b"t", &logless).unwrap()).to_bytes().to_vec();
+        let refused = verify_identity(b"t", &logless).expect_err("alice kept a contact that handed no log");
+        assert_eq!(format!("{refused:#}"), "the contact handed no key log, so nothing was kept");
+
         let (ya, yb) = (Yes(Mutex::new(None)), Yes(Mutex::new(None)));
-        let (ra, rb) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&alice, &ka, &ya), (&bob, &kb, &yb)).await;
-        let refused = ra.expect_err("alice kept a contact that handed no log");
-        assert_eq!(format!("{refused:#}"), "the contact handed no key log, so nothing was kept");
-        assert!(rb.is_ok(), "bob, who was handed alice's log, kept her: {rb:?}");
-
-        // Bob as issuer: the joiner refuses before it sends its own record, so
-        // neither side keeps the other.
-        let (ri, rj) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&bob, &kb, &yb), (&alice, &ka, &ya)).await;
-        let refused = rj.expect_err("alice kept a contact that handed no log");
-        assert_eq!(format!("{refused:#}"), "the contact handed no key log, so nothing was kept");
-        assert!(ri.is_err(), "bob kept alice, who refused him before sending her record");
-
-        bob.kel = log;
         let (ra, rb) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&alice, &ka, &ya), (&bob, &kb, &yb)).await;
         let (got_bob, got_alice) = (ra.expect("bob's own log is kept"), rb.expect("alice's own log is kept"));
         assert_eq!((got_bob.kel, got_alice.kel), (bob.kel, alice.kel));
+    }
+
+    /// **An identity with no key log is not signed, so no ceremony hands one**
+    /// (`sign_identity`), whoever built the [`ContactIdentity`]: bob with no log
+    /// is refused at his own signing in one sentence, issuing or joining, before
+    /// his record is sent, and neither side keeps the other.
+    #[tokio::test]
+    async fn an_identity_with_no_log_is_not_signed_and_neither_side_keeps_the_other() {
+        let (alice, ka) = identity("alice");
+        let (mut bob, kb) = identity("bob");
+        let log = std::mem::take(&mut bob.kel);
+        const REFUSED: &str = "this identity has no key log to hand, so it is not signed for a contact";
+        let refused = sign_identity(b"t", &bob, &kb).expect_err("an identity with no log was signed");
+        assert_eq!(format!("{refused:#}"), REFUSED);
+
+        let (ya, yb) = (Yes(Mutex::new(None)), Yes(Mutex::new(None)));
+        // Bob joining: he reads alice's record, refuses to sign his own, and keeps
+        // nothing; alice is sent no record.
+        let (ra, rb) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&alice, &ka, &ya), (&bob, &kb, &yb)).await;
+        assert_eq!(format!("{:#}", rb.expect_err("bob kept alice without handing his log")), REFUSED);
+        assert!(ra.is_err(), "alice kept bob, who sent no record");
+        // Bob issuing: he refuses before he sends anything.
+        let (ri, rj) = run_in_memory("ripple canyon ember", "ripple canyon ember", (&bob, &kb, &yb), (&alice, &ka, &ya)).await;
+        assert_eq!(format!("{:#}", ri.expect_err("bob kept alice without handing his log")), REFUSED);
+        assert!(rj.is_err(), "alice kept bob, who sent no record");
+
+        bob.kel = log;
+        assert!(sign_identity(b"t", &bob, &kb).is_ok(), "an identity with its log is signed");
     }
 
     /// A record signed for one ceremony does not verify in another.
