@@ -1,5 +1,7 @@
 # Runs the whole integration suite (`tests/`, kotton-integration-tests) on every pull request,
 # on Linux, every module of it, and nothing else. The check a pull request reads is `suite`.
+# It is not yet a required check while four `vault::` cases are red on this runner (#218, #1022);
+# it becomes one when it is green.
 #
 # The suite starts kuserd, kvaultd, kquicd, the CLI, the mock runner and the relay as
 # processes, so it is the gate's slowest part and was run by hand before a pull request

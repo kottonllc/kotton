@@ -30,10 +30,14 @@ KOTTON_PAIR_LOCAL_ONLY=1 cargo test --locked -p kotton-integration-tests --test 
 
 The last line runs one module of the integration suite; run it for each module whose cases
 exercise what you changed (`tests/tests/suite/`, one file a module), or `just test_suite
-<case>…` for cases by their exact names. You need not run the whole suite: the gate runs
-every module of it on every pull request
-([`.github/workflows/suite.yml`](.github/workflows/suite.yml)), in shards, and names every red
-case. The gate's other checks are the rest of [`.github/workflows/`](.github/workflows/).
+<case>…` for cases by their exact names. You need not run the whole suite: the check `suite`
+([`.github/workflows/suite.yml`](.github/workflows/suite.yml)) runs every module of it on every
+pull request, in shards, and names every red case. It is read but not yet required: four
+`vault::` cases are red on its runner, the two quota cases (#218) and
+`a_recovery_onto_a_claimed_name_keeps_nothing_the_claim_wrote` and
+`a_claim_made_between_a_recoverys_fetch_and_its_lock_is_removed` (#1022). Until they pass, a red
+on any other case sends a change back. `suite` becomes a required check once it is green. The
+gate's other checks are the rest of [`.github/workflows/`](.github/workflows/).
 
 ## The loop
 
@@ -47,7 +51,8 @@ case. The gate's other checks are the rest of [`.github/workflows/`](.github/wor
   design: does it keep the ownership bar and confinement, and does it say what it changed.
   Either may send it back, with the reason in writing.
 - **The gate.** The merged tree is built again before it lands; a change that breaks it does
-  not merge.
+  not merge. Every check a pull request shows is required except `suite`, which joins them
+  when it is green (above).
 
 ## What goes next
 
