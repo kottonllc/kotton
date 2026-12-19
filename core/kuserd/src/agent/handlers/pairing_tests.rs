@@ -664,8 +664,6 @@ mod enrollment_tests {
             UserResponse::Error { message } => {
                 assert!(message.contains("revoked on this device"), "{message}");
                 assert!(message.contains("still admits it: vault ("), "the drive is named: {message}");
-                assert!(message.contains("will not reach it"), "the retry is not invited: {message}");
-                assert!(message.contains("nothing retries the withdrawal yet"), "{message}");
             }
             other => panic!("a revoke no drive took answered {other:?}"),
         }
@@ -673,6 +671,120 @@ mod enrollment_tests {
             network_db::paired_node_named(&db, "alice", "laptop").await.unwrap().is_none(),
             "the device is still revoked here"
         );
+    }
+
+    /// `laptop`'s withdrawal, owed to the drive `vault` (seed 9), as the revoke queues it.
+    fn laptops_withdrawal_owed_to_the_vault(owed: &[kotton_device::users::drive_devices::Owed]) -> bool {
+        let vault = SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
+        let laptop = SigningKey::from_bytes(&[6u8; 32]).verifying_key().to_bytes();
+        matches!(owed, [o] if o.vault_key == vault
+            && o.change.public_key == laptop
+            && o.change.act == kotton_wire::ipc::TenantDeviceAct::Withdraw)
+    }
+
+    /// **`device revoke` no longer says nothing retries** (kottonllc/kotton#977).
+    /// A drive that did not take the withdrawal is owed it: the revoke queues
+    /// it, and the answer says the drive is told again at every sync pass
+    /// until it takes it, and no longer that nothing retries or that a second
+    /// revoke will not reach it.
+    #[tokio::test]
+    async fn device_revoke_no_longer_says_nothing_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+
+        let resp = kotton_device::users::drive_devices::revoke(
+            &runtime,
+            users.get("alice").unwrap().as_ref(),
+            &db,
+            "alice".to_string(),
+            "laptop".to_string(),
+            kotton_peer::daemon::nodes::Asked::Locally,
+        )
+        .await
+        .unwrap();
+        match resp {
+            UserResponse::Error { message } => {
+                assert!(message.contains("still admits it: vault ("), "the drive is named: {message}");
+                assert!(
+                    message.contains("It is told again at every sync pass until it takes the withdrawal."),
+                    "{message}"
+                );
+                assert!(!message.contains("nothing retries"), "{message}");
+                assert!(!message.contains("will not reach"), "{message}");
+            }
+            other => panic!("a revoke no drive took answered {other:?}"),
+        }
+        let owed = kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap();
+        assert!(laptops_withdrawal_owed_to_the_vault(&owed), "the withdrawal is not owed to the drive: {owed:?}");
+    }
+
+    /// **An introduction takes the place of a withdrawal still owed**
+    /// (kottonllc/kotton#977). The device revoked while a drive slept is
+    /// admitted again; the person's later word is that it is admitted, so no
+    /// later pass tells the drive to withdraw it.
+    #[tokio::test]
+    async fn an_introduction_takes_the_place_of_a_withdrawal_still_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let laptop = network_db::paired_node_named(&db, "alice", "laptop").await.unwrap().expect("laptop's row");
+        let _ = kotton_device::users::drive_devices::revoke(
+            &runtime,
+            users.get("alice").unwrap().as_ref(),
+            &db,
+            "alice".to_string(),
+            "laptop".to_string(),
+            kotton_peer::daemon::nodes::Asked::Locally,
+        )
+        .await
+        .unwrap();
+        let owed = kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap();
+        assert!(laptops_withdrawal_owed_to_the_vault(&owed), "{owed:?}");
+
+        let told = kotton_device::users::drive_devices::introduce(&runtime, &db, "alice", &laptop).await;
+        assert_eq!(told.missed.len(), 1, "the drive is asleep to the introduction too: {told:?}");
+        assert_eq!(
+            kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap(),
+            Vec::new(),
+            "a withdrawal is still owed for a device introduced again"
+        );
+    }
+
+    /// **The queue outlives a restart** (kottonllc/kotton#977). A withdrawal a
+    /// drive missed is in this device's database, not its memory: the database
+    /// closed and opened again as a daemon opens it at start
+    /// (`kotton_device::db::open_machine_db`) still owes it, and the first pass
+    /// after tells the drive again — here asleep still, so it stays owed.
+    #[tokio::test]
+    async fn the_queue_outlives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let resp = kotton_device::users::drive_devices::revoke(
+            &runtime,
+            users.get("alice").unwrap().as_ref(),
+            &db,
+            "alice".to_string(),
+            "laptop".to_string(),
+            kotton_peer::daemon::nodes::Asked::Locally,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, UserResponse::Error { .. }), "{resp:?}");
+        let before = kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap();
+        assert!(laptops_withdrawal_owed_to_the_vault(&before), "{before:?}");
+
+        db.close().await;
+        drop(db);
+        let db = Arc::new(kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.unwrap());
+        assert_eq!(
+            kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap(),
+            before,
+            "the withdrawal owed did not outlive the restart"
+        );
+        let told = kotton_device::users::drive_devices::tell_owed(&runtime, &db, "alice").await;
+        assert_eq!(told.drives, vec!["vault".to_string()], "the first pass after the restart did not tell the drive: {told:?}");
+        assert_eq!(told.owed, vec!["vault".to_string()], "{told:?}");
+        assert!(told.took.is_empty(), "{told:?}");
+        assert_eq!(kotton_device::users::drive_devices::owed(&db, "alice").await.unwrap(), before);
     }
 
     /// **A member of the set with no row is withdrawn at the person's drives as a row is**
