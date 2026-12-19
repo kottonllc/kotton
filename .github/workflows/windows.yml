@@ -44,9 +44,20 @@
 # The toolchain is the one `rust-toolchain.toml` names, which the runner's rustup reads on the
 # first `cargo`, as on Linux.
 #
+# What it compiled is kept between runs, as `lint.yml` keeps its own and for the reasons its
+# header gives: cargo's registry and git database and the dependencies' artefacts in
+# `out/target`, keyed by the runner's OS, the toolchain file and `Cargo.lock`, every package
+# built from this tree's paths cleaned out before the save (the checkout gives their files new
+# times, so they are rebuilt whatever is restored), saved after a red run too and only when no
+# exact match was restored. `CARGO_INCREMENTAL=0` for the same reason as there. The cache is
+# this file's alone (its key says `windows`): a Windows build reads nothing a Linux one wrote.
+#
 # Every `uses:` is pinned to a full commit SHA with its version in a trailing comment, as in
-# release.yml; do not "update" it back to a tag. Resolved 2026-10-23:
-#   git ls-remote --tags https://github.com/actions/checkout | grep 11d5960a  -> v4, v4.4.0
+# release.yml; do not "update" it back to a tag. `cargo xtask actions-check` admits in this
+# file only the checkout and the cache's restore and save, each at the commit below. Resolved
+# with `git ls-remote --tags`:
+#   https://github.com/actions/checkout | grep 11d5960a  -> v4, v4.4.0
+#   https://github.com/actions/cache    | grep 55cc8345  -> v6, v6.1.0
 
 name: windows
 
@@ -71,6 +82,7 @@ jobs:
     env:
       OPENSSL_DIR: C:\Program Files\OpenSSL
       KOTTON_PAIR_LOCAL_ONLY: '1'
+      CARGO_INCREMENTAL: '0'
       # Held to no warning, as `just lint` holds Linux with clippy: what only Windows
       # compiles (a `#[cfg(unix)]` helper's caller, a value read on one platform) warns
       # nowhere else. Set for the job, not a step, so the tests reuse the build.
@@ -82,6 +94,19 @@ jobs:
           # does on a contributor's clone.
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Restore what an earlier run compiled
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/target
+          key: windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Find the runner's OpenSSL import libraries
         run: |
@@ -124,3 +149,23 @@ jobs:
         run: >-
           cargo test --locked --no-fail-fast
           -p kuserd -p kdeviced -p kvaultd -p kquicd -p ksyncd --lib --bins
+
+      # After a red step too: what compiled before the red is what the fix round needs.
+      - name: Keep only the dependencies' artefacts
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          $meta = cargo metadata --format-version 1 --locked --offline | ConvertFrom-Json
+          $own = @($meta.packages | Where-Object { $null -eq $_.source } | ForEach-Object { '-p'; $_.name })
+          cargo clean --locked --offline @own
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Keep what this run compiled
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}

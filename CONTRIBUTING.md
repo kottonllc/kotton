@@ -15,6 +15,26 @@ cargo check --manifest-path infra/relay/Cargo.toml --all-targets --locked
 use. On Linux the workspace links the system OpenSSL, so install `libssl-dev` and `pkg-config`
 first.
 
+## Before you push
+
+The gate builds and checks every pull request on its own runners; what follows is what you run
+first, so a round trip through it is not how you learn a change is red.
+
+```sh
+cargo build --workspace --all-targets --locked   # everything compiles, tests included
+just lint                                        # clippy at -D warnings and every xtask check
+just test_crate <crate>                          # the tests of each crate you touched
+cargo xtask build-relay                          # the relay, which the suite runs beside the daemons
+KOTTON_PAIR_LOCAL_ONLY=1 cargo test --locked -p kotton-integration-tests --test suite -- <module>::
+```
+
+The last line runs one module of the integration suite; run it for each module whose cases
+exercise what you changed (`tests/tests/suite/`, one file a module), or `just test_suite
+<case>…` for cases by their exact names. You need not run the whole suite: the gate runs
+every module of it on every pull request
+([`.github/workflows/suite.yml`](.github/workflows/suite.yml)), in shards, and names every red
+case. The gate's other checks are the rest of [`.github/workflows/`](.github/workflows/).
+
 ## The loop
 
 - **An issue is the brief.** It says what is wrong or missing, where, and what done looks like.

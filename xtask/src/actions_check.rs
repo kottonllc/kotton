@@ -33,7 +33,8 @@
 //!   repository is born with, and it may do less than [`LINT`] (below). [`WINDOWS`] is the
 //!   third, on the same terms: the workspace built and its daemon-free crate tests run on
 //!   Windows, which the protocol asks of every device platform on every pull
-//!   request;
+//!   request. [`SUITE`] is the fourth, on the same terms: the whole integration suite, built
+//!   once and run in shards;
 //! - **`jobs`**: a non-empty mapping; each job a mapping whose keys are among [`JOB_KEYS`],
 //!   with `runs-on` **exactly one of [`RUNNERS`]** — the standard GitHub-hosted Linux labels,
 //!   so no list, no label group, no self-hosted runner and no larger runner
@@ -51,6 +52,20 @@
 //! [`WINDOWS_RUNNER`] and no other label, with a `timeout-minutes` of at most
 //! [`WINDOWS_MAX_MINUTES`], and **every step's `uses:` pinned** to a full commit
 //! (`owner/repo@<40 hex>`), so a moved tag cannot run someone else's code in it.
+//!
+//! [`SUITE`] is held to a shape of its own ([`suite_shape`]), because it is the one file a
+//! matrix is admitted in: `strategy` and a job-level `if` are job keys there and nowhere else,
+//! the matrix is `fail-fast: false` and one literal list `shard: [0, 1, …]` of at most
+//! [`SUITE_MAX_SHARDS`] (no `include`, nothing computed), the `if` is [`SUITE_IF`] alone, every
+//! job has a `timeout-minutes` of at most [`SUITE_MAX_MINUTES`], the token is `contents: read`
+//! and no job is granted more, and every checkout is the pull request's own head and keeps no
+//! credentials.
+//!
+//! **The gate's actions are named, each at its commit** ([`gate_actions`]): in [`LINT`] and
+//! [`WINDOWS`] a step may use the checkout and the cache's restore and save and nothing else,
+//! and [`SUITE`] may also use the artifact upload and download that hand its build to its
+//! shards. A step naming another action, or one of these at another commit, is refused; moving
+//! one is a change to this list, reviewed with the header that resolves it.
 //!
 //! What the steps do is not this check's business: it holds *when* a workflow runs and *on
 //! what*, which is what spends the budget. [`SIGNOFF`] is the one exception, because it runs
@@ -98,6 +113,41 @@ const SIGNOFF: &str = "signoff.yml";
 /// daemon-free crate tests run on Windows. The one file a runner that is not Linux is admitted
 /// in; its shape is held by [`windows_shape`].
 const WINDOWS: &str = "windows.yml";
+
+/// The fourth workflow admitted on `pull_request`, by file name: the whole integration suite,
+/// built once and run in shards. The one file a matrix is admitted in; its shape is held by
+/// [`suite_shape`].
+const SUITE: &str = "suite.yml";
+
+/// The most shards [`SUITE`]'s matrix may list: each is a billed runner, and the matrix is
+/// held to a literal list so the number is read here, not computed on the day.
+const SUITE_MAX_SHARDS: usize = 8;
+
+/// The ceiling on every [`SUITE`] job's `timeout-minutes`: the whole is to finish well under
+/// an hour, and a hung case stops there.
+const SUITE_MAX_MINUTES: i64 = 60;
+
+/// The one job-level `if` [`SUITE`] may carry: run after a red, so the check a pull request
+/// reads is red rather than skipped, and not after a cancel.
+const SUITE_IF: &str = "${{ !cancelled() }}";
+
+/// The actions the pull-request gate may use, each at the one commit its header resolves.
+const GATE_CHECKOUT: &str = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262";
+const GATE_CACHE_RESTORE: &str = "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+const GATE_CACHE_SAVE: &str = "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+const GATE_UPLOAD: &str = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9";
+const GATE_DOWNLOAD: &str = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333";
+
+/// Every action `file` may name in a step, if it is one of the gate's files: [`LINT`] and
+/// [`WINDOWS`] check out and keep what they compiled; [`SUITE`] also hands its binaries from
+/// the build to the shards. `None` for a file this list does not hold.
+fn gate_actions(file: &str) -> Option<&'static [&'static str]> {
+    match file {
+        LINT | WINDOWS => Some(&[GATE_CHECKOUT, GATE_CACHE_RESTORE, GATE_CACHE_SAVE]),
+        SUITE => Some(&[GATE_CHECKOUT, GATE_CACHE_RESTORE, GATE_CACHE_SAVE, GATE_UPLOAD, GATE_DOWNLOAD]),
+        _ => None,
+    }
+}
 
 /// The runner [`WINDOWS`]'s one job runs on, and the only label it may name: the standard
 /// GitHub-hosted Windows x86_64 runner. No larger runner, and no arm64 one (not built, not
@@ -208,7 +258,7 @@ pub(crate) fn refusals(file: &str, text: &str) -> Vec<String> {
     }
     match top.get(&Yaml::String("on".into())) {
         None => out.push("no `on:` — a workflow here runs on a pushed tag, and says so".into()),
-        Some(on) if file == LINT || file == SIGNOFF || file == WINDOWS => {
+        Some(on) if file == LINT || file == SIGNOFF || file == WINDOWS || file == SUITE => {
             pull_request_trigger(&mut out, file, on)
         }
         Some(on) => triggers(&mut out, on),
@@ -223,7 +273,154 @@ pub(crate) fn refusals(file: &str, text: &str) -> Vec<String> {
     if file == WINDOWS {
         windows_shape(&mut out, top);
     }
+    if file == SUITE {
+        suite_shape(&mut out, top);
+    }
+    if let Some(allowed) = gate_actions(file) {
+        gate_uses(&mut out, file, top, allowed);
+    }
     out
+}
+
+/// Every step's `uses:` in `file` is one of `allowed`, exactly: the action and the commit.
+fn gate_uses(out: &mut Vec<String>, file: &str, top: &yaml_rust2::yaml::Hash, allowed: &[&str]) {
+    let Some(Yaml::Hash(jobs)) = top.get(&Yaml::String("jobs".into())) else {
+        return;
+    };
+    for (name, job) in jobs {
+        let name = key(name);
+        let Yaml::Hash(job) = job else { continue };
+        let Some(Yaml::Array(steps)) = job.get(&Yaml::String("steps".into())) else {
+            continue;
+        };
+        for (i, step) in steps.iter().enumerate() {
+            let Yaml::Hash(step) = step else { continue };
+            match step.get(&Yaml::String("uses".into())) {
+                None => {}
+                Some(Yaml::String(u)) if allowed.contains(&u.as_str()) => {}
+                Some(other) => out.push(format!(
+                    "`jobs.{name}.steps[{i}].uses` in {file} is {} — the actions here are {} and no other",
+                    shape(other),
+                    allowed.join(", ")
+                )),
+            }
+        }
+    }
+}
+
+/// What [`SUITE`] may be beyond the gate's actions: every job bounded at
+/// [`SUITE_MAX_MINUTES`]; a matrix only as `strategy: {fail-fast: false, matrix: {shard: [0, 1,
+/// …, n-1]}}` with `n` at most [`SUITE_MAX_SHARDS`]; a job-level `if` only as [`SUITE_IF`]; the
+/// token read-only (`contents: read` at the top, and no job granted more); and every checkout
+/// of the pull request's own head, keeping no credentials.
+fn suite_shape(out: &mut Vec<String>, top: &yaml_rust2::yaml::Hash) {
+    let read_only = |p: &Yaml| match p {
+        Yaml::Hash(h) => h.iter().all(|(k, v)| key(k) == "contents" && matches!(v, Yaml::String(s) if s == "read")),
+        _ => false,
+    };
+    match top.get(&Yaml::String("permissions".into())) {
+        Some(p @ Yaml::Hash(h)) if !h.is_empty() && read_only(p) => {}
+        _ => out.push(format!("`permissions` in {SUITE} is not `contents: read` — the gate's token reads and writes nothing")),
+    }
+    let Some(Yaml::Hash(jobs)) = top.get(&Yaml::String("jobs".into())) else {
+        return;
+    };
+    for (name, job) in jobs {
+        let name = key(name);
+        let Yaml::Hash(job) = job else { continue };
+        match job.get(&Yaml::String("timeout-minutes".into())) {
+            Some(Yaml::Integer(m)) if (1..=SUITE_MAX_MINUTES).contains(m) => {}
+            Some(other) => out.push(format!(
+                "`jobs.{name}.timeout-minutes` in {SUITE} is {} — it is a whole number of minutes from 1 to {SUITE_MAX_MINUTES}",
+                shape(other)
+            )),
+            None => out.push(format!(
+                "`jobs.{name}` in {SUITE} has no `timeout-minutes` — every job says when it stops, at most {SUITE_MAX_MINUTES}"
+            )),
+        }
+        if let Some(p) = job.get(&Yaml::String("permissions".into())) {
+            if !read_only(p) {
+                out.push(format!("`jobs.{name}.permissions` in {SUITE} grants more than `contents: read`"));
+            }
+        }
+        match job.get(&Yaml::String("if".into())) {
+            None => {}
+            Some(Yaml::String(c)) if c == SUITE_IF => {}
+            Some(other) => out.push(format!(
+                "`jobs.{name}.if` in {SUITE} is {} — a job runs on every pull request, or after a red as `{SUITE_IF}`",
+                shape(other)
+            )),
+        }
+        if let Some(strategy) = job.get(&Yaml::String("strategy".into())) {
+            if let Err(why) = shard_matrix(strategy) {
+                out.push(format!("`jobs.{name}.strategy` in {SUITE} {why}"));
+            }
+        }
+        let Some(Yaml::Array(steps)) = job.get(&Yaml::String("steps".into())) else {
+            continue;
+        };
+        for (i, step) in steps.iter().enumerate() {
+            let Yaml::Hash(step) = step else { continue };
+            if !matches!(step.get(&Yaml::String("uses".into())), Some(Yaml::String(u)) if u.starts_with(CHECKOUT)) {
+                continue;
+            }
+            let with = match step.get(&Yaml::String("with".into())) {
+                Some(Yaml::Hash(w)) => Some(w),
+                _ => None,
+            };
+            let keeps_none = with.is_some_and(|w| {
+                matches!(w.get(&Yaml::String("persist-credentials".into())), Some(Yaml::Boolean(false)))
+            });
+            if !keeps_none {
+                out.push(format!(
+                    "`jobs.{name}.steps[{i}].with.persist-credentials` in {SUITE} is not `false` — the checkout keeps no credentials"
+                ));
+            }
+            let head = with.is_some_and(|w| {
+                matches!(w.get(&Yaml::String("ref".into())), Some(Yaml::String(r)) if r == "${{ github.event.pull_request.head.sha }}")
+            });
+            if !head {
+                out.push(format!(
+                    "`jobs.{name}.steps[{i}].with.ref` in {SUITE} is not the pull request's own head (`${{{{ github.event.pull_request.head.sha }}}}`)"
+                ));
+            }
+        }
+    }
+}
+
+/// [`SUITE`]'s one matrix: `fail-fast: false` and `matrix.shard` the literal list `0..n`,
+/// `1 <= n <=` [`SUITE_MAX_SHARDS`], and no other key at either level (no `include`, which
+/// adds jobs the list does not show, and no `max-parallel`).
+fn shard_matrix(strategy: &Yaml) -> Result<(), String> {
+    let Yaml::Hash(strategy) = strategy else {
+        return Err(format!("is {} — it is a mapping of `fail-fast` and `matrix`", shape(strategy)));
+    };
+    for k in strategy.keys() {
+        let k = key(k);
+        if !["fail-fast", "matrix"].contains(&k.as_str()) {
+            return Err(format!("carries `{k}` — it carries `fail-fast` and `matrix` and nothing else"));
+        }
+    }
+    if !matches!(strategy.get(&Yaml::String("fail-fast".into())), Some(Yaml::Boolean(false))) {
+        return Err("has no `fail-fast: false` — one red shard does not cancel the others, so every red is named".into());
+    }
+    let Some(Yaml::Hash(matrix)) = strategy.get(&Yaml::String("matrix".into())) else {
+        return Err("has no `matrix` mapping".into());
+    };
+    if matrix.len() != 1 {
+        return Err(format!("has a matrix of {} keys — it has one, `shard`", matrix.len()));
+    }
+    let Some(Yaml::Array(shards)) = matrix.get(&Yaml::String("shard".into())) else {
+        return Err("has no `matrix.shard` list — the matrix is the shards, listed".into());
+    };
+    let counted = shards.iter().enumerate().all(|(i, s)| matches!(s, Yaml::Integer(n) if *n == i as i64));
+    if shards.is_empty() || shards.len() > SUITE_MAX_SHARDS || !counted {
+        return Err(format!(
+            "has `matrix.shard` of {} entries that are not 0, 1, … in order — it lists 0 to n-1, n from 1 to {SUITE_MAX_SHARDS}",
+            shards.len()
+        ));
+    }
+    Ok(())
 }
 
 /// A `uses:` pinned to a full commit: `owner/repo@` (or `owner/repo/path@`) and forty hex
@@ -530,6 +727,8 @@ fn check_jobs(out: &mut Vec<String>, file: &str, jobs: &Yaml) {
                 out.push(format!(
                     "`jobs.{name}.uses` — a reusable workflow brings runners and triggers from a file this does not read"
                 ));
+            } else if file == SUITE && (k == "strategy" || k == "if") {
+                // Held by `suite_shape`.
             } else if !JOB_KEYS.contains(&k.as_str()) {
                 out.push(format!(
                     "`jobs.{name}.{k}` is not a job key this admits ({})",
@@ -617,10 +816,11 @@ pub fn run(_args: &[String]) {
         let n = std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
         println!(
             "actions-check: OK — {n} workflow file(s) under {DIR}, each admitted: triggered only by `push` \
-             with `tags` (and at most an empty `workflow_dispatch`), or {LINT}, {SIGNOFF} or {WINDOWS} by an empty \
+             with `tags` (and at most an empty `workflow_dispatch`), or {LINT}, {SIGNOFF}, {WINDOWS} or {SUITE} by an empty \
              `pull_request` and nothing else ({SIGNOFF} only as a pinned checkout and one shell step), every job on a standard `ubuntu-` runner \
              ({WINDOWS}'s one job on `{WINDOWS_RUNNER}`, bounded, its actions pinned) with only named job keys, so no \
-             reusable-workflow job and no merge key."
+             reusable-workflow job and no merge key; {SUITE} too, its one matrix a literal list of at most {SUITE_MAX_SHARDS} shards, \
+             every job bounded; and the gate's files using only the actions named, each at its commit."
         );
         return;
     }
@@ -629,7 +829,7 @@ pub fn run(_args: &[String]) {
         println!("  {file}\n    {why}");
     }
     println!(
-        "\nActions runs the release workflow on a tag and {LINT}, {SIGNOFF} and {WINDOWS} on a pull request, \n\
+        "\nActions runs the release workflow on a tag and {LINT}, {SIGNOFF}, {WINDOWS} and {SUITE} on a pull request, \n\
          and nothing else. This admits a workflow only if every trigger, runner and job form is one it names."
     );
     std::process::exit(1);
@@ -1089,5 +1289,132 @@ mod tests {
         }
         assert!(pinned("actions/checkout@11d5960a326750d5838078e36cf38b85af677262"));
         assert!(pinned("github/codeql-action/init@11d5960a326750d5838078e36cf38b85af677262"));
+    }
+
+    /// The suite workflow this repository carries.
+    const SUITE_TEXT: &str = include_str!("../../.github/workflows/suite.yml");
+
+    /// **The suite workflow is admitted, by its name and beside the other four**, and the same
+    /// file under any other name is refused, on its trigger and on its matrix.
+    #[test]
+    fn the_suite_workflow_passes_under_its_own_name() {
+        assert_eq!(refusals("suite.yml", SUITE_TEXT), Vec::<String>::new());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lint.yml"), include_str!("../../.github/workflows/lint.yml")).unwrap();
+        std::fs::write(dir.path().join("release.yml"), GOOD).unwrap();
+        std::fs::write(dir.path().join("signoff.yml"), SIGNOFF_TEXT).unwrap();
+        std::fs::write(dir.path().join("windows.yml"), WINDOWS_TEXT).unwrap();
+        std::fs::write(dir.path().join("suite.yml"), SUITE_TEXT).unwrap();
+        assert_eq!(check_dir(dir.path()), Vec::<(String, String)>::new());
+        for name in ["suite.yaml", "Suite.yml", "tests.yml", "lint.yml", "windows.yml"] {
+            let got = planted(name, SUITE_TEXT);
+            assert!(
+                got.iter().any(|(_, why)| why.contains("on.pull_request") || why.contains("strategy")),
+                "{name} admitted: {got:?}"
+            );
+            assert!(
+                got.iter().any(|(_, why)| why.starts_with("`jobs.shard.strategy`") || why.starts_with("`jobs.suite.if`")),
+                "{name} admitted a matrix or a job `if`: {got:?}"
+            );
+        }
+    }
+
+    /// **Planted: `suite.yml` doing more than bounded shards of the named actions** — each form
+    /// on the file this repository carries, each refused for a reason that names the file or
+    /// the key.
+    #[test]
+    fn suite_yml_is_bounded_shards_of_the_named_actions() {
+        let matrix = "        shard: [0, 1, 2, 3, 4, 5]\n";
+        let checkout_ref = "          ref: ${{ github.event.pull_request.head.sha }}\n";
+        let planted_forms = [
+            // The matrix: computed, widened, reordered, gapped, past the ceiling, empty.
+            SUITE_TEXT.replace(matrix, "        shard: ${{ fromJSON(needs.build.outputs.shards) }}\n"),
+            SUITE_TEXT.replace(matrix, "        shard: [1, 2, 3, 4, 5, 6]\n"),
+            SUITE_TEXT.replace(matrix, "        shard: [0, 2, 3]\n"),
+            SUITE_TEXT.replace(matrix, "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8]\n"),
+            SUITE_TEXT.replace(matrix, "        shard: []\n"),
+            SUITE_TEXT.replace(matrix, "        shard: ['0', '1']\n"),
+            SUITE_TEXT.replace(matrix, &format!("{matrix}        os: [a, b]\n")),
+            SUITE_TEXT.replace(matrix, &format!("{matrix}        include:\n          - shard: 6\n")),
+            SUITE_TEXT.replace("      fail-fast: false\n", ""),
+            SUITE_TEXT.replace("      fail-fast: false\n", "      fail-fast: true\n"),
+            SUITE_TEXT.replace("      fail-fast: false\n", "      fail-fast: false\n      max-parallel: 2\n"),
+            // The `if`: anything but after a red, not after a cancel.
+            SUITE_TEXT.replace("    if: ${{ !cancelled() }}\n", "    if: always()\n"),
+            SUITE_TEXT.replace("    if: ${{ !cancelled() }}\n", "    if: ${{ github.actor == 'x' }}\n"),
+            // The minutes: none, or past the ceiling.
+            SUITE_TEXT.replace("    timeout-minutes: 45\n", ""),
+            SUITE_TEXT.replace("    timeout-minutes: 45\n", "    timeout-minutes: 61\n"),
+            // The token: written to, at the top or by a job.
+            SUITE_TEXT.replacen("permissions:\n  contents: read\n", "permissions:\n  contents: write\n", 1),
+            SUITE_TEXT.replacen("permissions:\n  contents: read\n", "", 1),
+            SUITE_TEXT.replace("    permissions: {}\n", "    permissions:\n      pull-requests: write\n"),
+            // The checkout: keeping credentials, or not the pull request's own head.
+            SUITE_TEXT.replacen("          persist-credentials: false\n", "          persist-credentials: true\n", 1),
+            SUITE_TEXT.replacen(checkout_ref, "", 1),
+            SUITE_TEXT.replacen(checkout_ref, "          ref: ${{ github.event.pull_request.head.ref }}\n", 1),
+            // The actions: another one, a tag, or a named one at another commit.
+            SUITE_TEXT.replacen(GATE_UPLOAD, "actions/upload-artifact@v7", 1),
+            SUITE_TEXT.replacen(GATE_CACHE_RESTORE, "actions/cache/restore@0123456789abcdef0123456789abcdef01234567", 1),
+            SUITE_TEXT.replacen(GATE_DOWNLOAD, "dawidd6/action-download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", 1),
+            // The runner, the trigger.
+            SUITE_TEXT.replacen("runs-on: ubuntu-latest", "runs-on: ubuntu-latest-64-cores", 1),
+            SUITE_TEXT.replace("  pull_request:\n", "  pull_request:\n  push:\n    branches: [main]\n"),
+        ];
+        for text in planted_forms {
+            assert_ne!(text, SUITE_TEXT, "a form was not planted");
+            let got = refusals("suite.yml", &text);
+            assert!(!got.is_empty(), "admitted, and should not be:\n{text}");
+            assert!(
+                got.iter().all(|r| r.contains("suite.yml") || r.starts_with("`on.") || r.contains("runs-on")),
+                "a refusal that does not say why:\n{got:?}"
+            );
+        }
+    }
+
+    /// **Planted: a matrix or a job `if` outside `suite.yml`**, in the form `suite.yml` is
+    /// admitted with: each is a job key only there.
+    #[test]
+    fn a_matrix_and_a_job_if_are_admitted_in_suite_yml_alone() {
+        let strategy = "    strategy:\n      fail-fast: false\n      matrix:\n        shard: [0, 1]\n";
+        let lint = LINT_GOOD.replace("    runs-on: ubuntu-latest\n", &format!("    runs-on: ubuntu-latest\n{strategy}"));
+        let windows = WINDOWS_GOOD.replace("    timeout-minutes: 120\n", &format!("    timeout-minutes: 120\n{strategy}"));
+        let lint_if = LINT_GOOD.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    if: ${{ !cancelled() }}\n");
+        for (file, text) in [("lint.yml", &lint), ("windows.yml", &windows), ("lint.yml", &lint_if)] {
+            let got = refusals(file, text);
+            assert!(
+                got.iter().any(|r| r.contains("is not a job key")),
+                "{file} admitted a key only suite.yml has: {got:?}"
+            );
+        }
+    }
+
+    /// **Planted: an action in `lint.yml` or `windows.yml` that the gate does not name** — the
+    /// cache by tag or at another commit, the artifact actions `suite.yml` alone uses, a third
+    /// party's — each refused naming the file; the files this repository carries pass.
+    #[test]
+    fn the_gate_files_use_only_the_actions_named() {
+        let lint = include_str!("../../.github/workflows/lint.yml");
+        assert_eq!(refusals("lint.yml", lint), Vec::<String>::new());
+        for file in ["lint.yml", "windows.yml"] {
+            let text = if file == "lint.yml" { lint } else { WINDOWS_TEXT };
+            for planted in [
+                text.replacen(GATE_CACHE_RESTORE, "actions/cache/restore@v6", 1),
+                text.replacen(GATE_CACHE_SAVE, "actions/cache/save@0123456789abcdef0123456789abcdef01234567", 1),
+                text.replacen(GATE_CACHE_RESTORE, GATE_UPLOAD, 1),
+                text.replacen(GATE_CACHE_SAVE, GATE_DOWNLOAD, 1),
+                text.replacen(GATE_CACHE_RESTORE, "Swatinem/rust-cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", 1),
+                text.replacen(GATE_CHECKOUT, "actions/checkout@0123456789abcdef0123456789abcdef01234567", 1),
+            ] {
+                assert_ne!(planted, text, "a form was not planted in {file}");
+                let got = refusals(file, &planted);
+                assert!(
+                    got.iter().any(|r| r.contains(file) && r.contains("the actions here are")),
+                    "{file} admitted an action it does not name: {got:?}"
+                );
+            }
+        }
+        // Whatever else a file holds, the release workflow is not held to the gate's list.
+        assert_eq!(gate_actions("release.yml"), None);
     }
 }

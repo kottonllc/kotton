@@ -35,3 +35,9 @@ The gate builds the merged tree again before it lands, and nothing merges around
 
 A commit is authored as the person who directed you, never as an agent, and ends with an
 `Assisted-by:` trailer naming the tool. The sign-off is that person's to give.
+
+## Economy
+
+An agent working here reports anything it saw that would make the work cheaper or faster: the
+usage it spent, the time a step took, the gate, rework a better brief would have saved. It
+suggests the change in its report and does not act on it unasked.

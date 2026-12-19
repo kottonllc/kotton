@@ -1,0 +1,222 @@
+# Runs the whole integration suite (`tests/`, kotton-integration-tests) on every pull request,
+# on Linux, every module of it, and nothing else. The check a pull request reads is `suite`.
+#
+# The suite starts kuserd, kvaultd, kquicd, the CLI, the mock runner and the relay as
+# processes, so it is the gate's slowest part and was run by hand before a pull request
+# opened. It runs here instead, split so the whole finishes well under an hour:
+#
+#   - `build`: one Linux job builds the five binaries the suite runs, the relay, and the suite's
+#     one test binary, once. It asks that binary for its own cases (`--list --format terse`)
+#     and `cargo xtask suite-shards` splits them into `SUITE_SHARDS` shards of whole modules,
+#     refusing a split that leaves a module `tests/tests/suite/main.rs` declares in no shard,
+#     a case in two, or a shard empty. Nobody writes a module's name here: a module added to
+#     the suite is in a shard on its first run, or the build is red naming it. It hands the
+#     binaries and the shards' case lists to the shards as one artifact, kept a day.
+#   - `shard`: one job per shard runs its cases by exact name, from `tests/` as `cargo test`
+#     does, with the binary as built (no second build). The binary's own runner runs every
+#     case it is given and names each red one; a red case does not stop the others. Each
+#     shard first checks that the build wrote exactly as many case lists as the matrix has
+#     jobs, so no list goes unrun.
+#   - `suite`: the check a pull request reads. Green only when the build and every shard
+#     were; it runs after a red, so a red is never read as a skip.
+#
+# `KOTTON_PAIR_LOCAL_ONLY=1` declares the run same-machine, as `just test` does: every inbound
+# socket binds loopback and no mDNS advertise is made. No test is skipped, retried or allowed
+# to fail here; a case marked ignored in the source stays ignored, as under `cargo test`.
+#
+# `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name, a
+# matrix in this file alone (`shard`, a literal list from 0, at most eight, not stopping the
+# others on a red), Linux runners, a ceiling on every job's minutes, `needs` and one `if`
+# (`!cancelled()`, on `suite`), and these actions alone, each at the commit below.
+#
+# What it compiled is kept between runs, as `lint.yml` keeps its own and for the reasons its
+# header gives, under a key of its own (`suite-`), so the three target directories hold the
+# suite's builds and not lint's.
+#
+# The checkout is the pull request's own head, as in `lint.yml`, with full history so
+# `kotton-version`'s build script derives the version from the tags, and it keeps no
+# credentials. The token is read-only.
+#
+# Every `uses:` is pinned to a full commit SHA with its version in a trailing comment, as in
+# release.yml; do not "update" it back to a tag. Resolved with `git ls-remote --tags`:
+#   https://github.com/actions/checkout          | grep 11d5960a  -> v4, v4.4.0
+#   https://github.com/actions/cache             | grep 55cc8345  -> v6, v6.1.0
+#   https://github.com/actions/upload-artifact   | grep cf430e03  -> v7, v7.0.2
+#   https://github.com/actions/download-artifact | grep 9000827c  -> v8, v8.0.2
+
+name: suite
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  KOTTON_PAIR_LOCAL_ONLY: '1'
+  # How many shards `build` splits the suite into. The `shard` job's matrix lists 0 to one
+  # less than this; each shard checks the two agree.
+  SUITE_SHARDS: '6'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore what an earlier run compiled
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/target
+            out/relay
+            out/xtask
+          key: suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'infra/relay/Cargo.lock') }}
+          restore-keys: |
+            suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      # The system libraries the build links, as in `lint.yml`.
+      - name: Install what the build links
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config build-essential libfontconfig-dev libssl-dev python3
+
+      # The binaries the suite runs as processes, as `just test_suite` builds them, then the
+      # suite's binary, whose path cargo reports.
+      - name: Build the suite and what it runs
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+          cargo xtask build-relay --locked
+          suite=$(cargo test --locked -p kotton-integration-tests --test suite --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "suite") | .executable')
+          test -n "$suite" && test -x "$suite"
+          mkdir -p out/suite
+          cp "$suite" out/suite/suite
+
+      - name: Split the suite's cases into shards, every module in one
+        run: |
+          set -euo pipefail
+          (cd tests && ../out/suite/suite --list --format terse) > out/suite/list.txt
+          cargo xtask suite-shards out/suite/list.txt "$SUITE_SHARDS" out/suite
+
+      - name: Pack the binaries and the shards
+        run: |
+          set -euo pipefail
+          # Where `cargo xtask build-relay` puts it with no `CARGO_TARGET_DIR`, and where the
+          # suite reads it back (`common::bins`).
+          relay=out/relay/debug/kotton-relay
+          test -x "$relay"
+          tar -cf "$RUNNER_TEMP/suite.tar" \
+            out/target/debug/kotton out/target/debug/kotton-mock-runner out/target/debug/kuserd \
+            out/target/debug/kquicd out/target/debug/kvaultd "$relay" \
+            out/suite/suite out/suite/list.txt out/suite/shard-*.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: suite
+          path: ${{ runner.temp }}/suite.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      # After a red build too: what compiled before the red is what the fix round needs.
+      - name: Keep only the dependencies' artefacts
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          prune() {
+            cargo metadata --manifest-path "$1" --format-version 1 --locked --offline \
+              | jq -r '.packages[] | select(.source == null) | "-p", .name' \
+              | xargs cargo clean --manifest-path "$1" --target-dir "$2" --locked --offline
+          }
+          prune Cargo.toml out/target
+          prune Cargo.toml out/xtask
+          prune infra/relay/Cargo.toml out/relay
+
+      - name: Keep what this run compiled
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/target
+            out/relay
+            out/xtask
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  shard:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      # The tree the binaries were built from: the suite reads its fixtures from it, at the
+      # paths compiled into the binary.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: suite
+          path: ${{ runner.temp }}
+
+      - name: Run this shard's cases
+        env:
+          SHARD: ${{ matrix.shard }}
+          JOBS: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/suite.tar"
+          lists=$(ls out/suite/shard-*.txt | wc -l)
+          if [ "$lists" != "$JOBS" ] || [ "$lists" != "$SUITE_SHARDS" ]; then
+            echo "the build wrote $lists case lists, the matrix has $JOBS jobs and SUITE_SHARDS is $SUITE_SHARDS: they are one number"
+            exit 1
+          fi
+          mapfile -t cases < "out/suite/shard-$SHARD.txt"
+          if [ "${#cases[@]}" = 0 ]; then
+            echo "shard $SHARD has no case; the binary given no name runs every case, not none"
+            exit 1
+          fi
+          echo "shard $SHARD: ${#cases[@]} case(s) of $(sed 's/::.*//' "out/suite/shard-$SHARD.txt" | sort -u | tr '\n' ' ')"
+          cd tests
+          ../out/suite/suite --exact "${cases[@]}"
+
+  suite:
+    needs: [build, shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: The build and every shard are green
+        env:
+          BUILD: ${{ needs.build.result }}
+          SHARDS: ${{ needs.shard.result }}
+        run: |
+          echo "build: $BUILD, shards: $SHARDS"
+          [ "$BUILD" = success ] && [ "$SHARDS" = success ]
