@@ -54,8 +54,10 @@ cargo xtask signoff-check
 ```
 
 `cargo` is all the first two need; `rustup` fetches the toolchain `rust-toolchain.toml` names.
-On Linux, install `libssl-dev` and `pkg-config` first. `cargo xtask schemas-check` needs a
-checkout of [kotton-protocol](https://github.com/kottonllc/kotton-protocol) beside this one.
+On Linux, install what `cargo xtask doctor --tier lint` names first (on Debian or Ubuntu:
+`pkg-config`, `build-essential`, `libssl-dev`, `libfontconfig-dev`, `ripgrep`), and `just` with
+`cargo install just --locked`. `cargo xtask schemas-check` needs a checkout of
+[kotton-protocol](https://github.com/kottonllc/kotton-protocol) beside this one.
 
 ## Try it
 
