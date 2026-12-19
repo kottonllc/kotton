@@ -211,7 +211,7 @@
 //! sync.
 
 use crate::chunker::chunk_boundaries;
-use crate::history::{Entry as HistoryEntry, Segment};
+use crate::history::{Entry as HistoryEntry, Segment, SegmentName};
 use crate::manifest::{
     chunk_digest, frame_chunk, unframe_chunk, ChunkKind, FileEntry, Manifest, ManifestDecodeError,
     PackChunkRef,
@@ -1636,6 +1636,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 /// regularly.
 const COMPACT_LIVE_FRACTION: f64 = 0.5;
 
+/// What a scan of the pack set found that the store can read
+/// ([`PackedObjectStorage::scan_log_and_manifests`]).
+struct ScannedLog {
+    /// Each segment once, with the ref placing the first copy met and its
+    /// [name](SegmentName).
+    segments: Vec<(PackChunkRef, SegmentName, Segment)>,
+    /// Every segment chunk opened, each copy included, by its digest, to the
+    /// name of the segment it holds.
+    chunk_names: BTreeMap<String, SegmentName>,
+    /// Every manifest that opened.
+    manifests: Vec<Manifest>,
+}
+
 /// Default full-detail window: recent history stays segment-by-segment.
 /// Apple's Time Machine keeps hourly backups for 24 hours before thinning, and
 /// the same shape applies here — the last day is where a user actually reaches
@@ -1681,12 +1694,16 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             return Ok(None);
         }
 
-        // Read the log, keeping each segment beside the ref that names it so
-        // the retained tail can be rebuilt without re-deriving digests.
+        // Read the log, keeping each segment beside the ref that places it, so
+        // the retained tail can be rebuilt as it stands, and its name, which is
+        // what the snapshot's parents say.
         let mut segments: Vec<(PackChunkRef, Segment)> = Vec::with_capacity(manifest.log.len());
+        let mut names: Vec<SegmentName> = Vec::with_capacity(manifest.log.len());
         for r in &manifest.log {
             let framed = self.read_framed_chunk(r).await?;
-            segments.push((r.clone(), Segment::from_chunk(&log.k_log, &framed)?));
+            let (name, segment) = Segment::open_named(&log.k_log, &framed)?;
+            names.push(name);
+            segments.push((r.clone(), segment));
         }
 
         // A segment's time is the newest thing in it. Derived rather than
@@ -1720,15 +1737,16 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // paths are recorded; see the trait docs for why omitting old deletions
         // is safe.
         let state = crate::replay::replay(
-            &segments
+            &names
                 .iter()
-                .map(|(r, s)| (r.digest.clone(), s.clone()))
+                .cloned()
+                .zip(segments.iter().map(|(_, s)| s.clone()))
                 .collect::<Vec<_>>(),
         );
         let generation = base_gen + 1;
         let mut snapshot = Segment::new(log.writer_did.clone(), generation);
         snapshot.snapshot = true;
-        snapshot.parents = segments.iter().map(|(r, _)| r.digest.clone()).collect();
+        snapshot.parents = names;
         // A file that keeps its versions is **carried, not collapsed**. Its
         // versions are named by the log's own entries — no second model — so a
         // snapshot that re-expressed its history as one live-state entry would
@@ -1873,8 +1891,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     // ── log-driven reconciliation ───────────────────────────────────────────
 
-    /// Everything the pack set holds that this store can read: segments and
-    /// manifests, each with the digest naming it.
+    /// Everything the pack set holds that this store can read: segments, each
+    /// with the ref placing it and its [name](SegmentName), and manifests.
     ///
     /// Both are found the same way — by kind tag inside the pack seal — because
     /// a peer's replication delivers packs, not an index. Nothing tells us which
@@ -1884,16 +1902,18 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// salvages a live segment into a fresh pack and leaves the pack it came
     /// from until the generation naming it is no longer kept (kotton #423), so
     /// a pack set routinely holds the same chunk twice, and a peer's shipment
-    /// carries both. A chunk is named by its digest, so the second copy is the
-    /// first: replaying it again would show every write as its own concurrent
-    /// twin (kotton #311).
-    #[allow(clippy::type_complexity)]
-    async fn scan_log_and_manifests(
-        &self,
-        k_log: &[u8; 32],
-    ) -> ObjectStorageResult<(Vec<(PackChunkRef, Segment)>, Vec<Manifest>)> {
-        let mut segments: Vec<(PackChunkRef, Segment)> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+    /// carries both; and a segment sealed again is another chunk saying the
+    /// same thing. A segment is known by its name, so every copy after the
+    /// first is the first: replaying it again would show every write as its
+    /// own concurrent twin (kotton #311).
+    ///
+    /// `chunk_names` maps every segment chunk the scan opened, each copy
+    /// included, to the name of the segment it holds, so a manifest's log,
+    /// which places segments by chunk, can be read as names.
+    async fn scan_log_and_manifests(&self, k_log: &[u8; 32]) -> ObjectStorageResult<ScannedLog> {
+        let mut segments: Vec<(PackChunkRef, SegmentName, Segment)> = Vec::new();
+        let mut chunk_names: BTreeMap<String, SegmentName> = BTreeMap::new();
+        let mut seen: BTreeSet<SegmentName> = BTreeSet::new();
         let mut manifests = Vec::new();
         for pack_id in self.listed_packs("scan").await?.0 {
             // A content pack holds neither a segment nor a manifest
@@ -1911,11 +1931,14 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 match unframe_chunk(framed) {
                     Ok((ChunkKind::HistorySegment, _)) => {
                         let digest = chunk_digest(framed);
-                        if seen.contains(&digest) {
+                        if chunk_names.contains_key(&digest) {
                             continue;
                         }
-                        if let Ok(seg) = Segment::from_chunk(k_log, framed) {
-                            seen.insert(digest.clone());
+                        if let Ok((name, seg)) = Segment::open_named(k_log, framed) {
+                            chunk_names.insert(digest.clone(), name.clone());
+                            if !seen.insert(name.clone()) {
+                                continue;
+                            }
                             segments.push((
                                 PackChunkRef {
                                     pack_id: pack_id.clone(),
@@ -1923,6 +1946,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                                     length: cref.length,
                                     digest,
                                 },
+                                name,
                                 seg,
                             ));
                         }
@@ -1936,7 +1960,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 }
             }
         }
-        Ok((segments, manifests))
+        Ok(ScannedLog { segments, chunk_names, manifests })
     }
 
     /// Reconcile from the log. See [`ObjectStorage::reconcile`].
@@ -1954,11 +1978,15 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 None => (0, ShelfReading::default(), Manifest::new()),
             };
 
-        let (segments, manifests) = self.scan_log_and_manifests(&log.k_log).await?;
-        let known: BTreeSet<&str> = manifest.log.iter().map(|r| r.digest.as_str()).collect();
+        let ScannedLog { segments, chunk_names, manifests } =
+            self.scan_log_and_manifests(&log.k_log).await?;
+        // What this store already has is known by name, not by the chunk its
+        // manifest places it in: a copy sealed again is not a segment to adopt.
+        let known: BTreeSet<&SegmentName> =
+            manifest.log.iter().filter_map(|r| chunk_names.get(&r.digest)).collect();
         let adopted = segments
             .iter()
-            .filter(|(r, _)| !known.contains(r.digest.as_str()))
+            .filter(|(_, name, _)| !known.contains(name))
             .count();
         if adopted == 0 {
             return Ok(Some(ReconcileSummary {
@@ -1972,7 +2000,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let state = crate::replay::replay(
             &segments
                 .iter()
-                .map(|(r, seg)| (r.digest.clone(), seg.clone()))
+                .map(|(_, name, seg)| (name.clone(), seg.clone()))
                 .collect::<Vec<_>>(),
         );
 
@@ -2042,7 +2070,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         manifest.files = files;
         keep_what_was_superseded(&base, &mut manifest);
         manifest.conflicts = retained;
-        manifest.log = segments.iter().map(|(r, _)| r.clone()).collect();
+        manifest.log = segments.iter().map(|(r, _, _)| r.clone()).collect();
         manifest.generation = generation;
 
         let mut writer = PackWriter::new(Arc::clone(&self.inner), self.k_pack);
@@ -2105,12 +2133,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let generation = base_gen + 1;
 
         let mut segment = Segment::new(log.writer_did.clone(), generation);
-        segment.parents = manifest
-            .log
-            .last()
-            .map(|r| r.digest.clone())
-            .into_iter()
-            .collect();
+        segment.parents = match manifest.log.last() {
+            Some(r) => vec![Segment::open_named(&log.k_log, &self.read_framed_chunk(r).await?)?.0],
+            None => Vec::new(),
+        };
         let at = now_secs().unwrap_or(0);
         for payload in rows {
             segment.entries.push(HistoryEntry::Record {
@@ -2159,9 +2185,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let Some(log) = &self.log else {
             return Ok(Vec::new());
         };
-        let (segments, _manifests) = self.scan_log_and_manifests(&log.k_log).await?;
+        let ScannedLog { segments, .. } = self.scan_log_and_manifests(&log.k_log).await?;
         let mut out = Vec::new();
-        for (_r, seg) in segments {
+        for (_r, _name, seg) in segments {
             let rows: Vec<Vec<u8>> = seg
                 .entries
                 .iter()
@@ -2953,6 +2979,19 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     // — the segment and the manifest — in packs of its own
     // ([`CONTENT_PACK_PREFIX`]), so a device can keep the index without the
     // content. `writer` may hold content chunks; the index writer holds none.
+    // The head segment's name, read before anything is written, so a head
+    // that cannot be read refuses the write with nothing left behind. A
+    // segment does not claim a parent it did not read, nor go on as though it
+    // were the first: the parent is named by what it says, so it is found
+    // however many times, and under whichever key, it is sealed again.
+    let parents = match (log, base_manifest.log.last()) {
+        (Some(log), Some(r)) => {
+            let framed = read_framed_chunk_from(store, k_pack, r).await?;
+            vec![Segment::open_named(&log.k_log, &framed)?.0]
+        }
+        _ => Vec::new(),
+    };
+
     writer.flush().await?;
     let mut index = PackWriter::new(Arc::clone(&writer.store), *k_pack);
 
@@ -2972,12 +3011,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
             // differs on the writer. Gaps are fine — the log asks for
             // monotonic, not gapless.
             let mut segment = Segment::new(log.writer_did.clone(), generation);
-            segment.parents = base_manifest
-                .log
-                .last()
-                .map(|r| r.digest.clone())
-                .into_iter()
-                .collect();
+            segment.parents = parents;
 
             for path in written {
                 let entry = &new_manifest.files[path];
@@ -6232,8 +6266,122 @@ mod tests {
 
         assert_eq!(second.seq, 2);
         assert_eq!(second.parents.len(), 1, "must name its predecessor");
-        assert!(!second.parents[0].is_empty());
+        assert!(!second.parents[0].hex().is_empty());
         assert_ne!(first.seq, second.seq);
+    }
+
+    /// A segment's parent is named by what it says, so sealing the parent
+    /// again, under the same key or another, leaves the later segment's parent
+    /// found: for an object pass and a record append alike.
+    #[tokio::test]
+    async fn a_later_segments_parent_is_found_after_its_parent_is_sealed_again() {
+        const ANOTHER: [u8; 32] = [0x42; 32];
+        let s = logging_store();
+        s.put(Path::new("a.md"), b"one").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new("b.md"), b"two").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.append_record_segment(&[b"row".to_vec()]).await.unwrap().unwrap();
+
+        let (_, m) = s.manifest().await.unwrap().unwrap();
+        assert_eq!(m.log.len(), 3);
+        let mut log = Vec::new();
+        for r in &m.log {
+            log.push(Segment::from_chunk(&K_LOG, &s.read_framed_chunk(r).await.unwrap()).unwrap());
+        }
+
+        // Each segment's parent, sealed again, is still the segment it names.
+        let mut sealed_again = Vec::new();
+        for (parent, child) in log.iter().zip(&log[1..]) {
+            let (name, opened) = Segment::open_named(&K_LOG, &parent.to_chunk(&K_LOG).unwrap()).unwrap();
+            let (elsewhere, _) = Segment::open_named(&ANOTHER, &parent.to_chunk(&ANOTHER).unwrap()).unwrap();
+            assert_eq!(name, elsewhere, "sealed under another key, the parent keeps its name");
+            assert_eq!(child.parents, vec![name.clone()], "seq {} lost its parent", child.seq);
+            sealed_again.push((name, opened));
+        }
+
+        // Replayed over the copies sealed again, nothing is missing.
+        let head = log.last().unwrap().clone();
+        sealed_again.push((head.name().unwrap(), head));
+        let state = crate::replay::replay(&sealed_again);
+        assert!(state.missing_segments.is_empty(), "missing: {:?}", state.missing_segments);
+        let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
+        live.sort_unstable();
+        assert_eq!(live, ["a.md", "b.md"]);
+    }
+
+    /// A store whose current manifest reads and places its head segment in a
+    /// pack that is gone, with the bytes under it for a second look.
+    async fn store_with_an_unreadable_head() -> (TestStore, MemoryObjectStorage) {
+        let (s, backing) = store_with_backing();
+        let s = s.with_log(WRITER, K_LOG);
+        s.put(Path::new("a.md"), b"one").await.unwrap();
+        s.pack_loose().await.unwrap();
+        let (generation, manifest) = s.manifest().await.unwrap().unwrap();
+        let head = manifest.log.last().unwrap().pack_id.clone();
+        // The next generation's manifest is in a pack of its own and places
+        // the head where it was; then that pack goes.
+        s.commit_manifest((*manifest).clone(), generation, "the fixture").await.unwrap();
+        s.inner.delete_sealed(head.as_path()).await.unwrap();
+        (s, backing)
+    }
+
+    /// What a committed store says, read cold from its bytes.
+    async fn committed(backing: &MemoryObjectStorage) -> (u64, Manifest) {
+        let (generation, manifest) = store_over(backing.clone()).with_log(WRITER, K_LOG).manifest().await.unwrap().unwrap();
+        (generation, (*manifest).clone())
+    }
+
+    /// A pack pass over a head segment that cannot be read is refused, and
+    /// leaves the generation, the manifest, the packs and the loose copy as
+    /// they were: a segment does not claim a parent it did not read, and does
+    /// not go on as though it were the first.
+    #[tokio::test]
+    async fn a_pack_pass_over_a_head_it_cannot_read_is_refused_and_changes_nothing() {
+        let (s, backing) = store_with_an_unreadable_head().await;
+        s.put(Path::new("b.md"), b"two").await.unwrap();
+        let before = committed(&backing).await;
+        let packs = pack_ids(&s).await;
+
+        assert!(s.pack_loose().await.is_err(), "a write went on over a head it did not read");
+        assert_eq!(committed(&backing).await, before, "the refused write moved the store");
+        assert_eq!(pack_ids(&s).await, packs, "the refused write left packs behind");
+        let loose: Vec<String> = s.inner.list_loose().await.unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(loose, ["b.md"], "the loose copy went");
+        assert_eq!(store_over(backing).get(Path::new("b.md")).await.unwrap().as_ref(), b"two");
+    }
+
+    /// A record append over a head segment that cannot be read is refused,
+    /// and leaves the generation, the manifest and the packs as they were.
+    #[tokio::test]
+    async fn a_record_append_over_a_head_it_cannot_read_is_refused_and_changes_nothing() {
+        let (s, backing) = store_with_an_unreadable_head().await;
+        let before = committed(&backing).await;
+        let packs = pack_ids(&s).await;
+
+        assert!(
+            s.append_record_segment(&[b"row".to_vec()]).await.is_err(),
+            "a record append went on over a head it did not read"
+        );
+        assert_eq!(committed(&backing).await, before, "the refused append moved the store");
+        assert_eq!(pack_ids(&s).await, packs, "the refused append left packs behind");
+    }
+
+    /// What clears the refusal: a reconcile that adopts rebuilds the log from
+    /// what the scan can open, and the next write goes on from it; one that
+    /// adopts nothing leaves the log, and the refusal, as they were.
+    #[tokio::test]
+    async fn a_reconcile_that_adopts_clears_a_head_that_cannot_be_read() {
+        let (s, _backing) = store_with_an_unreadable_head().await;
+        assert_eq!(s.reconcile().await.unwrap().unwrap().segments_adopted, 0);
+        assert!(s.append_record_segment(&[b"row".to_vec()]).await.is_err(), "adopting nothing cleared it");
+
+        let peer = device("did:kel:zB");
+        peer.put(Path::new("p.md"), b"peer").await.unwrap();
+        peer.pack_loose().await.unwrap();
+        ship_packs(&peer, &s).await;
+        assert_eq!(s.reconcile().await.unwrap().unwrap().segments_adopted, 1);
+        assert!(s.append_record_segment(&[b"row".to_vec()]).await.unwrap().is_some(), "adopting did not clear it");
     }
 
     /// A rewrite records the version it superseded — the parent link that makes
@@ -6347,7 +6495,7 @@ mod tests {
 
     /// Every readable segment anywhere in the pack set — what a reader
     /// reconstructing the log actually has to do.
-    async fn all_segments(s: &TestStore) -> Vec<(String, Segment)> {
+    async fn all_segments(s: &TestStore) -> Vec<(SegmentName, Segment)> {
         let mut out = Vec::new();
         for m in s.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
             if m.is_dir {
@@ -6358,8 +6506,8 @@ mod tests {
                 continue;
             };
             for (_, framed) in scan_chunks(&plaintext) {
-                if let Ok(seg) = Segment::from_chunk(&K_LOG, framed) {
-                    out.push((chunk_digest(framed), seg));
+                if let Ok(named) = Segment::open_named(&K_LOG, framed) {
+                    out.push(named);
                 }
             }
         }
@@ -6393,7 +6541,7 @@ mod tests {
         // And the whole chain is still there, not just the head. A segment
         // the rewrite salvaged is in two packs until the pack it came from is
         // reclaimed (kotton #423), and is one segment.
-        let after: Vec<(String, Segment)> = {
+        let after: Vec<(SegmentName, Segment)> = {
             let mut seen = BTreeSet::new();
             all_segments(&s).await.into_iter().filter(|(d, _)| seen.insert(d.clone())).collect()
         };
@@ -6422,7 +6570,7 @@ mod tests {
 
         let state = crate::replay::replay(&[
             (seg2.parents[0].clone(), seg1),
-            ("head".to_string(), seg2),
+            (SegmentName::from_hex("head"), seg2),
         ]);
         let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         live.sort_unstable();
@@ -6479,7 +6627,7 @@ mod tests {
         // The snapshot alone reproduces the state, and the delete does not
         // come back — it is absent from the base rather than asserted against.
         let seg = head_segment(&s).await.unwrap();
-        let state = crate::replay::replay(&[("snap".to_string(), seg)]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), seg)]);
         let mut live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         live.sort_unstable();
         assert_eq!(live, ["a.md", "c.md"]);
@@ -6533,12 +6681,39 @@ mod tests {
         assert!(head.snapshot, "a snapshot must say so");
         assert!(!head.parents.is_empty(), "it did subsume segments");
 
-        let state = crate::replay::replay(&[("snap".to_string(), head)]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), head)]);
         assert!(
             state.missing_segments.is_empty(),
             "collected history reported as missing: {:?}",
             state.missing_segments
         );
+    }
+
+    /// A snapshot names what it subsumed as a later segment names its parent:
+    /// by what each says, not by the chunk the manifest placed it in.
+    #[tokio::test]
+    async fn a_snapshots_parents_are_the_names_of_what_it_subsumed() {
+        let s = logging_store();
+        s.put(Path::new("a.md"), b"one").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new("b.md"), b"two").await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        let (_, before) = s.manifest().await.unwrap().unwrap();
+        let mut names = Vec::new();
+        for r in &before.log {
+            let framed = s.read_framed_chunk(r).await.unwrap();
+            // Sealed again, a subsumed segment is still the one the snapshot names.
+            let again = Segment::from_chunk(&K_LOG, &framed).unwrap().to_chunk(&K_LOG).unwrap();
+            names.push(Segment::open_named(&K_LOG, &again).unwrap().0);
+        }
+        assert_eq!(names.len(), 2);
+
+        let out = s.snapshot(0, &[]).await.unwrap().unwrap();
+        assert_eq!(out.segments_subsumed, 2);
+        let head = head_segment(&s).await.unwrap();
+        assert!(head.snapshot);
+        assert_eq!(head.parents, names, "a snapshot's parents name what it subsumed");
     }
 
     /// `purge` erases the record, not just the bytes — a file's whole history
@@ -6601,7 +6776,7 @@ mod tests {
         ));
         assert_eq!(s.get(Path::new("other.txt")).await.unwrap().as_ref(), b"stays");
 
-        let state = crate::replay::replay(&[("snap".into(), head_segment(&s).await.unwrap())]);
+        let state = crate::replay::replay(&[(SegmentName::from_hex("snap"), head_segment(&s).await.unwrap())]);
         let live: Vec<&str> = state.live().map(|(p, _)| p).collect();
         assert_eq!(live, ["other.txt"]);
     }
@@ -6722,6 +6897,44 @@ mod tests {
             let blob = from.inner.get_sealed(Path::new(&m.key)).await.unwrap();
             to.inner.put_sealed(Path::new(&m.key), &blob).await.unwrap();
         }
+    }
+
+    /// Seal `framed` alone into an index pack named by `n`, so a small `n`
+    /// sorts it ahead of every pack the store wrote.
+    async fn plant_index_chunk(s: &TestStore, n: u32, framed: &[u8]) {
+        let (blob, _) = crate::pack::seal_pack(&derive_pack_key(&CEK), &[framed]).unwrap();
+        let holder = format!("{PACK_PREFIX}/{n:032x}");
+        s.inner.put_sealed(Path::new(&holder), &blob).await.unwrap();
+    }
+
+    /// A segment sealed again is another chunk and the same segment: the
+    /// device that holds it adopts none of its copies, and a device that holds
+    /// none adopts it once, with no write shown as its own concurrent twin.
+    #[tokio::test]
+    async fn a_reconcile_adopts_a_segment_once_however_many_times_it_was_sealed() {
+        let a = device("did:kel:zA");
+        a.put(Path::new("a.md"), b"alpha").await.unwrap();
+        a.pack_loose().await.unwrap();
+        let head = head_segment(&a).await.unwrap();
+        // Copies sealed again, in packs the scan meets before the one the
+        // manifest places the segment in.
+        for n in 1..=3 {
+            plant_index_chunk(&a, n, &head.to_chunk(&K_LOG).unwrap()).await;
+        }
+
+        let ra = a.reconcile().await.unwrap().unwrap();
+        assert_eq!(ra.segments_adopted, 0, "a copy sealed again was adopted as a new segment");
+        assert_eq!(ra.generation, Some(1), "nothing to adopt, nothing committed");
+
+        let b = device("did:kel:zB");
+        ship_packs(&a, &b).await;
+        let rb = b.reconcile().await.unwrap().unwrap();
+        assert_eq!(rb.segments_adopted, 1, "one segment, however many seals");
+        assert_eq!(rb.conflicts, 0, "a write shown as its own twin");
+        let (_, mb) = b.manifest().await.unwrap().unwrap();
+        assert_eq!(mb.log.len(), 1);
+        assert_eq!(b.get(Path::new("a.md")).await.unwrap().as_ref(), b"alpha");
+        assert_eq!(b.reconcile().await.unwrap().unwrap().segments_adopted, 0);
     }
 
     /// Two devices writing independently converge on the union — no listing
