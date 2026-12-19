@@ -5481,6 +5481,396 @@ mod tests {
         assert_eq!(s.get(Path::new("b.md")).await.unwrap().as_ref(), b"committed during the scan");
     }
 
+    /// Another writer to the shelf commits, as the generation after the
+    /// current one, the manifest this store holds: the shelf moves, and
+    /// nothing a reader is owed changes. The generation it committed.
+    async fn another_commit_lands<S: LooseObjectSource + 'static>(s: &PackedObjectStorage<S>) -> u64 {
+        let current = superblock_keys(&*s.inner).await.unwrap().first().map_or(0, |(generation, _)| *generation);
+        commit_edited_manifest(s, current + 1, |_| {}).await;
+        current + 1
+    }
+
+    /// Run `op` to its first write, land another commit on the shelf there,
+    /// and let it finish: what it answered, and the state the shelf held once
+    /// the other commit had landed.
+    async fn a_commit_lands_at_the_first_write<T: std::fmt::Debug>(
+        s: &StoppingStack,
+        stop: &Stop,
+        op: impl std::future::Future<Output = ObjectStorageResult<T>>,
+    ) -> (ObjectStorageResult<T>, Option<(u64, Manifest)>) {
+        stop.hold_after(0);
+        tokio::pin!(op);
+        tokio::select! {
+            biased;
+            done = &mut op => panic!("it finished without writing: {done:?}"),
+            () = stop.held() => {}
+        }
+        another_commit_lands(s).await;
+        let landed = s.load_state_from_disk().await.unwrap();
+        stop.release();
+        (op.await, landed)
+    }
+
+    /// That `done` is the refusal of `what`, built on a generation no longer
+    /// current.
+    fn refused_on_a_moved_base<T: std::fmt::Debug>(done: &ObjectStorageResult<T>, what: &str) {
+        let refusal = format!("{what} not committed: built on generation");
+        assert!(
+            matches!(done, Err(ObjectStorageError::BackendError(e)) if e.starts_with(&refusal)),
+            "{what} on a moved base was not refused: {done:?}"
+        );
+    }
+
+    /// That the shelf holds what it held once the other commit landed, and
+    /// no generation after it.
+    async fn the_state_is_as_the_other_commit_left_it(s: &StoppingStack, landed: &Option<(u64, Manifest)>, what: &str) {
+        let generation = landed.as_ref().map(|(generation, _)| *generation).unwrap();
+        assert_eq!(&s.load_state_from_disk().await.unwrap(), landed, "the state after a refused {what}");
+        assert!(superblocks_of(s, generation + 1).await.is_empty(), "a refused {what} wrote a superblock");
+    }
+
+    /// A compaction whose base another commit moves past before it commits is
+    /// refused, with the state as the other commit left it and every pack it
+    /// would have retired still on the shelf.
+    #[tokio::test]
+    async fn a_compaction_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let (s, stop) = stopping_store();
+        // Sparse packs, so the pass rewrites and commits
+        // (`compaction_merges_sparse_packs_into_fewer`).
+        s.put(Path::new("a_big.bin"), &noise(10 * 1024 * 1024, 1)).await.unwrap();
+        s.put(Path::new("b_small.bin"), &noise(2 * 1024 * 1024, 2)).await.unwrap();
+        s.put(Path::new("c_big.bin"), &noise(10 * 1024 * 1024, 3)).await.unwrap();
+        s.put(Path::new("d_small.bin"), &noise(2 * 1024 * 1024, 4)).await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.delete(Path::new("a_big.bin")).await.unwrap();
+        s.delete(Path::new("c_big.bin")).await.unwrap();
+        s.pack_loose().await.unwrap();
+        let packs = || async {
+            s.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap()
+                .into_iter().filter(|m| !m.is_dir).map(|m| m.key).collect::<BTreeSet<String>>()
+        };
+        let before = packs().await;
+
+        let (done, landed) = a_commit_lands_at_the_first_write(&s, &stop, s.compact()).await;
+        refused_on_a_moved_base(&done, "compaction");
+        the_state_is_as_the_other_commit_left_it(&s, &landed, "compaction").await;
+        let after = packs().await;
+        assert!(before.is_subset(&after), "a refused compaction retired a pack: {before:?} → {after:?}");
+        assert_eq!(s.get(Path::new("b_small.bin")).await.unwrap(), noise(2 * 1024 * 1024, 2));
+        assert_eq!(s.get(Path::new("d_small.bin")).await.unwrap(), noise(2 * 1024 * 1024, 4));
+    }
+
+    /// A snapshot whose base another commit moves past before it commits is
+    /// refused, with the state, its log among it, as the other commit left it.
+    #[tokio::test]
+    async fn a_snapshot_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let (s, stop) = stopping_store();
+        let s = s.with_log(WRITER, K_LOG);
+        for (key, bytes) in [("a.md", b"a"), ("b.md", b"b")] {
+            s.put(Path::new(key), bytes).await.unwrap();
+            s.pack_loose().await.unwrap();
+        }
+
+        let (done, landed) = a_commit_lands_at_the_first_write(&s, &stop, s.snapshot(0, &[])).await;
+        refused_on_a_moved_base(&done, "snapshot");
+        the_state_is_as_the_other_commit_left_it(&s, &landed, "snapshot").await;
+        assert_eq!(s.get(Path::new("a.md")).await.unwrap().as_ref(), b"a");
+        assert_eq!(s.get(Path::new("b.md")).await.unwrap().as_ref(), b"b");
+    }
+
+    /// A reconcile whose base another commit moves past before it commits is
+    /// refused, with the state as the other commit left it: the segment it
+    /// would have adopted is not adopted.
+    #[tokio::test]
+    async fn a_reconcile_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let a = device("did:kel:zA");
+        let (b, stop) = stopping_store();
+        let b = b.with_log("did:kel:zB", K_LOG);
+        a.put(Path::new("from_a.md"), b"alpha").await.unwrap();
+        a.pack_loose().await.unwrap();
+        b.put(Path::new("from_b.md"), b"bravo").await.unwrap();
+        b.pack_loose().await.unwrap();
+        for m in a.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            if !m.is_dir {
+                let blob = a.inner.get_sealed(Path::new(&m.key)).await.unwrap();
+                b.inner.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+            }
+        }
+
+        let (done, landed) = a_commit_lands_at_the_first_write(&b, &stop, b.reconcile()).await;
+        refused_on_a_moved_base(&done, "reconcile");
+        the_state_is_as_the_other_commit_left_it(&b, &landed, "reconcile").await;
+        assert_eq!(b.get(Path::new("from_b.md")).await.unwrap().as_ref(), b"bravo");
+        assert!(matches!(b.get(Path::new("from_a.md")).await, Err(ObjectStorageError::NotFound(_))));
+    }
+
+    /// A record segment whose base another commit moves past before it
+    /// commits is refused, with the state, its log among it, as the other
+    /// commit left it.
+    #[tokio::test]
+    async fn a_record_segment_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let (s, stop) = stopping_store();
+        let s = s.with_log(WRITER, K_LOG);
+        s.put(Path::new("a.md"), b"a").await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        let rows = [b"row".to_vec()];
+        let (done, landed) = a_commit_lands_at_the_first_write(&s, &stop, s.append_record_segment(&rows)).await;
+        refused_on_a_moved_base(&done, "record segment");
+        the_state_is_as_the_other_commit_left_it(&s, &landed, "record segment").await;
+    }
+
+    /// A conflict resolution built on a generation another writer to the
+    /// shelf has since moved past is refused, with the state as that writer
+    /// left it: the conflict is still retained.
+    #[tokio::test]
+    async fn a_conflict_resolution_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let a = device("did:kel:zA");
+        let b = device("did:kel:zB");
+        a.put(Path::new("doc.md"), b"base").await.unwrap();
+        a.pack_loose().await.unwrap();
+        ship_packs(&a, &b).await;
+        b.reconcile().await.unwrap();
+        a.put(Path::new("doc.md"), b"a's edit").await.unwrap();
+        a.pack_loose().await.unwrap();
+        b.put(Path::new("doc.md"), b"b's edit").await.unwrap();
+        b.pack_loose().await.unwrap();
+        ship_packs(&a, &b).await;
+        assert_eq!(b.reconcile().await.unwrap().unwrap().conflicts, 1);
+        let current = b.get(Path::new("doc.md")).await.unwrap();
+
+        // Another writer to the shelf commits; this store's cache has not
+        // seen it.
+        let generation = another_commit_lands(&b).await;
+        let landed = b.load_state_from_disk().await.unwrap();
+
+        let done = b.resolve_conflict(Path::new("doc.md"), None).await;
+        refused_on_a_moved_base(&done, "conflict resolution");
+        assert_eq!(b.load_state_from_disk().await.unwrap(), landed, "the state after a refused conflict resolution");
+        assert!(superblocks_of(&b, generation + 1).await.is_empty(), "a refused conflict resolution wrote a superblock");
+        assert!(b.retained_conflicts().await.unwrap().contains_key("doc.md"), "a refused resolution released the conflict");
+        assert_eq!(b.get(Path::new("doc.md")).await.unwrap(), current);
+    }
+
+    /// A restore built on a generation another writer to the shelf has since
+    /// moved past is refused, with the state as that writer left it: the
+    /// current version is untouched.
+    #[tokio::test]
+    async fn a_restore_on_a_moved_base_is_refused_and_leaves_the_state_unchanged() {
+        let s = logging_store();
+        write_packed(&s, NOTE, b"the good draft").await;
+        s.set_keep_versions(Path::new(NOTE), true).await.unwrap();
+        let good = s.manifest().await.unwrap().unwrap().1.files[NOTE].content_id();
+        write_packed(&s, NOTE, b"the bad edit").await;
+
+        // Another writer to the shelf commits; this store's cache has not
+        // seen it.
+        let generation = another_commit_lands(&s).await;
+        let landed = s.load_state_from_disk().await.unwrap();
+
+        let done = s.restore_version(Path::new(NOTE), &good).await;
+        refused_on_a_moved_base(&done, "restore");
+        assert_eq!(s.load_state_from_disk().await.unwrap(), landed, "the state after a refused restore");
+        assert!(superblocks_of(&s, generation + 1).await.is_empty(), "a refused restore wrote a superblock");
+        assert_eq!(s.get(Path::new(NOTE)).await.unwrap().as_ref(), b"the bad edit");
+    }
+
+    /// Run `op`, and land another commit on the shelf at each build it makes,
+    /// `moves` times at most: held at the write after its first `first`, and
+    /// then at the next write after each commit landed. How many landed.
+    async fn a_commit_lands_at_each_build<T>(
+        s: &StoppingStack,
+        stop: &Stop,
+        op: impl std::future::Future<Output = ObjectStorageResult<T>>,
+        first: usize,
+        moves: usize,
+    ) -> (ObjectStorageResult<T>, usize) {
+        tokio::pin!(op);
+        let mut moved = 0;
+        stop.hold_after(first);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut op => {
+                    stop.unhold();
+                    return (done, moved);
+                }
+                () = stop.held() => {}
+            }
+            another_commit_lands(s).await;
+            moved += 1;
+            if moved < moves {
+                stop.hold_after(0);
+            }
+            stop.release();
+        }
+    }
+
+    /// That no pass or stream holds a claim on any path.
+    fn no_claim_is_held(s: &StoppingStack, after: &str) {
+        let in_flight = s.packing.lock().unwrap();
+        assert!(
+            in_flight.names.is_empty() && in_flight.decides.is_empty() && in_flight.streaming.is_empty(),
+            "a claim is held after {after}: names {:?}, decides {:?}, streaming {:?}",
+            in_flight.names,
+            in_flight.decides,
+            in_flight.streaming,
+        );
+    }
+
+    /// A packing pass whose base another commit moves past at each of its
+    /// builds refuses at the eighth ([`BUILDS_ON_A_MOVED_BASE`]), and leaves
+    /// its loose originals, the tombstone set and the claims as they were:
+    /// the store reads as before the pass, and the next pass packs it all.
+    #[tokio::test]
+    async fn a_pack_pass_that_builds_eight_times_on_a_moved_base_refuses_and_leaves_the_store_as_it_was() {
+        let (s, stop) = stopping_store();
+        let owed = before_a_pass(&s).await;
+        let loose = || async { s.inner.list_loose().await.unwrap().into_iter().map(|e| e.path).collect::<BTreeSet<_>>() };
+        let loose_before = loose().await;
+        let tombstoned_before = s.load_tombstones().await.unwrap().deleted.clone();
+        assert!(!loose_before.is_empty() && !tombstoned_before.is_empty());
+
+        // Its first build writes its content pack and then its index pack;
+        // each later build, its index pack alone.
+        let (done, moved) = a_commit_lands_at_each_build(&s, &stop, s.pack_loose(), 1, BUILDS_ON_A_MOVED_BASE).await;
+        refused_on_a_moved_base(&done, "packing pass");
+        assert_eq!(moved, BUILDS_ON_A_MOVED_BASE, "the pass refused after {moved} builds");
+        assert_eq!(loose().await, loose_before, "a refused pass removed a loose original");
+        assert_eq!(s.load_tombstones().await.unwrap().deleted, tombstoned_before, "a refused pass changed the tombstone set");
+        no_claim_is_held(&s, "a refused pass");
+        reads_as(&s, &owed, "after a refused pass").await;
+
+        s.pack_loose().await.unwrap();
+        reads_as(&s, &owed, "after the next pass").await;
+        assert!(s.inner.list_loose().await.unwrap().is_empty());
+    }
+
+    /// A streamed write whose base another commit moves past at each of its
+    /// builds refuses at the eighth ([`BUILDS_ON_A_MOVED_BASE`]), and leaves
+    /// the previous version as what the store reads, and no claim held.
+    #[tokio::test]
+    async fn a_streamed_write_that_builds_eight_times_on_a_moved_base_refuses_and_leaves_the_previous_version() {
+        const PATH: &str = "stream/refused.md";
+        const PREVIOUS: &[u8] = b"the previous version, packed";
+        let (s, stop) = stopping_store();
+        s.put(Path::new(PATH), PREVIOUS).await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        let mut sink = s.begin_stream(Path::new(PATH)).await.unwrap().unwrap();
+        sink.push(STREAMED).await.unwrap();
+        // Its first build writes its content pack and then its index pack;
+        // each later build, its index pack alone.
+        let (done, moved) = a_commit_lands_at_each_build(&s, &stop, sink.commit(), 1, BUILDS_ON_A_MOVED_BASE).await;
+        refused_on_a_moved_base(&done, "streaming write");
+        assert_eq!(moved, BUILDS_ON_A_MOVED_BASE, "the stream refused after {moved} builds");
+        no_claim_is_held(&s, "a refused stream");
+        let owed: Vec<(&str, Option<&[u8]>)> = vec![(PATH, Some(PREVIOUS))];
+        reads_as(&s, &owed, "after a refused stream").await;
+        s.pack_loose().await.unwrap();
+        reads_as(&s, &owed, "after the next pass").await;
+    }
+
+    /// The paths a put and a delete land on while a pass runs: each packed
+    /// and then deleted, so that the pass reads its tombstone.
+    const PUT_ON_A_TOMBSTONE: (&str, &[u8]) = ("tomb/put.md", b"put over the tombstone the pass read");
+    const DELETED_ON_A_TOMBSTONE: &str = "tomb/deleted.md";
+
+    /// A store ready for a pass with tombstones a put or a delete will land
+    /// on, and what the pass alone owes a reader.
+    async fn before_writes_on_tombstones_in_a_pass(s: &StoppingStack) -> Vec<(&'static str, Option<&'static [u8]>)> {
+        let put = |k: &'static str, v: &'static [u8]| async move {
+            s.put(Path::new(k), v).await.unwrap();
+        };
+        put(PUT_ON_A_TOMBSTONE.0, b"packed, then deleted").await;
+        put(DELETED_ON_A_TOMBSTONE, b"packed, then deleted").await;
+        put("kept/packed.md", b"packed, kept").await;
+        put("gone/packed.md", b"packed, then deleted").await;
+        s.pack_loose().await.unwrap();
+        s.delete(Path::new(PUT_ON_A_TOMBSTONE.0)).await.unwrap();
+        s.delete(Path::new(DELETED_ON_A_TOMBSTONE)).await.unwrap();
+        s.delete(Path::new("gone/packed.md")).await.unwrap();
+        put("kept/loose.md", b"loose, kept").await;
+        vec![
+            ("kept/packed.md", Some(b"packed, kept")),
+            ("kept/loose.md", Some(b"loose, kept")),
+            ("gone/packed.md", None),
+        ]
+    }
+
+    /// A put on a path whose tombstone a packing pass read, that lands at any
+    /// one of the pass's writes or reads, is what the store reads after the
+    /// pass and after the next one.
+    #[tokio::test]
+    async fn a_put_on_a_tombstoned_path_during_a_pack_pass_is_what_the_store_reads_after_it() {
+        for reads in [false, true] {
+            let mut held = 0;
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                let mut owed = before_writes_on_tombstones_in_a_pass(&s).await;
+                owed.push((PUT_ON_A_TOMBSTONE.0, Some(PUT_ON_A_TOMBSTONE.1)));
+                if reads {
+                    stop.hold_read_after(n);
+                } else {
+                    stop.hold_after(n);
+                }
+                let put = async {
+                    s.put(Path::new(PUT_ON_A_TOMBSTONE.0), PUT_ON_A_TOMBSTONE.1).await.unwrap();
+                };
+                // Held while it lists or removes a loose original, the pass
+                // holds the loose lock alone, and the put waits for it.
+                if !a_pass_with_writes_at_the_hold(&stop, s.pack_loose(), put, || s.loose_lock.try_read().is_ok()).await {
+                    break;
+                }
+                held += 1;
+                let at = format!("{} {n} of the pass", if reads { "read" } else { "write" });
+                reads_as(&s, &owed, &format!("after a put held at {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
+        }
+    }
+
+    /// A delete on a path whose tombstone a packing pass read, that lands at
+    /// any one of the pass's writes or reads, is what the store reads after
+    /// the pass and after the next one: the path stays deleted.
+    #[tokio::test]
+    async fn a_delete_on_a_tombstoned_path_during_a_pack_pass_is_what_the_store_reads_after_it() {
+        for reads in [false, true] {
+            let mut held = 0;
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                let mut owed = before_writes_on_tombstones_in_a_pass(&s).await;
+                owed.push((DELETED_ON_A_TOMBSTONE, None));
+                if reads {
+                    stop.hold_read_after(n);
+                } else {
+                    stop.hold_after(n);
+                }
+                // Landing after the pass has applied the tombstone, it finds
+                // the path deleted already.
+                let delete = async {
+                    match s.delete(Path::new(DELETED_ON_A_TOMBSTONE)).await {
+                        Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
+                        Err(e) => panic!("the delete failed: {e}"),
+                    }
+                };
+                // Held inside its read or save of the set, the pass holds the
+                // tombstone lock, and the delete waits for it.
+                if !a_pass_with_writes_at_the_hold(&stop, s.pack_loose(), delete, || s.tombstone_lock.try_lock().is_ok()).await {
+                    break;
+                }
+                held += 1;
+                let at = format!("{} {n} of the pass", if reads { "read" } else { "write" });
+                reads_as(&s, &owed, &format!("after a delete held at {at}")).await;
+                s.pack_loose().await.unwrap();
+                reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
+            }
+            assert!(held > 2, "the pass was held at only {held} (reads: {reads})");
+        }
+    }
+
     // ── compaction ──────────────────────────────────────────────────────────
 
     /// Every pack currently on disk.

@@ -563,6 +563,46 @@ mod tests {
         );
     }
 
+    /// A load whose eight walks are each overtaken, the superblock each listed
+    /// retired before it read it, answers that the shelf moved under it and
+    /// to ask again, and not that the store is damaged.
+    #[tokio::test]
+    async fn a_load_whose_eight_walks_are_each_overtaken_says_the_shelf_moved_and_to_ask_again() {
+        const WALKS: usize = 8;
+        let backing = crate::stopping::StoppingStore::default();
+        let stop = backing.stop.clone();
+        let store = crate::EncryptedObjectStorage::new(backing, [0x11; 32]);
+        let mut listed = commit_superblock(&store, &K_PACK, &sb(1)).await.unwrap();
+
+        // Each walk lists the one superblock on the shelf and is held at its
+        // read; a commit lands and retires it.
+        stop.hold_read_after(0);
+        let load = load_current_superblock(&store, &K_PACK);
+        tokio::pin!(load);
+        let mut overtaken = 0;
+        let loaded = loop {
+            tokio::select! {
+                biased;
+                done = &mut load => break done,
+                () = stop.held() => {}
+            }
+            overtaken += 1;
+            let landed = commit_superblock(&store, &K_PACK, &sb(overtaken as u64 + 1)).await.unwrap();
+            store.delete_sealed(Path::new(&listed)).await.unwrap();
+            listed = landed;
+            if overtaken < WALKS {
+                stop.hold_read_after(0);
+            }
+            stop.release();
+        };
+        assert_eq!(overtaken, WALKS, "the load answered after {overtaken} walks: {loaded:?}");
+        assert!(
+            matches!(&loaded, Err(ObjectStorageError::BackendError(e))
+                if e.contains("the shelf moved under this load") && e.contains("Ask again.") && !e.contains("damaged")),
+            "a load overtaken at each of its walks did not say the shelf moved: {loaded:?}"
+        );
+    }
+
     fn sb(gen: u64) -> Superblock {
         Superblock {
             version: 1,
