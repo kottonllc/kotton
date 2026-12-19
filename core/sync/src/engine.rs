@@ -64,6 +64,13 @@
 //! drive both ways — and now keeps only what the pins keep, so a device paired
 //! later no longer pulls a drive whole on its first change.
 //!
+//! **What a pass tells first** (kottonllc/kotton#977). Before it syncs
+//! anything, each pass, in both paths below, tells each of the person's drives
+//! a device's withdrawal still owed to it ([`SyncEngine::tell_owed`]), so a
+//! drive asleep at `device revoke` is told by the next pass after it wakes,
+//! and by each after that until it takes it. The background pass does so
+//! whatever its rules say; it dials only a drive owed one.
+//!
 //! ## Two execution paths
 //!
 //! 1. **Background loop** — started by [`SyncEngine::spawn_background`].
@@ -454,6 +461,20 @@ impl SyncEngine {
         Chosen { targets: targets(first.as_slice(), &rules, background), not_followed: None }
     }
 
+    /// **Every pass tells each of `user_id`'s drives a withdrawal still owed to
+    /// it, again, before it syncs anything** (kottonllc/kotton#977;
+    /// `kotton_device::users::drive_devices::tell_owed`): a drive that missed a
+    /// device's withdrawal at `device revoke` is told by the next pass, and by
+    /// each after it until it takes it. Nothing owed dials nothing. What came of
+    /// it is logged there and decides nothing about the pass.
+    async fn tell_owed(&self, user_id: &str) {
+        // Boxed: the dial is on the heap, and the pass's future grows by a pointer.
+        let told = Box::pin(kotton_device::users::drive_devices::tell_owed(&self.runtime, &self.db, user_id)).await;
+        if !told.owed.is_empty() {
+            tracing::info!(user_id, owed = told.owed.len(), "sync_engine: a withdrawal is still owed to a drive; told again at the next pass");
+        }
+    }
+
     /// Read what every vault `user_id` keeps drives on lists of their drives
     /// there (`kotton_device::users::drive_verbs::follow`), so a drive another
     /// device moved — the first drive among them — is followed before a pass
@@ -508,9 +529,13 @@ impl SyncEngine {
 
     /// Sync `user_id`'s drives now — every drive this device has, each in the
     /// direction its rule chooses — and return a trackable `(job_id,
-    /// drive_count)`. Non-blocking: returns as soon as the worker task is
-    /// spawned. A drive already being synced is skipped (coalescing).
+    /// drive_count)`. Returns once each withdrawal still owed has been told
+    /// ([`Self::tell_owed`], each drive within its bound) and the worker task
+    /// is spawned; the sync itself is not awaited. A drive already being synced
+    /// is skipped (coalescing).
     pub async fn enqueue(self: &Arc<Self>, user_id: &str) -> (String, u32) {
+        // 0. A withdrawal still owed to a drive is told before anything else.
+        self.tell_owed(user_id).await;
         // 1. The drives, keyed for the running set.
         let chosen = self.drive_targets(user_id, false).await;
         let targets: Vec<(SyncTarget, DriveTarget)> =
@@ -966,6 +991,11 @@ impl SyncEngine {
     // -----------------------------------------------------------------------
 
     async fn run_background_pass(&self) {
+        // A withdrawal still owed to a drive of a resident person's is told
+        // first, whatever the rules say: it dials only a drive owed one.
+        for user_id in self.resources.user_ids() {
+            self.tell_owed(&user_id).await;
+        }
         // Each resident person's drives, from the drive record, that this
         // device's rules say the background pass syncs (`watch`). A rule with
         // it off says "sync only when asked", which `sync` still does.
