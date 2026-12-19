@@ -1,41 +1,69 @@
-# Kotton
+# kotton
 
-**You hold the keys.**
-
-Kotton gives you an identity and a store that belong to you, and lets your apps work from them. Your files, messages and records live in one place you hold. Apps open them there with your permission, and leave them there when they're done.
-
-## What you get
-
-- **One identity.** You create it. No company issues it, and none can take it away. It works across all your devices.
-- **One store.** Kept on your devices and on hosts you choose: your own machine or a provider's. Hosts keep it sealed and cannot read it.
-- **Apps that ask.** An app requests what it needs. You grant it, refuse it, or take it back later. Change apps and your things are already there.
-- **A way back.** A recovery phrase only you hold restores everything on a new device.
-
-## How it works
-
-Everything is encrypted on your devices before it leaves them. Devices stay in step through hosts that only ever see sealed data. Sharing hands someone a key to one specific thing, not access to an account. The protocol is open: anyone can run a host or build an app.
-
-## For app builders
-
-There is no account system, storage backend or sync to build. Your app reads and writes the person's own store, in published shapes. People arrive with their things, and leave with them.
-
-## Where it stands
-
-Pre-release. Nothing here is ready to rely on.
-
-- **Works today, from source:** an identity, a folder kept in step across devices, a host you run yourself, recovery with a phrase.
-- **Being built:** removing a lost device so it is locked out of everything.
-- **Not yet:** an installable release, apps, phones.
-
-The design has not had an outside security review.
+The reference implementation of Kotton: the services that hold a person's keys, the `kotton`
+command, and what a host runs. For what Kotton is and why, see the
+[organization page](https://github.com/kottonllc).
 
 ## What's here
 
-| | |
+| Path | What it holds |
 |---|---|
-| [`core/`](core) | Identity, storage, sync, sharing, and the services that run them |
-| [`client/`](client) | The `kotton` command and the shell |
-| [`infra/`](infra) | What a host runs: relay and storage |
-| [`tests/`](tests) | The integration suite |
+| `core/` | the services (`kuserd`, `kdeviced`, `ksyncd`, `kvaultd`, `kquicd`) and the library crates under them: crypto, identity, store, wire, pairing, IPC |
+| `client/` | the `kotton` command line (`client/cli`), the shell, the client library and the operator client |
+| `infra/` | `relay/` and `vault/` (each with its own reference page), and `release/`, the installer scripts and files the release archives carry |
+| `tests/` | the integration suite, which starts the daemons and the relay as processes |
+| `xtask/` | the repository's own checks and tasks, run as `cargo xtask <task>` |
+| `docs/` | what a person who builds or runs the tree reads: the command reference and the guide for a platform beyond Linux |
 
-[Protocol](https://github.com/kottonllc/kotton-protocol) · [Roadmap](https://github.com/kottonllc/kotton/issues/520) · [Contributing](CONTRIBUTING.md) · [Try it](docs/try-it.md)
+## The services
+
+- `kuserd`: the per-user daemon. One instance runs per unlocked user, spawned by `kdeviced`.
+  Its peer listener holds the key and answers the handshake.
+- `kdeviced`: the device daemon. It manages the per-user `kuserd` instances and holds the
+  device-layer IPC socket.
+- `ksyncd`: the sync sidecar. It tells `kuserd` to sync this device's drives when a drive
+  changes, and asks `kuserd` for only four verbs: `SyncDrives`, `SyncRuleList`, `VfsWatch`,
+  `VfsReport`.
+- `kvaultd`: the node a person rents to keep their data. It keeps sealed packs it cannot open,
+  and has no apps, no display and no plaintext verb.
+- `kquicd`: the QUIC gateway. It carries bytes to the peer listener's door and answers
+  nothing. It holds no key of the person's, only QUIC's own, and may ask the daemon for two verbs.
+
+## State of the code
+
+Pre-alpha. No release has been made and the repository has no tag. Put nothing in it you
+cannot afford to lose.
+
+The gate runs on every pull request. On Linux, `lint.yml` runs `just lint`. A second workflow builds the workspace
+on a platform beyond Linux with warnings refused, compiles every test target, and runs the
+library crates' tests and the daemons' own unit tests; the guide under [`docs/`](docs/README.md)
+says what that covers and what it does not yet.
+
+From source today, the command reference in `docs/cli/reference.md` has the verbs for an
+identity (`kotton id create`), a folder kept (`kotton keep`), a host (`kotton mint`,
+`kotton enrol`), a second device (`kotton device add`), sync (`kotton sync`) and recovery
+(`kotton id add-recovery`, `kotton id recover`).
+
+## Build and check
+
+```sh
+cargo check --workspace --all-targets --locked
+cargo check --manifest-path infra/relay/Cargo.toml --all-targets --locked
+just lint
+cargo xtask signoff-check
+```
+
+`cargo` is all the first two need; `rustup` fetches the toolchain `rust-toolchain.toml` names.
+On Linux, install `libssl-dev` and `pkg-config` first. `cargo xtask schemas-check` needs a
+checkout of [kotton-protocol](https://github.com/kottonllc/kotton-protocol) beside this one.
+
+## Try it
+
+See [`docs/try-it.md`](docs/try-it.md).
+
+## Protocol, contributing, security
+
+- The contract this code implements: [kotton-protocol](https://github.com/kottonllc/kotton-protocol).
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): how a change is made.
+- [`GOVERNANCE.md`](GOVERNANCE.md): how decisions are made.
+- [`SECURITY.md`](SECURITY.md): report a vulnerability there, never in a public issue.
