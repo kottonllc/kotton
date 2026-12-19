@@ -95,6 +95,104 @@ async fn a_device_its_admitter_introduces_reaches_the_persons_drive_until_revoke
     assert!(!admitted(&capacity_as(&b, &drive).await), "the drive refuses the revoked device");
 }
 
+/// Point `device`'s row for `drive` at `addresses` (JSON, as the row keeps
+/// them), and return what it held: `"[]"` is a drive asleep to this device,
+/// which reaches it at no address and through no relay.
+async fn reach_the_drive_at(device: &RunningDevice, drive: &VaultIdentity, addresses: &str) -> String {
+    let db = device.daemon.machine_db();
+    let key = hex::decode(&drive.pubkey_hex).unwrap();
+    let held: String = sqlx::query_scalar("SELECT addresses FROM paired_nodes WHERE user_id = ? AND public_key = ?")
+        .bind(USER)
+        .bind(&key)
+        .fetch_one(db.as_ref())
+        .await
+        .expect("the device has a row for its drive");
+    sqlx::query("UPDATE paired_nodes SET addresses = ? WHERE user_id = ? AND public_key = ?")
+        .bind(addresses)
+        .bind(USER)
+        .bind(&key)
+        .execute(db.as_ref())
+        .await
+        .expect("the row's addresses are written");
+    held
+}
+
+/// The withdrawals `device` still owes its person's drives.
+async fn owed_by(device: &RunningDevice) -> Vec<kotton_device::users::drive_devices::Owed> {
+    kotton_device::users::drive_devices::owed(device.daemon.machine_db().as_ref(), USER).await.expect("the queue reads")
+}
+
+/// A enrols the drive and admits B, which the drive then pairs: A, B, and B's row's id on A.
+async fn a_drive_that_pairs_two_devices(vault: &RunningVault) -> (RunningDevice, kotton::KottonClient, RunningDevice, VaultIdentity, String) {
+    let (a, client_a, drive) = a_person_with_a_drive(vault).await;
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (client_a, _client_b, node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    assert_eq!(devices_at(vault, USER).await, 2, "the drive pairs both of alice's devices");
+    assert!(admitted(&capacity_as(&b, &drive).await), "B reaches the drive under its own key");
+    (a, client_a, b, drive, node_b.id)
+}
+
+/// Ask for a pass and wait for it to end, its telling of owed withdrawals
+/// included. How it ended is not asked: a pass that finds the drive asleep
+/// ends Failed, having followed nothing, and still told what it owed first.
+async fn a_pass_has_ended(client: &mut kotton::KottonClient) {
+    let (job, _) = client.sync_drives(USER).await.expect("the pass is asked for");
+    if let Err(e) = client.sync_await(USER, job, 120).await {
+        assert!(!e.to_string().contains("timed out"), "the pass did not end: {e}");
+    }
+}
+
+/// **A drive that missed a device's withdrawal is told again by the next pass**
+/// (kottonllc/kotton#977). The drive is asleep to A when A revokes B: the
+/// revoke says so, the drive still pairs B, and the withdrawal is owed to it.
+/// The drive wakes, and the next sync pass A runs tells it again before it
+/// syncs anything: the drive takes it, pairs one device again and refuses B,
+/// and nothing is owed any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_that_missed_the_withdrawal_is_told_again_by_the_next_pass() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, b, drive, node_b) = a_drive_that_pairs_two_devices(&vault).await;
+
+    let awake = reach_the_drive_at(&a, &drive, "[]").await;
+    let said = client_a.node_revoke(USER, &node_b).await.expect_err("a revoke the drive did not take was success");
+    assert!(said.to_string().contains("told again at every sync pass"), "{said}");
+    assert_eq!(devices_at(&vault, USER).await, 2, "the drive asleep at the revoke still pairs B");
+    let owed = owed_by(&a).await;
+    assert_eq!(owed.len(), 1, "one withdrawal owed, to the one drive: {owed:?}");
+    assert_eq!(hex::encode(owed[0].vault_key), drive.pubkey_hex, "{owed:?}");
+
+    reach_the_drive_at(&a, &drive, &awake).await;
+    a_pass_has_ended(&mut client_a).await;
+    assert_eq!(devices_at(&vault, USER).await, 1, "the next pass did not tell the drive the withdrawal");
+    assert!(!admitted(&capacity_as(&b, &drive).await), "the drive still admits the revoked device");
+    assert_eq!(owed_by(&a).await, Vec::new(), "a withdrawal the drive took is still owed");
+}
+
+/// **A drive awake at the revoke takes the withdrawal and is owed nothing**
+/// (kottonllc/kotton#977). A revokes B while the drive is awake, and the drive
+/// takes it there: nothing is owed, and a pass that finds the drive asleep
+/// afterwards still owes it nothing. That no pass asks a drive that took it is
+/// `kotton_device`'s `a_withdrawal_the_drive_took_is_not_told_again`, which
+/// counts what each drive is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_awake_at_the_revoke_takes_the_withdrawal_and_is_owed_nothing() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, b, drive, node_b) = a_drive_that_pairs_two_devices(&vault).await;
+
+    client_a.node_revoke(USER, &node_b).await.expect("A revokes B, and the drive takes it");
+    assert_eq!(devices_at(&vault, USER).await, 1, "the drive pairs one device again");
+    assert!(!admitted(&capacity_as(&b, &drive).await), "the drive refuses the revoked device");
+    assert_eq!(owed_by(&a).await, Vec::new(), "a withdrawal the drive took is owed to it");
+
+    reach_the_drive_at(&a, &drive, "[]").await;
+    a_pass_has_ended(&mut client_a).await;
+    assert_eq!(owed_by(&a).await, Vec::new(), "a pass owes the drive a withdrawal it took");
+}
+
 /// **A key nobody introduced is still refused**, and an introduction signed by
 /// anything but the identity introduces nobody. C is a device that never
 /// joined alice; A — a device the drive admits — sends the drive an admit for

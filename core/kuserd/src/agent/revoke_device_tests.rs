@@ -91,7 +91,7 @@ async fn the_shells_revoke_is_an_error_for_a_device_not_paired_and_for_a_revoke_
     paired(&ctx.db, "vault", 9, Posture::BlindStorage).await;
     let partial = host.revoke_device("laptop").await.expect_err("a revoke no drive took was success");
     assert!(partial.contains("still admits it: vault ("), "{partial}");
-    assert!(partial.contains("will not reach it"), "{partial}");
+    assert!(partial.contains("told again at every sync pass"), "{partial}");
 }
 
 /// **A revoke a drive did not take, of a row whose key a second row of the
@@ -99,7 +99,8 @@ async fn the_shells_revoke_is_an_error_for_a_device_not_paired_and_for_a_revoke_
 /// the drives again** (kottonllc/kotton#597, 34A), and does not say the device
 /// is gone. Revoking the second row by the name the answer gave withdraws the
 /// key at the drive again: the vault, unreachable, is missed again, and with
-/// no row left the answer is the one that says a second run will not reach it.
+/// no row left the answer is the one that says the drive is told again at
+/// every sync pass (kottonllc/kotton#977).
 #[tokio::test]
 async fn a_revoke_a_drive_did_not_take_names_a_second_row_under_the_key_as_still_listed() {
     use kotton_schemas::membership::Posture;
@@ -138,7 +139,7 @@ async fn a_revoke_a_drive_did_not_take_names_a_second_row_under_the_key_as_still
 
     let again = host.revoke_device("old-laptop").await.expect_err("the second revoke no drive took was success");
     assert!(again.contains("still admits it: vault ("), "the drive was not told again: {again}");
-    assert!(again.contains("will not reach it"), "{again}");
+    assert!(again.contains("It is told again at every sync pass"), "{again}");
     assert!(kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap().iter().all(|n| n.public_key != key));
 }
 
