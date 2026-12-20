@@ -23,6 +23,7 @@ pub mod ed25519;
 pub mod frost;
 pub mod kdf;
 pub mod kel_verify;
+pub mod kept_pair;
 pub mod mnemonic;
 pub mod os_random;
 pub mod pair_handle;
