@@ -2066,6 +2066,23 @@ async fn no_reservation_held(env: &mut crate::common::TestEnv, user: &str, withi
     }
 }
 
+/// Wait until the box's vault's relay readout — its reservations live and
+/// wanted, as its reachability counts them — meets `holds`, within the
+/// [`WHOLE`] a step is given.
+async fn the_vaults_doors(bx: &ABox, holds: impl Fn(u32, u32) -> bool) -> bool {
+    let reachability = Arc::clone(bx.vault.vault.runtime().reachability());
+    let wait = async {
+        loop {
+            let readout = reachability.relay_readout();
+            if holds(readout.reservations_live, readout.reservations_wanted) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(WHOLE, wait).await.is_ok()
+}
+
 /// Whether `env`'s daemon holds no reservation at any reading for `secs` — long
 /// enough for its reconnect to have been tried at the door and refused — for as
 /// long as it holds no key for the relay `relay`.
@@ -3491,6 +3508,13 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
         rule_said(&mut desk.client, "lee", OperatorVerb::SetRule { rule: AdmissionRule::OnlyMyDevices }).await,
         AdmissionRule::OnlyMyDevices
     );
+    // The set ended every stand the vault made under *anyone*, which carried no
+    // key: a reservation made under a wider rule is not carried past the set that
+    // narrowed it. The vault stands again, with *mine*, at its next attempt.
+    assert!(
+        the_vaults_doors(&bx, |live, wanted| live < wanted).await,
+        "the vault still held every door it stood keyless once the relay narrowed"
+    );
     // The vault takes the new device's key a moment after the admit ends, as
     // `the_boxs_operator_invites_themselves_in_one_act_and_pushes` waits for.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -3516,6 +3540,14 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
     assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, Some(opens.clone())).await), "the key that opens stands");
     assert!(!crate::relay_channel::an_open_is_admitted(&bx.relay_addr, Some(&opens)).await, "only my devices reads the key that opens");
     assert!(a_stand_at(&bx.relay_url, Some(mine)).await.is_ok(), "only my devices reads mine");
+
+    // Both dials below are the relay's, and each is answered only once the vault
+    // holds its door there again: they wait for the vault's readout to say every
+    // reservation it wants is held, which it says once the relay accepted it.
+    assert!(
+        the_vaults_doors(&bx, |live, wanted| wanted > 0 && live >= wanted).await,
+        "the vault did not stand again at its relay under only my devices"
+    );
 
     // Nothing answers at this address, so the dial is the relay's.
     let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();

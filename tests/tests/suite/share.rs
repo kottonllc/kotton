@@ -298,6 +298,39 @@ async fn on_the_shelf(env: &TestEnv, user: &str) -> Vec<String> {
     store.list_daemon_objects("/network/streams/").await.unwrap_or_default()
 }
 
+/// The messages `user` keeps — `channel`'s history, or the inbox where none is
+/// named — once they hold a share, within 45 seconds. A share is filed in two
+/// steps, the file first and then its message (`delivery::file_message`), so a
+/// file read back says only that the first has been taken.
+async fn kept_with_a_share(env: &mut TestEnv, user: &str, channel: Option<&str>) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let kept = match channel {
+            Some(channel) => env.client.message_channel_history(user, channel, None, 50).await.expect("history"),
+            None => env.client.message_poll_inbox(user).await.expect("the inbox"),
+        };
+        if kept.iter().any(|m| m["type"] == "share") {
+            return kept;
+        }
+        assert!(std::time::Instant::now() < deadline, "{user}: the share's message was never kept: {kept:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Whether `user`'s shelf holds nothing of a stream within 45 seconds: a
+/// streamed share's stream is let go after its message is kept
+/// (`delivery::file_message`, `stream::done`), the last step of its filing.
+async fn the_shelf_empties(env: &TestEnv, user: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while !on_the_shelf(env, user).await.is_empty() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    true
+}
+
 /// **Clause (4), whole.** Alice shares a twenty MiB film with Bob through
 /// `messages.share`. It is twice the frame cap, so it goes as its manifest and
 /// its bytes follow as sealed ranges over Bob's contact door; his node files
@@ -531,9 +564,9 @@ async fn a_share_her_vault_carries_while_her_device_is_off_is_filed_whole() {
     assert_eq!(copy.len(), film.len());
     assert!(copy == film, "the copy is not the film");
     assert_eq!(shared_with(&mut b, "bob").await, vec!["Shared with you/alice/harbour.mov".to_owned()]);
-    let inbox = b.client.message_poll_inbox("bob").await.expect("bob's inbox");
+    let inbox = kept_with_a_share(&mut b, "bob", None).await;
     assert_eq!(inbox.len(), 1, "one message, the share, and no range filed as one: {inbox:?}");
-    assert!(on_the_shelf(&b, "bob").await.is_empty(), "the stream was left on his shelf");
+    assert!(the_shelf_empties(&b, "bob").await, "the stream was left on his shelf");
 
     // Every piece signed for: the vault carries nothing more.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -699,7 +732,7 @@ async fn a_file_shared_with_a_group_lands_under_shared_with_you_on_each_current_
 
         // Kept in the channel: a share, opening to its name, naming nothing
         // of where Sam keeps it.
-        let history = env.client.message_channel_history(user, CHANNEL, None, 50).await.expect("history");
+        let history = kept_with_a_share(env, user, Some(CHANNEL)).await;
         let shares: Vec<&serde_json::Value> = history.iter().filter(|m| m["type"] == "share").collect();
         assert_eq!(shares.len(), 1, "{user}: {history:?}");
         assert_eq!(shares[0]["from_did"], sam_did.as_str());
@@ -759,12 +792,12 @@ async fn a_file_above_the_inline_cap_shared_with_a_group_streams_under_the_chann
         assert!(copy == film, "{user}'s copy is not the film");
         assert_eq!(shared_with(env, user).await, vec!["Shared with you/sam/ferry.mov".to_owned()], "{user}");
 
-        let history = env.client.message_channel_history(user, CHANNEL, None, 50).await.expect("history");
+        let history = kept_with_a_share(env, user, Some(CHANNEL)).await;
         let shares: Vec<&serde_json::Value> = history.iter().filter(|m| m["type"] == "share").collect();
         assert_eq!(shares.len(), 1, "{user}: one share, and no range filed as a message: {history:?}");
         assert_eq!(history.len(), 1, "{user}: {history:?}");
         assert_eq!((shares[0]["from_did"].as_str(), shares[0]["epoch"].as_u64()), (Some(sam_did.as_str()), Some(4)));
-        assert!(on_the_shelf(env, user).await.is_empty(), "{user}: the stream was left on the shelf");
+        assert!(the_shelf_empties(env, user).await, "{user}: the stream was left on the shelf");
     }
 
     pat_holds_nothing(&mut p, CHANNEL).await;
@@ -820,8 +853,8 @@ async fn a_file_above_the_inline_cap_shared_with_a_group_waits_at_a_sleeping_mem
     for (env, user) in [(&mut a, AVERY), (&mut j, JORDAN)] {
         let copy = filed(env, user, "Shared with you/sam/ferry.mov", user).await;
         assert!(copy == film, "{user}'s copy is not the film");
-        let history = env.client.message_channel_history(user, CHANNEL, None, 50).await.expect("history");
+        let history = kept_with_a_share(env, user, Some(CHANNEL)).await;
         assert_eq!(history.iter().filter(|m| m["type"] == "share").count(), 1, "{user}: {history:?}");
-        assert!(on_the_shelf(env, user).await.is_empty(), "{user}: the stream was left on the shelf");
+        assert!(the_shelf_empties(env, user).await, "{user}: the stream was left on the shelf");
     }
 }
