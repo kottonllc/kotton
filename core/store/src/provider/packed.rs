@@ -3503,6 +3503,101 @@ impl<S: SealedObjectAccess + ?Sized> PackWriter<S> {
     }
 }
 
+/// `canon`'s versions among `readable`, read from the log's write entries,
+/// newest first. See [`PackedObjectStorage::versions`].
+///
+/// One content written twice — a restore, or a write that happened to
+/// reproduce an old version — is one version, reached by the latest moment it
+/// was written.
+///
+/// **Newest is the log's order, not only the clock's.** `at` is whole
+/// seconds, so two writes inside one second carry the same `at`. Among those,
+/// a version that descends from another — the other is reached by following
+/// `parent` back from it, which is the order the log records for one path —
+/// is the newer. Only versions that neither descends from the other (two
+/// devices writing concurrently, or a restore that makes each the other's
+/// ancestor) fall back to the content id, so the order is the same on every
+/// device.
+fn versions_in_log(
+    canon: &str,
+    readable: &BTreeMap<String, FileEntry>,
+    segments: Vec<Segment>,
+) -> Vec<FileVersion> {
+    let mut by_content: BTreeMap<String, FileVersion> = BTreeMap::new();
+    // Every write of this path, each version's content to the contents it was
+    // written over: what is held here is the log's order for the path.
+    let mut parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for segment in segments {
+        for entry in segment.entries {
+            let HistoryEntry::ObjectWrite {
+                path,
+                digest,
+                size,
+                at,
+                written_from,
+                parent,
+            } = entry
+            else {
+                continue;
+            };
+            if path != canon {
+                continue;
+            }
+            if let Some(parent) = parent {
+                parents.entry(digest.clone()).or_default().insert(parent);
+            }
+            if !readable.contains_key(&digest) {
+                continue;
+            }
+            let v = by_content.entry(digest.clone()).or_insert(FileVersion {
+                content_id: digest,
+                size,
+                at,
+                written_from: written_from.clone(),
+            });
+            if at > v.at {
+                v.at = at;
+                v.written_from = written_from;
+            }
+        }
+    }
+    let mut out: Vec<FileVersion> = by_content.into_values().collect();
+
+    // How many of the versions sharing its second each version descends from.
+    // A count rather than a pairwise comparison, so the sort is by a key and
+    // its order is total whatever the graph holds.
+    let mut descends: HashMap<String, usize> = HashMap::new();
+    for v in &out {
+        let tied: BTreeSet<&str> = out
+            .iter()
+            .filter(|o| o.at == v.at && o.content_id != v.content_id)
+            .map(|o| o.content_id.as_str())
+            .collect();
+        if tied.is_empty() {
+            continue;
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut next: Vec<&str> = vec![v.content_id.as_str()];
+        while let Some(at) = next.pop() {
+            for p in parents.get(at).into_iter().flatten() {
+                if seen.insert(p.as_str()) {
+                    next.push(p.as_str());
+                }
+            }
+        }
+        let count = tied.iter().filter(|t| seen.contains(*t)).count();
+        descends.insert(v.content_id.clone(), count);
+    }
+    out.sort_by(|a, b| {
+        let rank = |v: &FileVersion| descends.get(&v.content_id).copied().unwrap_or(0);
+        b.at
+            .cmp(&a.at)
+            .then_with(|| rank(b).cmp(&rank(a)))
+            .then_with(|| a.content_id.cmp(&b.content_id))
+    });
+    out
+}
+
 /// Current Unix time in seconds, for tombstones and manifest entries whose
 /// backing store tracks no timestamp.
 fn now_secs() -> Option<u64> {
@@ -3840,38 +3935,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 )?);
             }
         }
-        let mut by_content: BTreeMap<String, FileVersion> = BTreeMap::new();
-        for segment in segments {
-            for entry in segment.entries {
-                let HistoryEntry::ObjectWrite {
-                    path,
-                    digest,
-                    size,
-                    at,
-                    written_from,
-                    ..
-                } = entry
-                else {
-                    continue;
-                };
-                if path != canon || !readable.contains_key(&digest) {
-                    continue;
-                }
-                let v = by_content.entry(digest.clone()).or_insert(FileVersion {
-                    content_id: digest,
-                    size,
-                    at,
-                    written_from: written_from.clone(),
-                });
-                if at > v.at {
-                    v.at = at;
-                    v.written_from = written_from;
-                }
-            }
-        }
-        let mut out: Vec<FileVersion> = by_content.into_values().collect();
-        out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.content_id.cmp(&b.content_id)));
-        Ok(out)
+        Ok(versions_in_log(&canon, &readable, segments))
     }
 
     /// The generation at which `key`'s current version entered the log. See
@@ -7853,6 +7917,72 @@ mod tests {
         }
         assert_eq!(back, vec![b"version two".to_vec(), b"version one".to_vec()]);
         assert_eq!(s.get(Path::new(NOTE)).await.unwrap().as_ref(), b"version three!");
+    }
+
+    /// Versions written inside one second carry the same `at`, and list in the
+    /// order the log wrote them, newest first — not in the order of their
+    /// content ids. The log is built by hand, so the second is the same however
+    /// fast the writes are.
+    #[test]
+    fn versions_written_in_one_second_list_newest_write_first() {
+        let write = |digest: &str, parent: Option<&str>, at: u64| HistoryEntry::ObjectWrite {
+            path: NOTE.into(),
+            digest: digest.into(),
+            size: 1,
+            parent: parent.map(Into::into),
+            at,
+            written_from: parent.map(Into::into),
+        };
+        let kept = |digest: &str| {
+            (
+                digest.to_string(),
+                FileEntry {
+                    size: 1,
+                    modified: Some(7),
+                    chunks: Vec::new(),
+                    keep_versions: true,
+                },
+            )
+        };
+        // Content ids chosen so their order is the reverse of the newest-first
+        // order: "a" first, then "b" over it, then "c" over that, all in
+        // second 7.
+        let segment = |seq: u64, entries| {
+            let mut s = Segment::new(WRITER, seq);
+            s.entries = entries;
+            s
+        };
+        let readable: BTreeMap<String, FileEntry> = [kept("a"), kept("b"), kept("c")].into();
+        let log = vec![
+            segment(1, vec![write("a", None, 7)]),
+            segment(2, vec![write("b", Some("a"), 7)]),
+            segment(3, vec![write("c", Some("b"), 7)]),
+            // The current version, over "c": not listed, still in the chain.
+            segment(4, vec![write("d", Some("c"), 7)]),
+        ];
+        let listed = |log: Vec<Segment>| {
+            versions_in_log(NOTE, &readable, log)
+                .into_iter()
+                .map(|v| (v.content_id, v.at))
+                .collect::<Vec<_>>()
+        };
+        let newest_first = vec![("c".to_string(), 7), ("b".to_string(), 7), ("a".to_string(), 7)];
+        assert_eq!(listed(log.clone()), newest_first);
+        // The order the segments are read in does not decide it.
+        assert_eq!(listed(log.into_iter().rev().collect()), newest_first);
+
+        // Two writes over the same version, neither seeing the other, are
+        // ordered the same on every device: by content id. Both are newer than
+        // the version they were written over.
+        let concurrent = vec![
+            segment(1, vec![write("a", None, 7)]),
+            segment(2, vec![write("c", Some("a"), 7)]),
+            segment(3, vec![write("b", Some("a"), 7)]),
+        ];
+        assert_eq!(
+            listed(concurrent),
+            vec![("b".to_string(), 7), ("c".to_string(), 7), ("a".to_string(), 7)]
+        );
     }
 
     /// Off again releases what was kept, in the commit that turns it off, and
