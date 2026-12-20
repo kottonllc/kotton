@@ -73,7 +73,8 @@ pub enum Refused {
 }
 
 /// A kept key of kind 1: an Ed25519 key that passed the Ed25519 rule and an SLH-DSA-SHA2-256s
-/// public key. Public: a recovery rotation carries it beside its signature.
+/// public key. A recovery rotation carries it beside its signature, and nothing before that
+/// rotation holds it, so `Debug` prints none of its bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeptKey {
     ed25519: Ed25519Key,
@@ -115,11 +116,7 @@ impl KeptKey {
 
 impl fmt::Debug for KeptKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeptKey(")?;
-        for b in self.to_bytes() {
-            write!(f, "{b:02x}")?;
-        }
-        f.write_str(")")
+        f.write_str("KeptKey(..)")
     }
 }
 
@@ -131,6 +128,9 @@ pub struct KeptSignature(Box<[u8; KEPT_SIGNATURE_LEN]>);
 impl KeptSignature {
     /// `bytes` as a kept key's signature: exactly 29,856 of them.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Refused> {
+        if bytes.len() != KEPT_SIGNATURE_LEN {
+            return Err(Refused::SignatureLength);
+        }
         let bytes: Box<[u8; KEPT_SIGNATURE_LEN]> =
             bytes.to_vec().into_boxed_slice().try_into().map_err(|_| Refused::SignatureLength)?;
         Ok(Self(bytes))
@@ -188,7 +188,9 @@ impl KeptSigningKey {
     }
 
     /// Both halves' signatures over `message`, the SLH-DSA one hedged: in the pure form, with an
-    /// empty context, and with fresh randomness from the operating system.
+    /// empty context, and with fresh randomness from the operating system. The signature is
+    /// checked under [`Self::kept_key`] before it is returned, and one that does not check is
+    /// refused rather than returned.
     pub fn sign(&self, message: &[u8]) -> Result<KeptSignature, Refused> {
         let slh_dsa = self
             .slh_dsa
@@ -201,7 +203,9 @@ impl KeptSigningKey {
             .expect("a buffer of the signature's length");
         out[..ED25519_SIGNATURE_LEN].copy_from_slice(&ed25519.to_bytes());
         out[ED25519_SIGNATURE_LEN..].copy_from_slice(&slh_dsa);
-        Ok(KeptSignature(out))
+        let sig = KeptSignature(out);
+        self.kept_key().verify(message, &sig)?;
+        Ok(sig)
     }
 }
 
@@ -349,6 +353,7 @@ mod tests {
         let kept = key.kept_key();
         assert_eq!(KeptKey::from_bytes(&kept.to_bytes()), Ok(kept.clone()));
         assert_eq!(format!("{key:?}"), "KeptSigningKey(..)");
+        assert_eq!(format!("{kept:?}"), "KeptKey(..)");
         let sig = key.sign(MESSAGE).unwrap();
         assert_eq!(format!("{sig:?}"), "KeptSignature(29856 bytes)");
         // Hedged: two signatures over one message differ in their SLH-DSA half, and both check.
@@ -424,6 +429,27 @@ mod tests {
         assert_eq!((passed, refused, length), (2, 1, 0));
     }
 
+    /// A signature the standard makes under a context that is not empty is not one this key
+    /// checks: the kept key's form is the empty context alone. sigGen tcId 195 is the vector's,
+    /// with a 35-byte context.
+    #[test]
+    fn a_vector_signed_under_a_context_is_refused() {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
+        let t = groups(SIGGEN)
+            .iter()
+            .flat_map(|g| g["tests"].as_array().unwrap().clone())
+            .find(|t| t["tcId"] == 195)
+            .expect("sigGen tcId 195");
+        assert!(!hex(&t["context"]).is_empty());
+        let msg = hex(&t["message"]);
+        let mut key = ed.verifying_key().to_bytes().to_vec();
+        key.extend_from_slice(&hex(&t["pk"]));
+        let mut sig = ed.sign(&msg).to_bytes().to_vec();
+        sig.extend_from_slice(&hex(&t["signature"]));
+        let kept = KeptKey::from_bytes(&key).unwrap();
+        assert_eq!(kept.verify(&msg, &KeptSignature::from_bytes(&sig).unwrap()), Err(Refused::Signature));
+    }
+
     // ── a second implementation ──────────────────────────────────────────────
 
     type Rc = slh_dsa::Sha2_256s;
@@ -471,6 +497,25 @@ mod tests {
             pair.extend_from_slice(&their_sig.to_bytes());
             assert_eq!(ours.kept_key().verify(MESSAGE, &KeptSignature::from_bytes(&pair).unwrap()), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_signature_the_other_implementation_makes_under_a_context_is_refused() {
+        let (a, b, c) = rc_seeds(0x31);
+        let mut seeds = [0u8; SLH_DSA_SEEDS_LEN];
+        seeds[..32].copy_from_slice(&a);
+        seeds[32..64].copy_from_slice(&b);
+        seeds[64..].copy_from_slice(&c);
+        let ours = KeptSigningKey::from_seeds(&[0x31; 32], &seeds);
+        let theirs = slh_dsa::SigningKey::<Rc>::slh_keygen_internal(&a, &b, &c);
+        let mut pair = ours.ed25519.sign(MESSAGE).to_bytes().to_vec();
+        pair.extend_from_slice(&theirs.try_sign_with_context(MESSAGE, b"a context", None).unwrap().to_bytes());
+        let sig = KeptSignature::from_bytes(&pair).unwrap();
+        assert_eq!(ours.kept_key().verify(MESSAGE, &sig), Err(Refused::Signature));
+        // The same signing with the empty context checks, so the refusal is the context's.
+        let mut pair = ours.ed25519.sign(MESSAGE).to_bytes().to_vec();
+        pair.extend_from_slice(&theirs.try_sign_with_context(MESSAGE, &[], None).unwrap().to_bytes());
+        assert_eq!(ours.kept_key().verify(MESSAGE, &KeptSignature::from_bytes(&pair).unwrap()), Ok(()));
     }
 
     #[test]
