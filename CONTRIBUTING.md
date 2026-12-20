@@ -12,8 +12,9 @@ cargo check --manifest-path infra/relay/Cargo.toml --all-targets --locked
 ```
 
 `cargo` is all it needs: `rustup` fetches the toolchain `rust-toolchain.toml` names on first
-use. On Linux the workspace links the system OpenSSL, so install `libssl-dev` and `pkg-config`
-first.
+use. On Linux, install what `cargo xtask doctor --tier lint` names first (on Debian or Ubuntu:
+`pkg-config`, `build-essential`, `libssl-dev`, `libfontconfig-dev`, `ripgrep`), and `just` with
+`cargo install just --locked`.
 
 ## Before you push
 
