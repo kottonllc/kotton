@@ -1956,11 +1956,12 @@ mod tests {
     /// both lines `mint host` prints, for the placeholders it writes. So the
     /// line a host runs and the line a desktop ran cannot name two
     /// repositories, and a README moved to another distribution fails here
-    /// until `mint host` moves with it.
+    /// until `mint host` moves with it. The README here is the walkthrough,
+    /// `docs/try-it.md`, which the front page links.
     #[test]
     fn mint_host_clones_and_installs_what_the_readme_does() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let readme = std::fs::read_to_string(root.join("README.md")).expect("the repository's README.md");
+        let readme = std::fs::read_to_string(root.join("docs/try-it.md")).expect("the repository's docs/try-it.md");
         let mut fenced = false;
         let fenced_lines: Vec<&str> = readme
             .lines()

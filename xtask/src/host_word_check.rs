@@ -9,8 +9,8 @@
 //! this keeps the word from coming back.
 //!
 //! **What it reads, every line:** every `*.md` at the root — `README.md`, `CONTRIBUTING.md`,
-//! `CLAUDE.md` and their kin; every file under `infra/release/`; every `infra/*/README.md`; and
-//! the generated CLI reference, `docs/cli/reference.md`, which carries the CLI's help, its doc
+//! `CLAUDE.md` and their kin; the walkthrough the front page links, `docs/try-it.md`; every
+//! file under `infra/release/`; every `infra/*/README.md`; and the generated CLI reference, `docs/cli/reference.md`, which carries the CLI's help, its doc
 //! comments included, as a person sees it.
 //!
 //! **What it reads, string literals only:** every `.rs` file under `client/shell/src/` and
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 const TREES: &[&str] = &["infra/release"];
 
 /// Files read whole, by path; every `*.md` at the root is read beside them.
-const FILES: &[&str] = &["docs/cli/reference.md"];
+const FILES: &[&str] = &["docs/cli/reference.md", "docs/try-it.md"];
 
 /// Trees whose `.rs` files are read for string literals only: every crate under `core/`, by
 /// its `src/` and its `tests/`, beside the shell, the CLI, `xtask` and the relay. `docs-present-check` reads the comments of the same trees.
@@ -459,6 +459,7 @@ mod tests {
         ("infra/release/README.txt", "A host runs the vault.\n"),
         ("infra/relay/README.md", "| File | On the host |\n"),
         ("docs/cli/reference.md", "# Command-Line Help for `kotton`\n"),
+        ("docs/try-it.md", "# Try Kotton\n\nPaste both lines at the host.\n"),
         ("client/shell/src/commands/mint.rs", "fn mint() -> &'static str { \"On the host, as root:\" }\n"),
         ("client/cli/src/kotton.rs", "fn main() { println!(\"{}\", \"the vault's line\"); }\n"),
         ("xtask/src/release_server.rs", "fn f() { println!(\"a fix reaches a host only as a release\"); }\n"),
@@ -515,6 +516,7 @@ mod tests {
             ("infra/release/allowed_signers", "# the box's key", "box"),
             ("infra/vault/README.md", "| File | On a Box |", "Box"),
             ("docs/cli/reference.md", "* `reset` — wipe this box", "box"),
+            ("docs/try-it.md", "Paste both lines at the box.", "box"),
             ("client/shell/src/commands/mint.rs", "const A: &str = \"the box's line\";", "box"),
             ("client/cli/src/kotton.rs", "const B: &[u8] = b\"a box\";", "box"),
             ("client/cli/src/kotton.rs", "const C: &str = r#\"a \"quoted\" box\"#;", "box"),

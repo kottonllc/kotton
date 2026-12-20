@@ -380,17 +380,18 @@ lint:
     # byte for byte, or is named as not yet published there. Reads kotton-protocol's checkout when
     # there is one, and says so and passes when there is none.
     cargo xtask schemas-check
-    # Every `kotton` command README.md gives is one the binary has (held through the reference
-    # above), and every script it runs from a checkout is in this tree. A page added later is
-    # gated by naming it here: `cargo xtask claim-check <page>…`.
+    # Every `kotton` command README.md and docs/try-it.md give is one the binary has (held
+    # through the reference above), every script they run from a checkout is in this tree, and
+    # the walkthrough installs from the distribution. A page added later is gated by naming it
+    # here: `cargo xtask claim-check <page>…`.
     cargo xtask claim-check
     # What a person reads says *host* for the machine and *instance*, *relay* or *vault* for
     # what runs on it, never *box*: the root *.md (README.md, CONTRIBUTING.md, CLAUDE.md and
-    # their kin), the installer, infra's READMEs, the CLI reference, and the string literals
+    # their kin), the walkthrough, the installer, infra's READMEs, the CLI reference, and the string literals
     # of the shell, the CLI, xtask, infra/relay, and every crate under core/, its sources and
     # its tests.
     cargo xtask host-word-check
-    # A path named in CLAUDE.md, CONTRIBUTING.md or README.md exists.
+    # A path named in CLAUDE.md, CONTRIBUTING.md, README.md or docs/try-it.md exists.
     cargo xtask facts-check
     # Every UserRequest variant has a domain, and every assignment names a real variant.
     cargo xtask request-domains
