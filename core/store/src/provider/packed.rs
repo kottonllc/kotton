@@ -3514,10 +3514,19 @@ impl<S: SealedObjectAccess + ?Sized> PackWriter<S> {
 /// seconds, so two writes inside one second carry the same `at`. Among those,
 /// a version that descends from another — the other is reached by following
 /// `parent` back from it, which is the order the log records for one path —
-/// is the newer. Only versions that neither descends from the other (two
+/// is the newer.
+///
+/// The sort key is `at`, newest first; then, among versions sharing that
+/// second, how many of the other listed versions of that second each one
+/// descends from, more first; then the content id, ascending, so the order is
+/// the same on every device. Two versions with no descent between them (two
 /// devices writing concurrently, or a restore that makes each the other's
-/// ancestor) fall back to the content id, so the order is the same on every
-/// device.
+/// ancestor) can still be told apart by that count when a third listed
+/// version of the same second is an ancestor of one only, and so can change
+/// places when that third version leaves the kept set. A delete and a
+/// re-create inside one second, the delete logged first, start a new chain:
+/// the re-create names no parent, so it descends from nothing written before
+/// the delete.
 fn versions_in_log(
     canon: &str,
     readable: &BTreeMap<String, FileEntry>,
@@ -7983,6 +7992,40 @@ mod tests {
             listed(concurrent),
             vec![("b".to_string(), 7), ("c".to_string(), 7), ("a".to_string(), 7)]
         );
+    }
+
+    /// Two versions each written over the other inside one second — a
+    /// restore makes that — are each the other's ancestor: the listing ends,
+    /// and the two tie on descent and list by content id.
+    #[test]
+    fn versions_each_written_over_the_other_in_one_second_list_by_content_id() {
+        let write = |digest: &str, parent: &str| HistoryEntry::ObjectWrite {
+            path: NOTE.into(),
+            digest: digest.into(),
+            size: 1,
+            parent: Some(parent.into()),
+            at: 7,
+            written_from: Some(parent.into()),
+        };
+        let kept = |digest: &str| {
+            (
+                digest.to_string(),
+                FileEntry {
+                    size: 1,
+                    modified: Some(7),
+                    chunks: Vec::new(),
+                    keep_versions: true,
+                },
+            )
+        };
+        let mut s = Segment::new(WRITER, 1);
+        s.entries = vec![write("b", "a"), write("a", "b")];
+        let readable: BTreeMap<String, FileEntry> = [kept("a"), kept("b")].into();
+        let listed: Vec<(String, u64)> = versions_in_log(NOTE, &readable, vec![s])
+            .into_iter()
+            .map(|v| (v.content_id, v.at))
+            .collect();
+        assert_eq!(listed, vec![("a".to_string(), 7), ("b".to_string(), 7)]);
     }
 
     /// Off again releases what was kept, in the commit that turns it off, and

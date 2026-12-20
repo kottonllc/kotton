@@ -200,7 +200,8 @@ todo = "warn"
 
 # ── Dev profile ───────────────────────────────────────────────────────────────
 # Optimize DEPENDENCIES at opt-level 3 even in debug builds, while keeping our own
-# crates unoptimized (fast incremental builds, debuggable). This is the standard fix
+# crates unoptimized (fast incremental builds, debuggable), except kotton-store
+# (below). This is the standard fix
 # for software-rendered apps: `kuid` rasterizes the whole desktop on the CPU via
 # `vello_cpu` (GPU is blocked on Windows — see compositor/01), and an UNOPTIMIZED
 # software rasterizer is unusably slow (10–50× the release cost). Optimizing the
