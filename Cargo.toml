@@ -211,6 +211,19 @@ todo = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
+# `"*"` matches dependencies, not workspace members, so it does not reach `kotton-store`,
+# and the byte work of the store's tests runs here: they seal and open 16 MiB packs and
+# chunk megabytes of content. The AEAD, the hashing and the slice iterators that do it
+# are generic, so they are compiled into this crate at this crate's opt-level, whatever
+# their own crate was given. On Linux, `cargo test -p kotton-store` took 23m23s, its
+# unit tests 1356s; optimised, 1m48s, its unit tests 24s, and the crate takes about
+# 36s longer to compile.
+# Only opt-level changes: debug assertions and overflow checks are the profile's and stay
+# on, so the tests hold what they held. It is a `dev` (and so `test`) setting alone; the
+# release profile below is not touched by it.
+[profile.dev.package.kotton-store]
+opt-level = 3
+
 # Debug info is what makes linking dominate this workspace's build. `tests/tests/`
 # is 39 files, so it is 39 separate binaries, each statically linking the tree —
 # and touching a low crate like `kotton-runtime` relinks essentially all of them.
