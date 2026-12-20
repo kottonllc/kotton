@@ -7,5 +7,7 @@ What a person who builds or runs the tree reads. The system's design is in each 
 - [`cli/reference.md`](cli/reference.md): every verb of the `kotton` command line and the
   REPL, generated from the tree by `cargo xtask-docs gen-docs`; a change to a verb's help
   regenerates it.
+- [`try-it.md`](try-it.md): the walkthrough on Linux, from install to a host of your own, a
+  second device and recovery, each line with what it does.
 - [`windows.md`](windows.md): building the tree on Windows x86_64, what every pull request
   builds and tests there, and what it does not hold yet.
