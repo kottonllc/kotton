@@ -37,7 +37,11 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 x25519-dalek = { workspace = true }
 curve25519-dalek = { workspace = true }
-# Post-quantum signatures (FIPS 204 / ML-DSA).  Pre-release until 1.x is tagged.
+# SLH-DSA-SHA2-256s (FIPS 205), the second half of a phrase's kept key (RFC 0005). Pinned to
+# one version: it has not been independently audited, and this crate holds it to the standard's
+# vectors and to `slh-dsa` (below) in its tests. Only the one parameter set; randomness is
+# handed in, so not its own generator.
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
 # FROST threshold signatures (Zcash Foundation, audited).
 frost-ed25519 = { workspace = true }
 thiserror = { workspace = true }
@@ -48,6 +52,9 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 # This crate's own tests read the refused keys and signatures through `ed25519::refused`.
 kotton-ed25519 = { path = "../ed25519", features = ["test-utils"] }
 tokio = { version = "1.41", features = ["full"] }
+# A second implementation of FIPS 205, the kept pair's tests' cross-check: the same seeds make
+# the same key, each checks what the other signs, and a deterministic signature is the same bytes.
+slh-dsa = { version = "=0.2.0", default-features = false }
 
 [features]
 default = []
