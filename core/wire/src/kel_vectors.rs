@@ -326,6 +326,14 @@ fn made() -> Vec<(String, String)> {
         put(&format!("{name}.digest"), &event.digest());
         put(&format!("{name}.event"), &event.encode().unwrap());
     }
+
+    // The count event with unequal counts, one, two and one: refused.
+    let (_, count) = chain().into_iter().find(|(n, _)| *n == "count").unwrap();
+    let mut c = count.covered.encode();
+    c[105..108].copy_from_slice(&[1, 2, 1]);
+    let e = [c.as_slice(), &count.encode().unwrap()[COVERED_LEN..]].concat();
+    put("counts_unequal.covered", &c);
+    put("counts_unequal.event", &e);
     out
 }
 
@@ -844,6 +852,11 @@ fn a_pairs_two_signatures_are_one_of_the_eight() {
 /// refused, on an inception as on any event.
 #[test]
 fn counts_of_zero_of_three_and_unequal_are_refused() {
+    let unequal = vector("counts_unequal.covered");
+    assert_eq!(unequal[105..108], [1, 2, 1]);
+    assert_eq!(unequal[..105], vector("count.covered")[..105]);
+    assert_eq!(Covered::decode(&unequal), Err(FormError::Counts), "the vector of unequal counts");
+    assert_eq!(Event::decode(&vector("counts_unequal.event")), Err(FormError::Counts), "the vector of unequal counts");
     for (name, _) in EVENTS {
         let covered = vector(&format!("{name}.covered"));
         let event = vector(&format!("{name}.event"));
@@ -868,10 +881,10 @@ fn counts_of_zero_of_three_and_unequal_are_refused() {
 /// 262,144 bytes in all, or a length past the end.
 #[test]
 fn a_copy_that_says_more_than_the_bounds_is_refused() {
-    let count = vector("count.event");
+    let base = vector("recovery_rotation_alone.event");
     let admitted = vector("device_admitted.event");
     let with = |signers: Vec<Signed>| {
-        let mut e = Event::decode(&count).unwrap();
+        let mut e = Event::decode(&base).unwrap();
         e.signatures = signers;
         e
     };
@@ -910,7 +923,7 @@ fn a_copy_that_says_more_than_the_bounds_is_refused() {
     assert_eq!(big.encode(), Err(FormError::Bounds));
     let fits = with(vec![Signed {
         signer: Signer::NotKnown { way: 0x77, bytes: vec![] },
-        signature: vec![0; MAX_EVENT_LEN - count.len() - 9],
+        signature: vec![0; MAX_EVENT_LEN - base.len() - 9],
     }]);
     let b = fits.encode().unwrap();
     assert_eq!(b.len(), MAX_EVENT_LEN);
@@ -947,6 +960,60 @@ fn a_number_not_known_decodes_keeps_its_bytes_and_is_read_as_no_other() {
     assert_eq!(e.encode(), Err(FormError::Way), "a known way is not carried as one not known");
     let adds = Event::decode(&vector("adds_authorities.event")).unwrap();
     assert!(adds.authorities.iter().any(|a| a.kind == 0xc8 && a.shown.len() == 48));
+
+    // A kind not known decodes whether or not it carries authorities, in ascending order of leaf.
+    for n in [0u8, 2, 10, 255] {
+        let mut e = Event::decode(&count).unwrap();
+        e.covered.kind = Kind::NotKnown(n);
+        for carried in [authorities(1), adds.authorities.clone(), authorities(255)] {
+            e.authorities = carried;
+            let b = e.encode().unwrap_or_else(|err| panic!("kind {n}: {err}"));
+            assert_eq!(Event::decode(&b).unwrap(), e, "kind {n}");
+        }
+        e.authorities = adds.authorities.iter().rev().cloned().collect();
+        assert_eq!(e.encode(), Err(FormError::Order), "kind {n}: the ascending rule is kept");
+    }
+}
+
+/// A kept key is carried beside a recovery rotation's signature, or an event of a kind not
+/// known, and on no other kind: written or read, it is no event there.
+#[test]
+fn a_kept_key_is_carried_on_a_recovery_rotation_and_on_no_other_known_kind() {
+    let with_kept = |name: &str| {
+        let mut e = Event::decode(&vector(&format!("{name}.event"))).unwrap();
+        e.signatures = vec![pair_signer(0x61), device_signer(0x62)];
+        e
+    };
+    for name in ["recovery_rotation_alone", "recovery_rotation_beside_a_device"] {
+        let e = with_kept(name);
+        assert_eq!(Event::decode(&e.encode().unwrap()).unwrap(), e, "{name}");
+    }
+    let mut unknown = with_kept("count");
+    unknown.covered.kind = Kind::NotKnown(0x40);
+    assert_eq!(Event::decode(&unknown.encode().unwrap()).unwrap(), unknown, "a kind not known");
+    for (name, number) in EVENTS.iter().filter(|(_, n)| *n != 3) {
+        let e = with_kept(name);
+        assert_eq!(e.encode(), Err(FormError::Kept), "{name} ({number}): written");
+        // The signatures as a rotation writes them, read under this kind.
+        let mut rot = with_kept("recovery_rotation_alone");
+        let b = rot.encode().unwrap();
+        let carried = &b[COVERED_LEN..];
+        let rot_tail_len = {
+            rot.signatures.clear();
+            rot.encode().unwrap().len() - COVERED_LEN - 1
+        };
+        let signatures = &carried[..carried.len() - rot_tail_len];
+        let mut own = e.clone();
+        own.signatures.clear();
+        let own_bytes = own.encode().unwrap();
+        let bytes = [&own_bytes[..COVERED_LEN], signatures, &own_bytes[COVERED_LEN + 1..]].concat();
+        assert_eq!(Event::decode(&bytes), Err(FormError::Kept), "{name} ({number}): read");
+        // With the kept key's digest in its place, the same signer is carried.
+        let mut digest = e.clone();
+        let Signer::Authority { kept, .. } = &mut digest.signatures[0].signer else { unreachable!() };
+        *kept = Kept::Digest([0x63; 32]);
+        assert_eq!(Event::decode(&digest.encode().unwrap()).unwrap(), digest, "{name} ({number}): a digest");
+    }
 }
 
 /// The debug form of an event and of its whole copy holds neither the salt nor a key it names.
@@ -963,4 +1030,35 @@ fn the_debug_form_of_a_whole_copy_holds_no_salt_and_no_key() {
             }
         }
     }
+
+    // An event carrying a device's signature and an authority's shows each signer by its way,
+    // kind and lengths, and no byte of a key, a blind, a path, a signature, a root or a digest.
+    let mut event = Event::decode(&vector("recovery_rotation_beside_a_device.event")).unwrap();
+    event.signatures = vec![device_signer(0x71), pair_signer(0x72)];
+    let Signer::Authority { kept, .. } = &mut event.signatures[1].signer else { unreachable!() };
+    *kept = Kept::Key(vec![0x73; 96]);
+    let mut digest_signer = pair_signer(0x74);
+    let Signer::Authority { kept, .. } = &mut digest_signer.signer else { unreachable!() };
+    *kept = Kept::Digest([0x75; 32]);
+    event.signatures.push(digest_signer);
+    let c = &event.covered;
+    let mut secrets: Vec<Vec<u8>> = vec![
+        vec![0x71; 32], vec![0xb1; 32], vec![0xa1; 32], vec![0x71; 64],
+        vec![0x72; 32], vec![0x73; 96], vec![0xa2; 32], vec![0x72; 29_856],
+        vec![0x74; 32], vec![0x75; 32],
+        c.identity.to_vec(), c.prev.to_vec(), c.signers_root.to_vec(), c.commitment.to_vec(),
+        c.device_root.unwrap().to_vec(), c.authority_leaf.unwrap().to_vec(), event.digest().to_vec(),
+    ];
+    secrets.extend(event.authorities.iter().flat_map(|a| [a.shown.clone(), a.kept_digest.to_vec()]));
+    let identifier = Identifier::of_inception(v32("inception.digest"));
+    for shown in [format!("{event:?}"), format!("{event:#?}"), format!("{identifier:?}"), format!("{:?}", event.authorities)] {
+        assert!(shown.contains("Device") || shown.contains("Identifier") || shown.contains("Authority"), "{shown}");
+        for secret in &secrets {
+            for form in [hex::encode(secret), hex::encode(&secret[..8]), format!("{secret:?}"), format!("{:?}", &secret[..4])] {
+                assert!(!shown.contains(&form), "the debug form holds {form}: {shown}");
+            }
+        }
+    }
+    let shown = format!("{event:?}");
+    assert!(shown.contains("29856 bytes") && shown.contains("96 bytes"), "{shown}");
 }

@@ -34,7 +34,12 @@
 //!
 //! ## What is carried beside the digest, in this order
 //!
-//! Every length is four bytes, most significant first; a count is one byte.
+//! Every length is four bytes, most significant first, as the paper fixes. The order of the three
+//! groups below, the one-byte counts, the byte that says root alone or whole, and the byte that
+//! says whether a kept key or its digest follows are this crate's until the protocol paper states
+//! them (kottonllc/kotton-protocol#143); the vectors hold them meanwhile.
+//!
+//! A count is one byte.
 //!
 //! 1. **Signatures**: a count, at most [`MAX_SIGNATURES`]; each is one byte for the way its signer
 //!    is shown, the length and bytes of what shows the signer, and the length and bytes of the
@@ -43,12 +48,13 @@
 //!      (32), a count of path values, at most [`MAX_SIGNER_PATH`], and the values (32 each);
 //!    - way 2, an authority: one byte for its kind, the shown key's length and the key, one byte
 //!      that says whether the kept key's digest (0, then 32 bytes) or the kept key itself (1,
-//!      then its length and bytes) follows, a count of path values, at most
-//!      [`MAX_AUTHORITY_PATH`], and the values;
+//!      then its length and bytes, on a recovery rotation and a kind not known only) follows, a
+//!      count of path values, at most [`MAX_AUTHORITY_PATH`], and the values;
 //!    - any other way is carried as the bytes it came with ([`Signer::NotKnown`]).
 //! 2. **Authorities**: a count, then each as one byte for its kind, the shown key's length and
 //!    the key, and the kept key's digest (32), in ascending order of their leaves, no two alike.
-//!    At least one on kinds 1, 3 and 5, none on any other.
+//!    At least one on kinds 1, 3 and 5, none on 7, 8 and 9, and any number up to 255 on a kind not
+//!    known.
 //! 3. **Devices**: one byte, 0 for the root alone or 1 for whole, which is then the salt (32),
 //!    the change (1 a key admitted, 2 withdrawn, on kind 7 only), a count of keys, from 1 to
 //!    [`MAX_DEVICE_KEYS`] and exactly 1 on kind 7, and each key as one byte for its kind, its
@@ -109,7 +115,7 @@ const AUTHORITY_NODE: &[u8] = b"kotton-authority-node";
 
 /// An identity's identifier: one byte for the form of its inception, and that inception's
 /// digest. Two are one only where all 33 bytes are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Identifier {
     form: u8,
     digest: [u8; 32],
@@ -255,7 +261,7 @@ impl Counts {
 }
 
 /// What an event's digest covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Covered {
     /// The identity's 32 bytes, its inception's digest; zeros in an inception.
     pub identity: [u8; 32],
@@ -305,7 +311,7 @@ pub enum FormError {
     Change,
     #[error("a whole copy names no key, or a device event names more than one")]
     Keys,
-    #[error("a kept key's byte is not 0 or 1")]
+    #[error("a kept key's byte is not 0 or 1, or a kept key carried on a kind that carries none")]
     Kept,
     #[error("a way this version knows, held as one it does not")]
     Way,
@@ -412,7 +418,7 @@ impl Covered {
 
 /// A device's key as carried: one byte for its kind, and its bytes in the length they came
 /// with, whether or not the kind is one this version knows.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key {
     pub kind: u8,
     pub bytes: Vec<u8>,
@@ -453,7 +459,7 @@ impl Change {
 /// A recovery authority as an event that sets a commitment carries it: its kind, the key it
 /// shows in the length it came with, and the digest of the key it keeps (32 zero bytes for a
 /// kind that keeps none).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Authority {
     pub kind: u8,
     pub shown: Vec<u8>,
@@ -625,7 +631,7 @@ pub fn commitment(leaves: &[[u8; 32]]) -> Result<[u8; 32], RootError> {
 /// The key an authority keeps, as a signature under the authority carries it: its digest where
 /// the authority signs under the key it shows, or the key itself beside the recovery rotation it
 /// signs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Kept {
     /// 0: the kept key's digest.
     Digest([u8; 32]),
@@ -634,7 +640,7 @@ pub enum Kept {
 }
 
 /// How a signer is shown, by the way's byte.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Signer {
     /// Way 1: a device's key with its blind and the values beside its path, under the signers'
     /// root.
@@ -660,7 +666,7 @@ impl Signer {
 
 /// One signature an event carries, with how its signer is shown. A signature made of several,
 /// a pair's two, is one, in the bytes its kind says.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Signed {
     pub signer: Signer,
     pub signature: Vec<u8>,
@@ -977,7 +983,17 @@ impl Event {
                 return Err(FormError::Bounds);
             }
         }
-        if kind.sets_commitment() == self.authorities.is_empty() {
+        for s in &self.signatures {
+            let kept_key = matches!(&s.signer, Signer::Authority { kept: Kept::Key(_), .. });
+            if kept_key && !matches!(kind, Kind::RecoveryRotation | Kind::NotKnown(_)) {
+                return Err(FormError::Kept);
+            }
+        }
+        let authorities_fit = match kind {
+            Kind::NotKnown(_) => true,
+            k => k.sets_commitment() != self.authorities.is_empty(),
+        };
+        if !authorities_fit {
             return Err(FormError::Authorities);
         }
         let leaves: Vec<[u8; 32]> = self.authorities.iter().map(Authority::leaf).collect();
@@ -1008,5 +1024,86 @@ impl Event {
     /// The same event with the root alone beside it.
     pub fn root_alone(&self) -> Self {
         Self { devices: Devices::RootAlone, ..self.clone() }
+    }
+}
+
+// ── Debug forms: kinds, numbers and lengths, never the bytes of a key, root or digest ──
+
+struct Len(usize);
+
+impl std::fmt::Debug for Len {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0)
+    }
+}
+
+impl std::fmt::Debug for Identifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identifier").field("form", &self.form).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Covered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Covered")
+            .field("seq", &self.seq)
+            .field("kind", &self.kind)
+            .field("counts", &self.counts)
+            .field("device_root", &self.device_root.is_some())
+            .field("authority_leaf", &self.authority_leaf.is_some())
+            .field("made", &self.made)
+            .field("form_after", &self.form_after)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Key").field("kind", &self.kind).field("len", &Len(self.bytes.len())).finish()
+    }
+}
+
+impl std::fmt::Debug for Authority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authority")
+            .field("kind", &self.kind)
+            .field("shown", &Len(self.shown.len()))
+            .field("keeps_no_key", &self.keeps_no_key())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Digest(_) => f.write_str("Digest"),
+            Self::Key(k) => f.debug_tuple("Key").field(&Len(k.len())).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Device { key, path, .. } => {
+                f.debug_struct("Device").field("key", key).field("path", &path.len()).finish_non_exhaustive()
+            }
+            Self::Authority { kind, shown, kept, path } => f
+                .debug_struct("Authority")
+                .field("kind", kind)
+                .field("shown", &Len(shown.len()))
+                .field("kept", kept)
+                .field("path", &path.len())
+                .finish(),
+            Self::NotKnown { way, bytes } => {
+                f.debug_struct("NotKnown").field("way", way).field("bytes", &Len(bytes.len())).finish()
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Signed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Signed").field("signer", &self.signer).field("signature", &Len(self.signature.len())).finish()
     }
 }
