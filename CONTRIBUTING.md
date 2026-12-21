@@ -40,8 +40,8 @@ pull request, in shards, and names every red case. It is read but not yet requir
 on any other case sends a change back. `suite` becomes a required check once it is green. The
 gate's other checks are the rest of [`.github/workflows/`](.github/workflows/).
 
-A pull request that changes text alone runs `lint` and `signoff` and skips `windows` and
-`suite`: text alone is every path its whole diff against its base touches being a page named in
+A pull request that changes text alone runs `lint` and `signoff` and skips the two
+long checks: text alone is every path its whole diff against its base touches being a page named in
 [`.github/text-only.txt`](.github/text-only.txt), as the base's copy of that list and of
 [`.github/text-only.sh`](.github/text-only.sh), the script that decides, has it. A skipped
 check still reports under its own name, so it is never missing: it is green in seconds, every
@@ -52,8 +52,8 @@ or to the script. A page joins the list by being named there; `just lint` refuse
 is not an exact, tracked, plain `.md` file, sits under a directory a build or test reads, or is
 named by a line of code. After each merge to `main` the gate warms the caches a pull
 request's first push restores, and gates nothing: `lint` runs as on a pull request and saves;
-`windows` builds the workspace and its test targets and saves, and runs no test; `suite` builds
-and saves, and runs no case. `main` therefore shows no Windows or suite test result of its own:
+each long check builds what its tests need and saves, and runs no test. `main` therefore
+shows no test result of its own from the long checks:
 the pull request's run was on the merged tree, so a second run on `main` would hold nothing
 new and double the cost.
 
