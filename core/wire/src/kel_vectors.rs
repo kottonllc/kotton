@@ -10,13 +10,31 @@ use sha2::{Digest as _, Sha256};
 
 const VECTORS: &str = include_str!("../vectors/kel-event-v1.txt");
 
-fn vectors() -> Vec<(String, Vec<u8>)> {
+/// Whether an entry's value is a word, not hex: what a holder answers, the event an entry
+/// follows, and the chains a settling weighs.
+fn is_word(name: &str) -> bool {
+    [".answer", ".after", ".first", ".second"].iter().any(|end| name.ends_with(end))
+}
+
+/// Every entry as written: its name and its value.
+fn entries() -> Vec<(String, String)> {
     VECTORS
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
-            let (k, v) = l.split_once(" = ").expect("a vector line is `name = hex`");
-            (k.to_string(), hex::decode(v).expect("hex"))
+            let (k, v) = l.split_once(" = ").expect("a vector line is `name = value`");
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+fn vectors() -> Vec<(String, Vec<u8>)> {
+    entries()
+        .into_iter()
+        .filter(|(k, _)| !is_word(k))
+        .map(|(k, v)| {
+            let b = hex::decode(&v).unwrap_or_else(|_| panic!("{k} is not hex"));
+            (k, b)
         })
         .collect()
 }
@@ -260,7 +278,10 @@ fn cat(values: &[[u8; 32]]) -> String {
 /// Everything the file holds, made here, in the file's order.
 fn made() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut put = |k: &str, v: &[u8]| out.push((k.to_string(), hex::encode(v)));
+    let mut put = |k: &str, v: &[u8]| {
+        assert!(!is_word(k), "{k} is a word's name");
+        out.push((k.to_string(), hex::encode(v)))
+    };
     for n in 0x31..=0x34u8 {
         put(&format!("key_{n:x}"), &key(n).bytes);
     }
@@ -334,6 +355,7 @@ fn made() -> Vec<(String, String)> {
     let e = [c.as_slice(), &count.encode().unwrap()[COVERED_LEN..]].concat();
     put("counts_unequal.covered", &c);
     put("counts_unequal.event", &e);
+    out.extend(signed::made());
     out
 }
 
@@ -341,7 +363,7 @@ fn made() -> Vec<(String, String)> {
 #[test]
 fn the_vectors_file_is_what_is_made() {
     let made = made();
-    let held: Vec<(String, String)> = vectors().into_iter().map(|(k, v)| (k, hex::encode(v))).collect();
+    let held = entries();
     if held != made {
         let printed: String = made.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
         panic!("kel-event-v1.txt differs from what is made:\n{printed}");
@@ -648,6 +670,12 @@ fn an_empty_commitment_is_refused() {
     bytes.truncate(COVERED_LEN + 1);
     bytes.extend_from_slice(&[0, 0]);
     assert_eq!(Event::decode(&bytes), Err(FormError::Authorities));
+    // The file's: 32 zero bytes beside an authority are read, and made by none carried; with none
+    // carried they are no event.
+    let zeroes = Event::decode(&vector("empty_commitment_beside_an_authority.event")).unwrap();
+    assert_eq!(zeroes.covered.commitment, [0; 32]);
+    assert!(zeroes.committed_authorities().is_none());
+    assert_eq!(Event::decode(&vector("empty_commitment_with_no_authority.event")), Err(FormError::Authorities));
 }
 
 fn authorities(n: usize) -> Vec<Authority> {
@@ -1062,3 +1090,6 @@ fn the_debug_form_of_a_whole_copy_holds_no_salt_and_no_key() {
     let shown = format!("{event:?}");
     assert!(shown.contains("29856 bytes") && shown.contains("96 bytes"), "{shown}");
 }
+
+#[path = "kel_vectors_signed.rs"]
+mod signed;

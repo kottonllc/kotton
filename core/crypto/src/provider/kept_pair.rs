@@ -12,6 +12,12 @@
 //! the Ed25519 key, and the 96 bytes that are, in order, the secret seed, the secret PRF key and
 //! the public seed FIPS 205's key generation takes. The derivation itself is the caller's.
 //!
+//! A kept key signs a recovery rotation and nothing else, so the pair signs and checks one message
+//! alone outside this module: a recovery rotation's tagged bytes, the tag `kotton-kel-event-v1`,
+//! a zero byte and the 208 bytes its digest covers ([`KeptSigningKey::sign_rotation`],
+//! [`KeptKey::verify_rotation`]). Signing takes about 0.8 s, and a caller in async code runs it
+//! under `spawn_blocking`.
+//!
 //! SLH-DSA here is the `fips205` crate, which has not been independently audited. This crate
 //! holds it to the standard's own test vectors for this parameter set and to a second
 //! implementation (`tests/slh_dsa_sha2_256s_vectors.rs` and the tests below). No public item of
@@ -23,7 +29,8 @@ use std::fmt;
 use ed25519_dalek::Signer as _;
 use fips205::slh_dsa_sha2_256s as slh;
 use fips205::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
-use zeroize::Zeroizing;
+use kotton_wire::kel::form1::{Covered, Kind, SIGNED_LEN};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::ed25519::{Signature as Ed25519Signature, VerifyingKey as Ed25519Key};
 
@@ -70,6 +77,17 @@ pub enum Refused {
     /// The randomness a signing draws could not be had.
     #[error("no randomness for a kept key's signature")]
     Randomness,
+    /// What was offered to be signed or checked is not a recovery rotation.
+    #[error("a kept key signs a recovery rotation and nothing else")]
+    NotARotation,
+}
+
+/// The tagged bytes of `rotation`, where it is a recovery rotation.
+fn rotation_message(rotation: &Covered) -> Result<[u8; SIGNED_LEN], Refused> {
+    if rotation.kind != Kind::RecoveryRotation {
+        return Err(Refused::NotARotation);
+    }
+    Ok(rotation.signed_message())
 }
 
 /// A kept key of kind 1: an Ed25519 key that passed the Ed25519 rule and an SLH-DSA-SHA2-256s
@@ -100,10 +118,16 @@ impl KeptKey {
         out
     }
 
-    /// Whether `signature` is this key's over `message`: the Ed25519 half by the Ed25519 rule and
-    /// the SLH-DSA half by FIPS 205's pure form with an empty context, made with fresh
-    /// randomness or without. Both are checked, and it is `Ok` only if both check.
-    pub fn verify(&self, message: &[u8], signature: &KeptSignature) -> Result<(), Refused> {
+    /// Whether `signature` is this key's over the tagged bytes of `rotation`, a recovery
+    /// rotation: the Ed25519 half by the Ed25519 rule and the SLH-DSA half by FIPS 205's pure
+    /// form with an empty context, made with fresh randomness or without. Both are checked, and
+    /// it is `Ok` only if both check. Anything but a recovery rotation is refused unchecked.
+    pub fn verify_rotation(&self, rotation: &Covered, signature: &KeptSignature) -> Result<(), Refused> {
+        self.verify(&rotation_message(rotation)?, signature)
+    }
+
+    /// Whether `signature` is this key's over `message`, both halves.
+    fn verify(&self, message: &[u8], signature: &KeptSignature) -> Result<(), Refused> {
         let ed25519 = self.ed25519.verify(message, &signature.ed25519()).is_ok();
         let slh_dsa = slh_verify(&self.slh_dsa, message, signature.slh_dsa());
         if ed25519 && slh_dsa {
@@ -187,12 +211,19 @@ impl KeptSigningKey {
         KeptKey { ed25519, slh_dsa: self.slh_dsa.get_public_key().into_bytes() }
     }
 
+    /// Both halves' signatures over the tagged bytes of `rotation`, a recovery rotation, the
+    /// SLH-DSA one hedged. Anything but a recovery rotation is refused unsigned. It takes about
+    /// 0.8 s: a caller in async code runs it under `spawn_blocking`.
+    pub fn sign_rotation(&self, rotation: &Covered) -> Result<KeptSignature, Refused> {
+        self.sign(&rotation_message(rotation)?)
+    }
+
     /// Both halves' signatures over `message`, the SLH-DSA one hedged: in the pure form, with an
     /// empty context, and with fresh randomness from the operating system. The signature is
     /// checked under [`Self::kept_key`] before it is returned, and one that does not check is
-    /// refused rather than returned.
-    pub fn sign(&self, message: &[u8]) -> Result<KeptSignature, Refused> {
-        let slh_dsa = self
+    /// wiped and refused rather than returned.
+    fn sign(&self, message: &[u8]) -> Result<KeptSignature, Refused> {
+        let mut slh_dsa = self
             .slh_dsa
             .try_sign_with_rng(&mut rand::rngs::OsRng, message, &[], true)
             .map_err(|_| Refused::Randomness)?;
@@ -203,10 +234,21 @@ impl KeptSigningKey {
             .expect("a buffer of the signature's length");
         out[..ED25519_SIGNATURE_LEN].copy_from_slice(&ed25519.to_bytes());
         out[ED25519_SIGNATURE_LEN..].copy_from_slice(&slh_dsa);
-        let sig = KeptSignature(out);
-        self.kept_key().verify(message, &sig)?;
+        slh_dsa.zeroize();
+        let mut sig = KeptSignature(out);
+        held_to(&self.kept_key(), message, &mut sig)?;
         Ok(sig)
     }
+}
+
+/// `signature` checked under `kept` over `message`; where it does not check, its bytes are
+/// wiped in place before the refusal is returned, so none outlives the buffer it was made in.
+fn held_to(kept: &KeptKey, message: &[u8], signature: &mut KeptSignature) -> Result<(), Refused> {
+    let checked = kept.verify(message, signature);
+    if checked.is_err() {
+        signature.0.zeroize();
+    }
+    checked
 }
 
 impl fmt::Debug for KeptSigningKey {
@@ -360,6 +402,17 @@ mod tests {
         let again = key.sign(MESSAGE).unwrap();
         assert_ne!(sig.as_bytes()[ED25519_SIGNATURE_LEN..], again.as_bytes()[ED25519_SIGNATURE_LEN..]);
         assert_eq!(kept.verify(MESSAGE, &again), Ok(()));
+    }
+
+    /// A signature its own key does not check is wiped where it lies before it is refused.
+    #[test]
+    fn a_signature_sign_refuses_is_wiped_before_it_is_dropped() {
+        let key = signer(8);
+        let mut sig = key.sign(MESSAGE).unwrap();
+        assert_eq!(held_to(&key.kept_key(), MESSAGE, &mut sig), Ok(()));
+        assert!(sig.as_bytes().iter().any(|&b| b != 0), "one that checks is kept as made");
+        assert_eq!(held_to(&key.kept_key(), b"another message", &mut sig), Err(Refused::Signature));
+        assert!(sig.as_bytes().iter().all(|&b| b == 0), "one refused is zeros");
     }
 
     // ── the standard's vectors, through this module's own path ──────────────

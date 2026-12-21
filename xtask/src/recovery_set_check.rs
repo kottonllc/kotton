@@ -9,9 +9,15 @@
 //! commitment, which its digest covers, so a carried set is the event's authorities
 //! only where it makes that commitment. `kotton_crypto::kel_verify::committed_set` is that rule:
 //! it returns the set only where it is not empty and its root is the event's commitment. The
-//! field stays public, because `core/wire` holds no hash and so cannot make the comparison
-//! itself; this check is what makes the function the only reader rather than one reader among
-//! any number.
+//! field stays public, because that form's code in `core/wire` makes no root of it and so cannot
+//! make the comparison itself; this check is what makes the function the only reader rather than
+//! one reader among any number.
+//!
+//! The log's form 1 (`core/wire/src/kel/form1.rs`) makes its roots in `core/wire` itself, so it
+//! needs no rule here: what an event carries of its authorities, and the keys a whole copy names,
+//! are fields private to that crate, read outside it through `Event::committed_authorities` and
+//! `Event::named_keys` alone, which return them only where they make the commitment and the
+//! device root.
 //!
 //! The log that names devices (`DeviceKelEvent::carried_authorities`, also in `core/wire`) is
 //! held the same way: `kotton_crypto::kel_verify::devices::committed_authorities` is its one

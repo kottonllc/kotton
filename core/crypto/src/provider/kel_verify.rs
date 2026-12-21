@@ -22,6 +22,7 @@ use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState, Contes
 use sha2::{Digest, Sha256};
 
 pub mod devices;
+pub mod form1;
 
 /// Resolves a `did:kel` AID to its current authoritative key by replaying its KEL
 /// (RFC-0038 Phase 3). A verification surface would dispatch a `did:kel` issuer

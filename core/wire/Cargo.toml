@@ -57,4 +57,7 @@ bip39 = { workspace = true }
 hkdf = { workspace = true }
 ed25519-dalek = { workspace = true }
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
+# Test-only: the trait FIPS 205's signing takes its randomness by, which the form-1 vectors'
+# deterministic signatures draw none of. In the tree, as `fips205`'s own.
+rand_core = { version = "0.6", default-features = false }
 workspace-hack = { path = "../../tools/workspace-hack" }
