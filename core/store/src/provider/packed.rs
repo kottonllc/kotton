@@ -240,6 +240,16 @@
 //! - **The retiring tree takes no write**, a cache fill excepted: it is a
 //!   second pack store over its own backing ([`RetiringTree::over`]), so the
 //!   rule above, one pack store per backing, holds for each.
+//! - **The opening** ([`StandingStore::open`]) makes the standing tree on a
+//!   fresh shelf from what the retiring tree holds: its tombstone set, its
+//!   loose objects, then the index packs (its log sealed again under the
+//!   standing log key, and its manifest with every pack placed in
+//!   `retiring`), then the superblock, last. The standing shelf's commit is
+//!   the only record that the opening ended: until it lands the retiring
+//!   tree is the store and every write is refused, naming the opening.
+//! - **Scan recovery** resolves a retiring placement through the tree the
+//!   store was given, and adopts no manifest that places a pack in a tree
+//!   it was not given.
 //!
 //! # What this does *not* do
 //!
@@ -273,7 +283,7 @@ use chacha20poly1305::{
 use kotton_sys::store::{
     CompactSummary, FileVersion, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError,
     ObjectStorageResult, PackSummary, ReconcileSummary, RecordSegmentView, ScanRecovery,
-    SealedObjectAccess, SnapshotSummary,
+    SealedObjectAccess, SnapshotSummary, SyncableStore,
 };
 use kotton_sys::store::Backing;
 use rand::RngCore as _;
@@ -2550,6 +2560,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     /// Whether every chunk this manifest depends on opens and matches its
     /// recorded digest — the gate on adopting it.
+    ///
+    /// A chunk is opened from where the manifest places it
+    /// ([`open_placed`](Self::open_placed)): a pack it lists in `retiring` is
+    /// opened through the retiring tree of that generation this store was
+    /// given, so a standing tree's manifest resolves as it reads. A manifest
+    /// that places a pack in a tree the store was not given does not resolve,
+    /// and is not adopted.
     async fn manifest_fully_resolves(&self, manifest: &Manifest) -> bool {
         let mut by_pack: BTreeMap<PackId, Vec<PackChunkRef>> = BTreeMap::new();
         for entry in manifest.files.values() {
@@ -2558,10 +2575,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
         for (pack_id, refs) in &by_pack {
-            let Ok(blob) = self.inner.get_sealed(pack_id.as_path()).await else {
-                return false;
-            };
-            let Ok(plaintext) = open_pack(&self.k_pack, &blob) else {
+            let Ok(plaintext) = self.open_placed(manifest, pack_id).await else {
                 return false;
             };
             for r in refs {
@@ -4763,9 +4777,22 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
 /// What a store reading through a retiring tree asks of it
 /// ([`PackedObjectStorage::with_retiring`]): a pack's plaintext, opened under
 /// the tree's own pack key, which stays with the tree.
+///
+/// It is also what the opening reads of the tree it is made from
+/// ([`StandingStore::open`]), and, until the opening commits, the store
+/// ([`StandingStore`]), so it is a whole store besides.
 #[async_trait]
-trait OpenRetiring: Send + Sync {
+trait OpenRetiring: SyncableStore {
     async fn open(&self, pack: &PackId) -> ObjectStorageResult<Vec<u8>>;
+
+    /// What the opening carries out of the tree, read from its shelf as it
+    /// is now: its manifest, its log's segments opened under the tree's own
+    /// log key, its tombstone set and the paths of its loose objects.
+    /// Refused where a segment does not open, so the opening writes nothing.
+    async fn carried(&self) -> ObjectStorageResult<Carried>;
+
+    /// The bytes of the loose object at `path`, for the opening to put.
+    async fn loose(&self, path: &str) -> ObjectStorageResult<Bytes>;
 }
 
 /// A **retiring tree**: an earlier sealed tree of the person's, under keys a
@@ -4791,6 +4818,17 @@ pub struct RetiringTree<S: LooseObjectSource + 'static> {
     store: PackedObjectStorage<S>,
 }
 
+/// What the opening carries out of a retiring tree ([`OpenRetiring::carried`]).
+struct Carried {
+    /// The tree's committed manifest; `None` for a tree that never packed.
+    manifest: Option<Manifest>,
+    /// Each segment of the manifest's log, in its order, as opened.
+    segments: Vec<crate::history::OpenedSegment>,
+    tombstones: Tombstones,
+    /// The paths of the tree's loose objects.
+    loose: Vec<String>,
+}
+
 impl<S: LooseObjectSource + 'static> RetiringTree<S> {
     /// The retiring tree over `inner`, which rests on `backing`, its packs
     /// sealed under `k_pack`: the pack key of the tree's own keys. Its rules
@@ -4798,6 +4836,14 @@ impl<S: LooseObjectSource + 'static> RetiringTree<S> {
     /// `k_pack` ([`PackedObjectStorage::over`]).
     pub fn over(inner: S, k_pack: [u8; 32], backing: &Backing) -> Self {
         Self { store: PackedObjectStorage::over(inner, k_pack, backing) }
+    }
+
+    /// Open the tree's history under `k_log`, the log key of the tree's own
+    /// keys: its versions and its log read as they did, and the opening
+    /// carries its segments. The tree writes no segment, so it writes as no
+    /// one.
+    pub(crate) fn with_log(self, k_log: [u8; 32]) -> Self {
+        Self { store: self.store.with_log(String::new(), k_log) }
     }
 
     fn refused(what: &str, key: Option<&Path>) -> ObjectStorageError {
@@ -4813,6 +4859,44 @@ impl<S: LooseObjectSource + 'static> OpenRetiring for RetiringTree<S> {
     async fn open(&self, pack: &PackId) -> ObjectStorageResult<Vec<u8>> {
         let blob = self.store.inner.get_sealed(pack.as_path()).await?;
         open_pack(&self.store.k_pack, &blob)
+    }
+
+    async fn carried(&self) -> ObjectStorageResult<Carried> {
+        let store = &self.store;
+        // From the shelf, not the cache: the opening carries the tree as it
+        // is now.
+        let manifest = store.load_state_from_disk().await?.map(|(_, m)| m);
+        let mut segments = Vec::new();
+        if let Some(m) = &manifest {
+            if !m.log.is_empty() {
+                let Some(log) = &store.log else {
+                    return Err(ObjectStorageError::BackendError(
+                        "the opening cannot open the retiring tree's history: the tree was given no log key; nothing was written"
+                            .into(),
+                    ));
+                };
+                for r in &m.log {
+                    let framed = framed_from_plaintext(&self.open(&r.pack_id).await?, r)?;
+                    let opened = crate::history::Segment::open(&log.k_log, &framed).map_err(|e| {
+                        ObjectStorageError::BackendError(format!(
+                            "the opening cannot open the retiring tree's history ({e}); nothing was written"
+                        ))
+                    })?;
+                    segments.push(opened);
+                }
+            }
+        }
+        let tombstones = match store.inner.get_sealed(Path::new(TOMBSTONES_KEY)).await {
+            Ok(blob) => open_tombstones(&store.k_pack, &blob)?,
+            Err(ObjectStorageError::NotFound(_)) => Tombstones::default(),
+            Err(e) => return Err(e),
+        };
+        let loose = store.inner.list_loose().await?.into_iter().map(|e| e.path).collect();
+        Ok(Carried { manifest, segments, tombstones, loose })
+    }
+
+    async fn loose(&self, path: &str) -> ObjectStorageResult<Bytes> {
+        self.store.inner.get(Path::new(path)).await
     }
 }
 
@@ -4923,6 +5007,331 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
     }
     async fn scan_record_segments(&self) -> ObjectStorageResult<Vec<RecordSegmentView>> {
         self.store.scan_record_segments().await
+    }
+}
+
+// ── a standing store, and its opening ───────────────────────────────────────
+
+/// The phrase every write refused while the opening runs carries.
+const OPENING_REFUSAL: &str = "the store is opening over its retiring tree and takes no write until the opening commits";
+
+/// A person's store on a device that has taken an order: the **standing
+/// tree**, on a fresh shelf under the standing keys, with each retiring tree
+/// beneath it, built only by `stack::build_standing_store`.
+///
+/// **The standing shelf's commit is the only record that the opening ended.**
+/// A standing shelf that holds a commit is the store: every verb is the
+/// standing tree's, and [`open`](Self::open) writes nothing. One that holds
+/// none is not: the retiring tree the opening is made from (the one of the
+/// highest key generation it was given) is the store, reads as it did, and
+/// refuses every write, naming the opening. Nothing here writes to a retiring
+/// tree.
+pub struct StandingStore<S: LooseObjectSource + 'static> {
+    store: PackedObjectStorage<S>,
+}
+
+impl<S: LooseObjectSource + 'static> StandingStore<S> {
+    /// The standing store over `store`, which is handed its retiring trees
+    /// (`with_retiring`) and, where it keeps history, its log.
+    pub(crate) fn new(store: PackedObjectStorage<S>) -> Self {
+        Self { store }
+    }
+
+    /// The tree the opening is made from: the retiring tree of the highest
+    /// key generation the store was given.
+    fn from(&self) -> Option<(u64, &Arc<dyn OpenRetiring>)> {
+        self.store.retiring.iter().next_back().map(|(generation, tree)| (*generation, tree))
+    }
+
+    /// The retiring tree while it is the store, the opening not having
+    /// committed; `None` once the standing tree is.
+    async fn opening(&self) -> ObjectStorageResult<Option<&Arc<dyn OpenRetiring>>> {
+        let Some((_, tree)) = self.from() else {
+            return Ok(None);
+        };
+        Ok(match self.store.manifest().await? {
+            Some(_) => None,
+            None => Some(tree),
+        })
+    }
+
+    fn refused(what: &str, key: Option<&Path>) -> ObjectStorageError {
+        ObjectStorageError::PermissionDenied(match key {
+            Some(key) => format!("{what} {}: {OPENING_REFUSAL}", key.to_string_lossy()),
+            None => format!("{what}: {OPENING_REFUSAL}"),
+        })
+    }
+
+    /// **The opening**: make the standing tree from what the retiring tree
+    /// holds now. `true` if this call committed it; `false` if the standing
+    /// shelf already held a commit, in which case it wrote nothing, or there
+    /// is no retiring tree to open from.
+    ///
+    /// Everything it carries is read first, so a tree whose segments do not
+    /// open under its log key is refused before any write. Then, all on the
+    /// standing shelf and in this order:
+    ///
+    /// 1. the tree's tombstone set, sealed again under the standing pack
+    ///    key, each deletion keeping its time. Carried as the set, not as
+    ///    deletes: a delete tombstones only a path the manifest already
+    ///    names, and stamps it now;
+    /// 2. each of the tree's loose objects, as a put, so it reads afterwards
+    ///    with the opening's time; and any loose object an earlier run left
+    ///    that the tree no longer holds is removed;
+    /// 3. the index packs: each segment of the tree's log sealed again under
+    ///    the standing log key, keeping its name, and the opening manifest,
+    ///    which is the tree's with every pack its refs name listed in
+    ///    `retiring` under the tree's generation;
+    /// 4. the superblock, last.
+    ///
+    /// Stopped before the superblock, the standing shelf holds no commit and
+    /// the retiring tree is still the store; asked again, the opening begins
+    /// again from the tree as it is then. It holds the commit lock from its
+    /// check of the shelf to the superblock, so a second opening asked at
+    /// once waits, then finds the commit and writes nothing.
+    pub async fn open(&self) -> ObjectStorageResult<bool> {
+        let Some((generation, tree)) = self.from() else {
+            return Ok(false);
+        };
+        let store = &self.store;
+        let _writing = store.writing().await;
+        let _one_commit = store.commit_lock.lock().await;
+        if let Some((base, manifest)) = store.load_state_from_disk().await? {
+            cache_state(&store.manifest_cache, Some((base, Arc::new(manifest))));
+            return Ok(false);
+        }
+
+        let Carried { manifest, segments, tombstones, loose } = tree.carried().await?;
+        if !segments.is_empty() && store.log.is_none() {
+            return Err(ObjectStorageError::BackendError(
+                "the opening cannot seal the retiring tree's history again: the standing store keeps no log; nothing was written"
+                    .into(),
+            ));
+        }
+
+        // 1. The tombstone set, as the tree holds it now.
+        {
+            let _held = store.tombstone_lock.lock().await;
+            store.save_tombstones(&tombstones).await?;
+        }
+
+        // 2. The loose objects, as the tree holds them now.
+        let carried: BTreeSet<&str> = loose.iter().map(String::as_str).collect();
+        for left in store.inner.list_loose().await? {
+            if !carried.contains(left.path.as_str()) {
+                match store.inner.delete(Path::new(&left.path)).await {
+                    Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for path in &loose {
+            let bytes = tree.loose(path).await?;
+            store.inner.put(Path::new(path), &bytes).await?;
+        }
+
+        // 3. The index packs: the log sealed again, then the manifest.
+        let mut opening = manifest.unwrap_or_else(Manifest::new);
+        let mut writer = PackWriter::new(Arc::clone(&store.inner), store.k_pack);
+        let mut log = Vec::with_capacity(segments.len());
+        if let Some(writer_log) = &store.log {
+            for segment in &segments {
+                let framed = segment.seal_again(&writer_log.k_log)?;
+                let digest = chunk_digest(&framed);
+                log.push(writer.push(framed, &digest).await?);
+            }
+        }
+        opening.log = log;
+        let named: Vec<PackId> = opening
+            .files
+            .values()
+            .chain(opening.conflicts.values().flatten())
+            .chain(opening.versions.values().flatten())
+            .flat_map(|entry| entry.chunks.iter().map(|r| r.pack_id.clone()))
+            .collect();
+        for pack in named {
+            opening.retiring.entry(pack).or_insert(generation);
+        }
+        let above = superblock_keys(&*store.inner).await?.first().map_or(0, |(listed, _)| *listed);
+        opening.generation = above.max(opening.generation) + 1;
+        let framed = opening.to_chunk()?;
+        let digest = chunk_digest(&framed);
+        let manifest_ref = writer.push(framed, &digest).await?;
+        writer.flush().await?;
+        if let Some(writer_log) = &store.log {
+            for (r, segment) in opening.log.iter().zip(&segments) {
+                let (name, _) = Segment::open_named(&writer_log.k_log, &store.read_framed_chunk(r).await?)?;
+                if name != segment.name {
+                    return Err(ObjectStorageError::BackendError(
+                        "opening segment read-back mismatch, the retiring tree is still the store".into(),
+                    ));
+                }
+            }
+        }
+        if Manifest::from_chunk(&store.read_framed_chunk(&manifest_ref).await?)? != opening {
+            return Err(ObjectStorageError::BackendError(
+                "opening manifest read-back mismatch, the retiring tree is still the store".into(),
+            ));
+        }
+
+        // 4. The superblock: from here the standing tree is the store.
+        let generation = opening.generation;
+        commit_superblock(&*store.inner, &store.k_pack, &Superblock { version: 1, generation, manifest: manifest_ref }).await?;
+        cache_state(&store.manifest_cache, Some((generation, Arc::new(opening))));
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl<S: LooseObjectSource + 'static> ObjectStorage for StandingStore<S> {
+    async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        match self.opening().await? {
+            Some(tree) => tree.get(key).await,
+            None => self.store.get(key).await,
+        }
+    }
+    async fn get_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
+        match self.opening().await? {
+            Some(tree) => tree.get_range(key, offset, length).await,
+            None => self.store.get_range(key, offset, length).await,
+        }
+    }
+    async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        match self.opening().await? {
+            Some(_) => Err(Self::refused("put", Some(key))),
+            None => self.store.put(key, data).await,
+        }
+    }
+    async fn begin_stream(&self, key: &Path) -> ObjectStorageResult<Option<Box<dyn ObjectSink>>> {
+        match self.opening().await? {
+            Some(_) => Err(Self::refused("streamed write", Some(key))),
+            None => self.store.begin_stream(key).await,
+        }
+    }
+    async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+        match self.opening().await? {
+            Some(_) => Err(Self::refused("delete", Some(key))),
+            None => self.store.delete(key).await,
+        }
+    }
+    async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        match self.opening().await? {
+            Some(tree) => tree.list(prefix).await,
+            None => self.store.list(prefix).await,
+        }
+    }
+    async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+        match self.opening().await? {
+            Some(tree) => tree.metadata(key).await,
+            None => self.store.metadata(key).await,
+        }
+    }
+    fn backend_name(&self) -> &str {
+        self.store.backend_name()
+    }
+}
+
+/// A verb that reads: the retiring tree's while it is the store, the
+/// standing tree's after.
+macro_rules! standing_read {
+    ($self:ident, $verb:ident ( $($arg:expr),* )) => {
+        match $self.opening().await? {
+            Some(tree) => tree.$verb($($arg),*).await,
+            None => $self.store.$verb($($arg),*).await,
+        }
+    };
+}
+
+/// A verb that writes: refused while the opening runs, naming it; the
+/// standing tree's after.
+macro_rules! standing_write {
+    ($self:ident, $what:expr, $key:expr, $verb:ident ( $($arg:expr),* )) => {
+        match $self.opening().await? {
+            Some(_) => Err(Self::refused($what, $key)),
+            None => SealedObjectAccess::$verb(&$self.store, $($arg),*).await,
+        }
+    };
+}
+
+#[async_trait]
+impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
+    async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        standing_read!(self, get_sealed(key))
+    }
+    async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+        standing_write!(self, "sealed write", Some(key), put_sealed(key, blob))
+    }
+    async fn delete_sealed(&self, key: &Path) -> ObjectStorageResult<()> {
+        standing_write!(self, "sealed delete", Some(key), delete_sealed(key))
+    }
+    async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        standing_read!(self, list_sealed(prefix))
+    }
+    async fn migrate_blinding(&self) -> ObjectStorageResult<usize> {
+        standing_write!(self, "migrating its keys", None, migrate_blinding())
+    }
+    async fn pack_loose(&self) -> ObjectStorageResult<Option<PackSummary>> {
+        standing_write!(self, "a packing pass", None, pack_loose())
+    }
+    async fn compact(&self) -> ObjectStorageResult<Option<CompactSummary>> {
+        standing_write!(self, "compaction", None, compact())
+    }
+    async fn recover_by_scan(&self) -> ObjectStorageResult<Option<ScanRecovery>> {
+        standing_write!(self, "scan recovery", None, recover_by_scan())
+    }
+    async fn snapshot(&self, keep_full_secs: u64, record_rows: &[Vec<u8>]) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        standing_write!(self, "a snapshot", None, snapshot(keep_full_secs, record_rows))
+    }
+    async fn purge(&self, path: &Path) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        standing_write!(self, "purge", Some(path), purge(path))
+    }
+    async fn reconcile(&self) -> ObjectStorageResult<Option<ReconcileSummary>> {
+        standing_write!(self, "a reconcile", None, reconcile())
+    }
+    async fn packs_holding(
+        &self,
+        kept: &(dyn for<'p> Fn(&'p str) -> bool + Send + Sync),
+    ) -> ObjectStorageResult<Option<BTreeMap<crate::StorageKey, Vec<String>>>> {
+        standing_read!(self, packs_holding(kept))
+    }
+    async fn retained_conflicts(&self) -> ObjectStorageResult<BTreeMap<String, Vec<String>>> {
+        standing_read!(self, retained_conflicts())
+    }
+    async fn read_retained(&self, key: &Path, content_id: &str) -> ObjectStorageResult<Bytes> {
+        standing_read!(self, read_retained(key, content_id))
+    }
+    async fn resolve_conflict(&self, key: &Path, keep: Option<&str>) -> ObjectStorageResult<()> {
+        standing_write!(self, "resolving a conflict on", Some(key), resolve_conflict(key, keep))
+    }
+    async fn set_keep_versions(&self, key: &Path, on: bool) -> ObjectStorageResult<()> {
+        standing_write!(self, "the keep-versions switch on", Some(key), set_keep_versions(key, on))
+    }
+    async fn keeps_versions(&self, key: &Path) -> ObjectStorageResult<bool> {
+        standing_read!(self, keeps_versions(key))
+    }
+    async fn versions(&self, key: &Path) -> ObjectStorageResult<Vec<FileVersion>> {
+        standing_read!(self, versions(key))
+    }
+    async fn logged(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        standing_read!(self, logged(key))
+    }
+    async fn read_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<Bytes> {
+        standing_read!(self, read_version(key, content_id))
+    }
+    async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
+        standing_write!(self, "restore", Some(key), restore_version(key, content_id))
+    }
+    async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
+        standing_read!(self, versions_cost(key))
+    }
+    async fn versions_cost_total(&self) -> ObjectStorageResult<u64> {
+        standing_read!(self, versions_cost_total())
+    }
+    async fn append_record_segment(&self, rows: &[Vec<u8>]) -> ObjectStorageResult<Option<u64>> {
+        standing_write!(self, "a record segment", None, append_record_segment(rows))
+    }
+    async fn scan_record_segments(&self) -> ObjectStorageResult<Vec<RecordSegmentView>> {
+        standing_read!(self, scan_record_segments())
     }
 }
 
@@ -10237,6 +10646,7 @@ mod tests {
             &old_named,
             CEK,
             derive_path_blind_key(&CEK),
+            None,
             kotton_wire::remote::KeyFormat::Blinded,
         );
         let again = crate::stack::build_retiring_tree(
@@ -10244,6 +10654,7 @@ mod tests {
             &old_named,
             CEK,
             derive_path_blind_key(&CEK),
+            None,
             kotton_wire::remote::KeyFormat::Blinded,
         );
         let other_over_old = PackedObjectStorage::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &old_named);
@@ -10313,5 +10724,553 @@ mod tests {
         assert_eq!(standing_alone.get(Path::new("photos/copy.jpg")).await.unwrap(), photo);
         assert_eq!(standing_alone.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"the version before the order");
         assert!(standing_alone.get(Path::new("photos/b.jpg")).await.is_err(), "the retiring file read without its tree");
+    }
+
+    // ── the opening ─────────────────────────────────────────────────────────
+
+    /// The log key of the standing pair, after the order.
+    const NEW_K_LOG: [u8; 32] = [0x3c; 32];
+
+    /// Every object on `shelf`, by key, as its bytes.
+    async fn shelf_bytes(shelf: &MemoryObjectStorage) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for key in shelf_keys(shelf).await {
+            out.insert(key.clone(), shelf.get(Path::new(&key)).await.unwrap().to_vec());
+        }
+        out
+    }
+
+    /// The person's store before the order, over `old`, keeping history.
+    fn store_before_the_order(old: &MemoryObjectStorage, named: &Backing) -> TestStore {
+        PackedObjectStorage::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), named).with_log("did:kel:zBefore", K_LOG)
+    }
+
+    /// The paths of [`a_tree_that_holds_everything`] and what each reads.
+    const EVERY_PATH: [&str; 8] = [
+        "notes/a.md",
+        "photos/b.jpg",
+        "notes/kept.md",
+        "doc.md",
+        "notes/gone.md",
+        "notes/back.md",
+        "notes/loose.md",
+        "notes/never.md",
+    ];
+
+    /// A tree before the order that holds one of everything a store holds:
+    /// packed files (one large), a file keeping two versions, a retained
+    /// conflict, a record segment, a tombstoned file, a file deleted and
+    /// written again since, and a loose write not yet packed.
+    async fn a_tree_that_holds_everything(old: &MemoryObjectStorage, named: &Backing) {
+        let before = store_before_the_order(old, named);
+        before.put(Path::new("notes/a.md"), b"kept before the order").await.unwrap();
+        before.put(Path::new("photos/b.jpg"), &noise(200 * 1024, 7)).await.unwrap();
+        before.put(Path::new("notes/kept.md"), b"the first version").await.unwrap();
+        before.put(Path::new("doc.md"), b"base").await.unwrap();
+        before.put(Path::new("notes/gone.md"), b"deleted before the order").await.unwrap();
+        before.put(Path::new("notes/back.md"), b"the version deleted").await.unwrap();
+        before.pack_loose().await.unwrap();
+        before.set_keep_versions(Path::new("notes/kept.md"), true).await.unwrap();
+        before.put(Path::new("notes/kept.md"), b"the second version").await.unwrap();
+        before.pack_loose().await.unwrap();
+
+        // A retained conflict: another device of the person's edits doc.md
+        // from the same base.
+        let other = device("did:kel:zOther");
+        ship_packs(&before, &other).await;
+        other.reconcile().await.unwrap();
+        other.put(Path::new("doc.md"), b"the other device's edit").await.unwrap();
+        other.pack_loose().await.unwrap();
+        before.put(Path::new("doc.md"), b"this device's edit").await.unwrap();
+        before.pack_loose().await.unwrap();
+        ship_packs(&other, &before).await;
+        assert_eq!(before.reconcile().await.unwrap().unwrap().conflicts, 1, "the fixture holds no conflict");
+
+        before.append_record_segment(&[b"a row before the order".to_vec()]).await.unwrap();
+        before.delete(Path::new("notes/gone.md")).await.unwrap();
+        before.delete(Path::new("notes/back.md")).await.unwrap();
+        before.put(Path::new("notes/back.md"), b"written again after the delete").await.unwrap();
+        before.put(Path::new("notes/loose.md"), b"written, never packed").await.unwrap();
+    }
+
+    /// The retiring tree over `old` under the keys before the order, as the
+    /// stack builds it, with its log key.
+    fn retiring_stack(old: &MemoryObjectStorage, named: &Backing) -> Arc<crate::stack::SealedRetiringTree> {
+        crate::stack::build_retiring_tree(old.clone(), named, CEK, derive_path_blind_key(&CEK), Some(K_LOG), kotton_wire::remote::KeyFormat::Blinded)
+    }
+
+    /// The standing store over `new` under the standing keys, as the stack
+    /// builds it, over the tree of keys 0.
+    fn standing_stack(
+        new: &MemoryObjectStorage,
+        named: &Backing,
+        tree: &Arc<crate::stack::SealedRetiringTree>,
+    ) -> Arc<crate::stack::SealedStandingStore> {
+        let log = kotton_context::LogIdentity { writer_did: "did:kel:zStanding".into(), k_log: NEW_K_LOG };
+        crate::stack::build_standing_store(
+            new.clone(),
+            named,
+            NEW_CEK,
+            derive_path_blind_key(&NEW_CEK),
+            Some(&log),
+            kotton_wire::remote::KeyFormat::Blinded,
+            &[(0, Arc::clone(tree))],
+        )
+    }
+
+    type StoppingStanding = StandingStore<BlindedObjectStorage<EncryptedObjectStorage<StoppingStore>>>;
+
+    /// A standing store over a shelf a test can stop partway through a call,
+    /// over `tree` for keys 0.
+    fn stopping_standing<R: LooseObjectSource + 'static>(tree: &Arc<RetiringTree<R>>, case: &str) -> (Arc<StoppingStanding>, MemoryObjectStorage, Stop) {
+        let shelf = StoppingStore::default();
+        let (objects, stop) = (shelf.objects.clone(), shelf.stop.clone());
+        let store = PackedObjectStorage::over(
+            BlindedObjectStorage::new(EncryptedObjectStorage::new(shelf, NEW_CEK), derive_path_blind_key(&NEW_CEK)),
+            derive_pack_key(&NEW_CEK),
+            &backing_named(case),
+        )
+        .with_retiring(0, Arc::clone(tree))
+        .with_log("did:kel:zStanding", NEW_K_LOG);
+        (Arc::new(StandingStore::new(store)), objects, stop)
+    }
+
+    /// What a reader of the store is answered: each path's bytes and size,
+    /// the listing (path and size), each path's versions and their bytes,
+    /// the retained conflicts and their bytes, and the record segments.
+    async fn as_the_person_reads<T: SyncableStore>(s: &T) -> Vec<String> {
+        let mut out = Vec::new();
+        for path in EVERY_PATH {
+            out.push(format!("{path}: {:?}", as_read(s, path).await));
+            let versions = s.versions(Path::new(path)).await.unwrap();
+            for v in &versions {
+                let bytes = s.read_version(Path::new(path), &v.content_id).await.unwrap();
+                out.push(format!("{path} version {v:?}: {bytes:?}"));
+            }
+        }
+        let mut listing: Vec<(String, u64)> = s.list(Path::new("")).await.unwrap().into_iter().map(|m| (m.key, m.size)).collect();
+        listing.sort();
+        out.push(format!("listing: {listing:?}"));
+        for (path, ids) in s.retained_conflicts().await.unwrap() {
+            for id in ids {
+                let bytes = s.read_retained(Path::new(&path), &id).await.unwrap();
+                out.push(format!("{path} retained {id}: {bytes:?}"));
+            }
+        }
+        out.push(format!("records: {:?}", s.scan_record_segments().await.unwrap()));
+        out
+    }
+
+    /// Whether `shelf` lists a superblock: a commit.
+    async fn holds_a_commit(shelf: &MemoryObjectStorage) -> bool {
+        shelf_keys(shelf).await.iter().any(|k| k.starts_with(SUPERBLOCK_PREFIX))
+    }
+
+    /// **What is filed after a removal does not open under the keys that
+    /// stood before it.** After the opening, a loose write, a packed write, a
+    /// streamed write, a record segment and a delete land on the standing
+    /// shelf. Not one object on it opens under the keys before the order: no
+    /// pack, no superblock, no tombstone set, no loose object, and no history
+    /// segment in any pack, the retiring tree's own carried over among them.
+    /// Each opens under the standing keys. The retiring shelf is byte for
+    /// byte what it was.
+    #[tokio::test]
+    async fn what_is_filed_after_a_removal_does_not_open_under_the_keys_that_stood_before_it() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("filed after a removal: the retiring tree"), backing_named("filed after a removal: the standing tree"));
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let retiring_before = shelf_bytes(&old).await;
+        let tree = retiring_stack(&old, &old_named);
+        let standing = standing_stack(&new, &new_named, &tree);
+        assert!(standing.open().await.unwrap(), "the opening did not commit");
+
+        let streamed = noise(300 * 1024, 9);
+        standing.put(Path::new("after/loose.md"), b"loose after the order").await.unwrap();
+        standing.put(Path::new("after/packed.md"), b"packed after the order").await.unwrap();
+        standing.pack_loose().await.unwrap();
+        standing.put(Path::new("after/loose.md"), b"loose after the order").await.unwrap();
+        let mut sink = standing.begin_stream(Path::new("after/streamed.bin")).await.unwrap().unwrap();
+        sink.push(&streamed).await.unwrap();
+        sink.commit().await.unwrap();
+        drop(sink);
+        standing.append_record_segment(&[b"a row after the order".to_vec()]).await.unwrap();
+        standing.delete(Path::new("notes/a.md")).await.unwrap();
+        assert_eq!(standing.get(Path::new("after/loose.md")).await.unwrap().as_ref(), b"loose after the order");
+        assert_eq!(standing.get(Path::new("after/packed.md")).await.unwrap().as_ref(), b"packed after the order");
+        assert_eq!(standing.get(Path::new("after/streamed.bin")).await.unwrap(), streamed);
+        assert_eq!(standing.scan_record_segments().await.unwrap().len(), 2, "the record segments before and after");
+
+        let (old_pack, new_pack) = (derive_pack_key(&CEK), derive_pack_key(&NEW_CEK));
+        let (mut packs, mut segments, mut loose, mut superblocks, mut tombstones) = (0, 0, 0, 0, 0);
+        for (key, blob) in shelf_bytes(&new).await {
+            match kind(&key) {
+                ObjectKind::ContentPack | ObjectKind::IndexPack => {
+                    packs += 1;
+                    assert!(open_pack(&old_pack, &blob).is_err(), "{key} opens under the pack key before the order");
+                    let plaintext = open_pack(&new_pack, &blob).unwrap();
+                    for (_, framed) in scan_chunks(&plaintext) {
+                        if matches!(unframe_chunk(framed), Ok((ChunkKind::HistorySegment, _))) {
+                            segments += 1;
+                            assert!(Segment::open(&K_LOG, framed).is_err(), "a segment in {key} opens under the log key before the order");
+                            Segment::open(&NEW_K_LOG, framed).unwrap();
+                        }
+                    }
+                }
+                ObjectKind::Superblock => {
+                    superblocks += 1;
+                    let reading = MemoryObjectStorage::new();
+                    reading.put(Path::new(&key), &blob).await.unwrap();
+                    assert!(!matches!(load_current_superblock(&reading, &old_pack).await, Ok(Some(_))), "{key} opens under the pack key before the order");
+                    assert!(load_current_superblock(&reading, &new_pack).await.unwrap().is_some());
+                }
+                _ if key == TOMBSTONES_KEY => {
+                    tombstones += 1;
+                    assert!(open_tombstones(&old_pack, &blob).is_err(), "the tombstone set opens under the pack key before the order");
+                    open_tombstones(&new_pack, &blob).unwrap();
+                }
+                _ => {
+                    loose += 1;
+                    let under = |cek| EncryptedObjectStorage::new(new.clone(), cek);
+                    assert!(under(CEK).get(Path::new(&key)).await.is_err(), "{key} opens under the content key before the order");
+                    under(NEW_CEK).get(Path::new(&key)).await.unwrap();
+                }
+            }
+        }
+        assert!(packs >= 3 && segments >= 4 && loose >= 1 && superblocks >= 1 && tombstones == 1, "{packs} packs, {segments} segments, {loose} loose, {superblocks} superblocks, {tombstones} sets");
+        let under_old = PackedObjectStorage::new(sealed_over(new.clone(), CEK), old_pack);
+        assert!(!matches!(under_old.manifest().await, Ok(Some(_))), "the standing tree opens under the keys before the order");
+        assert_eq!(shelf_bytes(&old).await, retiring_before, "the retiring shelf was written");
+    }
+
+    /// **What was filed before reads as it did from the moment the keys are
+    /// taken.** Bytes, listing, versions, retained conflicts and the log read
+    /// the same through the standing store before the opening, while it runs
+    /// (held at each of its writes) and after it, as through the retiring
+    /// tree. A loose write reads afterwards with the opening's time, so the
+    /// listing is compared on path and size.
+    #[tokio::test]
+    async fn what_was_filed_before_reads_as_it_did_from_the_moment_the_keys_are_taken() {
+        let old = MemoryObjectStorage::new();
+        let old_named = backing_named("reads as it did: the retiring tree");
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let tree = retiring_stack(&old, &old_named);
+        let as_it_was = as_the_person_reads(&*tree).await;
+        assert!(as_it_was.iter().any(|l| l.starts_with("notes/kept.md version")), "the fixture keeps no version");
+        assert!(as_it_was.iter().any(|l| l.contains("retained")), "the fixture retains no conflict");
+
+        // Held at each write of the opening in turn: the tombstone set, two
+        // loose objects, the index pack, the superblock.
+        for write in 0..5 {
+            let (standing, shelf, stop) = stopping_standing(&tree, &format!("reads as it did: held at write {write}"));
+            assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "before the opening");
+            stop.hold_after(write);
+            let opening = tokio::spawn({
+                let standing = Arc::clone(&standing);
+                async move { standing.open().await }
+            });
+            stop.held().await;
+            assert!(!holds_a_commit(&shelf).await, "held at write {write}, the standing shelf holds a commit");
+            assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "while the opening is held at write {write}");
+            stop.release();
+            assert!(opening.await.unwrap().unwrap());
+            assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "after the opening held at write {write}");
+        }
+    }
+
+    /// **A delete after the opening holds over a file only the retiring tree
+    /// places**, and holds when the stores are built again, after a packing
+    /// pass, and when built again after that.
+    #[tokio::test]
+    async fn a_delete_after_the_opening_holds_over_a_file_only_the_retiring_tree_places() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("a delete holds: the retiring tree"), backing_named("a delete holds: the standing tree"));
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let note = Path::new("notes/a.md");
+        let gone = |s: &str| format!("{s}: notes/a.md still reads");
+        {
+            let tree = retiring_stack(&old, &old_named);
+            let standing = standing_stack(&new, &new_named, &tree);
+            standing.open().await.unwrap();
+            let (_, opening) = standing.store.manifest().await.unwrap().unwrap();
+            assert!(opening.files[&"notes/a.md".to_string()].chunks.iter().all(|r| opening.retiring.contains_key(&r.pack_id)), "the file is not placed only in the retiring tree");
+            standing.delete(note).await.unwrap();
+            assert!(matches!(standing.get(note).await, Err(ObjectStorageError::NotFound(_))), "{}", gone("after the delete"));
+            assert!(!standing.list(Path::new("")).await.unwrap().iter().any(|m| m.key == "notes/a.md"), "listed after the delete");
+        }
+        for when in ["built again", "after a packing pass", "built again after the pass"] {
+            let tree = retiring_stack(&old, &old_named);
+            let standing = standing_stack(&new, &new_named, &tree);
+            assert!(!standing.open().await.unwrap(), "{when}: the opening ran again");
+            if when == "after a packing pass" {
+                standing.pack_loose().await.unwrap();
+            }
+            assert!(matches!(standing.get(note).await, Err(ObjectStorageError::NotFound(_))), "{}", gone(when));
+            assert!(!standing.list(Path::new("")).await.unwrap().iter().any(|m| m.key == "notes/a.md"), "{when}: listed");
+            assert_eq!(tree.get(note).await.unwrap().as_ref(), b"kept before the order", "{when}: the retiring tree changed");
+        }
+    }
+
+    /// **The opening stopped at each write leaves the retiring tree the
+    /// store.** Stopped at the tombstone set's write, each loose object's
+    /// put, the index pack's write and the superblock's write: the standing
+    /// shelf holds no commit, the retiring shelf is byte for byte what it
+    /// was, every file reads as the tree reads it, and a write is refused
+    /// naming the opening. Asked again, the opening ends with every file
+    /// reading.
+    #[tokio::test]
+    async fn the_opening_stopped_at_each_write_leaves_the_retiring_tree_the_store() {
+        let old = MemoryObjectStorage::new();
+        let old_named = backing_named("the opening stopped: the retiring tree");
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let retiring_before = shelf_bytes(&old).await;
+        let tree = retiring_stack(&old, &old_named);
+        let as_it_was = as_the_person_reads(&*tree).await;
+
+        let mut stopped_at = 0;
+        loop {
+            let (standing, shelf, stop) = stopping_standing(&tree, &format!("the opening stopped at write {stopped_at}"));
+            stop.after(stopped_at);
+            if standing.open().await.is_ok() {
+                break;
+            }
+            assert!(!holds_a_commit(&shelf).await, "stopped at write {stopped_at}, the standing shelf holds a commit");
+            assert_eq!(shelf_bytes(&old).await, retiring_before, "stopped at write {stopped_at}, the retiring shelf was written");
+            assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "stopped at write {stopped_at}");
+            for (what, refused) in [
+                ("a put", standing.put(Path::new("notes/new.md"), b"during the opening").await),
+                ("a delete", standing.delete(Path::new("notes/a.md")).await),
+                ("a streamed write", standing.begin_stream(Path::new("notes/new.md")).await.map(|_| ())),
+                ("a packing pass", standing.pack_loose().await.map(|_| ())),
+            ] {
+                match refused {
+                    Err(ObjectStorageError::PermissionDenied(m)) => assert!(m.contains(OPENING_REFUSAL), "{what}: {m}"),
+                    other => panic!("stopped at write {stopped_at}, {what} was taken: {other:?}"),
+                }
+            }
+            stop.resume();
+            assert!(standing.open().await.unwrap(), "asked again after write {stopped_at}, the opening did not commit");
+            assert!(holds_a_commit(&shelf).await);
+            assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "asked again after write {stopped_at}");
+            stopped_at += 1;
+        }
+        // The tombstone set, two loose objects, one index pack, the superblock.
+        assert_eq!(stopped_at, 5, "the opening made other writes than the five");
+    }
+
+    /// **An opening asked again after the standing tree took a write changes
+    /// nothing.** After a put, a put over a path the set tombstones, a delete
+    /// of a loose object the opening moved, a delete of a file only the
+    /// retiring tree places and a packing pass, the opening is asked of
+    /// stores built anew over both backings: it writes nothing, both shelves
+    /// are byte for byte what they were, and every path reads as before.
+    #[tokio::test]
+    async fn an_opening_asked_again_after_the_standing_tree_took_a_write_changes_nothing() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("asked again after a write: the retiring tree"), backing_named("asked again after a write: the standing tree"));
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let as_it_reads = {
+            let tree = retiring_stack(&old, &old_named);
+            let standing = standing_stack(&new, &new_named, &tree);
+            standing.open().await.unwrap();
+            standing.put(Path::new("notes/new.md"), b"after the order").await.unwrap();
+            standing.put(Path::new("notes/gone.md"), b"back after the order").await.unwrap();
+            standing.delete(Path::new("notes/loose.md")).await.unwrap();
+            standing.delete(Path::new("notes/a.md")).await.unwrap();
+            standing.pack_loose().await.unwrap();
+            let mut reads = as_the_person_reads(&*standing).await;
+            reads.push(format!("{:?}", as_read(&*standing, "notes/new.md").await));
+            reads
+        };
+        assert!(as_it_reads.iter().any(|l| l.starts_with("notes/gone.md: (Some(")), "the put over a tombstoned path does not read");
+        let (old_then, new_then) = (shelf_bytes(&old).await, shelf_bytes(&new).await);
+
+        let tree = retiring_stack(&old, &old_named);
+        let standing = standing_stack(&new, &new_named, &tree);
+        let opened = standing.open().await.unwrap();
+        assert_eq!(shelf_bytes(&old).await, old_then, "the retiring shelf changed");
+        assert_eq!(shelf_bytes(&new).await, new_then, "the standing shelf changed");
+        assert!(!opened, "the opening ran again over a standing tree");
+        let mut reads = as_the_person_reads(&*standing).await;
+        reads.push(format!("{:?}", as_read(&*standing, "notes/new.md").await));
+        assert_eq!(reads, as_it_reads);
+    }
+
+    /// **An opening begun again carries what the retiring tree holds then.**
+    /// A first run stops after the loose objects are on the standing shelf;
+    /// one of them then leaves the retiring tree. The opening asked again
+    /// carries the tree as it is: that loose object is not in the standing
+    /// tree, and the other reads.
+    #[tokio::test]
+    async fn an_opening_begun_again_carries_what_the_retiring_tree_holds_then() {
+        let old = MemoryObjectStorage::new();
+        let old_named = backing_named("begun again: the retiring tree");
+        let before = store_before_the_order(&old, &old_named);
+        before.put(Path::new("notes/stays.md"), b"held when the opening began again").await.unwrap();
+        before.put(Path::new("notes/left.md"), b"held when the opening first ran").await.unwrap();
+        let tree = retiring_stack(&old, &old_named);
+        let (standing, shelf, stop) = stopping_standing(&tree, "begun again: the standing tree");
+
+        // The tombstone set and both loose objects, then the stop.
+        stop.after(3);
+        assert!(standing.open().await.is_err());
+        let left_behind = standing.store.inner.list_loose().await.unwrap();
+        assert_eq!(left_behind.len(), 2, "the first run did not leave both loose objects");
+        assert!(!holds_a_commit(&shelf).await);
+
+        before.delete(Path::new("notes/left.md")).await.unwrap();
+        stop.resume();
+        assert!(standing.open().await.unwrap());
+        assert!(matches!(standing.get(Path::new("notes/left.md")).await, Err(ObjectStorageError::NotFound(_))), "what the tree no longer holds is in the standing tree");
+        let loose: Vec<String> = standing.store.inner.list_loose().await.unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(loose, vec!["notes/stays.md".to_string()]);
+        assert_eq!(standing.get(Path::new("notes/stays.md")).await.unwrap().as_ref(), b"held when the opening began again");
+    }
+
+    /// **A deletion carried by the opening keeps its time.** The tree's set
+    /// holds a deletion made long before the order. After the opening and
+    /// the standing tree's next packing pass, the log records the delete at
+    /// that time, not at the opening's.
+    #[tokio::test]
+    async fn a_deletion_carried_by_the_opening_keeps_its_time() {
+        const DELETED_AT: u64 = 1_000_000;
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("a carried deletion: the retiring tree"), backing_named("a carried deletion: the standing tree"));
+        let before = store_before_the_order(&old, &old_named);
+        before.put(Path::new("notes/gone.md"), b"deleted long before the order").await.unwrap();
+        before.put(Path::new("notes/a.md"), b"kept").await.unwrap();
+        before.pack_loose().await.unwrap();
+        let mut set = Tombstones::default();
+        set.deleted.insert("notes/gone.md".into(), DELETED_AT);
+        before.save_tombstones(&set).await.unwrap();
+
+        let tree = retiring_stack(&old, &old_named);
+        let standing = standing_stack(&new, &new_named, &tree);
+        standing.open().await.unwrap();
+        assert!(matches!(standing.get(Path::new("notes/gone.md")).await, Err(ObjectStorageError::NotFound(_))));
+        standing.pack_loose().await.unwrap();
+
+        let (_, manifest) = standing.store.manifest().await.unwrap().unwrap();
+        let mut deletes = Vec::new();
+        for r in &manifest.log {
+            let segment = Segment::from_chunk(&NEW_K_LOG, &standing.store.read_framed_chunk(r).await.unwrap()).unwrap();
+            for entry in segment.entries {
+                if let HistoryEntry::ObjectDelete { path, at, .. } = entry {
+                    deletes.push((path, at));
+                }
+            }
+        }
+        assert_eq!(deletes, vec![("notes/gone.md".to_string(), DELETED_AT)], "the deletion's time was not kept");
+    }
+
+    /// **An opening over a tree whose segments it cannot open refuses and
+    /// writes nothing**: a tree built without its log key, and one built
+    /// with another key.
+    #[tokio::test]
+    async fn an_opening_over_a_tree_whose_segments_it_cannot_open_refuses_and_writes_nothing() {
+        let old = MemoryObjectStorage::new();
+        let old_named = backing_named("segments it cannot open: the retiring tree");
+        a_tree_that_holds_everything(&old, &old_named).await;
+        let retiring_before = shelf_bytes(&old).await;
+        for (what, k_log) in [("no log key", None), ("another log key", Some([0x77; 32]))] {
+            let tree = crate::stack::build_retiring_tree(old.clone(), &old_named, CEK, derive_path_blind_key(&CEK), k_log, kotton_wire::remote::KeyFormat::Blinded);
+            let new = MemoryObjectStorage::new();
+            let standing = standing_stack(&new, &backing_named(&format!("segments it cannot open: {what}")), &tree);
+            match standing.open().await {
+                Err(ObjectStorageError::BackendError(m)) => assert!(m.contains("cannot open the retiring tree's history"), "{what}: {m}"),
+                other => panic!("{what}: the opening was not refused: {other:?}"),
+            }
+            assert!(shelf_keys(&new).await.is_empty(), "{what}: the opening wrote to the standing shelf");
+            assert_eq!(shelf_bytes(&old).await, retiring_before, "{what}: the retiring shelf was written");
+            assert_eq!(standing.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"kept before the order", "{what}: the tree is not the store");
+        }
+    }
+
+    /// **Scan recovery resolves a retiring placement through the tree it
+    /// was given**, and adopts no manifest that places a pack in a tree it
+    /// was not given. The standing shelf loses its superblocks; a store over
+    /// it not given the tree finds the manifest and adopts none of it; one
+    /// given the tree adopts it, and every file reads.
+    #[tokio::test]
+    async fn scan_recovery_resolves_a_retiring_placement_through_the_tree_it_was_given() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("scan recovery: the retiring tree"), backing_named("scan recovery: the standing tree"));
+        a_tree_before_the_order(&old, &old_named, &[("notes/a.md", b"kept before the order"), ("photos/b.jpg", &noise(100 * 1024, 4))]).await;
+        let tree = Arc::new(RetiringTree::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &old_named));
+        {
+            let standing = StandingStore::new(standing_over(&new, &new_named, Some(Arc::clone(&tree))));
+            standing.open().await.unwrap();
+        }
+        for key in shelf_keys(&new).await {
+            if key.starts_with(SUPERBLOCK_PREFIX) {
+                new.delete(Path::new(&key)).await.unwrap();
+            }
+        }
+
+        let not_given = standing_over::<SealedOver<MemoryObjectStorage>>(&new, &backing_named("scan recovery: a store not given the tree"), None);
+        let found = not_given.recover_by_scan().await.unwrap().unwrap();
+        assert!(found.manifests_found >= 1, "the opening manifest was not found");
+        assert_eq!((found.generation, found.files_recovered), (0, 0), "a manifest placing a pack in a tree not given was adopted");
+        assert!(!holds_a_commit(&new).await);
+
+        let given = standing_over(&new, &backing_named("scan recovery: a store given the tree"), Some(Arc::clone(&tree)));
+        let recovered = given.recover_by_scan().await.unwrap().unwrap();
+        assert_eq!(recovered.files_recovered, 2, "the opening manifest was not adopted");
+        assert!(holds_a_commit(&new).await);
+        assert_eq!(given.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"kept before the order");
+        assert_eq!(given.get(Path::new("photos/b.jpg")).await.unwrap(), noise(100 * 1024, 4));
+    }
+
+    /// **The stack builds a standing store over each retiring tree it is
+    /// given**, one pack store per backing. Given trees of keys 0 and 1, the
+    /// store reads a pack placed in either through that tree, opens from
+    /// the tree of the highest generation, and keeps its rules with its own
+    /// backing's, as each tree keeps its own.
+    #[tokio::test]
+    async fn the_stack_builds_a_standing_store_over_each_retiring_tree_it_is_given() {
+        const FIRST_CEK: [u8; 32] = [0x55; 32];
+        let (first, old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let first_named = backing_named("the stack builds a standing store: the tree of keys 0");
+        let (old_named, new_named) = (backing_named("the stack builds a standing store: the tree of keys 1"), backing_named("the stack builds a standing store: the standing tree"));
+        {
+            let earliest = PackedObjectStorage::over(sealed_over(first.clone(), FIRST_CEK), derive_pack_key(&FIRST_CEK), &first_named);
+            earliest.put(Path::new("notes/first.md"), b"under keys 0").await.unwrap();
+            earliest.pack_loose().await.unwrap();
+        }
+        a_tree_before_the_order(&old, &old_named, &[("notes/a.md", b"under keys 1")]).await;
+        let keys_0 = crate::stack::build_retiring_tree(first.clone(), &first_named, FIRST_CEK, derive_path_blind_key(&FIRST_CEK), None, kotton_wire::remote::KeyFormat::Blinded);
+        let keys_1 = crate::stack::build_retiring_tree(old.clone(), &old_named, CEK, derive_path_blind_key(&CEK), None, kotton_wire::remote::KeyFormat::Blinded);
+        let standing = crate::stack::build_standing_store(
+            new.clone(),
+            &new_named,
+            NEW_CEK,
+            derive_path_blind_key(&NEW_CEK),
+            None,
+            kotton_wire::remote::KeyFormat::Blinded,
+            &[(0, Arc::clone(&keys_0)), (1, Arc::clone(&keys_1))],
+        );
+        assert_eq!(standing.store.retiring.keys().copied().collect::<Vec<_>>(), vec![0, 1], "a tree it was given is not beneath it");
+        assert!(Arc::ptr_eq(&standing.store.state, &PackState::of(&new_named, derive_pack_key(&NEW_CEK))), "the standing store is not its backing's one pack store");
+        assert!(Arc::ptr_eq(&keys_0.store.state, &PackState::of(&first_named, derive_pack_key(&FIRST_CEK))));
+        assert!(Arc::ptr_eq(&keys_1.store.state, &PackState::of(&old_named, derive_pack_key(&CEK))));
+        assert!(!Arc::ptr_eq(&standing.store.state, &keys_1.store.state) && !Arc::ptr_eq(&keys_0.store.state, &keys_1.store.state), "two backings share a pack store");
+
+        // Before the opening the tree of keys 1 is the store; after it, the
+        // standing tree is, its packs placed in that tree.
+        assert_eq!(standing.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"under keys 1");
+        assert!(standing.open().await.unwrap());
+        let (_, opening) = standing.store.manifest().await.unwrap().unwrap();
+        assert!(opening.retiring.values().all(|generation| *generation == 1) && !opening.retiring.is_empty(), "{:?}", opening.retiring);
+        assert_eq!(standing.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"under keys 1");
+        assert!(matches!(standing.get(Path::new("notes/first.md")).await, Err(ObjectStorageError::NotFound(_))), "the opening carried the tree of keys 0");
+
+        // A pack a manifest places in the tree of keys 0 is read through it.
+        let (_, earliest) = keys_0.store.manifest().await.unwrap().unwrap();
+        let mut placed = (*earliest).clone();
+        let pack = placed.files["notes/first.md"].chunks[0].pack_id.clone();
+        placed.retiring.insert(pack.clone(), 0);
+        let plaintext = standing.store.open_placed(&placed, &pack).await.unwrap();
+        let r = &placed.files["notes/first.md"].chunks[0];
+        framed_from_plaintext(&plaintext, r).unwrap();
+        assert!(!shelf_keys(&new).await.contains(pack.as_str()), "the pack was read from the standing shelf");
     }
 }
