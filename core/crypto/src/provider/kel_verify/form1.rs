@@ -833,6 +833,13 @@ pub struct Holder {
     roots: BTreeMap<[u8; 32], Option<u64>>,
     /// The recovery rotations of the chain it holds, by digest.
     acted: BTreeMap<[u8; 32], Acted>,
+    /// How long it holds a recovery rotation whose backing is not current.
+    hold_for: u64,
+    /// How long after a root was replaced it honours a backing shown under it.
+    answer_for: u64,
+    /// Each move it made: when, from which chain, to which.
+    #[cfg(test)]
+    moves: Vec<(u64, Chain, Chain)>,
 }
 
 impl std::fmt::Debug for Holder {
@@ -853,12 +860,32 @@ impl Holder {
     /// force only the signers' root the chain ends under, and holds every recovery rotation in it
     /// as settled. A rotation in it that it cannot check it keeps beside, marked.
     pub fn new(chain: Chain, now: u64) -> Self {
+        Self::with_periods(chain, now, HOLD, ANSWER)
+    }
+
+    /// The same, holding a rotation for `hold` and honouring a backing under a replaced root for
+    /// `answer` where version 1 says seven days and 30.
+    fn with_periods(chain: Chain, now: u64, hold: u64, answer: u64) -> Self {
         let held = checked_part(&chain);
         let shown = (now, 0);
         let beside = if held == chain { Vec::new() } else { vec![KeptChain { chain, shown, left: None }] };
         let roots = BTreeMap::from([(set_by(&held, held.taken.len() - 1), None)]);
         let acted = rotations(&held, 0).map(|(_, d)| (d, Acted { on: None, honoured: true })).collect();
-        Self { held, held_shown: shown, beside, now, shows: 0, not_kept: 0, first_shown: BTreeMap::new(), roots, acted }
+        Self {
+            held,
+            held_shown: shown,
+            beside,
+            now,
+            shows: 0,
+            not_kept: 0,
+            first_shown: BTreeMap::new(),
+            roots,
+            acted,
+            hold_for: hold,
+            answer_for: answer,
+            #[cfg(test)]
+            moves: Vec::new(),
+        }
     }
 
     /// The chain it holds.
@@ -880,7 +907,7 @@ impl Holder {
     /// it ends, the earliest first.
     pub fn at(&mut self, now: u64) {
         while let Some(due) =
-            self.first_shown.values().map(|&(t, _)| t.saturating_add(HOLD)).filter(|&d| d > self.now && d <= now).min()
+            self.first_shown.values().map(|&(t, _)| t.saturating_add(self.hold_for)).filter(|&d| d > self.now && d <= now).min()
         {
             self.now = due;
             self.settle();
@@ -921,7 +948,7 @@ impl Holder {
         if is_prefix(chain, &self.held) {
             let Some((_, d)) = rotations(chain, 0).last() else { return Answer::Holds { acted: None, answer_until: None } };
             let a = self.acted.get(&d).copied().unwrap_or(Acted { on: None, honoured: true });
-            let answer_until = a.on.filter(|_| !a.honoured).map(|t| t.saturating_add(ANSWER));
+            let answer_until = a.on.filter(|_| !a.honoured).map(|t| t.saturating_add(self.answer_for));
             return Answer::Holds { acted: a.on, answer_until };
         }
         if !self.beside.iter().any(|k| is_prefix(chain, &k.chain)) {
@@ -931,7 +958,7 @@ impl Holder {
             return Answer::Behind(m.why);
         }
         match self.holding(chain) {
-            Some(t) => Answer::Held { shown: t, until: t.saturating_add(HOLD) },
+            Some(t) => Answer::Held { shown: t, until: t.saturating_add(self.hold_for) },
             None => Answer::Kept,
         }
     }
@@ -942,7 +969,7 @@ impl Holder {
     fn holding(&self, c: &Chain) -> Option<u64> {
         let (j, d) = rotations(c, parting(c, &self.held)).next()?;
         let (t, _) = *self.first_shown.get(&d)?;
-        let held = self.now < t.saturating_add(HOLD)
+        let held = self.now < t.saturating_add(self.hold_for)
             && !self.current(c, j)
             && settle(&beginning(c, j + 1), &self.held) == Ok(Settled::First);
         held.then_some(t)
@@ -989,7 +1016,7 @@ impl Holder {
                 first.and_then(|(j, d)| {
                     let to = beginning(&c, j + 1);
                     let shown = self.first_shown.get(&d).copied();
-                    let ended = shown.is_some_and(|(t, _)| t.saturating_add(HOLD) <= self.now);
+                    let ended = shown.is_some_and(|(t, _)| t.saturating_add(self.hold_for) <= self.now);
                     let acts = self.current(&c, j) || ended;
                     (acts && settle(&to, &self.held) == Ok(Settled::First))
                         .then(|| ((true, shown.unwrap_or((self.now, self.shows)), j + 1), to))
@@ -1028,6 +1055,8 @@ impl Holder {
     /// Take `to` in place of the chain held, from the parting on, and keep the one held beside,
     /// in its place among those kept by when it was first kept, as the chain the side last left.
     fn act(&mut self, to: Chain) {
+        #[cfg(test)]
+        self.moves.push((self.now, self.held.clone(), to.clone()));
         let p = parting(&self.held, &to);
         let taken: Vec<_> = rotations(&to, p).collect();
         for (j, d) in taken {
@@ -1063,7 +1092,7 @@ impl Holder {
 
     /// Whether less than 30 days have passed since `t`.
     fn within_answer(&self, t: u64) -> bool {
-        self.now.saturating_sub(t) < ANSWER
+        self.now.saturating_sub(t) < self.answer_for
     }
 
     /// Whether the side honours the backing of the rotation at `j` of `c`: the root its device is
