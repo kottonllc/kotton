@@ -246,6 +246,155 @@ pub const ROWS: &[Row] = &[
     },
 ];
 
+/// A key reached from one function alone, where the crate it lives in is one every crate may
+/// depend on: its type, and the names that sign or check by it, are named outside the file that
+/// defines them only inside that function. The [`Row`] halves above hold crates; this holds a
+/// function, inside a crate the others already allow.
+///
+/// Read over every `.rs` file of the trees [`ROOTS`] lists, with comments and string contents
+/// blanked, outside the home file, outside files under a `tests` or `benches` directory or named
+/// `tests.rs`, and outside `#[cfg(test)] mod` blocks: each whole-word naming of a name the row
+/// lists lies in the caller's file, between its `fn` and the end of its body. The caller names
+/// at least one of them, so a check that finds the function gone or renamed fails rather than
+/// holding nothing. Its limits are [`Row`]'s fourth half's: a name it does not list, a use by
+/// inference or through a generic, and a call a macro writes are not read.
+#[derive(Debug, Clone, Copy)]
+pub struct CallerRow {
+    /// The file the key's type and its names are defined in, relative to the workspace root.
+    pub home_file: &'static str,
+    /// The type that carries the key.
+    pub key_type: &'static str,
+    /// The names, the type's among them, that are named only in the caller.
+    pub names: &'static [&'static str],
+    /// The one function that may name them: (file, function).
+    pub caller: (&'static str, &'static str),
+    /// What a violation is told.
+    pub hint: &'static str,
+}
+
+/// The keys reached from one function.
+pub const CALLERS: &[CallerRow] = &[
+    // A phrase's kept key signs a recovery rotation and nothing else, and its signing takes
+    // about 0.8 s: the function that writes a recovery rotation is the one place it is held and
+    // signs, over the rotation's tagged bytes, which its type takes and no other message.
+    CallerRow {
+        home_file: "core/crypto/src/provider/kept_pair.rs",
+        key_type: "KeptSigningKey",
+        names: &["KeptSigningKey", "sign_rotation"],
+        caller: ("core/crypto/src/provider/kel_verify/form1.rs", "write_recovery_rotation"),
+        hint: "A kept key signs in `kel_verify::form1::write_recovery_rotation` alone, over a \
+               recovery rotation's tagged bytes; a runtime calls that function under \
+               `spawn_blocking`. Hand it the key there, or add the new caller to the row in \
+               xtask/src/key_reach_check.rs with the reason it must hold the key.",
+    },
+    // A kept key's signature is checked where a recovery rotation is checked, and nowhere else.
+    CallerRow {
+        home_file: "core/crypto/src/provider/kept_pair.rs",
+        key_type: "KeptKey",
+        names: &["verify_rotation"],
+        caller: ("core/crypto/src/provider/kel_verify/form1.rs", "rotation"),
+        hint: "A kept key's signature is checked in `kel_verify::form1`'s check of a recovery \
+               rotation alone; check a rotation through `kel_verify::form1::check`.",
+    },
+];
+
+/// Hold every caller row to the tree under `root`.
+pub fn check_callers(root: &Path, rows: &[CallerRow]) -> Outcome {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for tree in ROOTS {
+        let dir = root.join(tree);
+        if dir.exists() {
+            crate::collect_files(&dir, &mut files);
+        }
+    }
+    let sources: Vec<(String, String)> = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+        .filter_map(|f| {
+            let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+            Some((rel.trim_start_matches("./").to_string(), std::fs::read_to_string(f).ok()?))
+        })
+        .collect();
+    hold_callers(rows, &sources)
+}
+
+/// Whether `path` is a test's own file: under a `tests` or `benches` directory, or `tests.rs`.
+fn is_test_source(path: &str) -> bool {
+    path.split('/').any(|c| c == "tests" || c == "benches") || path.ends_with("/tests.rs")
+}
+
+fn hold_callers(rows: &[CallerRow], sources: &[(String, String)]) -> Outcome {
+    let mut outcome = Outcome::default();
+    for row in rows {
+        let mut violations = Vec::new();
+        let mut in_caller = 0usize;
+        for (rel, content) in sources {
+            if rel == row.home_file || is_test_source(rel) {
+                continue;
+            }
+            let code = crate::relay_address_check::blank(content);
+            let b = code.as_bytes();
+            let tests = crate::docs_present_check::test_modules(content);
+            let line_of = |at: usize| 1 + b[..at].iter().filter(|&&c| c == b'\n').count();
+            // The caller's span: from its `fn` to the end of its body.
+            let span = (rel == row.caller.0)
+                .then(|| {
+                    let fns = crate::relay_address_check::functions(b);
+                    let (_, open, end) = fns.iter().find(|(name, _, _)| name == row.caller.1)?;
+                    let head = format!("fn {}", row.caller.1);
+                    let start = code[..*open].rfind(&head)?;
+                    Some((start, *end))
+                })
+                .flatten();
+            for name in row.names {
+                let mut from = 0;
+                while let Some(found) = code[from..].find(name) {
+                    let at = from + found;
+                    from = at + name.len();
+                    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                    if (at > 0 && ident(b[at - 1])) || b.get(from).is_some_and(|&c| ident(c)) {
+                        continue;
+                    }
+                    let line = line_of(at);
+                    if tests.iter().any(|&(a, z)| (a..=z).contains(&line)) {
+                        continue;
+                    }
+                    if span.is_some_and(|(s, e)| (s..e).contains(&at)) {
+                        in_caller += 1;
+                        continue;
+                    }
+                    violations.push(format!(
+                        "{rel}:{line}  names {name}, which reaches {}; only `{}` in {} may",
+                        row.key_type, row.caller.1, row.caller.0
+                    ));
+                }
+            }
+        }
+        if in_caller == 0 {
+            violations.push(format!(
+                "found no naming of {:?} in `{}` in {}: the caller moved or is gone, and a row \
+                 that finds no caller holds nothing. Point CALLERS in xtask/src/key_reach_check.rs at it.",
+                row.names, row.caller.1, row.caller.0
+            ));
+        }
+        if violations.is_empty() {
+            outcome.held.push(format!(
+                "key-reach-check: OK — {} is reached through {} in `{}` ({}) alone, outside its home \
+                 {} and tests.",
+                row.key_type,
+                row.names.join(", "),
+                row.caller.1,
+                row.caller.0,
+                row.home_file
+            ));
+        } else {
+            outcome.hints.push(row.hint);
+        }
+        outcome.violations.extend(violations);
+    }
+    outcome
+}
+
 /// The trees read, relative to the workspace root.
 pub const ROOTS: &[&str] = &["core", "client", "guest", "system", "infra", "tests"];
 
@@ -260,7 +409,11 @@ pub struct Outcome {
 
 /// Run the check from the workspace root and exit 1 on any violation.
 pub fn run() {
-    let outcome = check(Path::new("."), ROWS);
+    let mut outcome = check(Path::new("."), ROWS);
+    let callers = check_callers(Path::new("."), CALLERS);
+    outcome.held.extend(callers.held);
+    outcome.violations.extend(callers.violations);
+    outcome.hints.extend(callers.hints);
     for line in &outcome.held {
         println!("{line}");
     }
@@ -856,6 +1009,64 @@ fn contains_word(text: &str, word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{hold_callers, CallerRow, CALLERS};
+
+    const CALLER: CallerRow = CallerRow {
+        home_file: "core/key/src/pair.rs",
+        key_type: "Kept",
+        names: &["Kept", "sign_it"],
+        caller: ("core/key/src/write.rs", "write"),
+        hint: "",
+    };
+
+    fn files(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("core/key/src/pair.rs".to_string(), "pub struct Kept;\nimpl Kept { pub fn sign_it(&self) {} }\n".to_string()),
+            ("core/key/src/write.rs".to_string(), "/// Kept is named here.\npub fn write(\n    k: &Kept,\n) {\n    k.sign_it();\n}\n".to_string()),
+        ];
+        out.extend(extra.iter().map(|(a, b)| (a.to_string(), b.to_string())));
+        out
+    }
+
+    /// The type and its names are named in the caller, its signature included, and in tests.
+    #[test]
+    fn a_caller_row_holds_where_the_caller_alone_names_the_key() {
+        let held = hold_callers(&[CALLER], &files(&[
+            ("core/key/src/other.rs", "// Kept in a comment, and \"sign_it\" in a string.\nfn other() {}\n#[cfg(test)]\nmod tests {\n    fn t(k: &Kept) { k.sign_it() }\n}\n"),
+            ("core/key/src/x/tests.rs", "fn t(k: &Kept) {}\n"),
+            ("core/key/tests/it.rs", "fn t(k: &Kept) {}\n"),
+        ]));
+        assert!(held.violations.is_empty(), "{:?}", held.violations);
+        assert_eq!(held.held.len(), 1);
+    }
+
+    /// A naming outside the caller, in its file or another, is refused; so is a row whose caller
+    /// is gone.
+    #[test]
+    fn a_caller_row_refuses_a_naming_outside_the_caller() {
+        let found = hold_callers(&[CALLER], &files(&[
+            ("core/other/src/lib.rs", "use key::Kept;\nfn f(k: &key::Kept) { k.sign_it() }\n"),
+        ]));
+        assert_eq!(found.violations.len(), 3, "{:?}", found.violations);
+        assert!(found.violations[0].starts_with("core/other/src/lib.rs:1  names Kept"));
+        let mut tree = files(&[]);
+        tree[1].1.push_str("fn after(k: &Kept) {}\n");
+        assert_eq!(hold_callers(&[CALLER], &tree).violations.len(), 1);
+        tree[1].1 = "fn renamed(k: &Kept) { k.sign_it() }\n".to_string();
+        let gone = hold_callers(&[CALLER], &tree).violations;
+        assert!(gone.iter().any(|v| v.contains("the caller moved or is gone")), "{gone:?}");
+    }
+
+    /// The tree's rows name files that are there.
+    #[test]
+    fn the_caller_rows_name_files_in_the_tree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for row in CALLERS {
+            assert!(root.join(row.home_file).exists(), "{}", row.home_file);
+            assert!(root.join(row.caller.0).exists(), "{}", row.caller.0);
+        }
+    }
+
     use super::*;
 
     const ROW: Row = Row {

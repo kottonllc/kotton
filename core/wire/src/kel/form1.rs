@@ -6,9 +6,14 @@
 //! and the recovery authorities' under the commitment. An identity's identifier is its
 //! inception's digest, carried as one byte that says the form and the 32 ([`Identifier`]).
 //!
-//! This module writes and reads the bytes, and makes the roots, the leaves and the digest. It
-//! checks no signature and judges no event against the one before it; whether an event is
-//! valid, and which of two chains stands, are `kotton-crypto`'s.
+//! This module writes and reads the bytes, and makes the roots, the leaves, the paths under a
+//! root and the digest. It checks no signature and judges no event against the one before it;
+//! whether an event is valid, and which of two chains stands, are `kotton-crypto`'s.
+//!
+//! What an event carries of its authorities, and of the keys a whole copy names, is read outside
+//! this crate through one reader each, which returns them only where they make what the digest
+//! covers: [`Event::committed_authorities`] where they make the commitment, and
+//! [`Event::named_keys`] where they make the device root.
 //!
 //! ## What an event's digest covers: 208 bytes, in the paper's order
 //!
@@ -34,12 +39,9 @@
 //!
 //! ## What is carried beside the digest, in this order
 //!
-//! Every length is four bytes, most significant first, as the paper fixes. The order of the three
-//! groups below, the one-byte counts, the byte that says root alone or whole, and the byte that
-//! says whether a kept key or its digest follows are this crate's until the protocol paper states
-//! them (kottonllc/kotton-protocol#143); the vectors hold them meanwhile.
-//!
-//! A count is one byte.
+//! The paper lays this out once (*What is carried beside the digest is laid out once, and every
+//! holder reads it alike*): the three groups in this order, every length four bytes, most
+//! significant first, and every count one byte.
 //!
 //! 1. **Signatures**: a count, at most [`MAX_SIGNATURES`]; each is one byte for the way its signer
 //!    is shown, the length and bytes of what shows the signer, and the length and bytes of the
@@ -525,23 +527,48 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The root over `row`, already in its first order: pairs taken in order, each the SHA-256 of
-/// `node` and the pair, the lower first; a last value with no pair carried up as it is.
+/// One pair's value: the SHA-256 of `node` and the two, the lower first.
+fn pair(node: &[u8], a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    sha256(&[node, lo, hi])
+}
+
+/// The row after `row`: pairs taken in order, a last value with no pair carried up as it is.
+fn next_row(row: &[[u8; 32]], node: &[u8]) -> Vec<[u8; 32]> {
+    row.chunks(2)
+        .map(|p| match p {
+            [a, b] => pair(node, a, b),
+            [carried] => *carried,
+            _ => unreachable!("chunks of two"),
+        })
+        .collect()
+}
+
+/// The root over `row`, already in its first order.
 fn root_of(mut row: Vec<[u8; 32]>, node: &[u8]) -> [u8; 32] {
     while row.len() > 1 {
-        row = row
-            .chunks(2)
-            .map(|pair| match pair {
-                [a, b] => {
-                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                    sha256(&[node, lo, hi])
-                }
-                [carried] => *carried,
-                _ => unreachable!("chunks of two"),
-            })
-            .collect();
+        row = next_row(&row, node);
     }
     row[0]
+}
+
+/// The values beside the path of `row[index]` up the root made from `row`, from the first row
+/// up; a row in which the value is carried up gives none.
+fn path_of(mut row: Vec<[u8; 32]>, mut index: usize, node: &[u8]) -> Vec<[u8; 32]> {
+    let mut path = Vec::new();
+    while row.len() > 1 {
+        if let Some(beside) = row.get(index ^ 1) {
+            path.push(*beside);
+        }
+        row = next_row(&row, node);
+        index /= 2;
+    }
+    path
+}
+
+/// The root `leaf` reaches with the values beside its path.
+fn fold(leaf: [u8; 32], path: &[[u8; 32]], node: &[u8]) -> [u8; 32] {
+    path.iter().fold(leaf, |at, beside| pair(node, &at, beside))
 }
 
 /// Leaves sorted once, refused where two are alike.
@@ -587,8 +614,12 @@ pub fn signer_blind(salt: &[u8; 32], key: &Key) -> [u8; 32] {
 
 /// A key's leaf under a signers' root, with `kotton-signer-leaf`.
 pub fn signer_leaf(salt: &[u8; 32], key: &Key) -> [u8; 32] {
-    let blind = signer_blind(salt, key);
-    sha256(&[SIGNER_LEAF, &[Change::Admitted.byte(), key.kind], &key.bytes, &blind])
+    signer_leaf_shown(key, &signer_blind(salt, key))
+}
+
+/// A key's leaf under a signers' root from the key and its blind, as a signer shows it.
+pub fn signer_leaf_shown(key: &Key, blind: &[u8; 32]) -> [u8; 32] {
+    sha256(&[SIGNER_LEAF, &[Change::Admitted.byte(), key.kind], &key.bytes, blind])
 }
 
 /// The `i`-th filler of a signers' root, counted from 1: HMAC-SHA256 keyed with the salt over
@@ -611,6 +642,42 @@ pub fn signers_first_row(salt: &[u8; 32], keys: &[Key]) -> Result<Vec<[u8; 32]>,
 /// salt: [`signers_first_row`], paired with `kotton-signer-node`. A path under it is six values.
 pub fn signers_root(salt: &[u8; 32], keys: &[Key]) -> Result<[u8; 32], RootError> {
     Ok(root_of(signers_first_row(salt, keys)?, SIGNER_NODE))
+}
+
+/// The six values beside `key`'s path under the signers' root over `keys` made from `salt`, or
+/// `None` where `key` is not among them or they make no root.
+pub fn signers_path(salt: &[u8; 32], keys: &[Key], key: &Key) -> Option<Vec<[u8; 32]>> {
+    if !keys.contains(key) {
+        return None;
+    }
+    let row = signers_first_row(salt, keys).ok()?;
+    let leaf = signer_leaf(salt, key);
+    let index = row.iter().position(|v| *v == leaf)?;
+    Some(path_of(row, index, SIGNER_NODE))
+}
+
+/// Whether a key shown with its blind and the values beside its path is under `root`: the path
+/// is six values, as every path under a signers' root is, and they take the key's leaf to the
+/// root. A path of any other length shows the key under no root.
+pub fn under_signers_root(key: &Key, blind: &[u8; 32], path: &[[u8; 32]], root: &[u8; 32]) -> bool {
+    path.len() == MAX_SIGNER_PATH && fold(signer_leaf_shown(key, blind), path, SIGNER_NODE) == *root
+}
+
+/// The values beside `leaf`'s path under the commitment over `leaves`, or `None` where it is not
+/// among them or they make no commitment.
+pub fn commitment_path(leaves: &[[u8; 32]], leaf: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
+    if leaves.is_empty() || leaves.len() > MAX_AUTHORITIES {
+        return None;
+    }
+    let row = sorted(leaves.to_vec()).ok()?;
+    let index = row.iter().position(|v| v == leaf)?;
+    Some(path_of(row, index, AUTHORITY_NODE))
+}
+
+/// Whether an authority's leaf, with the values beside its path, is under `commitment`: at most
+/// eight values, which take the leaf to it.
+pub fn under_commitment(leaf: &[u8; 32], path: &[[u8; 32]], commitment: &[u8; 32]) -> bool {
+    path.len() <= MAX_AUTHORITY_PATH && fold(*leaf, path, AUTHORITY_NODE) == *commitment
 }
 
 /// A recovery commitment over authorities' leaves: at least one, at most 255, no two alike,
@@ -682,13 +749,22 @@ pub enum Devices {
 }
 
 /// A whole copy of what an event names. Its debug form shows the change and how many keys, and
-/// neither the salt nor a key: the salt goes only where the keys go.
+/// neither the salt nor a key: the salt goes only where the keys go. The keys are read through
+/// [`Event::named_keys`], which returns them only where they make the event's device root.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Whole {
     pub salt: [u8; 32],
     pub change: Change,
     /// At least one, ascending by kind and then bytes, no two alike.
-    pub keys: Vec<Key>,
+    pub(crate) keys: Vec<Key>,
+}
+
+impl Whole {
+    /// A whole copy of `keys`, named under `salt` with `change`. Whether it is this form, and
+    /// whether it makes an event's root, is read where it is carried.
+    pub fn new(salt: [u8; 32], change: Change, keys: Vec<Key>) -> Self {
+        Self { salt, change, keys }
+    }
 }
 
 impl std::fmt::Debug for Whole {
@@ -705,8 +781,9 @@ impl std::fmt::Debug for Whole {
 pub struct Event {
     pub covered: Covered,
     pub signatures: Vec<Signed>,
-    /// The authorities under the commitment, on kinds 1, 3 and 5; ascending by leaf.
-    pub authorities: Vec<Authority>,
+    /// The authorities under the commitment, on kinds 1, 3 and 5; ascending by leaf. Read
+    /// through [`Event::committed_authorities`].
+    pub(crate) authorities: Vec<Authority>,
     pub devices: Devices,
 }
 
@@ -847,6 +924,35 @@ impl Signer {
 }
 
 impl Event {
+    /// An event of what its digest covers and what is carried beside it. Whether it is this form
+    /// is read when it is written ([`Self::encode`]).
+    pub fn new(covered: Covered, signatures: Vec<Signed>, authorities: Vec<Authority>, devices: Devices) -> Self {
+        Self { covered, signatures, authorities, devices }
+    }
+
+    /// The authorities the event carries, where there is at least one and their leaves make the
+    /// commitment its digest covers; `None` otherwise. This is the one reader of what an event
+    /// carries of its authorities: a carried authority is committed only where it makes the
+    /// commitment.
+    pub fn committed_authorities(&self) -> Option<&[Authority]> {
+        let leaves: Vec<[u8; 32]> = self.authorities.iter().map(Authority::leaf).collect();
+        (commitment(&leaves).ok()? == self.covered.commitment).then_some(self.authorities.as_slice())
+    }
+
+    /// How many authorities the event carries, whether or not they make its commitment.
+    pub fn carried_authorities(&self) -> usize {
+        self.authorities.len()
+    }
+
+    /// The keys a whole copy names, where they make the device root its digest covers; `None`
+    /// for a copy with the root alone, a kind that names no devices, or keys that make another
+    /// root. This is the one reader of a whole copy's keys.
+    pub fn named_keys(&self) -> Option<&[Key]> {
+        let Devices::Whole(w) = &self.devices else { return None };
+        let root = device_root(&w.salt, w.change, &w.keys).ok()?;
+        (Some(root) == self.covered.device_root).then_some(w.keys.as_slice())
+    }
+
     /// The inception this version offers a device: it names the device's one key, admitted,
     /// under a device root and a signers' root made from `salt`, writes every count as one, and
     /// commits one authority, a phrase's, of kind 1. It carries no signature; the device signs

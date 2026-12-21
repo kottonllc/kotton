@@ -95,7 +95,7 @@
 //! way. Everything outside the digest is checked against something inside it: the path against
 //! the predecessor's commitment, the carried authorities against the event's own commitment, the
 //! values and the salt against the device root (`kotton-crypto` makes each of those checks; this
-//! crate holds no hash).
+//! form's code here makes no hash).
 //!
 //! A device event names one key and one change. Its key state and commitment are its
 //! predecessor's, and it carries no window, no authority and no carried set.
