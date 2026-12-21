@@ -28,7 +28,7 @@ use kotton_sys::store::{
 
 use crate::provider::{
     BlindedObjectStorage, EncryptedObjectStorage, LocalObjectStorage, PackedObjectStorage,
-    RetiringTree, SealedOnlyStorage,
+    RetiringTree, SealedOnlyStorage, StandingStore,
 };
 
 /// Build a filesystem-backed store in a user's key domains: sealed under `cek`,
@@ -113,6 +113,12 @@ pub type SealedRetiringTree = RetiringTree<BlindedObjectStorage<ArcStore>>;
 /// the keys that tree is sealed under (`cek`, `path_key`), with a pack store
 /// on top that takes no write but a cache fill.
 ///
+/// `k_log` is the log key of the tree's own keys, derived beside `cek` from
+/// the same pair: with it the tree opens its own history, as it opens its
+/// own packs, and an opening carries its segments; without it an opening
+/// over a tree with a log refuses and writes nothing. No standing store is
+/// handed it.
+///
 /// Its pack store keeps its rules with every store of this process over
 /// `backing` under the tree's pack key, so a retiring tree is one pack store
 /// per backing as every other store is.
@@ -121,11 +127,51 @@ pub fn build_retiring_tree<B: SyncableStore + 'static>(
     backing: &Backing,
     cek: [u8; 32],
     path_key: [u8; 32],
+    k_log: Option<[u8; 32]>,
     format: KeyFormat,
 ) -> Arc<SealedRetiringTree> {
     let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
     let blinded = blinded_stack(sealed, path_key, format);
-    Arc::new(RetiringTree::over(blinded, kotton_crypto::derive_pack_key(&cek), backing))
+    let tree = RetiringTree::over(blinded, kotton_crypto::derive_pack_key(&cek), backing);
+    Arc::new(match k_log {
+        Some(k_log) => tree.with_log(k_log),
+        None => tree,
+    })
+}
+
+/// A standing store's stack (`StandingStore`), as [`build_standing_store`]
+/// builds it.
+pub type SealedStandingStore = StandingStore<BlindedObjectStorage<ArcStore>>;
+
+/// Build a **standing store** over `backend`, which rests on `backing`: the
+/// sealed stack [`build_sealed_store`] builds under the standing keys, with
+/// each retiring tree in `retiring` beneath it, by the generation of the keys
+/// it is under (each from [`build_retiring_tree`]).
+///
+/// The one door to the opening ([`StandingStore::open`]): until the standing
+/// shelf holds a commit, the retiring tree of the highest generation given is
+/// the store and every write is refused. The standing tree and each retiring
+/// tree are stores over backings of their own, one pack store per backing;
+/// this store holds none of a retiring tree's keys.
+pub fn build_standing_store<B: SyncableStore + 'static>(
+    backend: B,
+    backing: &Backing,
+    cek: [u8; 32],
+    path_key: [u8; 32],
+    log: Option<&LogIdentity>,
+    format: KeyFormat,
+    retiring: &[(u64, Arc<SealedRetiringTree>)],
+) -> Arc<SealedStandingStore> {
+    let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
+    let mut packed = packed_stack(sealed, backing, cek, path_key, format);
+    for (generation, tree) in retiring {
+        packed = packed.with_retiring(*generation, Arc::clone(tree));
+    }
+    let packed = match log {
+        Some(l) => packed.with_log(l.writer_did.clone(), l.k_log),
+        None => packed,
+    };
+    Arc::new(StandingStore::new(packed))
 }
 
 /// The blinded layer over `sealed`, reading plaintext keys mid-migration.
