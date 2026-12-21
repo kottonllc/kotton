@@ -105,8 +105,7 @@ pub fn build_sealed_store<B: SyncableStore + 'static>(
     })
 }
 
-/// A retiring tree's stack (`RetiringTree`), as [`build_relocking_store`]
-/// reads through it.
+/// A retiring tree's stack (`RetiringTree`), as [`build_retiring_tree`] builds it.
 pub type SealedRetiringTree = RetiringTree<BlindedObjectStorage<ArcStore>>;
 
 /// Build the sealed stack of a **retiring tree** over `backend`, which rests
@@ -127,33 +126,6 @@ pub fn build_retiring_tree<B: SyncableStore + 'static>(
     let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
     let blinded = blinded_stack(sealed, path_key, format);
     Arc::new(RetiringTree::over(blinded, kotton_crypto::derive_pack_key(&cek), backing))
-}
-
-/// Build the sealed stack of a **standing tree** over `backend`, as
-/// [`build_sealed_store`] does under the standing keys, reading each chunk
-/// its manifest places in a retiring tree through the tree of that key
-/// generation in `retiring` (each from [`build_retiring_tree`]).
-///
-/// The standing tree and each retiring tree are stores over backings of
-/// their own; this store holds none of a retiring tree's keys.
-pub fn build_relocking_store<B: SyncableStore + 'static>(
-    backend: B,
-    backing: &Backing,
-    cek: [u8; 32],
-    path_key: [u8; 32],
-    log: Option<&LogIdentity>,
-    format: KeyFormat,
-    retiring: &[(u64, Arc<SealedRetiringTree>)],
-) -> Arc<dyn SyncableStore> {
-    let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
-    let mut packed = packed_stack(sealed, backing, cek, path_key, format);
-    for (generation, tree) in retiring {
-        packed = packed.with_retiring(*generation, Arc::clone(tree));
-    }
-    Arc::new(match log {
-        Some(l) => packed.with_log(l.writer_did.clone(), l.k_log),
-        None => packed,
-    })
 }
 
 /// The blinded layer over `sealed`, reading plaintext keys mid-migration.

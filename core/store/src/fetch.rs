@@ -69,8 +69,8 @@
 //! takes no write, and a pack this layer keeps beneath it is not one: the
 //! shelf keeps what the drive's tree under the same keys already holds,
 //! verbatim, as a cache of it. That is the one change a read makes to a
-//! retiring shelf. The source lent beneath it is the one that reaches that
-//! tree.
+//! retiring shelf. A host that lends a source beneath a retiring shelf lends
+//! the one that reaches that tree; no host lends one yet.
 //!
 //! **Who lends the source.** The store cannot dial a vault — it does not know
 //! one exists — so the daemon that hosts it lends one ([`PackSlot::lend`]),

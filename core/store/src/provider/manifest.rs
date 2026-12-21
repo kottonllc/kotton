@@ -202,7 +202,14 @@ pub fn content_id_of_digests<'a>(digests: impl IntoIterator<Item = &'a str>) -> 
 /// manifest chunks dedupable and comparisons meaningful.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Format version, for forward migration. Currently 1.
+    /// Format version. Currently 1: the manifest as the first release reads it,
+    /// every field below included.
+    ///
+    /// A field added after a release is written under a raised version whenever
+    /// it is not empty, and when it is empty is absent from the bytes, which are
+    /// then what they were under the version before. A reader that does not know
+    /// a field would read past it and drop it at its next commit, so it must
+    /// refuse the manifest (`decode`), not read it.
     pub version: u32,
     /// The superblock generation this manifest was written for.
     ///
