@@ -699,7 +699,10 @@ pub fn settle(first: &Chain, second: &Chain) -> Result<Settled, Unsettled> {
 
 // ── A side shown chains: version 1's rule ───────────────────────────────────
 
-/// The most chains a side keeps beside the one it holds.
+/// The number of chains beside the one it holds past which a side drops the last-shown chain its
+/// held chain stands over. It never drops a chain it is holding through its days, a chain of its
+/// held chain's standing, or one standing over it, so it may keep more than this until the bound
+/// the paper gives is built.
 pub const MAX_KEPT_CHAINS: usize = 16;
 /// The most events a side keeps of each.
 pub const MAX_KEPT_EVENTS: usize = 64;
