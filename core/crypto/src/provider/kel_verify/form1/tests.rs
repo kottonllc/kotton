@@ -1613,6 +1613,67 @@ fn the_first_held_rotation_of_a_standing_is_never_dropped() {
 }
 
 #[test]
+fn a_held_rotation_is_of_one_standing_however_many_kept_chains_hold_it() {
+    let (saved, _, _, mut n) = saved_and_rotated();
+    let grown = saved.admitted(&mut n);
+    let mut side = side(&saved, T0);
+    assert_eq!(side.shown(grown.chain(), T0), Ok(Shown::Extended));
+    // One rotation made alone over the saved chain, held seven days, and more chains than the
+    // bound that hold it and differ after it.
+    let t = saved.rotated(Made::Alone, &mut n);
+    let after: Vec<Chain> = (0..=MAX_KEPT_CHAINS).map(|_| t.admitted(&mut n).chain()).collect();
+    for (i, c) in after.iter().enumerate() {
+        let kept = if i < MAX_KEPT_CHAINS { Shown::Holding } else { Shown::NotKept };
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(kept));
+    }
+    // An equal beside the saved chain's device, under a root the side replaced at T0: honoured,
+    // not current, held seven days, and shown last.
+    let p = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(p.clone(), shown_at(after.len() as u64)), Ok(Shown::Holding), "the first whose backing it honours");
+    assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
+    assert_eq!(side.not_kept(), 2);
+    assert_eq!(side.answer(&after[0]), Answer::Held { shown: T0, until: T0 + HOLD }, "the first shown of the rotation's standing");
+    assert_eq!(side.answer(&after[MAX_KEPT_CHAINS - 1]), Answer::NotKept);
+    // When the rotation's days end the side acts on it, and moves at once to the equal.
+    side.at(T0 + HOLD);
+    assert_eq!(side.held(), &p);
+}
+
+#[test]
+fn where_every_kept_chain_is_one_it_never_drops_it_drops_a_held_rotation_another_stands_over() {
+    let (saved, _, _, mut n) = saved_and_rotated();
+    let mut side = side(&saved, T0);
+    // Over the chain held, authorities added one at a time, and after each a rotation made alone
+    // under the one just added: each stands over every one after it, so no two are of one
+    // standing, and the side holds each through its days.
+    let mut more = saved.clone();
+    let mut held: Vec<Chain> = Vec::new();
+    for _ in 0..=MAX_KEPT_CHAINS {
+        more = more.added(&mut n);
+        let by = authority(n, false);
+        n += 1;
+        let device = n;
+        held.push(more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain());
+    }
+    assert!((0..held.len()).all(|a| (a + 1..held.len()).all(|b| over(&held[a], &held[b]))));
+    for (i, c) in held.iter().enumerate() {
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(Shown::Extended), "it takes the added authority at once");
+    }
+    assert!(held[..MAX_KEPT_CHAINS].iter().all(|c| matches!(side.answer(c), Answer::Held { .. })));
+    assert_eq!(side.answer(&held[MAX_KEPT_CHAINS]), Answer::NotKept, "the last shown that another stands over");
+    // A rotation made alone over the saved chain by the authority it commits, which stands over
+    // every one of them, shown last.
+    let top = saved.rotated(Made::Alone, &mut n).chain();
+    assert!(held.iter().all(|c| over(&top, c)));
+    assert_eq!(side.shown(top.clone(), shown_at(held.len() as u64)), Ok(Shown::Holding), "one no kept chain stands over");
+    assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
+    assert_eq!(side.not_kept(), 2);
+    assert_eq!(side.answer(&held[MAX_KEPT_CHAINS - 1]), Answer::NotKept);
+    side.at(shown_at(held.len() as u64) + HOLD);
+    assert_eq!(side.held(), &top, "and acted on when its days end");
+}
+
+#[test]
 fn the_first_shown_whose_backing_is_honoured_is_never_dropped() {
     let (saved, _, _, mut n) = saved_and_rotated();
     let grown = saved.admitted(&mut n);

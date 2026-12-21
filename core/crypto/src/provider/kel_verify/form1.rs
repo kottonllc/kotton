@@ -810,8 +810,12 @@ struct KeptChain {
 /// first; then one the chain it holds stands over that holds one, the last shown first; then the
 /// last shown of the rest. It never drops a rotation it is holding through its seven days that is
 /// the first it was shown of those it is holding of that standing, the first chain it was shown
-/// whose backing it honours, nor the chain it last left, for 30 days after it left it. A chain is
-/// shown when it, or a beginning of it, was first kept, and a rotation when it was first shown.
+/// whose backing it honours, nor the chain it last left, for 30 days after it left it. A rotation
+/// is of one standing however many kept chains hold it, and with each the order leaves it equal
+/// to. Were every chain kept one it never drops, it drops, of the rotations it is holding, the
+/// last shown of those another it is holding stands over, and never one no kept chain stands over,
+/// the first whose backing it honours, nor the chain it last left. A chain is shown when it, or a
+/// beginning of it, was first kept, and a rotation when it was first shown.
 #[derive(Clone)]
 pub struct Holder {
     held: Chain,
@@ -1189,11 +1193,17 @@ impl Holder {
         if let Some(i) = honoured {
             never[i] = true;
         }
-        // Each rotation it is holding through its days that it was shown first of those it is
-        // holding of that standing.
-        let holding: Vec<usize> = (0..n).filter(|&i| self.holding(&kept[i].chain).is_some()).collect();
-        for &i in &holding {
-            let earlier = holding.iter().any(|&o| orders[o] < orders[i] && settle(&checked[o], &checked[i]) == Ok(Settled::Neither));
+        let always = never.clone();
+        // Each rotation it is holding through its days, as the chain through it that the side
+        // would act on: chains that hold one rotation hold it as one.
+        let holding: Vec<(usize, Chain)> = (0..n)
+            .filter(|&i| self.holding(&kept[i].chain).is_some())
+            .filter_map(|i| rotations(&checked[i], parting(&checked[i], &self.held)).next().map(|(j, _)| (i, beginning(&checked[i], j + 1))))
+            .collect();
+        // Of those, each it was shown first of its standing: one rotation, and rotations the order
+        // leaves equal, are of one standing.
+        for &(i, ref r) in &holding {
+            let earlier = holding.iter().any(|(o, s)| orders[*o] < orders[i] && settle(s, r) == Ok(Settled::Neither));
             never[i] |= !earlier;
         }
         let held = &self.held;
@@ -1207,10 +1217,16 @@ impl Holder {
             }
         };
         // The highest class first, and in it the last shown. Were every chain kept one it never
-        // drops, it drops the last shown of them all, and keeps no more than the bound.
+        // drops, it drops, of the rotations it is holding, the last shown of those another it is
+        // holding stands over: never one no kept chain stands over, the first whose backing it
+        // honours, nor the chain it last left. All but at most two it never drops are then held
+        // rotations of standings pairwise different, each stood over but one, so it keeps no more
+        // than the bound.
+        let stood_over = |r: &Chain| holding.iter().any(|(_, s)| settle(s, r) == Ok(Settled::First));
         (0..n)
             .filter(|&i| !never[i])
             .max_by_key(|&i| (class(&kept[i].chain), orders[i]))
+            .or_else(|| holding.iter().filter(|(i, r)| !always[*i] && stood_over(r)).map(|(i, _)| *i).max_by_key(|&i| orders[i]))
             .or_else(|| (0..n).max_by_key(|&i| orders[i]))
             .expect("the bound drops only from more than it keeps")
     }
