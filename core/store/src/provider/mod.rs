@@ -30,4 +30,4 @@ pub use sealed_only::SealedOnlyStorage;
 pub use s3::{S3Shelf, S3Shelves};
 pub use history::{Entry as HistoryEntry, Segment as HistorySegment};
 pub use replay::{replay, ReplayState, Version as HistoryVersion};
-pub use packed::{LooseObjectSource, PackedObjectStorage, RetiringTree};
+pub use packed::{LooseObjectSource, PackedObjectStorage, RetiringTree, StandingStore};
