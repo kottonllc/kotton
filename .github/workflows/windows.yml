@@ -1,5 +1,6 @@
 # Builds the workspace on Windows x86_64, compiles every test target, and runs the tests that
-# need no daemon, on every pull request, on one Windows runner, and nothing else.
+# need no daemon, on every pull request and after each merge to `main`, on one Windows runner,
+# and nothing else.
 #
 # The protocol names Windows on x86_64 as a device at v0.1.0, and says each device
 # platform is built and tested in the gate on every pull request, so that what a person runs
@@ -7,9 +8,19 @@
 # Windows. It is a `cargo build`, not a `cargo check`: a check stops before codegen and the
 # link, and the link is where a Windows-only symbol, an import library or `rust-lld` fails.
 #
-# `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name and
-# `windows-latest` for this file alone: one job, with a ceiling on its minutes, every action
-# pinned to a full commit. Windows on arm64 is not built and not promised.
+# `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name, and
+# `push` to `main` alone beside it, and `windows-latest` for this file alone: one job, with a
+# ceiling on its minutes, every action pinned to a full commit. Windows on arm64 is not built
+# and not promised.
+#
+# A pull request that changes text alone is not built here: its first step asks
+# `.github/text-only.sh`, read from the base commit with its list, whether every path the pull
+# request's whole diff touches is a page on `.github/text-only.txt`, and every later step runs
+# only when the answer is not that. The check still reports, under its own name, so a required
+# check is never missing: a skipped run is green in seconds, every build and test step in its
+# log is skipped, and its last step, "Skipped by rule", leaves a notice on the check and a line
+# in the run's summary saying so. Anything but a clear "text alone" runs everything: a push to
+# `main`, a base with no rule, a diff the script cannot read, a path off the list.
 #
 # What it holds, by test rather than by crate:
 #   - Every target in the workspace compiles, under `-D warnings` (`--all-targets`): the
@@ -45,7 +56,7 @@
 # first `cargo`, as on Linux.
 #
 # What it compiled is kept between runs, as `lint.yml` keeps its own and for the reasons its
-# header gives: cargo's registry and git database and the dependencies' artefacts in
+# header gives, and saved after each merge to `main` so a pull request's first push starts warm: cargo's registry and git database and the dependencies' artefacts in
 # `out/target`, keyed by the runner's OS, the toolchain file, `Cargo.lock` and this file, every package
 # built from this tree's paths cleaned out before the save (the checkout gives their files new
 # times, so they are rebuilt whatever is restored), saved after a red run too and only when no
@@ -63,12 +74,14 @@ name: windows
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.event.pull_request.number }}
+  group: windows-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -95,8 +108,26 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The base's rule, never the pull request's (`.github/text-only.sh` says what it holds).
+      - name: Does this change text alone, by the base's rule?
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          long=true
+          rule=$(mktemp)
+          if [ -n "$BASE" ] && git show "$BASE:.github/text-only.sh" > "$rule" 2>/dev/null; then
+            if bash "$rule" decide "$BASE" "$HEAD_SHA"; then long=false; fi
+          else
+            echo "not a pull request, or its base has no rule: everything runs"
+          fi
+          echo "long=$long" >> "$GITHUB_OUTPUT"
+
       - name: Restore what an earlier run compiled
         id: cache
+        if: ${{ steps.scope.outputs.long != 'false' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -109,6 +140,7 @@ jobs:
             windows-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Find the runner's OpenSSL import libraries
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           $found = @(Get-ChildItem -Path $env:OPENSSL_DIR -Recurse -Filter libcrypto.lib `
             -ErrorAction SilentlyContinue)
@@ -122,17 +154,19 @@ jobs:
           Write-Host "OPENSSL_LIB_DIR=$($pick.DirectoryName)"
 
       - name: cargo build --workspace --locked
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: cargo build --workspace --locked
 
       # `--all-targets`: every test, bench and example target, the ones no step below runs
       # included. `--keep-going`: every crate that fails to compile is named, not the first.
       - name: Every test target compiles
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: cargo build --workspace --all-targets --locked --keep-going
 
       # `--no-fail-fast`: every test binary runs and every red is named, not the first. Runs
       # after a red in the step above too, as the next one does, so one run names every red.
       - name: The crate tests that need no daemon
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' }}
         run: >-
           cargo test --locked --no-fail-fast
           -p kotton-common -p kotton-sys -p kotton-pair -p kotton-proc -p kotton-infer
@@ -145,14 +179,14 @@ jobs:
           -p kotton-pty-drive
 
       - name: The daemons' own unit tests, in-process
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' }}
         run: >-
           cargo test --locked --no-fail-fast
           -p kuserd -p kdeviced -p kvaultd -p kquicd -p ksyncd --lib --bins
 
       # After a red step too: what compiled before the red is what the fix round needs.
       - name: Keep only the dependencies' artefacts
-        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && steps.cache.outputs.cache-hit != 'true' }}
         # This tree's own packages are the lockfile's entries with no `source`, read from the
         # lockfile rather than `cargo metadata`, which would ask for every platform's crates and
         # the runner fetched only Windows's. None found is a red step, never a bare
@@ -171,7 +205,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Keep what this run compiled
-        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -180,3 +214,10 @@ jobs:
             ~/.cargo/git/db
             out/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Skipped by rule (text alone; lint and signoff read it)
+        if: ${{ steps.scope.outputs.long == 'false' }}
+        shell: bash
+        run: |
+          echo "::notice title=windows skipped by rule::This pull request changes only pages on the base's .github/text-only.txt: nothing was built or tested on Windows."
+          echo "**windows: skipped by rule.** This pull request changes only pages on the base's \`.github/text-only.txt\`, so nothing was built or tested on Windows; \`lint\` and \`signoff\` read it." >> "$GITHUB_STEP_SUMMARY"

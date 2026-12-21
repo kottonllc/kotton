@@ -40,6 +40,20 @@ pull request, in shards, and names every red case. It is read but not yet requir
 on any other case sends a change back. `suite` becomes a required check once it is green. The
 gate's other checks are the rest of [`.github/workflows/`](.github/workflows/).
 
+A pull request that changes text alone runs `lint` and `signoff` and skips `windows` and
+`suite`: text alone is every path its whole diff against its base touches being a page named in
+[`.github/text-only.txt`](.github/text-only.txt), as the base's copy of that list and of
+[`.github/text-only.sh`](.github/text-only.sh), the script that decides, has it. A skipped
+check still reports under its own name, so it is never missing: it is green in seconds, every
+build and test step in its log is skipped, and it carries a notice, "skipped by rule", on the
+check and in its run's summary. That notice, not the tick, is how a skip reads. Anything else
+runs everything: a path off the list, a page the same change adds to it, a change to a workflow
+or to the script. A page joins the list by being named there; `just lint` refuses an entry that
+is not an exact, tracked, plain `.md` file, sits under a directory a build or test reads, or is
+named by a line of code. After each merge to `main`, `lint`, `windows` and `suite` run again
+and save their build caches, which a pull request's first push restores; they gate nothing
+there.
+
 ## The loop
 
 - **An issue is the brief.** It says what is wrong or missing, where, and what done looks like.

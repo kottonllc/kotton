@@ -1,0 +1,38 @@
+# The pages a pull request may change and skip `windows` and `suite`: text alone, which no build,
+# test or check but `lint` reads. `lint` and `signoff` run on every pull request whatever it
+# touches. A pull request touching any path not named here runs everything.
+#
+# One exact path a line, from the root of the tree; no pattern. `.github/text-only.sh check`, in
+# `just lint`, holds every entry to the tree: a tracked, plain `.md` file, under no directory a
+# build or test reads as input (xtask, .github, tests, fixtures, schemas, vectors, release), and
+# named by no line of code, script or setting that is not a comment. A page is added here by
+# naming it, once that holds; the pull request that adds it runs everything, because the rule
+# that judges it is the base's.
+#
+# Not here, each because a line the check reads names it: docs/try-it.md (a test of the shell
+# reads it), DCO.md and SECURITY.md (the public release's manifest names them).
+CLAUDE.md
+CONTRIBUTING.md
+GOVERNANCE.md
+README.md
+client/cli/README.md
+client/kotton-client/README.md
+client/shell/README.md
+core/common/README.md
+core/crypto/README.md
+core/fs/README.md
+core/ipc/README.md
+core/net/README.md
+core/peer/README.md
+core/proc/README.md
+core/record/README.md
+core/secret/README.md
+core/session/README.md
+core/store/README.md
+core/sys/README.md
+core/wire/README.md
+docs/README.md
+docs/cli/reference.md
+docs/windows.md
+infra/relay/README.md
+infra/vault/README.md

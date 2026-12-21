@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `actions-check`: GitHub Actions runs a release on a tag, `just lint` and the Windows build on
-//! a pull request, and nothing else.
+//! `actions-check`: GitHub Actions runs a release on a tag, the gate on a pull request and after
+//! each merge to `main`, and nothing else.
 //!
 //! ## Why this exists
 //!
@@ -34,7 +34,11 @@
 //!   third, on the same terms: the workspace built and its daemon-free crate tests run on
 //!   Windows, which the protocol asks of every device platform on every pull
 //!   request. [`SUITE`] is the fourth, on the same terms: the whole integration suite, built
-//!   once and run in shards;
+//!   once and run in shards. Beside `pull_request`, [`LINT`], [`WINDOWS`] and [`SUITE`] (the
+//!   files in [`ON_MAIN`]) may carry `push` whose only key is `branches`, the list `[main]`
+//!   exactly: the run after each merge that saves the build cache every pull request's first
+//!   push restores. It gates nothing. No other branch, no pattern, no `tags`, `paths` or
+//!   `branches-ignore`, and not in [`SIGNOFF`];
 //! - **`jobs`**: a non-empty mapping; each job a mapping whose keys are among [`JOB_KEYS`],
 //!   with `runs-on` **exactly one of [`RUNNERS`]** — the standard GitHub-hosted Linux labels,
 //!   so no list, no label group, no self-hosted runner and no larger runner
@@ -118,6 +122,11 @@ const WINDOWS: &str = "windows.yml";
 /// built once and run in shards. The one file a matrix is admitted in; its shape is held by
 /// [`suite_shape`].
 const SUITE: &str = "suite.yml";
+
+/// The gate's files that also run after each merge to `main`, on `push` to it alone
+/// ([`push_is_main_only`]): their caches, saved there, are the ones every pull request's first
+/// push restores. [`SIGNOFF`] saves nothing and reads a pull request's commits, so it is not here.
+const ON_MAIN: &[&str] = &[LINT, WINDOWS, SUITE];
 
 /// The most shards [`SUITE`]'s matrix may list: each is a billed runner, and the matrix is
 /// held to a literal list so the number is read here, not computed on the day.
@@ -641,7 +650,8 @@ fn triggers(out: &mut Vec<String>, on: &Yaml) {
     }
 }
 
-/// [`LINT`]'s and [`SIGNOFF`]'s trigger: `pull_request`, empty, and nothing beside it.
+/// The gate's trigger: `pull_request`, empty, and nothing beside it but, in the files of
+/// [`ON_MAIN`], a `push` to `main` alone.
 fn pull_request_trigger(out: &mut Vec<String>, file: &str, on: &Yaml) {
     let Yaml::Hash(on) = on else {
         out.push(format!(
@@ -662,6 +672,7 @@ fn pull_request_trigger(out: &mut Vec<String>, file: &str, on: &Yaml) {
                     ));
                 }
             }
+            "push" if ON_MAIN.contains(&file) => push_is_main_only(out, file, v),
             other => out.push(format!(
                 "`on.{other}` is a trigger {file} does not admit — it runs on `pull_request` and nothing else"
             )),
@@ -669,6 +680,26 @@ fn pull_request_trigger(out: &mut Vec<String>, file: &str, on: &Yaml) {
     }
     if !pr {
         out.push(format!("`on` has no `pull_request:` — {file} runs on every pull request"));
+    }
+}
+
+/// A gate file's `push`: a mapping whose one key is `branches`, the list `[main]` and nothing
+/// else. No pattern, no second branch, no `tags`, `paths` or `branches-ignore`, no bare `push`.
+fn push_is_main_only(out: &mut Vec<String>, file: &str, push: &Yaml) {
+    let main_only = match push {
+        Yaml::Hash(filters) => {
+            filters.len() == 1
+                && matches!(
+                    filters.get(&Yaml::String("branches".into())),
+                    Some(Yaml::Array(b)) if matches!(b.as_slice(), [Yaml::String(m)] if m == "main")
+                )
+        }
+        _ => false,
+    };
+    if !main_only {
+        out.push(format!(
+            "`on.push` in {file} is admitted only as `branches: [main]` and nothing beside it — the run after each merge that saves the cache pull requests restore, on no other branch and no tag"
+        ));
     }
 }
 
@@ -817,7 +848,8 @@ pub fn run(_args: &[String]) {
         println!(
             "actions-check: OK — {n} workflow file(s) under {DIR}, each admitted: triggered only by `push` \
              with `tags` (and at most an empty `workflow_dispatch`), or {LINT}, {SIGNOFF}, {WINDOWS} or {SUITE} by an empty \
-             `pull_request` and nothing else ({SIGNOFF} only as a pinned checkout and one shell step), every job on a standard `ubuntu-` runner \
+             `pull_request` and nothing else but, beside it in {LINT}, {WINDOWS} and {SUITE}, a `push` to `main` alone \
+             ({SIGNOFF} only as a pinned checkout and one shell step), every job on a standard `ubuntu-` runner \
              ({WINDOWS}'s one job on `{WINDOWS_RUNNER}`, bounded, its actions pinned) with only named job keys, so no \
              reusable-workflow job and no merge key; {SUITE} too, its one matrix a literal list of at most {SUITE_MAX_SHARDS} shards, \
              every job bounded; and the gate's files using only the actions named, each at its commit."
@@ -830,7 +862,7 @@ pub fn run(_args: &[String]) {
     }
     println!(
         "\nActions runs the release workflow on a tag and {LINT}, {SIGNOFF}, {WINDOWS} and {SUITE} on a pull request, \n\
-         and nothing else. This admits a workflow only if every trigger, runner and job form is one it names."
+         {LINT}, {WINDOWS} and {SUITE} also after each merge to `main`, and nothing else. This admits a workflow only if every trigger, runner and job form is one it names."
     );
     std::process::exit(1);
 }
@@ -1070,7 +1102,7 @@ mod tests {
         let job = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: just lint\n";
         for on in [
             "on:\n  push:\n    tags: [v*]\n",
-            "on:\n  pull_request:\n  push:\n    branches: [main]\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main, dev]\n",
             "on:\n  pull_request:\n  workflow_dispatch:\n",
             "on:\n  pull_request:\n    branches: [main]\n",
             "on:\n  pull_request:\n    types: [opened, synchronize]\n",
@@ -1086,6 +1118,51 @@ mod tests {
         assert!(!planted("lint.yml", matrix).is_empty(), "a matrix admitted in lint.yml");
         let mac = "on:\n  pull_request:\njobs:\n  lint:\n    runs-on: macos-latest\n";
         assert!(!planted("lint.yml", mac).is_empty(), "a macOS runner admitted in lint.yml");
+    }
+
+    /// **The gate saves from `main`, and from nothing else**: `push` to `main` alone, beside an
+    /// empty `pull_request`, is admitted in the files of [`ON_MAIN`]; every wider form of it, the
+    /// push without the pull request, and the push in [`SIGNOFF`] or any other file, is refused.
+    #[test]
+    fn the_gate_runs_after_a_merge_to_main_and_on_no_other_push() {
+        let job = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: just lint\n";
+        let main = "on:\n  pull_request:\n  push:\n    branches: [main]\n";
+        let lint = format!("{main}{job}");
+        assert!(planted("lint.yml", &lint).is_empty(), "{:?}", planted("lint.yml", &lint));
+        let windows = WINDOWS_GOOD.replace("on:\n  pull_request:\n", main);
+        assert_ne!(windows, WINDOWS_GOOD, "a form was not planted");
+        assert_eq!(refusals("windows.yml", &windows), Vec::<String>::new());
+        for on in [
+            "on:\n  pull_request:\n  push:\n    branches: [main, dev]\n",
+            "on:\n  pull_request:\n  push:\n    branches: ['*']\n",
+            "on:\n  pull_request:\n  push:\n    branches: ['**']\n",
+            "on:\n  pull_request:\n  push:\n    branches: [ma*]\n",
+            "on:\n  pull_request:\n  push:\n    branches: [dev]\n",
+            "on:\n  pull_request:\n  push:\n    branches: main\n",
+            "on:\n  pull_request:\n  push:\n    branches: []\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\n    paths: ['**.rs']\n",
+            "on:\n  pull_request:\n  push:\n    branches: [main]\n    tags: [v*]\n",
+            "on:\n  pull_request:\n  push:\n    branches-ignore: [dev]\n",
+            "on:\n  pull_request:\n  push:\n    tags: [v*]\n",
+            "on:\n  pull_request:\n  push:\n",
+            "on:\n  pull_request:\n  push: {}\n",
+            "on:\n  push:\n    branches: [main]\n",
+        ] {
+            let text = format!("{on}{job}");
+            let got = planted("lint.yml", &text);
+            assert!(!got.is_empty(), "admitted:\n{text}");
+            assert!(got.iter().all(|(_, r)| r.starts_with("`on")), "a refusal that does not name the trigger:\n{got:?}");
+        }
+        let signoff = SIGNOFF_TEXT.replacen("on:\n  pull_request:\n", main, 1);
+        assert_ne!(signoff, SIGNOFF_TEXT, "a form was not planted");
+        assert!(
+            refusals("signoff.yml", &signoff).iter().any(|r| r.starts_with("`on.push`")),
+            "a push admitted in signoff.yml"
+        );
+        assert!(
+            planted("ci.yml", &lint).iter().any(|(_, r)| r.starts_with("`on.")),
+            "a push to main admitted in a file the gate does not name"
+        );
     }
 
     /// The sign-off workflow this repository carries.
@@ -1348,7 +1425,7 @@ mod tests {
             // The token: written to, at the top or by a job.
             SUITE_TEXT.replacen("permissions:\n  contents: read\n", "permissions:\n  contents: write\n", 1),
             SUITE_TEXT.replacen("permissions:\n  contents: read\n", "", 1),
-            SUITE_TEXT.replace("    permissions: {}\n", "    permissions:\n      pull-requests: write\n"),
+            SUITE_TEXT.replacen("    permissions:\n      contents: read\n", "    permissions:\n      pull-requests: write\n", 1),
             // The checkout: keeping credentials, or not the pull request's own head.
             SUITE_TEXT.replacen("          persist-credentials: false\n", "          persist-credentials: true\n", 1),
             SUITE_TEXT.replacen(checkout_ref, "", 1),
@@ -1359,7 +1436,7 @@ mod tests {
             SUITE_TEXT.replacen(GATE_DOWNLOAD, "dawidd6/action-download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", 1),
             // The runner, the trigger.
             SUITE_TEXT.replacen("runs-on: ubuntu-latest", "runs-on: ubuntu-latest-64-cores", 1),
-            SUITE_TEXT.replace("  pull_request:\n", "  pull_request:\n  push:\n    branches: [main]\n"),
+            SUITE_TEXT.replace("    branches: [main]\n", "    branches: [main, dev]\n"),
         ];
         for text in planted_forms {
             assert_ne!(text, SUITE_TEXT, "a form was not planted");

@@ -1,5 +1,6 @@
-# Runs the whole integration suite (`tests/`, kotton-integration-tests) on every pull request,
-# on Linux, every module of it, and nothing else. The check a pull request reads is `suite`.
+# Runs the whole integration suite (`tests/`, kotton-integration-tests) on every pull request
+# and after each merge to `main`, on Linux, every module of it, and nothing else. The check a
+# pull request reads is `suite`.
 # It is not yet a required check while four `vault::` cases are red on this runner (#218, #1022);
 # it becomes one when it is green.
 #
@@ -22,18 +23,30 @@
 #   - `suite`: the check a pull request reads. Green only when the build and every shard
 #     were; it runs after a red, so a red is never read as a skip.
 #
+# A pull request that changes text alone is not built or run here. Each job's first step after
+# its checkout asks `.github/text-only.sh`, read from the base commit with its list, whether
+# every path the pull request's whole diff touches is a page on `.github/text-only.txt`; every
+# later step runs only when the answer is not that, and each job asks for itself, since a job
+# here hands another no value. `suite` still reports under its own name, so it is never
+# missing: green in seconds, with a notice on the check and a line in the run's summary saying
+# it was skipped by rule, and every build and test step in the log skipped. Anything but a
+# clear "text alone" runs everything: a push to `main`, a base with no rule, a diff the script
+# cannot read, a path off the list.
+#
 # `KOTTON_PAIR_LOCAL_ONLY=1` declares the run same-machine, as `just test` does: every inbound
 # socket binds loopback and no mDNS advertise is made. No test is skipped, retried or allowed
 # to fail here; a case marked ignored in the source stays ignored, as under `cargo test`.
 #
-# `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name, a
+# `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name and
+# `push` to `main` alone beside it, a
 # matrix in this file alone (`shard`, a literal list from 0, at most eight, not stopping the
 # others on a red), Linux runners, a ceiling on every job's minutes, `needs` and one `if`
 # (`!cancelled()`, on `suite`), and these actions alone, each at the commit below.
 #
 # What it compiled is kept between runs, as `lint.yml` keeps its own and for the reasons its
 # header gives, under a key of its own (`suite-`), so the three target directories hold the
-# suite's builds and not lint's.
+# suite's builds and not lint's; `build` saves it after each merge to `main` too, so a pull
+# request's first push starts warm.
 #
 # The checkout is the pull request's own head, as in `lint.yml`, with full history so
 # `kotton-version`'s build script derives the version from the tags, and it keeps no
@@ -50,12 +63,14 @@ name: suite
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: suite-${{ github.event.pull_request.number }}
+  group: suite-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -78,8 +93,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The base's rule, never the pull request's (`.github/text-only.sh` says what it holds).
+      - name: Does this change text alone, by the base's rule?
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          long=true
+          rule=$(mktemp)
+          if [ -n "$BASE" ] && git show "$BASE:.github/text-only.sh" > "$rule" 2>/dev/null; then
+            if bash "$rule" decide "$BASE" "$HEAD_SHA"; then long=false; fi
+          else
+            echo "not a pull request, or its base has no rule: everything runs"
+          fi
+          echo "long=$long" >> "$GITHUB_OUTPUT"
+
       - name: Restore what an earlier run compiled
         id: cache
+        if: ${{ steps.scope.outputs.long != 'false' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -95,6 +127,7 @@ jobs:
 
       # The system libraries the build links, as in `lint.yml`.
       - name: Install what the build links
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config build-essential libfontconfig-dev libssl-dev python3
@@ -102,6 +135,7 @@ jobs:
       # The binaries the suite runs as processes, as `just test_suite` builds them, then the
       # suite's binary, whose path cargo reports.
       - name: Build the suite and what it runs
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           set -euo pipefail
           cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
@@ -113,12 +147,14 @@ jobs:
           cp "$suite" out/suite/suite
 
       - name: Split the suite's cases into shards, every module in one
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           set -euo pipefail
           (cd tests && ../out/suite/suite --list --format terse) > out/suite/list.txt
           cargo xtask suite-shards out/suite/list.txt "$SUITE_SHARDS" out/suite
 
       - name: Pack the binaries and the shards
+        if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           set -euo pipefail
           # Where `cargo xtask build-relay` puts it with no `CARGO_TARGET_DIR`, and where the
@@ -131,6 +167,7 @@ jobs:
             out/suite/suite out/suite/list.txt out/suite/shard-*.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ steps.scope.outputs.long != 'false' }}
         with:
           name: suite
           path: ${{ runner.temp }}/suite.tar
@@ -139,7 +176,7 @@ jobs:
 
       # After a red build too: what compiled before the red is what the fix round needs.
       - name: Keep only the dependencies' artefacts
-        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && steps.cache.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           # This tree's own packages are the lockfile's entries with no `source`, read from the
@@ -160,7 +197,7 @@ jobs:
           prune infra/relay/Cargo.toml out/relay
 
       - name: Keep what this run compiled
-        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -191,12 +228,30 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The base's rule, never the pull request's (`.github/text-only.sh` says what it holds).
+      - name: Does this change text alone, by the base's rule?
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          long=true
+          rule=$(mktemp)
+          if [ -n "$BASE" ] && git show "$BASE:.github/text-only.sh" > "$rule" 2>/dev/null; then
+            if bash "$rule" decide "$BASE" "$HEAD_SHA"; then long=false; fi
+          else
+            echo "not a pull request, or its base has no rule: everything runs"
+          fi
+          echo "long=$long" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.scope.outputs.long != 'false' }}
         with:
           name: suite
           path: ${{ runner.temp }}
 
       - name: Run this shard's cases
+        if: ${{ steps.scope.outputs.long != 'false' }}
         env:
           SHARD: ${{ matrix.shard }}
           JOBS: ${{ strategy.job-total }}
@@ -222,8 +277,32 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      # Only to ask the rule, so the check says when it was skipped by it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The base's rule, never the pull request's (`.github/text-only.sh` says what it holds).
+      - name: Does this change text alone, by the base's rule?
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          long=true
+          rule=$(mktemp)
+          if [ -n "$BASE" ] && git show "$BASE:.github/text-only.sh" > "$rule" 2>/dev/null; then
+            if bash "$rule" decide "$BASE" "$HEAD_SHA"; then long=false; fi
+          else
+            echo "not a pull request, or its base has no rule: everything runs"
+          fi
+          echo "long=$long" >> "$GITHUB_OUTPUT"
+
       - name: The build and every shard are green
         env:
           BUILD: ${{ needs.build.result }}
@@ -231,3 +310,9 @@ jobs:
         run: |
           echo "build: $BUILD, shards: $SHARDS"
           [ "$BUILD" = success ] && [ "$SHARDS" = success ]
+
+      - name: Skipped by rule (text alone; lint and signoff read it)
+        if: ${{ steps.scope.outputs.long == 'false' }}
+        run: |
+          echo "::notice title=suite skipped by rule::This pull request changes only pages on the base's .github/text-only.txt: the suite was not built or run."
+          echo "**suite: skipped by rule.** This pull request changes only pages on the base's \`.github/text-only.txt\`, so the suite was not built or run; \`lint\` and \`signoff\` read it." >> "$GITHUB_STEP_SUMMARY"

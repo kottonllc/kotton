@@ -24,7 +24,9 @@ pipe where Linux has a Unix domain socket (`core/ipc`).
 ## What every pull request holds on Windows
 
 One job on a `windows-latest` runner, [`.github/workflows/windows.yml`](../.github/workflows/windows.yml),
-runs on every pull request and is a required check on `main`. It is a build, not a check: a
+runs on every pull request and is a required check on `main`; a pull request that changes text
+alone ([`CONTRIBUTING.md`](../CONTRIBUTING.md), "Before you push") is skipped by rule, and the
+check says so. It is a build, not a check: a
 check stops before codegen and the link, and the link is where a Windows-only symbol, an
 import library or the linker fails. The job:
 
