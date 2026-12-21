@@ -48,6 +48,18 @@ impl UserStore {
             if remotes.contains_key(&name) {
                 anyhow::bail!("Remote '{}' already exists", name);
             }
+            // One mount per directory: a second mount over a directory a mount
+            // rests on would be a second writer of it under another name, and
+            // what keeps a mount's writes one at a time is held by its name.
+            if let RemoteBackend::Local { path } = &remote_config.backend {
+                let backing = crate::shelf::dir_backing(path);
+                let config = self.config.read().unwrap();
+                if let Some((other, _)) = config.remotes.iter().find(
+                    |(_, c)| matches!(&c.backend, RemoteBackend::Local { path } if crate::shelf::dir_backing(path) == backing),
+                ) {
+                    anyhow::bail!("Remote '{name}' would rest on the directory mount '{other}' rests on; choose another directory");
+                }
+            }
             remotes.insert(name.clone(), storage);
             self.config.write().unwrap().remotes.insert(name, remote_config);
         }
@@ -232,6 +244,7 @@ impl UserStore {
         let keys = self.ctx.sealing_keys();
         let store = crate::stack::build_sealed_store(
             crate::stack::ArcStore(shelves.open(self.user_id(), name, &path)),
+            &shelves.backing(self.user_id(), name, &path),
             keys.map(|k| *k.cek),
             keys.map(|k| *k.path_key),
             self.ctx.log_identity(),
@@ -483,6 +496,67 @@ mod packing_tests {
     use crate::runtime::UserKeys;
     use kotton_crypto::derive_cek;
     use crate::runtime::user::sync::Outbound;
+
+    /// **A user's stores built again while the first are live are one pack
+    /// store with them.** A reload builds a person's mounts again over the
+    /// directories the stores it replaces rest on, while work through those
+    /// may still be in flight. The reloaded store reads the mount before the
+    /// first packs a file into it, removing the loose copy, and reads the file
+    /// after: what the first's commit recorded is the reloaded store's too.
+    #[tokio::test]
+    async fn a_reloaded_store_is_one_pack_store_with_the_store_it_replaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let shelves = crate::LocalShelves(kotton_fs::OsFilesystem);
+        let keys = || UserKeys::new(Some(derive_cek(&[5u8; 32])));
+        let first = UserStore::create("alice", "did:key:zAlice", temp.path().to_path_buf(), keys(), &shelves).unwrap();
+        first.save_config().unwrap();
+        let reloaded = UserStore::load("alice", "did:key:zAlice", temp.path().to_path_buf(), keys(), &shelves)
+            .await
+            .unwrap();
+
+        assert!(reloaded.read_file("/notes/a.md").await.is_err(), "the reloaded store read a file nobody wrote");
+        first.write_file("/notes/a.md", b"packed through the first").await.unwrap();
+        pack_mount(&*first.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        assert_eq!(reloaded.read_file("/notes/a.md").await.unwrap(), b"packed through the first");
+    }
+
+    /// **A mount is refused over the directory another mount rests on**,
+    /// however its path is spelled: it would be a second writer of that
+    /// directory under another name. A directory of its own is taken.
+    #[tokio::test]
+    async fn a_mount_is_refused_over_the_directory_another_mount_rests_on() {
+        use kotton_wire::remote::{KeyFormat, RemoteBackend, RemoteConfig};
+
+        let temp = tempfile::tempdir().unwrap();
+        let shelves = crate::LocalShelves(kotton_fs::OsFilesystem);
+        let store = UserStore::create(
+            "alice",
+            "did:key:zAlice",
+            temp.path().to_path_buf(),
+            UserKeys::new(Some(derive_cek(&[5u8; 32]))),
+            &shelves,
+        )
+        .unwrap();
+        let at = |path: std::path::PathBuf| {
+            let storage = store.local_store_with(path.clone(), kotton_fs::OsFilesystem, KeyFormat::Blinded);
+            let config = RemoteConfig { backend: RemoteBackend::Local { path }, cache_dir: None, key_format: KeyFormat::Blinded };
+            (storage, config)
+        };
+
+        let (storage, config) = at(temp.path().join("drives").join("..").join("data"));
+        let refused = store.add_remote("again".to_string(), storage, config);
+        assert!(refused.is_err(), "a mount over local's directory was added");
+
+        let own = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&own).unwrap();
+        let (storage, config) = at(own.clone());
+        store.add_remote("elsewhere".to_string(), storage, config).unwrap();
+        let (storage, config) = at(own.join("."));
+        assert!(store.add_remote("elsewhere-again".to_string(), storage, config).is_err(), "a second mount over elsewhere's directory was added");
+        let mut names = store.list_remotes();
+        names.sort();
+        assert_eq!(names, ["elsewhere", "local"]);
+    }
 
     /// A write that lands after the pre-push pack is withheld from a peer that
     /// holds no data keys, not sent loose.

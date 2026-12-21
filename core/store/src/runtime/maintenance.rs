@@ -41,12 +41,15 @@ pub async fn pack_mount(store: &dyn SyncableStore, name: &str) -> Result<Option<
 /// Returns `None` for a store with no pack layer. Compaction must read chunks to
 /// know which are live, so a blind storage node can never run it.
 ///
-/// Explicitly triggered only, and for a second reason beyond [`pack_mount`]'s: a
-/// pack that no committed manifest references is treated as reclaimable, so a
-/// packing pass running concurrently — whose packs are written but not yet
-/// committed — is indistinguishable from crash debris. The two passes must not
-/// overlap on one mount. Both being explicit triggers is what guarantees that
-/// today; automating either requires a mount lock first.
+/// A pack that no committed manifest references is treated as reclaimable, so
+/// a packing pass, a streamed write or a commit running beside it, whose packs
+/// are written but not yet committed, is indistinguishable from crash debris.
+/// The store runs compaction alone beside its own passes, streams and
+/// commits: it refuses while any of them is in flight on the backing, and
+/// each of them waits for it to finish. A pack written through the sealed
+/// door (`put_sealed`), as replication writes one, is the caller's to keep
+/// apart from compaction: the sync this device drives holds the mount's lock
+/// across its writes and the superblock that names them.
 pub async fn compact_mount(
     store: &dyn SyncableStore,
     name: &str,

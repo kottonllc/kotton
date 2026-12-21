@@ -199,6 +199,27 @@
 //! only the loose copy it superseded: a put or a delete that lands on its
 //! path while it commits is what the store reads after it (`StreamClaim`).
 //!
+//! # One pack store per backing
+//!
+//! The locks, the claims on paths and the caches above are kept once per
+//! backing and pack key in a process (`PackState`), and every store the
+//! stack builds over a backing keeps them there (`PackedObjectStorage::over`),
+//! so the rules hold however many stores a process builds over one backing: a
+//! reload builds a person's stores again while work through the stores it
+//! replaces may still be in flight. Replication's write of a superblock takes
+//! the commit lock, and its replacement of the tombstone set the tombstone
+//! lock, as this store's own commits and deletes do (`put_sealed`).
+//!
+//! Compaction runs alone beside this store's own writes. Every pass, streamed
+//! write and commit of the store that may put a pack on the shelf before the
+//! commit naming it holds the sweep lock shared, a streamed write from its
+//! beginning until its sink is dropped; compaction takes it alone or refuses,
+//! so it never sweeps a pack one of those has yet to name
+//! (`run_compaction_pass`). A pack written through the sealed door
+//! (`put_sealed`), as replication writes one, takes no sweep lock: keeping
+//! it apart from compaction until the superblock naming it lands is the
+//! caller's.
+//!
 //! # What this does *not* do
 //!
 //! Pack-level sync is not built. Until it is, running `pack_loose` on a
@@ -233,6 +254,7 @@ use kotton_sys::store::{
     ObjectStorageResult, PackSummary, ReconcileSummary, RecordSegmentView, ScanRecovery,
     SealedObjectAccess, SnapshotSummary,
 };
+use kotton_sys::store::Backing;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -616,7 +638,9 @@ const NONCE_LEN: usize = 12;
 
 /// Manifest cache: distinguishes "never loaded" from "loaded, store has no
 /// superblock yet".
+#[derive(Default)]
 enum CacheState {
+    #[default]
     Unloaded,
     Loaded(Option<(u64, Arc<Manifest>)>),
 }
@@ -690,6 +714,89 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// on its shelf, which retirement decides from ([`Known`]). Shared with
     /// any live sink, which commits and retires too.
     known: Arc<Known>,
+    /// Held shared by every write that may put a pack on the shelf before
+    /// the commit that names it, from its first pack to its commit, and
+    /// alone by compaction, which sweeps every pack no committed manifest
+    /// names. So compaction never runs beside a pass, a streamed write or a
+    /// commit of this backing: it takes the lock only when no write holds it,
+    /// and refuses otherwise (`run_compaction_pass`). Shared with any live
+    /// sink, which holds it from `begin_stream` until it is dropped.
+    sweep_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Where every field above that is shared comes from: one per backing
+    /// and pack key in this process ([`PackState`]). Held so that a store
+    /// built later over the same backing finds the same one.
+    state: Arc<PackState>,
+}
+
+/// The state the pack layer's rules are kept in: its locks, its claims on
+/// paths and its caches.
+///
+/// The rules hold only while every writer of a backing keeps them in one
+/// place, so a process keeps one of these per backing and pack key
+/// ([`PackedObjectStorage::over`]), however many stores it builds over that
+/// backing: a reload that builds a user's stores again while work on the
+/// stores it replaces is still in flight, for one. A store built over another
+/// pack key is handed state of its own: its caches would hold what does not
+/// open under this one's key. One backing written under two pack keys at once
+/// is not a state these rules hold for, whatever they share.
+#[derive(Default)]
+struct PackState {
+    manifest_cache: Arc<Mutex<CacheState>>,
+    tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
+    tombstone_lock: Arc<tokio::sync::Mutex<()>>,
+    packing: Arc<Mutex<InFlight>>,
+    loose_lock: Arc<tokio::sync::RwLock<()>>,
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
+    known: Arc<Known>,
+    sweep_lock: Arc<tokio::sync::RwLock<()>>,
+    /// A digest of the pack key the state was made for, so a store over the
+    /// same backing under another key is not handed it. A digest, so the map
+    /// of every backing's state holds no key.
+    key_digest: [u8; 32],
+}
+
+/// The [`PackState`] of every backing a store of this process is built over
+/// ([`PackedObjectStorage::over`]). Weak, so a state no store or sink holds
+/// any longer is dropped, its caches with it, at once: a person who logs out
+/// leaves no manifest behind. The entry naming its backing is swept when the
+/// next store is built over any backing.
+static STATES: std::sync::LazyLock<Mutex<HashMap<Backing, Vec<std::sync::Weak<PackState>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+impl PackState {
+    /// The state of `backing` under `k_pack`: the one a live store over it
+    /// keeps, or a new one, which the next store over it is handed.
+    fn of(backing: &Backing, k_pack: [u8; 32]) -> Arc<Self> {
+        let key_digest = Self::key_digest(&k_pack);
+        let mut states = STATES.lock().unwrap();
+        states.retain(|_, held| {
+            held.retain(|state| state.strong_count() > 0);
+            !held.is_empty()
+        });
+        let held = states.entry(backing.clone()).or_default();
+        if let Some(state) = held.iter().filter_map(std::sync::Weak::upgrade).find(|state| state.key_digest == key_digest) {
+            return state;
+        }
+        let state = Arc::new(PackState { key_digest, ..PackState::default() });
+        held.push(Arc::downgrade(&state));
+        state
+    }
+
+    /// State no other store is handed, for a store that is its backing's
+    /// only writer ([`PackedObjectStorage::new`]).
+    fn own(k_pack: &[u8; 32]) -> Arc<Self> {
+        Arc::new(PackState { key_digest: Self::key_digest(k_pack), ..PackState::default() })
+    }
+
+    /// What tells one pack key's state from another's: SHA-256 over a label
+    /// and the key.
+    fn key_digest(k_pack: &[u8; 32]) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut digest = sha2::Sha256::new();
+        digest.update(b"kotton pack state key digest v1");
+        digest.update(k_pack);
+        digest.finalize().into()
+    }
 }
 
 impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
@@ -699,19 +806,49 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// The store appends no history in this form. See [`with_log`].
     ///
     /// [`with_log`]: Self::with_log
+    ///
+    /// The store keeps its rules in state of its own, so it must be the only
+    /// writer of `inner`'s backing in this process. A store over a backing
+    /// another store may be built over is made with [`over`].
+    ///
+    /// [`over`]: Self::over
     pub fn new(inner: S, k_pack: [u8; 32]) -> Self {
+        Self::with_state(inner, k_pack, PackState::own(&k_pack))
+    }
+
+    /// Wrap `inner`, which rests on `backing`, sealing packs under `k_pack`,
+    /// keeping the rules in the state every store of this process over
+    /// `backing` under `k_pack` keeps them in ([`PackState`]).
+    ///
+    /// Two stores built this way over one backing are one pack store: a
+    /// delete through one waits for a pass through the other, a commit
+    /// through one is the next read's through the other, and a stream
+    /// through one is out of the other's passes.
+    pub fn over(inner: S, k_pack: [u8; 32], backing: &Backing) -> Self {
+        Self::with_state(inner, k_pack, PackState::of(backing, k_pack))
+    }
+
+    fn with_state(inner: S, k_pack: [u8; 32], state: Arc<PackState>) -> Self {
         Self {
             inner: Arc::new(inner),
             k_pack,
             log: None,
-            manifest_cache: Arc::new(Mutex::new(CacheState::Unloaded)),
-            tombstone_cache: Arc::new(Mutex::new(None)),
-            tombstone_lock: Arc::default(),
-            packing: Arc::default(),
-            loose_lock: Arc::default(),
-            commit_lock: Arc::default(),
-            known: Arc::default(),
+            manifest_cache: Arc::clone(&state.manifest_cache),
+            tombstone_cache: Arc::clone(&state.tombstone_cache),
+            tombstone_lock: Arc::clone(&state.tombstone_lock),
+            packing: Arc::clone(&state.packing),
+            loose_lock: Arc::clone(&state.loose_lock),
+            commit_lock: Arc::clone(&state.commit_lock),
+            known: Arc::clone(&state.known),
+            sweep_lock: Arc::clone(&state.sweep_lock),
+            state,
         }
+    }
+
+    /// The sweep lock, held shared: by a write that may put a pack on the
+    /// shelf before the commit that names it.
+    async fn writing(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.sweep_lock.read().await
     }
 
     /// Append history segments for every packing pass, attributed to
@@ -1241,14 +1378,26 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// read-back is unconditional and why the manifest is re-checked against the
     /// retirement set before anything is unlinked.
     ///
-    /// **Requires exclusive access to the mount.** A pack that no committed
-    /// manifest references is treated as reclaimable, so a packing pass running
-    /// concurrently — whose packs are written but not yet committed — would look
-    /// exactly like crash debris. Both passes are explicit triggers and neither
-    /// is wired into an automatic path, so this holds today by construction
-    /// rather than by locking; it stops holding the moment either becomes
-    /// automatic.
+    /// **Runs alone beside this store's own writes.** A pack that no committed
+    /// manifest references is treated as reclaimable, so a packing pass, a
+    /// streamed write or a commit running beside it, whose packs are written
+    /// but not yet committed, would look exactly like crash debris. So the
+    /// pass holds the sweep lock alone for its whole length, which every pass,
+    /// stream and commit of the store holds shared, in every store of this
+    /// process over the backing ([`PackState`]). A pack written through the
+    /// sealed door (`put_sealed`) takes no sweep lock: keeping it apart from
+    /// compaction is the caller's. It takes the lock only if no write holds it, and
+    /// otherwise refuses, having read and swept nothing: compaction is never
+    /// urgent, and a pass that waited would hold back every write that came
+    /// after it, a stream's among them, until the writes before it finished.
     async fn run_compaction_pass(&self) -> ObjectStorageResult<CompactSummary> {
+        let Ok(_alone) = self.sweep_lock.try_write() else {
+            return Err(ObjectStorageError::BackendError(
+                "compaction not run: a write on this backing has packs on the shelf no commit names yet; \
+                 nothing was swept, and the next pass runs once it has committed"
+                    .into(),
+            ));
+        };
         let Some(committed) = load_committed(&*self.inner, &self.k_pack, &self.known).await? else {
             // Nothing committed means no manifest, so no pack can be *proven*
             // dead. A store that has only ever written loose objects compacts
@@ -3203,6 +3352,14 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     /// The store's: one commit at a time ([`commit_on_base`]).
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
+    /// The store's sweep lock, held shared from `begin_stream` until the sink
+    /// is dropped: the packs it writes are named by no commit until it
+    /// commits, and compaction does not run while they are on the shelf
+    /// unnamed.
+    _writing: tokio::sync::OwnedRwLockReadGuard<()>,
+    /// The store's state, kept while the sink lives, so a store built over
+    /// the same backing meanwhile is handed the locks this sink holds.
+    _state: Arc<PackState>,
     /// Canonical path this object commits to.
     path: String,
     chunker: crate::chunker::StreamChunker,
@@ -3216,12 +3373,12 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     /// Chunks already placed **by this stream**, for self-dedup.
     ///
     /// Deliberately not seeded from the current manifest. Reusing a ref from an
-    /// existing manifest is what the batch pass does and it is safe there
-    /// because the pass is short; a stream carrying gigabytes is open long
-    /// enough for a concurrent compaction to retire the pack the reused ref
-    /// names, and the reader would then find a digest that resolves to nothing.
-    /// Re-sealing bytes this stream has already seen costs disk and cannot
-    /// dangle.
+    /// existing manifest is what the batch pass does, which is short. A stream
+    /// carrying gigabytes is open long, and a ref it reused would be safe only
+    /// for as long as nothing retires the pack it names; compaction in this
+    /// process does not run while the sink lives (the sweep lock), but the
+    /// stream does not lean on that: re-sealing bytes this stream has already
+    /// seen costs disk and cannot dangle.
     seen: HashMap<String, PackChunkRef>,
     /// True size of everything pushed so far.
     size: u64,
@@ -3650,6 +3807,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// replays on another device as a decision rather than a reversal — and it
     /// needs no merge-state format of its own.
     pub async fn resolve_conflict(&self, key: &Path, keep: Option<&str>) -> ObjectStorageResult<()> {
+        let _writing = self.writing().await;
         let canon = Self::canon(key);
         if let Some(content_id) = keep {
             let bytes = self.read_retained(key, content_id).await?;
@@ -3809,6 +3967,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// pass maintenance would have run on it anyway. Off releases what was kept
     /// in the same commit that turns the switch off, and compaction reclaims it.
     pub async fn set_keep_versions(&self, key: &Path, on: bool) -> ObjectStorageResult<()> {
+        let _writing = self.writing().await;
         let canon = Self::canon(key);
         if self.log.is_none() {
             return Err(ObjectStorageError::BackendError(format!(
@@ -4012,6 +4171,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// overwrite it before any pass had made it a version — the one write a
     /// person restoring after a bad edit might yet want to look at again.
     pub async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
+        let _writing = self.writing().await;
         let canon = Self::canon(key);
         match self.inner.metadata(key).await {
             Ok(_) => {
@@ -4218,6 +4378,8 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             packing: Arc::clone(&self.packing),
             commit_lock: Arc::clone(&self.commit_lock),
             known: Arc::clone(&self.known),
+            _writing: Arc::clone(&self.sweep_lock).read_owned().await,
+            _state: Arc::clone(&self.state),
             path: Self::canon(key),
             chunker: crate::chunker::StreamChunker::new(),
             writer: Some(PackWriter::content(Arc::clone(&self.inner), self.k_pack)),
@@ -4349,13 +4511,26 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     /// Pass-through, invalidating the local caches when replication rewrites
     /// the state they mirror (a peer pushing a newer superblock or tombstone
     /// set must be visible to the next read).
+    ///
+    /// A superblock is written under the commit lock and a tombstone set under
+    /// the tombstone lock, the locks this store's own commits and deletes
+    /// write them under. So a replaced set never lands between a delete's
+    /// read of the set and its save, where the save would write over it, or
+    /// between a pass's read and the save of what is left, and a superblock
+    /// never lands between a commit's check that its base is current and its
+    /// write.
     async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
-        self.inner.put_sealed(key, blob).await?;
         let key_str = key.to_string_lossy();
         if kind(&key_str) == ObjectKind::Superblock {
+            let _one_commit = self.commit_lock.lock().await;
+            self.inner.put_sealed(key, blob).await?;
             self.invalidate_manifest_cache();
         } else if key_str == TOMBSTONES_KEY {
+            let _held = self.tombstone_lock.lock().await;
+            self.inner.put_sealed(key, blob).await?;
             *self.tombstone_cache.lock().unwrap() = None;
+        } else {
+            self.inner.put_sealed(key, blob).await?;
         }
         Ok(())
     }
@@ -4376,6 +4551,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     }
 
     async fn pack_loose(&self) -> ObjectStorageResult<Option<PackSummary>> {
+        let _writing = self.writing().await;
         self.run_pack_pass().await.map(Some)
     }
 
@@ -4384,6 +4560,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     }
 
     async fn recover_by_scan(&self) -> ObjectStorageResult<Option<ScanRecovery>> {
+        let _writing = self.writing().await;
         self.run_scan_recovery().await
     }
 
@@ -4392,11 +4569,13 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         keep_full_secs: u64,
         record_rows: &[Vec<u8>],
     ) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        let _writing = self.writing().await;
         self.run_snapshot_pass(keep_full_secs, None, Some(record_rows))
             .await
     }
 
     async fn reconcile(&self) -> ObjectStorageResult<Option<ReconcileSummary>> {
+        let _writing = self.writing().await;
         self.run_reconcile().await
     }
 
@@ -4474,6 +4653,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     }
 
     async fn append_record_segment(&self, rows: &[Vec<u8>]) -> ObjectStorageResult<Option<u64>> {
+        let _writing = self.writing().await;
         self.run_append_record_segment(rows).await
     }
 
@@ -4482,6 +4662,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     }
 
     async fn purge(&self, path: &Path) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        let _writing = self.writing().await;
         let canon = Self::canon(path);
         // The loose copy first. A path written but not yet packed has no history
         // to erase, so a purge that only rewrote the log left the bytes sitting
@@ -9427,5 +9608,169 @@ mod tests {
         assert_eq!(*drive.asked.lock().unwrap(), Vec::<String>::new(), "the drive was asked during a cached commit");
         assert!(superblocks_of(&s, 3).await.is_empty(), "a third adoptable generation was kept");
         assert_eq!(superblocks_of(&s, 4).await.len() + superblocks_of(&s, 5).await.len(), 2);
+    }
+
+
+    // ── one pack store per backing ──────────────────────────────────────────
+
+    /// A store over `backing` built as the stack builds one, keeping its rules
+    /// with every other store of this process over the backing `named`.
+    fn store_on(backing: &MemoryObjectStorage, named: &Backing) -> TestStore {
+        let enc = EncryptedObjectStorage::new(backing.clone(), CEK);
+        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
+        PackedObjectStorage::over(blinded, derive_pack_key(&CEK), named)
+    }
+
+    /// A backing name no other case uses, so cases running at once never
+    /// share a store's state.
+    fn backing_named(case: &str) -> Backing {
+        Backing::new(format!("memory: {case}"))
+    }
+
+    /// **Two stores over one backing are one pack store: a pack through one
+    /// is read through the other.** The second has read the shelf and found
+    /// nothing packed; the first then packs a file, removing its loose copy.
+    /// The second reads the file, because the state the first's commit
+    /// recorded is the second's too.
+    #[tokio::test]
+    async fn a_pack_through_one_store_is_read_through_another_over_the_same_backing() {
+        let backing = MemoryObjectStorage::new();
+        let named = backing_named("a pack through one store is read through another");
+        let first = store_on(&backing, &named);
+        let second = store_on(&backing, &named);
+        let note = Path::new("notes/a.md");
+
+        assert!(
+            matches!(second.get(note).await, Err(ObjectStorageError::NotFound(_))),
+            "the second read a file nobody wrote"
+        );
+        first.put(note, b"packed through the first").await.unwrap();
+        assert_eq!(first.pack_loose().await.unwrap().unwrap().files_packed, 1);
+        assert_eq!(second.get(note).await.unwrap().as_ref(), b"packed through the first");
+    }
+
+    /// **A store over the backing under another pack key keeps its own
+    /// state**: its manifests do not open under the first's key, so it is
+    /// handed nothing the first holds, and a stream through the first holds
+    /// none of its passes. State no store holds is not handed on, and its
+    /// backing leaves the map once the next store is built.
+    #[tokio::test]
+    async fn a_store_over_the_backing_under_another_key_is_handed_none_of_its_state() {
+        let named = backing_named("a store under another key");
+        let first = PackState::of(&named, derive_pack_key(&CEK));
+        let again = PackState::of(&named, derive_pack_key(&CEK));
+        let other = PackState::of(&named, derive_pack_key(&[0x43; 32]));
+        assert!(Arc::ptr_eq(&first, &again), "a second store under the key was handed state of its own");
+        assert!(!Arc::ptr_eq(&first, &other), "a store under another key was handed the first's state");
+        drop((first, again));
+        let after = PackState::of(&named, derive_pack_key(&CEK));
+        assert_eq!(after.known.0.lock().unwrap().len(), 0, "state no store held was kept");
+        drop((after, other));
+        PackState::of(&backing_named("a store under another key, the next built"), derive_pack_key(&CEK));
+        assert!(
+            !STATES.lock().unwrap().contains_key(&named),
+            "a backing no store holds was kept in the map after the next store was built"
+        );
+    }
+
+    /// **Compaction does not run beside a streamed write, through this store
+    /// or another over the backing.** The stream has filled a pack, which is
+    /// on the shelf and named by no commit, the shape of crash debris that
+    /// compaction sweeps. Compaction through either store is refused and
+    /// sweeps nothing; the stream commits and reads back whole, and once the
+    /// sink is gone compaction runs.
+    #[tokio::test]
+    async fn compaction_does_not_run_beside_a_streamed_write_through_any_store_over_the_backing() {
+        let backing = MemoryObjectStorage::new();
+        let named = backing_named("compaction beside a streamed write");
+        let first = store_on(&backing, &named);
+        let second = store_on(&backing, &named);
+        first.put(Path::new("notes/a.md"), b"a committed generation").await.unwrap();
+        first.pack_loose().await.unwrap();
+
+        let content_packs = || async {
+            backing
+                .list(Path::new(""))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.key.starts_with(CONTENT_PACK_PREFIX))
+                .count()
+        };
+        let before = content_packs().await;
+        let big = noise(PACK_SIZE + (1 << 20), 957);
+        let mut sink = first.begin_stream(Path::new("models/big.bin")).await.unwrap().unwrap();
+        sink.push(&big).await.unwrap();
+        assert!(content_packs().await > before, "the stream put no pack on the shelf before its commit");
+
+        let shelf = backing.list(Path::new("")).await.unwrap().len();
+        for (which, store) in [("this store", &first), ("another store over the backing", &second)] {
+            let refused = store.compact().await;
+            assert!(refused.is_err(), "compaction through {which} ran beside the stream: {refused:?}");
+        }
+        assert_eq!(backing.list(Path::new("")).await.unwrap().len(), shelf, "a refused compaction swept or wrote");
+
+        sink.commit().await.unwrap();
+        drop(sink);
+        second.compact().await.unwrap();
+        assert_eq!(second.get(Path::new("models/big.bin")).await.unwrap().as_ref(), &big[..]);
+        assert_eq!(first.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"a committed generation");
+    }
+
+    /// **Replication's replacement of the tombstone set takes the lock a
+    /// delete takes.** While a delete holds it, the replacement waits; once
+    /// the delete lets go, it lands, and the store reads the set it put.
+    #[tokio::test]
+    async fn replication_replacing_the_tombstone_set_takes_the_lock_a_delete_takes() {
+        let s = store();
+        let note = Path::new("notes/a.md");
+        s.put(note, b"packed, then deleted").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.delete(note).await.unwrap();
+        let set = s.inner.get_sealed(Path::new(TOMBSTONES_KEY)).await.unwrap();
+        s.put(note, b"written again").await.unwrap();
+        s.pack_loose().await.unwrap();
+        assert!(!s.load_tombstones().await.unwrap().deleted.contains_key("notes/a.md"), "the pass left the tombstone");
+
+        // A peer's set, which still holds it, replaces this store's.
+        let delete = s.tombstone_lock.lock().await;
+        let mut replaced = Box::pin(s.put_sealed(Path::new(TOMBSTONES_KEY), &set));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut replaced).await.is_err(),
+            "the tombstone set was replaced while a delete held the lock"
+        );
+        drop(delete);
+        replaced.await.unwrap();
+        assert!(
+            s.load_tombstones().await.unwrap().deleted.contains_key("notes/a.md"),
+            "the replaced set is not what the store reads"
+        );
+    }
+
+    /// **Replication's write of a superblock takes the lock a commit takes.**
+    /// While a commit holds it, between its check that its base is current
+    /// and its write, the superblock waits; once the commit lets go, it
+    /// lands, and the store reads the generation it names.
+    #[tokio::test]
+    async fn replication_writing_a_superblock_takes_the_lock_a_commit_takes() {
+        let (s, backing) = store_with_backing();
+        let peer = store_over(backing);
+        let note = Path::new("notes/a.md");
+        assert!(s.manifest().await.unwrap().is_none(), "a generation before any commit");
+        peer.put(note, b"committed by a peer").await.unwrap();
+        peer.pack_loose().await.unwrap();
+        let (_, key) = superblock_keys(&*peer.inner).await.unwrap().remove(0);
+        let superblock = peer.inner.get_sealed(Path::new(&key)).await.unwrap();
+
+        let commit = s.commit_lock.lock().await;
+        let mut written = Box::pin(s.put_sealed(Path::new(&key), &superblock));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut written).await.is_err(),
+            "a superblock was written while a commit held the lock"
+        );
+        drop(commit);
+        written.await.unwrap();
+        assert_eq!(s.manifest().await.unwrap().map(|(generation, _)| generation), Some(1), "the store reads the generation before it");
+        assert_eq!(s.get(note).await.unwrap().as_ref(), b"committed by a peer");
     }
 }

@@ -229,6 +229,12 @@ impl kotton_sys::store::Shelves for FetchingShelves<'_> {
             shelf
         }
     }
+
+    /// The inner shelf's: fetching on a miss changes what is read, not where
+    /// it rests.
+    fn backing(&self, user_id: &str, mount: &str, path: &Path) -> kotton_sys::store::Backing {
+        self.inner.backing(user_id, mount, path)
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use kotton_context::LogIdentity;
 use kotton_wire::remote::KeyFormat;
 use kotton_sys::fs::Filesystem;
 use kotton_sys::store::{
-    ObjectMetadata, ObjectStorage, ObjectStorageResult, SealedObjectAccess, SyncableStore,
+    Backing, ObjectMetadata, ObjectStorage, ObjectStorageResult, SealedObjectAccess, SyncableStore,
 };
 
 use crate::provider::{
@@ -46,8 +46,10 @@ pub fn build_local_store<F: Filesystem + 'static>(
     log: Option<&LogIdentity>,
     format: KeyFormat,
 ) -> Arc<dyn SyncableStore> {
+    let backing = crate::shelf::dir_backing(&path);
     build_sealed_store(
         LocalObjectStorage::new(path, filesystem),
+        &backing,
         cek,
         path_key,
         log,
@@ -60,8 +62,15 @@ pub fn build_local_store<F: Filesystem + 'static>(
 /// bucket, a directory, memory. The stack does not know and the shelf does not
 /// get to know; every byte that reaches `backend` is sealed by a layer above
 /// it or refused by `SealedOnlyStorage`.
+///
+/// `backing` is where `backend` rests, as the shelves that opened it name it
+/// (`Shelves::backing`). Every pack store this process builds over one
+/// backing keeps its rules in one place (`PackedObjectStorage::over`), so a
+/// stack built again over a backing a live stack rests on is the same pack
+/// store to it.
 pub fn build_sealed_store<B: SyncableStore + 'static>(
     backend: B,
+    backing: &Backing,
     cek: Option<[u8; 32]>,
     path_key: Option<[u8; 32]>,
     log: Option<&LogIdentity>,
@@ -95,9 +104,10 @@ pub fn build_sealed_store<B: SyncableStore + 'static>(
         KeyFormat::Plain => blinded.with_plaintext_fallback(),
         KeyFormat::Blinded => blinded,
     };
-    let packed = PackedObjectStorage::new(
+    let packed = PackedObjectStorage::over(
         blinded,
         kotton_crypto::derive_pack_key(&cek),
+        backing,
     );
     // A node with no log identity still packs; it simply appends no history.
     // That is the blind-storage case: it carries segments others

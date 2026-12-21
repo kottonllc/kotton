@@ -819,10 +819,40 @@ impl<T: ObjectStorage + SealedObjectAccess> SyncableStore for T {}
 /// prefix from `user_id` and `mount` instead and ignores it.
 pub trait Shelves: Send + Sync {
     fn open(&self, user_id: &str, mount: &str, path: &Path) -> Arc<dyn SyncableStore>;
+
+    /// Which backing `open` answers for these arguments: equal for two calls
+    /// whose shelves rest on one place, and different otherwise.
+    ///
+    /// The pack layer keeps its rules (its locks, its claims on paths, its
+    /// caches) once per backing in a process, so every store built over one
+    /// backing keeps them together (`kotton_store::provider::packed`). Only
+    /// the shelves know what makes two mounts one place: a directory-backed
+    /// set by the path, a bucket-backed one by the prefix it derives.
+    fn backing(&self, user_id: &str, mount: &str, path: &Path) -> Backing;
 }
 
 impl<S: Shelves + ?Sized> Shelves for Arc<S> {
     fn open(&self, user_id: &str, mount: &str, path: &Path) -> Arc<dyn SyncableStore> {
         (**self).open(user_id, mount, path)
+    }
+
+    fn backing(&self, user_id: &str, mount: &str, path: &Path) -> Backing {
+        (**self).backing(user_id, mount, path)
+    }
+}
+
+/// One place a shelf's objects rest, as the [`Shelves`] that open it name it.
+///
+/// A name, compared whole and never parsed: two equal names are one backing.
+/// It carries no Debug form, so no log line prints where a person's objects
+/// rest.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Backing(String);
+
+impl Backing {
+    /// The backing named `name`. Each kind of shelf prefixes its names with
+    /// its kind (`dir:`, `s3:`), so names of two kinds never meet.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
     }
 }

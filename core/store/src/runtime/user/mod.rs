@@ -121,6 +121,7 @@ impl UserStore {
         let shelves = crate::fetch::FetchingShelves { inner: shelves, slot: slot.clone() };
         let local = crate::stack::build_sealed_store(
             crate::stack::ArcStore(kotton_sys::store::Shelves::open(&shelves, user_id, "local", &data_dir)),
+            &kotton_sys::store::Shelves::backing(&shelves, user_id, "local", &data_dir),
             cek,
             path_key,
             log.as_ref(),

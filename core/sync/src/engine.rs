@@ -2731,6 +2731,7 @@ mod drive_packs_tests {
     fn shelf(backing: &MemoryObjectStorage, slot: &PackSlot) -> Arc<dyn SyncableStore> {
         kotton_store::stack::build_sealed_store(
             kotton_store::stack::ArcStore(Arc::new(FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot.clone()))),
+            &kotton_sys::store::Backing::new("memory: alice's shelf in the case of a vault failing in words that say not found"),
             Some([7u8; 32]),
             Some([9u8; 32]),
             None,
@@ -2815,6 +2816,9 @@ mod drive_packs_tests {
         slot.lend(Arc::new(DrivePacks { db, resources: Arc::new(Host { vault: vault.clone() }) }));
 
         let before = keys(&backing).await;
+        // A store new to the shelf: the one that wrote the generations is
+        // gone, and with it what it had learned of them.
+        drop(s);
         let compacting = shelf(&backing, &slot);
         let compacted = compacting.compact().await;
         assert!(*vault.asked.lock().unwrap() > 0, "compaction did not ask the drive for generation 2's manifest");
