@@ -20,6 +20,9 @@
 #     `.md` file under no directory a build, test or check reads as input, and named by no line
 #     of the tree's code, scripts or settings that is not a comment.
 #
+# `check` finds a reader by the page's name, and a test that walks a directory is not one it
+# finds, so whoever adds a page reads the tree for walks over its directory.
+#
 # Usage:
 #   text-only.sh decide BASE HEAD   exit 0 when the change is text alone, 1 when everything runs
 #   text-only.sh check [LIST]       exit 1 naming each entry of the list that is not text
