@@ -38,6 +38,11 @@ thiserror = "2.0"
 # A recovery claim's tag is checked in constant time. Already in the tree (workspace-hack).
 subtle = "2.6"
 
+# The log's form 1 makes its digest, roots and leaves here: SHA-256, and HMAC-SHA256 for the
+# blinds and the fillers. Both already in the tree.
+sha2 = "0.10"
+hmac = "0.12"
+
 [lints]
 workspace = true
 
@@ -46,4 +51,10 @@ workspace = true
 kotton-ed25519 = { path = "../ed25519" }
 # Test-only: Unicode's tables, read by the test that holds `note::shown` by class (42A).
 icu_properties = "2.2"
+# Test-only: a phrase's three keys, which the form-1 vectors hold to its leaf: BIP-39's seed,
+# HKDF-SHA256, the Ed25519 keys of two seeds and FIPS 205's key generation. All in the tree.
+bip39 = { workspace = true }
+hkdf = { workspace = true }
+ed25519-dalek = { workspace = true }
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
 workspace-hack = { path = "../../tools/workspace-hack" }

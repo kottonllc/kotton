@@ -60,7 +60,11 @@ pub mod grant;
 pub mod handshake;
 pub mod ipc;
 pub mod kel;
-/// The log that names devices held to its golden encodings, `vectors/kel-event-v1.txt`.
+/// The log that names devices, in the form before form 1, held to its golden encodings,
+/// `vectors/kel-event-216.txt`.
+#[cfg(test)]
+mod kel_216_vectors;
+/// The log's form 1 held to its golden encodings, `vectors/kel-event-v1.txt`.
 #[cfg(test)]
 mod kel_vectors;
 pub mod kuid_ipc;

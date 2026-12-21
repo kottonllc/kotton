@@ -31,8 +31,13 @@
 //! names the key of the device it is made on, a recovery rotation names every key that stands
 //! after it, and a device event admits or withdraws one key. A chain is in one form from its
 //! inception on; nothing reads a [`KelEvent`]'s identity key as a device. No daemon writes or
-//! reads this form yet. Its golden encodings are `vectors/kel-event-v1.txt`, held byte for byte
+//! reads this form yet. Its golden encodings are `vectors/kel-event-216.txt`, held byte for byte
 //! by this crate's tests and, for every digest, root and signature, by `kotton-crypto`'s.
+//!
+//! [`form1`] is the log's form 1, the form kotton-protocol's page fixes: 208 covered bytes, no
+//! key that stands for the identity, and the counts, roots and commitment that page gives. It
+//! is written and read there, held to `vectors/kel-event-v1.txt`; no daemon writes it yet, and
+//! [`DeviceKelEvent`] stays until the checks that read it read form 1 instead.
 //!
 //! ## What an event's digest covers: 216 bytes, every field in a fixed place
 //!
@@ -96,6 +101,8 @@
 //! predecessor's, and it carries no window, no authority and no carried set.
 
 use serde::{Deserialize, Serialize};
+
+pub mod form1;
 
 /// Domain-separation tag prefixing the canonical event pre-image (so an event
 /// digest can never collide with an AID digest or any other hash in the system).

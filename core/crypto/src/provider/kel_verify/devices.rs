@@ -645,7 +645,7 @@ fn build_recovery_rotation_salted(prev: &DeviceKelEvent, r: &Rotation<'_>, salt:
 mod tests {
     // The log that names devices, held to kotton-protocol's *One handshake admits a device, by the
     // identity's log* and *One rule for every Ed25519 key and signature*, and its committed golden
-    // encodings (`core/wire/vectors/kel-event-v1.txt`).
+    // encodings (`core/wire/vectors/kel-event-216.txt`).
 
     use super::*;
     use crate::ed25519::refused;
@@ -1230,7 +1230,7 @@ mod tests {
         }
     }
 
-    const VECTORS: &str = include_str!("../../../../wire/vectors/kel-event-v1.txt");
+    const VECTORS: &str = include_str!("../../../../wire/vectors/kel-event-216.txt");
 
     fn rows_hex(rows: &[[u8; 32]]) -> String {
         rows.iter().map(hex::encode).collect()
@@ -1303,7 +1303,7 @@ mod tests {
             .collect();
         let made = made();
         let printed: String = made.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
-        assert_eq!(vectors, made, "kel-event-v1.txt differs from what is made:\n{printed}");
+        assert_eq!(vectors, made, "kel-event-216.txt differs from what is made:\n{printed}");
         // Both shapes of a copy read back to one digest.
         for (k, v) in &vectors {
             if let Some(name) = k.strip_suffix("_event_root_alone") {
