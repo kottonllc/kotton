@@ -58,7 +58,16 @@ pub fn machine_db(state_dir: &Path) -> PathBuf {
 /// The state directory's exclusive lock, held for as long as this value is.
 #[derive(Debug)]
 pub struct StateLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for StateLock {
+    /// Let go of the lock itself, not only of this descriptor: a process
+    /// started meanwhile holds a copy of the descriptor until it has finished
+    /// starting, and the lock stays with any copy left open.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl StateLock {
@@ -75,7 +84,7 @@ impl StateLock {
         }
         let file = opts.open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
@@ -955,6 +964,35 @@ pub(crate) mod tests {
         crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets)
             .await
             .expect("it starts once create lets go");
+    }
+
+    /// **A state is free as soon as its lock is dropped**, though a process
+    /// started on another thread while the lock was held has not yet finished
+    /// starting and still holds a copy of its descriptor.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_state_is_free_once_its_lock_is_dropped_while_a_process_is_still_starting() {
+        use std::os::unix::process::CommandExt as _;
+        let base = a_state_dir();
+        let held = StateLock::take(base.path()).unwrap();
+        let starting = std::thread::spawn(|| {
+            let mut cmd = std::process::Command::new("true");
+            // SAFETY: the closure only sleeps, which is safe between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    Ok(())
+                });
+            }
+            cmd.status().unwrap()
+        });
+        // Long enough for the child to be forked, well inside its half second.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+        let again = StateLock::take(base.path());
+        assert!(starting.join().unwrap().success());
+        again.expect("the state is free once its lock is dropped");
     }
 
     /// **The last operator cannot be revoked** (fork 3, the owner's ruling):
