@@ -1,11 +1,14 @@
-# Runs `just lint` on every pull request, on one Linux runner, and nothing else.
+# Runs `just lint` on every pull request and after each merge to `main`, on one Linux runner,
+# and nothing else.
 #
 # `just lint` is the fast gate a change must pass, and this is the same command a contributor
 # runs on their own machine (CONTRIBUTING.md). It does not run `just test`, it builds nothing
 # for release, and it holds no write token. `cargo xtask actions-check`, in `just lint`,
-# admits `pull_request` as a trigger for this file, signoff.yml and windows.yml by name and for
-# no other, so the gate cannot quietly grow into a CI that runs on every push. The Windows
-# build is windows.yml's, not this file's.
+# admits `pull_request` as a trigger for this file, signoff.yml, windows.yml and suite.yml by
+# name and for no other, and `push` to `main` alone beside it in this file, windows.yml and
+# suite.yml, so the gate cannot quietly grow into a CI that runs on every push. The Windows
+# build is windows.yml's, not this file's. It runs whatever a pull request touches: text is
+# what it reads (`.github/text-only.sh` decides what windows.yml and suite.yml skip).
 #
 # The toolchain is the one `rust-toolchain.toml` names — one version, with clippy and rustfmt —
 # which the runner's rustup reads and installs on the first `cargo` it runs, exactly as a
@@ -34,9 +37,13 @@
 # lint` too, so a fix round starts warm. `CARGO_INCREMENTAL=0`: a gate builds each tree once,
 # and incremental state is large, unread and not worth keeping.
 #
-# Caches a pull request saves are its own, and those of `main` would be every pull request's;
-# no workflow here runs on `main`, so a new pull request starts cold and its later pushes start
-# warm.
+# Caches a pull request saves are its own, and those of `main` are every pull request's: the run
+# after each merge to `main` saves what it compiled under the same key, so a pull request's
+# first push restores `main`'s (exactly, when its lockfiles, toolchain and this file are
+# `main`'s, and then saves nothing of its own) and its later pushes their own. That run gates
+# nothing; it runs `just lint` as on a pull request and saves. windows.yml and suite.yml, after
+# a merge, build and save and run no test. A release build reads no cache: release.yml
+# restores none.
 #
 # Every `uses:` is pinned to a full commit SHA with its version in a trailing comment, as in
 # release.yml; do not "update" it back to a tag. `cargo xtask actions-check` admits in this
@@ -49,12 +56,14 @@ name: lint
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: lint-${{ github.event.pull_request.number }}
+  group: lint-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

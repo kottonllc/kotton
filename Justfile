@@ -439,9 +439,18 @@ lint:
     cargo xtask allowlist-check
     # Every file under tests/tests/suite/ is compiled into the one integration binary.
     cargo xtask suite-check
-    # GitHub Actions runs the release workflow on a pushed tag, and the lint, sign-off and
-    # Windows workflows on a pull request, on Linux but for the Windows one, and nothing else.
+    # GitHub Actions runs the release workflow on a pushed tag, and the lint, sign-off, Windows
+    # and suite workflows on a pull request (all but sign-off also after each merge to `main`,
+    # which saves the cache pull requests restore), on Linux but for the Windows one, and
+    # nothing else.
     cargo xtask actions-check
+    # The pages a pull request may change and skip `windows` and `suite`: each entry of
+    # .github/text-only.txt an exact, tracked, plain .md file under no directory a build or test
+    # reads, and named by no line of code, script or setting that is not a comment; then the
+    # rule's planted forms (a non-text path listed, a pattern, a page code reads, and the
+    # changes it must and must not skip on), each answered as it must be.
+    bash .github/text-only.sh check
+    bash .github/text-only.sh self-test
     # A contribution is certified, not granted: every commit since origin/main carries its
     # author's `Signed-off-by:`, with no exemption, and none is made as an agent.
     # `.github/workflows/signoff.yml` holds the same rule on every pull request; this holds it,
