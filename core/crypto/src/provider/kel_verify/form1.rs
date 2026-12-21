@@ -34,7 +34,7 @@
 //! event carries of its authorities; no salt and no key a whole copy names but did not sign. So a
 //! holder of the roots alone reaches the answer a holder of whole copies does on every event.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kotton_wire::kel::form1::{
     commitment_path, under_commitment, under_signers_root, Authority, Counts, Covered, Devices, Event, Kept, Kind,
@@ -697,48 +697,130 @@ pub fn settle(first: &Chain, second: &Chain) -> Result<Settled, Unsettled> {
     Ok(by(signers.then(form).then(digest)))
 }
 
-// ── A side shown chains: the conduct until the first release's rule ─────────
+// ── A side shown chains: version 1's rule ───────────────────────────────────
 
 /// The most chains a side keeps beside the one it holds.
 pub const MAX_KEPT_CHAINS: usize = 16;
 /// The most events a side keeps of each.
 pub const MAX_KEPT_EVENTS: usize = 64;
 
+/// A day, in the seconds a side's clock counts.
+const DAY: u64 = 86_400;
+/// How long a side holds a recovery rotation whose backing is not current before it acts on it.
+const HOLD: u64 = 7 * DAY;
+/// How long after a signers' root was replaced at a side it still honours a backing shown under
+/// it: the days in which an answer made beside a device is taken.
+const ANSWER: u64 = 30 * DAY;
+
 /// What a side did when shown a chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
     /// It holds the chain already, or one that extends it.
     Held,
-    /// The chain extends the one it holds, which it took in its place.
+    /// The chain extends the one it holds, which it took in its place, as far as it acts on now.
     Extended,
-    /// The chain stands over the one it holds: it took it from the parting on, and keeps the one
-    /// it held beside it.
+    /// It left the chain it held for one the order stands over it, or for an equal whose backing
+    /// it honours, from the parting on, and keeps the one it held beside it.
     Replaced,
     /// The chain it holds stands over the one shown, which it keeps beside it.
     KeptBeside,
     /// The order leaves the two equal: it keeps the one it holds, keeps the other beside it, and
     /// tells its person.
     LeftEqual,
+    /// It holds the chain's recovery rotation through seven days and goes on meanwhile with the
+    /// chain it holds ([`Holder::answer`]).
+    Holding,
+    /// It cannot check the chain's recovery rotation: it keeps the chain beside, marked, has not
+    /// acted on it and runs no period for it.
+    Behind(Behind),
 }
 
-/// A side that holds one chain of an identity and is shown others.
+/// What a side answers for a chain ([`Holder::answer`]). Every instant is on the side's own clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// It keeps nothing of the chain.
+    NotKept,
+    /// It is behind at the chain's recovery rotation: it has not acted on it, and no period runs
+    /// for it there.
+    Behind(Behind),
+    /// It holds the chain's recovery rotation, first shown at `shown`, until `until`, and then
+    /// acts on it if the order then stands it over the chain it holds.
+    Held { shown: u64, until: u64 },
+    /// It holds the chain, or one that extends it. `acted` is when it acted on the last recovery
+    /// rotation the chain holds: none where it took that rotation with a log first taken whole, or
+    /// the chain holds none. `answer_until` is when it stops taking, in that rotation's place, an
+    /// equal made beside a device: none where it takes none, having honoured the rotation's backing.
+    Holds { acted: Option<u64>, answer_until: Option<u64> },
+    /// It keeps the chain beside the one it holds, and holds nothing of it through days.
+    Kept,
+}
+
+/// When a side acted on a recovery rotation of the chain it holds, and whether it honoured the
+/// rotation's backing then. One it took with a log first taken whole is held as honoured.
+#[derive(Clone, Copy)]
+struct Acted {
+    on: Option<u64>,
+    honoured: bool,
+}
+
+/// A side that holds one chain of an identity and is shown others: version 1's rule.
 ///
-/// Where the order leaves two equal, this is not the first release's rule, which the change that
-/// builds the settling states: until then a side keeps the chain it holds, keeps the other beside
-/// it and tells its person ([`Shown::LeftEqual`]). It reads no clock, asks no other holder and
-/// prefers by nothing. A chain that stands over the one it holds replaces it, from the parting on,
-/// and so does any it keeps that stands over the one it then holds.
-#[derive(Debug, Clone)]
+/// Its clock is handed to it, in seconds, and it counts only what it is told has passed: an
+/// instant earlier than one it was handed counts as that one, so a clock set back opens no period
+/// again. It keeps when it was first shown each recovery rotation, and each signers' root it has
+/// had in force with when that root was replaced there; a root is in force while the chain it
+/// holds ends under it.
+///
+/// It acts at once on an event that is no recovery rotation, as the order has it, and on a
+/// rotation whose backing is current. Any other rotation that extends the chain it holds, or that
+/// the order stands over it, it holds seven days from when it was first shown it, going on
+/// meanwhile with the chain it holds and taking that chain's further events; when the days end it
+/// acts on it if the order then stands it over what it holds. Between two the order leaves equal
+/// it keeps the one it holds but for one move, made once at a parting: it leaves a rotation it
+/// acted on without honouring a backing for an equal whose backing it honours, as soon as it holds
+/// both. It never leaves a rotation whose backing it honoured when it acted, nor one in a log it
+/// first took whole. Of two it may act on at once it acts on the one it was first shown; it
+/// prefers by nothing a writer chooses. A rotation it cannot check it keeps beside, marked, and
+/// it takes nothing from it. It reads only what it was shown and when, and asks no other holder.
+#[derive(Clone)]
 pub struct Holder {
     held: Chain,
     /// The chains kept beside the one held, those shown first first.
     beside: Vec<Chain>,
+    /// The latest instant it was handed.
+    now: u64,
+    /// How many chains it has been shown: the order among those shown at one instant.
+    shows: u64,
+    /// When it was first shown each recovery rotation it keeps, by digest, and in what order.
+    first_shown: BTreeMap<[u8; 32], (u64, u64)>,
+    /// Each signers' root it has had in force: none while in force, or when it was replaced.
+    roots: BTreeMap<[u8; 32], Option<u64>>,
+    /// The recovery rotations of the chain it holds, by digest.
+    acted: BTreeMap<[u8; 32], Acted>,
+}
+
+impl std::fmt::Debug for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Holder")
+            .field("held", &self.held)
+            .field("beside", &self.beside.len())
+            .field("now", &self.now)
+            .field("first_shown", &self.first_shown.len())
+            .field("roots", &self.roots.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Holder {
-    /// A side that holds `chain`.
-    pub fn new(chain: Chain) -> Self {
-        Self { held: chain, beside: Vec::new() }
+    /// A side that first takes `chain` whole, at pairing or at enrolment, at `now`: it has had in
+    /// force only the signers' root the chain ends under, and holds every recovery rotation in it
+    /// as settled. A rotation in it that it cannot check it keeps beside, marked.
+    pub fn new(chain: Chain, now: u64) -> Self {
+        let held = checked_part(&chain);
+        let beside = if held == chain { Vec::new() } else { vec![chain] };
+        let roots = BTreeMap::from([(end_root(&held), None)]);
+        let acted = rotations(&held, 0).map(|(_, d)| (d, Acted { on: None, honoured: true })).collect();
+        Self { held, beside, now, shows: 0, first_shown: BTreeMap::new(), roots, acted }
     }
 
     /// The chain it holds.
@@ -751,53 +833,238 @@ impl Holder {
         &self.beside
     }
 
-    /// The side shown `chain`.
-    pub fn shown(&mut self, chain: Chain) -> Result<Shown, Unsettled> {
-        let answer = match settle(&chain, &self.held)? {
-            Settled::Neither if is_prefix(&chain, &self.held) => return Ok(Shown::Held),
-            Settled::Second => {
-                if is_prefix(&chain, &self.held) {
-                    return Ok(Shown::Held);
-                }
-                self.keep(chain);
-                Shown::KeptBeside
-            }
-            Settled::Neither => {
-                self.keep(chain);
-                Shown::LeftEqual
-            }
-            Settled::First if is_prefix(&self.held, &chain) => {
-                self.held = chain;
-                Shown::Extended
-            }
-            Settled::First => {
-                let was = std::mem::replace(&mut self.held, chain);
-                self.keep(was);
-                Shown::Replaced
-            }
-        };
-        // A chain kept beside that stands over the one now held replaces it in turn. Standing
-        // over never runs in a circle, so this ends.
-        while let Some(i) = self.beside.iter().position(|k| settle(k, &self.held) == Ok(Settled::First)) {
-            let k = self.beside.remove(i);
-            let was = std::mem::replace(&mut self.held, k);
-            self.keep(was);
+    /// The side told its clock reads `now`. Each hold that ends by then is weighed at the instant
+    /// it ends, the earliest first.
+    pub fn at(&mut self, now: u64) {
+        while let Some(due) =
+            self.first_shown.values().map(|&(t, _)| t.saturating_add(HOLD)).filter(|&d| d > self.now && d <= now).min()
+        {
+            self.now = due;
+            self.settle();
         }
-        Ok(answer)
+        self.now = self.now.max(now);
+        self.settle();
     }
 
-    /// Keep `chain` beside the one held: at most [`MAX_KEPT_CHAINS`], those shown first kept
-    /// longest, never dropping one whose rotation is of the same standing as the held chain's.
-    fn keep(&mut self, chain: Chain) {
-        if self.beside.iter().any(|k| k == &chain) || chain == self.held {
-            return;
+    /// The side shown `chain` at `now`.
+    pub fn shown(&mut self, chain: Chain, now: u64) -> Result<Shown, Unsettled> {
+        settle(&chain, &self.held)?;
+        self.at(now);
+        if is_prefix(&chain, &self.held) {
+            return Ok(Shown::Held);
         }
-        self.beside.push(chain);
-        if self.beside.len() > MAX_KEPT_CHAINS {
-            let held = &self.held;
-            if let Some(i) = self.beside.iter().rposition(|k| !same_standing(k, held)) {
-                self.beside.remove(i);
+        let before = self.held.clone();
+        self.shows += 1;
+        for (_, d) in rotations(&chain, parting(&chain, &self.held)) {
+            self.first_shown.entry(d).or_insert((self.now, self.shows));
+        }
+        self.keep(chain.clone());
+        self.settle();
+        if self.held != before {
+            return Ok(if is_prefix(&before, &self.held) { Shown::Extended } else { Shown::Replaced });
+        }
+        Ok(match self.answer(&chain) {
+            Answer::Held { .. } => Shown::Holding,
+            Answer::Behind(why) => Shown::Behind(why),
+            _ if same_standing(&checked_part(&chain), &self.held) => Shown::LeftEqual,
+            _ => Shown::KeptBeside,
+        })
+    }
+
+    /// What the side answers for `chain`: held until when, or acted on when and an answer taken
+    /// until when.
+    pub fn answer(&self, chain: &Chain) -> Answer {
+        if is_prefix(chain, &self.held) {
+            let Some((_, d)) = rotations(chain, 0).last() else { return Answer::Holds { acted: None, answer_until: None } };
+            let a = self.acted.get(&d).copied().unwrap_or(Acted { on: None, honoured: true });
+            let answer_until = a.on.filter(|_| !a.honoured).map(|t| t.saturating_add(ANSWER));
+            return Answer::Holds { acted: a.on, answer_until };
+        }
+        if !self.beside.iter().any(|k| is_prefix(chain, k)) {
+            return Answer::NotKept;
+        }
+        if let Some(m) = chain.marked.as_ref().filter(|m| m.covered.kind == Kind::RecoveryRotation) {
+            return Answer::Behind(m.why);
+        }
+        match self.holding(chain) {
+            Some(t) => Answer::Held { shown: t, until: t.saturating_add(HOLD) },
+            None => Answer::Kept,
+        }
+    }
+
+    /// When the side was first shown the rotation of `c` it is holding through its seven days:
+    /// the first after the parting, whose backing is not current, by which the order stands `c`
+    /// over the chain it holds.
+    fn holding(&self, c: &Chain) -> Option<u64> {
+        let (j, d) = rotations(c, parting(c, &self.held)).next()?;
+        let (t, _) = *self.first_shown.get(&d)?;
+        let held = self.now < t.saturating_add(HOLD)
+            && !self.current(c, j)
+            && settle(&beginning(c, j + 1), &self.held) == Ok(Settled::First);
+        held.then_some(t)
+    }
+
+    /// Act on everything the rule acts on now, one move at a time, then keep beside it what the
+    /// bound allows, and forget what no kept chain needs.
+    fn settle(&mut self) {
+        // Standing over never runs in a circle, and a move between equals is toward a rotation the
+        // side then never leaves: it holds no chain twice at one instant.
+        let mut held = BTreeSet::from([self.held.at(self.held.len() - 1).1]);
+        while let Some(to) = self.by_the_order().or_else(|| self.between_equals()) {
+            let fresh = held.insert(to.at(to.len() - 1).1);
+            debug_assert!(fresh, "a side came back to a chain it held at this instant");
+            if !fresh {
+                break;
             }
+            self.act(to);
+        }
+        self.bound();
+        self.prune();
+    }
+
+    /// The shortest beginning of a kept chain that the order stands over the one held and that
+    /// the side acts on now: one that adds no recovery rotation, or adds one whose backing is
+    /// current or whose seven days have ended. One that adds no rotation first, then the one
+    /// whose rotation was first shown.
+    fn by_the_order(&self) -> Option<Chain> {
+        // Ordered by: whether it adds a rotation, when that was first shown, how long it is.
+        type Key = (bool, (u64, u64), usize);
+        let mut best: Option<(Key, Chain)> = None;
+        for k in &self.beside {
+            let c = checked_part(k);
+            let p = parting(&c, &self.held);
+            if p == c.len() {
+                continue;
+            }
+            // Before the chain's first rotation after the parting every beginning weighs alike
+            // against the one held, and so does every beginning from that rotation on.
+            let first = rotations(&c, p).next();
+            let found = if first.map(|(j, _)| j) != Some(p) && settle(&beginning(&c, p + 1), &self.held) == Ok(Settled::First) {
+                Some(((false, (0, 0), p + 1), beginning(&c, p + 1)))
+            } else {
+                first.and_then(|(j, d)| {
+                    let to = beginning(&c, j + 1);
+                    let shown = self.first_shown.get(&d).copied();
+                    let ended = shown.is_some_and(|(t, _)| t.saturating_add(HOLD) <= self.now);
+                    let acts = self.current(&c, j) || ended;
+                    (acts && settle(&to, &self.held) == Ok(Settled::First))
+                        .then(|| ((true, shown.unwrap_or((self.now, self.shows)), j + 1), to))
+                })
+            };
+            if let Some((key, to)) = found {
+                if best.as_ref().is_none_or(|(b, _)| key < *b) {
+                    best = Some((key, to));
+                }
+            }
+        }
+        best.map(|(_, to)| to)
+    }
+
+    /// The one move between equals: from a rotation the side acted on without honouring a
+    /// backing, to the beginning, through its rotation, of a kept chain the order leaves equal
+    /// whose backing it honours. The first such chain it was shown.
+    fn between_equals(&self) -> Option<Chain> {
+        for k in &self.beside {
+            let c = checked_part(k);
+            if !same_standing(&c, &self.held) {
+                continue;
+            }
+            let p = parting(&c, &self.held);
+            let (Some((j, _)), Some((_, held))) = (rotations(&c, p).next(), rotations(&self.held, p).next()) else { continue };
+            let leaves = self.acted.get(&held).is_some_and(|a| !a.honoured);
+            if leaves && self.honours(&c, j) {
+                return Some(beginning(&c, j + 1));
+            }
+        }
+        None
+    }
+
+    /// Take `to` in place of the chain held, from the parting on, and keep the one held beside.
+    fn act(&mut self, to: Chain) {
+        let p = parting(&self.held, &to);
+        let taken: Vec<_> = rotations(&to, p).collect();
+        for (j, d) in taken {
+            let honoured = self.honours(&to, j);
+            self.acted.insert(d, Acted { on: Some(self.now), honoured });
+        }
+        let (was, is) = (end_root(&self.held), end_root(&to));
+        if was != is {
+            self.roots.insert(was, Some(self.now));
+            self.roots.insert(is, None);
+        }
+        let left = std::mem::replace(&mut self.held, to);
+        if !is_prefix(&left, &self.held) {
+            self.keep(left);
+        }
+        let held = &self.held;
+        self.beside.retain(|k| !is_prefix(k, held));
+    }
+
+    /// Whether `root` is in force at the side, or was replaced there less than 30 days ago.
+    fn in_reach(&self, root: &[u8; 32]) -> bool {
+        match self.roots.get(root) {
+            Some(None) => true,
+            Some(Some(t)) => self.within_answer(*t),
+            None => false,
+        }
+    }
+
+    /// Whether less than 30 days have passed since `t`.
+    fn within_answer(&self, t: u64) -> bool {
+        self.now.saturating_sub(t) < ANSWER
+    }
+
+    /// Whether the side honours the backing of the rotation at `j` of `c`: the root its device is
+    /// shown under, the event before's, is in reach, or is reached from a root in reach by
+    /// events of `c` that are no recovery rotation, each checked as any event is.
+    fn honours(&self, c: &Chain, j: usize) -> bool {
+        if c.at(j).0.made != Made::BesideDevice {
+            return false;
+        }
+        for i in (0..j).rev() {
+            let (e, _) = c.at(i);
+            if self.in_reach(&e.signers_root) {
+                return true;
+            }
+            if e.kind == Kind::RecoveryRotation {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Whether the backing of the rotation at `j` of `c` is current: the root its device is shown
+    /// under is in force at the side.
+    fn current(&self, c: &Chain, j: usize) -> bool {
+        c.at(j).0.made == Made::BesideDevice && j > 0 && self.roots.get(&c.at(j - 1).0.signers_root) == Some(&None)
+    }
+
+    /// Forget a root replaced 30 days ago or more, which no backing is honoured under again, and
+    /// what was kept of a rotation no kept chain holds.
+    fn prune(&mut self) {
+        let roots = std::mem::take(&mut self.roots);
+        self.roots = roots.into_iter().filter(|(_, r)| r.is_none_or(|t| self.within_answer(t))).collect();
+        let kept: BTreeSet<[u8; 32]> =
+            std::iter::once(&self.held).chain(&self.beside).flat_map(|c| rotations(c, 0).map(|(_, d)| d)).collect();
+        self.first_shown.retain(|d, _| kept.contains(d));
+        let held: BTreeSet<[u8; 32]> = rotations(&self.held, 0).map(|(_, d)| d).collect();
+        self.acted.retain(|d, _| held.contains(d));
+    }
+
+    /// Keep `chain` beside the one held.
+    fn keep(&mut self, chain: Chain) {
+        if !self.beside.contains(&chain) && chain != self.held {
+            self.beside.push(chain);
+        }
+    }
+
+    /// Keep at most [`MAX_KEPT_CHAINS`] beside the chain held where it can, dropping the last shown
+    /// that the held chain stands over, and never another.
+    fn bound(&mut self) {
+        while self.beside.len() > MAX_KEPT_CHAINS {
+            let held = &self.held;
+            let Some(i) = self.beside.iter().rposition(|k| settle(k, held) == Ok(Settled::Second)) else { return };
+            self.beside.remove(i);
         }
     }
 
@@ -805,7 +1072,7 @@ impl Holder {
     /// on, at most [`MAX_KEPT_EVENTS`], the first and every recovery rotation always.
     pub fn kept_events(&self, i: usize) -> Vec<[u8; 32]> {
         let k = &self.beside[i];
-        let parting = (0..k.len().min(self.held.len())).take_while(|&j| k.at(j).1 == self.held.at(j).1).count();
+        let parting = parting(k, &self.held);
         let from: Vec<usize> = (parting..k.len()).collect();
         let always: Vec<usize> = from
             .iter()
@@ -819,6 +1086,37 @@ impl Holder {
         kept.sort_unstable();
         kept.into_iter().map(|j| k.at(j).1).collect()
     }
+}
+
+/// How many events `a` and `b` share from their inception.
+fn parting(a: &Chain, b: &Chain) -> usize {
+    (0..a.len().min(b.len())).take_while(|&i| a.at(i).1 == b.at(i).1).count()
+}
+
+/// The first `end` events of `c`.
+fn beginning(c: &Chain, end: usize) -> Chain {
+    if end > c.taken.len() {
+        return c.clone();
+    }
+    Chain { taken: c.taken[..end].to_vec(), marked: None }
+}
+
+/// What of `c` a side can act on: all of it, but a recovery rotation it could not check.
+fn checked_part(c: &Chain) -> Chain {
+    match &c.marked {
+        Some(m) if m.covered.kind == Kind::RecoveryRotation => beginning(c, c.taken.len()),
+        _ => c.clone(),
+    }
+}
+
+/// The signers' root the chain ends under: its last event taken's.
+fn end_root(c: &Chain) -> [u8; 32] {
+    c.taken.last().expect("a chain holds its inception").covered.signers_root
+}
+
+/// The recovery rotations `c` took at or after `from`: each index and digest.
+fn rotations(c: &Chain, from: usize) -> impl Iterator<Item = (usize, [u8; 32])> + '_ {
+    c.taken.iter().enumerate().skip(from).filter(|(_, s)| s.covered.kind == Kind::RecoveryRotation).map(|(i, s)| (i, s.digest))
 }
 
 /// Whether `short` is `long` or a beginning of it.

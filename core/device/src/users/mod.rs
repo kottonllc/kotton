@@ -720,6 +720,7 @@ impl DeviceUsers for DeviceRuntime {
             self.base_dir(),
             user_id,
             kotton_identity::provisioning::pin_is_set(&user_dir),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
         )
     }
 
