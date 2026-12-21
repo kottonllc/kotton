@@ -50,9 +50,12 @@ check and in its run's summary. That notice, not the tick, is how a skip reads. 
 runs everything: a path off the list, a page the same change adds to it, a change to a workflow
 or to the script. A page joins the list by being named there; `just lint` refuses an entry that
 is not an exact, tracked, plain `.md` file, sits under a directory a build or test reads, or is
-named by a line of code. After each merge to `main`, `lint`, `windows` and `suite` run again
-and save their build caches, which a pull request's first push restores; they gate nothing
-there.
+named by a line of code. After each merge to `main` the gate warms the caches a pull
+request's first push restores, and gates nothing: `lint` runs as on a pull request and saves;
+`windows` builds the workspace and its test targets and saves, and runs no test; `suite` builds
+and saves, and runs no case. `main` therefore shows no Windows or suite test result of its own:
+the pull request's run was on the merged tree, so a second run on `main` would hold nothing
+new and double the cost.
 
 ## The loop
 

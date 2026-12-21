@@ -41,8 +41,9 @@
 # after each merge to `main` saves what it compiled under the same key, so a pull request's
 # first push restores `main`'s (exactly, when its lockfiles, toolchain and this file are
 # `main`'s, and then saves nothing of its own) and its later pushes their own. That run gates
-# nothing; it builds, checks and saves. A release build reads no cache: release.yml restores
-# none.
+# nothing; it runs `just lint` as on a pull request and saves. windows.yml and suite.yml, after
+# a merge, build and save and run no test. A release build reads no cache: release.yml
+# restores none.
 #
 # Every `uses:` is pinned to a full commit SHA with its version in a trailing comment, as in
 # release.yml; do not "update" it back to a tag. `cargo xtask actions-check` admits in this

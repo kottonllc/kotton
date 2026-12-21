@@ -1,6 +1,6 @@
 # Builds the workspace on Windows x86_64, compiles every test target, and runs the tests that
-# need no daemon, on every pull request and after each merge to `main`, on one Windows runner,
-# and nothing else.
+# need no daemon, on every pull request, on one Windows runner, and nothing else; after each
+# merge to `main` it builds and saves its cache and runs no test (below).
 #
 # The protocol names Windows on x86_64 as a device at v0.1.0, and says each device
 # platform is built and tested in the gate on every pull request, so that what a person runs
@@ -19,8 +19,15 @@
 # only when the answer is not that. The check still reports, under its own name, so a required
 # check is never missing: a skipped run is green in seconds, every build and test step in its
 # log is skipped, and its last step, "Skipped by rule", leaves a notice on the check and a line
-# in the run's summary saying so. Anything but a clear "text alone" runs everything: a push to
-# `main`, a base with no rule, a diff the script cannot read, a path off the list.
+# in the run's summary saying so. On a pull request, anything but a clear "text alone" runs
+# everything: a base with no rule, a diff the script cannot read, a path off the list.
+#
+# After each merge to `main` the job warms the cache and does nothing more: it builds the
+# workspace and every test target, which is what a pull request's tests need compiled, saves
+# that, and runs no test (the steps that do are guarded by the event, `push`). The tests ran on
+# the pull request, on the merged tree, before it landed; running them again on `main` would
+# double the gate's cost and hold nothing new. So `main` shows no Windows test result of its
+# own, and the job's last step says so in a notice.
 #
 # What it holds, by test rather than by crate:
 #   - Every target in the workspace compiles, under `-D warnings` (`--all-targets`): the
@@ -166,7 +173,7 @@ jobs:
       # `--no-fail-fast`: every test binary runs and every red is named, not the first. Runs
       # after a red in the step above too, as the next one does, so one run names every red.
       - name: The crate tests that need no daemon
-        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && github.event_name != 'push' }}
         run: >-
           cargo test --locked --no-fail-fast
           -p kotton-common -p kotton-sys -p kotton-pair -p kotton-proc -p kotton-infer
@@ -179,7 +186,7 @@ jobs:
           -p kotton-pty-drive
 
       - name: The daemons' own unit tests, in-process
-        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' }}
+        if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && github.event_name != 'push' }}
         run: >-
           cargo test --locked --no-fail-fast
           -p kuserd -p kdeviced -p kvaultd -p kquicd -p ksyncd --lib --bins
@@ -221,3 +228,10 @@ jobs:
         run: |
           echo "::notice title=windows skipped by rule::This pull request changes only pages on the base's .github/text-only.txt: nothing was built or tested on Windows."
           echo "**windows: skipped by rule.** This pull request changes only pages on the base's \`.github/text-only.txt\`, so nothing was built or tested on Windows; \`lint\` and \`signoff\` read it." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warmed the cache, by event (after a merge to main no test runs)
+        if: ${{ github.event_name == 'push' }}
+        shell: bash
+        run: |
+          echo "::notice title=windows warmed the cache::After a merge to main this builds and saves the cache only; the tests ran on the pull request, on the merged tree."
+          echo "**windows: cache warmed, no test run.** After a merge to \`main\` this job builds the workspace and its test targets and saves them; the tests ran on the pull request, on the merged tree." >> "$GITHUB_STEP_SUMMARY"
