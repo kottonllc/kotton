@@ -28,7 +28,7 @@ use kotton_sys::store::{
 
 use crate::provider::{
     BlindedObjectStorage, EncryptedObjectStorage, LocalObjectStorage, PackedObjectStorage,
-    SealedOnlyStorage,
+    RetiringTree, SealedOnlyStorage,
 };
 
 /// Build a filesystem-backed store in a user's key domains: sealed under `cek`,
@@ -95,20 +95,7 @@ pub fn build_sealed_store<B: SyncableStore + 'static>(
         return sealed;
     };
 
-    let blinded = BlindedObjectStorage::new(ArcStore(sealed), path_key);
-    let blinded = match format {
-        // Mid-migration reads fall back to plaintext keys; the pack layer is
-        // still safe to stack on top, because a packing pass over an
-        // unmigrated store fails loudly at enumeration rather than packing
-        // around the stragglers.
-        KeyFormat::Plain => blinded.with_plaintext_fallback(),
-        KeyFormat::Blinded => blinded,
-    };
-    let packed = PackedObjectStorage::over(
-        blinded,
-        kotton_crypto::derive_pack_key(&cek),
-        backing,
-    );
+    let packed = packed_stack(sealed, backing, cek, path_key, format);
     // A node with no log identity still packs; it simply appends no history.
     // That is the blind-storage case: it carries segments others
     // wrote and can open none of them.
@@ -116,6 +103,90 @@ pub fn build_sealed_store<B: SyncableStore + 'static>(
         Some(l) => packed.with_log(l.writer_did.clone(), l.k_log),
         None => packed,
     })
+}
+
+/// A retiring tree's stack (`RetiringTree`), as [`build_relocking_store`]
+/// reads through it.
+pub type SealedRetiringTree = RetiringTree<BlindedObjectStorage<ArcStore>>;
+
+/// Build the sealed stack of a **retiring tree** over `backend`, which rests
+/// on `backing`: the layers [`build_sealed_store`] puts over a shelf, under
+/// the keys that tree is sealed under (`cek`, `path_key`), with a pack store
+/// on top that takes no write but a cache fill.
+///
+/// Its pack store keeps its rules with every store of this process over
+/// `backing` under the tree's pack key, so a retiring tree is one pack store
+/// per backing as every other store is.
+pub fn build_retiring_tree<B: SyncableStore + 'static>(
+    backend: B,
+    backing: &Backing,
+    cek: [u8; 32],
+    path_key: [u8; 32],
+    format: KeyFormat,
+) -> Arc<SealedRetiringTree> {
+    let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
+    let blinded = blinded_stack(sealed, path_key, format);
+    Arc::new(RetiringTree::over(blinded, kotton_crypto::derive_pack_key(&cek), backing))
+}
+
+/// Build the sealed stack of a **standing tree** over `backend`, as
+/// [`build_sealed_store`] does under the standing keys, reading each chunk
+/// its manifest places in a retiring tree through the tree of that key
+/// generation in `retiring` (each from [`build_retiring_tree`]).
+///
+/// The standing tree and each retiring tree are stores over backings of
+/// their own; this store holds none of a retiring tree's keys.
+pub fn build_relocking_store<B: SyncableStore + 'static>(
+    backend: B,
+    backing: &Backing,
+    cek: [u8; 32],
+    path_key: [u8; 32],
+    log: Option<&LogIdentity>,
+    format: KeyFormat,
+    retiring: &[(u64, Arc<SealedRetiringTree>)],
+) -> Arc<dyn SyncableStore> {
+    let sealed: Arc<dyn SyncableStore> = Arc::new(EncryptedObjectStorage::new(backend, cek));
+    let mut packed = packed_stack(sealed, backing, cek, path_key, format);
+    for (generation, tree) in retiring {
+        packed = packed.with_retiring(*generation, Arc::clone(tree));
+    }
+    Arc::new(match log {
+        Some(l) => packed.with_log(l.writer_did.clone(), l.k_log),
+        None => packed,
+    })
+}
+
+/// The blinded layer over `sealed`, reading plaintext keys mid-migration.
+fn blinded_stack(
+    sealed: Arc<dyn SyncableStore>,
+    path_key: [u8; 32],
+    format: KeyFormat,
+) -> BlindedObjectStorage<ArcStore> {
+    let blinded = BlindedObjectStorage::new(ArcStore(sealed), path_key);
+    match format {
+        // Mid-migration reads fall back to plaintext keys; the pack layer is
+        // still safe to stack on top, because a packing pass over an
+        // unmigrated store fails loudly at enumeration rather than packing
+        // around the stragglers.
+        KeyFormat::Plain => blinded.with_plaintext_fallback(),
+        KeyFormat::Blinded => blinded,
+    }
+}
+
+/// The pack layer over the blinded layer over `sealed`, its rules kept with
+/// every store of this process over `backing` ([`PackedObjectStorage::over`]).
+fn packed_stack(
+    sealed: Arc<dyn SyncableStore>,
+    backing: &Backing,
+    cek: [u8; 32],
+    path_key: [u8; 32],
+    format: KeyFormat,
+) -> PackedObjectStorage<BlindedObjectStorage<ArcStore>> {
+    PackedObjectStorage::over(
+        blinded_stack(sealed, path_key, format),
+        kotton_crypto::derive_pack_key(&cek),
+        backing,
+    )
 }
 
 /// Lets an already-erased `Arc<dyn SyncableStore>` be wrapped again.

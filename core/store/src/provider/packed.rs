@@ -220,6 +220,27 @@
 //! it apart from compaction until the superblock naming it lands is the
 //! caller's.
 //!
+//! # A store over a retiring tree
+//!
+//! While a tree is locked again, a person's store is the standing tree with
+//! each retiring tree beneath it. The standing tree's manifest names, in
+//! `Manifest::retiring`, the packs its refs place in a retiring tree, each
+//! with the generation of the keys it is under; nothing else in the format
+//! changes, and a manifest with nothing retiring is the manifest it was.
+//!
+//! - **A read** of a chunk whose pack is named there opens the pack through
+//!   the retiring tree of that generation ([`RetiringTree`], handed to the
+//!   store by `with_retiring`) and checks the chunk against the manifest's
+//!   digest as every chunk is checked. The tree opens the pack under its own
+//!   keys, which the standing store never holds. A pack placed in a tree the
+//!   store was not handed is an error, never not found.
+//! - **A write reuses no chunk placed only in a retiring pack.** A packing
+//!   pass leaves such chunks out of what it reuses, and a restore seals any
+//!   such chunk of the version again in this tree, under the same digest.
+//! - **The retiring tree takes no write**, a cache fill excepted: it is a
+//!   second pack store over its own backing ([`RetiringTree::over`]), so the
+//!   rule above, one pack store per backing, holds for each.
+//!
 //! # What this does *not* do
 //!
 //! Pack-level sync is not built. Until it is, running `pack_loose` on a
@@ -726,6 +747,11 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// and pack key in this process ([`PackState`]). Held so that a store
     /// built later over the same backing finds the same one.
     state: Arc<PackState>,
+    /// The retiring trees beneath this one, by the generation of the keys
+    /// each is under ([`with_retiring`](Self::with_retiring)): where a chunk
+    /// whose pack the manifest places in `Manifest::retiring` is read from.
+    /// Empty on every store that is not locking its tree again.
+    retiring: BTreeMap<u64, Arc<dyn OpenRetiring>>,
 }
 
 /// The state the pack layer's rules are kept in: its locks, its claims on
@@ -842,7 +868,24 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             known: Arc::clone(&state.known),
             sweep_lock: Arc::clone(&state.sweep_lock),
             state,
+            retiring: BTreeMap::new(),
         }
+    }
+
+    /// Read the packs the manifest places in a retiring tree of keys
+    /// `generation` (`Manifest::retiring`) from `tree`.
+    ///
+    /// `tree` is a pack store of its own, over its own backing, under the
+    /// keys of that generation ([`RetiringTree`]): this store asks it for a
+    /// pack's plaintext and never holds its keys. A chunk read from it is
+    /// verified against this store's manifest as every chunk is.
+    pub fn with_retiring<R: LooseObjectSource + 'static>(
+        mut self,
+        generation: u64,
+        tree: Arc<RetiringTree<R>>,
+    ) -> Self {
+        self.retiring.insert(generation, tree);
+        self
     }
 
     /// The sweep lock, held shared: by a write that may put a pack on the
@@ -953,6 +996,23 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         framed_from_plaintext(plaintext, r)
     }
 
+    /// The plaintext of `pack`, from where `manifest` places it: this shelf,
+    /// or the retiring tree its generation names (`Manifest::retiring`).
+    /// What is read either way is checked by the caller against the
+    /// manifest's digests ([`framed_from_plaintext`]).
+    async fn open_placed(&self, manifest: &Manifest, pack: &PackId) -> ObjectStorageResult<Vec<u8>> {
+        let Some(generation) = manifest.retiring.get(pack) else {
+            let blob = self.inner.get_sealed(pack.as_path()).await?;
+            return open_pack(&self.k_pack, &blob);
+        };
+        match self.retiring.get(generation) {
+            Some(tree) => tree.open(pack).await,
+            None => Err(ObjectStorageError::BackendError(format!(
+                "{pack} is in the retiring tree of keys {generation}, which this store was not given"
+            ))),
+        }
+    }
+
     /// Reassemble **part** of a packed file: `[offset, offset + length)`.
     ///
     /// This is the read half of the same defect the streaming sink answers on
@@ -974,6 +1034,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// [`read_packed_file`](Self::read_packed_file).
     async fn read_packed_range(
         &self,
+        manifest: &Manifest,
         entry: &FileEntry,
         offset: u64,
         length: u64,
@@ -1008,8 +1069,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
 
             if open.as_ref().map(|(id, _)| id.as_str()) != Some(r.pack_id.as_str()) {
-                let blob = self.inner.get_sealed(r.pack_id.as_path()).await?;
-                open = Some((r.pack_id.clone(), open_pack(&self.k_pack, &blob)?));
+                open = Some((r.pack_id.clone(), self.open_placed(manifest, &r.pack_id).await?));
             }
             let (_, plaintext) = open.as_ref().unwrap();
             let framed = framed_from_plaintext(plaintext, r)?;
@@ -1048,13 +1108,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// Packs are opened lazily and the most recent kept, so a file whose
     /// chunks were written sequentially costs one 16 MiB open per pack it
     /// spans, not per chunk.
-    async fn read_packed_file(&self, entry: &FileEntry) -> ObjectStorageResult<Bytes> {
+    async fn read_packed_file(&self, manifest: &Manifest, entry: &FileEntry) -> ObjectStorageResult<Bytes> {
         let mut out: Vec<u8> = Vec::with_capacity(entry.size as usize);
         let mut open: Option<(PackId, Vec<u8>)> = None;
         for r in &entry.chunks {
             if open.as_ref().map(|(id, _)| id.as_str()) != Some(r.pack_id.as_str()) {
-                let blob = self.inner.get_sealed(r.pack_id.as_path()).await?;
-                open = Some((r.pack_id.clone(), open_pack(&self.k_pack, &blob)?));
+                open = Some((r.pack_id.clone(), self.open_placed(manifest, &r.pack_id).await?));
             }
             let (_, plaintext) = open.as_ref().unwrap();
             let framed = Self::framed_from_plaintext(plaintext, r)?;
@@ -1180,10 +1239,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
         // Dedup index: every chunk the fleet already stores, by content
         // digest. Packs are immutable and never retired by this pass, so a
-        // reused ref stays valid.
+        // reused ref stays valid. A chunk placed only in a retiring pack is
+        // not reused: the tree it is in is retired whole once the standing
+        // one holds what it held, and a write that named it would stand on
+        // that tree.
         let mut chunk_index: HashMap<String, PackChunkRef> = HashMap::new();
         for entry in base_manifest.files.values() {
-            for r in &entry.chunks {
+            for r in entry.chunks.iter().filter(|r| base_manifest.reusable(r)) {
                 chunk_index
                     .entry(r.digest.clone())
                     .or_insert_with(|| r.clone());
@@ -3881,7 +3943,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .get(&canon)
             .and_then(|entries| entries.iter().find(|e| e.content_id() == content_id))
             .ok_or_else(|| ObjectStorageError::NotFound(canon.clone()))?;
-        self.read_packed_file(entry).await
+        self.read_packed_file(&manifest, entry).await
     }
 }
 
@@ -4155,7 +4217,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let entry = readable
             .get(content_id)
             .ok_or_else(|| ObjectStorageError::NotFound(Self::canon(key)))?;
-        self.read_packed_file(entry).await
+        let Some((_, manifest)) = self.manifest().await? else {
+            return Err(ObjectStorageError::NotFound(Self::canon(key)));
+        };
+        self.read_packed_file(&manifest, entry).await
     }
 
     /// Restore a prior version of `key`. See [`SealedObjectAccess::restore_version`].
@@ -4192,18 +4257,31 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .and_then(|kept| kept.iter().find(|e| e.content_id() == content_id))
             .ok_or_else(not_found)?;
 
+        // A chunk placed only in a retiring pack is not reused: it is read
+        // from its tree, verified, and sealed again here, under the same
+        // digest, so the content id is the version's.
+        let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        let mut chunks = Vec::with_capacity(kept.chunks.len());
+        for r in &kept.chunks {
+            if base.reusable(r) {
+                chunks.push(r.clone());
+                continue;
+            }
+            let plaintext = self.open_placed(&base, &r.pack_id).await?;
+            let framed = framed_from_plaintext(&plaintext, r)?;
+            chunks.push(writer.push(framed, &r.digest).await?);
+        }
         let mut next = (*base).clone();
         next.files.insert(
             canon.clone(),
             FileEntry {
                 size: kept.size,
                 modified: now_secs(),
-                chunks: kept.chunks.clone(),
+                chunks,
                 keep_versions: true,
             },
         );
         keep_what_was_superseded(&base, &mut next);
-        let mut writer = PackWriter::new(Arc::clone(&self.inner), self.k_pack);
         let intact = "the current version is untouched";
         let committed = commit_new_state(
             &*self.inner,
@@ -4303,7 +4381,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             return Err(not_found());
         };
         let entry = manifest.files.get(&canon).ok_or_else(not_found)?;
-        self.read_packed_file(entry).await
+        self.read_packed_file(&manifest, entry).await
     }
 
     /// Loose first, then the manifest — and only the chunks the range touches.
@@ -4336,7 +4414,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             return Err(not_found());
         };
         let entry = manifest.files.get(&canon).ok_or_else(not_found)?;
-        let bytes = self.read_packed_range(entry, offset, length).await?;
+        let bytes = self.read_packed_range(&manifest, entry, offset, length).await?;
         Ok((bytes, entry.size))
     }
 
@@ -4677,6 +4755,174 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         // `None`: purge erases one object path; the record entries in the log it
         // subsumes belong to a different domain and are carried forward verbatim.
         self.run_snapshot_pass(0, Some(&canon), None).await
+    }
+}
+
+// ── a retiring tree ─────────────────────────────────────────────────────────
+
+/// What a store reading through a retiring tree asks of it
+/// ([`PackedObjectStorage::with_retiring`]): a pack's plaintext, opened under
+/// the tree's own pack key, which stays with the tree.
+#[async_trait]
+trait OpenRetiring: Send + Sync {
+    async fn open(&self, pack: &PackId) -> ObjectStorageResult<Vec<u8>>;
+}
+
+/// A **retiring tree**: an earlier sealed tree of the person's, under keys a
+/// device reads with and no longer seals with, opened beneath the standing
+/// tree while that tree is locked again.
+///
+/// It is a pack store of its own, over **its own backing**, built only as the
+/// stack builds one ([`over`](Self::over)), so one pack store per backing
+/// holds for it as for the standing tree: a retiring tree and any other store
+/// of this process over its backing under its keys keep their rules in one
+/// place. The standing tree and it are two stores over two backings.
+///
+/// **It takes no write.** Every verb that would change what the tree holds is
+/// refused here, before it reaches the store beneath: a put, a delete, a
+/// streamed write, a sealed write or delete, and every pass that commits.
+/// What it does take is a cache fill: a read fills the store's manifest
+/// cache, and a read of a pack its shelf does not hold, beneath a shelf that
+/// fetches on a miss (`crate::fetch`), keeps the pack it fetched. A tree is
+/// retired whole, once, after the standing tree holds everything it held, and
+/// a tree that was written while it was read from is not the tree that was
+/// read back.
+pub struct RetiringTree<S: LooseObjectSource + 'static> {
+    store: PackedObjectStorage<S>,
+}
+
+impl<S: LooseObjectSource + 'static> RetiringTree<S> {
+    /// The retiring tree over `inner`, which rests on `backing`, its packs
+    /// sealed under `k_pack`: the pack key of the tree's own keys. Its rules
+    /// are kept with every store of this process over `backing` under
+    /// `k_pack` ([`PackedObjectStorage::over`]).
+    pub fn over(inner: S, k_pack: [u8; 32], backing: &Backing) -> Self {
+        Self { store: PackedObjectStorage::over(inner, k_pack, backing) }
+    }
+
+    fn refused(what: &str, key: Option<&Path>) -> ObjectStorageError {
+        ObjectStorageError::PermissionDenied(match key {
+            Some(key) => format!("{what} {}: a retiring tree takes no write", key.to_string_lossy()),
+            None => format!("{what}: a retiring tree takes no write"),
+        })
+    }
+}
+
+#[async_trait]
+impl<S: LooseObjectSource + 'static> OpenRetiring for RetiringTree<S> {
+    async fn open(&self, pack: &PackId) -> ObjectStorageResult<Vec<u8>> {
+        let blob = self.store.inner.get_sealed(pack.as_path()).await?;
+        open_pack(&self.store.k_pack, &blob)
+    }
+}
+
+#[async_trait]
+impl<S: LooseObjectSource + 'static> ObjectStorage for RetiringTree<S> {
+    async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        self.store.get(key).await
+    }
+    async fn get_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
+        self.store.get_range(key, offset, length).await
+    }
+    async fn put(&self, key: &Path, _data: &[u8]) -> ObjectStorageResult<()> {
+        Err(Self::refused("put", Some(key)))
+    }
+    async fn begin_stream(&self, key: &Path) -> ObjectStorageResult<Option<Box<dyn ObjectSink>>> {
+        Err(Self::refused("streamed write", Some(key)))
+    }
+    async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+        Err(Self::refused("delete", Some(key)))
+    }
+    async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.store.list(prefix).await
+    }
+    async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+        self.store.metadata(key).await
+    }
+    fn backend_name(&self) -> &str {
+        self.store.backend_name()
+    }
+}
+
+#[async_trait]
+impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
+    async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        self.store.get_sealed(key).await
+    }
+    async fn put_sealed(&self, key: &Path, _blob: &[u8]) -> ObjectStorageResult<()> {
+        Err(Self::refused("sealed write", Some(key)))
+    }
+    async fn delete_sealed(&self, key: &Path) -> ObjectStorageResult<()> {
+        Err(Self::refused("sealed delete", Some(key)))
+    }
+    async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.store.list_sealed(prefix).await
+    }
+    async fn migrate_blinding(&self) -> ObjectStorageResult<usize> {
+        Err(Self::refused("migrating its keys", None))
+    }
+    async fn pack_loose(&self) -> ObjectStorageResult<Option<PackSummary>> {
+        Err(Self::refused("a packing pass", None))
+    }
+    async fn compact(&self) -> ObjectStorageResult<Option<CompactSummary>> {
+        Err(Self::refused("compaction", None))
+    }
+    async fn recover_by_scan(&self) -> ObjectStorageResult<Option<ScanRecovery>> {
+        Err(Self::refused("scan recovery", None))
+    }
+    async fn snapshot(&self, _keep_full_secs: u64, _record_rows: &[Vec<u8>]) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        Err(Self::refused("a snapshot", None))
+    }
+    async fn purge(&self, path: &Path) -> ObjectStorageResult<Option<SnapshotSummary>> {
+        Err(Self::refused("purge", Some(path)))
+    }
+    async fn reconcile(&self) -> ObjectStorageResult<Option<ReconcileSummary>> {
+        Err(Self::refused("a reconcile", None))
+    }
+    async fn packs_holding(
+        &self,
+        kept: &(dyn for<'p> Fn(&'p str) -> bool + Send + Sync),
+    ) -> ObjectStorageResult<Option<BTreeMap<crate::StorageKey, Vec<String>>>> {
+        self.store.packs_holding(kept).await
+    }
+    async fn retained_conflicts(&self) -> ObjectStorageResult<BTreeMap<String, Vec<String>>> {
+        self.store.retained_conflicts().await
+    }
+    async fn read_retained(&self, key: &Path, content_id: &str) -> ObjectStorageResult<Bytes> {
+        self.store.read_retained(key, content_id).await
+    }
+    async fn resolve_conflict(&self, key: &Path, _keep: Option<&str>) -> ObjectStorageResult<()> {
+        Err(Self::refused("resolving a conflict on", Some(key)))
+    }
+    async fn set_keep_versions(&self, key: &Path, _on: bool) -> ObjectStorageResult<()> {
+        Err(Self::refused("the keep-versions switch on", Some(key)))
+    }
+    async fn keeps_versions(&self, key: &Path) -> ObjectStorageResult<bool> {
+        self.store.keeps_versions(key).await
+    }
+    async fn versions(&self, key: &Path) -> ObjectStorageResult<Vec<FileVersion>> {
+        self.store.versions(key).await
+    }
+    async fn logged(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        self.store.logged(key).await
+    }
+    async fn read_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<Bytes> {
+        self.store.read_version(key, content_id).await
+    }
+    async fn restore_version(&self, key: &Path, _content_id: &str) -> ObjectStorageResult<()> {
+        Err(Self::refused("restore", Some(key)))
+    }
+    async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
+        self.store.versions_cost(key).await
+    }
+    async fn versions_cost_total(&self) -> ObjectStorageResult<u64> {
+        self.store.versions_cost_total().await
+    }
+    async fn append_record_segment(&self, _rows: &[Vec<u8>]) -> ObjectStorageResult<Option<u64>> {
+        Err(Self::refused("a record segment", None))
+    }
+    async fn scan_record_segments(&self) -> ObjectStorageResult<Vec<RecordSegmentView>> {
+        self.store.scan_record_segments().await
     }
 }
 
@@ -9772,5 +10018,300 @@ mod tests {
         written.await.unwrap();
         assert_eq!(s.manifest().await.unwrap().map(|(generation, _)| generation), Some(1), "the store reads the generation before it");
         assert_eq!(s.get(note).await.unwrap().as_ref(), b"committed by a peer");
+    }
+
+    // ── a store over a retiring tree ────────────────────────────────────────
+
+    /// The keys the standing tree is under, after the order.
+    const NEW_CEK: [u8; 32] = [0x24; 32];
+
+    type SealedOver<B> = BlindedObjectStorage<EncryptedObjectStorage<B>>;
+
+    /// The sealed layers under `cek` over `shelf`, as the stack builds them.
+    fn sealed_over<B: kotton_sys::store::SyncableStore + 'static>(shelf: B, cek: [u8; 32]) -> SealedOver<B> {
+        BlindedObjectStorage::new(EncryptedObjectStorage::new(shelf, cek), derive_path_blind_key(&cek))
+    }
+
+    /// The person's tree under the keys before the order, with `files`
+    /// packed in it, one packing pass each, so each file's content is in a
+    /// pack of its own.
+    async fn a_tree_before_the_order(backing: &MemoryObjectStorage, named: &Backing, files: &[(&str, &[u8])]) {
+        let before = PackedObjectStorage::over(sealed_over(backing.clone(), CEK), derive_pack_key(&CEK), named);
+        for (path, bytes) in files {
+            before.put(Path::new(path), bytes).await.unwrap();
+            before.pack_loose().await.unwrap();
+        }
+    }
+
+    /// The opening commit of a standing tree over `standing`: the retiring
+    /// tree's manifest, every pack its files name placed in the retiring
+    /// tree of keys 0, with `edit` applied. (The log is left out: these
+    /// stores keep none.)
+    async fn open_standing_on<S: LooseObjectSource + 'static, R: LooseObjectSource + 'static>(
+        standing: &PackedObjectStorage<S>,
+        tree: &RetiringTree<R>,
+        edit: impl FnOnce(&mut Manifest),
+    ) -> Manifest {
+        let (_, retiring) = tree.store.manifest().await.unwrap().expect("the retiring tree holds a manifest");
+        let mut opening = (*retiring).clone();
+        opening.log.clear();
+        for r in opening.files.values().flat_map(|e| e.chunks.iter()) {
+            opening.retiring.insert(r.pack_id.clone(), 0);
+        }
+        edit(&mut opening);
+        let base = standing.manifest().await.unwrap().map_or(0, |(generation, _)| generation);
+        standing.commit_manifest(opening.clone(), base, "opening").await.unwrap();
+        opening
+    }
+
+    type StandingTree = PackedObjectStorage<SealedOver<MemoryObjectStorage>>;
+
+    /// A standing tree over `standing`, under the new keys, reading through
+    /// `tree` for keys 0.
+    fn standing_over<R: LooseObjectSource + 'static>(
+        standing: &MemoryObjectStorage,
+        named: &Backing,
+        tree: Option<Arc<RetiringTree<R>>>,
+    ) -> StandingTree {
+        let store = PackedObjectStorage::over(sealed_over(standing.clone(), NEW_CEK), derive_pack_key(&NEW_CEK), named);
+        match tree {
+            Some(tree) => store.with_retiring(0, tree),
+            None => store,
+        }
+    }
+
+    /// **A chunk in a retiring pack is read from the retiring tree, and
+    /// verified.** The standing tree's opening manifest places two files in
+    /// the retiring tree's packs; the standing shelf holds none of them. Both
+    /// read whole, and in a range, through the tree. A store not handed the
+    /// tree says the pack is in a tree it was not given, never not found.
+    /// Then one retiring pack's bytes are replaced on the retiring shelf by
+    /// another pack sealed under the same keys, which opens and holds a
+    /// chunk of the same length where the ref points: the read is refused on
+    /// the manifest's digest, as a read of a standing pack is.
+    #[tokio::test]
+    async fn a_chunk_in_a_retiring_pack_is_read_from_the_retiring_tree_and_verified() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let old_named = backing_named("a retiring chunk is read and verified: the retiring tree");
+        let new_named = backing_named("a retiring chunk is read and verified: the standing tree");
+        let first = noise(200 * 1024, 3);
+        a_tree_before_the_order(
+            &old,
+            &old_named,
+            &[("notes/a.md", b"kept before the order"), ("photos/b.jpg", &first), ("notes/c.md", b"kept beside the order")],
+        )
+        .await;
+        let tree = Arc::new(RetiringTree::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &old_named));
+        let standing = standing_over(&new, &new_named, Some(Arc::clone(&tree)));
+        let opening = open_standing_on(&standing, &tree, |_| {}).await;
+
+        assert_eq!(standing.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"kept before the order");
+        assert_eq!(standing.get(Path::new("photos/b.jpg")).await.unwrap(), first);
+        let (range, size) = standing.get_range(Path::new("photos/b.jpg"), 1000, 4096).await.unwrap();
+        assert_eq!((range.as_ref(), size), (&first[1000..5096], first.len() as u64));
+
+        let on_the_standing_shelf: BTreeSet<String> = new.list_sealed(Path::new(PACK_PREFIX)).await.unwrap().into_iter().map(|m| m.key).collect();
+        for pack in opening.retiring.keys() {
+            assert!(!on_the_standing_shelf.contains(pack.as_str()), "{pack} was read from the standing shelf");
+        }
+
+        let not_given = standing_over::<SealedOver<MemoryObjectStorage>>(&new, &backing_named("a retiring chunk: a store not given the tree"), None);
+        match not_given.get(Path::new("notes/a.md")).await {
+            Err(ObjectStorageError::BackendError(m)) => assert!(m.contains("which this store was not given"), "{m}"),
+            other => panic!("a pack in a tree the store was not given: {other:?}"),
+        }
+
+        let pack_of = |path: &str| opening.files[path].chunks[0].pack_id.clone();
+        // A note of the same length in a pack of its own, so the chunk the
+        // ref names is where the ref says, of the length it says, and only
+        // the digest can tell.
+        let (a, c) = (pack_of("notes/a.md"), pack_of("notes/c.md"));
+        assert_ne!(a, c, "the two notes share a pack");
+        let other = old.get_sealed(c.as_path()).await.unwrap();
+        old.put_sealed(a.as_path(), &other).await.unwrap();
+        match standing.get(Path::new("notes/a.md")).await {
+            Err(ObjectStorageError::BackendError(m)) => assert!(m.contains("chunk digest mismatch"), "{m}"),
+            other => panic!("a relocated retiring pack was served: {other:?}"),
+        }
+    }
+
+    /// **The retiring tree takes no write but a cache fill.** Its shelf
+    /// fetches on a miss from the drive's old tree, and this device keeps
+    /// all of it but one content pack. Every verb that would change what the
+    /// tree holds is refused, and the shelf is as it was. A read of the file
+    /// in the pack it does not keep is answered, and the one change to the
+    /// shelf is that pack, kept: the cache fill.
+    #[tokio::test]
+    async fn the_retiring_store_takes_no_write_but_a_cache_fill() {
+        let drive = MemoryObjectStorage::new();
+        let named = backing_named("the retiring tree takes no write: the drive's old tree");
+        let photo = noise(64 * 1024, 11);
+        a_tree_before_the_order(&drive, &named, &[("notes/a.md", b"kept before the order"), ("photos/b.jpg", &photo)]).await;
+
+        // This device's shelf of the old tree: all of the drive's, but the
+        // content pack the photo is in.
+        let shelf = MemoryObjectStorage::new();
+        let reading = PackedObjectStorage::new(sealed_over(drive.clone(), CEK), derive_pack_key(&CEK));
+        let photo_pack = reading.manifest().await.unwrap().unwrap().1.files["photos/b.jpg"].chunks[0].pack_id.clone();
+        for m in drive.list_sealed(Path::new("")).await.unwrap() {
+            if m.key != photo_pack.as_str() {
+                shelf.put_sealed(Path::new(&m.key), &drive.get_sealed(Path::new(&m.key)).await.unwrap()).await.unwrap();
+            }
+        }
+        struct OldTree(MemoryObjectStorage);
+        #[async_trait]
+        impl crate::fetch::PackSource for OldTree {
+            async fn fetch(&self, _user_id: &str, key: &str) -> anyhow::Result<Option<Bytes>> {
+                Ok(self.0.get_sealed(Path::new(key)).await.ok())
+            }
+        }
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(OldTree(drive.clone())));
+        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot);
+        let tree = RetiringTree::over(
+            sealed_over(fetching, CEK),
+            derive_pack_key(&CEK),
+            &backing_named("the retiring tree takes no write: this device's shelf"),
+        );
+        let before = shelf_keys(&shelf).await;
+        let note = Path::new("notes/a.md");
+        let sealed_key = before.iter().next().unwrap().clone();
+
+        let refused: Vec<(&str, ObjectStorageResult<()>)> = vec![
+            ("a put", tree.put(note, b"written to a retiring tree").await),
+            ("a put of a new path", tree.put(Path::new("notes/new.md"), b"new").await),
+            ("a delete", tree.delete(note).await),
+            ("a streamed write", tree.begin_stream(note).await.map(|_| ())),
+            ("a sealed write", tree.put_sealed(Path::new(&sealed_key), b"over it").await),
+            ("a sealed delete", tree.delete_sealed(Path::new(&sealed_key)).await),
+            ("migrating its keys", tree.migrate_blinding().await.map(|_| ())),
+            ("a packing pass", tree.pack_loose().await.map(|_| ())),
+            ("compaction", tree.compact().await.map(|_| ())),
+            ("scan recovery", tree.recover_by_scan().await.map(|_| ())),
+            ("a snapshot", tree.snapshot(0, &[]).await.map(|_| ())),
+            ("a purge", tree.purge(note).await.map(|_| ())),
+            ("a reconcile", tree.reconcile().await.map(|_| ())),
+            ("resolving a conflict", tree.resolve_conflict(note, None).await),
+            ("the keep-versions switch", tree.set_keep_versions(note, true).await),
+            ("a restore", tree.restore_version(note, "whatever").await),
+            ("a record segment", tree.append_record_segment(&[b"row".to_vec()]).await.map(|_| ())),
+        ];
+        for (what, answer) in refused {
+            match answer {
+                Err(ObjectStorageError::PermissionDenied(m)) => assert!(m.contains("a retiring tree takes no write"), "{what}: {m}"),
+                other => panic!("{what} through a retiring tree: {other:?}"),
+            }
+            assert_eq!(shelf_keys(&shelf).await, before, "{what} changed the retiring shelf");
+        }
+        for key in &before {
+            assert_eq!(
+                shelf.get_sealed(Path::new(key)).await.unwrap(),
+                drive.get_sealed(Path::new(key)).await.unwrap(),
+                "{key} was written over"
+            );
+        }
+
+        assert_eq!(tree.get(note).await.unwrap().as_ref(), b"kept before the order");
+        assert_eq!(shelf_keys(&shelf).await, before, "a read of what the shelf keeps wrote to it");
+        assert_eq!(tree.get(Path::new("photos/b.jpg")).await.unwrap(), photo);
+        let mut filled = before.clone();
+        filled.insert(photo_pack.as_str().to_owned());
+        assert_eq!(shelf_keys(&shelf).await, filled, "the read changed more of the shelf than the pack it fetched");
+    }
+
+    /// **Two stores over two backings keep one pack store per backing.** The
+    /// retiring tree is opened by a pack store over its own backing, and the
+    /// standing tree by one over its own: each is handed the state of its
+    /// backing, and neither the other's. A second retiring tree built over
+    /// the same backing, and any other store of this process over it under
+    /// its keys, is handed the first's state, so the rule holds for each.
+    #[tokio::test]
+    async fn two_stores_over_two_backings_keep_one_pack_store_per_backing() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let old_named = backing_named("two stores over two backings: the retiring tree");
+        let new_named = backing_named("two stores over two backings: the standing tree");
+        a_tree_before_the_order(&old, &old_named, &[("notes/a.md", b"kept before the order")]).await;
+
+        let tree = crate::stack::build_retiring_tree(
+            old.clone(),
+            &old_named,
+            CEK,
+            derive_path_blind_key(&CEK),
+            kotton_wire::remote::KeyFormat::Blinded,
+        );
+        let again = crate::stack::build_retiring_tree(
+            old.clone(),
+            &old_named,
+            CEK,
+            derive_path_blind_key(&CEK),
+            kotton_wire::remote::KeyFormat::Blinded,
+        );
+        let other_over_old = PackedObjectStorage::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &old_named);
+        let standing = standing_over(&new, &new_named, Some(Arc::clone(&tree)));
+
+        assert!(Arc::ptr_eq(&tree.store.state, &again.store.state), "a second retiring tree over the backing is a second pack store");
+        assert!(Arc::ptr_eq(&tree.store.state, &other_over_old.state), "a store over the retiring backing keeps its rules apart from the tree's");
+        assert!(!Arc::ptr_eq(&tree.store.state, &standing.state), "the standing tree was handed the retiring tree's state");
+        assert!(Arc::ptr_eq(&standing.state, &PackState::of(&new_named, derive_pack_key(&NEW_CEK))), "the standing tree is not its backing's one pack store");
+        assert!(!Arc::ptr_eq(&tree.store.state, &PackState::of(&new_named, derive_pack_key(&CEK))), "two backings share a pack store");
+
+        // Each holds for its own backing: what the standing tree commits is
+        // its own state's, and the retiring tree's read of its own shelf is
+        // unchanged by it.
+        open_standing_on(&standing, &tree, |_| {}).await;
+        standing.put(Path::new("notes/b.md"), b"after the order").await.unwrap();
+        standing.pack_loose().await.unwrap();
+        assert_eq!(standing.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"kept before the order");
+        assert_eq!(tree.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"kept before the order");
+        assert!(matches!(tree.get(Path::new("notes/b.md")).await, Err(ObjectStorageError::NotFound(_))), "a standing write reached the retiring tree");
+        assert!(matches!(again.get(Path::new("notes/b.md")).await, Err(ObjectStorageError::NotFound(_))));
+    }
+
+    /// **A write reuses no chunk placed only in a retiring pack.** A file
+    /// written to the standing tree with the very content of one the
+    /// retiring tree holds is sealed again in the standing tree, and a
+    /// restore of a kept version whose chunks are in a retiring pack seals
+    /// them again under the same digests. Each then reads from a store over
+    /// the standing shelf that was given no retiring tree at all.
+    #[tokio::test]
+    async fn a_write_reuses_no_chunk_placed_only_in_a_retiring_pack() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let old_named = backing_named("a write reuses no retiring chunk: the retiring tree");
+        let new_named = backing_named("a write reuses no retiring chunk: the standing tree");
+        let photo = noise(300 * 1024, 5);
+        a_tree_before_the_order(&old, &old_named, &[("photos/b.jpg", &photo), ("notes/a.md", b"the version before the order")]).await;
+        let tree = Arc::new(RetiringTree::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &old_named));
+        let standing = standing_over(&new, &new_named, Some(Arc::clone(&tree)));
+        let opening = open_standing_on(&standing, &tree, |m| {
+            m.files.get_mut("notes/a.md").unwrap().keep_versions = true;
+        })
+        .await;
+        let kept = opening.files["notes/a.md"].content_id();
+
+        standing.put(Path::new("photos/copy.jpg"), &photo).await.unwrap();
+        standing.put(Path::new("notes/a.md"), b"the version after").await.unwrap();
+        standing.pack_loose().await.unwrap();
+        let (_, after) = standing.manifest().await.unwrap().unwrap();
+        assert_eq!(
+            after.files["photos/copy.jpg"].chunks.iter().map(|r| r.digest.clone()).collect::<Vec<_>>(),
+            opening.files["photos/b.jpg"].chunks.iter().map(|r| r.digest.clone()).collect::<Vec<_>>(),
+            "the copy is not the same content"
+        );
+        for r in &after.files["photos/copy.jpg"].chunks {
+            assert!(after.reusable(r), "the copy reuses {} in a retiring pack", r.pack_id);
+        }
+        assert!(after.versions["notes/a.md"].iter().any(|v| v.content_id() == kept), "the version before was not kept");
+
+        standing.restore_version(Path::new("notes/a.md"), &kept).await.unwrap();
+        let (_, restored) = standing.manifest().await.unwrap().unwrap();
+        assert_eq!(restored.files["notes/a.md"].content_id(), kept, "the restore is not the version it restored");
+        for r in &restored.files["notes/a.md"].chunks {
+            assert!(restored.reusable(r), "the restore reuses {} in a retiring pack", r.pack_id);
+        }
+
+        let standing_alone = standing_over::<SealedOver<MemoryObjectStorage>>(&new, &backing_named("a write reuses no retiring chunk: the standing shelf alone"), None);
+        assert_eq!(standing_alone.get(Path::new("photos/copy.jpg")).await.unwrap(), photo);
+        assert_eq!(standing_alone.get(Path::new("notes/a.md")).await.unwrap().as_ref(), b"the version before the order");
+        assert!(standing_alone.get(Path::new("photos/b.jpg")).await.is_err(), "the retiring file read without its tree");
     }
 }

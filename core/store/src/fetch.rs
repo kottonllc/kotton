@@ -65,6 +65,13 @@
 //! is a fetch the drive did not answer. An overwrite of a file kept on
 //! demand, unopened, offline, is that case.
 //!
+//! **A retiring tree's shelf.** A retiring tree (`crate::packed::RetiringTree`)
+//! takes no write, and a pack this layer keeps beneath it is not one: the
+//! shelf keeps what the drive's tree under the same keys already holds,
+//! verbatim, as a cache of it. That is the one change a read makes to a
+//! retiring shelf. The source lent beneath it is the one that reaches that
+//! tree.
+//!
 //! **Who lends the source.** The store cannot dial a vault — it does not know
 //! one exists — so the daemon that hosts it lends one ([`PackSlot::lend`]),
 //! once, for every user it makes resident. Until one is lent, a read of a
