@@ -24,7 +24,9 @@
 //!   rotation whose authority's signature checks and that says a way not known, or a rotation
 //!   under an authority of a kind not known whose kept key makes a leaf the event before
 //!   commits. There it keeps the event, marked, and holds the log as far as the event before
-//!   ([`Chain::marked`]). An event with too few signers is refused and puts no holder behind.
+//!   ([`Chain::marked`]). After an event that names a form not known it takes and keeps nothing,
+//!   and is behind there ([`Chain::behind`]). An event with too few signers is refused and puts
+//!   no holder behind. An event that is not form 1 as bytes is refused before anything is read.
 //! - **Two chains** ([`settle`]) by the form's order, and between two it leaves equal, nothing:
 //!   [`Settled::Neither`]. What a side does then is its version's ([`Holder`]).
 //!
@@ -100,7 +102,8 @@ pub enum Behind {
     AuthorityKindNotKnown(u8),
     /// A recovery rotation whose authority's signature checked, made in a way not known.
     MadeNotKnown(u8),
-    /// The event before names a form not known: this event is that form's.
+    /// The last event taken names a form not known: the holder takes no event after it, and
+    /// keeps none ([`Chain::behind`]).
     FormNotKnown(u8),
 }
 
@@ -142,12 +145,17 @@ pub enum Verdict {
     Valid(Standing),
     /// The holder is behind there.
     Behind(Marked),
+    /// The event before names this form, which is not known: the holder neither takes nor keeps
+    /// the event, and is behind at the event before.
+    NotRead(u8),
 }
 
 /// Why an event has no place after the one before it. It puts no holder behind. No variant holds
 /// a byte of what it refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
+    #[error("the event is not form 1 as bytes: a count, bound, order, shape or place the form does not allow")]
+    NotThisForm,
     #[error("the first event is no inception, or an inception follows another event")]
     NotAnInception,
     #[error("the event does not follow the one before: its identity, sequence number or digest before")]
@@ -179,7 +187,8 @@ pub enum Refusal {
 }
 
 /// A chain a holder took: the events it took, in order, and the one it is behind at, if any.
-/// Nothing after a marked event is read.
+/// Nothing after a marked event is read, and nothing after a taken event that names a form not
+/// known: the holder is behind there, and keeps no event after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
     taken: Vec<Standing>,
@@ -195,6 +204,16 @@ impl Chain {
     /// The event the holder is behind at, kept and marked.
     pub fn marked(&self) -> Option<&Marked> {
         self.marked.as_ref()
+    }
+
+    /// Why the holder is behind on this chain, if it is: at the marked event, or after the last
+    /// event taken where that event names a form not known, whether or not anything followed it.
+    pub fn behind(&self) -> Option<Behind> {
+        if let Some(m) = &self.marked {
+            return Some(m.why);
+        }
+        let last = &self.taken.last()?.covered;
+        (last.form_after != FORM).then_some(Behind::FormNotKnown(last.form_after))
     }
 
     /// How many events the chain holds, a marked one among them.
@@ -250,7 +269,8 @@ pub fn check(prev: &Standing, event: &Event) -> Result<Verdict, Refusal> {
 }
 
 /// A chain checked from its inception: the events taken, and the one the holder is behind at,
-/// after which nothing is read.
+/// after which nothing is read. It stops at an event that names a form not known, and reads
+/// nothing after it ([`Chain::behind`]).
 pub fn check_chain(events: &[Event]) -> Result<Chain, ChainRefused> {
     chain_as(events, Pair::Check)
 }
@@ -259,9 +279,13 @@ fn chain_as(events: &[Event], pair: Pair) -> Result<Chain, ChainRefused> {
     let first = events.first().ok_or(ChainRefused { at: 0, why: Refusal::NotAnInception })?;
     let mut taken = vec![inception(first).map_err(|why| ChainRefused { at: 0, why })?];
     for (i, event) in events.iter().enumerate().skip(1) {
+        if taken.last().expect("the inception").covered.form_after != FORM {
+            break;
+        }
         match check_as(taken.last().expect("the inception"), event, pair).map_err(|why| ChainRefused { at: i, why })? {
             Verdict::Valid(s) => taken.push(s),
             Verdict::Behind(m) => return Ok(Chain { taken, marked: Some(m) }),
+            Verdict::NotRead(_) => unreachable!("stopped above"),
         }
     }
     Ok(Chain { taken, marked: None })
@@ -360,6 +384,7 @@ fn needed(before: &Counts, kind: Kind, own: &Counts) -> usize {
 }
 
 fn inception(event: &Event) -> Result<Standing, Refusal> {
+    event.well_formed().map_err(|_| Refusal::NotThisForm)?;
     let c = &event.covered;
     if c.kind != Kind::Inception {
         return Err(Refusal::NotAnInception);
@@ -383,8 +408,9 @@ fn check_as(prev: &Standing, event: &Event, pair: Pair) -> Result<Verdict, Refus
     let p = &prev.covered;
     let digest = c.digest();
     if p.form_after != FORM {
-        return Ok(Verdict::Behind(Marked { covered: c.clone(), digest, why: Behind::FormNotKnown(p.form_after) }));
+        return Ok(Verdict::NotRead(p.form_after));
     }
+    event.well_formed().map_err(|_| Refusal::NotThisForm)?;
     if c.kind == Kind::Inception {
         return Err(Refusal::NotAnInception);
     }
@@ -610,8 +636,6 @@ pub enum Settled {
 pub enum Unsettled {
     #[error("the two chains are not one identity's")]
     NotOneIdentity,
-    #[error("the two chains part beneath an event that names a form not known, whose rule settles them")]
-    FormNotKnown,
 }
 
 /// The first recovery rotation at or after `parting`, and whether it counts: whether `shared`
@@ -649,10 +673,10 @@ pub fn settle(first: &Chain, second: &Chain) -> Result<Settled, Unsettled> {
     if parting == a.len() {
         return Ok(Settled::Second);
     }
+    // A chain holds nothing after an event that names a form not known, so the last shared
+    // event, which both chains go on from, names this form.
     let shared = a.taken.get(parting - 1).expect("a shared event before a parting is taken");
-    if shared.covered.form_after != FORM {
-        return Err(Unsettled::FormNotKnown);
-    }
+    debug_assert_eq!(shared.covered.form_after, FORM);
     let by = |ord: std::cmp::Ordering| match ord {
         std::cmp::Ordering::Greater => Settled::First,
         std::cmp::Ordering::Less => Settled::Second,

@@ -670,6 +670,12 @@ fn an_empty_commitment_is_refused() {
     bytes.truncate(COVERED_LEN + 1);
     bytes.extend_from_slice(&[0, 0]);
     assert_eq!(Event::decode(&bytes), Err(FormError::Authorities));
+    // The file's: 32 zero bytes beside an authority are read, and made by none carried; with none
+    // carried they are no event.
+    let zeroes = Event::decode(&vector("empty_commitment_beside_an_authority.event")).unwrap();
+    assert_eq!(zeroes.covered.commitment, [0; 32]);
+    assert!(zeroes.committed_authorities().is_none());
+    assert_eq!(Event::decode(&vector("empty_commitment_with_no_authority.event")), Err(FormError::Authorities));
 }
 
 fn authorities(n: usize) -> Vec<Authority> {

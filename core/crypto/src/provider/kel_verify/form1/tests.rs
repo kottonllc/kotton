@@ -55,7 +55,7 @@ fn answer(events: &[Event]) -> Result<Verdict, Refusal> {
         return check_inception(last).map(Verdict::Valid);
     }
     let chain = check_chain(before).unwrap_or_else(|e| panic!("the events before: {e}"));
-    assert!(chain.marked().is_none(), "the events before are taken");
+    assert!(chain.behind().is_none() && chain.len() == before.len(), "the events before are taken");
     check(chain.taken().last().unwrap(), last)
 }
 
@@ -63,6 +63,7 @@ fn word(verdict: &Result<Verdict, Refusal>) -> &'static str {
     match verdict {
         Ok(Verdict::Valid(_)) => "valid",
         Ok(Verdict::Behind(_)) => "behind",
+        Ok(Verdict::NotRead(_)) => "not read",
         Err(_) => "refused",
     }
 }
@@ -185,7 +186,7 @@ fn a_holder_of_the_roots_alone_reaches_the_answer_a_holder_of_whole_copies_does(
         assert_eq!(word(&answer(&events)), "valid", "{name}");
         n += 1;
     }
-    assert_eq!(n, 39, "every event the file answers on that is form 1, and the two copies with the roots alone");
+    assert_eq!(n, 40, "every event the file answers on that is form 1, and the two copies with the roots alone");
 }
 
 // ── Who signs ────────────────────────────────────────────────────────────────
@@ -273,6 +274,13 @@ fn a_rotation_whose_kept_key_does_not_make_the_leaf_is_refused() {
 #[test]
 fn a_rotation_that_commits_its_own_leaf_is_refused() {
     assert_eq!(refused("rotation_that_commits_its_own_leaf"), Refusal::CommitsASpentLeaf);
+}
+
+/// No commitment is empty: 32 zero bytes are made by no authority carried beside them.
+#[test]
+fn an_empty_commitment_is_refused() {
+    assert_eq!(refused("empty_commitment_beside_an_authority"), Refusal::CommitmentNotMade);
+    assert!(Event::decode(&bytes("empty_commitment_with_no_authority.event")).is_err());
 }
 
 #[test]
@@ -381,14 +389,78 @@ fn a_form_event_that_names_a_lower_form_is_refused() {
     let mut events = events_to("form_event_that_names_no_higher_form");
     events.last_mut().unwrap().covered.form_after = 0;
     assert_eq!(answer(&events), Err(Refusal::Form));
-    // After a form event naming a form not known, the holder is behind.
-    let mut after = events_to("signed.form");
-    let mut next = event("device_event_after_the_rotation");
-    next.covered.prev = after.last().unwrap().digest();
-    next.covered.seq += 1;
-    after.push(next);
-    let c = check_chain(&after).unwrap();
-    assert_eq!(c.marked().map(Marked::why), Some(Behind::FormNotKnown(2)));
+    // After a form event naming a form not known, the holder is behind at it, whether or not
+    // anything follows, and takes nothing after it.
+    let to_form = events_to("signed.form");
+    let alone = check_chain(&to_form).unwrap();
+    let after = check_chain(&after_the_form(event("device_event_after_the_rotation"))).unwrap();
+    for c in [&alone, &after] {
+        assert_eq!(c.behind(), Some(Behind::FormNotKnown(2)));
+        assert!(c.marked().is_none());
+        assert_eq!(c.len(), to_form.len());
+    }
+    let standing = valid("signed.form");
+    assert_eq!(check(&standing, &event("device_event_after_the_rotation")), Ok(Verdict::NotRead(2)));
+}
+
+/// The chain to the form event with `next` after it, linked to it.
+fn after_the_form(mut next: Event) -> Vec<Event> {
+    let mut events = events_to("signed.form");
+    next.covered.prev = events.last().unwrap().digest();
+    next.covered.seq = events.last().unwrap().covered.seq + 1;
+    events.push(next);
+    events
+}
+
+/// Two chains equal up to a form event naming a form not known, with different bytes after it,
+/// are one chain, and the bytes after it change no answer `settle` gives.
+#[test]
+fn bytes_after_a_form_not_known_are_neither_kept_nor_weighed() {
+    let to_form = check_chain(&events_to("signed.form")).unwrap();
+    let mut unsigned = event("signed.count");
+    unsigned.signatures.clear();
+    let tails = [after_the_form(event("device_event_after_the_rotation")), after_the_form(unsigned)];
+    let tails: Vec<Chain> = tails.iter().map(|t| check_chain(t).unwrap()).collect();
+    assert_eq!(tails[0], tails[1], "one chain");
+    assert_eq!(tails[0], to_form);
+    assert_eq!(settle(&tails[0], &tails[1]), Ok(Settled::Neither));
+    let others = [
+        "device_event_after_the_rotation",
+        "signed.count",
+        "signed.device_admitted",
+        "signed.recovery_rotation_alone",
+        "rotation_straight_after_the_inception",
+        "rotation_under_an_authority_added_after_the_parting",
+    ];
+    let mut weighed = 0;
+    for name in others {
+        let other = chain(name);
+        let answer = settle(&to_form, &other);
+        weighed += usize::from(answer.is_ok());
+        for t in &tails {
+            assert_eq!(settle(t, &other), answer, "against {name}");
+            assert_eq!(settle(&other, t), settle(&other, &to_form), "against {name}");
+        }
+    }
+    assert!(weighed > 0);
+}
+
+/// An event made by [`Event::new`] that is not form 1 as bytes is refused before anything is
+/// read, as an inception and after one.
+#[test]
+fn an_event_that_is_not_form_1_as_bytes_is_refused_though_never_decoded() {
+    let first = event("signed.inception");
+    let mut counts = first.covered.clone();
+    counts.counts = Counts { device: 1, authorities: 2, count: 1 };
+    let unequal = Event::new(counts, first.signatures.clone(), first.committed_authorities().unwrap_or_default().to_vec(), first.devices.clone());
+    assert!(unequal.well_formed().is_err());
+    assert_eq!(check_inception(&unequal), Err(Refusal::NotThisForm));
+
+    let standing = valid("signed.adds_authorities");
+    let next = event("signed.device_admitted");
+    let rootless = Event::new(Covered { device_root: None, ..next.covered.clone() }, next.signatures.clone(), vec![], next.devices.clone());
+    assert!(rootless.well_formed().is_err());
+    assert_eq!(check(&standing, &rootless), Err(Refusal::NotThisForm));
 }
 
 // ── The order ────────────────────────────────────────────────────────────────
@@ -533,8 +605,8 @@ struct Written {
     /// The authorities the last event commits, and every leaf a rotation was signed under.
     authorities: Vec<Authority>,
     spent: Vec<[u8; 32]>,
-    /// Whether the chain ends at an event nothing follows: a form event, or one a holder is
-    /// behind at.
+    /// Whether the chain ends at an event a holder is behind at and that nothing follows. A form
+    /// event naming a form not known does not end it: what is written after one is not read.
     ended: bool,
 }
 
@@ -674,7 +746,6 @@ impl Written {
             let c = Covered { counts, ..self.next(Kind::Count) };
             signed(self, c, vec![], Devices::RootAlone)
         } else if choice < 92 {
-            w.ended = true;
             signed(self, Covered { form_after: 2, ..self.next(Kind::Form) }, vec![], Devices::RootAlone)
         } else {
             w.ended = true;
@@ -687,12 +758,18 @@ impl Written {
 }
 
 /// Several chains of one identity, parting from one another at drawn events: rotations that
-/// count and that do not, authorities added after a parting, form events, kinds not known.
+/// count and that do not, authorities added after a parting, form events and events after them,
+/// kinds not known.
 fn generated(seed: u64) -> Vec<Chain> {
+    chains_of(seed, &written(seed, 6, 10))
+}
+
+/// The writers of [`generated`], grown at least `least` and fewer than `least + more` times.
+fn written(seed: u64, least: usize, more: usize) -> Vec<Written> {
     let mut d = Draw(seed);
     let mut n = 0u8;
     let mut written = vec![Written::inception(&mut d, &mut n)];
-    for _ in 0..(6 + d.below(10)) {
+    for _ in 0..(least + d.below(more)) {
         let from = written[d.below(written.len())].clone();
         if from.ended {
             continue;
@@ -706,6 +783,10 @@ fn generated(seed: u64) -> Vec<Chain> {
         written.push(base.grown(&mut d, &mut n));
     }
     written.retain(|w| w.events.len() > 1);
+    written
+}
+
+fn chains_of(seed: u64, written: &[Written]) -> Vec<Chain> {
     written
         .iter()
         .map(|w| chain_as(&w.events, Pair::Assume).unwrap_or_else(|e| panic!("seed {seed}: a generated chain: {e}")))
@@ -822,13 +903,21 @@ fn standing_over_is_transitive() {
 #[test]
 fn every_holder_ends_on_a_chain_none_it_was_shown_stands_over_in_whatever_order_it_was_shown() {
     let (mut orders, mut equal, mut rotations, mut not_counting, mut forms, mut not_known) = (0, 0, 0, 0, 0, 0);
+    let mut not_read = 0;
     for seed in 0..CASES {
-        let chains = generated(seed);
+        let writers = written(seed, 6, 10);
+        let chains = chains_of(seed, &writers);
         let n = chains.len();
-        for c in &chains {
+        for (w, c) in writers.iter().zip(&chains) {
             rotations += (0..c.len()).filter(|&i| c.at(i).0.kind == Kind::RecoveryRotation).count();
             forms += (0..c.len()).filter(|&i| c.at(i).0.kind == Kind::Form).count();
-            not_known += usize::from(c.marked().is_some());
+            not_known += usize::from(c.behind().is_some());
+            // Every event written after a form event is left unread.
+            not_read += w.events.len() - c.len();
+            if let Some(f) = w.events.iter().position(|e| e.covered.kind == Kind::Form) {
+                assert_eq!(c.len(), f + 1, "seed {seed}: the chain stops at the form event");
+                assert_eq!(c.behind(), Some(Behind::FormNotKnown(2)));
+            }
         }
         for i in 0..n {
             for j in 0..n {
@@ -860,7 +949,62 @@ fn every_holder_ends_on_a_chain_none_it_was_shown_stands_over_in_whatever_order_
     }
     eprintln!(
         "every_holder_ends_on_a_chain...: {CASES} generated logs, {orders} orders; {equal} pairs left equal, \
-         {rotations} rotations, {not_counting} that do not count at a parting, {forms} form events, {not_known} chains held behind"
+         {rotations} rotations, {not_counting} that do not count at a parting, {forms} form events, \
+         {not_read} events after one left unread, {not_known} chains held behind"
     );
-    assert!(equal > 0 && not_counting > 0 && forms > 0 && not_known > 0);
+    assert!(equal > 0 && not_counting > 0 && forms > 0 && not_read > 0 && not_known > 0);
+}
+
+/// The settling of [`Holder::shown`] with no bound on the chains kept: the held chain the order
+/// alone gives.
+fn held_by_the_order(chains: &[Chain]) -> Chain {
+    let mut held = chains[0].clone();
+    let mut kept: Vec<Chain> = Vec::new();
+    for c in &chains[1..] {
+        match settle(c, &held).unwrap() {
+            Settled::First if is_prefix(&held, c) => held = c.clone(),
+            Settled::First => kept.push(std::mem::replace(&mut held, c.clone())),
+            _ if is_prefix(c, &held) => {}
+            _ => kept.push(c.clone()),
+        }
+        while let Some(i) = kept.iter().position(|k| settle(k, &held) == Ok(Settled::First)) {
+            let k = kept.remove(i);
+            kept.push(std::mem::replace(&mut held, k));
+        }
+    }
+    held
+}
+
+/// A side shown more chains than it keeps beside the one it holds ends on the chain the order
+/// gives, and drops none of the held chain's standing.
+#[test]
+fn a_side_shown_more_chains_than_it_keeps_ends_where_the_order_gives_and_drops_none_of_its_standing() {
+    let (mut cases, mut most, mut kept_over, mut same) = (0, 0, 0, 0);
+    for seed in 0..CASES {
+        let chains = chains_of(seed, &written(seed, 40, 20));
+        if chains.len() <= MAX_KEPT_CHAINS + 1 {
+            continue;
+        }
+        cases += 1;
+        most = most.max(chains.len());
+        let mut side = Holder::new(chains[0].clone());
+        for c in &chains[1..] {
+            side.shown(c.clone()).unwrap();
+        }
+        assert_eq!(side.held(), &held_by_the_order(&chains), "seed {seed}: the held chain is the one the order gives");
+        for (k, c) in chains.iter().enumerate() {
+            assert!(!over(c, side.held()), "seed {seed}: chain {k} stands over the one held");
+            if same_standing(c, side.held()) {
+                same += 1;
+                assert!(side.beside().contains(c), "seed {seed}: chain {k}, of the held chain's standing, is kept");
+            }
+        }
+        kept_over += usize::from(side.beside().len() > MAX_KEPT_CHAINS);
+    }
+    eprintln!(
+        "a_side_shown_more_chains_than_it_keeps...: {cases} logs of more than {} chains, at most {most}; \
+         {same} chains of the held chain's standing kept; {kept_over} sides keeping more than {MAX_KEPT_CHAINS} beside",
+        MAX_KEPT_CHAINS + 1
+    );
+    assert!(cases > 0);
 }

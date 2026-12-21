@@ -264,6 +264,19 @@ pub(super) fn made() -> Vec<(String, String)> {
     put_event(&mut out, "inception_of_255_authorities", &inception_of(authorities(255)).encode().unwrap(), "none", Answer::Valid);
     let unknown = inception_of(by_leaf(vec![phrase.authority(), not_known()]));
     put_event(&mut out, "inception_of_an_authority_of_a_kind_not_known", &unknown.encode().unwrap(), "none", Answer::Valid);
+    // No commitment is empty: 32 zero bytes are made by no leaves.
+    let empty = |authorities: Vec<Authority>| {
+        let mut e = c["inception"].clone();
+        e.covered.commitment = [0; 32];
+        e.authorities = authorities;
+        let s = by_device(0x31, 0x5a, std::slice::from_ref(&k31), &e.covered);
+        with(&e, vec![s])
+    };
+    let zeroes = empty(vec![phrase.authority()]).encode().unwrap();
+    put_event(&mut out, "empty_commitment_beside_an_authority", &zeroes, "none", Answer::Refused);
+    // With none carried, the bytes are no event: an inception carries what its commitment holds.
+    let [s, _, d] = groups(&zeroes);
+    put_event(&mut out, "empty_commitment_with_no_authority", &[&zeroes[..COVERED_LEN], &s, &[0u8][..], &d].concat(), "none", Answer::NoEvent);
 
     // ── Recovery rotations ───────────────────────────────────────────────────
     let mut makes_no_leaf = alone.clone();
@@ -492,7 +505,7 @@ fn every_answered_event_is_read_as_its_answer_says() {
         assert!(after == "none" || entries().iter().any(|(k, _)| *k == format!("{after}.event")), "{name}: after {after}");
         n += 1;
     }
-    assert_eq!(n, 46);
+    assert_eq!(n, 48);
 }
 
 /// The groups carried beside the digest, listed, are the whole copy's bytes after the 208; the
