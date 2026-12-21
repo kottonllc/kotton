@@ -202,7 +202,14 @@ pub fn content_id_of_digests<'a>(digests: impl IntoIterator<Item = &'a str>) -> 
 /// manifest chunks dedupable and comparisons meaningful.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Format version, for forward migration. Currently 1.
+    /// Format version. Currently 1: the manifest as the first release reads it,
+    /// every field below included.
+    ///
+    /// A field added after a release is written under a raised version whenever
+    /// it is not empty, and when it is empty is absent from the bytes, which are
+    /// then what they were under the version before. A reader that does not know
+    /// a field would read past it and drop it at its next commit, so it must
+    /// refuse the manifest (`decode`), not read it.
     pub version: u32,
     /// The superblock generation this manifest was written for.
     ///
@@ -267,6 +274,21 @@ pub struct Manifest {
     /// Empty is not serialized, for the reason `FileEntry::keep_versions` is not.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub versions: BTreeMap<String, Vec<FileEntry>>,
+    /// pack → the generation of the keys it is sealed under, for each pack a
+    /// ref here names that lives in a **retiring tree**: an earlier tree of
+    /// the person's, under keys this device reads with and no longer seals
+    /// with, opened read-only beneath this one
+    /// (`crate::packed::RetiringTree`).
+    ///
+    /// A chunk in a pack named here is read from the retiring tree of that
+    /// generation and verified by its digest as any other chunk is; no write
+    /// reuses a chunk placed only in one. The map is inside the seal, as
+    /// everything in a manifest is, so a replica learns nothing from it.
+    ///
+    /// Empty is not serialized, so a manifest with nothing retiring is, byte
+    /// for byte, the manifest it was before the map existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retiring: BTreeMap<PackId, u64>,
 }
 
 impl Manifest {
@@ -279,7 +301,14 @@ impl Manifest {
             log: Vec::new(),
             conflicts: BTreeMap::new(),
             versions: BTreeMap::new(),
+            retiring: BTreeMap::new(),
         }
+    }
+
+    /// Whether `r` may be reused by a write: its pack is not one that lives
+    /// only in a retiring tree ([`retiring`](Self::retiring)).
+    pub fn reusable(&self, r: &PackChunkRef) -> bool {
+        !self.retiring.contains_key(&r.pack_id)
     }
 
     /// Serialize to the framed chunk payload (`ChunkKind::Manifest`).
@@ -678,6 +707,49 @@ mod tests {
             Manifest::decode(&frame_chunk(ChunkKind::Data, with_bad_id.as_bytes())),
             Err(ManifestDecodeError::Malformed(_))
         ));
+    }
+
+    /// **A manifest with nothing retiring is, byte for byte, what it was.**
+    /// The sample's bytes are pinned as a manifest encoded them before the
+    /// map existed; they decode with nothing retiring and encode back to the
+    /// same bytes. A manifest that names a retiring pack carries the map in
+    /// the sealed body, and that is the only difference in its bytes.
+    #[test]
+    fn a_manifest_with_nothing_retiring_is_byte_for_byte_what_it_was() {
+        let pack = format!("_pack/c-{}", "7a".repeat(16));
+        let pinned = format!(
+            concat!(
+                r#"{{"version":1,"generation":0,"files":{{"notes/2026/trip.md":{{"size":5,"#,
+                r#""modified":1700000000,"chunks":[{{"pack_id":"{pack}","offset":0,"length":6,"#,
+                r#""digest":"{digest}"}}]}}}},"log":[],"conflicts":{{}}}}"#,
+            ),
+            pack = pack,
+            digest = chunk_digest(b"\x00hello"),
+        );
+        let m = sample();
+        assert!(m.retiring.is_empty());
+        assert_eq!(m.to_chunk().unwrap(), frame_chunk(ChunkKind::Manifest, pinned.as_bytes()));
+
+        let read = Manifest::from_chunk(&frame_chunk(ChunkKind::Manifest, pinned.as_bytes())).unwrap();
+        assert!(read.retiring.is_empty(), "a manifest written before the map read as naming a retiring pack");
+        assert_eq!(read.to_chunk().unwrap(), frame_chunk(ChunkKind::Manifest, pinned.as_bytes()));
+
+        let mut relocking = sample();
+        relocking.retiring.insert(PackId::parse(&pack).unwrap(), 0);
+        let json = String::from_utf8(unframe_chunk(&relocking.to_chunk().unwrap()).unwrap().1.to_vec()).unwrap();
+        let tail = format!(r#","retiring":{{"{pack}":0}}}}"#);
+        assert_eq!(
+            format!("{}{tail}", &pinned[..pinned.len() - 1]),
+            json,
+            "a retiring pack changed more of the bytes than the map"
+        );
+        assert_eq!(Manifest::from_chunk(&relocking.to_chunk().unwrap()).unwrap(), relocking);
+        assert!(!relocking.reusable(&relocking.files["notes/2026/trip.md"].chunks[0]));
+        assert!(m.reusable(&m.files["notes/2026/trip.md"].chunks[0]));
+
+        // A version this code does not read is still refused, map or none.
+        relocking.version = 2;
+        assert!(Manifest::from_chunk(&relocking.to_chunk().unwrap()).is_err());
     }
 
     #[test]
