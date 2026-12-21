@@ -699,10 +699,8 @@ pub fn settle(first: &Chain, second: &Chain) -> Result<Settled, Unsettled> {
 
 // ── A side shown chains: version 1's rule ───────────────────────────────────
 
-/// The number of chains beside the one it holds past which a side drops the last-shown chain its
-/// held chain stands over. It never drops a chain it is holding through its days, a chain of its
-/// held chain's standing, or one standing over it, so it may keep more than this until the bound
-/// the paper gives is built.
+/// The most chains a side keeps beside the one it holds. Where one more would be kept it drops
+/// one ([`Holder`]), and counts it among the chains it was shown and did not keep.
 pub const MAX_KEPT_CHAINS: usize = 16;
 /// The most events a side keeps of each.
 pub const MAX_KEPT_EVENTS: usize = 64;
@@ -736,6 +734,9 @@ pub enum Shown {
     /// It cannot check the chain's recovery rotation: it keeps the chain beside, marked, has not
     /// acted on it and runs no period for it.
     Behind(Behind),
+    /// It keeps the most chains it keeps, and dropped this one: it is among those it was shown and
+    /// did not keep ([`Holder::not_kept`]).
+    NotKept,
 }
 
 /// What a side answers for a chain ([`Holder::answer`]). Every instant is on the side's own clock.
@@ -766,6 +767,22 @@ struct Acted {
     honoured: bool,
 }
 
+/// When a side was first shown a chain it keeps, as its bound orders it: an instant, and how many
+/// chains it had then been shown; the first of these for the chain's first recovery rotation, the
+/// second for the chain.
+type Order = ((u64, u64), (u64, u64));
+
+/// A chain a side keeps beside the one it holds.
+#[derive(Clone)]
+struct KeptChain {
+    chain: Chain,
+    /// When it, or a beginning of it, was first kept: the instant, and how many chains the side
+    /// had then been shown.
+    shown: (u64, u64),
+    /// When the side left it, where it is the chain the side last left.
+    left: Option<u64>,
+}
+
 /// A side that holds one chain of an identity and is shown others: version 1's rule.
 ///
 /// Its clock is handed to it, in seconds, and it counts only what it is told has passed: an
@@ -786,15 +803,29 @@ struct Acted {
 /// first took whole. Of two it may act on at once it acts on the one it was first shown; it
 /// prefers by nothing a writer chooses. A rotation it cannot check it keeps beside, marked, and
 /// it takes nothing from it. It reads only what it was shown and when, and asks no other holder.
+///
+/// It keeps at most [`MAX_KEPT_CHAINS`] chains beside the one it holds, one chain for a chain and
+/// any extension of it. Where one more would be kept it drops one: first a chain that the chain
+/// it holds stands over and that holds no recovery rotation from the parting on, the last shown
+/// first; then one the chain it holds stands over that holds one, the last shown first; then the
+/// last shown of the rest. It never drops a rotation it is holding through its seven days that is
+/// the first it was shown of those it is holding of that standing, the first chain it was shown
+/// whose backing it honours, nor the chain it last left, for 30 days after it left it. A chain is
+/// shown when it, or a beginning of it, was first kept, and a rotation when it was first shown.
 #[derive(Clone)]
 pub struct Holder {
     held: Chain,
+    /// When the chain held, or a beginning of it it acted on, was first kept: its place among the
+    /// chains kept should it leave it.
+    held_shown: (u64, u64),
     /// The chains kept beside the one held, those shown first first.
-    beside: Vec<Chain>,
+    beside: Vec<KeptChain>,
     /// The latest instant it was handed.
     now: u64,
     /// How many chains it has been shown: the order among those shown at one instant.
     shows: u64,
+    /// How many chains it was shown and did not keep.
+    not_kept: u64,
     /// When it was first shown each recovery rotation it keeps, by digest, and in what order.
     first_shown: BTreeMap<[u8; 32], (u64, u64)>,
     /// Each signers' root it has had in force, by the digest of the event that set it: none while
@@ -809,6 +840,7 @@ impl std::fmt::Debug for Holder {
         f.debug_struct("Holder")
             .field("held", &self.held)
             .field("beside", &self.beside.len())
+            .field("not_kept", &self.not_kept)
             .field("now", &self.now)
             .field("first_shown", &self.first_shown.len())
             .field("roots", &self.roots.len())
@@ -822,10 +854,11 @@ impl Holder {
     /// as settled. A rotation in it that it cannot check it keeps beside, marked.
     pub fn new(chain: Chain, now: u64) -> Self {
         let held = checked_part(&chain);
-        let beside = if held == chain { Vec::new() } else { vec![chain] };
+        let shown = (now, 0);
+        let beside = if held == chain { Vec::new() } else { vec![KeptChain { chain, shown, left: None }] };
         let roots = BTreeMap::from([(set_by(&held, held.taken.len() - 1), None)]);
         let acted = rotations(&held, 0).map(|(_, d)| (d, Acted { on: None, honoured: true })).collect();
-        Self { held, beside, now, shows: 0, first_shown: BTreeMap::new(), roots, acted }
+        Self { held, held_shown: shown, beside, now, shows: 0, not_kept: 0, first_shown: BTreeMap::new(), roots, acted }
     }
 
     /// The chain it holds.
@@ -834,8 +867,13 @@ impl Holder {
     }
 
     /// The chains it keeps beside it, those shown first first.
-    pub fn beside(&self) -> &[Chain] {
-        &self.beside
+    pub fn beside(&self) -> impl ExactSizeIterator<Item = &Chain> + '_ {
+        self.beside.iter().map(|k| &k.chain)
+    }
+
+    /// How many chains it was shown and did not keep: each it dropped, once kept or when shown.
+    pub fn not_kept(&self) -> u64 {
+        self.not_kept
     }
 
     /// The side told its clock reads `now`. Each hold that ends by then is weighed at the instant
@@ -863,12 +901,13 @@ impl Holder {
         for (_, d) in rotations(&chain, parting(&chain, &self.held)) {
             self.first_shown.entry(d).or_insert((self.now, self.shows));
         }
-        self.keep(chain.clone());
+        self.keep(KeptChain { chain: chain.clone(), shown: (self.now, self.shows), left: None });
         self.settle();
         if self.held != before {
             return Ok(if is_prefix(&before, &self.held) { Shown::Extended } else { Shown::Replaced });
         }
         Ok(match self.answer(&chain) {
+            Answer::NotKept => Shown::NotKept,
             Answer::Held { .. } => Shown::Holding,
             Answer::Behind(why) => Shown::Behind(why),
             _ if same_standing(&checked_part(&chain), &self.held) => Shown::LeftEqual,
@@ -885,7 +924,7 @@ impl Holder {
             let answer_until = a.on.filter(|_| !a.honoured).map(|t| t.saturating_add(ANSWER));
             return Answer::Holds { acted: a.on, answer_until };
         }
-        if !self.beside.iter().any(|k| is_prefix(chain, k)) {
+        if !self.beside.iter().any(|k| is_prefix(chain, &k.chain)) {
             return Answer::NotKept;
         }
         if let Some(m) = chain.marked.as_ref().filter(|m| m.covered.kind == Kind::RecoveryRotation) {
@@ -936,7 +975,7 @@ impl Holder {
         type Key = (bool, (u64, u64), usize);
         let mut best: Option<(Key, Chain)> = None;
         for k in &self.beside {
-            let c = checked_part(k);
+            let c = checked_part(&k.chain);
             let p = parting(&c, &self.held);
             if p == c.len() {
                 continue;
@@ -967,24 +1006,27 @@ impl Holder {
 
     /// The one move between equals: from a rotation the side acted on without honouring a
     /// backing, to the beginning, through its rotation, of a kept chain the order leaves equal
-    /// whose backing it honours. The first such chain it was shown.
+    /// whose backing it honours. Of those, the one whose rotation it was first shown.
     fn between_equals(&self) -> Option<Chain> {
+        let mut best: Option<(Order, Chain)> = None;
         for k in &self.beside {
-            let c = checked_part(k);
+            let c = checked_part(&k.chain);
             if !same_standing(&c, &self.held) {
                 continue;
             }
             let p = parting(&c, &self.held);
             let (Some((j, _)), Some((_, held))) = (rotations(&c, p).next(), rotations(&self.held, p).next()) else { continue };
             let leaves = self.acted.get(&held).is_some_and(|a| !a.honoured);
-            if leaves && self.honours(&c, j) {
-                return Some(beginning(&c, j + 1));
+            let order = self.order(k);
+            if leaves && best.as_ref().is_none_or(|(b, _)| order < *b) && self.honours(&c, j) {
+                best = Some((order, beginning(&c, j + 1)));
             }
         }
-        None
+        best.map(|(_, to)| to)
     }
 
-    /// Take `to` in place of the chain held, from the parting on, and keep the one held beside.
+    /// Take `to` in place of the chain held, from the parting on, and keep the one held beside,
+    /// in its place among those kept by when it was first kept, as the chain the side last left.
     fn act(&mut self, to: Chain) {
         let p = parting(&self.held, &to);
         let taken: Vec<_> = rotations(&to, p).collect();
@@ -997,12 +1039,16 @@ impl Holder {
             self.roots.insert(was, Some(self.now));
             self.roots.insert(is, None);
         }
+        // `to` is a beginning of a kept chain, or of the one held.
+        let shown = self.beside.iter().find(|k| is_prefix(&to, &k.chain)).map_or(self.held_shown, |k| k.shown);
         let left = std::mem::replace(&mut self.held, to);
-        if !is_prefix(&left, &self.held) {
-            self.keep(left);
-        }
+        let left_shown = std::mem::replace(&mut self.held_shown, shown);
         let held = &self.held;
-        self.beside.retain(|k| !is_prefix(k, held));
+        self.beside.retain(|k| !is_prefix(&k.chain, held));
+        if !is_prefix(&left, &self.held) {
+            self.beside.iter_mut().for_each(|k| k.left = None);
+            self.keep(KeptChain { chain: left, shown: left_shown, left: Some(self.now) });
+        }
     }
 
     /// Whether the root the event `root` set is in force at the side, or was replaced there less
@@ -1056,33 +1102,94 @@ impl Holder {
         let roots = std::mem::take(&mut self.roots);
         self.roots = roots.into_iter().filter(|(_, r)| r.is_none_or(|t| self.within_answer(t))).collect();
         let kept: BTreeSet<[u8; 32]> =
-            std::iter::once(&self.held).chain(&self.beside).flat_map(|c| rotations(c, 0).map(|(_, d)| d)).collect();
+            std::iter::once(&self.held).chain(self.beside.iter().map(|k| &k.chain)).flat_map(|c| rotations(c, 0).map(|(_, d)| d)).collect();
         self.first_shown.retain(|d, _| kept.contains(d));
         let held: BTreeSet<[u8; 32]> = rotations(&self.held, 0).map(|(_, d)| d).collect();
         self.acted.retain(|d, _| held.contains(d));
     }
 
-    /// Keep `chain` beside the one held.
-    fn keep(&mut self, chain: Chain) {
-        if !self.beside.contains(&chain) && chain != self.held {
-            self.beside.push(chain);
+    /// Keep `k` beside the one held: in the place of a kept chain it extends, and not at all where
+    /// it is a beginning of one kept or of the one held. A chain and its extension are one chain
+    /// kept, first kept when the first of them was.
+    fn keep(&mut self, k: KeptChain) {
+        if is_prefix(&k.chain, &self.held) {
+            return;
+        }
+        if let Some(e) = self.beside.iter_mut().find(|e| is_prefix(&k.chain, &e.chain) || is_prefix(&e.chain, &k.chain)) {
+            if e.chain.len() < k.chain.len() {
+                e.chain = k.chain;
+            }
+            e.left = e.left.or(k.left);
+            return;
+        }
+        let at = self.beside.partition_point(|e| e.shown <= k.shown);
+        self.beside.insert(at, k);
+    }
+
+    /// When the side was first shown `k`, as the bound orders it: when it was first shown the
+    /// first recovery rotation `k` holds from the parting on, where it keeps that, and then when
+    /// it first kept `k`.
+    fn order(&self, k: &KeptChain) -> Order {
+        let rotation = rotations(&k.chain, parting(&k.chain, &self.held)).next().and_then(|(_, d)| self.first_shown.get(&d).copied());
+        (rotation.unwrap_or(k.shown), k.shown)
+    }
+
+    /// Keep at most [`MAX_KEPT_CHAINS`] beside the chain held, dropping one at a time in the
+    /// order [`Holder`] gives, and count each dropped among those shown and not kept.
+    fn bound(&mut self) {
+        while self.beside.len() > MAX_KEPT_CHAINS {
+            let i = self.to_drop();
+            self.beside.remove(i);
+            self.not_kept = self.not_kept.saturating_add(1);
         }
     }
 
-    /// Keep at most [`MAX_KEPT_CHAINS`] beside the chain held where it can, dropping the last shown
-    /// that the held chain stands over, and never another.
-    fn bound(&mut self) {
-        while self.beside.len() > MAX_KEPT_CHAINS {
-            let held = &self.held;
-            let Some(i) = self.beside.iter().rposition(|k| settle(k, held) == Ok(Settled::Second)) else { return };
-            self.beside.remove(i);
+    /// The kept chain the bound drops next. Its work is in the chains kept, which the bound holds
+    /// to one more than it keeps, and never in how many chains the side has been shown.
+    fn to_drop(&self) -> usize {
+        let kept = &self.beside;
+        let n = kept.len();
+        let orders: Vec<Order> = kept.iter().map(|k| self.order(k)).collect();
+        let checked: Vec<Chain> = kept.iter().map(|k| checked_part(&k.chain)).collect();
+        // What it never drops: the chain it last left, for 30 days after it left it.
+        let mut never: Vec<bool> = kept.iter().map(|k| k.left.is_some_and(|t| self.within_answer(t))).collect();
+        // The first chain it was shown whose backing it honours.
+        let honoured = (0..n)
+            .filter(|&i| rotations(&checked[i], parting(&checked[i], &self.held)).next().is_some_and(|(j, _)| self.honours(&checked[i], j)))
+            .min_by_key(|&i| orders[i]);
+        if let Some(i) = honoured {
+            never[i] = true;
         }
+        // Each rotation it is holding through its days that it was shown first of those it is
+        // holding of that standing.
+        let holding: Vec<usize> = (0..n).filter(|&i| self.holding(&kept[i].chain).is_some()).collect();
+        for &i in &holding {
+            let earlier = holding.iter().any(|&o| orders[o] < orders[i] && settle(&checked[o], &checked[i]) == Ok(Settled::Neither));
+            never[i] |= !earlier;
+        }
+        let held = &self.held;
+        let class = |k: &Chain| {
+            let under = settle(k, held) == Ok(Settled::Second);
+            let rotation = (parting(k, held)..k.len()).any(|j| k.at(j).0.kind == Kind::RecoveryRotation);
+            match (under, rotation) {
+                (true, false) => 2,
+                (true, true) => 1,
+                (false, _) => 0,
+            }
+        };
+        // The highest class first, and in it the last shown. Were every chain kept one it never
+        // drops, it drops the last shown of them all, and keeps no more than the bound.
+        (0..n)
+            .filter(|&i| !never[i])
+            .max_by_key(|&i| (class(&kept[i].chain), orders[i]))
+            .or_else(|| (0..n).max_by_key(|&i| orders[i]))
+            .expect("the bound drops only from more than it keeps")
     }
 
     /// The digests of the events kept of the `i`-th chain beside the one held: from the parting
     /// on, at most [`MAX_KEPT_EVENTS`], the first and every recovery rotation always.
     pub fn kept_events(&self, i: usize) -> Vec<[u8; 32]> {
-        let k = &self.beside[i];
+        let k = &self.beside[i].chain;
         let parting = parting(k, &self.held);
         let from: Vec<usize> = (parting..k.len()).collect();
         let always: Vec<usize> = from
