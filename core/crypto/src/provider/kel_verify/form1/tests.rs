@@ -1031,11 +1031,19 @@ const T0: u64 = 1000 * DAY;
 impl Written {
     /// The chain with a device admitted or withdrawn, under a signers' root made with `salt`.
     fn changed(&self, change: Change, seed: u8, salt: [u8; 32]) -> Self {
-        let mut w = self.clone();
+        let mut devices = self.devices.clone();
         match change {
-            Change::Admitted => w.devices.push(seed),
-            Change::Withdrawn => w.devices.retain(|&d| d != seed),
+            Change::Admitted => devices.push(seed),
+            Change::Withdrawn => devices.retain(|&d| d != seed),
         }
+        self.device_event(change, seed, salt, devices)
+    }
+
+    /// The chain with a device event naming `seed`, after which `devices` stand under a signers'
+    /// root made with `salt`, whether or not that is what the change makes.
+    fn device_event(&self, change: Change, seed: u8, salt: [u8; 32], devices: Vec<u8>) -> Self {
+        let mut w = self.clone();
+        w.devices = devices;
         let keys: Vec<Key> = w.devices.iter().map(|&k| device_key(k)).collect();
         let c = Covered {
             signers_root: signers_root(&salt, &keys).unwrap(),
@@ -1060,16 +1068,20 @@ impl Written {
     /// `made`, that names one new device and commits one new authority. One made beside a device
     /// carries the signature of the first device the event before names.
     fn rotated(&self, made: Made, n: &mut u8) -> Self {
-        let mut w = self.clone();
-        let by = self.authorities[0].clone();
         *n += 1;
         let new_device = *n;
+        self.rotated_to(made, n, vec![new_device], [new_device; 32])
+    }
+
+    /// The same, naming `devices` under a signers' root made with `salt`.
+    fn rotated_to(&self, made: Made, n: &mut u8, devices: Vec<u8>, salt: [u8; 32]) -> Self {
+        let mut w = self.clone();
+        let by = self.authorities[0].clone();
         *n += 1;
         let next = authority(*n, false);
         w.authorities = vec![next.clone()];
         w.spent.push(by.leaf());
-        let salt = [new_device; 32];
-        let keys = vec![device_key(new_device)];
+        let keys: Vec<Key> = devices.iter().map(|&k| device_key(k)).collect();
         let c = Covered {
             signers_root: signers_root(&salt, &keys).unwrap(),
             commitment: commitment(&[next.leaf()]).unwrap(),
@@ -1087,9 +1099,22 @@ impl Written {
         if made == Made::BesideDevice {
             sigs.extend(self.device_signatures(&c, &self.salt, 1));
         }
-        w.devices = vec![new_device];
+        w.devices = devices;
         w.salt = salt;
         let event = Event::new(c, sigs, w.authorities.clone(), Devices::Whole(Whole::new(salt, Change::Admitted, keys)));
+        event.well_formed().unwrap();
+        w.events.push(event);
+        w
+    }
+
+    /// The chain with an event that adds one authority, under the root of the event before.
+    fn added(&self, n: &mut u8) -> Self {
+        let mut w = self.clone();
+        *n += 1;
+        w.authorities = sorted_by_leaf([self.authorities.clone(), vec![authority(*n, false)]].concat());
+        let c = Covered { commitment: commitment(&w.authorities.iter().map(Authority::leaf).collect::<Vec<_>>()).unwrap(), ..self.next(Kind::AddsAuthorities) };
+        let sigs = self.device_signatures(&c, &self.salt, usize::from(self.last().counts.count));
+        let event = Event::new(c, sigs, w.authorities.clone(), Devices::RootAlone);
         event.well_formed().unwrap();
         w.events.push(event);
         w
@@ -1275,8 +1300,9 @@ fn a_side_never_leaves_a_recovery_whose_backing_it_honoured() {
 fn a_log_first_taken_whole_is_left_for_no_equal() {
     let (saved, mut n) = saved();
     let t = saved.rotated(Made::Alone, &mut n);
-    // An equal whose backing is current at a side that took `t`'s chain whole: the device `t`
-    // names admitted on its own chain, every other withdrawn, under the root `t` ends under.
+    // An equal beside a device of an event that carries the bytes of the root `t` ends under: the
+    // device `t` names admitted on its own chain, every other withdrawn. That event sets a root of
+    // its own, which this side never had in force.
     let (named, salt) = (t.devices[0], t.salt);
     let first = saved.devices[0];
     let p = saved.changed(Change::Admitted, named, [0x77; 32]).changed(Change::Withdrawn, first, salt).rotated(Made::BesideDevice, &mut n);
@@ -1285,6 +1311,136 @@ fn a_log_first_taken_whole_is_left_for_no_equal() {
     assert_eq!(whole.shown(p.chain(), T0 + DAY), Ok(Shown::LeftEqual));
     assert_eq!(whole.held(), &t.chain());
     assert_eq!(whole.answer(&t.chain()), Answer::Holds { acted: None, answer_until: None });
+}
+
+#[test]
+fn a_backing_under_an_earlier_events_root_is_honoured_only_within_that_events_reach() {
+    let (saved, mut n) = saved();
+    // A device admitted, then withdrawn under the saved rotation's salt: the later event carries
+    // the bytes of the root the saved rotation set, and sets a root of its own.
+    let admitted = saved.admitted(&mut n);
+    let back = admitted.changed(Change::Withdrawn, n, saved.salt);
+    assert_eq!(back.last().signers_root, saved.last().signers_root);
+    // Beside the saved rotation's device, written over it.
+    let p = saved.rotated(Made::BesideDevice, &mut n);
+    for (shown, honoured) in [(T0 + 20 * DAY, true), (T0 + 50 * DAY, false)] {
+        let mut side = side(&saved, T0 - DAY);
+        assert_eq!(side.shown(admitted.chain(), T0), Ok(Shown::Extended), "the saved rotation's root replaced at T0");
+        assert_eq!(side.shown(back.chain(), T0), Ok(Shown::Extended));
+        assert_eq!(side.shown(p.chain(), shown), Ok(Shown::Holding), "not current, though the same bytes are in force");
+        side.at(shown + HOLD);
+        assert_eq!(side.held(), &p.chain());
+        let answer_until = (!honoured).then_some(shown + HOLD + ANSWER);
+        assert_eq!(side.answer(&p.chain()), Answer::Holds { acted: Some(shown + HOLD), answer_until }, "shown {}", shown - T0);
+    }
+}
+
+#[test]
+fn a_rotation_that_restates_the_root_in_force_replaces_the_earlier_root_at_that_instant() {
+    let (saved, mut n) = saved();
+    // The root in force set by a recovery rotation, and by a device event.
+    for base in [saved.clone(), saved.admitted(&mut n)] {
+        let t = base.rotated_to(Made::Alone, &mut n, base.devices.clone(), base.salt);
+        assert_eq!(t.last().signers_root, base.last().signers_root);
+        // An equal beside the device that stood at the side until it acted on `t`.
+        let p = base.rotated(Made::BesideDevice, &mut n);
+        let acted = T0 + HOLD;
+        let after_t = |at: u64| {
+            let mut side = side(&base, T0 - 100 * DAY);
+            assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
+            side.at(at);
+            assert_eq!(side.held(), &t.chain());
+            assert_eq!(side.answer(&t.chain()), Answer::Holds { acted: Some(acted), answer_until: Some(acted + ANSWER) });
+            side
+        };
+        let mut inside = after_t(acted + ANSWER - 1);
+        assert_eq!(inside.shown(p.chain(), acted + ANSWER - 1), Ok(Shown::Replaced));
+        assert_eq!(inside.held(), &p.chain());
+        for at in [acted + ANSWER, acted + 100 * DAY] {
+            let mut after = after_t(at);
+            assert_eq!(after.shown(p.chain(), at), Ok(Shown::LeftEqual), "{}", at - acted);
+            assert_eq!(after.held(), &t.chain());
+        }
+    }
+}
+
+#[test]
+fn a_device_event_that_changes_nothing_sets_a_root() {
+    let (saved, mut n) = saved();
+    // Withdrawing a device that does not stand, under the salt of the root in force: the devices
+    // and the bytes are as they were.
+    let same = saved.device_event(Change::Withdrawn, 99, saved.salt, saved.devices.clone());
+    assert_eq!(same.last().signers_root, saved.last().signers_root);
+    // Beside a device of the event before it: honoured, not current, so held seven days.
+    let p = saved.rotated(Made::BesideDevice, &mut n);
+    let mut side = side(&saved, T0);
+    assert_eq!(side.shown(same.chain(), T0), Ok(Shown::Extended));
+    assert_eq!(side.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    side.at(T0 + DAY + HOLD - 1);
+    assert_eq!(side.held(), &same.chain());
+    side.at(T0 + DAY + HOLD);
+    assert_eq!(side.held(), &p.chain());
+    assert_eq!(side.answer(&p.chain()), Answer::Holds { acted: Some(T0 + DAY + HOLD), answer_until: None });
+}
+
+#[test]
+fn two_chains_that_end_under_one_events_root_replace_nothing() {
+    let (saved, mut n) = saved();
+    // An event that adds an authority sets no root: it is under the saved rotation's.
+    let more = saved.added(&mut n);
+    let p = more.rotated(Made::BesideDevice, &mut n);
+    let mut side = side(&saved, T0);
+    assert_eq!(side.shown(more.chain(), T0), Ok(Shown::Extended));
+    // That root is still in force a hundred days on: a backing under it is current.
+    assert_eq!(side.shown(p.chain(), T0 + 100 * DAY), Ok(Shown::Extended));
+    assert_eq!(side.answer(&p.chain()), Answer::Holds { acted: Some(T0 + 100 * DAY), answer_until: None });
+}
+
+#[test]
+fn a_root_set_by_a_rotation_the_side_has_not_acted_on_is_not_reached_from_the_root_in_force() {
+    let (saved, mut n) = saved();
+    let side = side(&saved, T0);
+    // A rotation over the chain the side holds, with fresh bytes and with those of the root in
+    // force, and one beside its device written over it.
+    let fresh = saved.rotated(Made::Alone, &mut n);
+    let restated = saved.rotated_to(Made::Alone, &mut n, saved.devices.clone(), saved.salt);
+    for r in [fresh, restated] {
+        let c = r.rotated(Made::BesideDevice, &mut n).chain();
+        let j = c.len() - 1;
+        assert!(!side.honours(&c, j), "the walk stops at the rotation the side has not acted on");
+        assert!(!side.current(&c, j));
+    }
+    // Beside a device of the root in force itself: honoured and current.
+    let c = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert!(side.honours(&c, c.len() - 1) && side.current(&c, c.len() - 1));
+}
+
+#[test]
+fn a_side_moves_between_equals_toward_the_answer_beside_the_device_it_last_had_in_force() {
+    let (saved, mut n) = saved();
+    // A device admitted, then withdrawn.
+    let d1 = saved.admitted(&mut n);
+    let d2 = d1.changed(Change::Withdrawn, n, [0x55; 32]);
+    // A recovery made alone under the admitting event's salt and devices, written over the
+    // withdrawing event and over the saved rotation.
+    for over in [&d2, &saved] {
+        let r1 = over.rotated_to(Made::Alone, &mut n, d1.devices.clone(), d1.salt);
+        assert_eq!(r1.last().signers_root, d1.last().signers_root);
+        // An equal beside a device of the admitting event, and one beside a device of the
+        // withdrawing event, which the side had in force until it acted on `r1`.
+        let r2 = d1.rotated(Made::BesideDevice, &mut n);
+        let p = d2.rotated(Made::BesideDevice, &mut n);
+        let mut side = side(&d1, T0 - 60 * DAY);
+        assert_eq!(side.shown(d2.chain(), T0 - 50 * DAY), Ok(Shown::Extended));
+        assert_eq!(side.shown(r1.chain(), T0), Ok(Shown::Holding));
+        side.at(T0 + HOLD);
+        assert_eq!(side.held(), &r1.chain());
+        side.shown(r2.chain(), T0 + 8 * DAY).unwrap();
+        assert_eq!(side.held(), &r1.chain(), "the admitting event's root was replaced fifty days before");
+        side.shown(p.chain(), T0 + 10 * DAY).unwrap();
+        side.at(T0 + 100 * DAY);
+        assert_eq!(side.held(), &p.chain(), "toward the backing it honours");
+    }
 }
 
 #[test]

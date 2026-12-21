@@ -772,7 +772,8 @@ struct Acted {
 /// instant earlier than one it was handed counts as that one, so a clock set back opens no period
 /// again. It keeps when it was first shown each recovery rotation, and each signers' root it has
 /// had in force with when that root was replaced there; a root is in force while the chain it
-/// holds ends under it.
+/// holds ends under it. It names a root by the event that set it, never by its bytes: two events
+/// that carry the same bytes set two roots, each in force, replaced and in reach by its own event.
 ///
 /// It acts at once on an event that is no recovery rotation, as the order has it, and on a
 /// rotation whose backing is current. Any other rotation that extends the chain it holds, or that
@@ -796,7 +797,8 @@ pub struct Holder {
     shows: u64,
     /// When it was first shown each recovery rotation it keeps, by digest, and in what order.
     first_shown: BTreeMap<[u8; 32], (u64, u64)>,
-    /// Each signers' root it has had in force: none while in force, or when it was replaced.
+    /// Each signers' root it has had in force, by the digest of the event that set it: none while
+    /// in force, or when it was replaced.
     roots: BTreeMap<[u8; 32], Option<u64>>,
     /// The recovery rotations of the chain it holds, by digest.
     acted: BTreeMap<[u8; 32], Acted>,
@@ -821,7 +823,7 @@ impl Holder {
     pub fn new(chain: Chain, now: u64) -> Self {
         let held = checked_part(&chain);
         let beside = if held == chain { Vec::new() } else { vec![chain] };
-        let roots = BTreeMap::from([(end_root(&held), None)]);
+        let roots = BTreeMap::from([(set_by(&held, held.taken.len() - 1), None)]);
         let acted = rotations(&held, 0).map(|(_, d)| (d, Acted { on: None, honoured: true })).collect();
         Self { held, beside, now, shows: 0, first_shown: BTreeMap::new(), roots, acted }
     }
@@ -990,7 +992,7 @@ impl Holder {
             let honoured = self.honours(&to, j);
             self.acted.insert(d, Acted { on: Some(self.now), honoured });
         }
-        let (was, is) = (end_root(&self.held), end_root(&to));
+        let (was, is) = (set_by(&self.held, self.held.taken.len() - 1), set_by(&to, to.taken.len() - 1));
         if was != is {
             self.roots.insert(was, Some(self.now));
             self.roots.insert(is, None);
@@ -1003,7 +1005,8 @@ impl Holder {
         self.beside.retain(|k| !is_prefix(k, held));
     }
 
-    /// Whether `root` is in force at the side, or was replaced there less than 30 days ago.
+    /// Whether the root the event `root` set is in force at the side, or was replaced there less
+    /// than 30 days ago.
     fn in_reach(&self, root: &[u8; 32]) -> bool {
         match self.roots.get(root) {
             Some(None) => true,
@@ -1019,17 +1022,22 @@ impl Holder {
 
     /// Whether the side honours the backing of the rotation at `j` of `c`: the root its device is
     /// shown under, the event before's, is in reach, or is reached from a root in reach by
-    /// events of `c` that are no recovery rotation, each checked as any event is.
+    /// events of `c` that are no recovery rotation, each checked as any event is. A root a
+    /// recovery rotation set is reached only through that rotation: the walk stops at it.
     fn honours(&self, c: &Chain, j: usize) -> bool {
         if c.at(j).0.made != Made::BesideDevice {
             return false;
         }
-        for i in (0..j).rev() {
-            let (e, _) = c.at(i);
-            if self.in_reach(&e.signers_root) {
+        // Each event of `c` is visited once: an event that sets no root is under the root of the
+        // nearest one before it that does, which the walk reaches next.
+        for s in c.taken.iter().take(j).rev() {
+            if !sets_a_root(s.covered.kind) {
+                continue;
+            }
+            if self.in_reach(&s.digest) {
                 return true;
             }
-            if e.kind == Kind::RecoveryRotation {
+            if s.covered.kind == Kind::RecoveryRotation {
                 return false;
             }
         }
@@ -1039,7 +1047,7 @@ impl Holder {
     /// Whether the backing of the rotation at `j` of `c` is current: the root its device is shown
     /// under is in force at the side.
     fn current(&self, c: &Chain, j: usize) -> bool {
-        c.at(j).0.made == Made::BesideDevice && j > 0 && self.roots.get(&c.at(j - 1).0.signers_root) == Some(&None)
+        c.at(j).0.made == Made::BesideDevice && j > 0 && self.roots.get(&set_by(c, j - 1)) == Some(&None)
     }
 
     /// Forget a root replaced 30 days ago or more, which no backing is honoured under again, and
@@ -1112,9 +1120,17 @@ fn checked_part(c: &Chain) -> Chain {
     }
 }
 
-/// The signers' root the chain ends under: its last event taken's.
-fn end_root(c: &Chain) -> [u8; 32] {
-    c.taken.last().expect("a chain holds its inception").covered.signers_root
+/// Whether an event of `kind` sets a signers' root: an inception, a recovery rotation and a
+/// device event do, a device event whether or not its change is applied. Every other event is
+/// under the root the event before it is under. By kind, never by the bytes it carries.
+fn sets_a_root(kind: Kind) -> bool {
+    matches!(kind, Kind::Inception | Kind::RecoveryRotation | Kind::Device)
+}
+
+/// The digest of the event that set the root the `i`-th event of `c` is under: the last event
+/// taken at or before `i` that sets one.
+fn set_by(c: &Chain, i: usize) -> [u8; 32] {
+    c.taken.iter().take(i.saturating_add(1)).rev().find(|s| sets_a_root(s.covered.kind)).expect("a chain holds its inception").digest
 }
 
 /// The recovery rotations `c` took at or after `from`: each index and digest.
