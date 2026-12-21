@@ -44,8 +44,12 @@ pub async fn pack_mount(store: &dyn SyncableStore, name: &str) -> Result<Option<
 /// A pack that no committed manifest references is treated as reclaimable, so
 /// a packing pass, a streamed write or a commit running beside it, whose packs
 /// are written but not yet committed, is indistinguishable from crash debris.
-/// The store runs compaction alone on its backing: it refuses while any such
-/// write is in flight there, and every such write waits for it to finish.
+/// The store runs compaction alone beside its own passes, streams and
+/// commits: it refuses while any of them is in flight on the backing, and
+/// each of them waits for it to finish. A pack written through the sealed
+/// door (`put_sealed`), as replication writes one, is the caller's to keep
+/// apart from compaction: the sync this device drives holds the mount's lock
+/// across its writes and the superblock that names them.
 pub async fn compact_mount(
     store: &dyn SyncableStore,
     name: &str,

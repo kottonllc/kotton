@@ -210,11 +210,15 @@
 //! the commit lock, and its replacement of the tombstone set the tombstone
 //! lock, as this store's own commits and deletes do (`put_sealed`).
 //!
-//! Compaction runs alone on its backing. Every write that may put a pack on
-//! the shelf before the commit naming it holds the sweep lock shared, a
-//! streamed write from its beginning until its sink is dropped; compaction
-//! takes it alone or refuses, so it never sweeps a pack a write in flight has
-//! yet to name (`run_compaction_pass`).
+//! Compaction runs alone beside this store's own writes. Every pass, streamed
+//! write and commit of the store that may put a pack on the shelf before the
+//! commit naming it holds the sweep lock shared, a streamed write from its
+//! beginning until its sink is dropped; compaction takes it alone or refuses,
+//! so it never sweeps a pack one of those has yet to name
+//! (`run_compaction_pass`). A pack written through the sealed door
+//! (`put_sealed`), as replication writes one, takes no sweep lock: keeping
+//! it apart from compaction until the superblock naming it lands is the
+//! caller's.
 //!
 //! # What this does *not* do
 //!
@@ -745,14 +749,17 @@ struct PackState {
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     sweep_lock: Arc<tokio::sync::RwLock<()>>,
-    /// The pack key the state was made for, so a store over the same backing
-    /// under another key is not handed it.
-    k_pack: [u8; 32],
+    /// A digest of the pack key the state was made for, so a store over the
+    /// same backing under another key is not handed it. A digest, so the map
+    /// of every backing's state holds no key.
+    key_digest: [u8; 32],
 }
 
 /// The [`PackState`] of every backing a store of this process is built over
-/// ([`PackedObjectStorage::over`]). Weak, so a backing no store holds any
-/// longer keeps no cache: a person who logs out leaves no manifest behind.
+/// ([`PackedObjectStorage::over`]). Weak, so a state no store or sink holds
+/// any longer is dropped, its caches with it, at once: a person who logs out
+/// leaves no manifest behind. The entry naming its backing is swept when the
+/// next store is built over any backing.
 static STATES: std::sync::LazyLock<Mutex<HashMap<Backing, Vec<std::sync::Weak<PackState>>>>> =
     std::sync::LazyLock::new(Mutex::default);
 
@@ -760,15 +767,35 @@ impl PackState {
     /// The state of `backing` under `k_pack`: the one a live store over it
     /// keeps, or a new one, which the next store over it is handed.
     fn of(backing: &Backing, k_pack: [u8; 32]) -> Arc<Self> {
+        let key_digest = Self::key_digest(&k_pack);
         let mut states = STATES.lock().unwrap();
+        states.retain(|_, held| {
+            held.retain(|state| state.strong_count() > 0);
+            !held.is_empty()
+        });
         let held = states.entry(backing.clone()).or_default();
-        held.retain(|state| state.strong_count() > 0);
-        if let Some(state) = held.iter().filter_map(std::sync::Weak::upgrade).find(|state| state.k_pack == k_pack) {
+        if let Some(state) = held.iter().filter_map(std::sync::Weak::upgrade).find(|state| state.key_digest == key_digest) {
             return state;
         }
-        let state = Arc::new(PackState { k_pack, ..PackState::default() });
+        let state = Arc::new(PackState { key_digest, ..PackState::default() });
         held.push(Arc::downgrade(&state));
         state
+    }
+
+    /// State no other store is handed, for a store that is its backing's
+    /// only writer ([`PackedObjectStorage::new`]).
+    fn own(k_pack: &[u8; 32]) -> Arc<Self> {
+        Arc::new(PackState { key_digest: Self::key_digest(k_pack), ..PackState::default() })
+    }
+
+    /// What tells one pack key's state from another's: SHA-256 over a label
+    /// and the key.
+    fn key_digest(k_pack: &[u8; 32]) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut digest = sha2::Sha256::new();
+        digest.update(b"kotton pack state key digest v1");
+        digest.update(k_pack);
+        digest.finalize().into()
     }
 }
 
@@ -786,7 +813,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     ///
     /// [`over`]: Self::over
     pub fn new(inner: S, k_pack: [u8; 32]) -> Self {
-        Self::with_state(inner, k_pack, Arc::new(PackState { k_pack, ..PackState::default() }))
+        Self::with_state(inner, k_pack, PackState::own(&k_pack))
     }
 
     /// Wrap `inner`, which rests on `backing`, sealing packs under `k_pack`,
@@ -1351,13 +1378,15 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// read-back is unconditional and why the manifest is re-checked against the
     /// retirement set before anything is unlinked.
     ///
-    /// **Runs alone on its backing.** A pack that no committed manifest
-    /// references is treated as reclaimable, so a packing pass, a streamed
-    /// write or a commit running beside it, whose packs are written but not
-    /// yet committed, would look exactly like crash debris. So the pass holds
-    /// the sweep lock alone for its whole length, which every such write holds
-    /// shared, in every store of this process over the backing
-    /// ([`PackState`]). It takes the lock only if no write holds it, and
+    /// **Runs alone beside this store's own writes.** A pack that no committed
+    /// manifest references is treated as reclaimable, so a packing pass, a
+    /// streamed write or a commit running beside it, whose packs are written
+    /// but not yet committed, would look exactly like crash debris. So the
+    /// pass holds the sweep lock alone for its whole length, which every pass,
+    /// stream and commit of the store holds shared, in every store of this
+    /// process over the backing ([`PackState`]). A pack written through the
+    /// sealed door (`put_sealed`) takes no sweep lock: keeping it apart from
+    /// compaction is the caller's. It takes the lock only if no write holds it, and
     /// otherwise refuses, having read and swept nothing: compaction is never
     /// urgent, and a pass that waited would hold back every write that came
     /// after it, a stream's among them, until the writes before it finished.
@@ -9623,7 +9652,8 @@ mod tests {
     /// **A store over the backing under another pack key keeps its own
     /// state**: its manifests do not open under the first's key, so it is
     /// handed nothing the first holds, and a stream through the first holds
-    /// none of its passes.
+    /// none of its passes. State no store holds is not handed on, and its
+    /// backing leaves the map once the next store is built.
     #[tokio::test]
     async fn a_store_over_the_backing_under_another_key_is_handed_none_of_its_state() {
         let named = backing_named("a store under another key");
@@ -9635,6 +9665,12 @@ mod tests {
         drop((first, again));
         let after = PackState::of(&named, derive_pack_key(&CEK));
         assert_eq!(after.known.0.lock().unwrap().len(), 0, "state no store held was kept");
+        drop((after, other));
+        PackState::of(&backing_named("a store under another key, the next built"), derive_pack_key(&CEK));
+        assert!(
+            !STATES.lock().unwrap().contains_key(&named),
+            "a backing no store holds was kept in the map after the next store was built"
+        );
     }
 
     /// **Compaction does not run beside a streamed write, through this store
