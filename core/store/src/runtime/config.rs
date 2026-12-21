@@ -112,6 +112,7 @@ pub async fn instantiate_remotes(
                 // the stack over it is the same either way.
                 let backend = build_sealed_store(
                     ArcStore(shelves.open(user_id, remote_name, path)),
+                    &shelves.backing(user_id, remote_name, path),
                     cek,
                     path_key,
                     log,

@@ -20,7 +20,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use kotton_sys::store::{
-    ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
+    Backing, ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
     Shelves, SyncableStore,
 };
 use rusty_s3::actions::{
@@ -89,6 +89,12 @@ impl S3Shelves {
 impl Shelves for S3Shelves {
     fn open(&self, user_id: &str, mount: &str, _path: &Path) -> Arc<dyn SyncableStore> {
         Arc::new(self.shelf(&format!("{user_id}/{mount}")))
+    }
+
+    /// The prefix `open` roots the shelf at, in this bucket at this endpoint.
+    fn backing(&self, user_id: &str, mount: &str, _path: &Path) -> Backing {
+        let shelf = self.shelf(&format!("{user_id}/{mount}"));
+        Backing::new(format!("s3:{} {} {}", self.bucket.base_url(), self.bucket.name(), shelf.prefix))
     }
 }
 

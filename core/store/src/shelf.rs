@@ -14,8 +14,8 @@
 //! reason `stack` gives: this crate must not know a host OS exists.
 
 use kotton_sys::fs::Filesystem;
-use kotton_sys::store::{Shelves, SyncableStore};
-use std::path::Path;
+use kotton_sys::store::{Backing, Shelves, SyncableStore};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 /// One shelf per mount, each a directory at the path the mount's configuration
@@ -33,5 +33,50 @@ impl<F: Filesystem + Clone + 'static> Shelves for LocalShelves<F> {
             path.to_path_buf(),
             self.0.clone(),
         ))
+    }
+
+    /// The directory at `path`, whoever's mount it is ([`dir_backing`]).
+    fn backing(&self, _user_id: &str, _mount: &str, path: &Path) -> Backing {
+        dir_backing(path)
+    }
+}
+
+/// The backing of a directory shelf at `path`: the path with `.` dropped and
+/// each `..` taken against the component before it, so two spellings of one
+/// path name one backing.
+///
+/// Read from the path as written, never from the filesystem: this crate does
+/// not know a host OS exists. A directory reached by two paths that differ by
+/// a link is two backings here.
+pub fn dir_backing(path: &Path) -> Backing {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(normal.components().next_back(), Some(Component::Normal(_))) => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    // The `Debug` form, not `display`: it escapes what is not UTF-8 rather
+    // than replacing it, so two paths never print as one.
+    Backing::new(format!("dir:{normal:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **Two spellings of one directory are one backing, and two directories
+    /// are two.**
+    #[test]
+    fn a_directory_is_one_backing_however_its_path_is_spelled() {
+        let one = dir_backing(Path::new("/srv/kotton/users/alice/data"));
+        assert!(dir_backing(Path::new("/srv/kotton/users/alice/data/")) == one, "a trailing separator");
+        assert!(dir_backing(Path::new("/srv/kotton/./users/alice/data")) == one, "a `.`");
+        assert!(dir_backing(Path::new("/srv/kotton/users/bob/../alice/data")) == one, "a `..`");
+        assert!(dir_backing(Path::new("/srv/kotton/users/alice/data/x")) != one, "a directory inside it");
+        assert!(dir_backing(Path::new("/srv/kotton/users/bob/data")) != one, "another directory");
     }
 }
