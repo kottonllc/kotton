@@ -11,7 +11,6 @@
 //! decision worth making deliberately rather than by omission.
 
 use std::path::Path;
-use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
@@ -51,11 +50,13 @@ pub struct KeyHealthResult {
 ///
 /// Reads `identity_v2.json` if present (ML-DSA migration), falls back to
 /// `ed25519-v1`.  Reads `onboarding.json` and probes the PIN vault
-/// to determine recovery layer status.  No keychain access.
+/// to determine recovery layer status.  No keychain access. `now` is the
+/// caller's clock in Unix seconds: nothing in this crate reads the time.
 pub fn get_key_health(
     base_dir: &Path,
     user_id: &str,
     pin_set: bool,
+    now: u64,
 ) -> Result<KeyHealthResult> {
     let user_dir = base_dir.join("users").join(user_id);
 
@@ -97,13 +98,7 @@ pub fn get_key_health(
         };
 
     let rotation_due = match (last_rotated_at, rotation_policy_days) {
-        (Some(rotated), Some(policy_days)) => {
-            let now = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            now > rotated + (policy_days as u64) * 86_400
-        }
+        (Some(rotated), Some(policy_days)) => now > rotated + (policy_days as u64) * 86_400,
         _ => false,
     };
 
