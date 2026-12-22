@@ -122,9 +122,11 @@ pub async fn refuse_unless_operated(state_dir: &Path) -> io::Result<()> {
     let db = kotton_device::db::open_machine_db(&db_path)
         .await
         .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
-    let operated = !kotton_peer::daemon::db::operator_keys(&db).await?.is_empty();
-    db.close().await;
-    if operated {
+    let operators = kotton_peer::daemon::db::operator_keys(&db).await;
+    // Closed before the answer, whatever it is: a refused start leaves nothing
+    // open on the state.
+    kotton_record::close_sqlite(&db).await;
+    if !operators?.is_empty() {
         Ok(())
     } else {
         Err(no_operator(state_dir))
@@ -493,7 +495,7 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
             .await
             .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
         let operators = kotton_peer::daemon::db::operator_keys(&db).await;
-        db.close().await;
+        kotton_record::close_sqlite(&db).await;
         // 3. A vault with an operator is not created again.
         if !operators?.is_empty() {
             return Err(io::Error::new(
@@ -540,7 +542,7 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
         .await
         .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
     let enrolled = kotton_peer::daemon::db::enrol_operator_key(&db, operator.as_bytes()).await;
-    db.close().await;
+    kotton_record::close_sqlite(&db).await;
     enrolled?;
     tracing::info!(
         adopted = existing,
@@ -612,7 +614,7 @@ pub(crate) mod tests {
     async fn operators(base: &Path) -> Vec<[u8; 32]> {
         let db = kotton_device::db::open_machine_db(machine_db(base)).await.unwrap();
         let keys = kotton_peer::daemon::db::operator_keys(&db).await.unwrap();
-        db.close().await;
+        kotton_record::close_sqlite(&db).await;
         keys
     }
 
@@ -620,7 +622,7 @@ pub(crate) mod tests {
     async fn with_no_operator(base: &Path) {
         let db = kotton_device::db::open_machine_db(machine_db(base)).await.unwrap();
         sqlx::query("DELETE FROM operator_key").execute(&db).await.unwrap();
-        db.close().await;
+        kotton_record::close_sqlite(&db).await;
     }
 
     fn unhex(hex_text: &str) -> [u8; 32] {
@@ -682,7 +684,7 @@ pub(crate) mod tests {
         kotton_peer::daemon::db::insert_paired_node(&db, "sams-laptop", "sam", &kotton_crypto::ed25519::VerifyingKey::from_bytes(&sams).unwrap(), "[]", 0, Some("full"))
             .await
             .unwrap();
-        db.close().await;
+        kotton_record::close_sqlite(&db).await;
         with_no_operator(base.path()).await;
 
         let (_, adopter) = a_key();
@@ -694,7 +696,7 @@ pub(crate) mod tests {
             kotton_peer::daemon::db::is_pubkey_paired_to_user(&db, &sams, "sam").await.unwrap(),
             "its tenant is kept"
         );
-        db.close().await;
+        kotton_record::close_sqlite(&db).await;
     }
 
     /// **`create` never mints a key over existing state**: over a vault whose
