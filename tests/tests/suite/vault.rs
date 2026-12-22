@@ -570,8 +570,9 @@ fn the_claims_node() -> [u8; 32] {
 /// thing a claim's session is answered: a paired node at a key that is not the line's, a lock
 /// policy with no passphrase, and a remote. A passphrase is refused a claim, which holds no
 /// device key to seal under it, and a file written through the store is refused it, which
-/// holds no content key; a file under the name's directory is put there by hand, for what
-/// else may land there.
+/// holds no content key; two files under the name's directory are put there by hand, for what
+/// else may land there, one of them where the person's record store goes: left there, it is no
+/// store her keys open ([`the_tree_with_her_records_open`]).
 async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonClient) {
     let node = the_claims_node();
     let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&node).unwrap().to_string();
@@ -592,8 +593,10 @@ async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonCli
         .await
         .expect_err("a claim's session set a passphrase");
     claimant.write_file("alice", "/claimed.txt", b"the claim's").await.expect_err("a claim's session wrote through the store");
-    std::fs::write(cold._base.path().join("users").join("alice").join("claimed.txt"), b"the claim's")
-        .expect("a file under the claimed name's directory");
+    for left in ["claimed.txt", "records.db"] {
+        std::fs::write(cold._base.path().join("users").join("alice").join(left), b"the claim's")
+            .expect("a file under the claimed name's directory");
+    }
 }
 
 /// Every path of the name's on `device`: under `users/alice`, where the person's store and
@@ -615,6 +618,20 @@ fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> 
         }
     }
     tree
+}
+
+/// [`the_names_tree`], read once alice's record store is open on `device`.
+///
+/// A device makes a person's record store the first time something of theirs is read from it,
+/// and a recovered person's vault is recorded as their drive, so the daemon's own pickup from
+/// that vault (`kuserd`'s `vault_doors`, at once when it starts and on a timer after) makes it
+/// whenever its next turn comes. Two devices are listed here, recovered at different times, so
+/// each is asked for alice's records first: the store is hers and there on both, whichever
+/// turns the pickup has had. It opens under her keys alone, and a recovery brings no record.
+async fn the_tree_with_her_records_open(device: &RunningDevice, owner: &mut kotton::KottonClient) -> std::collections::BTreeSet<String> {
+    let records = owner.record_search("alice", None, None, None).await.expect("alice's record store opens under her keys");
+    assert!(records.is_empty(), "a recovery that pulled nothing holds records: {records:?}");
+    the_names_tree(device)
 }
 
 /// A person with things and a vault, and every device of theirs lost.
@@ -639,7 +656,7 @@ async fn what_a_recovery_onto_nothing_leaves() -> (std::collections::BTreeSet<St
     let mut owner = connect_when_ready(&cold.ipc, "owner").await;
     owner.recover("alice", &phrase, NEW_PASSPHRASE, &identity.line()).await.expect("recover onto nothing");
     assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
-    (the_names_tree(&cold), format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")))
+    (the_tree_with_her_records_open(&cold, &mut owner).await, format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")))
 }
 
 /// After alice's recovery onto `cold`, where a claim wrote: the directory lists what a
@@ -649,7 +666,7 @@ async fn what_a_recovery_onto_nothing_leaves() -> (std::collections::BTreeSet<St
 async fn nothing_of_the_claim_is_left(cold: &RunningDevice, owner: &mut kotton::KottonClient, identity: &VaultIdentity) {
     use kotton_device::users::recover::dial_holds::Dial;
     let (tree, policy) = what_a_recovery_onto_nothing_leaves().await;
-    assert_eq!(the_names_tree(cold), tree, "the name's directory kept what the claim wrote");
+    assert_eq!(the_tree_with_her_records_open(cold, owner).await, tree, "the name's directory kept what the claim wrote");
     assert_eq!(format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")), policy, "the lock policy kept the claim's");
     let rows = kotton_peer::daemon::db::list_paired_nodes(&cold.daemon.machine_db(), "alice").await.expect("the rows");
     let keys: Vec<String> = rows.iter().map(|n| hex::encode(n.public_key)).collect();
