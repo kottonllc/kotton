@@ -9,9 +9,12 @@
 //!
 //! `held` is a cached count: measured by walking the pool's shelves — one per
 //! drive the tenant keeps here (`crate::drives`) — when the pool is loaded,
-//! raised by each completed sealed write, and re-measured before any refusal — so a write is never refused on a stale number, and the
-//! walk is paid only at the boundary rather than on every write. It is not
-//! stored anywhere: the shelf *is* the record of what is held.
+//! moved by each object that lands, by what the shelf then holds of it over
+//! what it held before ([`Meter::landing`]), and re-measured before any
+//! refusal — so a write is never refused on a stale number, and the walk is
+//! paid only at the boundary rather than on every write. An object written
+//! again is counted once, and a transfer that does not land is not counted.
+//! The count is not stored anywhere: the shelf *is* the record of what is held.
 //!
 //! The quota is the landlord's number for one tenant — the space set aside for
 //! them at `kvaultd invite <user> --quota <bytes>` and changed since with
@@ -39,7 +42,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// Why a write was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +51,32 @@ pub struct Full {
     pub quota: u64,
 }
 
+/// A pool's cached count.
+#[derive(Default)]
+struct Count {
+    bytes: u64,
+    /// How many times a measure has set `bytes`, so a landing can tell whether
+    /// one did since it began.
+    measures: u64,
+}
+
+/// One object about to land on a shelf: what the shelf held under its key
+/// before ([`Meter::landing`]). Dropped without [`Meter::landed`], it counts
+/// nothing.
+pub struct Landing {
+    user_id: String,
+    was: u64,
+    measures: u64,
+    _one_at_a_time: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// The lock of each drive an object is landing in, by person and drive. Weak,
+/// so a drive nothing is landing in leaves nothing here past the next landing.
+type LandingLocks = Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>;
+
 pub struct Meter {
-    held: RwLock<HashMap<String, u64>>,
+    held: RwLock<HashMap<String, Count>>,
+    landings: LandingLocks,
     /// The number a pool with none of its own is held to — the keeper's
     /// `KVAULTD_QUOTA_BYTES`; `0` is no default, so such a pool has no quota.
     default: AtomicU64,
@@ -83,6 +110,7 @@ impl Meter {
     pub fn new(default: Option<u64>) -> Self {
         Self {
             held: RwLock::new(HashMap::new()),
+            landings: LandingLocks::default(),
             default: AtomicU64::new(default.unwrap_or(0)),
             quotas: RwLock::new(HashMap::new()),
             setting: tokio::sync::Mutex::new(()),
@@ -228,20 +256,58 @@ impl Meter {
 
     /// Record a freshly measured count for a pool.
     pub fn set(&self, user_id: &str, held: u64) {
-        self.held.write().unwrap().insert(user_id.to_string(), held);
+        let mut map = self.held.write().unwrap();
+        let count = map.entry(user_id.to_string()).or_default();
+        count.bytes = held;
+        count.measures += 1;
     }
 
     /// Bytes this vault believes it holds for a pool, `None` for a pool it has
     /// not measured.
     pub fn held(&self, user_id: &str) -> Option<u64> {
-        self.held.read().unwrap().get(user_id).copied()
+        self.held.read().unwrap().get(user_id).map(|count| count.bytes)
     }
 
-    /// A completed sealed write of `bytes`.
-    pub fn add(&self, user_id: &str, bytes: u64) {
+    /// Begin counting an object about to land under `key` on `shelf`, the
+    /// person's `drive`: read what the shelf holds there now. Objects land in
+    /// one drive one at a time while this is held, so of two landings under
+    /// one key the second finds what the first left.
+    ///
+    /// A shelf that cannot say what it holds is read as holding nothing, so
+    /// the count may stand above what is held until the next measure, and
+    /// never below it.
+    pub async fn landing(&self, user_id: &str, drive: &str, shelf: &dyn SyncableStore, key: &StorageKey) -> Landing {
+        let lock = {
+            let mut locks = self.landings.lock().unwrap();
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let of = (user_id.to_string(), drive.to_string());
+            locks.get(&of).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::default();
+                locks.insert(of, Arc::downgrade(&lock));
+                lock
+            })
+        };
+        let one_at_a_time = lock.lock_owned().await;
+        let measures = self.held.read().unwrap().get(user_id).map_or(0, |count| count.measures);
+        let was = shelf.metadata(key.as_path()).await.map_or(0, |held| held.size);
+        Landing { user_id: user_id.to_string(), was, measures, _one_at_a_time: one_at_a_time }
+    }
+
+    /// The object of `landing` landed, and the shelf holds `now` bytes of it:
+    /// the count moves by the difference.
+    ///
+    /// A count that was measured since the landing began may already have the
+    /// object at its new length. A smaller one is then not taken off a second
+    /// time: the count never falls below what is held, which would admit a
+    /// write past the quota.
+    pub fn landed(&self, landing: Landing, now: u64) {
         let mut map = self.held.write().unwrap();
-        let entry = map.entry(user_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(bytes);
+        let count = map.entry(landing.user_id).or_default();
+        if now >= landing.was {
+            count.bytes = count.bytes.saturating_add(now - landing.was);
+        } else if count.measures == landing.measures {
+            count.bytes = count.bytes.saturating_sub(landing.was - now);
+        }
     }
 
     /// May a write of `incoming` bytes land in this pool, under this pool's
@@ -286,6 +352,51 @@ mod tests {
         ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
     };
 
+    /// Land `bytes` bytes under `key` on `shelf`, counted for `user_id`.
+    async fn land(m: &Meter, user_id: &str, shelf: &MemoryObjectStorage, key: &str, bytes: usize) {
+        let key = StorageKey::parse(key).unwrap();
+        let landing = m.landing(user_id, "local", shelf, &key).await;
+        shelf.put(key.as_path(), &vec![0u8; bytes]).await.unwrap();
+        m.landed(landing, bytes as u64);
+    }
+
+    /// **Of two landings under one key the second waits for the first**, and
+    /// finds what it left, so one object two devices send at once is counted
+    /// once. Another drive's landing does not wait.
+    #[tokio::test]
+    async fn two_landings_of_one_object_at_once_count_it_once() {
+        let shelf = MemoryObjectStorage::new();
+        let m = Meter::new(None);
+        let key = StorageKey::parse("_pack/i-1").unwrap();
+        let first = m.landing("a", "local", &shelf, &key).await;
+        let mut second = Box::pin(m.landing("a", "local", &shelf, &key));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut second).await;
+        assert!(waited.is_err(), "two objects were landing in one drive at once");
+        m.landing("a", "drive-01", &shelf, &key).await;
+        shelf.put(key.as_path(), &[0u8; 60]).await.unwrap();
+        m.landed(first, 60);
+        m.landed(second.await, 60);
+        assert_eq!(m.held("a"), Some(60));
+    }
+
+    /// **A count measured while a smaller object lands is not lowered a second
+    /// time**: the measure already had the object at its new length, and a
+    /// count below what is held would admit a write past the quota.
+    #[tokio::test]
+    async fn a_measure_during_a_landing_never_leaves_the_count_below_what_is_held() {
+        let shelf = MemoryObjectStorage::new();
+        let m = Meter::new(None);
+        land(&m, "a", &shelf, "_superblock/1", 100).await;
+        let key = StorageKey::parse("_superblock/1").unwrap();
+        let landing = m.landing("a", "local", &shelf, &key).await;
+        shelf.put(key.as_path(), &[0u8; 40]).await.unwrap();
+        m.set("a", Meter::measure(&shelf).await);
+        m.landed(landing, 40);
+        assert_eq!(m.held("a"), Some(40));
+        land(&m, "a", &shelf, "_superblock/1", 10).await;
+        assert_eq!(m.held("a"), Some(10), "with no measure between, it is lowered");
+    }
+
     /// **A tenant's quota holds over every drive they keep here**: bytes in
     /// a made drive count against the pool as bytes in its first drive do,
     /// so a second drive is not a way past the number.
@@ -307,9 +418,9 @@ mod tests {
         let shelf = MemoryObjectStorage::new();
         let m = Meter::new(Some(100));
         assert_eq!(m.admits("a", &[&shelf], 60).await, Ok(()));
-        m.add("a", 60);
+        m.set("a", 60);
         assert_eq!(m.admits("a", &[&shelf], 40).await, Ok(()));
-        m.add("a", 40);
+        m.set("a", 100);
         // The cache says full; the walk says the shelf is empty, so the
         // refusal is re-measured and the write lands. The number is honest.
         assert_eq!(m.admits("a", &[&shelf], 1).await, Ok(()));
@@ -317,8 +428,7 @@ mod tests {
         // Now the bytes are really there, counted as a completed write counts
         // them: the cache says full, the walk agrees, and the refusal carries
         // the measured number.
-        shelf.put(Path::new("packs/pack"), &[0u8; 100]).await.unwrap();
-        m.add("a", 100);
+        land(&m, "a", &shelf, "packs/pack", 100).await;
         assert_eq!(
             m.admits("a", &[&shelf], 1).await,
             Err(Full {
@@ -347,8 +457,7 @@ mod tests {
         assert_eq!(m.quota("small"), Some(100));
         assert_eq!(m.quota("large"), Some(1000));
 
-        small.put(Path::new("packs/a"), &[0u8; 60]).await.unwrap();
-        m.add("small", 60);
+        land(&m, "small", &small, "packs/a", 60).await;
         assert_eq!(m.admits("small", &[&small], 40).await, Ok(()), "exactly at the quota lands");
         assert_eq!(
             m.admits("small", &[&small], 41).await,
@@ -358,8 +467,7 @@ mod tests {
 
         // The small pool is full; the large one takes what the small one
         // could not, up to its own number and no further.
-        small.put(Path::new("packs/b"), &[0u8; 40]).await.unwrap();
-        m.add("small", 40);
+        land(&m, "small", &small, "packs/b", 40).await;
         assert_eq!(m.admits("small", &[&small], 1).await, Err(Full { held: 100, quota: 100 }));
         assert_eq!(m.admits("large", &[&large], 1000).await, Ok(()));
         assert_eq!(m.admits("large", &[&large], 1001).await, Err(Full { held: 0, quota: 1000 }));
@@ -398,8 +506,7 @@ mod tests {
         let shelf = MemoryObjectStorage::new();
         let m = Meter::new(None);
         m.set_pool_quota(&db, "a", 1000).await.unwrap();
-        shelf.put(Path::new("packs/a"), &[0u8; 300]).await.unwrap();
-        m.add("a", 300);
+        land(&m, "a", &shelf, "packs/a", 300).await;
         m.set_pool_quota(&db, "a", 100).await.unwrap();
         assert_eq!(m.admits("a", &[&shelf], 1).await, Err(Full { held: 300, quota: 100 }));
         assert_eq!(Meter::measure(&shelf).await, 300, "the shelf still holds every byte");

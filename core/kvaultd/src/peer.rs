@@ -69,6 +69,7 @@ use kotton_device::users::files::SealedReassembly;
 use kotton_device::users::residency::Residency as _;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
+use kotton_store::StorageKey;
 use kotton_sys::store::SyncableStore;
 use kotton_wire::ipc::{NotPairedAsKind, TenantVerb, UserResponse, VaultPeerRequest, VaultVerb};
 use sqlx::SqlitePool;
@@ -299,10 +300,23 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                     }
                 }
             }
-            let written = blob.len() as u64;
+            // An object is counted when it lands, by what its shelf then holds
+            // of it over what it held before (`Meter::landing`). It can land
+            // only at the chunk that completes it: an `Ok` to an earlier one
+            // says it was buffered, and an `Ok` to this one that the shelf
+            // holds the object.
+            let landing = if offset.checked_add(blob.len() as u64) == Some(total_size) {
+                match (ctx.pools.get(&user_id).and_then(|store| store.get_remote(&mount)), StorageKey::parse(&path)) {
+                    (Some(shelf), Ok(key)) => Some(ctx.meter.landing(&user_id, &mount, shelf.as_ref(), &key).await),
+                    // No shelf, or no key of one: the write is refused below.
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let resp = kotton_device::users::files::write_sealed(
                 &host,
-                user_id.clone(),
+                user_id,
                 mount,
                 path,
                 blob,
@@ -313,8 +327,8 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 Some((&ctx.reassembly, peer_did)),
             )
             .await;
-            if matches!(resp, Ok(UserResponse::Ok)) {
-                ctx.meter.add(&user_id, written);
+            if let (Some(landing), Ok(UserResponse::Ok)) = (landing, &resp) {
+                ctx.meter.landed(landing, total_size);
             }
             resp
         }
@@ -902,6 +916,89 @@ mod tests {
         assert!(matches!(send(&first, 0, 0).await, UserResponse::Ok), "one of the sixteen, begun again");
         assert!(matches!(send(&first, 0, 4).await, UserResponse::Ok), "one of the sixteen, to its end");
         assert!(matches!(send(&first, 16, 0).await, UserResponse::Ok), "a transfer in the room it left");
+    }
+
+    /// Send `body` whole to `path`, a chunk at a time, and expect each taken.
+    async fn send_whole(vault: &crate::Vault, from: &Peer, path: &str, body: &[u8]) {
+        for offset in (0..body.len()).step_by(4) {
+            let answer = handle(&vault.control, from, chunk(path, body, offset)).await;
+            assert!(matches!(answer, UserResponse::Ok), "the chunk of {path} at {offset}: {answer:?}");
+        }
+    }
+
+    /// The number alice is shown, and what her pool holds, walked now.
+    async fn shown_and_held(vault: &crate::Vault) -> (u64, u64) {
+        let ctx = &vault.control.peer;
+        let shown = match capacity(ctx, "alice").await {
+            UserResponse::VaultCapacityResult { held, .. } => held,
+            other => panic!("alice is shown no number: {other:?}"),
+        };
+        (shown, measure_pool(&ctx.pools.get("alice").unwrap()).await)
+    }
+
+    /// **An object written again is counted once.** A pack sent again, by
+    /// another device too, adds nothing; an object replaced by a longer one,
+    /// or a shorter, counts at the length now held. After each, the number
+    /// shown is what the pool holds.
+    #[tokio::test]
+    async fn an_object_written_again_is_counted_once() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        assert_eq!(shown_and_held(&vault).await, (0, 0), "an empty pool");
+        for (what, from, path, body, holds) in [
+            ("a pack", &first, "_pack/i-1", &b"one sealed pack."[..], 16),
+            ("the pack again", &first, "_pack/i-1", b"one sealed pack.", 16),
+            ("the pack from another device", &second, "_pack/i-1", b"one sealed pack.", 16),
+            ("a superblock", &first, "_superblock/1", b"at first", 24),
+            ("the superblock again", &first, "_superblock/1", b"at first", 24),
+            ("a longer superblock", &first, "_superblock/1", b"and longer..", 28),
+            ("a shorter superblock", &second, "_superblock/1", b"last", 20),
+        ] {
+            send_whole(&vault, from, path, body).await;
+            assert_eq!(shown_and_held(&vault).await, (holds, holds), "(shown, held) after {what}");
+        }
+    }
+
+    /// **A transfer dropped partway is not counted**, whether its sender
+    /// stops or sends a chunk out of order and is refused for it.
+    #[tokio::test]
+    async fn a_transfer_dropped_partway_is_not_counted() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        send_whole(&vault, &first, "_pack/i-1", b"held").await;
+        let body = *b"one sealed pack.";
+        for offset in [0, 4] {
+            let answer = handle(&vault.control, &first, chunk("_pack/i-2", &body, offset)).await;
+            assert!(matches!(answer, UserResponse::Ok), "the chunk at {offset}: {answer:?}");
+        }
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held) after a sender stopped");
+        let answer = handle(&vault.control, &second, chunk("_pack/i-2", &body, 0)).await;
+        assert!(matches!(answer, UserResponse::Ok), "{answer:?}");
+        let refused = handle(&vault.control, &second, chunk("_pack/i-2", &body, 12)).await;
+        assert!(matches!(refused, UserResponse::Error { .. }), "{refused:?}");
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held) after a chunk out of order");
+    }
+
+    /// **A transfer whose bytes are not the ones it declared is not counted**:
+    /// it is refused at its last chunk, and none of it was kept.
+    #[tokio::test]
+    async fn a_transfer_that_fails_its_declared_hash_is_not_counted() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, _) = a_vault_with_two_of_alices_devices(base.path()).await;
+        send_whole(&vault, &first, "_pack/i-1", b"held").await;
+        let mut answers = Vec::new();
+        for offset in [0, 4] {
+            let mut sent = chunk("_pack/i-2", b"in two..", offset);
+            if let VaultPeerRequest::WriteSealed { content_hash, .. } = &mut sent {
+                *content_hash = blake3::hash(b"other bytes").to_hex().to_string();
+            }
+            answers.push(handle(&vault.control, &first, sent).await);
+        }
+        match &answers[..] {
+            [UserResponse::Ok, UserResponse::Error { message }] => assert!(message.contains("hash mismatch"), "{message}"),
+            other => panic!("the transfer was not refused at its last chunk: {other:?}"),
+        }
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held)");
     }
 
     /// **The longest sentence a vault sends a drive verb today is printed whole
