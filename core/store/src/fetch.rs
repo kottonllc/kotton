@@ -44,7 +44,10 @@
 //! **Not found is an answer; a failed fetch is not** (kotton #410). A miss
 //! here is answered one of three ways:
 //!
-//! - **The pack fetched**: kept, and read as if it had always been here.
+//! - **The pack fetched**: kept, and read as if it had always been here. A
+//!   fetch takes time, and the pack may have landed here meanwhile, from a
+//!   pass or from another read's fetch: then the one held stays, the fetched
+//!   copy is dropped, and the read is answered from the one held.
 //! - **Not found** ([`ObjectStorageError::NotFound`]): the source was asked
 //!   and every drive it reached said it holds no such pack — including a
 //!   source with no drive to ask. That is a finding about the pack, and a
@@ -86,7 +89,7 @@ use async_trait::async_trait;
 /// depend on the crate that defines them.
 pub use bytes::Bytes;
 use kotton_sys::store::{
-    ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError, ObjectStorageResult,
+    Backing, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError, ObjectStorageResult,
     SealedObjectAccess, SyncableStore,
 };
 use std::path::Path;
@@ -124,11 +127,17 @@ pub struct FetchOnMiss {
     inner: Arc<dyn SyncableStore>,
     user_id: String,
     slot: PackSlot,
+    /// The lock a fetched pack lands under: the backing's one, which the
+    /// sealed door of every store over it takes too (`crate::landing`).
+    landing: Arc<crate::landing::Landing>,
 }
 
 impl FetchOnMiss {
-    pub fn new(inner: Arc<dyn SyncableStore>, user_id: &str, slot: PackSlot) -> Self {
-        Self { inner, user_id: user_id.to_string(), slot }
+    /// Over the shelf `inner`, which rests on `backing`: named as the store
+    /// built over this layer names it, so a pack this layer fetches and one
+    /// that store is handed land under one lock.
+    pub fn new(inner: Arc<dyn SyncableStore>, user_id: &str, slot: PackSlot, backing: &Backing) -> Self {
+        Self { inner, user_id: user_id.to_string(), slot, landing: crate::landing::Landing::of(backing) }
     }
 
     /// Whether `key` names a pack: the one thing this layer fetches.
@@ -136,9 +145,9 @@ impl FetchOnMiss {
         crate::packed::is_pack(&key.to_string_lossy())
     }
 
-    /// `read`, and when it finds no pack here, the pack fetched, kept, and
-    /// read again: not found only when no drive holds it, and a backend
-    /// error when the fetch failed (module doc).
+    /// `read`, and when it finds no pack here, the pack fetched, kept unless
+    /// one landed meanwhile, and read again: not found only when no drive
+    /// holds it, and a backend error when the fetch failed (module doc).
     async fn read_or_fetch<T, F, Fut>(&self, key: &Path, read: F) -> ObjectStorageResult<T>
     where
         F: Fn() -> Fut,
@@ -152,8 +161,9 @@ impl FetchOnMiss {
                 let wanted = key.to_string_lossy().into_owned();
                 match source.fetch(&self.user_id, &wanted).await {
                     Ok(Some(blob)) => {
-                        self.inner.put_sealed(key, &blob).await?;
-                        tracing::debug!(user_id = %self.user_id, pack = %wanted, "fetched a pack on open");
+                        // This shelf's own answer: `metadata` fetches nothing.
+                        let kept = self.landing.if_absent(&*self.inner, self.inner.exists(key), key, &blob).await?;
+                        tracing::debug!(user_id = %self.user_id, pack = %wanted, kept, "fetched a pack on open");
                         read().await
                     }
                     Ok(None) => Err(ObjectStorageError::NotFound(format!(
@@ -227,7 +237,7 @@ impl kotton_sys::store::Shelves for FetchingShelves<'_> {
     fn open(&self, user_id: &str, mount: &str, path: &Path) -> Arc<dyn SyncableStore> {
         let shelf = self.inner.open(user_id, mount, path);
         if mount == "local" {
-            Arc::new(FetchOnMiss::new(shelf, user_id, self.slot.clone()))
+            Arc::new(FetchOnMiss::new(shelf, user_id, self.slot.clone(), &self.inner.backing(user_id, mount, path)))
         } else {
             shelf
         }
@@ -235,7 +245,7 @@ impl kotton_sys::store::Shelves for FetchingShelves<'_> {
 
     /// The inner shelf's: fetching on a miss changes what is read, not where
     /// it rests.
-    fn backing(&self, user_id: &str, mount: &str, path: &Path) -> kotton_sys::store::Backing {
+    fn backing(&self, user_id: &str, mount: &str, path: &Path) -> Backing {
         self.inner.backing(user_id, mount, path)
     }
 }
@@ -245,6 +255,12 @@ mod tests {
     use super::*;
     use crate::memory::MemoryObjectStorage;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A backing these cases' shelves name. One lock for all of them holds
+    /// nothing of any case back but a fill's one write.
+    fn own() -> Backing {
+        Backing::new("memory: a fetching shelf of a case's own")
+    }
 
     struct Drive {
         held: MemoryObjectStorage,
@@ -275,7 +291,7 @@ mod tests {
         held.put_sealed(Path::new("files-blinded"), b"not a pack").await.unwrap();
         let drive = Arc::new(Drive { held, asked: AtomicUsize::new(0) });
         let slot = PackSlot::default();
-        let here = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot.clone());
+        let here = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot.clone(), &own());
 
         assert!(matches!(here.get_sealed(Path::new("_pack/cabc")).await, Err(ObjectStorageError::NotFound(_))));
         slot.lend(drive.clone());
@@ -308,12 +324,12 @@ mod tests {
     async fn only_a_drive_that_holds_nothing_answers_not_found() {
         let key = Path::new("_pack/cabc");
 
-        let unlent = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", PackSlot::default());
+        let unlent = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", PackSlot::default(), &own());
         assert!(matches!(unlent.get_sealed(key).await, Err(ObjectStorageError::NotFound(_))), "no source lent");
 
         let slot = PackSlot::default();
         slot.lend(Arc::new(Drive { held: MemoryObjectStorage::new(), asked: AtomicUsize::new(0) }));
-        let empty = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot);
+        let empty = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot, &own());
         match empty.get_sealed(key).await {
             Err(ObjectStorageError::NotFound(m)) => assert!(m.contains("no drive it reached holds it"), "{m}"),
             other => panic!("a drive that holds nothing: {other:?}"),
@@ -321,7 +337,7 @@ mod tests {
 
         let slot = PackSlot::default();
         slot.lend(Arc::new(Unreachable));
-        let down = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot);
+        let down = FetchOnMiss::new(Arc::new(MemoryObjectStorage::new()), "alice", slot, &own());
         for read in [down.get_sealed(key).await, down.get(key).await, down.get_range(key, 0, 1).await.map(|(b, _)| b)] {
             match read {
                 Err(ObjectStorageError::BackendError(m)) => {

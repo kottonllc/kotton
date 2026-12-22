@@ -209,7 +209,8 @@
 //! replaces may still be in flight. Replication's write of a superblock takes
 //! the commit lock, and its replacement of the tombstone set the tombstone
 //! lock, as this store's own commits and deletes do (`put_sealed`). Its write
-//! of a pack never replaces one this store holds (`land_pack`).
+//! of a pack never replaces one this store holds (`land_pack`), and neither
+//! does a fetch on open (`crate::landing`).
 //!
 //! Compaction runs alone beside this store's own writes. Every pass, streamed
 //! write and commit of the store that may put a pack on the shelf before the
@@ -529,7 +530,8 @@ pub trait LooseObjectSource: ObjectStorage + SealedObjectAccess {
 /// Write the sealed pack `blob` to `shelf` under `key`, unless a pack is held
 /// there: how a pack handed to the sealed door (`put_sealed`) lands, on a
 /// packed store and on a keyless one. A fetch on open (`crate::fetch`) fills
-/// the shelf beneath this door, and only where a read found no pack.
+/// the shelf beneath this door, and only where a read found no pack and none
+/// has landed since: it writes under the same lock (`crate::landing`).
 ///
 /// A pack is immutable and uniquely named, so the pack held under a name is
 /// the pack of that name and is never written over. Handed the bytes it
@@ -539,20 +541,18 @@ pub trait LooseObjectSource: ObjectStorage + SealedObjectAccess {
 /// not.
 ///
 /// `landing` is held from the question to the write, so of two writes under
-/// one name the second finds the first's pack. `held` asks `shelf` whether it
-/// holds `key`, and is polled only once the lock is.
+/// one name the second finds the first's pack. It is let go before the held
+/// pack is read to be compared: a pack that is held does not change, and one
+/// let go of since may be fetched by that read, which lands it under the same
+/// lock. `held` asks `shelf` whether it holds `key`.
 pub(crate) async fn land_pack<S: SealedObjectAccess + ?Sized>(
     shelf: &S,
-    landing: &tokio::sync::Mutex<()>,
+    landing: &crate::landing::Landing,
     held: impl std::future::Future<Output = ObjectStorageResult<bool>>,
     key: &Path,
     blob: &[u8],
 ) -> ObjectStorageResult<()> {
-    let _one_at_a_time = landing.lock().await;
-    if !held.await? {
-        return shelf.put_sealed(key, blob).await;
-    }
-    if shelf.get_sealed(key).await?.as_ref() == blob {
+    if landing.if_absent(shelf, held, key, blob).await? || shelf.get_sealed(key).await?.as_ref() == blob {
         return Ok(());
     }
     Err(ObjectStorageError::AlreadyExists(format!(
@@ -832,8 +832,9 @@ struct PackState {
     known: Arc<Known>,
     sweep_lock: Arc<tokio::sync::RwLock<()>>,
     /// Held by a pack arriving through the sealed door while it lands
-    /// ([`land_pack`]).
-    landing: tokio::sync::Mutex<()>,
+    /// ([`land_pack`]): the backing's one, whatever the pack key, which a
+    /// fetch on open into the same shelf takes too (`crate::landing`).
+    landing: Arc<crate::landing::Landing>,
     /// A digest of the pack key the state was made for, so a store over the
     /// same backing under another key is not handed it. A digest, so the map
     /// of every backing's state holds no key.
@@ -862,7 +863,7 @@ impl PackState {
         if let Some(state) = held.iter().filter_map(std::sync::Weak::upgrade).find(|state| state.key_digest == key_digest) {
             return state;
         }
-        let state = Arc::new(PackState { key_digest, ..PackState::default() });
+        let state = Arc::new(PackState { key_digest, landing: crate::landing::Landing::of(backing), ..PackState::default() });
         held.push(Arc::downgrade(&state));
         state
     }
@@ -9372,7 +9373,7 @@ mod tests {
         slot: &crate::fetch::PackSlot,
     ) -> PackedObjectStorage<BlindedObjectStorage<EncryptedObjectStorage<crate::fetch::FetchOnMiss>>> {
         route_warns();
-        let shelf = crate::fetch::FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot.clone());
+        let shelf = crate::fetch::FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot.clone(), &backing_named("a fetching shelf of a case's own"));
         let enc = EncryptedObjectStorage::new(shelf, CEK);
         PackedObjectStorage::new(BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK)), derive_pack_key(&CEK))
     }
@@ -10515,7 +10516,7 @@ mod tests {
     async fn a_pack_lands_alone() {
         let s = store();
         let pack = format!("{PACK_PREFIX}/{:032x}", 1);
-        let landing = s.state.landing.lock().await;
+        let landing = s.state.landing.0.lock().await;
         let mut written = Box::pin(s.put_sealed(Path::new(&pack), b"a sealed pack"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut written).await.is_err(),
@@ -10540,6 +10541,157 @@ mod tests {
         s.put_sealed(Path::new(&pack), b"a sealed pack").await.unwrap();
         assert_eq!(backing.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"a sealed pack");
         assert_eq!(drive.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "the drive was asked for a pack that was arriving");
+    }
+
+    /// A drive that answers a fetch with `answer`, and only once the pack
+    /// asked for has been put through `door` with the bytes `lands`: a pack
+    /// that lands while a read's fetch is on its way.
+    struct LandsFirst {
+        door: TestStore,
+        lands: &'static [u8],
+        answer: &'static [u8],
+    }
+    #[async_trait]
+    impl crate::fetch::PackSource for LandsFirst {
+        async fn fetch(&self, _user_id: &str, key: &str) -> anyhow::Result<Option<Bytes>> {
+            self.door.put_sealed(Path::new(key), self.lands).await?;
+            Ok(Some(Bytes::from_static(self.answer)))
+        }
+    }
+
+    /// **A fetch on open never writes over a pack that landed since its
+    /// read.** The read finds no pack and asks the drive, which answers only
+    /// once the pack has come through the store's door with other bytes. The
+    /// shelf keeps the door's bytes, and the read returns them.
+    #[tokio::test]
+    async fn a_fetch_on_open_never_writes_over_a_pack_that_landed_since_its_read() {
+        let backing = MemoryObjectStorage::new();
+        let named = backing_named("a pack lands while a fetch is on its way");
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(LandsFirst { door: store_on(&backing, &named), lands: b"what the door landed", answer: b"what the drive answered" }));
+        let shelf = crate::fetch::FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot, &named);
+        let s = PackedObjectStorage::over(sealed_over(shelf, CEK), derive_pack_key(&CEK), &named);
+        let pack = format!("{CONTENT_PACK_PREFIX}{:032x}", 1);
+        let read = s.get_sealed(Path::new(&pack)).await.unwrap();
+        assert_eq!(backing.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"what the door landed", "the fetch wrote over the pack held");
+        assert_eq!(read.as_ref(), b"what the door landed", "the read was not answered from the pack held");
+    }
+
+    /// **Nor does a retiring tree's cache fill.** The tree takes no sealed
+    /// write itself; the pack lands through another store of this process
+    /// over the same shelf.
+    #[tokio::test]
+    async fn a_retiring_trees_cache_fill_never_writes_over_a_pack_that_landed_since_its_read() {
+        let shelf = MemoryObjectStorage::new();
+        let named = backing_named("a pack lands while a retiring tree's cache fill is on its way");
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(LandsFirst { door: store_on(&shelf, &named), lands: b"what the door landed", answer: b"what the drive answered" }));
+        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot, &named);
+        let tree = RetiringTree::over(sealed_over(fetching, CEK), derive_pack_key(&CEK), &named);
+        let pack = format!("{CONTENT_PACK_PREFIX}{:032x}", 1);
+        let read = tree.get_sealed(Path::new(&pack)).await.unwrap();
+        assert_eq!(shelf.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"what the door landed", "the cache fill wrote over the pack held");
+        assert_eq!(read.as_ref(), b"what the door landed", "the read was not answered from the pack held");
+    }
+
+    /// A drive that answers each fetch with the bytes sent for it, in the
+    /// order it was asked.
+    struct AnswersInTurn(tokio::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<&'static [u8]>>>);
+    #[async_trait]
+    impl crate::fetch::PackSource for AnswersInTurn {
+        async fn fetch(&self, _user_id: &str, _key: &str) -> anyhow::Result<Option<Bytes>> {
+            let answer = self.0.lock().await.pop_front().expect("a fetch more than the case has answers for");
+            Ok(Some(Bytes::from_static(answer.await?)))
+        }
+    }
+
+    /// **Two fetches of one pack at once leave the first one's bytes**, and
+    /// both reads return them.
+    #[tokio::test]
+    async fn two_fetches_of_one_pack_at_once_leave_the_first_ones_bytes() {
+        let backing = MemoryObjectStorage::new();
+        let ((first, asked_first), (second, asked_second)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(AnswersInTurn(tokio::sync::Mutex::new([asked_first, asked_second].into()))));
+        let s = fetching(&backing, &slot);
+        let pack = format!("{CONTENT_PACK_PREFIX}{:032x}", 1);
+        let (mut one, mut two) = (Box::pin(s.get_sealed(Path::new(&pack))), Box::pin(s.get_sealed(Path::new(&pack))));
+        // Each polled once, in this order: both have asked the drive.
+        tokio::select! {
+            biased;
+            read = &mut one => panic!("a read was answered with no pack anywhere: {read:?}"),
+            read = &mut two => panic!("a read was answered with no pack anywhere: {read:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        first.send(b"the first answer").unwrap();
+        assert_eq!(one.await.unwrap().as_ref(), b"the first answer");
+        second.send(b"the second answer").unwrap();
+        let second_read = two.await.unwrap();
+        assert_eq!(backing.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"the first answer", "the second fetch wrote over the first's pack");
+        assert_eq!(second_read.as_ref(), b"the first answer");
+    }
+
+    /// **A fetch on open and the door land one at a time.** While a fetched
+    /// pack is being written, a pack handed to the door under its name waits;
+    /// it then finds that pack held, and is refused.
+    #[tokio::test]
+    async fn a_fetch_on_open_and_the_door_land_one_at_a_time() {
+        let shelf = StoppingStore::default();
+        let named = backing_named("a fetch on open and the door land one at a time");
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(AnsweringDrive { asked: Default::default() }));
+        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot, &named);
+        let s = PackedObjectStorage::over(sealed_over(fetching, CEK), derive_pack_key(&CEK), &named);
+        let pack = format!("{CONTENT_PACK_PREFIX}{:032x}", 1);
+
+        shelf.stop.hold_put();
+        let mut read = Box::pin(s.get_sealed(Path::new(&pack)));
+        tokio::select! {
+            _ = shelf.stop.held_put() => {}
+            read = &mut read => panic!("the read was answered before its pack was written: {read:?}"),
+        }
+        let mut sent = Box::pin(s.put_sealed(Path::new(&pack), b"what the door was handed"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut sent).await.is_err(),
+            "the door wrote a pack while a fetched one was landing"
+        );
+        shelf.stop.release_put();
+        let served: &[u8] = b"whatever the drive serves";
+        assert_eq!(read.await.unwrap().as_ref(), served);
+        let refused = sent.await;
+        assert!(matches!(refused, Err(ObjectStorageError::AlreadyExists(_))), "{refused:?}");
+        assert_eq!(shelf.objects.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), served);
+    }
+
+    /// **The door does not wait for itself.** A pack handed to the door is
+    /// held, and is let go of before the door has read it to compare: that
+    /// read fetches it and lands it, under the lock the door asked its
+    /// question under, and the write is answered.
+    #[tokio::test]
+    async fn a_pack_let_go_of_while_the_door_compares_it_is_fetched_and_the_door_answers() {
+        let shelf = StoppingStore::default();
+        let named = backing_named("a pack let go of while the door compares it");
+        let slot = crate::fetch::PackSlot::default();
+        slot.lend(Arc::new(AnsweringDrive { asked: Default::default() }));
+        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot, &named);
+        let s = PackedObjectStorage::over(sealed_over(fetching, CEK), derive_pack_key(&CEK), &named);
+        let pack = format!("{CONTENT_PACK_PREFIX}{:032x}", 1);
+        let served: &[u8] = b"whatever the drive serves";
+        shelf.objects.put_sealed(Path::new(&pack), served).await.unwrap();
+
+        shelf.stop.hold_read_after(0);
+        let mut sent = Box::pin(s.put_sealed(Path::new(&pack), served));
+        tokio::select! {
+            _ = shelf.stop.held() => {}
+            sent = &mut sent => panic!("the door answered without reading the pack held: {sent:?}"),
+        }
+        shelf.objects.delete_sealed(Path::new(&pack)).await.unwrap();
+        shelf.stop.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), sent)
+            .await
+            .expect("the door waited for a lock it holds")
+            .expect("the bytes the drive holds, sent again, are landed");
+        assert_eq!(shelf.objects.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), served);
     }
 
     // ── a store over a retiring tree ────────────────────────────────────────
@@ -10689,12 +10841,9 @@ mod tests {
         }
         let slot = crate::fetch::PackSlot::default();
         slot.lend(Arc::new(OldTree(drive.clone())));
-        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot);
-        let tree = RetiringTree::over(
-            sealed_over(fetching, CEK),
-            derive_pack_key(&CEK),
-            &backing_named("the retiring tree takes no write: this device's shelf"),
-        );
+        let shelf_named = backing_named("the retiring tree takes no write: this device's shelf");
+        let fetching = crate::fetch::FetchOnMiss::new(Arc::new(shelf.clone()), "alice", slot, &shelf_named);
+        let tree = RetiringTree::over(sealed_over(fetching, CEK), derive_pack_key(&CEK), &shelf_named);
         let before = shelf_keys(&shelf).await;
         let note = Path::new("notes/a.md");
         let sealed_key = before.iter().next().unwrap().clone();
