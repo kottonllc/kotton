@@ -133,11 +133,7 @@ impl FetchOnMiss {
 
     /// Whether `key` names a pack: the one thing this layer fetches.
     fn is_pack(key: &Path) -> bool {
-        use crate::packed::ObjectKind;
-        matches!(
-            crate::packed::kind(&key.to_string_lossy()),
-            ObjectKind::ContentPack | ObjectKind::IndexPack
-        )
+        crate::packed::is_pack(&key.to_string_lossy())
     }
 
     /// `read`, and when it finds no pack here, the pack fetched, kept, and
