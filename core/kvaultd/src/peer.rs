@@ -69,6 +69,7 @@ use kotton_device::users::files::SealedReassembly;
 use kotton_device::users::residency::Residency as _;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
+use kotton_store::StorageKey;
 use kotton_sys::store::SyncableStore;
 use kotton_wire::ipc::{NotPairedAsKind, TenantVerb, UserResponse, VaultPeerRequest, VaultVerb};
 use sqlx::SqlitePool;
@@ -299,10 +300,28 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                     }
                 }
             }
-            let written = blob.len() as u64;
+            // An object is counted when it lands, by what its shelf then holds
+            // of it over what it held before (`Meter::landing`). It can land
+            // only at the chunk that completes it: an `Ok` to an earlier one
+            // says it was buffered, and an `Ok` to this one that the shelf
+            // holds the object. Any other answer to this one, a refusal's or
+            // the shelf's own error, reads alike here, so the shelf is asked
+            // again (`Meter::answered_an_error`).
+            let landing = if offset.checked_add(blob.len() as u64) == Some(total_size) {
+                match (ctx.pools.get(&user_id).and_then(|store| store.get_remote(&mount)), StorageKey::parse(&path)) {
+                    (Some(shelf), Ok(key)) => {
+                        let landing = ctx.meter.landing(&user_id, &mount, shelf.as_ref(), &key).await;
+                        Some((landing, shelf, key))
+                    }
+                    // No shelf, or no key of one: the write is refused below.
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let resp = kotton_device::users::files::write_sealed(
                 &host,
-                user_id.clone(),
+                user_id,
                 mount,
                 path,
                 blob,
@@ -313,8 +332,11 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 Some((&ctx.reassembly, peer_did)),
             )
             .await;
-            if matches!(resp, Ok(UserResponse::Ok)) {
-                ctx.meter.add(&user_id, written);
+            if let Some((landing, shelf, key)) = landing {
+                match &resp {
+                    Ok(UserResponse::Ok) => ctx.meter.landed(landing, total_size),
+                    _ => ctx.meter.answered_an_error(landing, shelf.as_ref(), &key, total_size).await,
+                }
             }
             resp
         }
@@ -596,6 +618,10 @@ pub(crate) fn where_a_tenant_reserves(runtime: &DeviceRuntime) -> UserResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotton_store::fetch::Bytes;
+    use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// One of each verb a tenant's device says to its pool — the seventeen.
     fn tenant_verbs() -> Vec<VaultPeerRequest> {
@@ -778,13 +804,19 @@ mod tests {
     /// A vault that keeps one pool, `alice`'s, and two of her devices paired
     /// there, each by the key it connects as.
     async fn a_vault_with_two_of_alices_devices(base: &std::path::Path) -> (crate::Vault, Peer, Peer) {
+        a_vault_on(base, crate::shelf::local()).await
+    }
+
+    /// [`a_vault_with_two_of_alices_devices`], its pools resting on `shelves`.
+    async fn a_vault_on(base: &std::path::Path, shelves: Arc<dyn kotton_sys::store::Shelves>) -> (crate::Vault, Peer, Peer) {
         crate::instance::tests::created(base).await;
         // Named and never bound: these cases ask the peer handler itself.
         let (_, door) = crate::control::tests::a_door();
-        let vault = crate::Vault::new_with_base_and_secrets(
+        let vault = crate::Vault::new_with_shelves(
             base.to_owned(),
             door,
             Arc::new(kotton_secret::MemorySecrets::new()),
+            shelves,
         )
         .await
         .expect("a vault");
@@ -902,6 +934,261 @@ mod tests {
         assert!(matches!(send(&first, 0, 0).await, UserResponse::Ok), "one of the sixteen, begun again");
         assert!(matches!(send(&first, 0, 4).await, UserResponse::Ok), "one of the sixteen, to its end");
         assert!(matches!(send(&first, 16, 0).await, UserResponse::Ok), "a transfer in the room it left");
+    }
+
+    /// Send `body` whole to `path`, a chunk at a time, and expect each taken.
+    async fn send_whole(vault: &crate::Vault, from: &Peer, path: &str, body: &[u8]) {
+        for offset in (0..body.len()).step_by(4) {
+            let answer = handle(&vault.control, from, chunk(path, body, offset)).await;
+            assert!(matches!(answer, UserResponse::Ok), "the chunk of {path} at {offset}: {answer:?}");
+        }
+    }
+
+    /// The number alice is shown, and what her pool holds, walked now.
+    async fn shown_and_held(vault: &crate::Vault) -> (u64, u64) {
+        let ctx = &vault.control.peer;
+        let shown = match capacity(ctx, "alice").await {
+            UserResponse::VaultCapacityResult { held, .. } => held,
+            other => panic!("alice is shown no number: {other:?}"),
+        };
+        (shown, measure_pool(&ctx.pools.get("alice").unwrap()).await)
+    }
+
+    /// **An object written again is counted once.** A pack sent again, by
+    /// another device too, adds nothing; an object replaced by a longer one,
+    /// or a shorter, counts at the length now held. After each, the number
+    /// shown is what the pool holds.
+    #[tokio::test]
+    async fn an_object_written_again_is_counted_once() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        assert_eq!(shown_and_held(&vault).await, (0, 0), "an empty pool");
+        for (what, from, path, body, holds) in [
+            ("a pack", &first, "_pack/i-1", &b"one sealed pack."[..], 16),
+            ("the pack again", &first, "_pack/i-1", b"one sealed pack.", 16),
+            ("the pack from another device", &second, "_pack/i-1", b"one sealed pack.", 16),
+            ("a superblock", &first, "_superblock/1", b"at first", 24),
+            ("the superblock again", &first, "_superblock/1", b"at first", 24),
+            ("a longer superblock", &first, "_superblock/1", b"and longer..", 28),
+            ("a shorter superblock", &second, "_superblock/1", b"last", 20),
+        ] {
+            send_whole(&vault, from, path, body).await;
+            assert_eq!(shown_and_held(&vault).await, (holds, holds), "(shown, held) after {what}");
+        }
+    }
+
+    /// **A transfer dropped partway is not counted**, whether its sender
+    /// stops or sends a chunk out of order and is refused for it.
+    #[tokio::test]
+    async fn a_transfer_dropped_partway_is_not_counted() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        send_whole(&vault, &first, "_pack/i-1", b"held").await;
+        let body = *b"one sealed pack.";
+        for offset in [0, 4] {
+            let answer = handle(&vault.control, &first, chunk("_pack/i-2", &body, offset)).await;
+            assert!(matches!(answer, UserResponse::Ok), "the chunk at {offset}: {answer:?}");
+        }
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held) after a sender stopped");
+        let answer = handle(&vault.control, &second, chunk("_pack/i-2", &body, 0)).await;
+        assert!(matches!(answer, UserResponse::Ok), "{answer:?}");
+        let refused = handle(&vault.control, &second, chunk("_pack/i-2", &body, 12)).await;
+        assert!(matches!(refused, UserResponse::Error { .. }), "{refused:?}");
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held) after a chunk out of order");
+    }
+
+    /// **A transfer whose bytes are not the ones it declared is not counted**:
+    /// it is refused at its last chunk, and none of it was kept.
+    #[tokio::test]
+    async fn a_transfer_that_fails_its_declared_hash_is_not_counted() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, _) = a_vault_with_two_of_alices_devices(base.path()).await;
+        send_whole(&vault, &first, "_pack/i-1", b"held").await;
+        let mut answers = Vec::new();
+        for offset in [0, 4] {
+            let mut sent = chunk("_pack/i-2", b"in two..", offset);
+            if let VaultPeerRequest::WriteSealed { content_hash, .. } = &mut sent {
+                *content_hash = blake3::hash(b"other bytes").to_hex().to_string();
+            }
+            answers.push(handle(&vault.control, &first, sent).await);
+        }
+        match &answers[..] {
+            [UserResponse::Ok, UserResponse::Error { message }] => assert!(message.contains("hash mismatch"), "{message}"),
+            other => panic!("the transfer was not refused at its last chunk: {other:?}"),
+        }
+        assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held)");
+    }
+
+    /// A shelf in memory that keeps every write it is handed. It can be made
+    /// to lose a write's answer, as a bucket can, and be made out: then a
+    /// write, a look at one key and a listing all answer an error.
+    #[derive(Clone, Default)]
+    struct AnswersAnError {
+        inner: Arc<kotton_store::MemoryObjectStorage>,
+        loses_answers: Arc<AtomicBool>,
+        out: Arc<AtomicBool>,
+    }
+
+    impl AnswersAnError {
+        fn answers(&self) -> ObjectStorageResult<()> {
+            if self.out.load(Ordering::SeqCst) {
+                return Err(ObjectStorageError::IoError("the shelf is out".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl kotton_sys::store::Shelves for AnswersAnError {
+        fn open(&self, _: &str, _: &str, _: &Path) -> Arc<dyn SyncableStore> {
+            Arc::new(self.clone())
+        }
+        fn backing(&self, user_id: &str, mount: &str, path: &Path) -> kotton_sys::store::Backing {
+            kotton_sys::store::Backing::new(format!("memory: {user_id} {mount} {}", path.display()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStorage for AnswersAnError {
+        async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+            self.inner.put(key, data).await?;
+            if self.loses_answers.load(Ordering::SeqCst) {
+                return Err(ObjectStorageError::IoError("the answer was lost".into()));
+            }
+            self.answers()
+        }
+        async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.answers()?;
+            self.inner.list(prefix).await
+        }
+        async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+            self.answers()?;
+            self.inner.metadata(key).await
+        }
+        fn backend_name(&self) -> &str {
+            "answers an error"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SealedObjectAccess for AnswersAnError {
+        async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+            self.get(key).await
+        }
+        async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+            self.put(key, blob).await
+        }
+    }
+
+    /// Send `body` to `path` in one chunk.
+    async fn send_at_once(vault: &crate::Vault, from: &Peer, path: &str, body: &[u8]) -> UserResponse {
+        let request = VaultPeerRequest::WriteSealed {
+            user_id: "alice".into(),
+            mount: "local".into(),
+            path: path.into(),
+            blob: body.to_vec(),
+            domain_id: "domain".into(),
+            offset: 0,
+            total_size: body.len() as u64,
+            content_hash: blake3::hash(body).to_hex().to_string(),
+        };
+        handle(&vault.control, from, request).await
+    }
+
+    /// **An object the shelf holds is counted, though its write answered an
+    /// error**: the number shown is what the pool holds after the error and
+    /// after the object is sent again, and a write past the quota is refused.
+    /// An object already held and replaced by a shorter one in such a write
+    /// counts at the length now held.
+    #[tokio::test]
+    async fn an_object_that_landed_but_answered_an_error_is_counted() {
+        let base = crate::instance::tests::a_state_dir();
+        let shelf = AnswersAnError::default();
+        let (vault, first, _) = a_vault_on(base.path(), Arc::new(shelf.clone())).await;
+        vault.control.peer.meter.set_default_quota(Some(40));
+        assert_eq!(shown_and_held(&vault).await, (0, 0), "an empty pool");
+
+        shelf.loses_answers.store(true, Ordering::SeqCst);
+        let answer = send_at_once(&vault, &first, "_pack/i-1", &[1; 16]).await;
+        assert!(matches!(answer, UserResponse::Error { .. }), "the lost answer was said as landed: {answer:?}");
+        assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after the error");
+
+        shelf.loses_answers.store(false, Ordering::SeqCst);
+        let answer = send_at_once(&vault, &first, "_pack/i-1", &[1; 16]).await;
+        assert!(matches!(answer, UserResponse::Ok), "the object sent again: {answer:?}");
+        assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after it is sent again");
+        match send_at_once(&vault, &first, "_pack/i-2", &[2; 28]).await {
+            UserResponse::VaultFull { held: 16, quota: 40 } => {}
+            other => panic!("a write past the quota: {other:?}"),
+        }
+
+        assert!(matches!(send_at_once(&vault, &first, "_superblock/1", &[3; 20]).await, UserResponse::Ok));
+        shelf.loses_answers.store(true, Ordering::SeqCst);
+        let answer = send_at_once(&vault, &first, "_superblock/1", &[3; 4]).await;
+        assert!(matches!(answer, UserResponse::Error { .. }), "{answer:?}");
+        assert_eq!(shown_and_held(&vault).await, (20, 20), "(shown, held) after a shorter object's error");
+    }
+
+    /// **A write that errors while the shelf is out is counted as landed**:
+    /// the shelf kept it and cannot say so, so once the shelf is back the
+    /// number shown is not below what the pool holds, and a write past the
+    /// quota is refused. So too when another transfer is begun, and admitted,
+    /// while the shelf is out.
+    #[tokio::test]
+    async fn a_write_that_errors_while_the_shelf_is_out_is_counted_as_landed() {
+        for (quota, begun) in [(40, false), (48, true)] {
+            let base = crate::instance::tests::a_state_dir();
+            let shelf = AnswersAnError::default();
+            let (vault, first, second) = a_vault_on(base.path(), Arc::new(shelf.clone())).await;
+            vault.control.peer.meter.set_default_quota(Some(quota));
+            assert!(matches!(send_at_once(&vault, &first, "_pack/i-1", &[1; 36]).await, UserResponse::Ok));
+            assert_eq!(shown_and_held(&vault).await, (36, 36), "(shown, held) before the shelf is out");
+
+            shelf.out.store(true, Ordering::SeqCst);
+            let answer = send_at_once(&vault, &first, "_superblock/1", &[2; 4]).await;
+            assert!(matches!(answer, UserResponse::Error { .. }), "a write to a shelf that is out: {answer:?}");
+            if begun {
+                let answer = handle(&vault.control, &second, chunk("_superblock/2", &[3; 8], 0)).await;
+                assert!(matches!(answer, UserResponse::Ok), "a transfer that fits is begun: {answer:?}");
+            }
+            shelf.out.store(false, Ordering::SeqCst);
+
+            let (shown, held) = shown_and_held(&vault).await;
+            assert_eq!(held, 40, "the shelf kept the write");
+            assert!(shown >= held, "shown {shown}, below the {held} held, at quota {quota}");
+            match send_at_once(&vault, &first, "_pack/i-2", &[4; 36]).await {
+                UserResponse::VaultFull { held: 40, .. } => {}
+                other => panic!("a write past the quota of {quota}: {other:?}"),
+            }
+        }
+    }
+
+    /// **An error never lowers the count unless the shelf says the object is
+    /// smaller**: a shelf that does not answer the second look, and one that
+    /// answers that it holds nothing there, leave a longer object's count.
+    #[tokio::test]
+    async fn an_error_the_shelf_says_nothing_after_leaves_a_longer_objects_count() {
+        let shelf = AnswersAnError::default();
+        let meter = Meter::new(None);
+        let key = StorageKey::parse("_superblock/1").unwrap();
+        shelf.put(key.as_path(), &[1; 20]).await.unwrap();
+        meter.set("alice", 20);
+
+        let landing = meter.landing("alice", "local", &shelf, &key).await;
+        shelf.out.store(true, Ordering::SeqCst);
+        meter.answered_an_error(landing, &shelf, &key, 4).await;
+        assert_eq!(meter.held("alice"), Some(20), "after a second look that failed");
+
+        shelf.out.store(false, Ordering::SeqCst);
+        let landing = meter.landing("alice", "local", &shelf, &key).await;
+        shelf.delete(key.as_path()).await.unwrap();
+        meter.answered_an_error(landing, &shelf, &key, 4).await;
+        assert_eq!(meter.held("alice"), Some(20), "after a second look that found nothing");
     }
 
     /// **The longest sentence a vault sends a drive verb today is printed whole

@@ -1307,6 +1307,7 @@ async fn a_pool_fills_to_its_quota_and_the_number_is_shown() {
     assert!(pushed.pushed >= 1);
     let (held, quota) = door.vault_capacity("alice").await.expect("capacity");
     assert_eq!(quota, Some(64 * 1024 * 1024));
+    assert_eq!(held, on_disk(&vault, "alice"), "the number shown is what the pool holds, once the push landed");
     assert!(held >= 2 * PACK_SIZE as u64, "held {held} counts both content packs");
 }
 
@@ -1526,6 +1527,7 @@ async fn two_tenants_are_each_held_to_the_quota_set_aside_for_them() {
         .await
         .expect("capacity");
     assert_eq!(bob_quota, Some(BOB), "capacity prints bob's own number");
+    assert_eq!(bob_held, on_disk(&vault, "bob"), "the number shown is what bob's pool holds");
     // The default is smaller than alice's number, so past hers is past both.
     assert!(
         bob_held > ALICE,
