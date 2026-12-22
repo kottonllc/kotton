@@ -80,8 +80,7 @@ impl Outbound {
 
 /// Whether `key` names a pack, of content or of the index.
 fn is_pack(key: &StorageKey) -> bool {
-    use crate::packed::ObjectKind;
-    matches!(crate::packed::kind(key.as_str()), ObjectKind::ContentPack | ObjectKind::IndexPack)
+    crate::packed::is_pack(key.as_str())
 }
 
 /// What a device keeps of the drive a pass is with (kotton #55, pins): which
@@ -218,9 +217,12 @@ impl UserStore {
                 },
             };
             // A pack is immutable and uniquely named, so one the remote lists is
-            // the one held here: it is never sent again, whichever copy is newer
-            // and whichever way the pass was told to go.
-            let wants_push = wants_push && !(remote_map.contains_key(key) && is_pack(key));
+            // taken as the one held here: a pack on both sides crosses neither
+            // way, whichever copy is newer and whichever way the pass was told
+            // to go. Any other object listed on both, a superblock among them,
+            // may cross again.
+            let pack_on_both = is_pack(key) && local_map.contains_key(key) && remote_map.contains_key(key);
+            let wants_push = wants_push && !pack_on_both;
             let push = wants_push && outbound.admits(key);
             if wants_push && !push {
                 withheld += 1;
@@ -235,10 +237,8 @@ impl UserStore {
                 },
             };
             // A content pack is kept by what the reconciled index says this
-            // device keeps whole, which is the second step's to decide. A pack
-            // is immutable and uniquely named, so one this device holds is
-            // never pulled again either way.
-            let pull = pull && !(keep.is_some() && crate::packed::is_content_pack(key.as_str()));
+            // device keeps whole, which is the second step's to decide.
+            let pull = pull && !pack_on_both && !(keep.is_some() && crate::packed::is_content_pack(key.as_str()));
 
             if push {
                 let bytes = transfer_sealed(local.as_ref(), remote.as_ref(), key).await?;
@@ -674,6 +674,64 @@ mod keep_tests {
             let again: Vec<&String> = pushed.intersection(&before).collect();
             assert!(again.is_empty(), "a pass told {direction:?} pushed packs the drive listed: {again:?}");
             assert!(!pushed.is_empty(), "a pass told {direction:?} pushed no pack of B's own");
+        }
+    }
+
+    /// **A pass never pulls a pack this device already holds.** A holds a
+    /// file's packs and the drive lists the same packs with a later modified
+    /// time. A's pass, told nothing, told to pull, or keeping by its pins,
+    /// pulls none of them: A's bytes for each are the ones it had, and its
+    /// file reads. A pack of B's, which A lacks, still crosses.
+    #[tokio::test]
+    async fn a_pass_never_pulls_a_pack_this_device_already_holds() {
+        let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (device(&dir_a, "did:key:zA"), device(&dir_b, "did:key:zB"));
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        reach(&b, &the_drive, &dir_drive);
+        let photo = noise(64 * 1024, 4);
+        a.write_file("/photos/a.jpg", &photo).await.unwrap();
+        pack_mount(&*a.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+        let packs = || async {
+            let shelf = a.get_remote("local").unwrap();
+            let mut held = BTreeMap::new();
+            for m in shelf.list_sealed(Path::new(crate::packed::PACK_PREFIX)).await.unwrap() {
+                let bytes = shelf.get_sealed(Path::new(&m.key)).await.unwrap();
+                held.insert(m.key, bytes);
+            }
+            held
+        };
+
+        let keep = photos_whole(None);
+        for (direction, keep) in [(None, None), (Some(SyncDirection::Pull), None), (None, Some(&keep))] {
+            let told = format!("told {direction:?}, keeping by pins: {}", keep.is_some());
+            b.write_file("/notes/b.md", told.as_bytes()).await.unwrap();
+            pack_mount(&*b.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+            b.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            for pack in std::fs::read_dir(dir_drive.path().join(crate::packed::PACK_PREFIX)).unwrap() {
+                std::fs::File::options().write(true).open(pack.unwrap().path()).unwrap().set_modified(later).unwrap();
+            }
+            let before = packs().await;
+            assert!(before.keys().any(|k| crate::packed::is_content_pack(k)), "A holds no content pack");
+            assert!(before.keys().any(|k| !crate::packed::is_content_pack(k)), "A holds no index pack");
+
+            let (pass, _) = a.sync_mount_keeping("local", "drive", direction, Outbound::PacksOnly, keep).await.unwrap();
+            let pulled: BTreeSet<&String> = pass
+                .transfers
+                .iter()
+                .filter(|(way, key, _)| matches!(way, SyncDirection::Pull) && key.starts_with(crate::packed::PACK_PREFIX))
+                .map(|(_, key, _)| key)
+                .collect();
+            let again: Vec<&&String> = pulled.iter().filter(|k| before.contains_key(**k)).collect();
+            assert!(again.is_empty(), "a pass {told} pulled packs A holds: {again:?}");
+            assert!(!pulled.is_empty(), "a pass {told} pulled no pack of B's");
+            let after = packs().await;
+            for (key, bytes) in &before {
+                assert!(after.get(key) == Some(bytes), "a pass {told} changed A's bytes for {key}");
+            }
+            assert_eq!(a.read_file("/photos/a.jpg").await.unwrap(), photo);
         }
     }
 

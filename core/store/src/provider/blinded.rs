@@ -431,6 +431,10 @@ impl<S: ObjectStorage + SealedObjectAccess + 'static> SealedObjectAccess
 impl<S: ObjectStorage + SealedObjectAccess + 'static> crate::packed::LooseObjectSource
     for BlindedObjectStorage<S>
 {
+    async fn holds_sealed(&self, key: &Path) -> ObjectStorageResult<bool> {
+        self.inner.exists(key).await
+    }
+
     async fn list_loose(&self) -> ObjectStorageResult<Vec<crate::packed::LooseEntry>> {
         let leaves = self.collect_leaves(Path::new(""), true).await?;
         let mut out = Vec::with_capacity(leaves.len());

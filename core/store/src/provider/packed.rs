@@ -208,7 +208,8 @@
 //! reload builds a person's stores again while work through the stores it
 //! replaces may still be in flight. Replication's write of a superblock takes
 //! the commit lock, and its replacement of the tombstone set the tombstone
-//! lock, as this store's own commits and deletes do (`put_sealed`).
+//! lock, as this store's own commits and deletes do (`put_sealed`). Its write
+//! of a pack never replaces one this store holds (`land_pack`).
 //!
 //! Compaction runs alone beside this store's own writes. Every pass, streamed
 //! write and commit of the store that may put a pack on the shelf before the
@@ -331,6 +332,11 @@ pub fn has_its_fixed_size(key: &str, len: u64) -> bool {
 /// Whether the storage key `key` names a content pack ([`CONTENT_PACK_PREFIX`]).
 pub fn is_content_pack(key: &str) -> bool {
     kind(key) == ObjectKind::ContentPack
+}
+
+/// Whether the storage key `key` names a pack, of content or of the index.
+pub(crate) fn is_pack(key: &str) -> bool {
+    matches!(kind(key), ObjectKind::ContentPack | ObjectKind::IndexPack)
 }
 
 /// What a storage key names, by the namespace rule of the store: the one
@@ -513,6 +519,46 @@ pub struct LooseEntry {
 pub trait LooseObjectSource: ObjectStorage + SealedObjectAccess {
     /// Every loose object: logical path, true size, modified time.
     async fn list_loose(&self) -> ObjectStorageResult<Vec<LooseEntry>>;
+
+    /// Whether this store's own shelf holds an object under the **storage**
+    /// key `key`, the key space `get_sealed` addresses. It reads no object,
+    /// and asks no drive for one the shelf lacks.
+    async fn holds_sealed(&self, key: &Path) -> ObjectStorageResult<bool>;
+}
+
+/// Write the sealed pack `blob` to `shelf` under `key`, unless a pack is held
+/// there: how a pack handed to the sealed door (`put_sealed`) lands, on a
+/// packed store and on a keyless one. A fetch on open (`crate::fetch`) fills
+/// the shelf beneath this door, and only where a read found no pack.
+///
+/// A pack is immutable and uniquely named, so the pack held under a name is
+/// the pack of that name and is never written over. Handed the bytes it
+/// holds, the write is answered as landed: two devices may send one pack at
+/// once, and each has done its work. Handed other bytes, it is refused and
+/// the held ones are kept, so no caller is told that bytes rest here which do
+/// not.
+///
+/// `landing` is held from the question to the write, so of two writes under
+/// one name the second finds the first's pack. `held` asks `shelf` whether it
+/// holds `key`, and is polled only once the lock is.
+pub(crate) async fn land_pack<S: SealedObjectAccess + ?Sized>(
+    shelf: &S,
+    landing: &tokio::sync::Mutex<()>,
+    held: impl std::future::Future<Output = ObjectStorageResult<bool>>,
+    key: &Path,
+    blob: &[u8],
+) -> ObjectStorageResult<()> {
+    let _one_at_a_time = landing.lock().await;
+    if !held.await? {
+        return shelf.put_sealed(key, blob).await;
+    }
+    if shelf.get_sealed(key).await?.as_ref() == blob {
+        return Ok(());
+    }
+    Err(ObjectStorageError::AlreadyExists(format!(
+        "a pack is held under {} and these are not its bytes; a pack is never replaced, and the one held is kept",
+        key.display()
+    )))
 }
 
 /// Pending deletes of packed files, applied at the next packing pass.
@@ -785,6 +831,9 @@ struct PackState {
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     sweep_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Held by a pack arriving through the sealed door while it lands
+    /// ([`land_pack`]).
+    landing: tokio::sync::Mutex<()>,
     /// A digest of the pack key the state was made for, so a store over the
     /// same backing under another key is not handed it. A digest, so the map
     /// of every backing's state holds no key.
@@ -4611,6 +4660,8 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     /// between a pass's read and the save of what is left, and a superblock
     /// never lands between a commit's check that its base is current and its
     /// write.
+    ///
+    /// A pack this store holds is never replaced ([`land_pack`]).
     async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
         let key_str = key.to_string_lossy();
         if kind(&key_str) == ObjectKind::Superblock {
@@ -4621,6 +4672,8 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
             let _held = self.tombstone_lock.lock().await;
             self.inner.put_sealed(key, blob).await?;
             *self.tombstone_cache.lock().unwrap() = None;
+        } else if is_pack(&key_str) {
+            land_pack(&*self.inner, &self.state.landing, self.inner.holds_sealed(key), key, blob).await?;
         } else {
             self.inner.put_sealed(key, blob).await?;
         }
@@ -10427,6 +10480,66 @@ mod tests {
         written.await.unwrap();
         assert_eq!(s.manifest().await.unwrap().map(|(generation, _)| generation), Some(1), "the store reads the generation before it");
         assert_eq!(s.get(note).await.unwrap().as_ref(), b"committed by a peer");
+    }
+
+    /// **A packed store never replaces a pack it holds.** For an index pack
+    /// and a content pack alike: the bytes it holds, written again, are
+    /// answered as landed; other bytes under the pack's name are refused by
+    /// name; and after both, the shelf holds the bytes it had and the file
+    /// reads.
+    #[tokio::test]
+    async fn a_packed_store_refuses_to_replace_a_pack_it_holds() {
+        let (s, backing) = store_with_backing();
+        let photo = noise(64 * 1024, 21);
+        s.put(Path::new("photos/a.jpg"), &photo).await.unwrap();
+        s.pack_loose().await.unwrap();
+        let packs = pack_ids(&s).await;
+        assert!(packs.iter().any(|p| is_content_pack(p)) && packs.iter().any(|p| !is_content_pack(p)), "{packs:?}");
+        for pack in &packs {
+            let pack = Path::new(pack);
+            let held = backing.get_sealed(pack).await.unwrap();
+            s.put_sealed(pack, &held).await.expect("the bytes it holds, written again, are landed");
+            let refused = s.put_sealed(pack, &vec![0u8; held.len()]).await;
+            assert!(backing.get_sealed(pack).await.unwrap() == held, "the bytes of {pack:?} changed");
+            assert!(
+                matches!(&refused, Err(ObjectStorageError::AlreadyExists(m)) if m.contains(pack.to_str().unwrap())),
+                "other bytes under {pack:?}: {refused:?}"
+            );
+        }
+        assert_eq!(s.get(Path::new("photos/a.jpg")).await.unwrap().as_ref(), photo);
+    }
+
+    /// **Packs arriving at once land one at a time**, so of two writes under
+    /// one name the second finds the first's pack held.
+    #[tokio::test]
+    async fn a_pack_lands_alone() {
+        let s = store();
+        let pack = format!("{PACK_PREFIX}/{:032x}", 1);
+        let landing = s.state.landing.lock().await;
+        let mut written = Box::pin(s.put_sealed(Path::new(&pack), b"a sealed pack"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut written).await.is_err(),
+            "a pack was written while another was landing"
+        );
+        drop(landing);
+        written.await.unwrap();
+        assert_eq!(s.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"a sealed pack");
+    }
+
+    /// **Whether a pack is held is asked of this device's shelf alone.** A
+    /// pack this device lacks lands as it was sent, and the drive it could be
+    /// fetched from is asked for nothing.
+    #[tokio::test]
+    async fn a_pack_that_arrives_is_looked_for_on_no_drive() {
+        let backing = MemoryObjectStorage::new();
+        let slot = crate::fetch::PackSlot::default();
+        let drive = Arc::new(AnsweringDrive { asked: Default::default() });
+        slot.lend(Arc::clone(&drive) as Arc<dyn crate::fetch::PackSource>);
+        let s = fetching(&backing, &slot);
+        let pack = format!("{PACK_PREFIX}/{:032x}", 1);
+        s.put_sealed(Path::new(&pack), b"a sealed pack").await.unwrap();
+        assert_eq!(backing.get_sealed(Path::new(&pack)).await.unwrap().as_ref(), b"a sealed pack");
+        assert_eq!(drive.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "the drive was asked for a pack that was arriving");
     }
 
     // ── a store over a retiring tree ────────────────────────────────────────

@@ -63,11 +63,13 @@ use std::path::Path;
 /// backend.
 pub struct SealedOnlyStorage<S> {
     inner: S,
+    /// Held by a pack while it lands ([`crate::packed::land_pack`]).
+    landing: tokio::sync::Mutex<()>,
 }
 
 impl<S> SealedOnlyStorage<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner }
+        Self { inner, landing: tokio::sync::Mutex::new(()) }
     }
 }
 
@@ -119,7 +121,8 @@ impl<S: ObjectStorage> ObjectStorage for SealedOnlyStorage<S> {
 }
 
 /// The sealed path is the whole point of a keyless node, so it forwards
-/// verbatim.
+/// verbatim, with the one rule a packed store keeps too: a pack held here is
+/// never replaced ([`crate::packed::land_pack`]).
 #[async_trait]
 impl<S: ObjectStorage + SealedObjectAccess> SealedObjectAccess for SealedOnlyStorage<S> {
     async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
@@ -127,6 +130,9 @@ impl<S: ObjectStorage + SealedObjectAccess> SealedObjectAccess for SealedOnlySto
     }
 
     async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+        if crate::packed::is_pack(&key.to_string_lossy()) {
+            return crate::packed::land_pack(&self.inner, &self.landing, self.inner.exists(key), key, blob).await;
+        }
         self.inner.put_sealed(key, blob).await
     }
 
@@ -225,5 +231,26 @@ mod tests {
         assert_eq!(s.metadata(key).await.unwrap().size, 4);
         s.delete(key).await.unwrap();
         assert!(!s.exists(key).await.unwrap());
+    }
+
+    /// **A keyless store never replaces a pack it holds**, as a packed store
+    /// never does: the bytes it holds, sent again, are answered as landed,
+    /// and other bytes under the pack's name are refused with the held ones
+    /// kept. Any other sealed object is replaced by a later write.
+    #[tokio::test]
+    async fn a_keyless_store_refuses_to_replace_a_pack_it_holds() {
+        let s = store();
+        for pack in ["_pack/i-1", "_pack/c-1"].map(Path::new) {
+            s.put_sealed(pack, b"a sealed pack").await.unwrap();
+            s.put_sealed(pack, b"a sealed pack").await.expect("the bytes it holds, sent again, are landed");
+            let refused = s.put_sealed(pack, b"other bytes..").await;
+            assert_eq!(s.get_sealed(pack).await.unwrap().as_ref(), b"a sealed pack", "the bytes of {pack:?} changed");
+            assert!(matches!(refused, Err(ObjectStorageError::AlreadyExists(_))), "{pack:?}: {refused:?}");
+        }
+        for other in ["_superblock/1-aa", "_tombstones", "blinded/xyz"].map(Path::new) {
+            s.put_sealed(other, b"one").await.unwrap();
+            s.put_sealed(other, b"two").await.unwrap();
+            assert_eq!(s.get_sealed(other).await.unwrap().as_ref(), b"two", "{other:?}");
+        }
     }
 }
