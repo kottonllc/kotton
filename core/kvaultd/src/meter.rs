@@ -36,7 +36,7 @@
 //! same listing, and the meter is the same meter.
 
 use kotton_store::StorageKey;
-use kotton_sys::store::SyncableStore;
+use kotton_sys::store::{ObjectStorageError, SyncableStore};
 use sqlx::{Row as _, SqlitePool};
 use std::collections::HashMap;
 use std::io;
@@ -58,11 +58,16 @@ struct Count {
     /// How many times a measure has set `bytes`, so a landing can tell whether
     /// one did since it began.
     measures: u64,
+    /// A write may have left the shelf holding more than `bytes` says
+    /// ([`Meter::answered_an_error`]), so the pool is measured before the
+    /// count is used. The next measure settles it.
+    unsettled: bool,
 }
 
 /// One object about to land on a shelf: what the shelf held under its key
-/// before ([`Meter::landing`]). Dropped without [`Meter::landed`], it counts
-/// nothing.
+/// before ([`Meter::landing`]). It ends in [`Meter::landed`] when the write
+/// answered that the object landed, and in [`Meter::answered_an_error`] when
+/// it answered anything else; dropped without either, it counts nothing.
 pub struct Landing {
     user_id: String,
     was: u64,
@@ -260,12 +265,13 @@ impl Meter {
         let count = map.entry(user_id.to_string()).or_default();
         count.bytes = held;
         count.measures += 1;
+        count.unsettled = false;
     }
 
     /// Bytes this vault believes it holds for a pool, `None` for a pool it has
-    /// not measured.
+    /// to measure to say: one never measured, or whose count is unsettled.
     pub fn held(&self, user_id: &str) -> Option<u64> {
-        self.held.read().unwrap().get(user_id).map(|count| count.bytes)
+        self.held.read().unwrap().get(user_id).filter(|count| !count.unsettled).map(|count| count.bytes)
     }
 
     /// Begin counting an object about to land under `key` on `shelf`, the
@@ -274,8 +280,8 @@ impl Meter {
     /// one key the second finds what the first left.
     ///
     /// A shelf that cannot say what it holds is read as holding nothing, so
-    /// the count may stand above what is held until the next measure, and
-    /// never below it.
+    /// an object it did hold is counted beside its old length: the count may
+    /// stand above what is held until the next measure, not below it.
     pub async fn landing(&self, user_id: &str, drive: &str, shelf: &dyn SyncableStore, key: &StorageKey) -> Landing {
         let lock = {
             let mut locks = self.landings.lock().unwrap();
@@ -298,8 +304,8 @@ impl Meter {
     ///
     /// A count that was measured since the landing began may already have the
     /// object at its new length. A smaller one is then not taken off a second
-    /// time: the count never falls below what is held, which would admit a
-    /// write past the quota.
+    /// time, which would leave the count below what is held and admit a write
+    /// past the quota.
     pub fn landed(&self, landing: Landing, now: u64) {
         let mut map = self.held.write().unwrap();
         let count = map.entry(landing.user_id).or_default();
@@ -310,12 +316,30 @@ impl Meter {
         }
     }
 
+    /// The write of `landing` answered something other than that it landed.
+    /// That does not say the shelf holds nothing of it: a bucket can keep an
+    /// object whose answer was lost. So `shelf` is asked again what it holds
+    /// under `key`, while nothing else lands in the drive, and the count moves
+    /// by the difference. A write refused before it reached the shelf left
+    /// what was there, and moves nothing.
+    ///
+    /// Where the shelf does not say, or says that an object it held is gone,
+    /// which no write does, the count is unsettled and the pool is measured
+    /// before it is used.
+    pub async fn answered_an_error(&self, landing: Landing, shelf: &dyn SyncableStore, key: &StorageKey) {
+        match shelf.metadata(key.as_path()).await {
+            Ok(held) => self.landed(landing, held.size),
+            Err(ObjectStorageError::NotFound(_)) if landing.was == 0 => {}
+            Err(_) => self.held.write().unwrap().entry(landing.user_id).or_default().unsettled = true,
+        }
+    }
+
     /// May a write of `incoming` bytes land in this pool, under this pool's
     /// own number? A write that brings the pool to exactly its quota lands;
     /// one byte past it is refused — `held + incoming <= quota`, the rule the
     /// single quota had. The pool's shelves — every drive it keeps — are
-    /// walked only when the cached count says no, so the answer at the
-    /// boundary is exact and the walk is not paid on every write.
+    /// walked only when the cached count says no or is unsettled, so the
+    /// answer at the boundary is exact and the walk is not paid on every write.
     pub async fn admits(
         &self,
         user_id: &str,
@@ -325,8 +349,9 @@ impl Meter {
         let Some(quota) = self.quota(user_id) else {
             return Ok(());
         };
-        let cached = self.held(user_id).unwrap_or(0);
-        if cached.saturating_add(incoming) <= quota {
+        let (cached, unsettled) =
+            self.held.read().unwrap().get(user_id).map_or((0, false), |count| (count.bytes, count.unsettled));
+        if !unsettled && cached.saturating_add(incoming) <= quota {
             return Ok(());
         }
         let measured = Self::measure_all(shelves).await;
@@ -349,7 +374,7 @@ mod tests {
     use kotton_store::fetch::Bytes;
     use kotton_store::MemoryObjectStorage;
     use kotton_sys::store::{
-        ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
+        ObjectMetadata, ObjectStorage, ObjectStorageResult, SealedObjectAccess,
     };
 
     /// Land `bytes` bytes under `key` on `shelf`, counted for `user_id`.
