@@ -394,7 +394,7 @@ pub async fn hold(ctx: &PeerContext, user_id: &str, caller: &str, holding: Holdi
         // A write whose first parts came before the take is refused at its
         // next part; what it left being reassembled goes now.
         let reassembling = format!("sealed:{tree}");
-        ctx.reassembly.lock().await.retain(|(user, slot, _, _), _| !(user == user_id && *slot == reassembling));
+        ctx.reassembly.lock().await.retain(|(user, slot, ..), _| !(user == user_id && *slot == reassembling));
     }
     Ok(answer)
 }
@@ -549,7 +549,7 @@ pub async fn retire(ctx: &PeerContext, user_id: &str, caller: &str, drive: MadeD
         }
     }
     let reassembling = format!("sealed:{tree}");
-    ctx.reassembly.lock().await.retain(|(user, slot, _, _), _| !(user == user_id && *slot == reassembling));
+    ctx.reassembly.lock().await.retain(|(user, slot, ..), _| !(user == user_id && *slot == reassembling));
     let Some(path) = path else {
         // Already as asked: the tree is gone. A retire answers what the vault
         // keeps afterwards, not whether this ask was the one that removed it,
@@ -788,7 +788,7 @@ mod tests {
                     offset as u64,
                     body.len() as u64,
                     hash,
-                    Some(&ctx.reassembly),
+                    Some((&ctx.reassembly, DEVICE)),
                 )
                 .await
                 .unwrap()
@@ -966,7 +966,7 @@ mod tests {
             0,
             body.len() as u64,
             blake3::hash(&body).to_hex().to_string(),
-            Some(&ctx.reassembly),
+            Some((&ctx.reassembly, B)),
         )
         .await
         .unwrap();

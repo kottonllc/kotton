@@ -256,16 +256,26 @@ pub async fn read_sealed(
     }
 }
 
-/// Server-side reassembly of chunked sealed writes, keyed by
-/// `(user_id, mount, path, content_hash)`.
+/// Server-side reassembly of chunked writes, keyed by
+/// `(user_id, mount, path, content_hash, sender)`.
 ///
 /// A large sealed object (a 16 MiB pack) exceeds the peer frame cap, so it
-/// arrives as a run of `WriteSealed` chunks. The content hash in the key means
-/// two writers pushing *different* content to one path never share a buffer, so
-/// they cannot interleave; identical content shares one buffer (idempotent).
+/// arrives as a run of `WriteSealed` chunks. A transfer is one sender's: two of
+/// a person's devices sending one object at once are two transfers, and neither
+/// one's chunks are read against how far the other has got. The content hash
+/// keeps one sender's writes of *different* content to one path apart too.
+///
+/// The sender is the key the connection proved at its handshake, as the door
+/// was told it, never anything a request says; `None` is this machine's own
+/// IPC, which names no peer. It is here and nowhere else: in memory, for as
+/// long as the transfer is in progress, and in no store, log line or answer.
+///
 /// Shared for the peer listener's lifetime.
 pub type SealedReassembly =
-    Arc<tokio::sync::Mutex<HashMap<(String, String, String, String), ReassemblyBuf>>>;
+    Arc<tokio::sync::Mutex<HashMap<TransferKey, ReassemblyBuf>>>;
+
+/// `(user_id, mount, path, content_hash, sender)`: see [`SealedReassembly`].
+type TransferKey = (String, String, String, String, Option<String>);
 
 /// One in-progress reassembly.
 pub struct ReassemblyBuf {
@@ -334,10 +344,20 @@ const STREAM_ABOVE_BYTES: u64 = 16 * 1024 * 1024;
 /// Reap a reassembly buffer a writer abandoned this long ago.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(120);
 
+/// How many transfers one peer may have in progress here at once.
+///
+/// A device sends one object at a time to each drive it syncs, and its engine
+/// runs four drives at once, so this is room for that and for what a broken
+/// pass left to be reaped. Past it a new transfer is refused, and the ones in
+/// progress go on; an object that arrives whole in one chunk is never held, so
+/// it is never refused for this.
+const MAX_TRANSFERS_PER_PEER: usize = 16;
+
 /// Store a sealed blob, reassembled from chunks and verified against its content
 /// hash before it is written.
 ///
-/// `reassembly` is `Some` on the peer path (chunks accumulate in the shared map)
+/// `reassembly` is `Some` on the peer path (chunks accumulate in the shared map,
+/// under the peer they came from: its `did:key`, as the transport admitted it)
 /// and `None` on the local path, which admits only a single complete chunk —
 /// there is no local chunked-write caller. See [`read_sealed`] for the
 /// caller-narrowing gap that applies here too.
@@ -352,7 +372,7 @@ pub async fn write_sealed(
     offset: u64,
     total_size: u64,
     content_hash: String,
-    reassembly: Option<&SealedReassembly>,
+    reassembly: Option<(&SealedReassembly, &str)>,
 ) -> io::Result<UserResponse> {
     let Some(user_store) = host.user_store(&user_id) else {
         return Ok(UserResponse::Error {
@@ -407,7 +427,7 @@ pub async fn write_sealed(
             blob
         }
         // Peer path: accumulate into the shared buffer for this transfer.
-        Some(map) => {
+        Some((map, sender)) => {
             // Slot 2 namespaces the reassembly so a VFS write and a sealed
             // write to the same path and hash cannot share a buffer. Sealed
             // writes still address a store, so theirs carries the mount; VFS
@@ -418,6 +438,7 @@ pub async fn write_sealed(
                 format!("sealed:{mount}"),
                 path.clone(),
                 content_hash.clone(),
+                Some(sender.to_string()),
             );
             // `None`: the sealed peer path stays whole-buffer, bounded by
             // MAX_SEALED_OBJECT_BYTES above. Streaming here would need the
@@ -459,7 +480,7 @@ pub async fn write_sealed(
 }
 
 /// Drop reassembly buffers whose writer has gone quiet past the TTL.
-fn reap_stale(map: &mut HashMap<(String, String, String, String), ReassemblyBuf>) {
+fn reap_stale(map: &mut HashMap<TransferKey, ReassemblyBuf>) {
     let now = Instant::now();
     map.retain(|_, b| now.duration_since(b.last_touch) < REASSEMBLY_TTL);
 }
@@ -489,7 +510,7 @@ pub(super) enum ChunkOutcome {
 /// and plaintext writes, so the two cannot drift.
 pub(super) async fn accept_chunk(
     map: &SealedReassembly,
-    key: &(String, String, String, String),
+    key: &TransferKey,
     chunk: &[u8],
     offset: u64,
     total_size: u64,
@@ -502,6 +523,13 @@ pub(super) async fn accept_chunk(
     // transfer already in flight would mean two destinations for one object.
     if offset == 0 {
         guard.remove(key);
+        // Only a peer's, and only one that stays open past this chunk.
+        if key.4.is_some()
+            && (chunk.len() as u64) < total_size
+            && guard.keys().filter(|open| open.4 == key.4).count() >= MAX_TRANSFERS_PER_PEER
+        {
+            return ChunkOutcome::Reject("too many transfers in progress from this device");
+        }
         let body = match new_sink {
             Some(sink) => ReassemblyBody::Streamed {
                 sink,
@@ -623,8 +651,9 @@ pub async fn list_sealed(
 /// Write a file, reassembled from chunks and verified against its content hash.
 ///
 /// A file over the IPC frame cap arrives as a run of chunks accumulated in
-/// `reassembly` (the local path always supplies it). A single complete chunk is
-/// the common small-file case and commits immediately.
+/// `reassembly` (the local path always supplies it), under the peer they came
+/// from, or `None` for this machine's own IPC. A single complete chunk is the
+/// common small-file case and commits immediately.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_file(
     host: &dyn StoreHost,
@@ -634,7 +663,7 @@ pub async fn write_file(
     offset: u64,
     total_size: u64,
     content_hash: String,
-    reassembly: Option<&SealedReassembly>,
+    reassembly: Option<(&SealedReassembly, Option<&str>)>,
 ) -> io::Result<UserResponse> {
     let user_store = match host.user_store(&user_id) {
         Some(store) => store,
@@ -694,12 +723,13 @@ pub async fn write_file(
             }
             data
         }
-        Some(map) => {
+        Some((map, sender)) => {
             let key = (
                 user_id.clone(),
                 "vfs".to_string(),
                 path.clone(),
                 content_hash.clone(),
+                sender.map(str::to_string),
             );
             match accept_chunk(map, &key, &data, offset, total_size, new_sink).await {
                 ChunkOutcome::NeedMore => return Ok(UserResponse::Ok),

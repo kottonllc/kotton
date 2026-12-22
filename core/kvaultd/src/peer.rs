@@ -310,7 +310,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 offset,
                 total_size,
                 content_hash,
-                Some(&ctx.reassembly),
+                Some((&ctx.reassembly, peer_did)),
             )
             .await;
             if matches!(resp, Ok(UserResponse::Ok)) {
@@ -773,6 +773,135 @@ mod tests {
             .await
             .expect("sam's device paired");
         db
+    }
+
+    /// A vault that keeps one pool, `alice`'s, and two of her devices paired
+    /// there, each by the key it connects as.
+    async fn a_vault_with_two_of_alices_devices(base: &std::path::Path) -> (crate::Vault, Peer, Peer) {
+        crate::instance::tests::created(base).await;
+        // Named and never bound: these cases ask the peer handler itself.
+        let (_, door) = crate::control::tests::a_door();
+        let vault = crate::Vault::new_with_base_and_secrets(
+            base.to_owned(),
+            door,
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .expect("a vault");
+        let ctx = &vault.control.peer;
+        let pool = kotton_store::runtime::user::UserStore::create(
+            "alice",
+            "did:key:zalice",
+            base.join("users").join("alice"),
+            kotton_store::runtime::UserKeys::keyless(),
+            ctx.runtime.shelves(),
+        )
+        .expect("alice's pool");
+        ctx.pools.insert("alice".into(), Arc::new(pool));
+        let mut devices = Vec::new();
+        for (name, seed) in [("laptop", 7u8), ("phone", 8u8)] {
+            let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]));
+            kotton_peer::daemon::db::insert_paired_node(&ctx.db, name, "alice", &key, "[]", 0, Some("full"))
+                .await
+                .expect("alice's device paired");
+            devices.push(Peer::Key(kotton_crypto::DidKeyMethod::from_public_key(&key).to_string()));
+        }
+        let second = devices.pop().unwrap();
+        (vault, devices.pop().unwrap(), second)
+    }
+
+    /// The chunk of `body` at `offset`, four bytes of it, as a device sends it.
+    fn chunk(path: &str, body: &[u8], offset: usize) -> VaultPeerRequest {
+        VaultPeerRequest::WriteSealed {
+            user_id: "alice".into(),
+            mount: "local".into(),
+            path: path.into(),
+            blob: body[offset..offset + 4].to_vec(),
+            domain_id: "domain".into(),
+            offset: offset as u64,
+            total_size: body.len() as u64,
+            content_hash: blake3::hash(body).to_hex().to_string(),
+        }
+    }
+
+    /// **Two of a person's devices send one object at once, and each transfer
+    /// completes.** Their chunks arrive in turn, in an order fixed here: the
+    /// second device begins after the first has, and each goes on from where
+    /// it was. Every chunk is taken, and the pool holds the object whole.
+    #[tokio::test]
+    async fn two_devices_sending_one_object_at_once_each_complete_their_transfer() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let body = *b"one sealed pack.";
+        let mut answers = Vec::new();
+        for offset in (0..body.len()).step_by(4) {
+            for (who, from) in [("first", &first), ("second", &second)] {
+                answers.push((who, offset, handle(&vault.control, from, chunk("_pack/i-1", &body, offset)).await));
+            }
+        }
+        assert!(answers.iter().all(|(_, _, a)| matches!(a, UserResponse::Ok)), "a chunk was refused: {answers:#?}");
+        let pool = vault.control.peer.pools.get("alice").unwrap();
+        assert_eq!(pool.read_sealed("local", "_pack/i-1").await.expect("the object"), body);
+        assert!(vault.control.peer.reassembly.lock().await.is_empty(), "a completed transfer was kept");
+    }
+
+    /// **What one device sends does not disturb another's transfer of the same
+    /// object.** With the first device's transfer half in, the second begins
+    /// one, sends a chunk out of its order and is refused for it, and begins
+    /// again and stops; the first's goes on and completes.
+    #[tokio::test]
+    async fn a_second_devices_chunks_do_not_disturb_the_firsts_transfer() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let body = *b"one sealed pack.";
+        let send = |from: &Peer, offset: usize| {
+            let (vault, from) = (&vault, from.clone());
+            async move { handle(&vault.control, &from, chunk("_pack/i-1", &body, offset)).await }
+        };
+        for offset in [0, 4] {
+            assert!(matches!(send(&first, offset).await, UserResponse::Ok), "the first's chunk at {offset}");
+        }
+        assert!(matches!(send(&second, 0).await, UserResponse::Ok), "the second begins");
+        match send(&second, 12).await {
+            UserResponse::Error { message } => assert_eq!(message, "out-of-order or inconsistent chunk"),
+            other => panic!("a chunk out of its sender's order was taken: {other:?}"),
+        }
+        assert!(matches!(send(&second, 0).await, UserResponse::Ok), "the second begins again");
+        for offset in [8, 12] {
+            let answer = send(&first, offset).await;
+            assert!(matches!(answer, UserResponse::Ok), "the first's chunk at {offset}: {answer:?}");
+        }
+        let pool = vault.control.peer.pools.get("alice").unwrap();
+        assert_eq!(pool.read_sealed("local", "_pack/i-1").await.expect("the object"), body);
+    }
+
+    /// **A device has at most sixteen transfers in progress at a vault.** The
+    /// seventeenth is refused at its first chunk; an object that arrives whole
+    /// in one chunk is still taken, another device still begins one, and one
+    /// of the sixteen goes on to its end, which makes room for another.
+    #[tokio::test]
+    async fn a_device_past_its_sixteen_transfers_is_refused_a_new_one_and_keeps_the_rest() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let body = *b"in two.."; // two chunks
+        let send = |from: &Peer, n: usize, offset: usize| {
+            let (vault, from) = (&vault, from.clone());
+            async move { handle(&vault.control, &from, chunk(&format!("_pack/i-{n}"), &body, offset)).await }
+        };
+        for n in 0..16 {
+            let answer = send(&first, n, 0).await;
+            assert!(matches!(answer, UserResponse::Ok), "transfer {n}: {answer:?}");
+        }
+        match send(&first, 16, 0).await {
+            UserResponse::Error { message } => assert_eq!(message, "too many transfers in progress from this device"),
+            other => panic!("a seventeenth transfer was begun: {other:?}"),
+        }
+        let whole = handle(&vault.control, &first, chunk("_superblock/1", b"once", 0)).await;
+        assert!(matches!(whole, UserResponse::Ok), "an object in one chunk: {whole:?}");
+        assert!(matches!(send(&second, 16, 0).await, UserResponse::Ok), "another device's transfer");
+        assert!(matches!(send(&first, 0, 0).await, UserResponse::Ok), "one of the sixteen, begun again");
+        assert!(matches!(send(&first, 0, 4).await, UserResponse::Ok), "one of the sixteen, to its end");
+        assert!(matches!(send(&first, 16, 0).await, UserResponse::Ok), "a transfer in the room it left");
     }
 
     /// **The longest sentence a vault sends a drive verb today is printed whole

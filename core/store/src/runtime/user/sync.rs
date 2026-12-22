@@ -6,7 +6,8 @@
 //! missing or newer, by `modified` timestamp (ties and timestamp-less objects
 //! go to local — push semantics). For a packed mount those keys are packs and
 //! generation-keyed superblocks — unique-named, immutable blobs — so the
-//! comparison is a set union that never destroys either side.
+//! comparison is a set union that never destroys either side, and a pack the
+//! remote already lists is never pushed to it again.
 //!
 //! Then it **reconciles**: packs carry the sealed history log, and
 //! replaying the union of this device's segments with a peer's rebuilds current
@@ -75,6 +76,12 @@ impl Outbound {
             }
         }
     }
+}
+
+/// Whether `key` names a pack, of content or of the index.
+fn is_pack(key: &StorageKey) -> bool {
+    use crate::packed::ObjectKind;
+    matches!(crate::packed::kind(key.as_str()), ObjectKind::ContentPack | ObjectKind::IndexPack)
 }
 
 /// What a device keeps of the drive a pass is with (kotton #55, pins): which
@@ -210,6 +217,10 @@ impl UserStore {
                     _ => false,
                 },
             };
+            // A pack is immutable and uniquely named, so one the remote lists is
+            // the one held here: it is never sent again, whichever copy is newer
+            // and whichever way the pass was told to go.
+            let wants_push = wants_push && !(remote_map.contains_key(key) && is_pack(key));
             let push = wants_push && outbound.admits(key);
             if wants_push && !push {
                 withheld += 1;
@@ -625,6 +636,45 @@ mod keep_tests {
             assert!(a.read_sealed("local", key).await.is_err(), "read_sealed admitted {key:?}");
         }
         assert!(!home.join("x").exists(), "write_sealed wrote `../x` beside the mount");
+    }
+
+    /// **A pass never pushes a pack the remote already lists.** A pushes a
+    /// file's packs to the drive and B pulls them, so B's copies are no older
+    /// than the drive's. B's next pass, in both directions or told to push,
+    /// sends none of them back; a pack of B's own, which the drive lacks,
+    /// crosses.
+    #[tokio::test]
+    async fn a_pass_never_pushes_a_pack_the_remote_already_lists() {
+        let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (device(&dir_a, "did:key:zA"), device(&dir_b, "did:key:zB"));
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        reach(&b, &the_drive, &dir_drive);
+        let listed = || async {
+            let packs = the_drive.list_sealed(Path::new(crate::packed::PACK_PREFIX)).await.unwrap();
+            packs.into_iter().map(|m| m.key).collect::<BTreeSet<String>>()
+        };
+        a.write_file("/photos/a.jpg", &noise(64 * 1024, 3)).await.unwrap();
+        pack_mount(&*a.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+        b.sync_mount("local", "drive", Some(SyncDirection::Pull), Outbound::PacksOnly).await.unwrap();
+
+        for direction in [None, Some(SyncDirection::Push)] {
+            b.write_file("/notes/b.md", format!("written before {direction:?}").as_bytes()).await.unwrap();
+            pack_mount(&*b.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+            let before = listed().await;
+            assert!(!before.is_empty(), "the drive lists no pack");
+            let pass = b.sync_mount("local", "drive", direction.clone(), Outbound::PacksOnly).await.unwrap();
+            let pushed: BTreeSet<String> = pass
+                .transfers
+                .iter()
+                .filter(|(way, key, _)| matches!(way, SyncDirection::Push) && key.starts_with(crate::packed::PACK_PREFIX))
+                .map(|(_, key, _)| key.clone())
+                .collect();
+            let again: Vec<&String> = pushed.intersection(&before).collect();
+            assert!(again.is_empty(), "a pass told {direction:?} pushed packs the drive listed: {again:?}");
+            assert!(!pushed.is_empty(), "a pass told {direction:?} pushed no pack of B's own");
+        }
     }
 
     /// **Nothing a setting says withholds the index** (kotton #171's rule: a

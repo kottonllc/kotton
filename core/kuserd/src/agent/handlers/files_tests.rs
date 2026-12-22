@@ -50,6 +50,9 @@ mod reassembly_tests {
         (dir, Arc::new(rt), users)
     }
 
+    /// The peer these chunks come from, as a transport would name it.
+    const SENDER: &str = "did:key:zsender";
+
     fn map() -> SealedReassembly {
         Arc::new(tokio::sync::Mutex::new(HashMap::new()))
     }
@@ -96,7 +99,7 @@ mod reassembly_tests {
                 off as u64,
                 total,
                 hash.clone(),
-                Some(reasm),
+                Some((reasm, SENDER)),
             )
             .await
             .unwrap();
@@ -177,7 +180,7 @@ mod reassembly_tests {
             0,
             blob.len() as u64,
             wrong,
-            Some(&reasm),
+            Some((&reasm, SENDER)),
         )
         .await
         .unwrap();
@@ -253,7 +256,7 @@ mod reassembly_tests {
                 offset,
                 total,
                 declared.clone(),
-                Some(&reasm),
+                Some((&reasm, None)),
             )
             .await
             .unwrap();
@@ -322,7 +325,7 @@ mod reassembly_tests {
                 offset,
                 total,
                 wrong.clone(),
-                Some(&reasm),
+                Some((&reasm, None)),
             )
             .await
             .unwrap();
@@ -383,7 +386,7 @@ mod reassembly_tests {
             0,
             8,
             hash.clone(),
-            Some(&reasm),
+            Some((&reasm, SENDER)),
         )
         .await
         .unwrap();
@@ -399,7 +402,7 @@ mod reassembly_tests {
             6,
             8,
             hash,
-            Some(&reasm),
+            Some((&reasm, SENDER)),
         )
         .await
         .unwrap();
@@ -449,7 +452,7 @@ mod reassembly_tests {
             0,
             over,
             "deadbeef".into(),
-            Some(&map()),
+            Some((&map(), None)),
         )
         .await
         .unwrap();
@@ -473,7 +476,7 @@ mod reassembly_tests {
             0,
             MAX_STREAMED_FILE_BYTES,
             blake3::hash(&head).to_hex().to_string(),
-            Some(&map()),
+            Some((&map(), None)),
         )
         .await
         .unwrap();
