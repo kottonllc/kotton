@@ -955,10 +955,10 @@ impl Holder {
     }
 
     /// The side that wrote `bytes`, begun again: `held` is the chain it held and `beside` those it
-    /// kept, in any order, each checked again as any chain is, and `now` what its clock reads as it
-    /// begins. It goes on from the time it had counted when it wrote. What passed since is not
-    /// counted, whatever the clock reads, for it did not see it pass. Bytes that are not the whole
-    /// of what a side wrote are refused, and so are other chains than it held and kept.
+    /// kept, in any order, and `now` what its clock reads as it begins. It goes on from the time it
+    /// had counted when it wrote. What passed since is not counted, whatever the clock reads, for it
+    /// did not see it pass. It is refused unless the bytes are whole and are what this side would
+    /// write for those chains, and the chains given are the ones the bytes name.
     pub fn read_back(bytes: &[u8], held: Chain, beside: Vec<Chain>, now: u64) -> Result<Self, NotReadBack> {
         let (body, whole) = bytes.split_last_chunk::<32>().ok_or(NotReadBack::NotWhole)?;
         if blake3::hash(body).as_bytes() != whole {
@@ -1051,7 +1051,7 @@ impl Holder {
             return Ok(Shown::Held);
         }
         let before = self.held.clone();
-        self.shows += 1;
+        self.shows = self.shows.saturating_add(1);
         for (_, d) in rotations(&chain, parting(&chain, &self.held)) {
             self.first_shown.entry(d).or_insert((self.now, self.shows));
         }

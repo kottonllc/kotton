@@ -1637,6 +1637,20 @@ fn what_is_written_is_refused_if_it_does_not_read_back_whole() {
     }
 }
 
+#[test]
+fn a_count_read_back_at_its_most_does_not_wrap() {
+    let (_, inception, t, mut n) = saved_and_rotated();
+    let (first, second) = (under_with_none(&inception, &mut n), under_with_none(&inception, &mut n));
+    let mut before = side(&t, T0);
+    (before.shows, before.now) = (u64::MAX, u64::MAX);
+    let mut after = restarted(&before, 0);
+    after.at(0);
+    after.at(u64::MAX);
+    after.shown(first.clone(), u64::MAX).unwrap();
+    after.shown(second.clone(), u64::MAX).unwrap();
+    assert!(after.beside().eq([&first, &second]), "the chain shown after is not ordered before the one shown earlier");
+}
+
 /// Over generated logs, a side ended and begun again before each show, its clock at a new
 /// reading each time, holds, keeps and answers at each what a side that ran on does.
 #[test]
