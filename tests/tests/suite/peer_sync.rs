@@ -288,16 +288,18 @@ async fn sync_pushes_files_in_subdirectories() {
     }
 }
 
-/// Push twice: both syncs push every object because the current push
-/// implementation does not compare content (it always overwrites remote with
-/// local). The `skipped` count is 0 because every key is locally present.
+/// Push twice: the second pass pushes every object the first did but the pack
+/// the remote now lists, which is immutable and is never pushed again. The file
+/// and the superblock are pushed again: a push does not compare content (it
+/// overwrites remote with local). The `skipped` count is 1, that pack.
 ///
 /// What is pushed is the file and, from the first pass on, the history log
 /// segment carrying this device's whole-keeper claim (one index pack, one
 /// superblock; [`assert_first_pass`]). The claim is written once, so the second
-/// pass writes no new segment and pushes exactly the set the first did.
-/// Equal sets prove no new segment because pack ids and superblock suffixes are
-/// random (`kotton_store::packed`), so a new segment could not reuse a key.
+/// pass writes no new segment: it pushes no index pack, and the one superblock
+/// the first did. That proves no new segment because pack ids and superblock
+/// suffixes are random (`kotton_store::packed`), so a new segment could not
+/// reuse a key, and one the remote does not list is pushed.
 ///
 /// Note: content-equality deduplication (ETags / SHA-256) is a performance
 /// optimisation deferred to a later sprint. M28 uses simple LWW by key presence.
@@ -332,7 +334,7 @@ async fn sync_mount_push_is_repeatable() {
         .expect("first sync");
     assert_first_pass(&mut env, &r1, 1).await;
 
-    // Second push — current implementation re-pushes (no content-equality check).
+    // Second push: all of it again (no content-equality check) but the pack.
     let r2 = env
         .client
         .sync_mount("alice", "local", "backup", Some(SyncDirection::Push))
@@ -340,9 +342,10 @@ async fn sync_mount_push_is_repeatable() {
         .expect("second sync");
     assert_eq!(
         pushed(&r2),
-        pushed(&r1),
-        "second sync re-pushes what the first did and no new segment (no dedup optimisation yet)"
+        Pushed { index_packs: BTreeSet::new(), ..pushed(&r1) },
+        "second sync re-pushes what the first did but the pack the remote lists, and no new segment"
     );
+    assert_eq!(r2.skipped, 1, "the pack the remote lists is skipped: {r2:?}");
     assert_eq!(r2.pulled, 0, "push-only: no pulls");
 }
 

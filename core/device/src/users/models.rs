@@ -248,7 +248,8 @@ pub async fn model_weights(
         }
     }
 
-    let buffer_key = (user_id, "model".to_string(), key.clone(), content_hash.clone());
+    // Weights come over this machine's own IPC alone, so no peer is the sender.
+    let buffer_key = (user_id, "model".to_string(), key.clone(), content_hash.clone(), None);
     let mismatch = |got: &str| UserResponse::Error {
         message: format!(
             "the weights hash to {got}, not the {content_hash} they were declared as; \

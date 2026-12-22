@@ -2848,7 +2848,7 @@ async fn handle_peer_request(
                 offset,
                 total_size,
                 content_hash,
-                Some(sealed_reassembly),
+                Some((sealed_reassembly, Some(peer_did))),
             )
             .await
         }
@@ -3003,7 +3003,7 @@ async fn handle_peer_request(
                 offset,
                 total_size,
                 content_hash,
-                Some(sealed_reassembly),
+                Some((sealed_reassembly, peer_did)),
             )
             .await
         }

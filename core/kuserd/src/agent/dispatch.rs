@@ -1529,7 +1529,7 @@ async fn answer_request(
                 offset,
                 total_size,
                 content_hash,
-                Some(file_reassembly),
+                Some((file_reassembly, None)),
             )
             .await
         }
