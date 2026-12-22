@@ -739,7 +739,8 @@ pub enum Shown {
     NotKept,
 }
 
-/// What a side answers for a chain ([`Holder::answer`]). Every instant is on the side's own clock.
+/// What a side answers for a chain ([`Holder::answer`]). Every instant is in the time the side has
+/// counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     /// It keeps nothing of the chain.
@@ -757,6 +758,15 @@ pub enum Answer {
     Holds { acted: Option<u64>, answer_until: Option<u64> },
     /// It keeps the chain beside the one it holds, and holds nothing of it through days.
     Kept,
+}
+
+/// Why what a side wrote was not read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotReadBack {
+    #[error("the bytes are not all of what a side wrote, and nothing else")]
+    NotWhole,
+    #[error("the chains are not those the side held and kept when it wrote")]
+    OtherChains,
 }
 
 /// When a side acted on a recovery rotation of the chain it holds, and whether it honoured the
@@ -783,14 +793,22 @@ struct KeptChain {
     left: Option<u64>,
 }
 
+/// A chain a side keeps, as it writes it: its last event, and [`KeptChain`]'s two instants.
+type KeptRow = ([u8; 32], (u64, u64), Option<u64>);
+
 /// A side that holds one chain of an identity and is shown others: version 1's rule.
 ///
-/// Its clock is handed to it, in seconds, and it counts only what it is told has passed: an
-/// instant earlier than one it was handed counts as that one, so a clock set back opens no period
-/// again. It keeps when it was first shown each recovery rotation, and each signers' root it has
-/// had in force with when that root was replaced there; a root is in force while the chain it
-/// holds ends under it. It names a root by the event that set it, never by its bytes: two events
-/// that carry the same bytes set two roots, each in force, replaced and in reach by its own event.
+/// Its clock is handed to it, in seconds, and is one that only runs and that nobody sets: how long
+/// the side, or its machine, has been running, and never the date. It counts only what passes
+/// between one reading and the next. A reading earlier than one it was handed counts as that one,
+/// so a clock set back opens no period again. What it keeps outlasts a restart
+/// ([`Holder::written`], [`Holder::read_back`]), and it then goes on from the time it had counted:
+/// the days it was off it did not see pass and does not count, and a clock set forward meanwhile
+/// ends no hold early. It keeps when it was first shown each recovery rotation, and each signers'
+/// root it has had in force with when that root was replaced there; a root is in force while the
+/// chain it holds ends under it. It names a root by the event that set it, never by its bytes: two
+/// events that carry the same bytes set two roots, each in force, replaced and in reach by its own
+/// event.
 ///
 /// It acts at once on an event that is no recovery rotation, as the order has it, and on a
 /// rotation whose backing is current. Any other rotation that extends the chain it holds, or that
@@ -824,8 +842,11 @@ pub struct Holder {
     held_shown: (u64, u64),
     /// The chains kept beside the one held, those shown first first.
     beside: Vec<KeptChain>,
-    /// The latest instant it was handed.
+    /// How much time it has counted: an instant of the side's own, from the first reading it was
+    /// handed on, across every restart.
     now: u64,
+    /// The latest reading it was handed since it last began.
+    reading: u64,
     /// How many chains it has been shown: the order among those shown at one instant.
     shows: u64,
     /// How many chains it was shown and did not keep.
@@ -880,6 +901,7 @@ impl Holder {
             held_shown: shown,
             beside,
             now,
+            reading: now,
             shows: 0,
             not_kept: 0,
             first_shown: BTreeMap::new(),
@@ -890,6 +912,104 @@ impl Holder {
             #[cfg(test)]
             moves: Vec::new(),
         }
+    }
+
+    /// What it keeps for the rule beside its chains, as bytes to keep with its log: how much time it
+    /// has counted, when it was first shown each recovery rotation it keeps, each signers' root it
+    /// has had in force and when that was replaced, when it acted on each rotation it holds and
+    /// whether it honoured its backing, which chains it keeps, since when, and which it left. It
+    /// names each by an event's digest: the chains are the log's to keep. A digest of the bytes ends
+    /// them, which tells what is damaged from what is whole, and not who wrote it.
+    pub fn written(&self) -> Vec<u8> {
+        let mut out = vec![WRITTEN];
+        out.extend(last(&self.held));
+        put_pair(&mut out, self.held_shown);
+        for n in [self.now, self.shows, self.not_kept] {
+            put(&mut out, n);
+        }
+        put(&mut out, self.beside.len() as u64);
+        for k in &self.beside {
+            out.extend(last(&k.chain));
+            put_pair(&mut out, k.shown);
+            put_instant(&mut out, k.left);
+        }
+        put(&mut out, self.first_shown.len() as u64);
+        for (d, &t) in &self.first_shown {
+            out.extend(d);
+            put_pair(&mut out, t);
+        }
+        put(&mut out, self.roots.len() as u64);
+        for (d, &t) in &self.roots {
+            out.extend(d);
+            put_instant(&mut out, t);
+        }
+        put(&mut out, self.acted.len() as u64);
+        for (d, a) in &self.acted {
+            out.extend(d);
+            put_instant(&mut out, a.on);
+            out.push(u8::from(a.honoured));
+        }
+        let whole = blake3::hash(&out);
+        out.extend(whole.as_bytes());
+        out
+    }
+
+    /// The side that wrote `bytes`, begun again: `held` is the chain it held and `beside` those it
+    /// kept, in any order, and `now` what its clock reads as it begins. It goes on from the time it
+    /// had counted when it wrote. What passed since is not counted, whatever the clock reads, for it
+    /// did not see it pass. It is refused unless the bytes are whole and are what this side would
+    /// write for those chains, and the chains given are the ones the bytes name.
+    pub fn read_back(bytes: &[u8], held: Chain, beside: Vec<Chain>, now: u64) -> Result<Self, NotReadBack> {
+        let (body, whole) = bytes.split_last_chunk::<32>().ok_or(NotReadBack::NotWhole)?;
+        if blake3::hash(body).as_bytes() != whole {
+            return Err(NotReadBack::NotWhole);
+        }
+        let given = last(&held);
+        let (tip, kept, mut side) = Self::parsed(&mut Reader(body), held, now).ok_or(NotReadBack::NotWhole)?;
+        if given != tip || kept.len() != beside.len() {
+            return Err(NotReadBack::OtherChains);
+        }
+        let mut beside: BTreeMap<[u8; 32], Chain> = beside.into_iter().map(|c| (last(&c), c)).collect();
+        for (tip, shown, left) in kept {
+            let chain = beside.remove(&tip).ok_or(NotReadBack::OtherChains)?;
+            side.beside.push(KeptChain { chain, shown, left });
+        }
+        // What it would write again is what was read: nothing follows it, and each value is in the
+        // one shape and place it is written in.
+        if side.written() != bytes {
+            return Err(NotReadBack::NotWhole);
+        }
+        Ok(side)
+    }
+
+    /// What `r` holds: the last event of the chain held, each chain kept by its last event with
+    /// when it was shown and left, and the side, with no chain beside `held` yet.
+    fn parsed(r: &mut Reader<'_>, held: Chain, now: u64) -> Option<([u8; 32], Vec<KeptRow>, Self)> {
+        if r.take()? != [WRITTEN] {
+            return None;
+        }
+        let mut side = Self::with_periods(held, now, HOLD, ANSWER);
+        side.beside.clear();
+        side.first_shown.clear();
+        side.roots.clear();
+        side.acted.clear();
+        let tip = r.take()?;
+        side.held_shown = r.pair()?;
+        (side.now, side.shows, side.not_kept) = (r.number()?, r.number()?, r.number()?);
+        let mut kept = Vec::new();
+        for _ in 0..r.number()? {
+            kept.push((r.take()?, r.pair()?, r.instant()?));
+        }
+        for _ in 0..r.number()? {
+            side.first_shown.insert(r.take()?, r.pair()?);
+        }
+        for _ in 0..r.number()? {
+            side.roots.insert(r.take()?, r.instant()?);
+        }
+        for _ in 0..r.number()? {
+            side.acted.insert(r.take()?, Acted { on: r.instant()?, honoured: r.flag()? });
+        }
+        Some((tip, kept, side))
     }
 
     /// The chain it holds.
@@ -907,16 +1027,19 @@ impl Holder {
         self.not_kept
     }
 
-    /// The side told its clock reads `now`. Each hold that ends by then is weighed at the instant
-    /// it ends, the earliest first.
+    /// The side told its clock reads `now`: it counts what passed since the latest reading it was
+    /// handed. Each hold that ends by then is weighed at the instant it ends, the earliest first.
     pub fn at(&mut self, now: u64) {
+        let passed = now.saturating_sub(self.reading);
+        self.reading = self.reading.max(now);
+        let now = self.now.saturating_add(passed);
         while let Some(due) =
             self.first_shown.values().map(|&(t, _)| t.saturating_add(self.hold_for)).filter(|&d| d > self.now && d <= now).min()
         {
             self.now = due;
             self.settle();
         }
-        self.now = self.now.max(now);
+        self.now = now;
         self.settle();
     }
 
@@ -928,7 +1051,7 @@ impl Holder {
             return Ok(Shown::Held);
         }
         let before = self.held.clone();
-        self.shows += 1;
+        self.shows = self.shows.saturating_add(1);
         for (_, d) in rotations(&chain, parting(&chain, &self.held)) {
             self.first_shown.entry(d).or_insert((self.now, self.shows));
         }
@@ -1249,6 +1372,61 @@ impl Holder {
         kept.sort_unstable();
         kept.into_iter().map(|j| k.at(j).1).collect()
     }
+}
+
+/// The first byte of what a side writes: the shape of the rest.
+const WRITTEN: u8 = 1;
+
+fn put(out: &mut Vec<u8>, n: u64) {
+    out.extend(n.to_be_bytes());
+}
+
+fn put_pair(out: &mut Vec<u8>, (t, n): (u64, u64)) {
+    put(out, t);
+    put(out, n);
+}
+
+fn put_instant(out: &mut Vec<u8>, t: Option<u64>) {
+    out.push(u8::from(t.is_some()));
+    put(out, t.unwrap_or(0));
+}
+
+/// What is left to read of what a side wrote. Each value is none where the bytes end before it.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (first, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*first)
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        self.take().map(u64::from_be_bytes)
+    }
+
+    fn pair(&mut self) -> Option<(u64, u64)> {
+        Some((self.number()?, self.number()?))
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.take()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    fn instant(&mut self) -> Option<Option<u64>> {
+        let is = self.flag()?;
+        let t = self.number()?;
+        Some(is.then_some(t))
+    }
+}
+
+/// The digest of the last event `c` holds, which covers every event before it.
+fn last(c: &Chain) -> [u8; 32] {
+    c.at(c.len() - 1).1
 }
 
 /// How many events `a` and `b` share from their inception.
