@@ -6,7 +6,7 @@ use super::*;
 use crate::kept_pair::KeptSigningKey;
 use ed25519_dalek::Signer as _;
 use kotton_wire::kel::form1::{
-    commitment, device_root, signer_blind, signers_path, signers_root, Change, Key, Whole, MAX_SIGNER_PATH,
+    commitment, device_root, signer_blind, signers_path, signers_root, Change, FormError, Key, Whole, MAX_SIGNER_PATH,
 };
 
 const VECTORS: &str = include_str!("../../../../../wire/vectors/kel-event-v1.txt");
@@ -614,7 +614,9 @@ struct Written {
 }
 
 fn device_key(n: u8) -> Key {
-    Key::ed25519(ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes())
+    static KEYS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
+    let key = |n: u8| Key::ed25519(ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes());
+    KEYS.get_or_init(|| (0..=255).map(key).collect())[usize::from(n)].clone()
 }
 
 /// An authority of kind 1 made from `n`, or of a kind not known.
@@ -1084,16 +1086,22 @@ impl Written {
 
     /// The same, by the authority `by`.
     fn rotated_under(&self, made: Made, n: &mut u8, devices: Vec<u8>, salt: [u8; 32], by: &Authority) -> Self {
+        self.drawn_under(made, n, devices, salt, by, &[]).unwrap()
+    }
+
+    /// The same, committing `others` too, or why the form refuses it: `devices` drawn may not be in
+    /// the order it names them.
+    fn drawn_under(&self, made: Made, n: &mut u8, devices: Vec<u8>, salt: [u8; 32], by: &Authority, others: &[Authority]) -> Result<Self, FormError> {
         let mut w = self.clone();
         let by = by.clone();
         *n += 1;
         let next = authority(*n, false);
-        w.authorities = vec![next.clone()];
+        w.authorities = sorted_by_leaf([others, &[next]].concat());
         w.spent.push(by.leaf());
         let keys: Vec<Key> = devices.iter().map(|&k| device_key(k)).collect();
         let c = Covered {
             signers_root: signers_root(&salt, &keys).unwrap(),
-            commitment: commitment(&[next.leaf()]).unwrap(),
+            commitment: commitment(&w.authorities.iter().map(Authority::leaf).collect::<Vec<_>>()).unwrap(),
             device_root: Some(device_root(&salt, Change::Admitted, &keys).unwrap()),
             authority_leaf: Some(by.leaf()),
             made,
@@ -1112,9 +1120,9 @@ impl Written {
         w.salt = salt;
         w.ended = by.kind != AUTHORITY_PHRASE || matches!(made, Made::NotKnown(_));
         let event = Event::new(c, sigs, w.authorities.clone(), Devices::Whole(Whole::new(salt, Change::Admitted, keys)));
-        event.well_formed().unwrap();
+        event.well_formed()?;
         w.events.push(event);
-        w
+        Ok(w)
     }
 
     /// The chain with an event that adds one authority, under the root of the event before.
@@ -1951,8 +1959,8 @@ fn digests(c: &Chain, from: usize, to: usize) -> Vec<[u8; 32]> {
 }
 
 /// Of what an initiator the side has not admitted shows, it keeps 64 events from the parting,
-/// however often it is shown more, and no more of them once the side leaves its own chain for
-/// one that parts lower.
+/// however often it is shown more, and 64 from where the two then part once the side leaves its own
+/// chain for one that parts lower and stands over it.
 #[test]
 fn of_a_chain_an_initiator_not_admitted_shows_64_events_are_kept_and_no_more_after_the_parting_moves_down() {
     let (saved, mut n) = saved();
@@ -1977,7 +1985,7 @@ fn of_a_chain_an_initiator_not_admitted_shows_64_events_are_kept_and_no_more_aft
     assert_eq!(parting(&theirs, side.held()), saved.events.len(), "the parting moved down");
     shows(&mut side, saved.events.len(), T0 + HOLD);
     let kept = side.beside().find(|k| is_prefix(k, &theirs)).unwrap();
-    assert_eq!(kept.len(), parted + MAX_KEPT_EVENTS, "the events the side held itself, and 64 it did not");
+    assert_eq!(kept.len(), saved.events.len() + MAX_KEPT_EVENTS, "64 from the parting, of those the side held itself among them");
 }
 
 /// A chain that parts from the one held, 100 events and then a recovery made alone, shown by a
@@ -2028,6 +2036,11 @@ fn a_recovery_beneath_100_events_an_admitted_device_shows_is_held_from_the_first
     assert_eq!(side.held(), &long);
 }
 
+/// When the side last left `k` at a recovery.
+fn left_on(k: &KeptChain) -> Option<u64> {
+    k.left.map(|(t, _)| t)
+}
+
 /// `side` shown `count` recoveries made alone over the saved chain at `at`, and those chains: all
 /// of one standing.
 fn shown_equals(side: &mut Holder, saved: &Written, n: &mut u8, count: usize, at: u64) -> Vec<Chain> {
@@ -2072,7 +2085,7 @@ fn a_chain_left_between_two_equals_is_left_at_a_recovery() {
     let p = saved.rotated(Made::BesideDevice, &mut n).chain();
     assert_eq!(side.shown(p, T0 + HOLD + DAY, true), Ok(Shown::Replaced));
     assert_eq!(side.beside().collect::<Vec<_>>(), vec![&t]);
-    assert_eq!(side.beside[0].left, Some(T0 + HOLD + DAY));
+    assert_eq!(left_on(&side.beside[0]), Some(T0 + HOLD + DAY));
 }
 
 /// Two chains left at recoveries a day apart are neither of them dropped while their days run,
@@ -2145,7 +2158,7 @@ fn a_chain_left_at_a_recovery_twice_is_kept_for_30_days_from_the_later() {
     side.at(T0 + HOLD + 2 * DAY);
     assert_eq!(side.held(), &top);
     let kept = side.beside.iter().find(|k| k.chain == further).unwrap();
-    assert_eq!(kept.left, Some(T0 + HOLD + 2 * DAY));
+    assert_eq!(left_on(kept), Some(T0 + HOLD + 2 * DAY));
 }
 
 /// Where a side left 16 chains at recoveries inside 30 days and holds one rotation more, every
@@ -2190,14 +2203,18 @@ fn where_every_kept_chain_is_one_it_never_drops_and_none_is_held_beneath_another
 
 impl Written {
     /// The chain with an event that sets a root carrying the bytes `devices` and `salt` make: a
-    /// device event or a recovery rotation, drawn.
+    /// device event or a recovery rotation, drawn, and drawn again where the form refuses the
+    /// rotation.
     fn restating(&self, d: &mut Draw, n: &mut u8, devices: Vec<u8>, salt: [u8; 32]) -> Self {
-        if d.below(2) == 0 {
-            let named = devices[d.below(devices.len())];
-            self.device_event(Change::Admitted, named, salt, devices)
-        } else {
+        loop {
+            if d.below(2) == 0 {
+                let named = devices[d.below(devices.len())];
+                return self.device_event(Change::Admitted, named, salt, devices);
+            }
             let made = if d.below(2) == 0 { Made::Alone } else { Made::BesideDevice };
-            self.rotated_to(made, n, devices, salt)
+            if let Ok(w) = self.drawn_under(made, n, devices.clone(), salt, &self.authorities[0], &[]) {
+                return w;
+            }
         }
     }
 
@@ -2601,7 +2618,13 @@ fn a_side_takes_nothing_from_a_rotation_it_could_not_check() {
     assert!(marked_runs > 0);
 }
 
-/// How many generated logs of long chains a side is shown, and how many shows of each.
+/// How many of something a property runs over: what the environment's `name` says, or `default`.
+fn how_many(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is a number")))
+}
+
+/// How many generated logs of long chains a side is shown, where `KOTTON_KEL_LONG_LOGS` does not
+/// say, and how many shows of each.
 const LONG_LOGS: u64 = 20;
 const LONG_SHOWS: usize = 24;
 
@@ -2639,7 +2662,7 @@ fn long_log(seed: u64) -> Vec<Written> {
 #[test]
 fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admitted_showed() {
     let (mut shows, mut longer, mut most, mut moved_down) = (0, 0, 0, 0);
-    for seed in 0..LONG_LOGS {
+    for seed in 0..how_many("KOTTON_KEL_LONG_LOGS", LONG_LOGS) {
         let chains = chains_of(seed, &long_log(seed));
         let mut d = Draw(seed ^ 0x40);
         let mut side = Holder::new(chains[0].clone(), T0);
@@ -2708,7 +2731,7 @@ fn a_chain_within_64_events_is_weighed_and_kept_alike_whoever_shows_it() {
 /// was between two equals. Every chain left so in 30 days is kept and marked with its last day.
 #[test]
 fn a_side_marks_every_chain_it_left_at_a_recovery_and_no_other() {
-    let (mut marked, mut others, mut several) = (0, 0, 0);
+    let (mut marked, mut others, mut several, mut not_admitted) = (0, 0, 0, 0);
     for (seed, history) in (0..CLOCKED).flat_map(|seed| (0..4).map(move |h| (seed, h))) {
         let chains = chains_of(seed, &clocked_log(seed));
         let mut d = Draw(seed ^ (history << 32) ^ 0x1ef7);
@@ -2716,7 +2739,10 @@ fn a_side_marks_every_chain_it_left_at_a_recovery_and_no_other() {
         let mut t = T0;
         for _ in 0..24 {
             t += d.below(8) as u64 * DAY;
-            side.shown(chains[d.below(chains.len())].clone(), t, true).unwrap();
+            // One show in three is by an initiator the side has not admitted.
+            let admitted = d.below(3) != 0;
+            not_admitted += usize::from(!admitted);
+            side.shown(chains[d.below(chains.len())].clone(), t, admitted).unwrap();
             let left: Vec<(u64, &Chain, bool)> = side
                 .moves
                 .iter()
@@ -2727,7 +2753,7 @@ fn a_side_marks_every_chain_it_left_at_a_recovery_and_no_other() {
                 })
                 .collect();
             for k in &side.beside {
-                if let Some(at) = k.left {
+                if let Some(at) = left_on(k) {
                     assert!(left.iter().any(|(t, from, recovery)| *recovery && *t == at && is_prefix(from, &k.chain)), "seed {seed}: marked by no such move");
                 }
             }
@@ -2737,15 +2763,771 @@ fn a_side_marks_every_chain_it_left_at_a_recovery_and_no_other() {
                 others += usize::from(running && !recovery);
                 if running && *recovery {
                     in_reach += 1;
-                    assert!(side.beside.iter().any(|k| is_prefix(from, &k.chain) && k.left >= Some(*at)), "seed {seed}: left at a recovery {} days ago", (side.now - at) / DAY);
+                    assert!(side.beside.iter().any(|k| is_prefix(from, &k.chain) && left_on(k) >= Some(*at)), "seed {seed}: left at a recovery {} days ago", (side.now - at) / DAY);
                 }
             }
             marked += in_reach;
             several += usize::from(in_reach > 1);
         }
     }
-    eprintln!("a_side_marks_every_chain_it_left...: {marked} left at a recovery, {several} times more than one, {others} left otherwise");
-    assert!(marked > 0 && others > 0 && several > 0);
+    eprintln!("a_side_marks_every_chain_it_left...: {marked} left at a recovery, {several} times more than one, {others} left otherwise; {not_admitted} shows by an initiator not admitted");
+    assert!(marked > 0 && others > 0 && several > 0 && not_admitted > 0);
+}
+
+// ── A chain counted again ────────────────────────────────────────────────────
+
+impl Written {
+    /// The chain with an authority added, `more` device events and a recovery rotation by the
+    /// authority added, made `made`: one that does not count where the chain parts before it.
+    fn by_one_added(&self, more: usize, made: Made, d: &mut Draw, n: &mut u8) -> Self {
+        let more = self.added(n).longer(more, d);
+        let by = authority(*n, false);
+        *n += 1;
+        let device = *n;
+        more.rotated_under(made, n, vec![device], [device; 32], &by)
+    }
+}
+
+/// What a side keeps of `c` when it counts it again: 64 events from `parting`, and the last event
+/// of `c`, a rotation.
+fn counted_from(c: &Chain, parting: usize) -> Vec<[u8; 32]> {
+    let mut kept = digests(c, parting, parting + MAX_KEPT_EVENTS);
+    kept.push(last(c));
+    kept
+}
+
+/// A side that held a chain of 102 events under a recovery made alone, shown at [`T0`], until the
+/// person's own recovery beside their device stood over it a day later: the side, the saved chain,
+/// the chain it was holding and the one it took.
+fn counted_again() -> (Holder, Written, Written, Chain, Draw, u8) {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1078);
+    let long = saved.by_one_added(100, Made::Alone, &mut d, &mut n);
+    let mut side = side(&saved, T0);
+    // The addition and the 100 events are taken when shown, so a chain that parts beneath them is
+    // held first.
+    let first = std::iter::repeat_with(|| saved.longer(1, &mut d)).find(|w| over(&w.chain(), &beginning(&long.chain(), 3))).unwrap();
+    let beside = first.rotated(Made::BesideDevice, &mut n).chain();
+    side.shown(first.chain(), T0, true).unwrap();
+    assert_eq!(side.shown(long.chain(), T0, true), Ok(Shown::Holding));
+    assert_eq!(side.kept_events(0), digests(&long.chain(), 2, 104), "whole while the chain held does not stand over it");
+    assert_eq!(side.shown(beside.clone(), T0 + DAY, true), Ok(Shown::Extended));
+    (side, saved, long, beside, d, n)
+}
+
+#[test]
+fn a_chain_the_held_chain_comes_to_stand_over_is_counted_again_with_its_rotation_and_its_day() {
+    let (mut side, _, long, held, _, _) = counted_again();
+    let long = long.chain();
+    assert_eq!(side.kept_events(0), counted_from(&long, 2), "64 events and the rotation above them");
+    assert_eq!(side.first_shown[&last(&long)].0, T0, "with the day it was first shown");
+    assert_eq!(side.answer(&long), Answer::Kept);
+    // It acts on nothing kept so, and shown the chain again it knows the rotation and its day.
+    side.at(T0 + 8 * DAY);
+    assert_eq!(side.held(), &held);
+    assert_eq!(side.shown(long.clone(), T0 + 9 * DAY, true), Ok(Shown::KeptBeside));
+    assert_eq!((side.held(), side.beside().len()), (&held, 1));
+    assert_eq!(side.first_shown[&last(&long)].0, T0);
+    assert_eq!(side.kept_events(0), counted_from(&long, 2));
+}
+
+#[test]
+fn a_chain_the_held_chain_does_not_stand_over_is_never_cut() {
+    let (mut side, saved, _, held, mut d, mut n) = counted_again();
+    // Its rotation counts where the two part, as the held chain's does: the two are equal.
+    let equal = saved.longer(200, &mut d).rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(equal.clone(), T0 + 2 * DAY, true), Ok(Shown::LeftEqual));
+    side.at(T0 + 400 * DAY);
+    assert_eq!(side.held(), &held);
+    assert_eq!(side.kept_events(1), digests(&equal, 2, equal.len()));
+}
+
+#[test]
+fn a_chain_the_held_chain_stands_over_is_whole_while_its_backing_is_honoured_and_not_a_second_more() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(2);
+    let mut side = side(&saved, T0);
+    // The saved chain's root is replaced at T0, and honoured for 30 days from then.
+    let first = saved.longer(1, &mut d);
+    side.shown(first.chain(), T0, true).unwrap();
+    side.shown(first.rotated(Made::BesideDevice, &mut n).chain(), T0, true).unwrap();
+    let long = saved.by_one_added(100, Made::BesideDevice, &mut d, &mut n).chain();
+    assert_eq!(side.shown(long.clone(), T0 + DAY, true), Ok(Shown::KeptBeside));
+    side.at(T0 + ANSWER - 1);
+    assert_eq!(side.kept_events(0), digests(&long, 2, long.len()));
+    side.at(T0 + ANSWER);
+    assert_eq!(side.kept_events(0), counted_from(&long, 2));
+}
+
+#[test]
+fn a_chain_left_at_a_recovery_is_whole_for_30_days_and_not_a_second_more() {
+    let (saved, mut n) = saved();
+    let own = saved.longer(100, &mut Draw(3)).chain();
+    let mut side = Holder::new(own.clone(), T0);
+    side.shown(saved.rotated(Made::Alone, &mut n).chain(), T0, true).unwrap();
+    side.at(T0 + HOLD + ANSWER - 1);
+    assert_eq!(side.kept_events(0), digests(&own, 2, own.len()));
+    side.at(T0 + HOLD + ANSWER);
+    assert_eq!(side.kept_events(0), digests(&own, 2, 2 + MAX_KEPT_EVENTS), "it holds no rotation");
+}
+
+#[test]
+fn a_rotation_kept_above_is_kept_when_the_held_chain_comes_to_hold_every_event_kept_beneath_it() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(7);
+    let long = saved.by_one_added(100, Made::Alone, &mut d, &mut n);
+    let first = std::iter::repeat_with(|| saved.longer(1, &mut d)).find(|w| over(&w.chain(), &beginning(&long.chain(), 3))).unwrap();
+    let mut side = side(&saved, T0);
+    side.shown(first.chain(), T0, true).unwrap();
+    side.shown(first.rotated(Made::Alone, &mut n).chain(), T0, true).unwrap();
+    let words = saved.authorities[0].clone();
+    // An answer by the same words beside a device, over an event of the long chain past those kept.
+    n += 1;
+    let device = n;
+    let taken = rebuild(&long.events[..80]).rotated_under(Made::BesideDevice, &mut n, vec![device], [device; 32], &words).chain();
+    let long = long.chain();
+    side.shown(long.clone(), T0, true).unwrap();
+    side.at(T0 + HOLD);
+    let i = side.beside().position(|k| is_prefix(k, &long)).unwrap();
+    assert_eq!(side.kept_events(i), counted_from(&long, 2));
+    assert_eq!(side.shown(taken.clone(), T0 + 8 * DAY, true), Ok(Shown::Replaced));
+    assert_eq!(side.held(), &taken);
+    let i = side.beside().position(|k| is_prefix(k, &long)).expect("still kept");
+    assert_eq!(side.kept_events(i), [last(&long)], "of it the held chain holds the rest");
+    // Shown again, whole: the two part past the events that were kept, and are equal there.
+    assert_eq!(side.shown(long.clone(), T0 + 9 * DAY, true), Ok(Shown::LeftEqual));
+    assert!(side.beside().any(|k| k == &long));
+    assert_eq!(side.first_shown[&last(&long)].0, T0);
+}
+
+#[test]
+fn two_chains_that_share_the_events_kept_are_two_where_their_rotations_differ_and_one_where_they_hold_none() {
+    let (mut side, _, long, _, mut d, mut n) = counted_again();
+    let stem = rebuild(&long.events[..80]);
+    let by = stem.authorities.iter().find(|a| !long.events[1].committed_authorities().unwrap().contains(a)).unwrap().clone();
+    n += 1;
+    let device = n;
+    let other = stem.longer(1, &mut d).rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain();
+    assert_eq!(side.shown(other.clone(), T0 + 2 * DAY, true), Ok(Shown::KeptBeside));
+    assert_eq!((side.kept_events(0), side.kept_events(1)), (counted_from(&long.chain(), 2), counted_from(&other, 2)));
+    // One that holds no rotation is, as kept, a beginning of either.
+    assert_eq!(side.shown(stem.longer(9, &mut d).chain(), T0 + 2 * DAY, true), Ok(Shown::KeptBeside));
+    assert_eq!((side.beside().len(), side.not_kept()), (2, 0));
+    // Both end at one event, and are told apart when read back.
+    let after = restarted(&side, 0);
+    assert_eq!((after.kept_events(0), after.kept_events(1)), (side.kept_events(0), side.kept_events(1)));
+    assert_eq!(after.written(), side.written());
+}
+
+/// What `side` would write in the shape before this one: each chain with one instant for when it
+/// was left, no rotation above the events kept, no order among those left, no mark on the held.
+fn in_form_1(side: &Holder) -> Vec<u8> {
+    let mut out = vec![1];
+    out.extend(last(&side.held));
+    put_pair(&mut out, side.held_shown);
+    for n in [side.now, side.shows, side.not_kept, side.beside.len() as u64] {
+        put(&mut out, n);
+    }
+    for k in &side.beside {
+        out.extend(last(&k.chain));
+        put_pair(&mut out, k.shown);
+        put_instant(&mut out, left_on(k));
+    }
+    put(&mut out, side.first_shown.len() as u64);
+    for (d, &t) in &side.first_shown {
+        out.extend(d);
+        put_pair(&mut out, t);
+    }
+    put(&mut out, side.roots.len() as u64);
+    for (d, &t) in &side.roots {
+        out.extend(d);
+        put_instant(&mut out, t);
+    }
+    put(&mut out, side.acted.len() as u64);
+    for (d, a) in &side.acted {
+        out.extend(d);
+        put_instant(&mut out, a.on);
+        out.push(u8::from(a.honoured));
+    }
+    let whole = blake3::hash(&out);
+    out.extend(whole.as_bytes());
+    out
+}
+
+#[test]
+fn a_record_in_the_earlier_form_is_refused_and_one_in_this_form_reads_back() {
+    let (saved, mut n) = saved();
+    let own = saved.longer(100, &mut Draw(4));
+    for mut side in [side(&saved, T0), side(&own, T0), counted_again().0] {
+        side.shown(saved.rotated(Made::Alone, &mut n).chain(), T0 + DAY, true).unwrap();
+        for at in [T0 + DAY, T0 + DAY + HOLD, T0 + DAY + HOLD + ANSWER] {
+            side.at(at);
+            assert_eq!(restarted(&side, 0).written(), side.written());
+            let read = Holder::read_back(&in_form_1(&side), side.held().clone(), side.beside().cloned().collect(), 0);
+            assert_eq!(read.map(|_| ()), Err(NotReadBack::NotWhole));
+        }
+    }
+}
+
+#[test]
+fn the_first_whose_backing_is_honoured_is_read_among_chains_the_held_chain_does_not_stand_over() {
+    let (saved, mut n) = saved();
+    let grown = saved.admitted(&mut n);
+    let t = saved.rotated(Made::BesideDevice, &mut n);
+    let mut side = side(&saved, T0);
+    side.shown(grown.chain(), T0, true).unwrap();
+    side.shown(t.chain(), T0, true).unwrap();
+    side.at(T0 + HOLD);
+    assert_eq!(side.held(), &t.chain());
+    // Honoured, shown before any other and stood over.
+    let under = saved.by_one_added(0, Made::BesideDevice, &mut Draw(5), &mut n).chain();
+    assert_eq!(side.shown(under.clone(), T0 + HOLD, true), Ok(Shown::KeptBeside));
+    shown_equals(&mut side, &saved, &mut n, MAX_KEPT_CHAINS - 2, T0 + HOLD);
+    let equal = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(equal.clone(), T0 + HOLD + DAY, true), Ok(Shown::LeftEqual), "the last shown, and the first honoured");
+    assert_eq!(side.answer(&under), Answer::NotKept);
+    shown_equals(&mut side, &saved, &mut n, 1, T0 + HOLD + DAY);
+    assert_eq!(side.answer(&equal), Answer::Kept);
+}
+
+/// The mark follows the chain: back in the chain held, and left again by a move that takes no
+/// rotation, a chain left at a recovery is one for its 30 days. The moves are made one by one: what
+/// is shown here is what each keeps of the mark.
+#[test]
+fn a_chain_left_at_a_recovery_stays_so_when_held_again_and_left_by_another_move() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(6);
+    let own = saved.longer(100, &mut d);
+    let mut side = side(&own, T0);
+    let t = saved.rotated(Made::Alone, &mut n).chain();
+    side.shown(t.clone(), T0, true).unwrap();
+    side.at(T0 + HOLD);
+    assert_eq!(side.beside.iter().map(left_on).collect::<Vec<_>>(), [Some(T0 + HOLD)]);
+    // Held again, with a further event, and across a restart.
+    side.now += DAY;
+    side.act(own.longer(1, &mut d).chain());
+    side = restarted(&side, 0);
+    // Left for one that parts past its end: it is a beginning of that one too, and no chain left.
+    let past = own.longer(1, &mut d).chain();
+    side.act(past);
+    assert!(side.beside.iter().all(|k| k.chain == t || k.left.is_none()));
+    // Left for one that parts within it, by no rotation.
+    side.act(rebuild(&own.events[..50]).longer(1, &mut d).chain());
+    let kept: Vec<_> = side.beside.iter().filter(|k| is_prefix(&own.chain(), &k.chain)).map(left_on).collect();
+    assert_eq!(kept, [None, Some(T0 + HOLD)], "the day it was left at the recovery");
+}
+
+#[test]
+fn of_two_chains_left_at_one_instant_the_one_left_last_is_dropped_and_not_the_one_shown_last() {
+    let (saved, mut n) = saved();
+    let mut more = saved.clone();
+    let mut rungs: Vec<Chain> = Vec::new();
+    for _ in 0..MAX_KEPT_CHAINS + 1 {
+        more = more.added(&mut n);
+        let by = authority(n, false);
+        n += 1;
+        let device = n;
+        rungs.push(more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain());
+    }
+    rungs.reverse();
+    let top = rungs.pop().unwrap();
+    // The side goes on with a chain that stands over their beginnings, and takes a further event of
+    // it after they are shown.
+    let mut d = Draw(8);
+    let own = std::iter::repeat_with(|| saved.longer(1, &mut d)).find(|w| over(&w.chain(), &beginning(&top, 3))).unwrap();
+    let further = own.longer(1, &mut d).chain();
+    let mut side = side(&own, T0);
+    for r in &rungs {
+        assert_eq!(side.shown(r.clone(), T0, true), Ok(Shown::Holding));
+    }
+    assert_eq!(side.shown(further.clone(), T0 + DAY, true), Ok(Shown::Extended));
+    // Every hold ends at one instant: the side acts on each in turn and leaves the one before.
+    side.at(T0 + HOLD);
+    assert_eq!((side.held(), side.beside().len()), (rungs.last().unwrap(), MAX_KEPT_CHAINS));
+    assert!(side.beside.iter().all(|k| left_on(k) == Some(T0 + HOLD)));
+    side = restarted(&side, side.now);
+    assert_eq!(side.shown(top, T0 + HOLD, true), Ok(Shown::Holding));
+    assert_eq!(side.not_kept(), 1);
+    assert_eq!(side.answer(&rungs[MAX_KEPT_CHAINS - 2]), Answer::NotKept, "the one left last");
+    assert_eq!(side.answer(&further), Answer::Kept, "the one left first, though shown last");
+}
+
+/// The 64 are counted from the parting as it stands at each showing: once the side holds a chain
+/// that parts higher, an initiator not admitted shows it as many more.
+#[test]
+fn of_a_chain_an_initiator_not_admitted_shows_the_64_are_counted_again_when_the_parting_moves_up() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(9);
+    let own = saved.longer(1, &mut d);
+    let long = saved.longer_under(&own.chain(), 200, &mut d);
+    let (stem, theirs) = (rebuild(&long.events[..12]), long.chain());
+    let mut side = side(&own, T0);
+    assert_eq!(side.shown(theirs.clone(), T0, false), Ok(Shown::KeptBeside));
+    assert_eq!(side.kept_events(0), digests(&theirs, 2, 2 + MAX_KEPT_EVENTS));
+    let higher = stem.rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(higher.clone(), T0, true), Ok(Shown::Holding));
+    side.at(T0 + HOLD);
+    assert_eq!((side.held(), parting(&theirs, side.held())), (&higher, 12));
+    let kept = |side: &Holder| side.beside().find(|k| is_prefix(k, &theirs)).unwrap().len();
+    assert_eq!(kept(&side), 2 + MAX_KEPT_EVENTS, "nothing is kept that was not shown");
+    for _ in 0..2 {
+        assert_eq!(side.shown(theirs.clone(), T0 + HOLD, false), Ok(Shown::KeptBeside));
+        assert_eq!(kept(&side), 12 + MAX_KEPT_EVENTS);
+    }
+}
+
+#[test]
+fn a_long_log_draws_again_where_a_rotation_is_refused() {
+    for seed in [75, 108] {
+        assert!(!long_log(seed).is_empty());
+    }
+}
+
+// ── A side that counts again beside one that keeps every event ───────────────
+
+/// A chain grown an event at a time, each checked once: what is written, the state its writer holds
+/// at the last of it, which carries that event alone, and what a holder takes.
+#[derive(Clone)]
+struct Grown {
+    events: Vec<Event>,
+    tip: Written,
+    c: Chain,
+}
+
+impl Grown {
+    fn new(w: Written) -> Self {
+        let c = w.chain();
+        Self { events: w.events.clone(), tip: Self::tip(w), c }
+    }
+
+    fn tip(mut w: Written) -> Written {
+        w.events.drain(..w.events.len() - 1);
+        w
+    }
+
+    /// The first `cut` events of it, and the state its writer held there.
+    fn cut(&self, cut: usize) -> Self {
+        Self { events: self.events[..cut].to_vec(), tip: Self::tip(rebuild(&self.events[..cut])), c: beginning(&self.c, cut) }
+    }
+
+    /// It with the event `w` adds, or none where a holder refuses that or reads nothing here.
+    fn then(mut self, w: Written) -> Option<Self> {
+        if self.c.behind().is_some() {
+            return None;
+        }
+        let e = w.events.last().unwrap();
+        match check_as(self.c.taken.last().unwrap(), e, Pair::Assume).ok()? {
+            Verdict::Valid(s) => self.c.taken.push(s),
+            Verdict::Behind(m) => self.c.marked = Some(m),
+            Verdict::NotRead(_) => return None,
+        }
+        self.events.push(e.clone());
+        self.tip = Self::tip(w);
+        Some(self)
+    }
+
+    /// The writer's chain with a count event: it sets no root.
+    fn count(w: &Written) -> Written {
+        let mut w = w.clone();
+        let counts = if w.last().counts == Counts::ONE { Counts::TWO } else { Counts::ONE };
+        let c = Covered { counts, ..w.next(Kind::Count) };
+        let sigs = w.device_signatures(&c, &w.salt, usize::from(w.last().counts.count));
+        w.events.push(Event::new(c, sigs, vec![], Devices::RootAlone));
+        w
+    }
+
+    /// It with a run of `len` events that are no recovery rotation: each sets a root, none does, or
+    /// a mixture, as `kind` says, with an authority added now and then.
+    fn run(self, len: usize, kind: usize, d: &mut Draw, n: &mut u8) -> Option<Self> {
+        let mut g = self;
+        for _ in 0..len {
+            let w = match (kind, d.below(12)) {
+                (_, 0) if *n < 200 => g.tip.added(n),
+                (0, _) | (2, 1..=5) => g.tip.longer(1, d),
+                _ if g.tip.devices.len() > 1 => Self::count(&g.tip),
+                _ => g.tip.longer(1, d),
+            };
+            g = g.then(w)?;
+        }
+        Some(g)
+    }
+
+    /// It with a recovery rotation by a drawn authority of those it commits, naming two devices and
+    /// committing a drawn half of the others.
+    fn recovered(self, d: &mut Draw, n: &mut u8) -> Option<Self> {
+        let by = self.tip.authorities[d.below(self.tip.authorities.len())].clone();
+        let made = [Made::Alone, Made::BesideDevice, Made::BesideDevice, Made::Alone, Made::Alone, Made::NotKnown(255)][d.below(6)];
+        // The 200th is the authority every inception commits.
+        let new = n.checked_add(3 + u8::from(*n == 197))?;
+        *n = new - 1;
+        let mut devices = vec![new - 2, new - 1];
+        devices.sort_by_key(|&k| device_key(k));
+        let others: Vec<Authority> = self.tip.authorities.iter().filter(|a| a.leaf() != by.leaf() && d.below(2) == 0).cloned().collect();
+        let w = self.tip.drawn_under(made, n, devices, [new; 32], &by, &others).ok()?;
+        self.then(w)
+    }
+}
+
+/// How far past where it parts a chain of [`twin_log`] goes on before its rotation: short, long,
+/// and about the 64th event.
+const RUNS: [usize; 12] = [0, 0, 1, 2, 5, 30, 62, 63, 64, 65, 80, 100];
+
+/// The chains of a log for the twin: a stem, and chains that part from those before them early,
+/// late, anywhere and about the 64th event past an earlier parting, each a run of events, most with
+/// a recovery rotation after it and some with a second. One log in four is of more chains than a
+/// side keeps, most of them short.
+fn twin_log(seed: u64) -> Vec<Chain> {
+    let mut d = Draw(seed ^ 0x7e19);
+    let mut n = 0u8;
+    let saved = Written::inception(&mut d, &mut n).rotated(Made::BesideDevice, &mut n).added(&mut n).admitted(&mut n);
+    let (len, kind) = ([0, 3, 70][d.below(3)], d.below(3));
+    let stem = Grown::new(saved).run(len, kind, &mut d, &mut n).expect("a stem is taken");
+    let mut all = vec![stem];
+    // Where each parts from the one it grew from.
+    let mut parted = vec![4];
+    let many = seed % 4 == 3;
+    while all.len() < if many { 40 } else { 14 } && n < 240 {
+        let i = d.below(all.len());
+        let from = &all[i];
+        let len = from.c.taken.len();
+        let cut = match d.below(6) {
+            0 => 1 + d.below(len.min(6)),
+            1 | 2 => len - d.below(len.min(4)),
+            3 => (parted[i] + 62 + d.below(6)).min(len),
+            4 => (parted[i] + 1 + d.below(3)).min(len),
+            _ => 1 + d.below(len),
+        };
+        let next = (|| {
+            let runs = if many && d.below(4) != 0 { 5 } else { RUNS.len() };
+            let g = from.cut(cut).run(RUNS[d.below(runs)], d.below(3), &mut d, &mut n)?;
+            let g = match d.below(8) {
+                0 => g,
+                1 => {
+                    let w = g.tip.grown(&mut d, &mut n);
+                    g.then(w)?
+                }
+                _ => g.recovered(&mut d, &mut n)?,
+            };
+            if g.c.behind().is_some() {
+                return Some(g);
+            }
+            let g = g.run([0, 0, 3, 70][d.below(if many { 3 } else { 4 })], d.below(3), &mut d, &mut n)?;
+            if d.below(4) == 0 { g.recovered(&mut d, &mut n) } else { Some(g) }
+        })();
+        if let Some(g) = next.filter(|g| g.c.len() > cut) {
+            all.push(g);
+            parted.push(cut);
+        }
+    }
+    all.into_iter().map(|g| g.c).collect()
+}
+
+/// The chains of a log for the twin of sides that keep `most` events where one of [`twin_log`]
+/// keeps 64: as many partings and rotations within reach of the last event kept, in short chains.
+/// Each grows from a drawn event of one before it by as many as four times `most` events, drawn
+/// with the log's or the chain's own share of rotations and of authorities added.
+fn short_log(seed: u64, most: usize) -> Vec<Chain> {
+    let mut d = Draw(seed ^ 0x5407);
+    let mut n = 0u8;
+    let saved = Written::inception(&mut d, &mut n).added(&mut n).added(&mut n).admitted(&mut n);
+    let stem = 1 + d.below(3 * most);
+    let mut all = vec![Grown::new(saved).run(stem, 2, &mut d, &mut n).expect("a stem is taken")];
+    while all.len() < 30 && n < 235 {
+        let from = &all[d.below(all.len())];
+        let cut = 1 + d.below(from.c.taken.len());
+        let (rotations, additions) = ([0, 5, 15, 30][d.below(4)], [0, 10, 30][d.below(3)]);
+        let mut g = from.cut(cut);
+        for _ in 0..(1 + d.below(4 * most)) {
+            // As in a rotation, the 200th is made already.
+            n += u8::from(n == 199);
+            let drawn = d.below(100);
+            let next = if n >= 235 {
+                None
+            } else if drawn < rotations {
+                g.clone().recovered(&mut d, &mut n)
+            } else if drawn < rotations + additions {
+                let w = g.tip.added(&mut n);
+                g.clone().then(w)
+            } else {
+                g.clone().run(1, 1 + d.below(2), &mut d, &mut n)
+            };
+            match next {
+                Some(next) => g = next,
+                None => break,
+            }
+        }
+        if g.c.len() > cut {
+            all.push(g);
+        }
+    }
+    all.into_iter().map(|g| g.c).collect()
+}
+
+/// One thing that happens to both sides, at an instant.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The first events of a chain of the log are shown, by an admitted device or not.
+    Shown { chain: usize, events: usize, admitted: bool },
+    /// The clock is read.
+    Read,
+    /// The side ends and begins again from what it wrote.
+    Restarted,
+}
+
+/// The steps of a history over `chains`: the instants of shows, those seven and 30 days after them
+/// and after one another, each a second early, on it and a second late, and drawn days.
+fn history(chains: &[Chain], d: &mut Draw) -> Vec<(u64, Step)> {
+    let mut steps = Vec::new();
+    let (mut t, mut ends) = (T0, BTreeSet::from([T0 + ANSWER]));
+    for _ in 0..(12 + d.below(24) + if chains.len() > MAX_KEPT_CHAINS { 24 } else { 0 }) {
+        t = match d.below(8) {
+            0..=2 => t,
+            3 => t + d.below(4) as u64 * DAY,
+            4 => t + d.below(30) as u64 * DAY + d.below(3) as u64,
+            _ => {
+                let next: Vec<u64> = ends.iter().copied().filter(|&e| e > t + 1).take(4).collect();
+                next.get(d.below(4)).map_or(t + DAY, |e| e - 1 + d.below(3) as u64)
+            }
+        };
+        let step = match d.below(10) {
+            0 => Step::Restarted,
+            1 | 2 => Step::Read,
+            _ => {
+                let chain = d.below(chains.len());
+                let whole = chains[chain].len();
+                let events = if d.below(4) == 0 { 1 + d.below(whole) } else { whole };
+                ends.extend([t + HOLD, t + ANSWER, t + HOLD + ANSWER]);
+                Step::Shown { chain, events, admitted: d.below(4) != 0 }
+            }
+        };
+        steps.push((t, step));
+    }
+    steps.push((t + HOLD, Step::Read));
+    steps.push((t + HOLD + ANSWER, Step::Read));
+    steps
+}
+
+/// What the histories of a twin held.
+#[derive(Default, Debug)]
+struct Tally {
+    shows: usize,
+    not_admitted: usize,
+    restarts: usize,
+    moves: usize,
+    holding: usize,
+    counted: usize,
+    above: usize,
+    at_the_bound: usize,
+    /// Answers compared, and those of them that differ in what is kept and in nothing held.
+    answers: usize,
+    kept_apart: usize,
+    /// Shows answered apart in what is kept, and in nothing taken or held.
+    shown_apart: usize,
+}
+
+/// Each rotation `side` is holding through its days, and when it was first shown.
+fn holds(side: &Holder) -> BTreeMap<[u8; 32], u64> {
+    let first = |c: &Chain| rotations(c, parting(c, side.held())).next().map(|(_, d)| d);
+    side.beside().filter_map(|c| Some((first(c)?, side.holding(c)?))).collect()
+}
+
+/// `steps` taken by a side that counts chains again and by one that keeps every event: none where
+/// they decide alike at every step and the first keeps no more than the rule says, or the step and
+/// what differs.
+fn differs(chains: &[Chain], most: usize, steps: &[(u64, Step)], tally: &mut Tally) -> Option<(usize, String)> {
+    let mut side = Holder::new(chains[0].clone(), T0);
+    side.most_events = most;
+    let mut every = side.clone();
+    every.keeps_every_event = true;
+    // Each chain as it was shown.
+    let mut shown: Vec<Chain> = vec![chains[0].clone()];
+    let mut moved = 0;
+    for (i, &(t, step)) in steps.iter().enumerate() {
+        let not = |what: String| Some((i, what));
+        match step {
+            Step::Read => {
+                side.at(t);
+                every.at(t);
+            }
+            Step::Restarted => {
+                for s in [&mut side, &mut every] {
+                    s.at(t);
+                    let mut after = restarted(s, t);
+                    (after.moves, after.keeps_every_event, after.most_events) = (s.moves.clone(), s.keeps_every_event, most);
+                    *s = after;
+                }
+                tally.restarts += 1;
+            }
+            Step::Shown { chain, events, admitted } => {
+                let c = if events == chains[chain].len() { chains[chain].clone() } else { beginning(&chains[chain], events) };
+                side.at(t);
+                every.at(t);
+                let was = if admitted { c.clone() } else { beginning(&c, parting(&c, side.held()) + most) };
+                if !shown.iter().any(|s| s.len() == was.len() && last(s) == last(&was)) {
+                    shown.push(was);
+                }
+                let (a, b) = (side.shown(c.clone(), t, admitted), every.shown(c, t, admitted));
+                // Two chains of which one side keeps the same are one chain there and two at the
+                // other, which so reaches the bound first and may say it dropped what the first keeps.
+                let kept = |s: &Result<Shown, Unsettled>| matches!(s, Ok(Shown::KeptBeside | Shown::LeftEqual | Shown::Behind(_)));
+                let not = |s: &Result<Shown, Unsettled>| *s == Ok(Shown::NotKept);
+                if a != b && !(kept(&a) && not(&b) || not(&a) && kept(&b)) {
+                    return Some((i, format!("shown: {a:?} and {b:?}")));
+                }
+                tally.shown_apart += usize::from(a != b);
+                tally.shows += 1;
+                tally.not_admitted += usize::from(!admitted);
+            }
+        }
+        if last(side.held()) != last(every.held()) {
+            return not("the chain held".into());
+        }
+        // Each instant a side moved at, from what and to what.
+        let moves = |s: &Holder| s.moves[moved..].iter().map(|(t, from, to)| (*t, last(from), last(to))).collect::<Vec<_>>();
+        if moves(&side) != moves(&every) {
+            return not("the moves".into());
+        }
+        moved = side.moves.len();
+        if side.roots != every.roots {
+            return not("the roots in reach".into());
+        }
+        let holding = holds(&side);
+        if holding != holds(&every) {
+            return not("the rotations held and their days".into());
+        }
+        for (k, c) in shown.iter().enumerate() {
+            let (a, b) = (side.answer(c), every.answer(c));
+            // Of a chain it neither holds nor is holding, an answer says whether it is kept, which is
+            // what the two sides are to differ in.
+            let kept = |a: &Answer| matches!(a, Answer::Kept | Answer::Behind(_));
+            if a != b && !(kept(&a) && b == Answer::NotKept || a == Answer::NotKept && kept(&b)) {
+                return not(format!("the answer for the chain shown {k}th: {a:?} and {b:?}"));
+            }
+            tally.answers += 1;
+            tally.kept_apart += usize::from(a != b);
+        }
+        // What is kept, read from the chain it was kept of.
+        if side.beside().len() > MAX_KEPT_CHAINS {
+            return not("more chains than the bound".into());
+        }
+        for k in &side.beside {
+            let of = shown.iter().find(|c| k.is_in(c)).unwrap_or(&k.chain);
+            let p = parting(of, side.held());
+            let under = settle(of, side.held()) == Ok(Settled::Second);
+            let honoured = rotations(of, p).next().is_some_and(|(j, _)| side.honours(of, j));
+            let left = left_on(k).is_some_and(|t| side.now - t < ANSWER);
+            let row = k.chain.len() - parting(&k.chain, side.held());
+            if under && !honoured && !left && row > most {
+                return not(format!("{row} events kept of a chain stood over"));
+            }
+            tally.above += usize::from(k.above.is_some());
+            tally.counted += usize::from(under && !honoured && !left);
+        }
+        tally.holding += holding.len();
+        tally.at_the_bound += usize::from(every.beside().len() == MAX_KEPT_CHAINS);
+    }
+    tally.moves += side.moves.len();
+    None
+}
+
+/// The same, a panic in either side among what differs.
+fn differs_or_panics(chains: &[Chain], most: usize, steps: &[(u64, Step)], tally: &mut Tally) -> Option<(usize, String)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| differs(chains, most, steps, tally))).unwrap_or_else(|p| {
+        let what = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()));
+        Some((steps.len(), format!("a panic: {}", what.unwrap_or_default())))
+    })
+}
+
+/// `steps` with every step taken out that the difference does not need.
+fn least(chains: &[Chain], most: usize, mut steps: Vec<(u64, Step)>) -> Vec<(u64, Step)> {
+    let mut i = 0;
+    while i < steps.len() {
+        let mut fewer = steps.clone();
+        fewer.remove(i);
+        if differs_or_panics(chains, most, &fewer, &mut Tally::default()).is_some() {
+            steps = fewer;
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    steps
+}
+
+/// How many histories the twin runs over, where `KOTTON_KEL_TWINS` does not say, and how many of
+/// one log.
+const TWINS: u64 = 2_000;
+const OF_ONE_LOG: u64 = 25;
+
+/// Every history of a twin over the logs `log_of` gives, each with how many events its sides keep.
+fn twins(name: &str, log_of: impl Fn(u64) -> (Vec<Chain>, usize) + Sync) {
+    let logs = how_many("KOTTON_KEL_TWINS", TWINS).div_ceil(OF_ONE_LOG);
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let found = std::sync::Mutex::new((Tally::default(), Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            s.spawn(|| loop {
+                let log = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if log >= logs {
+                    break;
+                }
+                let (chains, most) = log_of(log);
+                let (mut tally, mut different) = (Tally::default(), Vec::new());
+                for h in 0..OF_ONE_LOG {
+                    let steps = history(&chains, &mut Draw((log << 8) ^ h ^ 0x4157));
+                    if let Some((at, what)) = differs_or_panics(&chains, most, &steps, &mut tally) {
+                        different.push((log, h, at, what, steps));
+                    }
+                }
+                let mut all = found.lock().unwrap();
+                let t = &mut all.0;
+                t.shows += tally.shows;
+                t.not_admitted += tally.not_admitted;
+                t.restarts += tally.restarts;
+                t.moves += tally.moves;
+                t.holding += tally.holding;
+                t.counted += tally.counted;
+                t.above += tally.above;
+                t.at_the_bound += tally.at_the_bound;
+                t.answers += tally.answers;
+                t.kept_apart += tally.kept_apart;
+                t.shown_apart += tally.shown_apart;
+                all.1.extend(different);
+            });
+        }
+    });
+    let (tally, mut different) = found.into_inner().unwrap();
+    eprintln!("{name}: {} histories over {logs} logs; {tally:?}; {} differ", logs * OF_ONE_LOG, different.len());
+    different.sort_by_key(|d| (d.0, d.1));
+    for (log, h, at, what, _) in &different {
+        eprintln!("log {log}, history {h}, step {at}: {what}");
+    }
+    if let Some((log, h, _, _, steps)) = different.into_iter().next() {
+        let (chains, most) = log_of(log);
+        let steps = least(&chains, most, steps);
+        panic!("log {log}, history {h}: {:?} at {steps:#?}", differs_or_panics(&chains, most, &steps, &mut Tally::default()));
+    }
+    assert!(tally.moves > 0 && tally.holding > 0 && tally.counted > 0 && tally.above > 0 && tally.restarts > 0 && tally.not_admitted > 0);
+}
+
+/// Over generated histories, a side that counts chains again and one that keeps every event it is
+/// shown hold the same chain, make the same moves at the same instants, have the same roots in
+/// reach, hold the same rotations to the same days and answer the same of what they hold; they
+/// differ in whether they keep a chain beside, which is counted. The first keeps no more than 16
+/// chains, and 64 events of each it counts again.
+#[test]
+fn a_side_that_counts_again_decides_as_one_that_keeps_every_event() {
+    twins("a_side_that_counts_again...", |log| (twin_log(log), MAX_KEPT_EVENTS));
+}
+
+/// The same of sides that keep three events or five where the rule keeps 64, over short chains of
+/// many rotations.
+#[test]
+fn a_side_that_counts_again_by_a_smaller_number_decides_as_one_that_keeps_every_event() {
+    twins("a_side_that_counts_again_by_a_smaller_number...", |log| {
+        let most = [3, 5][(log % 2) as usize];
+        (short_log(log, most), most)
+    });
 }
 
 /// What reads the time in a crate's code: its clock is always handed to it.
