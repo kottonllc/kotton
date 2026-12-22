@@ -1493,6 +1493,178 @@ fn a_side_holds_the_rotation_it_checked_over_one_it_could_not() {
     assert_eq!(side.held(), &saved.chain());
 }
 
+// ── A side across a restart ──────────────────────────────────────────────────
+
+/// `side` ended and begun again from what it wrote and the chains its log keeps, its clock then
+/// reading `reads`.
+fn restarted(side: &Holder, reads: u64) -> Holder {
+    Holder::read_back(&side.written(), side.held().clone(), side.beside().cloned().collect(), reads).unwrap()
+}
+
+#[test]
+fn a_hold_begun_before_a_restart_ends_on_the_same_day_after_it() {
+    let (saved, mut n) = saved();
+    let p = saved.rotated(Made::Alone, &mut n);
+    let mut before = side(&saved, T0);
+    assert_eq!(before.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    before.at(T0 + 3 * DAY);
+    // Off for no time, its clock going on from where it was.
+    let mut after = restarted(&before, T0 + 3 * DAY);
+    assert_eq!(after.answer(&p.chain()), Answer::Held { shown: T0 + DAY, until: T0 + DAY + HOLD });
+    after.at(T0 + DAY + HOLD - 1);
+    assert_eq!(after.held(), &saved.chain(), "not one second before the seven days end");
+    after.at(T0 + DAY + HOLD);
+    assert_eq!(after.held(), &p.chain(), "acted on when the days end");
+}
+
+#[test]
+fn the_thirty_days_after_acting_are_counted_across_a_restart() {
+    let (saved, mut n) = saved();
+    let t = saved.rotated(Made::Alone, &mut n);
+    let p = saved.rotated(Made::BesideDevice, &mut n);
+    let acted = T0 + HOLD;
+    for (day, answered) in [(ANSWER - 1, Shown::Replaced), (ANSWER, Shown::LeftEqual)] {
+        let mut before = side(&saved, T0 - 100 * DAY);
+        before.shown(t.chain(), T0).unwrap();
+        before.at(acted + 10 * DAY);
+        let mut after = restarted(&before, acted + 10 * DAY);
+        assert_eq!(after.answer(&t.chain()), Answer::Holds { acted: Some(acted), answer_until: Some(acted + ANSWER) });
+        assert_eq!(after.answer(&saved.chain()), before.answer(&saved.chain()));
+        assert_eq!(after.shown(p.chain(), acted + day), Ok(answered), "{day}");
+    }
+}
+
+#[test]
+fn a_clock_set_forward_ends_no_hold_early() {
+    let (saved, mut n) = saved();
+    let p = saved.rotated(Made::Alone, &mut n);
+    let mut before = side(&saved, T0);
+    before.shown(p.chain(), T0).unwrap();
+    before.at(T0 + 2 * DAY);
+    // Begun again with its clock a year on: it has seen two days pass, and counts from there.
+    let year = T0 + 365 * DAY;
+    let mut after = restarted(&before, year);
+    after.at(year);
+    assert_eq!(after.held(), &saved.chain(), "a year it did not see pass ends no hold");
+    after.at(year + 5 * DAY - 1);
+    assert_eq!(after.held(), &saved.chain());
+    after.at(year + 5 * DAY);
+    assert_eq!(after.held(), &p.chain(), "seven days it saw pass, two before and five after");
+}
+
+#[test]
+fn a_clock_set_back_opens_no_period_again() {
+    let (saved, mut n) = saved();
+    let t = saved.rotated(Made::Alone, &mut n);
+    let p = saved.rotated(Made::BesideDevice, &mut n);
+    let mut before = side(&saved, T0 - 100 * DAY);
+    before.shown(t.chain(), T0).unwrap();
+    before.at(T0 + HOLD + ANSWER);
+    // Set back within a run, and at a restart, to a day inside the thirty and to its start.
+    for back in [T0 + HOLD + DAY, 0] {
+        let mut within = before.clone();
+        assert_eq!(within.shown(p.chain(), back), Ok(Shown::LeftEqual));
+        let mut after = restarted(&before, back);
+        assert_eq!(after.answer(&t.chain()), Answer::Holds { acted: Some(T0 + HOLD), answer_until: Some(T0 + HOLD + ANSWER) });
+        assert_eq!(after.shown(p.chain(), back), Ok(Shown::LeftEqual), "the thirty days ended and stay ended");
+        assert_eq!(after.held(), &t.chain());
+    }
+    // One second before the thirty days end, set back to their start: they end a second later.
+    let mut inside = side(&saved, T0 - 100 * DAY);
+    inside.shown(t.chain(), T0).unwrap();
+    inside.at(T0 + HOLD + ANSWER - 1);
+    let mut after = restarted(&inside, T0 + HOLD);
+    assert_eq!(after.shown(p.chain(), T0 + HOLD + 1), Ok(Shown::LeftEqual), "no day counted is counted again");
+}
+
+#[test]
+fn a_side_that_was_off_for_a_week_counts_what_it_can_show_passed() {
+    let (saved, mut n) = saved();
+    let p = saved.rotated(Made::Alone, &mut n);
+    let mut before = side(&saved, T0);
+    before.shown(p.chain(), T0).unwrap();
+    before.at(T0 + 3 * DAY);
+    let on = T0 + 3 * DAY + 7 * DAY;
+    let mut after = restarted(&before, on);
+    after.at(on);
+    assert_eq!(after.held(), &saved.chain(), "the week it was off is no day it saw pass");
+    assert_eq!(after.answer(&p.chain()), Answer::Held { shown: T0, until: T0 + HOLD });
+    after.at(on + 4 * DAY - 1);
+    assert_eq!(after.held(), &saved.chain());
+    after.at(on + 4 * DAY);
+    assert_eq!(after.held(), &p.chain(), "three days before the week and four after");
+}
+
+#[test]
+fn what_is_written_is_refused_if_it_does_not_read_back_whole() {
+    // A side that has acted on one rotation, left a chain and holds another through its days.
+    let (saved, mut n) = saved();
+    let t = saved.rotated(Made::Alone, &mut n);
+    let grown = saved.admitted(&mut n);
+    let u = t.rotated(Made::Alone, &mut n);
+    let mut side = side(&saved, T0);
+    side.shown(grown.chain(), T0).unwrap();
+    side.shown(t.chain(), T0).unwrap();
+    side.shown(u.chain(), T0 + HOLD).unwrap();
+    assert_eq!((side.held(), side.beside().len()), (&t.chain(), 2));
+    let (written, held) = (side.written(), side.held().clone());
+    let beside: Vec<Chain> = side.beside().cloned().collect();
+    let read = |bytes: &[u8]| Holder::read_back(bytes, held.clone(), beside.clone(), T0).map(|s| s.written());
+    assert_eq!(read(&written), Ok(written.clone()));
+    // Cut short anywhere, gone on after its end, or with any one byte another.
+    for end in 0..written.len() {
+        assert_eq!(read(&written[..end]), Err(NotReadBack::NotWhole), "cut at {end}");
+    }
+    assert_eq!(read(&[&written[..], &[0]].concat()), Err(NotReadBack::NotWhole));
+    for i in 0..written.len() {
+        let mut other = written.clone();
+        other[i] ^= 1;
+        assert_eq!(read(&other), Err(NotReadBack::NotWhole), "byte {i}");
+    }
+    // Beside other chains than those it held and kept.
+    let with = |held: &Chain, beside: &[Chain]| Holder::read_back(&written, held.clone(), beside.to_vec(), T0).map(|_| ());
+    let other = saved.admitted(&mut n).chain();
+    assert_eq!(with(&held, &beside), Ok(()));
+    assert_eq!(with(&held, &[beside[1].clone(), beside[0].clone()]), Ok(()), "in whatever order they are given");
+    for (held, beside) in [
+        (&saved.chain(), &beside[..]),
+        (&held, &beside[..1]),
+        (&held, &[beside[0].clone(), other.clone()][..]),
+        (&held, &[beside[0].clone(), beside[0].clone()][..]),
+        (&held, &[&beside[..], &[other]].concat()[..]),
+    ] {
+        assert_eq!(with(held, beside), Err(NotReadBack::OtherChains));
+    }
+}
+
+/// Over generated logs, a side ended and begun again before each show, its clock at a new
+/// reading each time, holds, keeps and answers at each what a side that ran on does.
+#[test]
+fn a_side_read_back_goes_on_as_the_side_that_wrote() {
+    let (mut shows, mut moved) = (0, 0);
+    for seed in 0..CLOCKED {
+        let chains = chains_of(seed, &clocked_log(seed));
+        let mut d = Draw(seed ^ 0x4ead);
+        let mut ran_on = Holder::new(chains[0].clone(), T0);
+        let mut restarts = ran_on.clone();
+        for _ in 0..24 {
+            let (c, passed) = (&chains[d.below(chains.len())], d.below(12) as u64 * DAY);
+            let reads = d.below(1000) as u64 * DAY;
+            restarts = restarted(&restarts, reads);
+            let was = ran_on.held().clone();
+            let on = ran_on.now + passed;
+            assert_eq!(restarts.shown(c.clone(), reads + passed), ran_on.shown(c.clone(), on), "seed {seed}");
+            assert_eq!(restarts.held(), ran_on.held(), "seed {seed}");
+            assert!(restarts.beside().eq(ran_on.beside()), "seed {seed}");
+            assert_eq!(restarts.written(), ran_on.written(), "seed {seed}");
+            assert!(chains.iter().all(|c| restarts.answer(c) == ran_on.answer(c)), "seed {seed}");
+            shows += 1;
+            moved += usize::from(ran_on.held() != &was);
+        }
+    }
+    assert!(shows > 1000 && moved > 100, "{shows} shows, {moved} that moved");
+}
+
 // ── The chains a side keeps ──────────────────────────────────────────────────
 
 /// A log whose words were saved, its inception alone, and a recovery made alone over the saved
