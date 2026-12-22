@@ -335,7 +335,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
             if let Some((landing, shelf, key)) = landing {
                 match &resp {
                     Ok(UserResponse::Ok) => ctx.meter.landed(landing, total_size),
-                    _ => ctx.meter.answered_an_error(landing, shelf.as_ref(), &key).await,
+                    _ => ctx.meter.answered_an_error(landing, shelf.as_ref(), &key, total_size).await,
                 }
             }
             resp
@@ -1019,15 +1019,23 @@ mod tests {
         assert_eq!(shown_and_held(&vault).await, (4, 4), "(shown, held)");
     }
 
-    /// A shelf in memory whose writes can be made to land and answer an error,
-    /// as a bucket's can when its answer is lost, and which can be made to say
-    /// nothing of one key's size after such a write.
+    /// A shelf in memory that keeps every write it is handed. It can be made
+    /// to lose a write's answer, as a bucket can, and be made out: then a
+    /// write, a look at one key and a listing all answer an error.
     #[derive(Clone, Default)]
     struct AnswersAnError {
         inner: Arc<kotton_store::MemoryObjectStorage>,
-        write_errors: Arc<AtomicBool>,
-        then_no_metadata: Arc<AtomicBool>,
-        no_metadata: Arc<AtomicBool>,
+        loses_answers: Arc<AtomicBool>,
+        out: Arc<AtomicBool>,
+    }
+
+    impl AnswersAnError {
+        fn answers(&self) -> ObjectStorageResult<()> {
+            if self.out.load(Ordering::SeqCst) {
+                return Err(ObjectStorageError::IoError("the shelf is out".into()));
+            }
+            Ok(())
+        }
     }
 
     impl kotton_sys::store::Shelves for AnswersAnError {
@@ -1046,22 +1054,20 @@ mod tests {
         }
         async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
             self.inner.put(key, data).await?;
-            if !self.write_errors.load(Ordering::SeqCst) {
-                return Ok(());
+            if self.loses_answers.load(Ordering::SeqCst) {
+                return Err(ObjectStorageError::IoError("the answer was lost".into()));
             }
-            self.no_metadata.store(self.then_no_metadata.load(Ordering::SeqCst), Ordering::SeqCst);
-            Err(ObjectStorageError::IoError("the answer was lost".into()))
+            self.answers()
         }
         async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
             self.inner.delete(key).await
         }
         async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.answers()?;
             self.inner.list(prefix).await
         }
         async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
-            if self.no_metadata.load(Ordering::SeqCst) {
-                return Err(ObjectStorageError::IoError("the shelf does not say".into()));
-            }
+            self.answers()?;
             self.inner.metadata(key).await
         }
         fn backend_name(&self) -> &str {
@@ -1107,12 +1113,12 @@ mod tests {
         vault.control.peer.meter.set_default_quota(Some(40));
         assert_eq!(shown_and_held(&vault).await, (0, 0), "an empty pool");
 
-        shelf.write_errors.store(true, Ordering::SeqCst);
+        shelf.loses_answers.store(true, Ordering::SeqCst);
         let answer = send_at_once(&vault, &first, "_pack/i-1", &[1; 16]).await;
         assert!(matches!(answer, UserResponse::Error { .. }), "the lost answer was said as landed: {answer:?}");
         assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after the error");
 
-        shelf.write_errors.store(false, Ordering::SeqCst);
+        shelf.loses_answers.store(false, Ordering::SeqCst);
         let answer = send_at_once(&vault, &first, "_pack/i-1", &[1; 16]).await;
         assert!(matches!(answer, UserResponse::Ok), "the object sent again: {answer:?}");
         assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after it is sent again");
@@ -1122,38 +1128,67 @@ mod tests {
         }
 
         assert!(matches!(send_at_once(&vault, &first, "_superblock/1", &[3; 20]).await, UserResponse::Ok));
-        shelf.write_errors.store(true, Ordering::SeqCst);
+        shelf.loses_answers.store(true, Ordering::SeqCst);
         let answer = send_at_once(&vault, &first, "_superblock/1", &[3; 4]).await;
         assert!(matches!(answer, UserResponse::Error { .. }), "{answer:?}");
         assert_eq!(shown_and_held(&vault).await, (20, 20), "(shown, held) after a shorter object's error");
     }
 
-    /// **A count the shelf could not settle is measured before it is used**:
-    /// the write answered an error and so did the look at what it left, so
-    /// the next number shown, and the next write's admission, measure first.
+    /// **A write that errors while the shelf is out is counted as landed**:
+    /// the shelf kept it and cannot say so, so once the shelf is back the
+    /// number shown is not below what the pool holds, and a write past the
+    /// quota is refused. So too when another transfer is begun, and admitted,
+    /// while the shelf is out.
     #[tokio::test]
-    async fn a_count_the_shelf_could_not_settle_is_measured_before_it_is_used() {
-        for shown_first in [true, false] {
+    async fn a_write_that_errors_while_the_shelf_is_out_is_counted_as_landed() {
+        for (quota, begun) in [(40, false), (48, true)] {
             let base = crate::instance::tests::a_state_dir();
             let shelf = AnswersAnError::default();
-            let (vault, first, _) = a_vault_on(base.path(), Arc::new(shelf.clone())).await;
-            vault.control.peer.meter.set_default_quota(Some(40));
-            assert_eq!(shown_and_held(&vault).await, (0, 0), "an empty pool");
-            for says in [&shelf.write_errors, &shelf.then_no_metadata] {
-                says.store(true, Ordering::SeqCst);
+            let (vault, first, second) = a_vault_on(base.path(), Arc::new(shelf.clone())).await;
+            vault.control.peer.meter.set_default_quota(Some(quota));
+            assert!(matches!(send_at_once(&vault, &first, "_pack/i-1", &[1; 36]).await, UserResponse::Ok));
+            assert_eq!(shown_and_held(&vault).await, (36, 36), "(shown, held) before the shelf is out");
+
+            shelf.out.store(true, Ordering::SeqCst);
+            let answer = send_at_once(&vault, &first, "_superblock/1", &[2; 4]).await;
+            assert!(matches!(answer, UserResponse::Error { .. }), "a write to a shelf that is out: {answer:?}");
+            if begun {
+                let answer = handle(&vault.control, &second, chunk("_superblock/2", &[3; 8], 0)).await;
+                assert!(matches!(answer, UserResponse::Ok), "a transfer that fits is begun: {answer:?}");
             }
-            let answer = send_at_once(&vault, &first, "_pack/i-1", &[1; 16]).await;
-            assert!(matches!(answer, UserResponse::Error { .. }), "{answer:?}");
-            assert!(shelf.no_metadata.load(Ordering::SeqCst), "the shelf still says what it holds");
-            if shown_first {
-                assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after the error");
+            shelf.out.store(false, Ordering::SeqCst);
+
+            let (shown, held) = shown_and_held(&vault).await;
+            assert_eq!(held, 40, "the shelf kept the write");
+            assert!(shown >= held, "shown {shown}, below the {held} held, at quota {quota}");
+            match send_at_once(&vault, &first, "_pack/i-2", &[4; 36]).await {
+                UserResponse::VaultFull { held: 40, .. } => {}
+                other => panic!("a write past the quota of {quota}: {other:?}"),
             }
-            match send_at_once(&vault, &first, "_pack/i-2", &[2; 28]).await {
-                UserResponse::VaultFull { held: 16, quota: 40 } => {}
-                other => panic!("a write past the quota, shown first {shown_first}: {other:?}"),
-            }
-            assert_eq!(shown_and_held(&vault).await, (16, 16), "(shown, held) after the refusal");
         }
+    }
+
+    /// **An error never lowers the count unless the shelf says the object is
+    /// smaller**: a shelf that does not answer the second look, and one that
+    /// answers that it holds nothing there, leave a longer object's count.
+    #[tokio::test]
+    async fn an_error_the_shelf_says_nothing_after_leaves_a_longer_objects_count() {
+        let shelf = AnswersAnError::default();
+        let meter = Meter::new(None);
+        let key = StorageKey::parse("_superblock/1").unwrap();
+        shelf.put(key.as_path(), &[1; 20]).await.unwrap();
+        meter.set("alice", 20);
+
+        let landing = meter.landing("alice", "local", &shelf, &key).await;
+        shelf.out.store(true, Ordering::SeqCst);
+        meter.answered_an_error(landing, &shelf, &key, 4).await;
+        assert_eq!(meter.held("alice"), Some(20), "after a second look that failed");
+
+        shelf.out.store(false, Ordering::SeqCst);
+        let landing = meter.landing("alice", "local", &shelf, &key).await;
+        shelf.delete(key.as_path()).await.unwrap();
+        meter.answered_an_error(landing, &shelf, &key, 4).await;
+        assert_eq!(meter.held("alice"), Some(20), "after a second look that found nothing");
     }
 
     /// **The longest sentence a vault sends a drive verb today is printed whole

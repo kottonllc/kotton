@@ -58,10 +58,6 @@ struct Count {
     /// How many times a measure has set `bytes`, so a landing can tell whether
     /// one did since it began.
     measures: u64,
-    /// A write may have left the shelf holding more than `bytes` says
-    /// ([`Meter::answered_an_error`]), so the pool is measured before the
-    /// count is used. The next measure settles it.
-    unsettled: bool,
 }
 
 /// One object about to land on a shelf: what the shelf held under its key
@@ -265,13 +261,12 @@ impl Meter {
         let count = map.entry(user_id.to_string()).or_default();
         count.bytes = held;
         count.measures += 1;
-        count.unsettled = false;
     }
 
     /// Bytes this vault believes it holds for a pool, `None` for a pool it has
-    /// to measure to say: one never measured, or whose count is unsettled.
+    /// not measured.
     pub fn held(&self, user_id: &str) -> Option<u64> {
-        self.held.read().unwrap().get(user_id).filter(|count| !count.unsettled).map(|count| count.bytes)
+        self.held.read().unwrap().get(user_id).map(|count| count.bytes)
     }
 
     /// Begin counting an object about to land under `key` on `shelf`, the
@@ -316,21 +311,27 @@ impl Meter {
         }
     }
 
-    /// The write of `landing` answered something other than that it landed.
-    /// That does not say the shelf holds nothing of it: a bucket can keep an
-    /// object whose answer was lost. So `shelf` is asked again what it holds
-    /// under `key`, while nothing else lands in the drive, and the count moves
-    /// by the difference. A write refused before it reached the shelf left
-    /// what was there, and moves nothing.
+    /// The write of `landing`, of `total_size` bytes, answered something other
+    /// than that it landed. That does not say the shelf holds nothing of it: a
+    /// bucket can keep an object whose answer was lost. So `shelf` is asked
+    /// again what it holds under `key`, while nothing else lands in the drive,
+    /// and the count moves by the difference. After a write refused before it
+    /// reached the shelf that is nothing, unless the shelf did not answer the
+    /// first look ([`Meter::landing`]): what it held is then counted twice,
+    /// until the next measure.
     ///
-    /// Where the shelf does not say, or says that an object it held is gone,
-    /// which no write does, the count is unsettled and the pool is measured
-    /// before it is used.
-    pub async fn answered_an_error(&self, landing: Landing, shelf: &dyn SyncableStore, key: &StorageKey) {
+    /// Where the shelf does not say, the object is counted as landed, at the
+    /// larger of what was held and `total_size`; where it says it holds
+    /// nothing there, the count stays as it was. Either may stand above what
+    /// is held until the next measure, and neither lowers the count.
+    pub async fn answered_an_error(&self, landing: Landing, shelf: &dyn SyncableStore, key: &StorageKey, total_size: u64) {
         match shelf.metadata(key.as_path()).await {
             Ok(held) => self.landed(landing, held.size),
-            Err(ObjectStorageError::NotFound(_)) if landing.was == 0 => {}
-            Err(_) => self.held.write().unwrap().entry(landing.user_id).or_default().unsettled = true,
+            Err(ObjectStorageError::NotFound(_)) => {}
+            Err(_) => {
+                let most = landing.was.max(total_size);
+                self.landed(landing, most);
+            }
         }
     }
 
@@ -338,8 +339,8 @@ impl Meter {
     /// own number? A write that brings the pool to exactly its quota lands;
     /// one byte past it is refused — `held + incoming <= quota`, the rule the
     /// single quota had. The pool's shelves — every drive it keeps — are
-    /// walked only when the cached count says no or is unsettled, so the
-    /// answer at the boundary is exact and the walk is not paid on every write.
+    /// walked only when the cached count says no, so the answer at the
+    /// boundary is exact and the walk is not paid on every write.
     pub async fn admits(
         &self,
         user_id: &str,
@@ -349,9 +350,8 @@ impl Meter {
         let Some(quota) = self.quota(user_id) else {
             return Ok(());
         };
-        let (cached, unsettled) =
-            self.held.read().unwrap().get(user_id).map_or((0, false), |count| (count.bytes, count.unsettled));
-        if !unsettled && cached.saturating_add(incoming) <= quota {
+        let cached = self.held(user_id).unwrap_or(0);
+        if cached.saturating_add(incoming) <= quota {
             return Ok(());
         }
         let measured = Self::measure_all(shelves).await;
