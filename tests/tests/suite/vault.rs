@@ -570,8 +570,9 @@ fn the_claims_node() -> [u8; 32] {
 /// thing a claim's session is answered: a paired node at a key that is not the line's, a lock
 /// policy with no passphrase, and a remote. A passphrase is refused a claim, which holds no
 /// device key to seal under it, and a file written through the store is refused it, which
-/// holds no content key; a file under the name's directory is put there by hand, for what
-/// else may land there.
+/// holds no content key; two files under the name's directory are put there by hand, for what
+/// else may land there, one of them where the person's record store goes: left there, it is no
+/// store her keys open ([`the_tree_with_her_records_open`]).
 async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonClient) {
     let node = the_claims_node();
     let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&node).unwrap().to_string();
@@ -592,8 +593,10 @@ async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonCli
         .await
         .expect_err("a claim's session set a passphrase");
     claimant.write_file("alice", "/claimed.txt", b"the claim's").await.expect_err("a claim's session wrote through the store");
-    std::fs::write(cold._base.path().join("users").join("alice").join("claimed.txt"), b"the claim's")
-        .expect("a file under the claimed name's directory");
+    for left in ["claimed.txt", "records.db"] {
+        std::fs::write(cold._base.path().join("users").join("alice").join(left), b"the claim's")
+            .expect("a file under the claimed name's directory");
+    }
 }
 
 /// Every path of the name's on `device`: under `users/alice`, where the person's store and
@@ -615,6 +618,20 @@ fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> 
         }
     }
     tree
+}
+
+/// [`the_names_tree`], read once alice's record store is open on `device`.
+///
+/// A device makes a person's record store the first time something of theirs is read from it,
+/// and a recovered person's vault is recorded as their drive, so the daemon's own pickup from
+/// that vault (`kuserd`'s `vault_doors`, at once when it starts and on a timer after) makes it
+/// whenever its next turn comes. Two devices are listed here, recovered at different times, so
+/// each is asked for alice's records first: the store is hers and there on both, whichever
+/// turns the pickup has had. It opens under her keys alone, and a recovery brings no record.
+async fn the_tree_with_her_records_open(device: &RunningDevice, owner: &mut kotton::KottonClient) -> std::collections::BTreeSet<String> {
+    let records = owner.record_search("alice", None, None, None).await.expect("alice's record store opens under her keys");
+    assert!(records.is_empty(), "a recovery that pulled nothing holds records: {records:?}");
+    the_names_tree(device)
 }
 
 /// A person with things and a vault, and every device of theirs lost.
@@ -639,7 +656,7 @@ async fn what_a_recovery_onto_nothing_leaves() -> (std::collections::BTreeSet<St
     let mut owner = connect_when_ready(&cold.ipc, "owner").await;
     owner.recover("alice", &phrase, NEW_PASSPHRASE, &identity.line()).await.expect("recover onto nothing");
     assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
-    (the_names_tree(&cold), format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")))
+    (the_tree_with_her_records_open(&cold, &mut owner).await, format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")))
 }
 
 /// After alice's recovery onto `cold`, where a claim wrote: the directory lists what a
@@ -649,7 +666,7 @@ async fn what_a_recovery_onto_nothing_leaves() -> (std::collections::BTreeSet<St
 async fn nothing_of_the_claim_is_left(cold: &RunningDevice, owner: &mut kotton::KottonClient, identity: &VaultIdentity) {
     use kotton_device::users::recover::dial_holds::Dial;
     let (tree, policy) = what_a_recovery_onto_nothing_leaves().await;
-    assert_eq!(the_names_tree(cold), tree, "the name's directory kept what the claim wrote");
+    assert_eq!(the_tree_with_her_records_open(cold, owner).await, tree, "the name's directory kept what the claim wrote");
     assert_eq!(format!("{:?}", owner.get_lock_policy("alice").await.expect("the lock policy")), policy, "the lock policy kept the claim's");
     let rows = kotton_peer::daemon::db::list_paired_nodes(&cold.daemon.machine_db(), "alice").await.expect("the rows");
     let keys: Vec<String> = rows.iter().map(|n| hex::encode(n.public_key)).collect();
@@ -1231,6 +1248,11 @@ async fn a_live_record_insert_from_a_paired_device_leaves_no_state_at_the_vault(
     );
 }
 
+/// What the vault holds of `user`'s, walked on its disk: every object of the pool at its length.
+fn on_disk(vault: &RunningVault, user: &str) -> u64 {
+    pool_of(vault, user).iter().map(|(_, len)| len).sum()
+}
+
 /// A pool fills to its quota and no further, the refusal carries the two
 /// numbers, and the landlord raises the number while the vault serves.
 #[tokio::test]
@@ -1242,19 +1264,27 @@ async fn a_pool_fills_to_its_quota_and_the_number_is_shown() {
     let _phrase = a_person_with_things(&mut client, "alice", NOTE).await;
     let (mut client, _identity) = enrol_vault(client, &vault, "alice", "vault").await;
 
-    // A quota between one pack and two. A push to a vault sends packs only
-    // (RFC-0070 M3) — the 64 KiB file crosses inside one, never as an object
-    // of its own — and this push is two: the files' and the record log's.
-    // Packs sort first and cross first, so the pool takes one pack, fills to
-    // its number, and refuses the next. Until 2026-10-08 a 16 KiB quota here
-    // refused the loose 64 KiB object itself
-    // (`TASK-a-manual-sync-to-a-vault-sends-loose-objects-without-packing-first`).
+    // A quota between one content pack and two. A push to a vault sends packs
+    // only: new file content in content packs of `PACK_SIZE`, and the index of
+    // each packing in an `INDEX_PACK_SIZE` pack of its own. So a first push
+    // lands under this number, and a push of a file written since carries a
+    // second content pack, which does not fit, in whatever order the packs cross.
     use kotton_store::pack::PACK_SIZE;
     const QUOTA: u64 = PACK_SIZE as u64 + PACK_SIZE as u64 / 2;
+    vault.vault.meter().set_default_quota(Some(QUOTA));
+    let mut door = connect_when_ready(&vault.ipc, "door").await;
+
+    client
+        .sync_mount("alice", "local", "vault", Some(SyncDirection::Push))
+        .await
+        .expect("a push under the quota lands");
+    let (first, quota) = door.vault_capacity("alice").await.expect("capacity");
+    assert_eq!(quota, Some(QUOTA));
+    assert_eq!(first, on_disk(&vault, "alice"), "the number shown is what the pool holds, content packs and all");
+    assert!((PACK_SIZE as u64..=QUOTA).contains(&first), "one content pack landed: held {first}");
+
     let big = vec![7u8; 64 * 1024];
     client.write_file("alice", "big.bin", &big).await.expect("write big");
-    vault.vault.meter().set_default_quota(Some(QUOTA));
-
     let outcome = client
         .sync_mount("alice", "local", "vault", Some(SyncDirection::Push))
         .await;
@@ -1263,13 +1293,10 @@ async fn a_pool_fills_to_its_quota_and_the_number_is_shown() {
         refused.contains("VaultFull") && refused.contains(&format!("quota: {QUOTA}")),
         "the refusal carries the number: {refused}"
     );
-    let mut door = connect_when_ready(&vault.ipc, "door").await;
     let (held, quota) = door.vault_capacity("alice").await.expect("capacity");
     assert_eq!(quota, Some(QUOTA));
-    assert!(
-        (PACK_SIZE as u64..=QUOTA).contains(&held),
-        "the pool filled to one pack and no further: held {held}"
-    );
+    assert_eq!(held, on_disk(&vault, "alice"), "the number shown is what the pool holds");
+    assert!((first..=QUOTA).contains(&held), "the pool took what fits and no further: held {held}");
 
     // The landlord raises the number. No restart, no ceremony.
     vault.vault.meter().set_default_quota(Some(64 * 1024 * 1024));
@@ -1280,7 +1307,7 @@ async fn a_pool_fills_to_its_quota_and_the_number_is_shown() {
     assert!(pushed.pushed >= 1);
     let (held, quota) = door.vault_capacity("alice").await.expect("capacity");
     assert_eq!(quota, Some(64 * 1024 * 1024));
-    assert!(held >= big.len() as u64, "held {held} counts the big object");
+    assert!(held >= 2 * PACK_SIZE as u64, "held {held} counts both content packs");
 }
 
 /// What `kvaultd invite <user> --quota <bytes>` sends once the invite is
@@ -1408,11 +1435,11 @@ async fn answer_on(dialled: kotton_peer::nat::DirectDial, request: Vec<u8>) -> R
 /// reason: a step that stops says which step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_tenants_are_each_held_to_the_quota_set_aside_for_them() {
-    // Pack-sized numbers: a push to a vault sends packs only (RFC-0070 M3),
-    // and each tenant's push is two 16 MiB packs, so alice's number takes one
-    // and refuses the second while bob's takes both. Until 2026-10-08 these
-    // were 16 KiB and 32 KiB, against a loose 64 KiB object
-    // (`TASK-a-manual-sync-to-a-vault-sends-loose-objects-without-packing-first`).
+    // Pack-sized numbers: a push to a vault sends packs only, new file content
+    // in a content pack of 16 MiB and the index of each packing in a pack of
+    // 1 MiB. Each tenant pushes twice, a file written between, so alice's
+    // number takes her first content pack, which the default would refuse with
+    // its index, and refuses her second, while bob's takes both.
     const MIB: u64 = 1024 * 1024;
     const DEFAULT: u64 = 16 * MIB;
     const ALICE: u64 = 24 * MIB;
@@ -1451,6 +1478,15 @@ async fn two_tenants_are_each_held_to_the_quota_set_aside_for_them() {
     )
     .await;
 
+    // Each tenant's first push, one content pack and its index: past the
+    // default, under either's own number.
+    for (who, client) in [("alice", &mut alice), ("bob", &mut bob)] {
+        within("a first push", client.sync_mount(who, "local", "vault", Some(SyncDirection::Push)))
+            .await
+            .unwrap_or_else(|e| panic!("{who}'s first push lands under their own number: {e}"));
+        assert!(on_disk(&vault, who) > DEFAULT, "{who}'s first push is past the default");
+    }
+
     // Alice fills to her number: the pack past it is refused, and the
     // refusal is the one the single quota gave — `VaultFull`, naming her own
     // number, not the default and not bob's.
@@ -1473,6 +1509,7 @@ async fn two_tenants_are_each_held_to_the_quota_set_aside_for_them() {
         .expect("capacity");
     assert_eq!(alice_quota, Some(ALICE), "capacity prints alice's own number");
     assert!(alice_held <= ALICE, "alice holds {alice_held}, past her {ALICE}");
+    assert_eq!(alice_held, on_disk(&vault, "alice"), "the number shown is what alice's pool holds");
 
     // Bob, beside her, writes the same object and more than her whole number.
     within("bob writes", bob.write_file("bob", "big.bin", &big))

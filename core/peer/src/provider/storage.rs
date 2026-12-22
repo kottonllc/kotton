@@ -557,6 +557,13 @@ impl SealedObjectAccess for KottonPeerObjectStorage {
                 UserResponse::DriveHeld { device_did, for_secs } => {
                     return Err(ObjectStorageError::BackendError(held_write(&path, &device_did, for_secs)));
                 }
+                // The vault's typed refusal of a write past the pool's quota: its two numbers are
+                // what the person is told, and are numbers, so nothing of them is quoted.
+                UserResponse::VaultFull { held, quota } => {
+                    return Err(ObjectStorageError::BackendError(format!(
+                        "peer refused sealed write at {path}: the vault answered `VaultFull` (held: {held}, quota: {quota})"
+                    )));
+                }
                 UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(Self::answered(&message)),
                 other => return Err(Self::unexpected(&other)),
             }
@@ -814,13 +821,23 @@ mod tests {
         }
     }
 
+    /// **A sealed write the vault refuses as past the pool's quota says the two
+    /// numbers**: what the pool holds and what it may hold, and nothing else of
+    /// the answer.
+    #[tokio::test]
+    async fn a_sealed_write_past_the_quota_is_said_with_held_and_quota() {
+        let full = mock_response(&UserResponse::VaultFull { held: 17, quota: 9 });
+        let said = each_read(&full).await.into_iter().find(|(read, _)| *read == "put_sealed").expect("a sealed write").1;
+        assert_eq!(said, "peer refused sealed write at _pack/0a: the vault answered `VaultFull` (held: 17, quota: 9)");
+    }
+
     /// **An answer a read did not ask for is said by its name, and no field of
     /// it** (kottonllc/kotton#597, 76B).
     #[tokio::test]
     async fn an_answer_not_asked_for_is_said_by_its_name_alone() {
-        let full = mock_response(&UserResponse::VaultFull { held: 17, quota: 9 });
-        for (read, said) in each_read(&full).await {
-            assert_eq!(said, "unexpected peer response: `VaultFull`", "{read}");
+        let capacity = mock_response(&UserResponse::VaultCapacityResult { held: 17, quota: Some(9) });
+        for (read, said) in each_read(&capacity).await {
+            assert_eq!(said, "unexpected peer response: `VaultCapacityResult`", "{read}");
         }
         let secret = mock_response(&UserResponse::PairAdvertising {
             code: kotton_wire::ipc::SecretText::new("kotton-invite:vault:the-words"),
