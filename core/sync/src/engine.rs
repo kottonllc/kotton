@@ -2729,9 +2729,10 @@ mod drive_packs_tests {
     /// Alice's sealed stack over `backing`, through a fetching shelf whose
     /// source is `slot`'s: what `UserStore::create` builds over a shelf.
     fn shelf(backing: &MemoryObjectStorage, slot: &PackSlot) -> Arc<dyn SyncableStore> {
+        let named = kotton_sys::store::Backing::new("memory: alice's shelf in the case of a vault failing in words that say not found");
         kotton_store::stack::build_sealed_store(
-            kotton_store::stack::ArcStore(Arc::new(FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot.clone()))),
-            &kotton_sys::store::Backing::new("memory: alice's shelf in the case of a vault failing in words that say not found"),
+            kotton_store::stack::ArcStore(Arc::new(FetchOnMiss::new(Arc::new(backing.clone()), "alice", slot.clone(), &named))),
+            &named,
             Some([7u8; 32]),
             Some([9u8; 32]),
             None,

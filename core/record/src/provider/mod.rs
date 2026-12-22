@@ -6,6 +6,7 @@
 //! ### Connection pool
 //!
 //! - [`open_sqlite`] — open/create a connection pool
+//! - [`close_sqlite`] — close a pool, every connection of it
 //! - [`migrate`] — run an embedded `sqlx::migrate!()` migrator
 //! - [`SqlitePool`] — re-exported for callers that need the pool type
 //!
@@ -86,6 +87,29 @@ pub async fn open_sqlite(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .await
 }
 
+/// Close `pool`: when this returns, no connection of it is open, and the last
+/// one to a WAL database has written its `-wal` back and removed it. It waits
+/// for every connection still lent, as `SqlitePool::close` says it does.
+///
+/// `SqlitePool::close` alone holds neither, for a connection on its way back
+/// when it is called. One already past the pool's check that it is closed goes
+/// to the idle queue after the close last emptied it, and stays open. And each
+/// idle connection the close shuts counts as one handed back twice, so where
+/// one lay idle the close returns with another still out, closing on a thread
+/// of its own. The pool counts a connection until it has closed, so this
+/// closes what has come back until the pool counts none; a closed pool opens
+/// and lends no more. It looks again each millisecond because the pool tells
+/// nobody when a connection closes.
+pub async fn close_sqlite(pool: &SqlitePool) {
+    loop {
+        pool.close().await;
+        if pool.size() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 /// Run a pre-built [`sqlx::migrate::Migrator`] against `pool`.
 ///
 /// Use this with `sqlx::migrate!("./migrations")` in the consuming crate:
@@ -98,4 +122,84 @@ pub async fn migrate(
     migrator: &sqlx::migrate::Migrator,
 ) -> Result<(), sqlx::migrate::MigrateError> {
     migrator.run(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    /// A pool over a WAL database in `dir` whose every connection, on its way
+    /// back and past the pool's check that it is closed, adds a permit to the
+    /// first semaphore and waits for one of the second.
+    fn held_on_the_way_back(dir: &Path) -> (SqlitePool, Arc<Semaphore>, Arc<Semaphore>) {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.join("a.db"))
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let (returning, go_on) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let (at, on) = (Arc::clone(&returning), Arc::clone(&go_on));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(5)
+            .after_release(move |_, _| {
+                let (at, on) = (Arc::clone(&at), Arc::clone(&on));
+                Box::pin(async move {
+                    at.add_permits(1);
+                    on.acquire().await.unwrap().forget();
+                    Ok(true)
+                })
+            })
+            .connect_lazy_with(options);
+        (pool, returning, go_on)
+    }
+
+    /// Close `pool` while one connection of it is held on its way back: the
+    /// close waits for it, and leaves none open and no `-wal` in `dir`.
+    async fn closes_whole(pool: &SqlitePool, dir: &Path, go_on: &Semaphore) {
+        assert!(dir.join("a.db-wal").exists(), "the database is not in WAL mode");
+        let mut closed = Box::pin(close_sqlite(pool));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut closed).await.is_err(),
+            "the pool was closed while a connection of it was out"
+        );
+        go_on.add_permits(1);
+        closed.await;
+        assert_eq!(pool.size(), 0, "a connection of the closed pool is open");
+        assert!(!dir.join("a.db-wal").exists(), "a connection to the database is open");
+    }
+
+    /// **A closed pool has no connection open**, one that was on its way back
+    /// when the close began included.
+    #[tokio::test]
+    async fn a_closed_pool_has_no_connection_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, returning, go_on) = held_on_the_way_back(dir.path());
+        let mut one = pool.acquire().await.unwrap();
+        sqlx::query("CREATE TABLE t (a INTEGER)").execute(&mut *one).await.unwrap();
+        drop(one);
+        returning.acquire().await.unwrap().forget();
+        closes_whole(&pool, dir.path(), &go_on).await;
+    }
+
+    /// **The same where another connection lay idle**: closing the idle one
+    /// does not end the wait for the one still out.
+    #[tokio::test]
+    async fn a_closed_pool_has_no_connection_open_where_another_lay_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, returning, go_on) = held_on_the_way_back(dir.path());
+        let mut one = pool.acquire().await.unwrap();
+        sqlx::query("CREATE TABLE t (a INTEGER)").execute(&mut *one).await.unwrap();
+        let other = pool.acquire().await.unwrap();
+        go_on.add_permits(1);
+        drop(one);
+        returning.acquire().await.unwrap().forget();
+        while pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(other);
+        returning.acquire().await.unwrap().forget();
+        closes_whole(&pool, dir.path(), &go_on).await;
+    }
 }

@@ -67,7 +67,7 @@ pub fn build_local_store<F: Filesystem + 'static>(
 /// (`Shelves::backing`). Every pack store this process builds over one
 /// backing keeps its rules in one place (`PackedObjectStorage::over`), so a
 /// stack built again over a backing a live stack rests on is the same pack
-/// store to it.
+/// store to it. A keyless store shares the lock packs land under the same way.
 pub fn build_sealed_store<B: SyncableStore + 'static>(
     backend: B,
     backing: &Backing,
@@ -84,7 +84,7 @@ pub fn build_sealed_store<B: SyncableStore + 'static>(
         // wrong for a node whose key is merely absent. `SealedOnlyStorage`
         // refuses plaintext `get`/`put` and forwards the sealed path, so the two
         // cases stop sharing a behaviour.
-        None => Arc::new(SealedOnlyStorage::new(backend)),
+        None => Arc::new(SealedOnlyStorage::new(backend, backing)),
     };
 
     // No path key means no `master_secret` on this node — a blind storage node, or a

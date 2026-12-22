@@ -53,9 +53,10 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use kotton_sys::store::{
-    ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
+    Backing, ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 /// Wraps a backing store to refuse plaintext content operations.
 ///
@@ -63,13 +64,17 @@ use std::path::Path;
 /// backend.
 pub struct SealedOnlyStorage<S> {
     inner: S,
-    /// Held by a pack while it lands ([`crate::packed::land_pack`]).
-    landing: tokio::sync::Mutex<()>,
+    /// Held by a pack while it lands ([`crate::packed::land_pack`]): one per
+    /// backing in this process (`crate::landing`).
+    landing: Arc<crate::landing::Landing>,
 }
 
 impl<S> SealedOnlyStorage<S> {
-    pub fn new(inner: S) -> Self {
-        Self { inner, landing: tokio::sync::Mutex::new(()) }
+    /// Wrap `inner`, which rests on `backing`. Two keyless stores over one
+    /// backing, as a reload makes while work through the first is in flight,
+    /// land packs under one lock.
+    pub fn new(inner: S, backing: &Backing) -> Self {
+        Self { inner, landing: crate::landing::Landing::of(backing) }
     }
 }
 
@@ -155,7 +160,7 @@ mod tests {
     use crate::MemoryObjectStorage;
 
     fn store() -> SealedOnlyStorage<MemoryObjectStorage> {
-        SealedOnlyStorage::new(MemoryObjectStorage::new())
+        SealedOnlyStorage::new(MemoryObjectStorage::new(), &Backing::new("memory: a keyless store of a case's own"))
     }
 
     /// The invariant this type exists for.
@@ -252,5 +257,90 @@ mod tests {
             s.put_sealed(other, b"two").await.unwrap();
             assert_eq!(s.get_sealed(other).await.unwrap().as_ref(), b"two", "{other:?}");
         }
+    }
+
+    /// **Two keyless stores over one directory land one name one at a
+    /// time**, as two packed stores do: while the first is writing a pack the
+    /// second waits, then finds it held and is refused, and the first's bytes
+    /// stay. Each is built as the stack builds a keyless store, over a shelf
+    /// of its own on that directory.
+    #[tokio::test]
+    async fn two_keyless_stores_over_one_directory_land_one_name_one_at_a_time() {
+        /// A directory shelf whose writes wait at `gate`.
+        #[derive(Clone)]
+        struct Slow {
+            dir: Arc<crate::LocalObjectStorage>,
+            gate: Arc<tokio::sync::Semaphore>,
+            writing: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl ObjectStorage for Slow {
+            async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+                self.dir.get(key).await
+            }
+            async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+                self.writing.notify_one();
+                self.gate.acquire().await.unwrap().forget();
+                self.dir.put(key, data).await
+            }
+            async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+                self.dir.delete(key).await
+            }
+            async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+                self.dir.list(prefix).await
+            }
+            async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+                self.dir.metadata(key).await
+            }
+            fn backend_name(&self) -> &str {
+                self.dir.backend_name()
+            }
+        }
+        #[async_trait]
+        impl SealedObjectAccess for Slow {
+            async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+                self.get(key).await
+            }
+            async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+                self.put(key, blob).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writing = Arc::new(tokio::sync::Notify::new());
+        let keyless = || {
+            let shelf = Slow {
+                dir: Arc::new(crate::LocalObjectStorage::new(dir.path().to_path_buf(), kotton_fs::OsFilesystem)),
+                gate: Arc::clone(&gate),
+                writing: Arc::clone(&writing),
+            };
+            let named = crate::shelf::dir_backing(dir.path());
+            crate::stack::build_sealed_store(shelf, &named, None, None, None, kotton_wire::remote::KeyFormat::Blinded)
+        };
+        let (first, second) = (keyless(), keyless());
+        let pack = Path::new("_pack/c-1");
+
+        let mut landing = Box::pin(first.put_sealed(pack, b"the first's bytes"));
+        tokio::select! {
+            _ = writing.notified() => {}
+            landed = &mut landing => panic!("the first landed before its write was let through: {landed:?}"),
+        }
+        // Let through one write for each store: the second's may wait only on
+        // the first's landing.
+        let mut other = Box::pin(second.put_sealed(pack, b"the second's bytes"));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+            tokio::select! {
+                _ = writing.notified() => {}
+                _ = &mut other => {}
+            }
+        })
+        .await;
+        assert!(early.is_err(), "the second store was writing the pack while the first was landing it");
+        gate.add_permits(2);
+        landing.await.unwrap();
+        let refused = other.await;
+        assert!(matches!(refused, Err(ObjectStorageError::AlreadyExists(_))), "{refused:?}");
+        assert_eq!(second.get_sealed(pack).await.unwrap().as_ref(), b"the first's bytes");
     }
 }

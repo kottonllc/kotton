@@ -377,8 +377,8 @@ impl Vault {
         for (id, _) in self.peer.pools.all() {
             self.peer.pools.remove(&id);
         }
-        self.peer.db.close().await;
-        self.device_db.close().await;
+        kotton_record::close_sqlite(&self.peer.db).await;
+        kotton_record::close_sqlite(&self.device_db).await;
         // The state is free for another vault, or for `create`, only now.
         self.held.lock().unwrap().take();
         tracing::info!("vault shutdown complete");

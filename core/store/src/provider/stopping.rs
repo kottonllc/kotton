@@ -21,7 +21,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use kotton_sys::fs::{FileMetadata, Filesystem, FilesystemError, FilesystemResult};
-use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult};
+use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -228,6 +228,17 @@ impl ObjectStorage for StoppingStore {
     }
     fn backend_name(&self) -> &str {
         "stopping"
+    }
+}
+
+/// At rest as it is read and written: this store seals nothing.
+#[async_trait]
+impl SealedObjectAccess for StoppingStore {
+    async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        self.get(key).await
+    }
+    async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+        self.put(key, blob).await
     }
 }
 
