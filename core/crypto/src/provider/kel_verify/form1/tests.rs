@@ -486,23 +486,23 @@ fn two_rotations_of_the_same_standing_are_left_equal_and_the_side_keeps_what_it_
     let (a, b) = (chain("rotation_straight_after_the_inception"), chain("signed.recovery_rotation_alone"));
     for (held, shown) in [(&a, &b), (&b, &a)] {
         let mut side = Holder::new(held.clone(), T0);
-        assert_eq!(side.shown(shown.clone(), T0), Ok(Shown::LeftEqual));
+        assert_eq!(side.shown(shown.clone(), T0, true), Ok(Shown::LeftEqual));
         assert_eq!(side.held(), held, "it keeps the chain it holds");
         assert_eq!(side.beside().collect::<Vec<_>>(), vec![shown], "and keeps the other beside it");
-        assert_eq!(side.shown(shown.clone(), T0 + DAY), Ok(Shown::LeftEqual), "shown again, it does the same");
+        assert_eq!(side.shown(shown.clone(), T0 + DAY, true), Ok(Shown::LeftEqual), "shown again, it does the same");
         assert_eq!(side.beside().len(), 1);
     }
     // Shown the chain that stands, a rotation made alone, a side holds it seven days, then
     // replaces the one it holds and keeps it beside.
     let (counts, not) = (chain("rotation_straight_after_the_inception"), chain("rotation_under_an_authority_added_after_the_parting"));
     let mut side = Holder::new(not.clone(), T0);
-    assert_eq!(side.shown(counts.clone(), T0), Ok(Shown::Holding));
+    assert_eq!(side.shown(counts.clone(), T0, true), Ok(Shown::Holding));
     assert_eq!(side.held(), &not);
     side.at(T0 + HOLD);
     assert_eq!(side.held(), &counts);
     assert_eq!(side.beside().collect::<Vec<_>>(), vec![&not]);
     assert_eq!(side.kept_events(0), vec![event("adds_another_phrase").digest(), event("rotation_under_an_authority_added_after_the_parting").digest()]);
-    assert_eq!(side.shown(not, T0 + HOLD), Ok(Shown::KeptBeside));
+    assert_eq!(side.shown(not, T0 + HOLD, true), Ok(Shown::KeptBeside));
     assert_eq!(side.held(), &counts);
 }
 
@@ -805,7 +805,8 @@ fn rebuild(events: &[Event]) -> Written {
             let keys = e.named_keys().unwrap();
             let seeds: Vec<u8> = keys.iter().map(|k| (1..=255u8).find(|&n| device_key(n) == *k).unwrap()).collect();
             if e.covered.kind == Kind::Device {
-                devices.extend(seeds);
+                // A device event may name a device that stands, and then admits no other.
+                devices.extend(seeds.into_iter().filter(|n| !w.as_ref().is_some_and(|w| w.devices.contains(n))));
             } else {
                 devices = seeds;
             }
@@ -942,7 +943,7 @@ fn every_holder_ends_on_a_chain_none_it_was_shown_stands_over_in_whatever_order_
             }
             let mut side = Holder::new(chains[order[0]].clone(), T0);
             for &k in &order[1..] {
-                side.shown(chains[k].clone(), T0).unwrap();
+                side.shown(chains[k].clone(), T0, true).unwrap();
             }
             // Once every hold has ended. A rotation a side cannot check it does not act on.
             side.at(T0 + HOLD);
@@ -997,7 +998,7 @@ fn a_side_shown_more_chains_than_it_keeps_keeps_the_bound_and_ends_where_the_ord
         most = most.max(chains.len());
         let mut side = Holder::new(chains[0].clone(), T0);
         for c in &chains[1..] {
-            side.shown(c.clone(), T0).unwrap();
+            side.shown(c.clone(), T0, true).unwrap();
             assert!(side.beside().len() <= MAX_KEPT_CHAINS, "seed {seed}: it keeps at most the bound");
         }
         side.at(T0 + HOLD);
@@ -1155,13 +1156,13 @@ fn a_recovery_made_alone_is_acted_on_after_seven_days_and_not_before() {
     let (saved, mut n) = saved();
     let p = saved.rotated(Made::Alone, &mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    assert_eq!(side.shown(p.chain(), T0 + DAY, true), Ok(Shown::Holding));
     assert_eq!(side.answer(&p.chain()), Answer::Held { shown: T0 + DAY, until: T0 + DAY + HOLD });
     side.at(T0 + DAY + HOLD - 1);
     assert_eq!(side.held(), &saved.chain(), "not one second before the seven days end");
     // A clock handed back opens no period again, and shown again it is held from when first shown.
     side.at(T0);
-    assert_eq!(side.shown(p.chain(), T0), Ok(Shown::Holding));
+    assert_eq!(side.shown(p.chain(), T0, true), Ok(Shown::Holding));
     assert_eq!(side.answer(&p.chain()), Answer::Held { shown: T0 + DAY, until: T0 + DAY + HOLD });
     side.at(T0 + DAY + HOLD);
     assert_eq!(side.held(), &p.chain(), "acted on when the days end");
@@ -1174,18 +1175,18 @@ fn a_recovery_whose_backing_is_current_is_acted_on_when_shown() {
     // Beside the device that stands.
     let p = saved.rotated(Made::BesideDevice, &mut n);
     let mut at_once = side(&saved, T0);
-    assert_eq!(at_once.shown(p.chain(), T0 + DAY), Ok(Shown::Extended));
+    assert_eq!(at_once.shown(p.chain(), T0 + DAY, true), Ok(Shown::Extended));
     assert_eq!(at_once.held(), &p.chain());
     assert_eq!(at_once.answer(&p.chain()), Answer::Holds { acted: Some(T0 + DAY), answer_until: None });
     // Beside a device under a root the side has replaced: honoured, not current, so held.
     let grown = saved.admitted(&mut n);
     let mut held = side(&saved, T0);
-    assert_eq!(held.shown(grown.chain(), T0), Ok(Shown::Extended));
-    assert_eq!(held.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    assert_eq!(held.shown(grown.chain(), T0, true), Ok(Shown::Extended));
+    assert_eq!(held.shown(p.chain(), T0 + DAY, true), Ok(Shown::Holding));
     assert_eq!(held.held(), &grown.chain());
     // And beside a device of the chain it now holds, current again.
     let q = grown.rotated(Made::BesideDevice, &mut n);
-    assert_eq!(held.shown(q.chain(), T0 + DAY), Ok(Shown::Extended));
+    assert_eq!(held.shown(q.chain(), T0 + DAY, true), Ok(Shown::Extended));
     assert_eq!(held.held(), &q.chain());
 }
 
@@ -1196,9 +1197,9 @@ fn a_side_goes_on_with_its_chain_through_a_hold() {
     let grown = saved.admitted(&mut n);
     let further = grown.admitted(&mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
-    assert_eq!(side.shown(grown.chain(), T0 + DAY), Ok(Shown::Extended), "it takes its chain's further events");
-    assert_eq!(side.shown(further.chain(), T0 + 2 * DAY), Ok(Shown::Extended));
+    assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
+    assert_eq!(side.shown(grown.chain(), T0 + DAY, true), Ok(Shown::Extended), "it takes its chain's further events");
+    assert_eq!(side.shown(further.chain(), T0 + 2 * DAY, true), Ok(Shown::Extended));
     assert_eq!(side.held(), &further.chain());
     assert_eq!(side.answer(&t.chain()), Answer::Held { shown: T0, until: T0 + HOLD }, "the hold runs on");
     side.at(T0 + HOLD);
@@ -1215,19 +1216,19 @@ fn an_answer_beside_a_device_is_taken_for_thirty_days_after_a_side_acted_and_not
     let acted = T0 + HOLD;
     let after_t = |at: u64| {
         let mut side = side(&saved, T0 - 100 * DAY);
-        assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
+        assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
         side.at(at);
         assert_eq!(side.held(), &t.chain());
         assert_eq!(side.answer(&t.chain()), Answer::Holds { acted: Some(acted), answer_until: Some(acted + ANSWER) });
         side
     };
     let mut inside = after_t(acted + ANSWER - 1);
-    assert_eq!(inside.shown(p.chain(), acted + ANSWER - 1), Ok(Shown::Replaced));
+    assert_eq!(inside.shown(p.chain(), acted + ANSWER - 1, true), Ok(Shown::Replaced));
     assert_eq!(inside.held(), &p.chain());
     assert_eq!(inside.answer(&p.chain()), Answer::Holds { acted: Some(acted + ANSWER - 1), answer_until: None });
     assert_eq!(inside.answer(&t.chain()), Answer::Kept);
     let mut after = after_t(acted + ANSWER);
-    assert_eq!(after.shown(p.chain(), acted + ANSWER), Ok(Shown::LeftEqual));
+    assert_eq!(after.shown(p.chain(), acted + ANSWER, true), Ok(Shown::LeftEqual));
     assert_eq!(after.held(), &t.chain(), "after the 30 days the side keeps what it has");
 }
 
@@ -1239,10 +1240,10 @@ fn a_backing_is_honoured_under_a_root_reached_by_events_that_are_no_rotation() {
     // force, reached from one it had by that event.
     let p = saved.admitted(&mut n).rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
+    assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
     side.at(T0 + HOLD);
     assert_eq!(side.held(), &t.chain());
-    assert_eq!(side.shown(p.chain(), T0 + HOLD + DAY), Ok(Shown::Replaced));
+    assert_eq!(side.shown(p.chain(), T0 + HOLD + DAY, true), Ok(Shown::Replaced));
     assert_eq!(side.held(), &p.chain());
 }
 
@@ -1256,17 +1257,17 @@ fn a_backing_under_a_root_replaced_thirty_days_ago_is_held_for_none() {
     // under it is held as one made alone is: seven days.
     for p in [&beside, &alone] {
         let mut side = side(&saved, T0);
-        side.shown(grown.chain(), T0).unwrap();
-        assert_eq!(side.shown(p.chain(), T0 + ANSWER), Ok(Shown::Holding));
+        side.shown(grown.chain(), T0, true).unwrap();
+        assert_eq!(side.shown(p.chain(), T0 + ANSWER, true), Ok(Shown::Holding));
         assert_eq!(side.answer(&p.chain()), Answer::Held { shown: T0 + ANSWER, until: T0 + ANSWER + HOLD });
     }
     // And between equals it moves toward it no more than toward one made alone.
     let t = saved.rotated(Made::Alone, &mut n);
     let mut side = side(&saved, T0 - HOLD);
-    side.shown(t.chain(), T0 - HOLD).unwrap();
+    side.shown(t.chain(), T0 - HOLD, true).unwrap();
     side.at(T0);
     assert_eq!(side.held(), &t.chain());
-    assert_eq!(side.shown(beside.chain(), T0 + ANSWER), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(beside.chain(), T0 + ANSWER, true), Ok(Shown::LeftEqual));
     assert_eq!(side.held(), &t.chain());
 }
 
@@ -1277,11 +1278,11 @@ fn a_side_moves_between_equals_once_at_a_parting() {
     let p = saved.rotated(Made::BesideDevice, &mut n);
     let q = saved.rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    side.shown(t.chain(), T0).unwrap();
+    side.shown(t.chain(), T0, true).unwrap();
     side.at(T0 + HOLD);
-    assert_eq!(side.shown(p.chain(), T0 + HOLD + DAY), Ok(Shown::Replaced), "toward a backing it honours");
-    assert_eq!(side.shown(q.chain(), T0 + HOLD + 2 * DAY), Ok(Shown::LeftEqual), "and no second move");
-    assert_eq!(side.shown(t.chain(), T0 + HOLD + 3 * DAY), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(p.chain(), T0 + HOLD + DAY, true), Ok(Shown::Replaced), "toward a backing it honours");
+    assert_eq!(side.shown(q.chain(), T0 + HOLD + 2 * DAY, true), Ok(Shown::LeftEqual), "and no second move");
+    assert_eq!(side.shown(t.chain(), T0 + HOLD + 3 * DAY, true), Ok(Shown::LeftEqual));
     side.at(T0 + 100 * DAY);
     assert_eq!(side.held(), &p.chain());
 }
@@ -1296,12 +1297,12 @@ fn a_side_never_leaves_a_recovery_whose_backing_it_honoured() {
     // An equal beside a device of the chain the side held until it acted on `t`.
     let p = grown.rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    side.shown(grown.chain(), T0).unwrap();
-    assert_eq!(side.shown(t.chain(), T0 + DAY), Ok(Shown::Holding));
+    side.shown(grown.chain(), T0, true).unwrap();
+    assert_eq!(side.shown(t.chain(), T0 + DAY, true), Ok(Shown::Holding));
     side.at(T0 + DAY + HOLD);
     assert_eq!(side.held(), &t.chain());
     assert_eq!(side.answer(&t.chain()), Answer::Holds { acted: Some(T0 + DAY + HOLD), answer_until: None });
-    assert_eq!(side.shown(p.chain(), T0 + DAY + HOLD + DAY), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(p.chain(), T0 + DAY + HOLD + DAY, true), Ok(Shown::LeftEqual));
     assert_eq!(side.held(), &t.chain());
 }
 
@@ -1317,7 +1318,7 @@ fn a_log_first_taken_whole_is_left_for_no_equal() {
     let p = saved.changed(Change::Admitted, named, [0x77; 32]).changed(Change::Withdrawn, first, salt).rotated(Made::BesideDevice, &mut n);
     assert_eq!(p.events[p.events.len() - 2].covered.signers_root, t.last().signers_root);
     let mut whole = side(&t, T0);
-    assert_eq!(whole.shown(p.chain(), T0 + DAY), Ok(Shown::LeftEqual));
+    assert_eq!(whole.shown(p.chain(), T0 + DAY, true), Ok(Shown::LeftEqual));
     assert_eq!(whole.held(), &t.chain());
     assert_eq!(whole.answer(&t.chain()), Answer::Holds { acted: None, answer_until: None });
 }
@@ -1334,9 +1335,9 @@ fn a_backing_under_an_earlier_events_root_is_honoured_only_within_that_events_re
     let p = saved.rotated(Made::BesideDevice, &mut n);
     for (shown, honoured) in [(T0 + 20 * DAY, true), (T0 + 50 * DAY, false)] {
         let mut side = side(&saved, T0 - DAY);
-        assert_eq!(side.shown(admitted.chain(), T0), Ok(Shown::Extended), "the saved rotation's root replaced at T0");
-        assert_eq!(side.shown(back.chain(), T0), Ok(Shown::Extended));
-        assert_eq!(side.shown(p.chain(), shown), Ok(Shown::Holding), "not current, though the same bytes are in force");
+        assert_eq!(side.shown(admitted.chain(), T0, true), Ok(Shown::Extended), "the saved rotation's root replaced at T0");
+        assert_eq!(side.shown(back.chain(), T0, true), Ok(Shown::Extended));
+        assert_eq!(side.shown(p.chain(), shown, true), Ok(Shown::Holding), "not current, though the same bytes are in force");
         side.at(shown + HOLD);
         assert_eq!(side.held(), &p.chain());
         let answer_until = (!honoured).then_some(shown + HOLD + ANSWER);
@@ -1356,18 +1357,18 @@ fn a_rotation_that_restates_the_root_in_force_replaces_the_earlier_root_at_that_
         let acted = T0 + HOLD;
         let after_t = |at: u64| {
             let mut side = side(&base, T0 - 100 * DAY);
-            assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
+            assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
             side.at(at);
             assert_eq!(side.held(), &t.chain());
             assert_eq!(side.answer(&t.chain()), Answer::Holds { acted: Some(acted), answer_until: Some(acted + ANSWER) });
             side
         };
         let mut inside = after_t(acted + ANSWER - 1);
-        assert_eq!(inside.shown(p.chain(), acted + ANSWER - 1), Ok(Shown::Replaced));
+        assert_eq!(inside.shown(p.chain(), acted + ANSWER - 1, true), Ok(Shown::Replaced));
         assert_eq!(inside.held(), &p.chain());
         for at in [acted + ANSWER, acted + 100 * DAY] {
             let mut after = after_t(at);
-            assert_eq!(after.shown(p.chain(), at), Ok(Shown::LeftEqual), "{}", at - acted);
+            assert_eq!(after.shown(p.chain(), at, true), Ok(Shown::LeftEqual), "{}", at - acted);
             assert_eq!(after.held(), &t.chain());
         }
     }
@@ -1383,8 +1384,8 @@ fn a_device_event_that_changes_nothing_sets_a_root() {
     // Beside a device of the event before it: honoured, not current, so held seven days.
     let p = saved.rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(same.chain(), T0), Ok(Shown::Extended));
-    assert_eq!(side.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    assert_eq!(side.shown(same.chain(), T0, true), Ok(Shown::Extended));
+    assert_eq!(side.shown(p.chain(), T0 + DAY, true), Ok(Shown::Holding));
     side.at(T0 + DAY + HOLD - 1);
     assert_eq!(side.held(), &same.chain());
     side.at(T0 + DAY + HOLD);
@@ -1399,9 +1400,9 @@ fn two_chains_that_end_under_one_events_root_replace_nothing() {
     let more = saved.added(&mut n);
     let p = more.rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(more.chain(), T0), Ok(Shown::Extended));
+    assert_eq!(side.shown(more.chain(), T0, true), Ok(Shown::Extended));
     // That root is still in force a hundred days on: a backing under it is current.
-    assert_eq!(side.shown(p.chain(), T0 + 100 * DAY), Ok(Shown::Extended));
+    assert_eq!(side.shown(p.chain(), T0 + 100 * DAY, true), Ok(Shown::Extended));
     assert_eq!(side.answer(&p.chain()), Answer::Holds { acted: Some(T0 + 100 * DAY), answer_until: None });
 }
 
@@ -1440,13 +1441,13 @@ fn a_side_moves_between_equals_toward_the_answer_beside_the_device_it_last_had_i
         let r2 = d1.rotated(Made::BesideDevice, &mut n);
         let p = d2.rotated(Made::BesideDevice, &mut n);
         let mut side = side(&d1, T0 - 60 * DAY);
-        assert_eq!(side.shown(d2.chain(), T0 - 50 * DAY), Ok(Shown::Extended));
-        assert_eq!(side.shown(r1.chain(), T0), Ok(Shown::Holding));
+        assert_eq!(side.shown(d2.chain(), T0 - 50 * DAY, true), Ok(Shown::Extended));
+        assert_eq!(side.shown(r1.chain(), T0, true), Ok(Shown::Holding));
         side.at(T0 + HOLD);
         assert_eq!(side.held(), &r1.chain());
-        side.shown(r2.chain(), T0 + 8 * DAY).unwrap();
+        side.shown(r2.chain(), T0 + 8 * DAY, true).unwrap();
         assert_eq!(side.held(), &r1.chain(), "the admitting event's root was replaced fifty days before");
-        side.shown(p.chain(), T0 + 10 * DAY).unwrap();
+        side.shown(p.chain(), T0 + 10 * DAY, true).unwrap();
         side.at(T0 + 100 * DAY);
         assert_eq!(side.held(), &p.chain(), "toward the backing it honours");
     }
@@ -1462,9 +1463,9 @@ fn of_two_held_rotations_the_first_shown_is_acted_on() {
         let b = saved.rotated(made, &mut n);
         for (first, second, apart) in [(&a, &b, DAY), (&b, &a, DAY), (&a, &b, 0), (&b, &a, 0)] {
             let mut side = side(&saved, T0);
-            side.shown(grown.chain(), T0).unwrap();
-            assert_eq!(side.shown(first.chain(), T0 + DAY), Ok(Shown::Holding));
-            assert_eq!(side.shown(second.chain(), T0 + DAY + apart), Ok(Shown::Holding));
+            side.shown(grown.chain(), T0, true).unwrap();
+            assert_eq!(side.shown(first.chain(), T0 + DAY, true), Ok(Shown::Holding));
+            assert_eq!(side.shown(second.chain(), T0 + DAY + apart, true), Ok(Shown::Holding));
             side.at(T0 + 100 * DAY);
             assert_eq!(side.held(), &first.chain(), "{made:?}, {apart}");
         }
@@ -1479,8 +1480,8 @@ fn a_side_holds_the_rotation_it_checked_over_one_it_could_not() {
     assert_eq!(u.chain().behind(), Some(Behind::MadeNotKnown(255)));
     for (first, second) in [(&u, &p), (&p, &u)] {
         let mut side = side(&saved, T0);
-        side.shown(first.chain(), T0).unwrap();
-        side.shown(second.chain(), T0 + 3 * DAY).unwrap();
+        side.shown(first.chain(), T0, true).unwrap();
+        side.shown(second.chain(), T0 + 3 * DAY, true).unwrap();
         assert_eq!(side.answer(&u.chain()), Answer::Behind(Behind::MadeNotKnown(255)));
         side.at(T0 + 100 * DAY);
         assert_eq!(side.held(), &p.chain());
@@ -1488,7 +1489,7 @@ fn a_side_holds_the_rotation_it_checked_over_one_it_could_not() {
     }
     // Shown alone, it takes nothing from it, and no period runs.
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(u.chain(), T0), Ok(Shown::Behind(Behind::MadeNotKnown(255))));
+    assert_eq!(side.shown(u.chain(), T0, true), Ok(Shown::Behind(Behind::MadeNotKnown(255))));
     side.at(T0 + 100 * DAY);
     assert_eq!(side.held(), &saved.chain());
 }
@@ -1506,7 +1507,7 @@ fn a_hold_begun_before_a_restart_ends_on_the_same_day_after_it() {
     let (saved, mut n) = saved();
     let p = saved.rotated(Made::Alone, &mut n);
     let mut before = side(&saved, T0);
-    assert_eq!(before.shown(p.chain(), T0 + DAY), Ok(Shown::Holding));
+    assert_eq!(before.shown(p.chain(), T0 + DAY, true), Ok(Shown::Holding));
     before.at(T0 + 3 * DAY);
     // Off for no time, its clock going on from where it was.
     let mut after = restarted(&before, T0 + 3 * DAY);
@@ -1525,12 +1526,12 @@ fn the_thirty_days_after_acting_are_counted_across_a_restart() {
     let acted = T0 + HOLD;
     for (day, answered) in [(ANSWER - 1, Shown::Replaced), (ANSWER, Shown::LeftEqual)] {
         let mut before = side(&saved, T0 - 100 * DAY);
-        before.shown(t.chain(), T0).unwrap();
+        before.shown(t.chain(), T0, true).unwrap();
         before.at(acted + 10 * DAY);
         let mut after = restarted(&before, acted + 10 * DAY);
         assert_eq!(after.answer(&t.chain()), Answer::Holds { acted: Some(acted), answer_until: Some(acted + ANSWER) });
         assert_eq!(after.answer(&saved.chain()), before.answer(&saved.chain()));
-        assert_eq!(after.shown(p.chain(), acted + day), Ok(answered), "{day}");
+        assert_eq!(after.shown(p.chain(), acted + day, true), Ok(answered), "{day}");
     }
 }
 
@@ -1539,7 +1540,7 @@ fn a_clock_set_forward_ends_no_hold_early() {
     let (saved, mut n) = saved();
     let p = saved.rotated(Made::Alone, &mut n);
     let mut before = side(&saved, T0);
-    before.shown(p.chain(), T0).unwrap();
+    before.shown(p.chain(), T0, true).unwrap();
     before.at(T0 + 2 * DAY);
     // Begun again with its clock a year on: it has seen two days pass, and counts from there.
     let year = T0 + 365 * DAY;
@@ -1558,23 +1559,23 @@ fn a_clock_set_back_opens_no_period_again() {
     let t = saved.rotated(Made::Alone, &mut n);
     let p = saved.rotated(Made::BesideDevice, &mut n);
     let mut before = side(&saved, T0 - 100 * DAY);
-    before.shown(t.chain(), T0).unwrap();
+    before.shown(t.chain(), T0, true).unwrap();
     before.at(T0 + HOLD + ANSWER);
     // Set back within a run, and at a restart, to a day inside the thirty and to its start.
     for back in [T0 + HOLD + DAY, 0] {
         let mut within = before.clone();
-        assert_eq!(within.shown(p.chain(), back), Ok(Shown::LeftEqual));
+        assert_eq!(within.shown(p.chain(), back, true), Ok(Shown::LeftEqual));
         let mut after = restarted(&before, back);
         assert_eq!(after.answer(&t.chain()), Answer::Holds { acted: Some(T0 + HOLD), answer_until: Some(T0 + HOLD + ANSWER) });
-        assert_eq!(after.shown(p.chain(), back), Ok(Shown::LeftEqual), "the thirty days ended and stay ended");
+        assert_eq!(after.shown(p.chain(), back, true), Ok(Shown::LeftEqual), "the thirty days ended and stay ended");
         assert_eq!(after.held(), &t.chain());
     }
     // One second before the thirty days end, set back to their start: they end a second later.
     let mut inside = side(&saved, T0 - 100 * DAY);
-    inside.shown(t.chain(), T0).unwrap();
+    inside.shown(t.chain(), T0, true).unwrap();
     inside.at(T0 + HOLD + ANSWER - 1);
     let mut after = restarted(&inside, T0 + HOLD);
-    assert_eq!(after.shown(p.chain(), T0 + HOLD + 1), Ok(Shown::LeftEqual), "no day counted is counted again");
+    assert_eq!(after.shown(p.chain(), T0 + HOLD + 1, true), Ok(Shown::LeftEqual), "no day counted is counted again");
 }
 
 #[test]
@@ -1582,7 +1583,7 @@ fn a_side_that_was_off_for_a_week_counts_what_it_can_show_passed() {
     let (saved, mut n) = saved();
     let p = saved.rotated(Made::Alone, &mut n);
     let mut before = side(&saved, T0);
-    before.shown(p.chain(), T0).unwrap();
+    before.shown(p.chain(), T0, true).unwrap();
     before.at(T0 + 3 * DAY);
     let on = T0 + 3 * DAY + 7 * DAY;
     let mut after = restarted(&before, on);
@@ -1603,9 +1604,9 @@ fn what_is_written_is_refused_if_it_does_not_read_back_whole() {
     let grown = saved.admitted(&mut n);
     let u = t.rotated(Made::Alone, &mut n);
     let mut side = side(&saved, T0);
-    side.shown(grown.chain(), T0).unwrap();
-    side.shown(t.chain(), T0).unwrap();
-    side.shown(u.chain(), T0 + HOLD).unwrap();
+    side.shown(grown.chain(), T0, true).unwrap();
+    side.shown(t.chain(), T0, true).unwrap();
+    side.shown(u.chain(), T0 + HOLD, true).unwrap();
     assert_eq!((side.held(), side.beside().len()), (&t.chain(), 2));
     let (written, held) = (side.written(), side.held().clone());
     let beside: Vec<Chain> = side.beside().cloned().collect();
@@ -1646,8 +1647,8 @@ fn a_count_read_back_at_its_most_does_not_wrap() {
     let mut after = restarted(&before, 0);
     after.at(0);
     after.at(u64::MAX);
-    after.shown(first.clone(), u64::MAX).unwrap();
-    after.shown(second.clone(), u64::MAX).unwrap();
+    after.shown(first.clone(), u64::MAX, true).unwrap();
+    after.shown(second.clone(), u64::MAX, true).unwrap();
     assert!(after.beside().eq([&first, &second]), "the chain shown after is not ordered before the one shown earlier");
 }
 
@@ -1667,7 +1668,7 @@ fn a_side_read_back_goes_on_as_the_side_that_wrote() {
             restarts = restarted(&restarts, reads);
             let was = ran_on.held().clone();
             let on = ran_on.now + passed;
-            assert_eq!(restarts.shown(c.clone(), reads + passed), ran_on.shown(c.clone(), on), "seed {seed}");
+            assert_eq!(restarts.shown(c.clone(), reads + passed, true), ran_on.shown(c.clone(), on, true), "seed {seed}");
             assert_eq!(restarts.held(), ran_on.held(), "seed {seed}");
             assert!(restarts.beside().eq(ran_on.beside()), "seed {seed}");
             assert_eq!(restarts.written(), ran_on.written(), "seed {seed}");
@@ -1720,13 +1721,13 @@ fn a_chain_with_no_rotation_that_the_held_chain_stands_over_is_dropped_first_the
     let mut i = 0;
     for c in [&u1, &u2, &r].into_iter().chain(&equals[..13]) {
         i += 1;
-        assert_ne!(side.shown(c.clone(), shown_at(i)), Ok(Shown::NotKept));
+        assert_ne!(side.shown(c.clone(), shown_at(i), true), Ok(Shown::NotKept));
     }
     assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
-    assert_eq!(side.shown(equals[13].clone(), shown_at(i + 1)), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(equals[13].clone(), shown_at(i + 1), true), Ok(Shown::LeftEqual));
     assert_eq!(side.answer(&u2), Answer::NotKept, "the last shown with no rotation goes first");
     assert_eq!(side.answer(&u1), Answer::Kept);
-    assert_eq!(side.shown(equals[14].clone(), shown_at(i + 2)), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(equals[14].clone(), shown_at(i + 2), true), Ok(Shown::LeftEqual));
     assert_eq!(side.answer(&u1), Answer::NotKept);
     assert_eq!(side.answer(&r), Answer::Kept, "then the first shown with none");
     assert!(equals.iter().all(|e| side.answer(e) == Answer::Kept));
@@ -1742,11 +1743,11 @@ fn then_one_with_a_rotation_that_the_held_chain_stands_over() {
     let mut i = 0;
     for c in [&r1, &r2].into_iter().chain(&equals[..14]) {
         i += 1;
-        side.shown(c.clone(), shown_at(i)).unwrap();
+        side.shown(c.clone(), shown_at(i), true).unwrap();
     }
-    assert_eq!(side.shown(equals[14].clone(), shown_at(i + 1)), Ok(Shown::LeftEqual), "an equal shown after it is kept");
+    assert_eq!(side.shown(equals[14].clone(), shown_at(i + 1), true), Ok(Shown::LeftEqual), "an equal shown after it is kept");
     assert_eq!(side.answer(&r2), Answer::NotKept, "the last shown with a rotation the held chain stands over");
-    assert_eq!(side.shown(equals[15].clone(), shown_at(i + 2)), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(equals[15].clone(), shown_at(i + 2), true), Ok(Shown::LeftEqual));
     assert_eq!(side.answer(&r1), Answer::NotKept);
     assert!(equals.iter().all(|e| side.answer(e) == Answer::Kept));
     assert_eq!(side.not_kept(), 2);
@@ -1758,12 +1759,12 @@ fn then_the_last_shown_among_rotations_of_one_standing() {
     let mut side = side(&t, T0);
     let equals: Vec<Chain> = (0..18).map(|_| saved.rotated(Made::Alone, &mut n).chain()).collect();
     for (i, e) in equals[..16].iter().enumerate() {
-        assert_eq!(side.shown(e.clone(), shown_at(i as u64)), Ok(Shown::LeftEqual));
+        assert_eq!(side.shown(e.clone(), shown_at(i as u64), true), Ok(Shown::LeftEqual));
     }
     // Shown later, though at an instant the side's clock has passed: shown last.
-    assert_eq!(side.shown(equals[16].clone(), T0), Ok(Shown::NotKept), "the last shown");
+    assert_eq!(side.shown(equals[16].clone(), T0, true), Ok(Shown::NotKept), "the last shown");
     assert!(equals[..16].iter().all(|e| side.answer(e) == Answer::Kept));
-    assert_eq!(side.shown(equals[17].clone(), shown_at(100)), Ok(Shown::NotKept));
+    assert_eq!(side.shown(equals[17].clone(), shown_at(100), true), Ok(Shown::NotKept));
     assert_eq!(side.not_kept(), 2);
 }
 
@@ -1774,7 +1775,7 @@ fn the_first_held_rotation_of_a_standing_is_never_dropped() {
     // Rotations made alone over the chain held, of one standing, held seven days.
     let same: Vec<Chain> = (0..16).map(|_| saved.rotated(Made::Alone, &mut n).chain()).collect();
     for (i, c) in same.iter().enumerate() {
-        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(Shown::Holding));
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64), true), Ok(Shown::Holding));
     }
     // Over the chain held too, by an authority added after it, which the order stands each of
     // those over: the first held of its standing, shown last.
@@ -1784,14 +1785,14 @@ fn the_first_held_rotation_of_a_standing_is_never_dropped() {
     let device = n;
     let other = more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain();
     assert!(over(&same[0], &other) && over(&other, &saved.chain()));
-    assert_eq!(side.shown(other.clone(), shown_at(16)), Ok(Shown::Extended), "it takes the added authority at once");
+    assert_eq!(side.shown(other.clone(), shown_at(16), true), Ok(Shown::Extended), "it takes the added authority at once");
     assert!(same.iter().all(|c| over(c, side.held())));
     assert_eq!(side.answer(&other), Answer::Held { shown: shown_at(16), until: shown_at(16) + HOLD });
     assert_eq!(side.answer(&same[15]), Answer::NotKept, "the last shown of the first standing");
     assert_eq!(side.answer(&same[0]), Answer::Held { shown: T0, until: T0 + HOLD });
     // However many more of the first standing it is shown, the first of each is held through.
     for i in 0..20 {
-        assert_eq!(side.shown(saved.rotated(Made::Alone, &mut n).chain(), shown_at(17 + i)), Ok(Shown::NotKept));
+        assert_eq!(side.shown(saved.rotated(Made::Alone, &mut n).chain(), shown_at(17 + i), true), Ok(Shown::NotKept));
     }
     assert!(matches!(side.answer(&other), Answer::Held { .. }));
     side.at(T0 + HOLD);
@@ -1803,19 +1804,19 @@ fn a_held_rotation_is_of_one_standing_however_many_kept_chains_hold_it() {
     let (saved, _, _, mut n) = saved_and_rotated();
     let grown = saved.admitted(&mut n);
     let mut side = side(&saved, T0);
-    assert_eq!(side.shown(grown.chain(), T0), Ok(Shown::Extended));
+    assert_eq!(side.shown(grown.chain(), T0, true), Ok(Shown::Extended));
     // One rotation made alone over the saved chain, held seven days, and more chains than the
     // bound that hold it and differ after it.
     let t = saved.rotated(Made::Alone, &mut n);
     let after: Vec<Chain> = (0..=MAX_KEPT_CHAINS).map(|_| t.admitted(&mut n).chain()).collect();
     for (i, c) in after.iter().enumerate() {
         let kept = if i < MAX_KEPT_CHAINS { Shown::Holding } else { Shown::NotKept };
-        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(kept));
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64), true), Ok(kept));
     }
     // An equal beside the saved chain's device, under a root the side replaced at T0: honoured,
     // not current, held seven days, and shown last.
     let p = saved.rotated(Made::BesideDevice, &mut n).chain();
-    assert_eq!(side.shown(p.clone(), shown_at(after.len() as u64)), Ok(Shown::Holding), "the first whose backing it honours");
+    assert_eq!(side.shown(p.clone(), shown_at(after.len() as u64), true), Ok(Shown::Holding), "the first whose backing it honours");
     assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
     assert_eq!(side.not_kept(), 2);
     assert_eq!(side.answer(&after[0]), Answer::Held { shown: T0, until: T0 + HOLD }, "the first shown of the rotation's standing");
@@ -1843,7 +1844,7 @@ fn where_every_kept_chain_is_one_it_never_drops_it_drops_a_held_rotation_another
     }
     assert!((0..held.len()).all(|a| (a + 1..held.len()).all(|b| over(&held[a], &held[b]))));
     for (i, c) in held.iter().enumerate() {
-        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(Shown::Extended), "it takes the added authority at once");
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64), true), Ok(Shown::Extended), "it takes the added authority at once");
     }
     assert!(held[..MAX_KEPT_CHAINS].iter().all(|c| matches!(side.answer(c), Answer::Held { .. })));
     assert_eq!(side.answer(&held[MAX_KEPT_CHAINS]), Answer::NotKept, "the last shown that another stands over");
@@ -1851,7 +1852,7 @@ fn where_every_kept_chain_is_one_it_never_drops_it_drops_a_held_rotation_another
     // every one of them, shown last.
     let top = saved.rotated(Made::Alone, &mut n).chain();
     assert!(held.iter().all(|c| over(&top, c)));
-    assert_eq!(side.shown(top.clone(), shown_at(held.len() as u64)), Ok(Shown::Holding), "one no kept chain stands over");
+    assert_eq!(side.shown(top.clone(), shown_at(held.len() as u64), true), Ok(Shown::Holding), "one no kept chain stands over");
     assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
     assert_eq!(side.not_kept(), 2);
     assert_eq!(side.answer(&held[MAX_KEPT_CHAINS - 1]), Answer::NotKept);
@@ -1867,17 +1868,17 @@ fn the_first_shown_whose_backing_is_honoured_is_never_dropped() {
     // days, acted on with its backing honoured, so the side moves to no equal.
     let t = saved.rotated(Made::BesideDevice, &mut n);
     let mut side = side(&saved, T0);
-    side.shown(grown.chain(), T0).unwrap();
-    assert_eq!(side.shown(t.chain(), T0), Ok(Shown::Holding));
+    side.shown(grown.chain(), T0, true).unwrap();
+    assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
     side.at(T0 + HOLD);
     assert_eq!(side.held(), &t.chain());
     // Equals made alone, and one beside the saved chain's device shown last.
     let alone: Vec<Chain> = (0..15).map(|_| saved.rotated(Made::Alone, &mut n).chain()).collect();
     for (i, c) in alone.iter().enumerate() {
-        assert_eq!(side.shown(c.clone(), T0 + HOLD + i as u64), Ok(Shown::LeftEqual));
+        assert_eq!(side.shown(c.clone(), T0 + HOLD + i as u64, true), Ok(Shown::LeftEqual));
     }
     let p = saved.rotated(Made::BesideDevice, &mut n).chain();
-    assert_eq!(side.shown(p.clone(), T0 + HOLD + DAY), Ok(Shown::LeftEqual));
+    assert_eq!(side.shown(p.clone(), T0 + HOLD + DAY, true), Ok(Shown::LeftEqual));
     assert_eq!(side.held(), &t.chain());
     assert_eq!(side.answer(&p), Answer::Kept, "the first whose backing it honours");
     assert_eq!(side.answer(&alone[14]), Answer::NotKept);
@@ -1890,16 +1891,16 @@ fn the_chain_left_less_than_thirty_days_ago_is_never_dropped() {
     let mut side = side(&saved, T0);
     let under: Vec<Chain> = (0..15).map(|_| under_with_none(&inception, &mut n)).collect();
     for (i, c) in under.iter().enumerate() {
-        assert_eq!(side.shown(c.clone(), shown_at(i as u64)), Ok(Shown::KeptBeside));
+        assert_eq!(side.shown(c.clone(), shown_at(i as u64), true), Ok(Shown::KeptBeside));
     }
-    assert_eq!(side.shown(t.chain(), shown_at(15)), Ok(Shown::Holding));
+    assert_eq!(side.shown(t.chain(), shown_at(15), true), Ok(Shown::Holding));
     // The side takes its chain's further events through the hold, shown after the others.
     let grown = saved.admitted(&mut n);
-    assert_eq!(side.shown(grown.chain(), T0 + DAY), Ok(Shown::Extended));
+    assert_eq!(side.shown(grown.chain(), T0 + DAY, true), Ok(Shown::Extended));
     // And a second rotation over the held one, shown a day later: when the first's days end the
     // side acts on it alone, and keeps the chain it left with sixteen others.
     let further = t.rotated(Made::Alone, &mut n);
-    assert_eq!(side.shown(further.chain(), T0 + DAY), Ok(Shown::Holding));
+    assert_eq!(side.shown(further.chain(), T0 + DAY, true), Ok(Shown::Holding));
     assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
     side.at(shown_at(15) + HOLD);
     assert_eq!(side.held(), &t.chain());
@@ -1915,16 +1916,274 @@ fn a_side_says_how_many_chains_it_was_shown_and_did_not_keep() {
     let under: Vec<Written> = (0..20).map(|_| inception.admitted(&mut n)).collect();
     for (i, w) in under.iter().enumerate() {
         let kept = if i < MAX_KEPT_CHAINS { Shown::KeptBeside } else { Shown::NotKept };
-        assert_eq!(side.shown(w.chain(), shown_at(i as u64)), Ok(kept));
+        assert_eq!(side.shown(w.chain(), shown_at(i as u64), true), Ok(kept));
     }
     assert_eq!(side.not_kept(), 4);
     assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
     // A chain and its extension are kept as one.
     let longer = under[0].admitted(&mut n).chain();
-    assert_eq!(side.shown(longer.clone(), shown_at(20)), Ok(Shown::KeptBeside));
-    assert_eq!(side.shown(under[0].chain(), shown_at(21)), Ok(Shown::KeptBeside));
+    assert_eq!(side.shown(longer.clone(), shown_at(20), true), Ok(Shown::KeptBeside));
+    assert_eq!(side.shown(under[0].chain(), shown_at(21), true), Ok(Shown::KeptBeside));
     assert_eq!((side.beside().len(), side.not_kept()), (MAX_KEPT_CHAINS, 4));
     assert!(side.beside().any(|k| k == &longer));
+}
+
+// ── The events a side keeps of a chain, and the chains it left at a recovery ──
+
+impl Written {
+    /// The chain with `more` device events that change nothing: each names a device that stands
+    /// and sets a root of its own, made with a drawn salt.
+    fn longer(&self, more: usize, d: &mut Draw) -> Self {
+        (0..more).fold(self.clone(), |w, _| w.device_event(Change::Admitted, w.devices[0], d.salt(), w.devices.clone()))
+    }
+
+    /// The same, the first of them one the order stands `over` over: of two events that needed as
+    /// many signers, the lower digest stands.
+    fn longer_under(&self, over: &Chain, more: usize, d: &mut Draw) -> Self {
+        let first = std::iter::repeat_with(|| self.longer(1, d)).find(|w| settle(&w.chain(), over) == Ok(Settled::Second)).unwrap();
+        first.longer(more - 1, d)
+    }
+}
+
+/// The digests of the events of `c` from `from` up to `to`.
+fn digests(c: &Chain, from: usize, to: usize) -> Vec<[u8; 32]> {
+    (from..to).map(|i| c.at(i).1).collect()
+}
+
+/// Of what an initiator the side has not admitted shows, it keeps 64 events from the parting,
+/// however often it is shown more, and no more of them once the side leaves its own chain for
+/// one that parts lower.
+#[test]
+fn of_a_chain_an_initiator_not_admitted_shows_64_events_are_kept_and_no_more_after_the_parting_moves_down() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(64);
+    let shared = saved.longer(5, &mut d);
+    let own = shared.longer(3, &mut d);
+    let theirs = shared.longer_under(&own.chain(), 200, &mut d).chain();
+    let mut side = side(&own, T0);
+    let parted = shared.events.len();
+    let shows = |side: &mut Holder, parting: usize, at: u64| {
+        for end in (parting + MAX_KEPT_EVENTS..theirs.len()).step_by(MAX_KEPT_EVENTS).chain([theirs.len()]) {
+            assert_eq!(side.shown(beginning(&theirs, end), at, false), Ok(Shown::KeptBeside), "the first {end}");
+        }
+    };
+    shows(&mut side, parted, T0);
+    assert_eq!(side.kept_events(0), digests(&theirs, parted, parted + MAX_KEPT_EVENTS));
+    // A recovery made alone over an event before the one the two part at.
+    let lower = saved.rotated(Made::Alone, &mut n);
+    assert_eq!(side.shown(lower.chain(), T0, true), Ok(Shown::Holding));
+    side.at(T0 + HOLD);
+    assert_eq!(side.held(), &lower.chain());
+    assert_eq!(parting(&theirs, side.held()), saved.events.len(), "the parting moved down");
+    shows(&mut side, saved.events.len(), T0 + HOLD);
+    let kept = side.beside().find(|k| is_prefix(k, &theirs)).unwrap();
+    assert_eq!(kept.len(), parted + MAX_KEPT_EVENTS, "the events the side held itself, and 64 it did not");
+}
+
+/// A chain that parts from the one held, 100 events and then a recovery made alone, shown by a
+/// responder the side checked: every event is kept, the days run from the showing, and the
+/// recovery is acted on when they end. An initiator not admitted that shows the same has 64 kept,
+/// which hold no rotation.
+#[test]
+fn a_recovery_beneath_100_events_a_checked_responder_shows_is_held_from_the_first_showing_and_acted_on() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(100);
+    let own = saved.longer(1, &mut d);
+    let long = saved.longer_under(&own.chain(), 100, &mut d).rotated(Made::Alone, &mut n).chain();
+    let mut side = side(&own, T0);
+    let mut not_admitted = side.clone();
+    assert_eq!(side.shown(long.clone(), T0 + DAY, true), Ok(Shown::Holding));
+    assert_eq!(side.kept_events(0), digests(&long, saved.events.len(), long.len()), "every event, in a row");
+    assert_eq!(side.kept_events(0).len(), 101);
+    side.at(T0 + DAY + HOLD - 1);
+    assert_eq!(side.held(), &own.chain());
+    assert_eq!(side.answer(&long), Answer::Held { shown: T0 + DAY, until: T0 + DAY + HOLD });
+    side.at(T0 + DAY + HOLD);
+    assert_eq!(side.held(), &long);
+    assert_eq!(not_admitted.shown(long.clone(), T0 + DAY, false), Ok(Shown::KeptBeside));
+    assert_eq!(not_admitted.kept_events(0), digests(&long, saved.events.len(), saved.events.len() + MAX_KEPT_EVENTS));
+    assert_eq!(not_admitted.answer(&long), Answer::NotKept);
+    // Shown it whole by a device it admits, it holds the rotation from that showing.
+    assert_eq!(not_admitted.shown(long.clone(), T0 + 2 * DAY, true), Ok(Shown::Holding));
+    assert_eq!(not_admitted.answer(&long), Answer::Held { shown: T0 + 2 * DAY, until: T0 + 2 * DAY + HOLD });
+}
+
+/// The same of a device the side admits: of a chain that extends the one held, whose events
+/// before the recovery the side takes when shown, and of one that parts from it 100 events before.
+#[test]
+fn a_recovery_beneath_100_events_an_admitted_device_shows_is_held_from_the_first_showing_and_acted_on() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(101);
+    let mut side = side(&saved, T0);
+    let grown = saved.longer(100, &mut d);
+    let long = grown.rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(long.clone(), T0 + DAY, true), Ok(Shown::Extended), "the 100 are taken when shown");
+    assert_eq!(side.held(), &grown.chain());
+    assert_eq!(side.answer(&long), Answer::Held { shown: T0 + DAY, until: T0 + DAY + HOLD });
+    // A chain that parts before the 100, shown while that one is held.
+    let parted = saved.longer_under(&grown.chain(), 100, &mut d).rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(parted.clone(), T0 + 2 * DAY, true), Ok(Shown::Holding));
+    assert_eq!(side.kept_events(1), digests(&parted, saved.events.len(), parted.len()));
+    side.at(T0 + DAY + HOLD);
+    assert_eq!(side.held(), &long);
+}
+
+/// `side` shown `count` recoveries made alone over the saved chain at `at`, and those chains: all
+/// of one standing.
+fn shown_equals(side: &mut Holder, saved: &Written, n: &mut u8, count: usize, at: u64) -> Vec<Chain> {
+    let equals: Vec<Chain> = (0..count).map(|_| saved.rotated(Made::Alone, n).chain()).collect();
+    for e in &equals {
+        side.shown(e.clone(), at, true).unwrap();
+    }
+    equals
+}
+
+#[test]
+fn a_chain_left_by_a_move_that_is_not_at_a_recovery_the_side_held_is_counted_as_any() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(7);
+    // Left for a rotation whose backing is current.
+    let own = saved.added(&mut n);
+    let mut current = side(&own, T0);
+    let p = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(current.shown(p.clone(), T0, true), Ok(Shown::Replaced));
+    assert_eq!(current.answer(&own.chain()), Answer::Kept);
+    let equals = shown_equals(&mut current, &saved, &mut n, MAX_KEPT_CHAINS, T0 + DAY);
+    assert_eq!(current.answer(&own.chain()), Answer::NotKept, "the one chain the held one stands over");
+    assert!(equals.iter().all(|e| current.answer(e) == Answer::Kept));
+    // Left by a move that takes no rotation.
+    let above = saved.longer(1, &mut d);
+    let beneath = saved.longer_under(&above.chain(), 1, &mut d);
+    let mut plain = side(&beneath, T0);
+    assert_eq!(plain.shown(above.chain(), T0, true), Ok(Shown::Replaced));
+    assert_eq!(plain.beside[0].left, None);
+    let equals = shown_equals(&mut plain, &saved, &mut n, MAX_KEPT_CHAINS, T0 + DAY);
+    assert_eq!(plain.answer(&beneath.chain()), Answer::NotKept);
+    assert!(equals.iter().all(|e| matches!(plain.answer(e), Answer::Held { .. })));
+}
+
+#[test]
+fn a_chain_left_between_two_equals_is_left_at_a_recovery() {
+    let (saved, mut n) = saved();
+    let mut side = side(&saved, T0);
+    let t = saved.rotated(Made::Alone, &mut n).chain();
+    side.shown(t.clone(), T0, true).unwrap();
+    side.at(T0 + HOLD);
+    let p = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(p, T0 + HOLD + DAY, true), Ok(Shown::Replaced));
+    assert_eq!(side.beside().collect::<Vec<_>>(), vec![&t]);
+    assert_eq!(side.beside[0].left, Some(T0 + HOLD + DAY));
+}
+
+/// Two chains left at recoveries a day apart are neither of them dropped while their days run,
+/// though the chain held stands over both and every other chain kept is its equal; and each is
+/// counted as any from its own 30th day.
+#[test]
+fn every_chain_left_at_a_recovery_is_kept_for_30_days_and_the_30th_ends_it() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(30);
+    let more = saved.added(&mut n);
+    let by = authority(n, false);
+    n += 1;
+    let device = n;
+    let second = more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain();
+    // A chain the added authority alone does not stand over, so the side goes on with it.
+    let first = std::iter::repeat_with(|| saved.longer(1, &mut d)).find(|w| over(&w.chain(), &more.chain())).unwrap();
+    let mut side = side(&first, T0);
+    let top = saved.rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(second.clone(), T0, true), Ok(Shown::Holding));
+    assert_eq!(side.shown(top.clone(), T0 + DAY, true), Ok(Shown::Holding));
+    let (left_first, left_second) = (T0 + HOLD, T0 + HOLD + DAY);
+    side.at(left_first);
+    assert_eq!(side.held(), &second);
+    side.at(left_second);
+    assert_eq!(side.held(), &top);
+    let kept = |side: &Holder| (side.answer(&first.chain()), side.answer(&second));
+    // A restart keeps both marks.
+    side = restarted(&side, 0);
+    side.reading = side.now;
+    let equals = shown_equals(&mut side, &saved, &mut n, MAX_KEPT_CHAINS, left_second);
+    assert_eq!(kept(&side), (Answer::Kept, Answer::Kept));
+    assert_eq!(equals.iter().filter(|e| side.answer(e) == Answer::Kept).count(), MAX_KEPT_CHAINS - 2);
+    shown_equals(&mut side, &saved, &mut n, 1, left_first + ANSWER - 1);
+    assert_eq!(kept(&side), (Answer::Kept, Answer::Kept));
+    shown_equals(&mut side, &saved, &mut n, 1, left_first + ANSWER);
+    assert_eq!(kept(&side), (Answer::NotKept, Answer::Kept), "its 30th day ended the first");
+    shown_equals(&mut side, &saved, &mut n, 1, left_second + ANSWER - 1);
+    assert_eq!(kept(&side), (Answer::NotKept, Answer::Kept));
+    shown_equals(&mut side, &saved, &mut n, 1, left_second + ANSWER);
+    assert_eq!(kept(&side), (Answer::NotKept, Answer::NotKept));
+}
+
+/// A side that left a chain at a recovery, went back to it for the answer written over it, and left
+/// it again at another keeps it for 30 days from the second.
+#[test]
+fn a_chain_left_at_a_recovery_twice_is_kept_for_30_days_from_the_later() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(31);
+    let under = |w: &Written, made: Made, n: &mut u8| {
+        let more = w.added(n);
+        let by = authority(*n, false);
+        *n += 1;
+        let device = *n;
+        (more.clone(), more.rotated_under(made, n, vec![device], [device; 32], &by))
+    };
+    // A recovery by an authority added over the saved chain, and over a device event that stands
+    // over that addition an answer by another added there: neither counts, and they are equal.
+    let (added, t) = under(&saved, Made::Alone, &mut n);
+    let first = std::iter::repeat_with(|| saved.longer(1, &mut d)).find(|w| over(&w.chain(), &added.chain())).unwrap();
+    let (own, answer) = under(&first, Made::BesideDevice, &mut n);
+    let further = answer.rotated(Made::Alone, &mut n).chain();
+    let top = saved.rotated(Made::Alone, &mut n).chain();
+    let mut side = side(&own, T0);
+    assert_eq!(side.shown(t.chain(), T0, true), Ok(Shown::Holding));
+    assert_eq!(side.shown(top.clone(), T0 + 2 * DAY, true), Ok(Shown::Holding));
+    side.at(T0 + HOLD);
+    assert_eq!(side.held(), &t.chain());
+    assert_eq!(side.shown(further.clone(), T0 + HOLD + DAY, true), Ok(Shown::Replaced));
+    assert_eq!(side.held(), &answer.chain());
+    side.at(T0 + HOLD + 2 * DAY);
+    assert_eq!(side.held(), &top);
+    let kept = side.beside.iter().find(|k| k.chain == further).unwrap();
+    assert_eq!(kept.left, Some(T0 + HOLD + 2 * DAY));
+}
+
+/// Where a side left 16 chains at recoveries inside 30 days and holds one rotation more, every
+/// chain kept is one it never drops: it drops the one it left last, and never the one it left
+/// first nor the rotation it is holding.
+#[test]
+fn where_every_kept_chain_is_one_it_never_drops_and_none_is_held_beneath_another_it_drops_the_one_left_last() {
+    let (saved, mut n) = saved();
+    let mut side = side(&saved, T0);
+    // Authorities added one at a time, and after each a rotation under the one just added: each
+    // stands over every one after it.
+    let mut more = saved.clone();
+    let mut rungs: Vec<Chain> = Vec::new();
+    for _ in 0..MAX_KEPT_CHAINS + 2 {
+        more = more.added(&mut n);
+        let by = authority(n, false);
+        n += 1;
+        let device = n;
+        rungs.push(more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain());
+    }
+    // The lowest first, sixteen a second apart: each is acted on when its days end.
+    rungs.reverse();
+    for (i, r) in rungs[..MAX_KEPT_CHAINS].iter().enumerate() {
+        side.shown(r.clone(), shown_at(i as u64), true).unwrap();
+    }
+    side.at(T0 + HOLD + DAY);
+    assert_eq!(side.held(), &rungs[MAX_KEPT_CHAINS - 1]);
+    assert_eq!(side.beside().len(), MAX_KEPT_CHAINS - 1, "each but the last, left at a recovery");
+    // One more a week later, the sixteenth left; and one more held.
+    assert_eq!(side.shown(rungs[MAX_KEPT_CHAINS].clone(), T0 + HOLD + DAY, true), Ok(Shown::Holding));
+    side.at(T0 + 2 * HOLD + DAY);
+    assert_eq!(side.held(), &rungs[MAX_KEPT_CHAINS]);
+    assert_eq!((side.beside().len(), side.not_kept()), (MAX_KEPT_CHAINS, 0));
+    let last = &rungs[MAX_KEPT_CHAINS + 1];
+    assert_eq!(side.shown(last.clone(), T0 + 2 * HOLD + DAY, true), Ok(Shown::Holding), "one no kept chain stands over");
+    assert_eq!((side.beside().len(), side.not_kept()), (MAX_KEPT_CHAINS, 1));
+    assert_eq!(side.answer(&rungs[MAX_KEPT_CHAINS - 1]), Answer::NotKept, "the one left last");
+    assert!(rungs[..MAX_KEPT_CHAINS - 1].iter().all(|r| side.answer(r) == Answer::Kept), "every one left before it");
 }
 
 // ── Version 1's rule over generated logs with clocks ─────────────────────────
@@ -2147,7 +2406,7 @@ fn clocked(chains: &[Chain], picked: &[usize], each: &[[bool; 3]], d: &mut Draw)
             let (start, at, rest) = if whole { (shown[0].1.clone(), shown[0].0, &shown[1..]) } else { (chains[0].clone(), T0 - 100 * DAY, &shown[..]) };
             let mut side = Holder::with_periods(start.clone(), at, hold, answer);
             for (t, c) in rest {
-                side.shown(c.clone(), *t).unwrap();
+                side.shown(c.clone(), *t, true).unwrap();
             }
             side.at(T0 + 1000 * DAY);
             let (moves, end, not_kept) = (side.moves.clone(), side.held().clone(), side.not_kept());
@@ -2340,6 +2599,153 @@ fn a_side_takes_nothing_from_a_rotation_it_could_not_check() {
     }
     eprintln!("a_side_takes_nothing_from_a_rotation...: {} runs, {marked_runs} shown a rotation it could not check", runs.len());
     assert!(marked_runs > 0);
+}
+
+/// How many generated logs of long chains a side is shown, and how many shows of each.
+const LONG_LOGS: u64 = 20;
+const LONG_SHOWS: usize = 24;
+
+/// The writers of [`clocked_log`], and chains grown from drawn events of them by runs of up to
+/// 100 events, with a recovery rotation or an event drawn as [`written`] draws them between two.
+fn long_log(seed: u64) -> Vec<Written> {
+    let mut written = clocked_log(seed);
+    let mut d = Draw(seed ^ 0x10c6);
+    let mut n = 150u8;
+    for _ in 0..8 {
+        let from = written[d.below(written.len())].clone();
+        if from.ended {
+            continue;
+        }
+        let cut = 1 + d.below(from.events.len());
+        let base = rebuild(&from.events[..cut]).longer(1 + d.below(100), &mut d);
+        let next = match d.below(4) {
+            0 => base,
+            1 => base.rotated(Made::BesideDevice, &mut n),
+            2 => base.rotated(Made::Alone, &mut n),
+            _ => base.grown(&mut d, &mut n),
+        };
+        let next = if next.ended { next } else { next.longer(d.below(40), &mut d) };
+        if chain_as(&next.events, Pair::Assume).is_ok() {
+            written.push(next);
+        }
+    }
+    written
+}
+
+/// Over generated histories, each show by a device the side admits or by an initiator it does
+/// not, of a chain whole or of a beginning of it: of each chain kept, no more than 64 events are
+/// ones that neither an admitted device showed nor the side held; and an initiator not admitted
+/// adds none past the 64th from the parting as that stands at its showing.
+#[test]
+fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admitted_showed() {
+    let (mut shows, mut longer, mut most, mut moved_down) = (0, 0, 0, 0);
+    for seed in 0..LONG_LOGS {
+        let chains = chains_of(seed, &long_log(seed));
+        let mut d = Draw(seed ^ 0x40);
+        let mut side = Holder::new(chains[0].clone(), T0);
+        // The events an admitted device showed the side, or that it held.
+        let mut known: BTreeSet<[u8; 32]> = digests(&chains[0], 0, chains[0].len()).into_iter().collect();
+        let (mut t, mut moves) = (T0, 0);
+        for _ in 0..LONG_SHOWS {
+            t += d.below(6) as u64 * DAY;
+            let c = &chains[d.below(chains.len())];
+            let c = if d.below(3) == 0 { beginning(c, 1 + d.below(c.len())) } else { c.clone() };
+            let admitted = d.below(3) == 0;
+            let mut before = side.clone();
+            before.at(t);
+            let p = parting(&c, before.held());
+            let kept_before: BTreeSet<[u8; 32]> = before.beside().flat_map(|k| digests(k, 0, k.len())).collect();
+            side.shown(c.clone(), t, admitted).unwrap();
+            if admitted {
+                known.extend(digests(&c, 0, c.len()));
+            } else if c.len() > p + MAX_KEPT_EVENTS {
+                longer += 1;
+                let past = digests(&c, p + MAX_KEPT_EVENTS, c.len());
+                let new = side.beside().chain([side.held()]).flat_map(|k| digests(k, 0, k.len())).filter(|e| past.contains(e) && !kept_before.contains(e) && !known.contains(e)).count();
+                assert_eq!(new, 0, "seed {seed}: events past the 64th from the parting");
+            }
+            for (_, from, to) in &side.moves[moves..] {
+                known.extend(digests(from, 0, from.len()));
+                known.extend(digests(to, 0, to.len()));
+                moved_down += usize::from(parting(from, to) < from.len());
+            }
+            moves = side.moves.len();
+            for k in side.beside() {
+                let unknown = digests(k, 0, k.len()).iter().filter(|e| !known.contains(*e)).count();
+                most = most.max(unknown);
+                assert!(unknown <= MAX_KEPT_EVENTS, "seed {seed}: {unknown} events kept that only initiators not admitted showed");
+            }
+            shows += 1;
+        }
+    }
+    eprintln!("a_side_keeps_no_more_than_64_events...: {shows} shows, {longer} of more than 64 by an initiator not admitted; at most {most} kept; {moved_down} chains left");
+    assert!(longer > 0 && moved_down > 0);
+    assert_eq!(most, MAX_KEPT_EVENTS);
+}
+
+/// Who shows a chain decides only what is kept of it past the 64th event: shown chains no longer
+/// than that, a side does, holds, keeps and writes the same whoever shows them.
+#[test]
+fn a_chain_within_64_events_is_weighed_and_kept_alike_whoever_shows_it() {
+    for seed in 0..CLOCKED {
+        let chains = chains_of(seed, &clocked_log(seed));
+        assert!(chains.iter().all(|c| c.len() <= MAX_KEPT_EVENTS));
+        let mut d = Draw(seed ^ 0xa11);
+        let mut admitted = Holder::new(chains[0].clone(), T0);
+        let mut not = admitted.clone();
+        let mut t = T0;
+        for _ in 0..24 {
+            t += d.below(12) as u64 * DAY;
+            let c = &chains[d.below(chains.len())];
+            assert_eq!(admitted.shown(c.clone(), t, true), not.shown(c.clone(), t, false), "seed {seed}");
+            assert_eq!(admitted.written(), not.written(), "seed {seed}");
+        }
+    }
+}
+
+/// Over generated histories a kept chain is marked left at a recovery when the side's moves say
+/// it was, and by no other move: one that took a rotation whose backing was not current, or that
+/// was between two equals. Every chain left so in 30 days is kept and marked with its last day.
+#[test]
+fn a_side_marks_every_chain_it_left_at_a_recovery_and_no_other() {
+    let (mut marked, mut others, mut several) = (0, 0, 0);
+    for (seed, history) in (0..CLOCKED).flat_map(|seed| (0..4).map(move |h| (seed, h))) {
+        let chains = chains_of(seed, &clocked_log(seed));
+        let mut d = Draw(seed ^ (history << 32) ^ 0x1ef7);
+        let mut side = Holder::new(chains[0].clone(), T0);
+        let mut t = T0;
+        for _ in 0..24 {
+            t += d.below(8) as u64 * DAY;
+            side.shown(chains[d.below(chains.len())].clone(), t, true).unwrap();
+            let left: Vec<(u64, &Chain, bool)> = side
+                .moves
+                .iter()
+                .filter(|(_, from, to)| !is_prefix(from, to))
+                .map(|(t, from, to)| {
+                    let equal = settle(to, from) == Ok(Settled::Neither);
+                    (*t, from, equal || rotations(to, parting(from, to)).any(|(j, _)| !Seen::current(to, j, from)))
+                })
+                .collect();
+            for k in &side.beside {
+                if let Some(at) = k.left {
+                    assert!(left.iter().any(|(t, from, recovery)| *recovery && *t == at && is_prefix(from, &k.chain)), "seed {seed}: marked by no such move");
+                }
+            }
+            let mut in_reach = 0;
+            for (at, from, recovery) in &left {
+                let running = side.now - at < ANSWER && !is_prefix(from, side.held());
+                others += usize::from(running && !recovery);
+                if running && *recovery {
+                    in_reach += 1;
+                    assert!(side.beside.iter().any(|k| is_prefix(from, &k.chain) && k.left >= Some(*at)), "seed {seed}: left at a recovery {} days ago", (side.now - at) / DAY);
+                }
+            }
+            marked += in_reach;
+            several += usize::from(in_reach > 1);
+        }
+    }
+    eprintln!("a_side_marks_every_chain_it_left...: {marked} left at a recovery, {several} times more than one, {others} left otherwise");
+    assert!(marked > 0 && others > 0 && several > 0);
 }
 
 /// What reads the time in a crate's code: its clock is always handed to it.
