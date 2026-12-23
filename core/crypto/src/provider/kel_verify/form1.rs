@@ -887,10 +887,13 @@ type KeptRow = ([u8; 32], Option<Above>, (u64, u64), Option<Left>);
 /// acts on it if the order then stands it over what it holds. Between two the order leaves equal
 /// it keeps the one it holds but for one move, made once at a parting: it leaves a rotation it
 /// acted on without honouring a backing for an equal whose backing it honours, as soon as it holds
-/// both. It never leaves a rotation whose backing it honoured when it acted, nor one in a log it
-/// first took whole. Of two it may act on at once it acts on the one it was first shown; it
-/// prefers by nothing a writer chooses. A rotation it cannot check it keeps beside, marked, and
-/// it takes nothing from it. It reads only what it was shown and when, and asks no other holder.
+/// both and keeps, with every event beneath it, no rotation first shown it seven days ago or more
+/// that stands over that equal. It never leaves a rotation whose backing it honoured when it acted,
+/// nor one in a log it first took whole. When it is shown a chain, and when a period of its own
+/// ends, it makes the moves this gives, one after another, and stops where it gives none. Of two it
+/// may act on at once it acts on the one it was first shown; it prefers by nothing a writer
+/// chooses. A rotation it cannot check it keeps beside, marked, and it takes nothing from it. It
+/// reads only what it was shown and when, and asks no other holder.
 ///
 /// Of a chain it keeps beside the one it holds it keeps the events from the parting on that it was
 /// shown, in a row, with none left out between the first and the last. It keeps every event shown
@@ -1274,23 +1277,39 @@ impl Holder {
         held.then_some(t)
     }
 
-    /// Act on everything the rule acts on now, one move at a time, then keep beside it what the
-    /// bound allows, and forget what no kept chain needs.
+    /// Make the moves the rule gives now, one after another, and stop where it gives none. What it
+    /// then counts again or drops is to it not shown, so where that leaves a move the rule gives it
+    /// goes on. At the end it keeps beside it what the bound allows, and forgets what no kept chain
+    /// needs.
     fn settle(&mut self) {
-        // Standing over never runs in a circle, and a move between equals is toward a rotation the
-        // side then never leaves: it holds no chain twice at one instant.
-        let mut held = BTreeSet::from([self.held.at(self.held.len() - 1).1]);
-        while let Some(to) = self.by_the_order().or_else(|| self.between_equals()) {
-            let fresh = held.insert(to.at(to.len() - 1).1);
-            debug_assert!(fresh, "a side came back to a chain it held at this instant");
-            if !fresh {
+        let mut back = false;
+        loop {
+            // Until it drops a chain or counts one again it comes back to no chain it left: by the
+            // order it goes only to a chain that stands over the one it holds, which never runs in a
+            // circle, and a rotation it took between equals it then leaves only to go on past it, or
+            // for an equal that parts before it. Once it has, the same is so from there to the next.
+            let mut held = BTreeSet::from([self.held.at(self.held.len() - 1).1]);
+            while let Some(to) = self.next_move() {
+                let fresh = held.insert(to.at(to.len() - 1).1);
+                debug_assert!(fresh, "a side came back to a chain it held at this instant");
+                if !fresh {
+                    back = true;
+                    break;
+                }
+                self.act(to);
+            }
+            self.count_again();
+            self.bound();
+            if back || self.next_move().is_none() {
                 break;
             }
-            self.act(to);
         }
-        self.count_again();
-        self.bound();
         self.prune();
+    }
+
+    /// The chain the rule moves the side to from the one it holds, if it gives a move.
+    fn next_move(&self) -> Option<Chain> {
+        self.by_the_order().or_else(|| self.between_equals())
     }
 
     /// The shortest beginning of a kept chain that the order stands over the one held and that
@@ -1317,8 +1336,7 @@ impl Holder {
                 first.and_then(|(j, d)| {
                     let to = beginning(c, j + 1);
                     let shown = self.first_shown.get(&d).copied();
-                    let ended = shown.is_some_and(|(t, _)| t.saturating_add(self.hold_for) <= self.now);
-                    let acts = self.current(c, j) || ended;
+                    let acts = self.current(c, j) || self.days_ended(&d);
                     (acts && settle(&to, &self.held) == Ok(Settled::First))
                         .then(|| ((true, shown.unwrap_or((self.now, self.shows)), j + 1), to))
                 })
@@ -1334,7 +1352,9 @@ impl Holder {
 
     /// The one move between equals: from a rotation the side acted on without honouring a
     /// backing, to the beginning, through its rotation, of a kept chain the order leaves equal
-    /// whose backing it honours. Of those, the one whose rotation it was first shown.
+    /// whose backing it honours, where the side keeps, with every event beneath it, no rotation first
+    /// shown it seven days ago or more that stands over that equal. Of those, the one whose rotation
+    /// it was first shown.
     fn between_equals(&self) -> Option<Chain> {
         let mut best: Option<(Order, Chain)> = None;
         for k in &self.beside {
@@ -1346,11 +1366,38 @@ impl Holder {
                 continue;
             }
             let order = self.order(k);
-            if best.as_ref().is_none_or(|(b, _)| order < *b) && self.honours(&c, j) {
-                best = Some((order, beginning(&c, j + 1)));
+            if best.as_ref().is_some_and(|(b, _)| order >= *b) || !self.honours(&c, j) {
+                continue;
+            }
+            let to = beginning(&c, j + 1);
+            if !self.left_at_once(&to) {
+                best = Some((order, to));
             }
         }
         best.map(|(_, to)| to)
+    }
+
+    /// Whether the side keeps, with every event beneath it, a rotation first shown it seven days ago
+    /// or more that stands over `to`, a chain through a rotation: one it would leave `to` for at once,
+    /// by the order. A rotation kept above events the side no longer keeps is not read, since it does
+    /// not act on one. One that parts beneath the end of `to` is not written under the root `to` ends
+    /// under, so none is read for a current backing. The chain held is not read: `to` is an equal of
+    /// it, so no rotation of it stands over `to`.
+    fn left_at_once(&self, to: &Chain) -> bool {
+        self.beside.iter().any(|k| {
+            let c = &k.chain;
+            let p = parting(c, to);
+            // One that goes on past `to` replaces none of it.
+            p < to.len()
+                && rotations(c, p).next().is_some_and(|(j, d)| {
+                    self.days_ended(&d) && settle(&beginning(c, j + 1), to) == Ok(Settled::First)
+                })
+        })
+    }
+
+    /// Whether the side was first shown the rotation `d` seven days ago or more.
+    fn days_ended(&self, d: &[u8; 32]) -> bool {
+        self.first_shown.get(d).is_some_and(|&(t, _)| t.saturating_add(self.hold_for) <= self.now)
     }
 
     /// Take `to` in place of the chain held, from the parting on, and keep the one held beside,
