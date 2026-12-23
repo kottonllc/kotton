@@ -717,9 +717,10 @@ pub fn settle(first: &Chain, second: &Chain) -> Result<Settled, Unsettled> {
 /// The most chains a side keeps beside the one it holds. Where one more would be kept it drops
 /// one ([`Holder`]), and counts it among the chains it was shown and did not keep.
 pub const MAX_KEPT_CHAINS: usize = 16;
-/// The most events a side keeps, from the parting on, of what an initiator it has not admitted
-/// shows it of a chain, and of a chain it counts again. Of any other it keeps every event
-/// ([`Holder`]).
+/// The most events a side keeps of what an initiator it has not admitted shows it of a chain, from
+/// the parting on, or from where that chain leaves one the side left at a recovery less than 30 days
+/// ago and keeps, as the side held it; and, from the parting on, of a chain it counts again. Of any
+/// other it keeps every event ([`Holder`]).
 pub const MAX_KEPT_EVENTS: usize = 64;
 
 /// A day, in the seconds a side's clock counts.
@@ -775,7 +776,9 @@ pub enum Answer {
     /// equal made beside a device: none where it takes none, having honoured the rotation's backing.
     Holds { acted: Option<u64>, answer_until: Option<u64> },
     /// It keeps the chain beside the one it holds, or a beginning of it with its first recovery
-    /// rotation from the parting on where it holds one, and holds nothing of it through days.
+    /// rotation from the parting on where it holds one, and holds nothing of it through days. It is
+    /// said too of a chain that extends one kept by events the side was never shown. So it says
+    /// neither that the chain need not be shown again nor that the side can give it whole.
     Kept,
 }
 
@@ -784,6 +787,8 @@ pub enum Answer {
 pub enum NotReadBack {
     #[error("the bytes are not all of what a side wrote, and nothing else")]
     NotWhole,
+    #[error("the bytes are whole, and in form {0}, which this code does not read")]
+    AnotherForm(u8),
     #[error("the chains are not those the side held and kept when it wrote")]
     OtherChains,
 }
@@ -801,9 +806,37 @@ struct Acted {
 /// second for the chain.
 type Order = ((u64, u64), (u64, u64));
 
-/// When a side left a chain at a recovery ([`Holder`]): the instant, and how many it had then left
-/// so, this one among them. Of two left at one instant the greater was left last.
-type Left = (u64, u64);
+/// That a side left a chain at a recovery ([`Holder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Left {
+    /// When it last did.
+    on: u64,
+    /// How many chains it had then left so, this one among them: of two left at one instant the
+    /// greater was left last.
+    nth: u64,
+    /// How many of the chain's events, from the inception, the side held when it left it: the most,
+    /// where it left it more than once. Set at the leaving, and moved by nothing the side is shown.
+    held_to: usize,
+}
+
+impl Left {
+    /// Which of two was left last.
+    fn order(self) -> (u64, u64) {
+        (self.on, self.nth)
+    }
+
+    /// Of one chain left twice, or of a chain and an extension of it: the later leaving, and the
+    /// most the side held of it at either.
+    fn with(self, other: Self) -> Self {
+        let last = if self.order() < other.order() { other } else { self };
+        Self { held_to: self.held_to.max(other.held_to), ..last }
+    }
+
+    /// The same of two chains of which either may have been left at no recovery.
+    fn of_both(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        a.into_iter().chain(b).reduce(Self::with)
+    }
+}
 
 /// What a side keeps of a recovery rotation above events it does not keep: what the order reads of
 /// it and what tells it when it is shown again. It is not the event, which cannot be checked without
@@ -829,7 +862,7 @@ struct KeptChain {
     /// When it, or a beginning of it, was first kept: the instant, and how many chains the side
     /// had then been shown.
     shown: (u64, u64),
-    /// When the side last left it at a recovery ([`Holder`]), where it did.
+    /// When the side last left it at a recovery ([`Holder`]), and what it held of it, where it did.
     left: Option<Left>,
 }
 
@@ -909,8 +942,12 @@ type KeptRow = ([u8; 32], Option<Above>, (u64, u64), Option<Left>);
 /// each of the three ends, from where each chain then parts from the one it holds.
 ///
 /// Of what an initiator it has not admitted shows it, it keeps no event past the
-/// [`MAX_KEPT_EVENTS`]th from the parting as that stands at the showing; an event it does not keep
-/// is to it an event it has not been shown, which it takes when it is next shown. So while one of
+/// [`MAX_KEPT_EVENTS`]th from the parting as that stands at the showing. Where the chain shown
+/// follows, past the parting, a chain the side left at a recovery less than 30 days ago and keeps,
+/// they are counted from where it leaves that chain as the side held it when it left it, which
+/// nothing shown since moves. So of a kept chain at most [`MAX_KEPT_EVENTS`] events are ones the side
+/// never held and was shown by no device it admits and no responder it checked. An event it does not
+/// keep is to it an event it has not been shown, which it takes when it is next shown. So while one of
 /// the three is so it keeps every recovery rotation a device it admits or a responder it checked
 /// showed it, and every event beneath it, and when a rotation's days end it holds all that the act
 /// takes. Who showed it a chain decides that and nothing else, and it keeps no record of who did.
@@ -941,7 +978,12 @@ pub struct Holder {
     /// chains kept should it leave it.
     held_shown: (u64, u64),
     /// Each chain it left at a recovery less than 30 days ago that the chain held now holds, by how
-    /// many events it has: left again, whatever the move, it is still one left then.
+    /// many events it has: left again, whatever the move, it is still one left then. Left again at a
+    /// recovery it takes the mark of that leaving, which is the later, and so it is wherever the side
+    /// came back to it by a rotation past its end: a chain that parts within it and stands over that
+    /// rotation, or equals it, holds one whose backing is not current, since the root in force was set
+    /// at that rotation or after it. So this mark decides only where the side came back by a rotation
+    /// the chain itself holds.
     held_left: BTreeMap<usize, Left>,
     /// The chains kept beside the one held, those shown first first.
     beside: Vec<KeptChain>,
@@ -1033,9 +1075,10 @@ impl Holder {
     /// has counted, when it was first shown each recovery rotation it keeps, each signers' root it
     /// has had in force and when that was replaced, when it acted on each rotation it holds and
     /// whether it honoured its backing, which chains it keeps, since when, when it left one at a
-    /// recovery and in what order, and what it keeps of a rotation above the events it keeps. It
-    /// names each by an event's digest: the chains are the log's to keep. A digest of the bytes ends
-    /// them, which tells what is damaged from what is whole, and not who wrote it.
+    /// recovery, in what order and how many of its events it then held, and what it keeps of a
+    /// rotation above the events it keeps. It names each by an event's digest: the chains are the
+    /// log's to keep. A digest of the bytes ends them, which tells what is damaged from what is whole,
+    /// and not who wrote it.
     pub fn written(&self) -> Vec<u8> {
         let mut out = vec![WRITTEN];
         out.extend(last(&self.held));
@@ -1055,13 +1098,13 @@ impl Holder {
             put_pair(&mut out, k.shown);
             out.push(u8::from(k.left.is_some()));
             if let Some(left) = k.left {
-                put_pair(&mut out, left);
+                put_left(&mut out, left);
             }
         }
         put(&mut out, self.held_left.len() as u64);
         for (&len, &left) in &self.held_left {
             put(&mut out, len as u64);
-            put_pair(&mut out, left);
+            put_left(&mut out, left);
         }
         put(&mut out, self.first_shown.len() as u64);
         for (d, &t) in &self.first_shown {
@@ -1089,12 +1132,18 @@ impl Holder {
     /// it begins. It goes on from the time it had counted when it wrote. What passed since is not
     /// counted, whatever the clock reads, for it did not see it pass. It is refused unless the
     /// bytes are whole and are what this side would write for those chains, and the chains given
-    /// are the ones the bytes name. Bytes in an earlier shape are refused: they do not say which of
-    /// two chains was left last, nor whether the chain held had been left at a recovery.
+    /// are the ones the bytes name. Whole bytes in another form are refused by that form's number
+    /// ([`NotReadBack::AnotherForm`]) and read no further. One before this says less than this side
+    /// keeps: neither says how much the side held of a chain it left at a recovery.
     pub fn read_back(bytes: &[u8], held: Chain, beside: Vec<Chain>, now: u64) -> Result<Self, NotReadBack> {
         let (body, whole) = bytes.split_last_chunk::<32>().ok_or(NotReadBack::NotWhole)?;
         if blake3::hash(body).as_bytes() != whole {
             return Err(NotReadBack::NotWhole);
+        }
+        match body.first() {
+            Some(&WRITTEN) => {}
+            Some(&form) => return Err(NotReadBack::AnotherForm(form)),
+            None => return Err(NotReadBack::NotWhole),
         }
         let given = last(&held);
         let (tip, kept, mut side) = Self::parsed(&mut Reader(body), held, now).ok_or(NotReadBack::NotWhole)?;
@@ -1107,6 +1156,12 @@ impl Holder {
             let i = beside.iter().position(|(t, _)| *t == tip).ok_or(NotReadBack::OtherChains)?;
             let (_, chain) = beside.swap_remove(i);
             side.beside.push(KeptChain { chain, above, shown, left });
+        }
+        // A side held no more of a chain than the chain has.
+        let within = |(len, left): (usize, Left)| left.held_to <= len;
+        let marks = side.beside.iter().filter_map(|k| Some((k.chain.len(), k.left?)));
+        if !marks.chain(side.held_left.iter().map(|(&len, &left)| (len.min(side.held.len()), left))).all(within) {
+            return Err(NotReadBack::NotWhole);
         }
         // What it would write again is what was read: nothing follows it, and each value is in the
         // one shape and place it is written in.
@@ -1133,13 +1188,13 @@ impl Holder {
         let mut kept = Vec::new();
         for _ in 0..r.number()? {
             let tip = r.take()?;
-            let above = if r.flag()? { Some(Above { digest: r.take()?, at: usize::try_from(r.number()?).ok()?, leaf: r.take()? }) } else { None };
+            let above = if r.flag()? { Some(Above { digest: r.take()?, at: r.count()?, leaf: r.take()? }) } else { None };
             let shown = r.pair()?;
-            let left = if r.flag()? { Some(r.pair()?) } else { None };
+            let left = if r.flag()? { Some(r.left()?) } else { None };
             kept.push((tip, above, shown, left));
         }
         for _ in 0..r.number()? {
-            side.held_left.insert(usize::try_from(r.number()?).ok()?, r.pair()?);
+            side.held_left.insert(r.count()?, r.left()?);
         }
         for _ in 0..r.number()? {
             side.first_shown.insert(r.take()?, r.pair()?);
@@ -1178,7 +1233,7 @@ impl Holder {
         let now = self.now.saturating_add(passed);
         loop {
             let holds = self.first_shown.values().map(|&(t, _)| t.saturating_add(self.hold_for));
-            let answers = self.roots.values().copied().flatten().chain(self.beside.iter().filter_map(|k| k.left).map(|(t, _)| t));
+            let answers = self.roots.values().copied().flatten().chain(self.beside.iter().filter_map(|k| k.left).map(|l| l.on));
             let ends = holds.chain(answers.map(|t| t.saturating_add(self.answer_for)));
             let Some(due) = ends.filter(|&d| d > self.now && d <= now).min() else { break };
             self.now = due;
@@ -1191,11 +1246,12 @@ impl Holder {
     /// The side shown `chain` at `now`. `admitted` is false only where an initiator the side has not
     /// admitted shows it, and true of a device it admits by the log it holds and of a responder it
     /// checked. It decides what is kept of the chain and nothing else: where it is false the side is
-    /// shown no event past the [`MAX_KEPT_EVENTS`]th from the parting as that now stands.
+    /// shown no event past the [`MAX_KEPT_EVENTS`]th from the parting as that now stands, or from where
+    /// the chain leaves one it left at a recovery less than 30 days ago and keeps, as the side held it.
     pub fn shown(&mut self, chain: Chain, now: u64, admitted: bool) -> Result<Shown, Unsettled> {
         settle(&chain, &self.held)?;
         self.at(now);
-        let chain = if admitted { chain } else { beginning(&chain, parting(&chain, &self.held) + self.most_events) };
+        let chain = if admitted { chain } else { beginning(&chain, self.counted_from(&chain) + self.most_events) };
         if is_prefix(&chain, &self.held) {
             return Ok(Shown::Held);
         }
@@ -1222,6 +1278,16 @@ impl Holder {
             _ if same_standing(&checked_part(&chain), &self.held) => Shown::LeftEqual,
             _ => Shown::KeptBeside,
         })
+    }
+
+    /// How many events of `chain` lie before the first of the [`MAX_KEPT_EVENTS`] the side keeps of it
+    /// where an initiator it has not admitted shows it: those to the parting, or, where `chain`
+    /// follows past the parting a chain the side left at a recovery less than 30 days ago and keeps,
+    /// those to where it leaves that chain as the side held it when it left it. Each of them is one the
+    /// side held.
+    fn counted_from(&self, chain: &Chain) -> usize {
+        let left = self.beside.iter().filter_map(|k| Some((&k.chain, k.left.filter(|l| self.within_answer(l.on))?)));
+        left.map(|(c, l)| parting(chain, c).min(l.held_to)).fold(parting(chain, &self.held), usize::max)
     }
 
     /// What the side answers for `chain`: held until when, or acted on when and an answer taken
@@ -1428,19 +1494,19 @@ impl Holder {
         let left_shown = std::mem::replace(&mut self.held_shown, shown);
         // A mark follows its chain: with the one left where that holds more of it than the one
         // taken does, and with the one taken where that holds all that is kept of it.
-        let mut mark = self.held_left.split_off(&(p + 1)).into_values().max();
+        let mut mark = self.held_left.split_off(&(p + 1)).into_values().reduce(Left::with);
         let (taken, beside): (Vec<_>, Vec<_>) = std::mem::take(&mut self.beside).into_iter().partition(|k| k.is_in(&self.held));
         self.beside = beside;
         for k in taken {
             if let Some(m) = k.left {
                 let e = self.held_left.entry(k.chain.len()).or_insert(m);
-                *e = m.max(*e);
+                *e = e.with(m);
             }
         }
         if !is_prefix(&left, &self.held) {
             if at_a_recovery {
                 self.lefts = self.lefts.saturating_add(1);
-                mark = Some((self.now, self.lefts));
+                mark = Some(Left { on: self.now, nth: self.lefts, held_to: left.len() });
             }
             self.keep(KeptChain::whole(left, left_shown, mark));
         }
@@ -1519,7 +1585,7 @@ impl Holder {
     /// the parting, and what tells the first recovery rotation from there on where that lies past
     /// them. None where it does not count `k` again.
     fn counted(&self, k: &KeptChain) -> Option<KeptChain> {
-        if k.left.is_some_and(|(t, _)| self.within_answer(t)) || self.stands(k) != Settled::Second || self.honours_kept(k) {
+        if k.left.is_some_and(|l| self.within_answer(l.on)) || self.stands(k) != Settled::Second || self.honours_kept(k) {
             return None;
         }
         let p = parting(&k.chain, &self.held);
@@ -1529,7 +1595,9 @@ impl Holder {
             None => k.above.clone(),
         };
         let chain = if k.chain.len() > end { beginning(&k.chain, end) } else { k.chain.clone() };
-        Some(KeptChain { chain, above, ..*k })
+        // Where the side held more of it than it now keeps, what it held is no more than that.
+        let left = k.left.map(|l| Left { held_to: l.held_to.min(chain.len()), ..l });
+        Some(KeptChain { chain, above, left, ..*k })
     }
 
     /// Count again each chain the rule counts again, from where it now parts from the one held. Two
@@ -1548,7 +1616,7 @@ impl Holder {
         for mut k in std::mem::take(&mut self.beside) {
             while let Some(i) = kept.iter().position(|e| e.holds(&k) || k.holds(e)) {
                 let e = kept.remove(i);
-                let (shown, left) = (e.shown.min(k.shown), e.left.max(k.left));
+                let (shown, left) = (e.shown.min(k.shown), Left::of_both(e.left, k.left));
                 k = KeptChain { shown, left, ..if e.holds(&k) { e } else { k } };
             }
             let at = kept.partition_point(|e| e.shown <= k.shown);
@@ -1564,7 +1632,7 @@ impl Holder {
         let roots = std::mem::take(&mut self.roots);
         self.roots = roots.into_iter().filter(|(_, r)| r.is_none_or(|t| self.within_answer(t))).collect();
         let marks = std::mem::take(&mut self.held_left);
-        self.held_left = marks.into_iter().filter(|&(_, (t, _))| self.within_answer(t)).collect();
+        self.held_left = marks.into_iter().filter(|(_, l)| self.within_answer(l.on)).collect();
         let mut kept: BTreeSet<[u8; 32]> =
             std::iter::once(&self.held).chain(self.beside.iter().map(|k| &k.chain)).flat_map(|c| rotations(c, 0).map(|(_, d)| d)).collect();
         kept.extend(self.beside.iter().filter_map(|k| k.above.as_ref()).map(|a| a.digest));
@@ -1585,8 +1653,7 @@ impl Holder {
             if e.chain.len() < k.chain.len() {
                 (e.chain, e.above) = (k.chain, None);
             }
-            // The later of the two, and none before any.
-            e.left = e.left.max(k.left);
+            e.left = Left::of_both(e.left, k.left);
             return;
         }
         let at = self.beside.partition_point(|e| e.shown <= k.shown);
@@ -1620,7 +1687,7 @@ impl Holder {
         let orders: Vec<Order> = kept.iter().map(|k| self.order(k)).collect();
         let checked: Vec<Chain> = kept.iter().map(|k| checked_part(&k.chain)).collect();
         // What it never drops: each chain it left at a recovery, for 30 days after it left it.
-        let left: Vec<Option<Left>> = kept.iter().map(|k| k.left.filter(|&(t, _)| self.within_answer(t))).collect();
+        let left: Vec<Option<(u64, u64)>> = kept.iter().map(|k| k.left.filter(|l| self.within_answer(l.on)).map(Left::order)).collect();
         let mut never: Vec<bool> = left.iter().map(Option::is_some).collect();
         // The first chain it was shown whose backing it honours, among those the chain it holds does
         // not stand over.
@@ -1668,17 +1735,16 @@ impl Holder {
             .expect("the bound drops only from more than it keeps")
     }
 
-    /// The digests of what is kept of the `i`-th chain beside the one held: every event it keeps of
-    /// it, from the parting on, and last the rotation it keeps above them, where it keeps one so.
+    /// The digests of the events it keeps of the `i`-th chain beside the one held, in a row from the
+    /// parting on. A rotation it keeps above them is not among them: it gives that to no one.
     pub fn kept_events(&self, i: usize) -> Vec<[u8; 32]> {
-        let k = &self.beside[i];
-        let row = (parting(&k.chain, &self.held)..k.chain.len()).map(|j| k.chain.at(j).1);
-        row.chain(k.above.iter().map(|a| a.digest)).collect()
+        let c = &self.beside[i].chain;
+        (parting(c, &self.held)..c.len()).map(|j| c.at(j).1).collect()
     }
 }
 
 /// The first byte of what a side writes: the shape of the rest.
-const WRITTEN: u8 = 2;
+const WRITTEN: u8 = 3;
 
 fn put(out: &mut Vec<u8>, n: u64) {
     out.extend(n.to_be_bytes());
@@ -1687,6 +1753,11 @@ fn put(out: &mut Vec<u8>, n: u64) {
 fn put_pair(out: &mut Vec<u8>, (t, n): (u64, u64)) {
     put(out, t);
     put(out, n);
+}
+
+fn put_left(out: &mut Vec<u8>, left: Left) {
+    put_pair(out, left.order());
+    put(out, left.held_to as u64);
 }
 
 fn put_instant(out: &mut Vec<u8>, t: Option<u64>) {
@@ -1710,6 +1781,15 @@ impl Reader<'_> {
 
     fn pair(&mut self) -> Option<(u64, u64)> {
         Some((self.number()?, self.number()?))
+    }
+
+    /// A number of events, or a place among them.
+    fn count(&mut self) -> Option<usize> {
+        usize::try_from(self.number()?).ok()
+    }
+
+    fn left(&mut self) -> Option<Left> {
+        Some(Left { on: self.number()?, nth: self.number()?, held_to: self.count()? })
     }
 
     fn flag(&mut self) -> Option<bool> {
