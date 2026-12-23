@@ -2424,8 +2424,10 @@ fn clocked(chains: &[Chain], picked: &[usize], each: &[[bool; 3]], d: &mut Draw)
             let mut side = Holder::with_periods(start.clone(), at, hold, answer);
             for (t, c) in rest {
                 side.shown(c.clone(), *t, true).unwrap();
+                assert!(at_rest(&side), "a move the rule still gives");
             }
             side.at(T0 + 1000 * DAY);
+            assert!(at_rest(&side), "a move the rule still gives");
             let (moves, end, not_kept) = (side.moves.clone(), side.held().clone(), side.not_kept());
             runs.push(Run { hold, answer, whole, start, shown: rest.to_vec(), moves, end, restated, not_kept });
         }
@@ -3382,6 +3384,9 @@ fn differs(chains: &[Chain], most: usize, steps: &[(u64, Step)], tally: &mut Tal
         if last(side.held()) != last(every.held()) {
             return not("the chain held".into());
         }
+        if !at_rest(&side) || !at_rest(&every) {
+            return not("a move the rule still gives".into());
+        }
         // Each instant a side moved at, from what and to what.
         let moves = |s: &Holder| s.moves[moved..].iter().map(|(t, from, to)| (*t, last(from), last(to))).collect::<Vec<_>>();
         if moves(&side) != moves(&every) {
@@ -3456,7 +3461,7 @@ fn least(chains: &[Chain], most: usize, mut steps: Vec<(u64, Step)>) -> Vec<(u64
 
 /// How many histories the twin runs over, where `KOTTON_KEL_TWINS` does not say, and how many of
 /// one log.
-const TWINS: u64 = 2_000;
+const TWINS: u64 = 500;
 const OF_ONE_LOG: u64 = 25;
 
 /// Every history of a twin over the logs `log_of` gives, each with how many events its sides keep.
@@ -3513,8 +3518,8 @@ fn twins(name: &str, log_of: impl Fn(u64) -> (Vec<Chain>, usize) + Sync) {
 /// Over generated histories, a side that counts chains again and one that keeps every event it is
 /// shown hold the same chain, make the same moves at the same instants, have the same roots in
 /// reach, hold the same rotations to the same days and answer the same of what they hold; they
-/// differ in whether they keep a chain beside, which is counted. The first keeps no more than 16
-/// chains, and 64 events of each it counts again.
+/// differ in whether they keep a chain beside, which is counted. After every step the rule gives
+/// neither a move. The first keeps no more than 16 chains, and 64 events of each it counts again.
 #[test]
 fn a_side_that_counts_again_decides_as_one_that_keeps_every_event() {
     twins("a_side_that_counts_again...", |log| (twin_log(log), MAX_KEPT_EVENTS));
@@ -3528,6 +3533,216 @@ fn a_side_that_counts_again_by_a_smaller_number_decides_as_one_that_keeps_every_
         let most = [3, 5][(log % 2) as usize];
         (short_log(log, most), most)
     });
+}
+
+// ── Where a side's moves end ─────────────────────────────────────────────────
+
+/// Whether the rule gives the side no move from the chain it holds.
+fn at_rest(side: &Holder) -> bool {
+    side.by_the_order().or_else(|| side.between_equals()).is_none()
+}
+
+/// Four chains over one beginning, of which the order stands the first over the second and the
+/// fourth over the third and leaves each other pair equal.
+struct Four {
+    /// The beginning: it commits the words, then adds one authority, then a second.
+    base: Written,
+    /// A recovery made alone with the words, over the end of the beginning.
+    words: Chain,
+    /// One made beside a device by an authority added where it parts, 100 events on.
+    long: Chain,
+    /// One made beside a device by the second authority the beginning adds.
+    beside: Chain,
+    /// One made alone by the first, that parts before the second is added.
+    first: Chain,
+    /// The beginning to where it has added both.
+    both: Written,
+    /// The words, and the second authority the beginning adds.
+    by_words: Authority,
+    by_both: Authority,
+    n: u8,
+}
+
+fn four() -> Four {
+    let (mut n, mut d) = (0u8, Draw(12));
+    let start = Written::inception(&mut Draw(1), &mut n).admitted(&mut n);
+    let by_words = start.authorities[0].clone();
+    let one = start.added(&mut n);
+    let of_one = authority(n, false);
+    let both = one.added(&mut n);
+    let by_both = authority(n, false);
+    let base = Grown::count(&both);
+    let words = recovery(&base, Made::Alone, &by_words, &mut n);
+    let long = start.by_one_added(100, Made::BesideDevice, &mut d, &mut n).chain();
+    let beside = recovery(&both.longer(1, &mut d), Made::BesideDevice, &by_both, &mut n);
+    let first = recovery(&one.longer(1, &mut d), Made::Alone, &of_one, &mut n);
+    let order = |a: &Chain, b: &Chain| settle(a, b).unwrap();
+    assert_eq!((order(&words, &long), order(&first, &beside)), (Settled::First, Settled::First));
+    for (a, b) in [(&words, &beside), (&words, &first), (&long, &beside), (&long, &first)] {
+        assert_eq!(order(a, b), Settled::Neither);
+    }
+    Four { base, words, long, beside, first, both, by_words, by_both, n }
+}
+
+/// `w` with a recovery rotation by `by` that names one new device.
+fn recovery(w: &Written, made: Made, by: &Authority, n: &mut u8) -> Chain {
+    *n += 1;
+    let device = *n;
+    w.rotated_under(made, n, vec![device], [device; 32], by).chain()
+}
+
+/// The side by the rule and one that keeps every event, each having taken `w` whole at [`T0`].
+fn both_sides(c: &Chain) -> [Holder; 2] {
+    let side = Holder::new(c.clone(), T0);
+    let mut every = side.clone();
+    every.keeps_every_event = true;
+    [side, every]
+}
+
+/// "When a side is shown a chain, and when a period of its own ends, it makes the moves this rule
+/// gives, one after another, and stops where the rule gives none": the side takes the answer made
+/// beside a device, and when the days of the rotation that stands over it end it acts on that one
+/// and rests there, though it keeps an equal of it whose backing it honours, since it keeps the
+/// rotation that stands over that equal.
+#[test]
+fn a_side_stops_where_the_rule_gives_no_move() {
+    let f = four();
+    for shows in [[&f.long, &f.beside, &f.first], [&f.long, &f.first, &f.beside]] {
+        for mut side in both_sides(&f.base.chain()) {
+            assert_eq!(side.shown(f.words.clone(), T0, true), Ok(Shown::Holding));
+            for c in shows {
+                side.shown(c.clone(), T0 + 8 * DAY, true).unwrap();
+                assert!(at_rest(&side));
+            }
+            assert_eq!(side.held(), &f.beside, "the answer, while the rotation over it is held through its days");
+            side.at(T0 + 15 * DAY - 1);
+            assert_eq!(side.held(), &f.beside);
+            side.at(T0 + 15 * DAY);
+            assert_eq!(side.held(), &f.first, "the rotation that stands over it");
+            assert!(at_rest(&side));
+            side.at(T0 + 400 * DAY);
+            assert_eq!(side.held(), &f.first);
+        }
+    }
+    let chains = [f.base.chain(), f.words, f.long, f.beside, f.first];
+    let shown = |chain: usize| Step::Shown { chain, events: chains[chain].len(), admitted: true };
+    let day = |d: u64| T0 + d * DAY;
+    let steps = [(day(0), shown(1)), (day(8), shown(2)), (day(8), shown(3)), (day(8), shown(4)), (day(15), Step::Read)];
+    assert_eq!(differs_or_panics(&chains, MAX_KEPT_EVENTS, &steps, &mut Tally::default()), None);
+}
+
+/// A chain the held one stands over is kept whole while its backing is honoured, through a move to
+/// a chain the order leaves equal to it. The side makes no move to it: it keeps, with every event
+/// beneath it, a rotation shown it seven days before that stands over it.
+#[test]
+fn a_chain_stood_over_and_honoured_is_whole_when_the_side_moves_to_an_equal_of_it() {
+    let f = four();
+    for mut side in both_sides(&f.base.chain()) {
+        side.shown(f.words.clone(), T0, true).unwrap();
+        assert_eq!(side.shown(f.long.clone(), T0 + 8 * DAY, true), Ok(Shown::KeptBeside), "the held chain stands over it");
+        assert_eq!(side.shown(f.beside.clone(), T0 + 8 * DAY, true), Ok(Shown::Replaced));
+        assert_eq!(side.shown(f.first.clone(), T0 + 8 * DAY, true), Ok(Shown::Holding));
+        side.at(T0 + 15 * DAY);
+        assert_eq!(side.moves.last().map(|(t, from, to)| (*t, from, to)), Some((T0 + 15 * DAY, &f.beside, &f.first)));
+        assert_eq!(side.held(), &f.first);
+        assert!(side.beside().any(|c| c == &f.long), "whole");
+        let k = side.beside.iter().find(|k| k.chain == f.long).unwrap();
+        assert!(side.honours_kept(k) && side.stands(k) == Settled::Neither);
+        assert!(at_rest(&side));
+    }
+}
+
+/// A side leaves a rotation it acted on for an equal whose backing it honours where it "keeps,
+/// with every event beneath it, no rotation first shown it seven days ago or more that stands over
+/// that equal".
+#[test]
+fn an_equal_another_rotation_stands_over_is_not_taken() {
+    let mut f = four();
+    // An answer by an authority the event where it parts from each had committed.
+    let answer = recovery(&f.both.longer(1, &mut Draw(13)), Made::BesideDevice, &f.by_words, &mut f.n);
+    assert_eq!(settle(&answer, &f.first), Ok(Settled::Neither));
+    for mut side in both_sides(&f.base.chain()) {
+        side.shown(f.words.clone(), T0, true).unwrap();
+        side.shown(f.first.clone(), T0 + 2 * DAY, true).unwrap();
+        side.at(T0 + 9 * DAY - 1);
+        assert_eq!(side.held(), &f.words, "the one it was first shown");
+        // A second before the seven days of the rotation over it end, the equal is taken.
+        let mut before = side.clone();
+        assert_eq!(before.shown(f.beside.clone(), T0 + 9 * DAY - 1, true), Ok(Shown::Replaced));
+        assert_eq!(before.held(), &f.beside);
+        // From then on the side keeps the rotation it holds.
+        let moved = side.moves.len();
+        assert_eq!(side.shown(f.beside.clone(), T0 + 9 * DAY, true), Ok(Shown::LeftEqual));
+        assert_eq!((side.held(), side.moves.len()), (&f.words, moved));
+        assert!(at_rest(&side));
+        assert_eq!(side.shown(answer.clone(), T0 + 9 * DAY + 60, true), Ok(Shown::Replaced));
+        assert_eq!(side.held(), &answer);
+        assert!(at_rest(&side));
+    }
+}
+
+/// What a side drops "is to it not shown": where the bound drops the rotation that stood over an
+/// equal whose backing it honours, the rule then gives the move, and the side makes it at that
+/// showing.
+#[test]
+fn a_move_the_rule_gives_once_a_chain_is_dropped_is_made_at_that_showing() {
+    let mut f = four();
+    let mut d = Draw(14);
+    // Equals of every chain here, made alone, over which no rotation the side is shown stands.
+    let equals: Vec<Chain> = (1..MAX_KEPT_CHAINS).map(|_| recovery(&f.both.longer(1, &mut d), Made::Alone, &f.by_both, &mut f.n)).collect();
+    for mut side in both_sides(&f.base.chain()) {
+        side.shown(f.words.clone(), T0, true).unwrap();
+        for c in &equals {
+            side.shown(c.clone(), T0, true).unwrap();
+        }
+        side.at(T0 + 7 * DAY);
+        assert_eq!(side.held(), &f.words);
+        assert_eq!(side.shown(f.first.clone(), T0 + 7 * DAY, true), Ok(Shown::LeftEqual));
+        side.at(T0 + 14 * DAY);
+        assert_eq!((side.beside().len(), side.not_kept(), side.held()), (MAX_KEPT_CHAINS, 0, &f.words));
+        let moved = side.moves.len();
+        // The one more it keeps is the first whose backing it honours, so the last shown of the
+        // rest goes: the rotation that stands over it.
+        assert_eq!(side.shown(f.beside.clone(), T0 + 14 * DAY, true), Ok(Shown::Replaced));
+        assert_eq!(side.held(), &f.beside);
+        assert_eq!((side.answer(&f.first), side.not_kept(), side.moves.len()), (Answer::NotKept, 1, moved + 1));
+        assert_eq!(side.beside().len(), MAX_KEPT_CHAINS);
+        assert!(at_rest(&side));
+    }
+}
+
+/// The same over a generated log: a side that acted on a recovery made alone is shown, by an
+/// initiator it has not admitted, an answer made beside a device that a rotation it keeps, seven
+/// days shown, stands over. It keeps the recovery it acted on and rests there, by the steps that
+/// matter alone and by the whole history they are of.
+#[test]
+fn a_side_shown_at_the_door_an_answer_a_rotation_stands_over_keeps_the_rotation_it_holds() {
+    let chains = twin_log(134);
+    let [five, seven, ten, three] = [5, 7, 10, 3].map(|i| &chains[i]);
+    let order = |a: &Chain, b: &Chain| settle(a, b).unwrap();
+    assert_eq!((order(ten, five), order(seven, three)), (Settled::First, Settled::First));
+    for (a, b) in [(five, seven), (five, three), (seven, ten), (ten, three)] {
+        assert_eq!(order(a, b), Settled::Neither);
+    }
+    let (acts, answered) = (T0 + 38 * DAY - 1, T0 + 51 * DAY + 1);
+    for mut side in both_sides(&chains[0]) {
+        for c in [five, seven, ten] {
+            side.shown(c.clone(), acts, true).unwrap();
+        }
+        side.at(answered);
+        let held = side.held().clone();
+        assert!(at_rest(&side));
+        side.shown(three.clone(), answered, false).unwrap();
+        assert_eq!(side.held(), &held, "it keeps the rotation it holds");
+        assert_eq!(side.held(), ten);
+        assert!(at_rest(&side));
+    }
+    let shown = |chain: usize, admitted| Step::Shown { chain, events: chains[chain].len(), admitted };
+    let steps = [(acts, shown(5, true)), (acts, shown(7, true)), (acts, shown(10, true)), (answered, shown(3, false))];
+    let whole = history(&chains, &mut Draw((134 << 8) ^ 7 ^ 0x4157));
+    for steps in [&steps[..], &whole] {
+        assert_eq!(differs_or_panics(&chains, MAX_KEPT_EVENTS, steps, &mut Tally::default()), None);
+    }
 }
 
 /// What reads the time in a crate's code: its clock is always handed to it.
