@@ -236,14 +236,14 @@ pub trait DeviceUsers {
     ) -> Result<(String, String, Arc<UserStore>)>;
 
     /// Rotate the user's operational identity key via a mnemonic recovery rotation.
-    /// Returns the new operational verifying key (hex); the AID is
-    /// unchanged.
+    /// Returns the new operational verifying key (hex) and how many other sets of
+    /// recovery words it retired; the AID is unchanged.
     async fn rotate_identity_via_mnemonic(
         &self,
         user_id: &str,
         recovery_key: &str,
         credential: Option<&str>,
-    ) -> Result<String>;
+    ) -> Result<commands::RotatedIdentity>;
 
     /// Seal the operational roots under `pin` into the user's at-rest vault.
     ///
@@ -660,14 +660,14 @@ impl DeviceUsers for DeviceRuntime {
     }
 
     /// Rotate the user's operational identity key via a mnemonic recovery rotation.
-    /// Returns the new operational verifying key (hex); the AID is
-    /// unchanged.
+    /// Returns the new operational verifying key (hex) and how many other sets of
+    /// recovery words it retired; the AID is unchanged.
     async fn rotate_identity_via_mnemonic(
         &self,
         user_id: &str,
         recovery_key: &str,
         credential: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<commands::RotatedIdentity> {
         commands::rotate_identity_via_mnemonic(self, user_id, recovery_key, credential).await
     }
 

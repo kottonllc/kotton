@@ -846,6 +846,11 @@ async fn recover_where_it_is_held(env: &TestEnv, cli: &Cli, name: &str, phrase: 
         recovered.transcript.contains(&format!("'{name}' is yours on this machine again")),
         "the recovery did not end on the line that says so.\n{recovered}"
     );
+    // Everything was here already, so nothing came back, and that is what it says.
+    assert!(
+        recovered.transcript.contains("nothing came back") && recovered.transcript.contains("held the identity already"),
+        "a recovery where the identity was held does not say why nothing came back.\n{recovered}"
+    );
     let out = cli.run(&["whoami"]);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains(&format!("you are acting as: {name}")),
@@ -865,6 +870,234 @@ async fn recover_where_it_is_held(env: &TestEnv, cli: &Cli, name: &str, phrase: 
     reads_the_note("after the recovery").await;
 }
 
+
+// ── Every set of words a person made ─────────────────────────────────────────
+
+/// What `alice` keeps: a line of text, bytes that are no text, and a file in a folder.
+fn her_things() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("notes.txt", b"the whole of what alice owns".to_vec()),
+        ("photo.bin", (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect()),
+        ("papers/plan.md", b"# plan\n\nkeep it\n".to_vec()),
+    ]
+}
+
+/// What `kotton id add-recovery` printed: one set of words, and the line under them.
+#[derive(Clone)]
+struct Words {
+    phrase: String,
+    line: String,
+}
+
+/// A machine a `kotton` process runs on, holding `alice` or about to.
+struct Machine {
+    env: TestEnv,
+    cli: Cli,
+}
+
+impl Machine {
+    /// A machine that has never held an identity.
+    async fn clean() -> Self {
+        let env = TestEnv::spawn_cli_reachable().await;
+        let cli = Cli::for_env(&env);
+        Self { env, cli }
+    }
+
+    /// `kotton id add-recovery`, read off the printout.
+    fn adds_words(&self) -> Words {
+        let out = self.cli.run(&["id", "add-recovery", USER]);
+        assert!(out.status.success(), "`kotton id add-recovery` failed.\n{}", said(&out));
+        let printout = String::from_utf8_lossy(&out.stdout).to_string();
+        Words {
+            phrase: twenty_four_words(&printout).unwrap_or_else(|| panic!("no words were printed.\n{}", said(&out))),
+            line: the_vaults_line(&printout).unwrap_or_else(|| panic!("no vault's line was printed.\n{}", said(&out))),
+        }
+    }
+
+    /// `kotton id recover`, at a terminal, given `words` and their line.
+    fn recovers_with(&self, words: &Words) -> crate::common::cli::Session {
+        self.cli.run_on_a_terminal(
+            &["id", "recover"],
+            &[USER, &words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE],
+        )
+    }
+
+    /// Every one of [`her_things`], read back here on the session the recovery cached and
+    /// compared byte for byte; `recovered`, which brought them, does not say nothing came back.
+    async fn holds_her_things(&self, case: &str, recovered: &crate::common::cli::Session) {
+        assert!(
+            !recovered.transcript.contains("nothing came back"),
+            "{case}: a recovery that brought her things says that nothing came back.\n{recovered}"
+        );
+        let token = std::fs::read_to_string(crate::common::cli::session_file(&self.env.base_dir, USER))
+            .unwrap_or_else(|e| panic!("{case}: the recovery cached no session: {e}"));
+        let mut conn = crate::common::connect_when_ready(&self.env.endpoint, "the recovered machine").await;
+        conn.authenticate(token.trim()).await.unwrap_or_else(|e| panic!("{case}: the cached session: {e}"));
+        for (name, bytes) in her_things() {
+            let got = conn.read_file(USER, name).await.unwrap_or_else(|e| panic!("{case}: read {name}: {e}"));
+            assert!(got == bytes, "{case}: {name} came back changed");
+        }
+    }
+}
+
+/// `alice`'s machine, holding [`her_things`], and a vault she enrolled; `synced`, whether
+/// `kotton sync` has sent it anything.
+async fn alice_and_her_vault(synced: bool) -> (Machine, crate::vault::RunningVault) {
+    let (env, cli) = ready().await;
+    let vault = crate::vault::spawn_vault("the vault").await;
+    let token = env.client.session_token.clone().expect("create_user bound a session");
+    let mut alice = crate::common::connect_when_ready(&env.endpoint, "alice's device").await;
+    alice.authenticate(&token).await.expect("present the session");
+    let (mut alice, _) = crate::vault::enrol_vault(alice, &vault, USER, "vault").await;
+    for (name, bytes) in her_things() {
+        alice.write_file(USER, name, &bytes).await.unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
+    if synced {
+        let out = cli.run(&["sync", "--user", USER]);
+        assert!(out.status.success(), "`kotton sync` failed.\n{}", said(&out));
+    }
+    (Machine { env, cli }, vault)
+}
+
+/// `made` sets of words made on one identity, and each tried alone: for each set, a person,
+/// a vault and a clean machine of its own, so no set is tried after another's recovery. Each
+/// brings back every file, and the person is told how many other sets that recovery retired.
+async fn each_set_alone_recovers(made: usize) {
+    for tried in 0..made {
+        let case = format!("set {} of {made}", tried + 1);
+        let (hers, _vault) = alice_and_her_vault(true).await;
+        let sets: Vec<Words> = (0..made).map(|_| hers.adds_words()).collect();
+        drop(hers);
+
+        let clean = Machine::clean().await;
+        let recovered = clean.recovers_with(&sets[tried]);
+        assert!(recovered.ok, "{case} did not recover.\n{recovered}");
+        clean.holds_her_things(&case, &recovered).await;
+        assert!(
+            recovered.transcript.contains(&format!("{} other set", made - 1)),
+            "{case}: the person is not told how many sets this recovery retired.\n{recovered}"
+        );
+
+        // What it says is so: a set it retired is refused after it.
+        let retired = &sets[(tried + 1) % made];
+        let refused = Machine::clean().await.recovers_with(retired);
+        assert!(!refused.ok, "{case}: a set the recovery retired still recovers.\n{refused}");
+    }
+}
+
+/// **Each of two sets of words recovers the identity alone, with every file.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_two_sets_of_words_recovers_on_a_clean_machine() {
+    each_set_alone_recovers(2).await;
+}
+
+/// **Each of three sets of words recovers the identity alone, with every file.** Three is
+/// the first count at which a member's proof is not one sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_three_sets_of_words_recovers_on_a_clean_machine() {
+    each_set_alone_recovers(3).await;
+}
+
+/// **After a recovery, words made then recover the identity, and so do the words it was made
+/// with.** The first words recover once; on the machine they recovered, a second set is made.
+/// Each of the two is then tried alone on a clean machine, each from a history of its own, and
+/// brings back every file; and the set that made that second recovery makes a third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_made_after_a_recovery_recover_and_so_do_the_words_it_was_made_with() {
+    for (case, newer) in [("the words made after a recovery", true), ("the words that recovery was made with", false)] {
+        let (hers, _vault) = alice_and_her_vault(true).await;
+        let first = hers.adds_words();
+        drop(hers);
+
+        let second_machine = Machine::clean().await;
+        let recovered = second_machine.recovers_with(&first);
+        assert!(recovered.ok, "{case}: the premise, the first recovery.\n{recovered}");
+        assert!(
+            !recovered.transcript.contains("other set"),
+            "{case}: the only words there are retired none.\n{recovered}"
+        );
+        let after = second_machine.adds_words();
+        drop(second_machine);
+
+        let words = if newer { &after } else { &first };
+        let third_machine = Machine::clean().await;
+        let again = third_machine.recovers_with(words);
+        assert!(again.ok, "{case} did not recover.\n{again}");
+        third_machine.holds_her_things(case, &again).await;
+        drop(third_machine);
+
+        let fourth_machine = Machine::clean().await;
+        let once_more = fourth_machine.recovers_with(words);
+        assert!(once_more.ok, "{case} did not recover a second time.\n{once_more}");
+        fourth_machine.holds_her_things(case, &once_more).await;
+    }
+}
+
+/// **A log an earlier build wrote with a second `id add-recovery` recovers with either set.**
+/// The two events and the copy are built here as that build's `add_recovery_phrase` built
+/// them, step for step, and written where it wrote them; the vault is handed them at its
+/// enrolment. (`a_log_an_earlier_build_wrote_recovers_with_either_set`, in `core/device`, holds
+/// the same over bytes that build wrote.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_an_earlier_builds_second_add_recovery_wrote_recovers_with_either_set() {
+    use kotton_crypto::kel_verify::{build_add_recovery, committed_set, kel_recovery_pubkey};
+    use kotton_sys::crypto::MnemonicProvider as _;
+    for tried in 0..2 {
+        let case = format!("set {} of an earlier build's two", tried + 1);
+        let (env, cli) = ready().await;
+        let runtime = env.daemon.runtime();
+        let (base, secrets) = (runtime.base_dir(), runtime.secrets());
+        let mut phrases = Vec::new();
+        for _ in 0..2 {
+            let chain = kotton_identity::kel_store::load_chain(base, USER).unwrap();
+            let prev = chain.last().unwrap();
+            let mut set = committed_set(prev).unwrap_or_default().to_vec();
+            let phrase = kotton_crypto::Bip39MnemonicProvider.generate().unwrap();
+            let seed = kotton_crypto::try_mnemonic_to_seed32(&phrase).unwrap();
+            set.push(kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0)));
+            let sk = kotton_identity::identity_signing_key_for(USER, secrets).expect("alice's identity key");
+            let event = build_add_recovery(prev, &set, &sk);
+            kotton_identity::kel_store::extend(base, USER, std::slice::from_ref(&event)).unwrap();
+            let ms = kotton_identity::provisioning::resolve_master_secret(secrets, USER).unwrap().unwrap();
+            let cek = kotton_identity::provisioning::resolve_operational_cek(secrets, USER).unwrap().unwrap();
+            kotton_identity::provisioning::write_recovery_bundle(base, USER, &seed, &ms, &cek).unwrap();
+            phrases.push(phrase);
+        }
+        let vault = crate::vault::spawn_vault("the vault").await;
+        let token = env.client.session_token.clone().expect("create_user bound a session");
+        let mut alice = crate::common::connect_when_ready(&env.endpoint, "alice's device").await;
+        alice.authenticate(&token).await.expect("present the session");
+        let (mut alice, identity) = crate::vault::enrol_vault(alice, &vault, USER, "vault").await;
+        for (name, bytes) in her_things() {
+            alice.write_file(USER, name, &bytes).await.unwrap();
+        }
+        let out = cli.run(&["sync", "--user", USER]);
+        assert!(out.status.success(), "`kotton sync` failed.\n{}", said(&out));
+        drop((alice, cli, runtime, env));
+
+        let clean = Machine::clean().await;
+        let recovered = clean.recovers_with(&Words { phrase: phrases[tried].clone(), line: identity.line() });
+        assert!(recovered.ok, "{case} did not recover.\n{recovered}");
+        clean.holds_her_things(&case, &recovered).await;
+    }
+}
+
+/// **A recovery that brings back nothing says so as a warning, with the likely reason.** The
+/// person enrolled a vault and lost the machine before it sent anything. The identity is theirs
+/// again and the command succeeds; what it prints is not a success alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_that_brings_back_nothing_is_a_warning() {
+    let (hers, _vault) = alice_and_her_vault(false).await;
+    let words = hers.adds_words();
+    drop(hers);
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&words);
+    assert!(recovered.ok, "the identity did not recover.\n{recovered}");
+    assert!(
+        recovered.transcript.contains("nothing came back") && recovered.transcript.contains("kotton sync"),
+        "a recovery that brought back nothing does not say so, or not why.\n{recovered}"
+    );
+}
 
 /// The 24 words, read off the printout the way a person reads them off a card.
 fn twenty_four_words(printout: &str) -> Option<String> {

@@ -162,6 +162,9 @@ pub struct Recovered {
     /// person's old passphrase, now replaced: it sealed the key the rotation
     /// replaced. Either way the roots are sealed under the new passphrase.
     pub sealed_copy_removed: bool,
+    /// How many other sets of recovery words the identity's log committed until this
+    /// recovery's rotation retired them.
+    pub words_retired: u32,
     /// Why the vault the line names was not recorded as the person's drive, when
     /// the phrase proved and the record could not be written; `None` when it is
     /// recorded.
@@ -207,6 +210,7 @@ pub struct Installed {
     pub(super) rotation: KelEvent,
     pub(super) nodes: Vec<PairedNode>,
     pub(super) sealed_copy_removed: bool,
+    pub(super) words_retired: u32,
     pub(super) drive_not_recorded: Option<String>,
 }
 
@@ -646,6 +650,7 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         new_key_hex: installed.new_key_hex.clone(),
         nodes_admitted,
         sealed_copy_removed: installed.sealed_copy_removed,
+        words_retired: installed.words_retired,
         drive_not_recorded: installed.drive_not_recorded.clone(),
     }
 }

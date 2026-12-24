@@ -687,6 +687,7 @@ pub(crate) async fn recover(
                 did: done.did,
                 new_key_hex: done.new_key_hex,
                 sealed_copy_removed: done.sealed_copy_removed,
+                words_retired: done.words_retired,
                 drive_not_recorded: done.drive_not_recorded,
             })
         }
@@ -733,7 +734,7 @@ pub(crate) async fn rotate_identity(
         .await;
     drop(held);
     match rotated {
-        Ok(new_key_hex) => {
+        Ok(kotton_device::users::commands::RotatedIdentity { new_key_hex, words_retired }) => {
             let _ = runtime.event_bus().publish(
                 Event::with_payload(
                     EventCategory::Auth,
@@ -753,7 +754,7 @@ pub(crate) async fn rotate_identity(
             // dials there. One who has not yet sends to the old door and waits
             // in their own outbox until the note reaches them.
             runtime.contacts_changed().notify_one();
-            Ok(UserResponse::IdentityRotated { new_key_hex })
+            Ok(UserResponse::IdentityRotated { new_key_hex, words_retired })
         }
         Err(e) => Ok(UserResponse::Error {
             message: e.to_string(),

@@ -296,7 +296,7 @@ Remove a user from this device
 
 Set up recovery: mint a 24-word phrase and commit it as an authority.
 
-Prints the twenty-four words and, under them, the line of each vault that keeps a copy of your sealed keys, once: write both on paper. `id recover` asks for them on any machine. Creation mints no phrase, so this is how an identity gains a way back in. It can be run more than once — the committed set only ever grows, so an added phrase never retires one you already have. Named for what it *adds*, not for recovering: `id recover` is the act, and two commands whose names both say "recover" would be one name for the setup and the act.
+Prints the twenty-four words and, under them, the line of each vault that keeps a copy of your sealed keys, once: write both on paper. `id recover` asks for them on any machine. Creation mints no phrase, so this is how an identity gains a way back in. It can be run more than once: an added phrase never retires one you already have, and each recovers alone. `id recover` and `id rotate` keep the words they are given and retire the others, and say then how many. The words are proved before they are printed. Named for what it *adds*, not for recovering: `id recover` is the act, and two commands whose names both say "recover" would be one name for the setup and the act.
 
 **Usage:** `Kotton id add-recovery <USERNAME>`
 

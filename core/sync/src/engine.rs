@@ -561,7 +561,7 @@ impl SyncEngine {
         // 3. Filter out already-running targets (coalescing). What the pass
         // ends as, where it syncs nothing, is decided here and said once the
         // telling is done.
-        let nothing = SyncOutcome { files: 0, bytes: 0, conflicts_resolved: 0, duration_ms: 0 };
+        let nothing = SyncOutcome { files: 0, pulled: 0, bytes: 0, conflicts_resolved: 0, duration_ms: 0 };
         let (to_spawn, ends_as): (Vec<(SyncTarget, DriveTarget)>, Option<JobState>) = if let Some(why) = chosen.not_followed {
             // Where the drive lives was not learned (module doc): nothing is
             // synced, and the pass does not say it followed.
@@ -595,6 +595,7 @@ impl SyncEngine {
             let start = Instant::now();
             let mut agg = SyncOutcome {
                 files: 0,
+                pulled: 0,
                 bytes: 0,
                 conflicts_resolved: 0,
                 duration_ms: 0,
@@ -609,6 +610,7 @@ impl SyncEngine {
                     Ok(o) => {
                         engine.mark_synced(&key.0);
                         agg.files += o.files;
+                        agg.pulled += o.pulled;
                         agg.bytes += o.bytes;
                         agg.conflicts_resolved += o.conflicts_resolved;
                     }
@@ -1272,10 +1274,23 @@ async fn sync_drive_with_outcome(
 
     Ok(SyncOutcome {
         files: r.pushed + r.pulled,
+        pulled: packs_brought(&r.transfers),
         bytes,
         conflicts_resolved: 0,
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+/// How many packs a pass brought to this device. A pack held on both sides crosses neither
+/// way, so each is one this device did not hold; a superblock both sides hold may cross again
+/// and brings nothing, so none is counted.
+fn packs_brought(transfers: &[(SyncDirection, String, u64)]) -> u32 {
+    transfers
+        .iter()
+        .filter(|(way, key, _)| {
+            matches!(way, SyncDirection::Pull) && std::path::Path::new(key).starts_with(kotton_store::packed::PACK_PREFIX)
+        })
+        .count() as u32
 }
 
 /// Run one object sync pass with **record sync riding alongside it** (RFC-0046).
@@ -2588,7 +2603,7 @@ mod write_wake_tests {
 mod drive_target_tests {
     //! The shape of what a pass syncs: drives, in this device's direction for
     //! each, and nothing that is not a drive.
-    use super::{targets, DriveRule, SyncDirection};
+    use super::{packs_brought, targets, DriveRule, SyncDirection};
     use kotton_peer::daemon::drives::Drive;
     use kotton_wire::peer::PairedNode;
 
@@ -2616,6 +2631,20 @@ mod drive_target_tests {
 
     fn a_rule(drive: &Drive, direction: Option<SyncDirection>, watch: bool) -> DriveRule {
         DriveRule { vault_key: drive.vault_key, tenancy: drive.tenancy.clone(), direction, watch, configured_at: 0 }
+    }
+
+    /// **What a pass brought is the packs it pulled.** A superblock that crossed again and a
+    /// pack this device sent are not things that came here.
+    #[test]
+    fn a_pass_brought_the_packs_it_pulled_and_nothing_else() {
+        let moved = |way: SyncDirection, key: &str| (way, key.to_string(), 1);
+        let transfers = [
+            moved(SyncDirection::Pull, "_superblock/00000000000000000001-060f834d7d4e2cbc"),
+            moved(SyncDirection::Push, "_pack/c54c3ab0102096d864e3ec8a65d66b2d"),
+        ];
+        assert_eq!(packs_brought(&transfers), 0);
+        let brought = [moved(SyncDirection::Pull, "_pack/i-1"), moved(SyncDirection::Pull, "_pack/c-1")];
+        assert_eq!(packs_brought(&[&transfers[..], &brought].concat()), 2);
     }
 
     /// **A pass the person asks for syncs every drive**, each in the direction

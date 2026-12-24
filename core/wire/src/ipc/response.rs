@@ -163,6 +163,10 @@ pub enum UserResponse {
     /// operational verifying key.
     IdentityRotated {
         new_key_hex: String,
+        /// How many other sets of recovery words made for this identity the rotation
+        /// retired: it commits the words it was made with, and no others.
+        #[serde(default)]
+        words_retired: u32,
     },
     /// Answer to `Recover`: the identity is back on this device, its data roots
     /// are installed, and every paired node that served the recovery has admitted
@@ -178,6 +182,10 @@ pub enum UserResponse {
         /// request carried.
         #[serde(default)]
         sealed_copy_removed: bool,
+        /// How many other sets of recovery words made for this identity the recovery
+        /// retired: it commits the words it was made with, and no others.
+        #[serde(default)]
+        words_retired: u32,
         /// Why the vault the request's line names was not recorded as the
         /// person's drive, when the phrase proved and the record could not be
         /// written; absent when it is recorded. The identity is recovered

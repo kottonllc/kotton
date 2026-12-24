@@ -386,23 +386,13 @@ pub fn build_add_recovery(prev: &KelEvent, new_set: &[[u8; 32]], group_sk: &Sign
 /// `resolve_current_key` finalizes it immediately via `LocalArbiter`; a multi-factor
 /// identity holds it pending the (deferred) witnessed contest window.
 ///
-/// `recovery_index` is how many recovery rotations have already occurred (0 for the
-/// first — the inception committed `pub(K_rec[0])`). `contest_min_seconds` is the
-/// minimum window carried on the event (committed, so it cannot be tampered).
-/// `prior_set` is the set of recovery public keys `prev.recovery_commitment`
-/// commits to, and it is required because a Merkle proof cannot be built from a
-/// root alone. For the ordinary one-member case pass `&[revealed]` — the proof is
-/// then empty and the root *is* the leaf.
-///
-/// **Where a recovering party gets the set is an open question**, and this
-/// signature is where it surfaces rather than hides. A device holding only the
-/// phrase knows *its own* member and not the others, so it cannot compute the
-/// sibling path unaided. The leaf hashes reveal nothing but the set's size, so
-/// publishing them alongside the chain is one answer; requiring the recovering
-/// party to present every leaf hash (making the "proof" the whole set) is another,
-/// and for the two-to-five members a real recovery set will have, the size
-/// difference is a few dozen bytes. Filed as
-/// `TASK-a-recovering-device-cannot-build-its-own-inclusion-proof`.
+/// `recovery_index` is the rung of this phrase's own ladder that `prev` commits: 0 for a phrase
+/// that has made no recovery, whatever other phrases have made ([`phrase_rung`] finds it).
+/// `contest_min_seconds` is the minimum window carried on the event (committed, so it cannot be
+/// tampered). `prior_set` is the whole set of recovery public keys `prev.recovery_commitment`
+/// commits to ([`tip_set`] reads it from the log), and it is required because a Merkle proof
+/// cannot be built from a root alone. For a one-member set the proof is empty and the root *is*
+/// the leaf. Over a whole log, [`rotation_by_phrase`] is what calls this.
 ///
 /// If `prior_set` does not contain the revealed key the proof comes back empty and
 /// validation rejects the event — a caller error that fails closed and loudly
@@ -770,23 +760,23 @@ pub fn resolve_current_key<A: RecoveryArbiter>(
     Ok(key)
 }
 
-/// How many mnemonic recoveries a chain has already performed — the `recovery_index` the
-/// *next* one must use.
+/// How many recoveries a chain has already performed, of either kind: the highest rung of any
+/// phrase's ladder the chain can commit.
 ///
-/// The reserve keys are a ladder: the inception commits to `pub(K_rec[0])`, and each recovery
-/// reveals `K_rec[n]` while pre-committing `pub(K_rec[n+1])`. So the index is not a choice, it
-/// is a count, and getting it wrong produces a rotation whose revealed key does not hash to
-/// the stored commitment — rejected by [`validate`], but only after the event is built.
+/// The reserve keys of a phrase are a ladder: the event that adds the phrase commits
+/// `pub(K_rec[0])`, and each recovery by it reveals `K_rec[n]` while committing
+/// `pub(K_rec[n+1])`. So a phrase that made every recovery of the chain stands on the rung this
+/// counts, and one added after some of them stands lower. Which rung a phrase stands on is
+/// [`phrase_rung`]'s to say, from the set the tip commits; this bounds the rungs it tries.
 ///
 /// Counting rather than storing it keeps the chain the single source of truth: a counter kept
 /// beside the chain is one more thing that can disagree with it.
 pub fn next_recovery_index(chain: &[KelEvent]) -> u64 {
     // **Both** recovery kinds consume a rung, and this counted only one of them until
     // 2026-08-24. `validate_recovery` serves `RotationGuardian` and `RotationMnemonic` alike
-    // and checks each against the *same* `prev.recovery_commitment` — there is one reserve
-    // ladder, not one per kind. Counting only mnemonic recoveries returns an index one too low
-    // for any identity that has ever used a guardian, which builds an event whose revealed key
-    // does not match the stored commitment and stops the chain replaying from then on.
+    // and checks each against the *same* `prev.recovery_commitment`. Counting only mnemonic
+    // recoveries bounds the rungs one too low for an identity that has ever used a guardian,
+    // and a phrase that stands on the last of them is not found.
     //
     // The bug survived its own test because that test performed two *mnemonic* recoveries, so
     // both counts agreed. `a_guardian_recovery_also_consumes_a_rung` is the one that fails.
@@ -794,6 +784,83 @@ pub fn next_recovery_index(chain: &[KelEvent]) -> u64 {
         .iter()
         .filter(|e| matches!(e.kind, EventKind::RotationMnemonic | EventKind::RotationGuardian))
         .count() as u64
+}
+
+/// The set `chain`'s tip commits, read back along the chain, or nothing where it commits none
+/// that the chain carries.
+///
+/// A set is carried in the clear only on the events that *set* a commitment: an inception, a
+/// `RotationAddRecovery` and the recovery rotations. `RotationCooperative` and `Interaction`
+/// carry the commitment forward unchanged and put no set in the clear. So an absent set is not
+/// an empty one, and the answer is read from the last event for which [`committed_set`] returns
+/// a set, and is the tip's only where it makes the tip's commitment.
+pub fn tip_set(chain: &[KelEvent]) -> Option<&[[u8; 32]]> {
+    let tip = chain.last()?;
+    let set = chain.iter().rev().find_map(committed_set)?;
+    (recovery_root(set) == tip.recovery_commitment).then_some(set)
+}
+
+/// The rung of the phrase's ladder `chain`'s tip commits, or nothing where the phrase is no
+/// authority over it.
+///
+/// Each phrase has a ladder of its own, and a set holds each on the rung it stands on: a phrase
+/// added after a recovery stands on its first, beside one that made that recovery and stands on
+/// its second. So the rung is looked up and not counted: every rung the chain can hold
+/// ([`next_recovery_index`]) is put to the committed set, the highest first. A key a recovery
+/// has revealed is spent and is not taken for one, whatever a later event commits.
+pub fn phrase_rung(chain: &[KelEvent], seed32: &[u8; 32]) -> Option<u64> {
+    let set = tip_set(chain)?;
+    (0..=next_recovery_index(chain)).rev().find(|rung| {
+        let key = kel_recovery_pubkey(&crate::kdf::derive_kel_recovery_key(seed32, *rung));
+        set.contains(&key) && !chain.iter().any(|e| revealed_key(e) == Some(&key))
+    })
+}
+
+/// The recovery authority `event` revealed, where it is a recovery rotation.
+fn revealed_key(event: &KelEvent) -> Option<&[u8; 32]> {
+    match &event.authorization {
+        Authorization::Quorum { .. } | Authorization::Contest { .. } => None,
+        Authorization::Mnemonic { revealed_rec_pubkey, .. } => Some(revealed_rec_pubkey),
+        Authorization::Guardian { revealed_group_key, .. } => Some(revealed_group_key),
+    }
+}
+
+/// The recovery rotation `seed32`'s phrase makes over `chain`, installing `new_group_sk`, and
+/// held to [`validate`] before it is handed on; or why the phrase makes none.
+///
+/// The one place a phrase's rotation is built from a whole log: it reveals the rung the phrase
+/// stands on ([`phrase_rung`]) and proves it a member of the whole set the tip commits
+/// ([`tip_set`]).
+///
+/// **It commits that phrase's next rung and nothing else.** The other phrases of the set are
+/// retired by it, as kotton-protocol has it (RFC 0003, `identity rotate`: "the other phrases
+/// are retired by it"); [`authorities_retired`] says how many.
+pub fn rotation_by_phrase(
+    chain: &[KelEvent],
+    seed32: &[u8; 32],
+    new_group_sk: &SigningKey,
+    contest_min_seconds: u64,
+) -> Result<KelEvent, String> {
+    let (Some(prev), Some(set), Some(rung)) = (chain.last(), tip_set(chain), phrase_rung(chain, seed32)) else {
+        return Err("this recovery phrase is not an authority for this identity".into());
+    };
+    let rotation = build_mnemonic_rotation(prev, seed32, rung, new_group_sk, contest_min_seconds, set);
+    match validate(prev, &rotation) {
+        Verdict::Valid | Verdict::PendingRecovery => Ok(rotation),
+        Verdict::Invalid(why) => Err(why),
+    }
+}
+
+/// How many authorities `chain`'s tip commits that `rotation`, a recovery over it, neither
+/// reveals nor commits again: those that recover nothing once it is written.
+pub fn authorities_retired(chain: &[KelEvent], rotation: &KelEvent) -> usize {
+    let kept = committed_set(rotation).unwrap_or_default();
+    tip_set(chain)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| revealed_key(rotation) != Some(*m) && !kept.contains(*m))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// Whether `chain`'s tip commits `reserve_pubkey` as a recovery authority.
@@ -819,33 +886,13 @@ pub fn next_recovery_index(chain: &[KelEvent]) -> u64 {
 /// recoveries an identity has had — that count lives in the chain it is trying to
 /// obtain — so it offers a window and this is asked once per candidate.
 pub fn tip_commits_recovery_key(chain: &[KelEvent], reserve_pubkey: &[u8; 32]) -> bool {
-    let Some(tip) = chain.last() else {
-        return false;
-    };
-    // A set is carried in the clear only on the events that *set* a commitment —
-    // inception, `RotationAddRecovery`, and the recovery rotations, which install a
-    // fresh one-member set. `RotationCooperative` and `Interaction` carry the
-    // commitment forward unchanged and put no set in the clear. So an absent set is
-    // not an empty one, and the answer is read from the last event for which
-    // `committed_set` returns a set: the last set that makes its event's commitment.
-    // A set an event carries that does not make its commitment is passed over, so the
-    // chain answers as it would without it.
-    //
-    // Reading only the tip's set, as this did while it was inline in
-    // `login_with_recovery_key`, meant an identity that set up recovery and then
-    // rotated its key normally could not be recovered by its own phrase — the
+    // Read back along the chain by `tip_set`. Reading only the tip's own set, as this did while
+    // it was inline in `login_with_recovery_key`, meant an identity that set up recovery and
+    // then rotated its key normally could not be recovered by its own phrase — the
     // commitment still named it and nothing could see that.
     // `a_cooperative_rotation_does_not_hide_the_recovery_set` fails against that
     // version; measured, not assumed.
-    //
-    // `verify_recovery_inclusion` refuses the empty root on its own, so a chain that
-    // never committed any authority still answers `false` rather than matching.
-    let Some(set) = chain.iter().rev().find_map(committed_set) else {
-        return false;
-    };
-    recovery_proof(set, reserve_pubkey).is_some_and(|proof| {
-        verify_recovery_inclusion(&tip.recovery_commitment, reserve_pubkey, &proof)
-    })
+    tip_set(chain).is_some_and(|set| set.contains(reserve_pubkey))
 }
 
 /// The first of `candidates` this chain commits, if any.
@@ -1696,6 +1743,126 @@ mod tests {
             "a guardian recovery consumes a reserve rung; counting only mnemonic ones \
              returns an index that builds an unverifiable chain"
         );
+    }
+
+    /// The first rung of the phrase whose seed is `[n; 32]`, or a later one.
+    fn rung_of(n: u8, rung: u64) -> [u8; 32] {
+        kel_recovery_pubkey(&derive_kel_recovery_key(&[n; 32], rung))
+    }
+
+    /// A log that commits the first rung of each phrase in `phrases`, added in turn, and its key.
+    fn log_of_phrases(phrases: &[u8]) -> (Vec<KelEvent>, SigningKey) {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let mut log = vec![build_fresh_inception(&sk)];
+        for n in phrases {
+            add_phrase(&mut log, *n, &sk);
+        }
+        (log, sk)
+    }
+
+    fn add_phrase(log: &mut Vec<KelEvent>, n: u8, sk: &SigningKey) {
+        let mut set = tip_set(log).unwrap_or_default().to_vec();
+        set.push(rung_of(n, 0));
+        log.push(build_add_recovery(log.last().unwrap(), &set, sk));
+    }
+
+    /// **Any phrase of a set makes a rotation the log takes, and it retires the others.** For
+    /// sets of one to five, each member rotates the log onto the new key, commits its own next
+    /// rung alone, and is counted as retiring the rest, which make no rotation after it. A
+    /// phrase of no set makes none before or after.
+    #[test]
+    fn any_phrase_of_a_set_rotates_the_log_and_retires_the_others() {
+        for size in 1..=5u8 {
+            let phrases: Vec<u8> = (20..20 + size).collect();
+            for tried in &phrases {
+                let (mut log, _) = log_of_phrases(&phrases);
+                let next = SigningKey::from_bytes(&[9u8; 32]);
+                assert_eq!(phrase_rung(&log, &[99; 32]), None, "a stranger's phrase stands on a rung");
+                assert!(rotation_by_phrase(&log, &[99; 32], &next, 0).is_err(), "a stranger's phrase rotates the log");
+
+                let rotation = rotation_by_phrase(&log, &[*tried; 32], &next, 0).expect("a phrase of the set");
+                assert_eq!(authorities_retired(&log, &rotation), usize::from(size) - 1, "of {size}");
+                assert_eq!(committed_set(&rotation), Some(&[rung_of(*tried, 1)][..]));
+                log.push(rotation);
+                let speaks = resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
+                assert_eq!(speaks.as_bytes(), &next.verifying_key().to_bytes());
+                for other in phrases.iter().filter(|p| *p != tried) {
+                    assert!(rotation_by_phrase(&log, &[*other; 32], &next, 0).is_err(), "a retired phrase rotates the log");
+                }
+                assert_eq!(phrase_rung(&log, &[*tried; 32]), Some(1));
+            }
+        }
+    }
+
+    /// **A phrase is found on the rung it was committed for.** After two recoveries by one
+    /// phrase, a second added then stands on its first rung beside the first phrase's third,
+    /// and each rotates the log.
+    #[test]
+    fn a_phrase_added_after_recoveries_stands_on_its_first_rung() {
+        let (mut log, _) = log_of_phrases(&[20]);
+        for k in [9u8, 10] {
+            log.push(rotation_by_phrase(&log, &[20; 32], &SigningKey::from_bytes(&[k; 32]), 0).unwrap());
+        }
+        add_phrase(&mut log, 21, &SigningKey::from_bytes(&[10; 32]));
+        assert_eq!((phrase_rung(&log, &[20; 32]), phrase_rung(&log, &[21; 32])), (Some(2), Some(0)));
+        let next = SigningKey::from_bytes(&[11; 32]);
+        for (n, stands_next) in [(20u8, 3), (21, 1)] {
+            let mut log = log.clone();
+            log.push(rotation_by_phrase(&log, &[n; 32], &next, 0).unwrap());
+            resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
+            assert_eq!(phrase_rung(&log, &[n; 32]), Some(stands_next));
+        }
+    }
+
+    /// **A spent key recovers nothing again.** The rung a recovery revealed is refused by
+    /// validation in the next event; and where a later event commits that key again, which only
+    /// the log's own key can write, the phrase is still not taken to stand on it.
+    #[test]
+    fn a_spent_rung_is_refused_and_is_not_looked_up_again() {
+        let (mut log, _) = log_of_phrases(&[20, 21]);
+        let second = SigningKey::from_bytes(&[9; 32]);
+        log.push(rotation_by_phrase(&log, &[20; 32], &second, 0).unwrap());
+        let tip = log.last().unwrap();
+        let again = build_mnemonic_rotation(tip, &[20; 32], 0, &second, 0, tip_set(&log).unwrap());
+        assert!(is_invalid(&validate(tip, &again)), "a revealed rung recovers a second time");
+
+        add_phrase(&mut log, 22, &second);
+        let third = SigningKey::from_bytes(&[10; 32]);
+        log.push(rotation_by_phrase(&log, &[22; 32], &third, 0).unwrap());
+        assert_eq!(phrase_rung(&log, &[20; 32]), None, "the premise: the first phrase is retired");
+        add_phrase(&mut log, 20, &third);
+        assert!(tip_commits_recovery_key(&log, &rung_of(20, 0)), "the premise: its spent rung is committed again");
+        assert_eq!(phrase_rung(&log, &[20; 32]), None, "a spent rung is taken for one the phrase stands on");
+    }
+
+    /// **One answer for what a tip commits, whatever the tip is.** Over a log whose tip is a
+    /// cooperative rotation and one whose tip is an interaction, neither of which carries a set,
+    /// the set, the membership test and the rotation a phrase makes agree with the log before it.
+    #[test]
+    fn a_tip_that_carries_no_set_commits_the_set_before_it() {
+        for kind in [EventKind::RotationCooperative, EventKind::Interaction] {
+            let (mut log, sk) = log_of_phrases(&[20, 21]);
+            let before = tip_set(&log).unwrap().to_vec();
+            let prev = log.last().unwrap();
+            log.push(sign_quorum(
+                KelEvent {
+                    aid: prev.aid.clone(),
+                    seq: prev.seq + 1,
+                    prev_event_digest: Some(digest(prev)),
+                    kind,
+                    key_state: prev.key_state.clone(),
+                    recovery_commitment: prev.recovery_commitment,
+                    recovery_set: Vec::new(),
+                    authorization: Authorization::Quorum { sig: Vec::new() },
+                    contest_window: None,
+                },
+                &sk,
+            ));
+            assert_eq!(tip_set(&log), Some(&before[..]), "{kind:?}");
+            assert!(tip_commits_recovery_key(&log, &rung_of(21, 0)), "{kind:?}");
+            log.push(rotation_by_phrase(&log, &[21; 32], &SigningKey::from_bytes(&[9; 32]), 0).expect("rotates"));
+            resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
+        }
     }
 
     /// The whole point. A node current only on the inception is offered one rotation event,

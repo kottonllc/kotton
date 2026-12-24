@@ -28,6 +28,10 @@
 //! 3. **Make the name the identity this machine acts as.**
 //! 4. **Sync** this machine's drives, as `kotton sync` does.
 //!
+//! Two things are said as warnings beside the success: other sets of the person's words
+//! that this recovery retired, as soon as it has, and a sync that brought nothing back, with
+//! the likely reason (`kotton_shell::recover`).
+//!
 //! **A recovery that is refused writes nothing of the name here.** This command
 //! writes nothing before the daemon's answer, and everything `Recover` can fail on
 //! comes before it presents the rotation to the vault, so a refused recovery has
@@ -103,18 +107,30 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
     let answers = asked.map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("id recover: {why}")))?;
 
     let mut client = KottonClient::connect().await?;
-    let pulled = recover_here(&mut client, &answers).await?;
-    println!(
-        "✓ '{}' is yours on this machine again: {pulled} thing(s) came back from the vault, and your \
-         passphrase unlocks them here.",
-        answers.name
-    );
+    match recover_here(&mut client, &answers).await? {
+        Back { things: 0, held_here } => {
+            println!("✓ '{}' is yours on this machine again, and your passphrase unlocks it here.", answers.name);
+            kotton_shell::out::render(&[kotton_shell::recover::nothing_came_back(held_here)], None);
+        }
+        Back { things, .. } => println!(
+            "✓ '{}' is yours on this machine again: {things} thing(s) came back from the vault, and your \
+             passphrase unlocks them here.",
+            answers.name
+        ),
+    }
     Ok(())
 }
 
-/// The pieces, in order, on one connection; the number of things the sync brought
-/// back. See the module doc.
-async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32> {
+/// What a recovery brought back.
+struct Back {
+    /// How many things its sync brought here, apart from what it sent.
+    things: u32,
+    /// Whether this machine kept a sealed copy of the identity's keys before it.
+    held_here: bool,
+}
+
+/// The pieces, in order, on one connection; what the sync brought back. See the module doc.
+async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<Back> {
     let name = a.name.as_str();
     let refused = |e: String| io::Error::other(format!("id recover: {e}"));
     InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
@@ -123,6 +139,11 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32>
     // proof, the drive recorded after it, or the node taken back — all in the daemon,
     // as for the REPL's door.
     let recovered = kotton_shell::recover::send(client, name, &a.card).await.map_err(|e| refused(e.to_string()))?;
+    // Said as soon as it is so, whatever the steps after it answer: the words it retired are
+    // retired from here.
+    if let Some(told) = kotton_shell::recover::words_retired(name, recovered.words_retired) {
+        kotton_shell::out::render(&[told], None);
+    }
 
     // 2. The session, by the unlock the passphrase just sealed under opens.
     match client.unlock_with_pin(name, &a.card.passphrase).await {
@@ -151,7 +172,7 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32>
     let mut unsynced = Vec::new();
     match client.sync_drives(name).await {
         Ok((job, _drives)) => match client.sync_await(name, job, 300).await {
-            Ok(outcome) => pulled += outcome.files,
+            Ok(outcome) => pulled += outcome.pulled,
             Err(e) => unsynced.push(e.to_string()),
         },
         Err(e) => unsynced.push(e.to_string()),
@@ -170,7 +191,7 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<u32>
             unsynced.join("; ")
         )));
     }
-    Ok(pulled)
+    Ok(Back { things: pulled, held_here: recovered.sealed_copy_removed })
 }
 
 #[cfg(test)]
