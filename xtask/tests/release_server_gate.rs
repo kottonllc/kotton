@@ -213,3 +213,24 @@ fn release_server_names_no_archive_unless_the_settings_differential_compared() {
     assert!(stdout.contains("release-server: the settings differential compared against systemd's parser"), "{}", said(&out));
     assert!(stderr.contains("build it: cargo xtask release-server relay (without --no-build)"), "{}", said(&out));
 }
+
+/// **`release-server` refuses a target that is not installed before it reads, compares or
+/// builds anything**, and says how to install it.
+#[test]
+#[cfg_attr(kotton_no_systemd_parser, ignore = "KOTTON_NO_SYSTEMD_PARSER is set: release-server refuses first for the parser")]
+fn release_server_looks_for_its_target_before_it_builds() {
+    if corpus::systemds_parser_for("release_server_looks_for_its_target_before_it_builds").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["release-server", "host", "--not-a-release", "--target", "no-such-linux-musl"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(stderr.contains("the Rust target no-such-linux-musl is not installed"), "{}", said(&out));
+    assert!(stderr.contains("nothing was built."), "{}", said(&out));
+    assert!(out.stdout.is_empty(), "it said something before it looked: {}", said(&out));
+}

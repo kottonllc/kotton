@@ -20,8 +20,11 @@
 #     case it is given and names each red one; a red case does not stop the others. Each
 #     shard first checks that the build wrote exactly as many case lists as the matrix has
 #     jobs, so no list goes unrun.
-#   - `suite`: the check a pull request reads. Green only when the build and every shard
-#     were; it runs after a red, so a red is never read as a skip.
+#   - `story`: one job walks the preview's story (`cargo xtask story`) on the binaries the build
+#     made, with the xtask it made: an identity, a folder kept, a host, a second device, both
+#     lost, and everything back from each set of recovery words. A red names the step.
+#   - `suite`: the check a pull request reads. Green only when the build, every shard and the
+#     story were; it runs after a red, so a red is never read as a skip.
 #
 # A pull request that changes text alone is not built or run here. Each job's first step after
 # its checkout asks `.github/text-only.sh`, read from the base commit with its list, whether
@@ -35,14 +38,16 @@
 #
 # After each merge to `main` the workflow warms the cache and does nothing more: `build` builds
 # the binaries and the suite's test binary and saves what it compiled, and splits, packs and
-# hands on nothing; every shard runs no case (those steps are guarded by the event, `push`);
-# `suite` reports under its name with a notice saying so. The suite ran on the pull request, on
-# the merged tree, before it landed; running it again on `main` would double the gate's cost
-# and show `main` red for cases already known red. So `main` shows no suite result of its own.
+# hands on nothing; every shard runs no case and the story is not walked (those steps are
+# guarded by the event, `push`); `suite` reports under its name with a notice saying so. The
+# suite ran on the pull request, on the merged tree, before it landed; running it again on
+# `main` would double the gate's cost and show `main` red for cases already known red. So
+# `main` shows no suite result of its own.
 #
 # `KOTTON_PAIR_LOCAL_ONLY=1` declares the run same-machine, as `just test` does: every inbound
-# socket binds loopback and no mDNS advertise is made. No test is skipped, retried or allowed
-# to fail here; a case marked ignored in the source stays ignored, as under `cargo test`.
+# socket binds loopback and no mDNS advertise is made. The story's programs are not given it:
+# they run as a person's do. No test is skipped, retried or allowed to fail here; a case marked
+# ignored in the source stays ignored, as under `cargo test`.
 #
 # `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name and
 # `push` to `main` alone beside it, a
@@ -170,7 +175,7 @@ jobs:
           test -x "$relay"
           tar -cf "$RUNNER_TEMP/suite.tar" \
             out/target/debug/kotton out/target/debug/kotton-mock-runner out/target/debug/kuserd \
-            out/target/debug/kquicd out/target/debug/kvaultd "$relay" \
+            out/target/debug/kquicd out/target/debug/kvaultd "$relay" out/xtask/debug/xtask \
             out/suite/suite out/suite/list.txt out/suite/shard-*.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -279,8 +284,52 @@ jobs:
           cd tests
           ../out/suite/suite --exact "${cases[@]}"
 
+  story:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The tree the binaries were built from: the host is installed by its scripts.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The base's rule, never the pull request's (`.github/text-only.sh` says what it holds).
+      - name: Does this change text alone, by the base's rule?
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          long=true
+          rule=$(mktemp)
+          if [ -n "$BASE" ] && git show "$BASE:.github/text-only.sh" > "$rule" 2>/dev/null; then
+            if bash "$rule" decide "$BASE" "$HEAD_SHA"; then long=false; fi
+          else
+            echo "not a pull request, or its base has no rule: everything runs"
+          fi
+          echo "long=$long" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.scope.outputs.long != 'false' && github.event_name != 'push' }}
+        with:
+          name: suite
+          path: ${{ runner.temp }}
+
+      # The xtask the build made, so nothing is compiled here.
+      - name: Walk the preview's story
+        if: ${{ steps.scope.outputs.long != 'false' && github.event_name != 'push' }}
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/suite.tar"
+          out/xtask/debug/xtask story --no-build
+
   suite:
-    needs: [build, shard]
+    needs: [build, shard, story]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -310,13 +359,14 @@ jobs:
           fi
           echo "long=$long" >> "$GITHUB_OUTPUT"
 
-      - name: The build and every shard are green
+      - name: The build, every shard and the story are green
         env:
           BUILD: ${{ needs.build.result }}
           SHARDS: ${{ needs.shard.result }}
+          STORY: ${{ needs.story.result }}
         run: |
-          echo "build: $BUILD, shards: $SHARDS"
-          [ "$BUILD" = success ] && [ "$SHARDS" = success ]
+          echo "build: $BUILD, shards: $SHARDS, story: $STORY"
+          [ "$BUILD" = success ] && [ "$SHARDS" = success ] && [ "$STORY" = success ]
 
       - name: Skipped by rule (text alone; lint and signoff read it)
         if: ${{ steps.scope.outputs.long == 'false' }}

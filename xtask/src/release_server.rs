@@ -107,6 +107,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kotton_wire::ipc::OperatedService;
+use kotton_wire::line::InstanceLine;
+
 use crate::release::{self, Revision};
 
 /// One server this releases.
@@ -371,6 +374,13 @@ pub fn release_server(workspace_root: &Path, args: &[String]) {
     // (`TASK-the-release-gates-parser-presence-refusals-guard-what-the-differentials-run-now-proves`).
     if let Some(why) = systemds_parser_refusal(systemds_parser::find()) {
         eprintln!("release-server: {why}\n  nothing was built.");
+        std::process::exit(1);
+    }
+
+    // Beside it, and before the differential's own builds: a build for a target whose standard
+    // library is not here fails, and the minutes before it are lost.
+    if !no_build && !crate::doctor::target_installed(&target) {
+        eprintln!("release-server: the Rust target {target} is not installed\n  install it: rustup target add {target}\n  nothing was built.");
         std::process::exit(1);
     }
 
@@ -905,7 +915,7 @@ fn lay_out(workspace_root: &Path, server: &Server, binary: &Path, revision: &str
 /// Lay the host's tree out in `root`, which exists: each of `servers` — with the binary and
 /// the notices its tree carries — by [`lay_out`] under a directory of its name, then the host's
 /// installer, `REVISION`, Kotton's own notes and `SHA256SUMS` over every file but itself.
-fn lay_out_host(workspace_root: &Path, servers: &[(Server, &Path, &str)], revision: &str, root: &Path) -> Result<(), String> {
+pub(crate) fn lay_out_host(workspace_root: &Path, servers: &[(Server, &Path, &str)], revision: &str, root: &Path) -> Result<(), String> {
     for (server, binary, notices) in servers {
         lay_out(workspace_root, server, binary, revision, notices, &root.join(server.name))?;
     }
@@ -1313,6 +1323,22 @@ fn instance_line<'a>(server: &Server, said: &'a str) -> Result<&'a str, String> 
     Ok(last)
 }
 
+/// That `line`, read by the decoder `kotton enrol` reads it by, is `server`'s and says it is
+/// reached at `given`, on the port its settings name: the relay at `http://<given>:7700`, the
+/// vault at `<given>:7710`.
+fn names_address(server: &Server, line: &str, given: &str) -> Result<(), String> {
+    let read = InstanceLine::parse(line).map_err(|e| format!("the {}'s line is not one `kotton enrol` reads, {e}: {line}", server.name))?;
+    let (kind, want) = if server.name == VAULT.name {
+        (OperatedService::Vault, format!("{given}:7710"))
+    } else {
+        (OperatedService::Relay, format!("http://{given}:7700"))
+    };
+    if read.kind != kind || read.texts() != [want.as_str()] {
+        return Err(format!("the {}'s line says it is a {} reached at {:?}, not at {want}: {line}", server.name, read.kind.word(), read.texts()));
+    }
+    Ok(())
+}
+
 /// That install.sh's `create` ran as the service's user, read from what it left before
 /// anything of this test touches it: install.sh asked `runuser -u kotton-<name> --` for
 /// it, and — with `uid`, where that user is the uid — the state directory is the uid's and
@@ -1429,12 +1455,7 @@ fn install_addressed(archive: &Path, server: &Server, root: &Path, uid: Option<u
     }
     let said = String::from_utf8_lossy(&out.stdout);
     let last = instance_line(server, &said)?;
-    let hint = last.rsplit_once('@').map(|(_, h)| h).unwrap_or("");
-    if !hint.contains(GIVEN_ADDR) {
-        return Err(format!(
-            "install.sh, given KOTTON_PUBLIC_ADDR={GIVEN_ADDR}, ended on a line that does not name it after its `@`: {last}\n{said}"
-        ));
-    }
+    names_address(server, last, GIVEN_ADDR).map_err(|e| format!("install.sh, given KOTTON_PUBLIC_ADDR={GIVEN_ADDR}: {e}\n{said}"))?;
     if server.name == RELAY.name {
         let advertise = format!("--advertise http://{GIVEN_ADDR}:");
         let asked = system.asked();
@@ -1457,7 +1478,7 @@ const VAULT_OPERATOR_KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa623
 /// The line the host's install.sh ends on, as the lines it names: one row, the relay's line and
 /// the vault's with one space between, each beginning as its server's does. Read the way
 /// `kotton enrol` reads it — split on whitespace, which no line holds.
-fn host_line(said: &str) -> Result<Vec<(Server, &str)>, String> {
+pub(crate) fn host_line(said: &str) -> Result<Vec<(Server, &str)>, String> {
     let last = said.lines().last().unwrap_or("");
     let words: Vec<&str> = last.split_whitespace().collect();
     if words.len() != SERVERS.len() || last.trim() != words.join(" ") {
@@ -1558,11 +1579,7 @@ fn install_host_into(archive: &Path, root: &Path, uid: Option<u32>, addr: Option
         holds_its_install(root, server, &system)?;
         match addr {
             None => wrote_no_address(root, server)?,
-            Some(a) => {
-                if !line.rsplit_once('@').is_some_and(|(_, hint)| hint.contains(a)) {
-                    return Err(format!("given KOTTON_PUBLIC_ADDR={a}, the host's line names the {} without it after its `@`: {line}", server.name));
-                }
-            }
+            Some(a) => names_address(server, line, a).map_err(|e| format!("the host's install.sh, given KOTTON_PUBLIC_ADDR={a}: {e}"))?,
         }
     }
     if addr.is_none() {
@@ -1780,7 +1797,7 @@ pub(crate) fn unit_values(unit: &str, key: &str) -> Vec<String> {
 /// unchanged. Given none — not root, where no other uid can be entered — `chown` and
 /// `chgrp` change nothing and `runuser` runs the command as this process, and the test
 /// that installs says so.
-struct StandInSystem {
+pub(crate) struct StandInSystem {
     dir: PathBuf,
     log: PathBuf,
 }
@@ -1826,7 +1843,7 @@ fn stood_in_owners(log: &str, users: &str, service: Option<u32>) -> [(&'static s
 }
 
 impl StandInSystem {
-    fn new(dir: &Path, uid: u32, service: Option<u32>) -> Result<Self, String> {
+    pub(crate) fn new(dir: &Path, uid: u32, service: Option<u32>) -> Result<Self, String> {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let log = dir.join("asked");
@@ -1868,7 +1885,7 @@ impl StandInSystem {
 
     /// `program` with nothing of this machine's environment but these commands and the
     /// system `PATH`.
-    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    pub(crate) fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut c = Command::new(program);
         c.env_clear()
             .env("PATH", format!("{}:{}", self.dir.display(), release::SYSTEM_PATH));
@@ -2087,7 +2104,7 @@ fn differential_command(workspace_root: &Path, source: Source, file: &str, names
 }
 
 /// A free port on loopback, TCP and UDP both.
-fn free_port() -> Result<u16, String> {
+pub(crate) fn free_port() -> Result<u16, String> {
     for _ in 0..20 {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let port = tcp.local_addr().map_err(|e| e.to_string())?.port();
@@ -2106,7 +2123,7 @@ struct Running {
 /// Set `edits` in the installed env file, as a person edits it: each `KEY=` line
 /// replaced in place. A key the file does not have is an error, so the test cannot
 /// set a variable the host's file would not carry.
-fn edit_env(path: &Path, edits: &[(&str, String)]) -> Result<(), String> {
+pub(crate) fn edit_env(path: &Path, edits: &[(&str, String)]) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = String::new();
     let mut seen = Vec::new();
@@ -2128,10 +2145,10 @@ fn edit_env(path: &Path, edits: &[(&str, String)]) -> Result<(), String> {
     std::fs::write(path, out).map_err(|e| e.to_string())
 }
 
-/// Run the installed binary under `root` with its installed env file and nothing
-/// else — `EnvironmentFile=` as the unit reads it — logging to `log`. With `uid`, it runs
+/// The installed binary under `root` with its installed env file and nothing else —
+/// `EnvironmentFile=` as the unit reads it — and its output to `log`. With `uid`, it runs
 /// through `setpriv` as that uid ([`as_uid`]), as the unit's `User=` would run it.
-fn run_installed(root: &Path, server: &Server, log: &Path, uid: Option<u32>) -> Result<Child, String> {
+pub(crate) fn installed_command(root: &Path, server: &Server, log: &Path, uid: Option<u32>) -> Result<Command, String> {
     let env_file = root.join("etc/kotton").join(server.env());
     let text = std::fs::read_to_string(&env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
     let bin = root.join("usr/local/bin").join(server.binary);
@@ -2148,9 +2165,13 @@ fn run_installed(root: &Path, server: &Server, log: &Path, uid: Option<u32>) -> 
     }
     let out = std::fs::File::create(log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    cmd.stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
+    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+    Ok(cmd)
+}
+
+/// [`installed_command`], started.
+fn run_installed(root: &Path, server: &Server, log: &Path, uid: Option<u32>) -> Result<Child, String> {
+    installed_command(root, server, log, uid)?
         .spawn()
         .map_err(|e| format!("cannot run the installed {}: {e}", server.binary))
 }
@@ -2172,7 +2193,7 @@ fn as_uid(uid: u32) -> [String; 6] {
 /// A uid for the installed binaries to run as, when this runs as root and `setpriv` is
 /// here: the first number from 64100 that no user and no group of this machine has, so
 /// nothing on it is theirs and nothing is added to its user database. `None` otherwise.
-fn service_uid() -> Option<u32> {
+pub(crate) fn service_uid() -> Option<u32> {
     let me = Command::new("id").arg("-u").output().ok()?;
     if String::from_utf8_lossy(&me.stdout).trim() != "0" {
         return None;
@@ -2191,7 +2212,7 @@ fn service_uid() -> Option<u32> {
 
 /// A directory the unit has systemd make: created, mode 0700, and — when the binary runs
 /// as a uid of its own — that uid's.
-fn service_dir(dir: &Path, uid: Option<u32>) -> Result<(), String> {
+pub(crate) fn service_dir(dir: &Path, uid: Option<u32>) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -2295,7 +2316,7 @@ fn start_relay(root: &Path, scratch: &Path, uid: Option<u32>) -> Result<Running,
 }
 
 /// `GET /health` on loopback, retried for thirty seconds while the relay comes up.
-fn health(port: u16) -> Result<String, String> {
+pub(crate) fn health(port: u16) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = String::new();
     while Instant::now() < deadline {
@@ -2430,7 +2451,7 @@ fn start_vault(root: &Path, scratch: &Path, relay_port: u16, uid: Option<u32>) -
 /// (`daemon_socket_path_in`) over the env file `run_installed` starts it with, and
 /// nothing else — `EnvironmentFile=` as the unit reads it, `PATH` aside.
 #[cfg(unix)]
-fn door(env_file: &Path) -> Result<PathBuf, String> {
+pub(crate) fn door(env_file: &Path) -> Result<PathBuf, String> {
     let text = std::fs::read_to_string(env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
     let pairs = env_pairs(&text).map_err(|e| format!("{}: {e}", env_file.display()))?;
     // The last assignment wins, as it does when `run_installed` sets them in order.
@@ -4029,6 +4050,27 @@ mod tests {
             assert!(out.status.success(), "{}", release::said(&out));
             let said = String::from_utf8_lossy(&out.stdout);
             assert_eq!(said.lines().filter(|l| l.trim() == again).count(), 1, "{how:?}: {said}");
+        }
+    }
+
+    /// **A line's address is read as `kotton enrol` reads it, and compared with the one given**:
+    /// the line an instance prints passes; one naming another address or none, the other
+    /// server's, and one holding the address as plain text are refused.
+    #[test]
+    fn a_lines_address_is_read_by_the_clients_decoder() {
+        let line = |kind, at: &str| InstanceLine::new(kind, at, [7; 32]).unwrap().to_text();
+        let relay = line(OperatedService::Relay, &format!("http://{GIVEN_ADDR}:7700"));
+        let vault = line(OperatedService::Vault, &format!("{GIVEN_ADDR}:7710"));
+        names_address(&RELAY, &relay, GIVEN_ADDR).unwrap();
+        names_address(&VAULT, &vault, GIVEN_ADDR).unwrap();
+        for (server, wrong) in [
+            (RELAY, line(OperatedService::Relay, &format!("http://{SSH_ARRIVED_AT}:7700"))),
+            (RELAY, line(OperatedService::Relay, "")),
+            (RELAY, vault.clone()),
+            (VAULT, line(OperatedService::Vault, &format!("{SSH_ARRIVED_AT}:7710"))),
+            (VAULT, format!("kotton-instance:vault:{VAULT_OPERATOR_KEY}@{GIVEN_ADDR}:7710")),
+        ] {
+            assert!(names_address(&server, &wrong, GIVEN_ADDR).is_err(), "{}: {wrong}", server.name);
         }
     }
 
