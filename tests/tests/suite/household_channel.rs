@@ -916,9 +916,11 @@ async fn a_member_leaves_by_saying_so_and_the_elector_alone_rotates() {
             .await
             .expect("grants")
     }
-    async fn holds_epoch(env: &mut TestEnv, user: &str, epoch: u64) {
+    /// Their own store holds a grant of `epoch` addressed to them, `did`: another member's can
+    /// land first.
+    async fn holds_epoch(env: &mut TestEnv, user: &str, did: &str, epoch: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !grants(env, user).await.iter().any(|g| g["epoch"].as_u64() == Some(epoch)) {
+        while !own_epochs(env, user, did).await.contains(&epoch) {
             assert!(std::time::Instant::now() < deadline, "{user} was never granted epoch {epoch}");
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
@@ -975,8 +977,8 @@ async fn a_member_leaves_by_saying_so_and_the_elector_alone_rotates() {
             .await
             .unwrap_or_else(|e| panic!("admit {member}: {e}"));
     }
-    for (env, user, _) in people.iter_mut() {
-        holds_epoch(env, user, 3).await;
+    for (env, user, did) in people.iter_mut() {
+        holds_epoch(env, user, did, 3).await;
     }
     // The leaver and the elector each open a door for the other, from the
     // roster: two contacts' and one co-member's.
@@ -1015,7 +1017,7 @@ async fn a_member_leaves_by_saying_so_and_the_elector_alone_rotates() {
     let remaining = [elector, other, admitter];
     for i in remaining {
         let (user, own) = (people[i].1, people[i].2.clone());
-        holds_epoch(&mut people[i].0, user, 4).await;
+        holds_epoch(&mut people[i].0, user, &own, 4).await;
         let epochs = own_epochs(&mut people[i].0, user, &own).await;
         let at_four = epochs.iter().filter(|e| **e == 4).count();
         assert_eq!((at_four, epochs.last()), (1, Some(&4)), "{user}: the epoch forked, or was not minted once: {epochs:?}");

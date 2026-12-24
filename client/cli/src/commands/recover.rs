@@ -28,9 +28,9 @@
 //! 3. **Make the name the identity this machine acts as.**
 //! 4. **Sync** this machine's drives, as `kotton sync` does.
 //!
-//! Two things are said as warnings beside the success: other sets of the person's words
-//! that this recovery retired, as soon as it has, and a sync that brought nothing back, with
-//! the likely reason (`kotton_shell::recover`).
+//! Three things are said beside the success: other sets of the person's words that this
+//! recovery retired and each node that did not take it, as soon as it has, and a sync that
+//! brought nothing back, with the likely reason (`kotton_shell::recover`).
 //!
 //! **A recovery that is refused writes nothing of the name here.** This command
 //! writes nothing before the daemon's answer, and everything `Recover` can fail on
@@ -140,10 +140,8 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<Back
     // as for the REPL's door.
     let recovered = kotton_shell::recover::send(client, name, &a.card).await.map_err(|e| refused(e.to_string()))?;
     // Said as soon as it is so, whatever the steps after it answer: the words it retired are
-    // retired from here.
-    if let Some(told) = kotton_shell::recover::words_retired(name, recovered.words_retired) {
-        kotton_shell::out::render(&[told], None);
-    }
+    // retired from here, and a vault that did not take it lacks it until it is reached.
+    kotton_shell::out::render(&kotton_shell::recover::beside(name, &recovered), None);
 
     // 2. The session, by the unlock the passphrase just sealed under opens.
     match client.unlock_with_pin(name, &a.card.passphrase).await {

@@ -122,6 +122,14 @@ pub fn words_retired(name: &str, retired: u32) -> Option<Out> {
     })
 }
 
+/// What a person is told beside a recovery's success: the words it retired ([`words_retired`]),
+/// and each of their nodes that did not take it, in the daemon's words.
+pub fn beside(name: &str, recovered: &kotton::Recovery) -> Vec<Out> {
+    let not_taken = (!recovered.not_taken.is_empty())
+        .then(|| Out::Note(format!("'{name}' is yours again on this device. {}", recovered.not_taken.join(" "))));
+    words_retired(name, recovered.words_retired).into_iter().chain(not_taken).collect()
+}
+
 /// What a person is told where a recovery's sync brought nothing back, with the likely reason:
 /// `held_here`, that this machine held the identity before, or that nothing had been sent to
 /// the vault.
@@ -222,6 +230,24 @@ mod tests {
             let (got, _) = asked(&answers);
             assert_eq!(got.expect_err("an answer was missing"), NotAsked::NobodyToAsk(what), "{answers:?}");
         }
+    }
+
+    /// **What did not take a recovery is said beside the success**, as the daemon said it, and
+    /// nothing is said where every node took it.
+    #[test]
+    fn a_node_that_did_not_take_a_recovery_is_said_beside_the_success() {
+        let mut recovered = kotton::Recovery {
+            did: String::new(),
+            new_key_hex: String::new(),
+            sealed_copy_removed: false,
+            words_retired: 0,
+            drive_not_recorded: None,
+            not_taken: Vec::new(),
+        };
+        assert!(beside("sam", &recovered).is_empty());
+        recovered.not_taken = vec!["The vault 'vault' did not take the recovery.".to_string()];
+        let [Out::Note(said)] = &beside("sam", &recovered)[..] else { panic!("one note") };
+        assert_eq!(said, "'sam' is yours again on this device. The vault 'vault' did not take the recovery.");
     }
 
     /// **A retired set is told and counted, and none is not.** What comes back empty says so

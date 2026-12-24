@@ -47,6 +47,10 @@ pub struct Recovery {
     /// it is recorded. Said beside the success: recovering again would rotate
     /// again.
     pub drive_not_recorded: Option<String>,
+    /// For each paired node that did not take the recovery, what the person is told of it;
+    /// empty when every one took it. Said beside the success: recovering again would rotate
+    /// again.
+    pub not_taken: Vec<String>,
 }
 
 /// The `identity` domain, bound to one user.
@@ -316,8 +320,8 @@ impl KottonClient {
             vault_line: vault_line.trim().to_string(),
         };
         match self.client.send(&request).await? {
-            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded } => {
-                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded })
+            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken } => {
+                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

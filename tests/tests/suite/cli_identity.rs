@@ -1382,6 +1382,38 @@ async fn a_joined_device_ahead_of_the_vaults_log_keeps_it_and_the_vault_catches_
     assert!(synced.status.success(), "the sync after the recovery.\n{}", said(&synced));
 }
 
+/// **A device that holds a copy, whose key log is ahead of the vault's, recovers and syncs.**
+/// Words are made on alice's own machine while the vault is told nothing. The words made before
+/// them recover there: the event the vault had not seen stands in its log under the rotation,
+/// and what she writes after reaches the vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_holds_a_copy_ahead_of_the_vaults_log_recovers_and_syncs() {
+    let (hers, vault) = alice_and_her_vault(true).await;
+    let a = hers.adds_words();
+    let runtime = hers.env.daemon.runtime();
+    kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), USER).await.unwrap();
+    drop(runtime);
+    let log = |base: &std::path::Path| kotton_identity::kel_store::load_chain(base, USER).unwrap();
+    let (held, served) = (log(&hers.env.base_dir), log(&vault.base_path));
+    assert!(held.len() > served.len() && held.starts_with(&served), "the premise: the device is ahead");
+
+    let recovered = hers.recovers_with(&a);
+    assert!(recovered.ok, "the device did not recover.\n{recovered}");
+    let stands = log(&hers.env.base_dir);
+    assert!(stands.starts_with(&held) && stands.len() == held.len() + 1, "the log it held and one rotation");
+    assert_eq!(log(&vault.base_path), stands, "the vault stands on the recovery");
+    hers.reads_her_things("ahead of the vault").await.write_file(USER, "after.txt", b"written after").await.expect("write");
+    let synced = hers.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the sync after the recovery.\n{}", said(&synced));
+    drop(hers);
+
+    let clean = Machine::clean().await;
+    let again = clean.recovers_with(&a);
+    assert!(again.ok, "the words did not recover on a clean machine.\n{again}");
+    let after = clean.reads_her_things("after the sync").await.read_file(USER, "after.txt").await;
+    assert_eq!(after.expect("read after.txt"), b"written after");
+}
+
 /// **A recovery a joined device refuses changes nothing on it.** Words that prove nothing, a
 /// line at an address nobody answers, and a vault that is off are each refused, saying nothing
 /// was changed; where nobody answers, the refusal names the host asked, by its label and

@@ -375,6 +375,8 @@ Recovered
     words_retired: u32
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drive_not_recorded: Option<String>
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    not_taken: Vec<String>
 RecoveryMaterial
     kel: Vec<crate::kel::KelEvent>
     #[serde(default, skip_serializing_if = "Option::is_none")]

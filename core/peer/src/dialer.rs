@@ -57,6 +57,19 @@ pub enum RowsSay {
     Unreadable,
 }
 
+/// The key log a dial for a person offers a door that asks: answered by the device that holds
+/// it, and read at the dial.
+pub trait KeyLogOf: Send + Sync {
+    /// `person`'s key log, oldest first; empty where the device holds none, or none that reads.
+    fn key_log_of(&self, person: &str) -> Vec<kotton_wire::kel::KelEvent>;
+}
+
+/// A dial that ended with nothing having answered as the peer: not at an address held, with no
+/// relay known to reach it through.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotReached(String);
+
 /// Open a live [`KottonPeerObjectStorage`] to a paired peer.
 ///
 /// Steps performed:
@@ -76,9 +89,10 @@ pub struct Dialer {
     proves: Proves,
     reachability: Arc<crate::Reachability>,
     events: Arc<kotton_diag::EventBus>,
-    /// The key events this dial offers a door that asks: empty unless the caller is
-    /// recovering, which is the only dial that has something to offer.
-    offered: Vec<kotton_wire::kel::KelEvent>,
+    /// Where a dial reads the key log it offers a door that asks: the log of the person the
+    /// connect names, on every dial for a person. `None`, as for an operator's dials, offers
+    /// nothing.
+    key_logs: Option<Arc<dyn KeyLogOf>>,
     /// What makes a recovery claim, for a dial whose offer is one: answered by the caller
     /// that holds the authority, which is never handed here. A door that asks is answered
     /// with one claim, inside the handshake's channel, for that one connection.
@@ -168,7 +182,7 @@ impl Dialer {
             proves,
             reachability,
             events,
-            offered: Vec::new(),
+            key_logs: None,
             claim: None,
             what_key_is: None,
         }
@@ -190,11 +204,11 @@ impl Dialer {
         self.what_key_is.is_some()
     }
 
-    /// Offer `events` — the events since the peer's tip — to a door that asks, on every
-    /// path the dial can take.
+    /// Offer a door that asks the latest events of the key log `key_logs` answers for the
+    /// person a connect names, on every path the dial can take.
     #[must_use]
-    pub fn with_offer(mut self, events: Vec<kotton_wire::kel::KelEvent>) -> Self {
-        self.offered = events;
+    pub fn offering(mut self, key_logs: Arc<dyn KeyLogOf>) -> Self {
+        self.key_logs = Some(key_logs);
         self
     }
 
@@ -203,16 +217,16 @@ impl Dialer {
     /// the handshake's channel. The authority's key stays with its holder.
     #[must_use]
     pub fn with_recovery_claim(mut self, maker: Arc<dyn MakesClaim>) -> Self {
-        self.offered = Vec::new();
         self.claim = Some(maker);
         self
     }
 
-    /// What a dial offers a door that asks, on the direct rung and on a circuit alike: the
-    /// events, or the claim.
-    fn circuit_offer(&self) -> CircuitOffer {
+    /// What a dial for `user_id` offers a door that asks, on the direct rung and on a circuit
+    /// alike: the claim, or their key log.
+    fn circuit_offer(&self, user_id: &str) -> CircuitOffer {
+        let key_logs = self.key_logs.as_ref().filter(|_| self.claim.is_none());
         CircuitOffer {
-            events: self.offered.clone(),
+            events: key_logs.map(|logs| logs.key_log_of(user_id)).unwrap_or_default(),
             claim: self.claim.clone(),
         }
     }
@@ -451,10 +465,11 @@ async fn open_channel(
     let peer_admission = presenting_on_a_relayed_dial(rt, node, user_id, &nat, &config);
 
     let direct_addr = node.addresses.first().copied();
+    let offer = rt.circuit_offer(user_id);
 
     let result = direct_dial(
         key,
-        &rt.circuit_offer(),
+        &offer,
         node.public_key,
         direct_addr,
         &config,
@@ -485,17 +500,16 @@ async fn open_channel(
             // No direct path: the relay's circuit. The relay bridges a WebSocket;
             // the handshake runs end to end inside it, to the peer's key.
             if peer_relay(node, &config).is_empty() {
-                return Err(anyhow::anyhow!(
+                return Err(anyhow::Error::new(NotReached(format!(
                     "peer '{}' was not reached at an address held ({}), and no relay is known to reach it through",
-                    node.device_did,
-                    e
-                ));
+                    node.device_did, e
+                ))));
             }
             tracing::info!(
                 peer = %node.device_did,
                 "no direct path; trying the relay's circuit",
             );
-            match relayed_dial(rt, key, node, &config, peer_admission).await {
+            match relayed_dial(rt, key, node, &offer, &config, peer_admission).await {
                 Ok(conn) => {
                     tracing::info!(
                         peer = %node.device_did,
@@ -643,11 +657,10 @@ async fn relayed_dial(
     rt: &Dialer,
     key: &ed25519_dalek::SigningKey,
     node: &PairedNode,
+    offer: &CircuitOffer,
     config: &NatConfig,
     admission: Option<kotton_net::rendezvous::AdmissionKey>,
 ) -> anyhow::Result<RelayedDial> {
-    let offer = rt.circuit_offer();
-
     // The attempt order — (handle, handle) current then previous epoch, then
     // durable at both ends while the coexistence window holds — is
     // `kotton_peer::rendezvous`'s policy, kept there so step 5 deletes it in
@@ -674,7 +687,7 @@ async fn relayed_dial(
             .with_admission(admission.clone())
             .holding(open.holding);
         match client
-            .dial(&attempt.target, key, &node.public_key, &offer)
+            .dial(&attempt.target, key, &node.public_key, offer)
             .await
         {
             Ok(conn) => return Ok(conn),
@@ -1206,7 +1219,7 @@ mod tests {
     /// path failed.
     async fn open(rt: &Dialer, node: &PairedNode) -> anyhow::Result<RelayedDial> {
         let config = NatConfig::from(&rt.reachability.nat());
-        relayed_dial(rt, &key(1), node, &config, None).await
+        relayed_dial(rt, &key(1), node, &CircuitOffer::default(), &config, None).await
     }
 
     fn asks(asked: &AtomicUsize) -> usize {

@@ -504,6 +504,18 @@ impl DeviceRuntime {
     }
 }
 
+/// The key logs under a device's base directory, as its dials for people offer them.
+pub(super) struct KeyLogs(pub(super) std::path::PathBuf);
+
+impl kotton_peer::dialer::KeyLogOf for KeyLogs {
+    fn key_log_of(&self, person: &str) -> Vec<kotton_wire::kel::KelEvent> {
+        kotton_identity::kel_store::load_chain(&self.0, person).unwrap_or_else(|e| {
+            tracing::warn!(user_id = %person, "a dial offers no key log, since it could not be read: {e:#}");
+            Vec::new()
+        })
+    }
+}
+
 /// The source of people's device keys on this device ([`kotton_peer::DeviceKeys`]): what
 /// `core/identity` reads for the person named
 /// ([`kotton_identity::provisioning::read_device_key_under`]), through custody's one read of the

@@ -69,7 +69,7 @@ pub async fn install(
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
-        Ok(Section { did, rotation, not_seen, sealed_copy_removed, words_retired }) => {
+        Ok(Section { did, rotation, sealed_copy_removed, words_retired }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
             let (user_id, vault) = wiped(fetched);
@@ -81,8 +81,8 @@ pub async fn install(
                 tracing::warn!(user_id = %user_id, "the recovery copy could not be read to hand on: {e:#}");
                 None
             });
-            let not_seen = vault.as_ref().map(|v| *v.key()).zip(not_seen);
-            Ok(Installed { user_id, did, new_key_hex, rotation, not_seen, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
+            let vault_key = vault.as_ref().map(|v| *v.key());
+            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -103,8 +103,6 @@ pub async fn install(
 struct Section {
     did: String,
     rotation: KelEvent,
-    /// The events the log the line's vault served was without, where it was the shorter.
-    not_seen: Option<Vec<KelEvent>>,
     sealed_copy_removed: bool,
     words_retired: u32,
 }
@@ -144,9 +142,9 @@ async fn section(
 
     // 1–2, read again here: the key log the device holds now, whatever the fetch read.
     let held = kel_store::load_chain(base, user_id)?;
-    // The data roots, where the copy was opened before it was written, and what the vault lacks.
+    // The data roots, where the copy was opened before it was written.
     // The copies served beside a held log wait there for the rotation.
-    let (mut opened, mut not_seen, mut served_copies) = (None, None, None);
+    let (mut opened, mut served_copies) = (None, None);
     let mut chain = match (fetched.material.take(), held.is_empty()) {
         // Beside the log held: what the words, the log and the copy served can be refused for is
         // asked before the first write, which extends the log. The copies served are kept after
@@ -170,13 +168,13 @@ async fn section(
             }
             let trial = would_recover(longer, seed32)
                 .map_err(|e| anyhow!("these words would not recover '{user_id}' ({e:#}); {}", unchanged()))?;
-            not_seen = (longer.len() > served.len()).then(|| longer[served.len()..].to_vec());
-            if let Some(events) = not_seen.as_deref().filter(|events| !one_connection_carries(events, trial)) {
+            let not_seen = &longer[served.len()..];
+            if !not_seen.is_empty() && !one_connection_carries(not_seen, trial) {
                 return Err(anyhow!(
                     "this device holds {} events of '{user_id}''s key history that the vault the line names has \
                      not seen, more than one connection carries to it, so the vault could not take this \
                      recovery; {}",
-                    events.len(),
+                    not_seen.len(),
                     unchanged()
                 ));
             }
@@ -365,7 +363,7 @@ async fn section(
         .await
         .context("reopen the user's store with its keys")?;
 
-    Ok(Section { did, rotation, not_seen, sealed_copy_removed, words_retired })
+    Ok(Section { did, rotation, sealed_copy_removed, words_retired })
 }
 
 /// Whether one connection carries `not_seen` and a recovery's rotation after them to a node, as
@@ -671,8 +669,6 @@ mod tests {
             (fetched.material, fetched.beside_a_held_log) = (Some((served.clone(), copy.clone())), true);
             let installed = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.expect(case);
             assert_eq!(load(), [&two[..], std::slice::from_ref(&installed.rotation)].concat(), "{case}");
-            let not_seen = installed.not_seen.as_ref().map(|(at, events)| (*at, &events[..]));
-            assert_eq!(not_seen, (served.len() < two.len()).then_some((key(9), &two[one.len()..])), "{case}");
             assert!(read_recovery_bundle(base, "alice", &seed).unwrap().is_some(), "{case}: no copy opens after");
         }
     }
@@ -763,10 +759,12 @@ mod tests {
             let installed = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await;
             if carried {
                 let installed = installed.unwrap_or_else(|e| panic!("{case}: {e:#}"));
-                let (_, not_seen) = installed.not_seen.as_ref().expect(case);
-                let offered: Vec<_> = not_seen.iter().chain([&installed.rotation]).map(|e| serde_json::to_vec(e).unwrap()).collect();
-                let AskReply::Events(taken) = AskReply::latest_of(&offered) else { panic!("{case}: no events") };
-                assert_eq!((not_seen.len(), taken.len()), (unseen, unseen + 1), "{case}: what is offered is cut");
+                // What a dial offers is the latest of the log kept: every event the vault lacks.
+                let log = kel_store::load_chain(base, "alice").unwrap();
+                assert_eq!(log, [&held[..], &[installed.rotation]].concat(), "{case}");
+                let log: Vec<_> = log.iter().map(|e| serde_json::to_vec(e).unwrap()).collect();
+                let AskReply::Events(taken) = AskReply::latest_of(&log) else { panic!("{case}: no events") };
+                assert!(taken.ends_with(&log[served.len()..]) && taken.len() > unseen, "{case}: what is offered is cut");
                 continue;
             }
             let said = format!("{:#}", installed.err().expect(case));

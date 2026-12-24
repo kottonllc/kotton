@@ -329,9 +329,10 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         match client.unlock_with_pin(&username, &card.passphrase).await {
             Ok(kotton::PinUnlock::Unlocked) => {}
             _ => {
-                let told = crate::recover::words_retired(&username, recovered.words_retired)
-                    .map(|out| format!("\n{}", crate::out::render_shape(&out)))
-                    .unwrap_or_default();
+                let told: String = crate::recover::beside(&username, &recovered)
+                    .iter()
+                    .map(|out| format!("\n{}", crate::out::render_shape(out)))
+                    .collect();
                 return Ok(CommandOutput::error(
                     1,
                     format!(
@@ -343,7 +344,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         }
         recovered
     };
-    let told = crate::recover::words_retired(&username, recovered.words_retired);
+    let told = crate::recover::beside(&username, &recovered);
     let mut said = vec![
         Out::Confirm { action: "recovered onto this device".to_string(), subject: username },
         Out::Record(vec![
