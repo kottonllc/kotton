@@ -1623,8 +1623,10 @@ impl DeviceDaemon {
         }
 
         // ── Spawn kuid compositor sidecar ───────────────────────────────────────────
-        // Spawn kuid when the operator has enabled it and the platform can show a
-        // window. Off by default: no build here carries `kuid`, so a daemon that
+        // Spawn kuid when `display-server.enabled` is recorded on and the platform
+        // can show a window. With nothing recorded it is off, here and at an app
+        // install or launch (`ensure_kuid_running`), both by the one reading in
+        // `display_server_enabled`: no build here carries `kuid`, so a daemon that
         // looked for one unasked would find nothing to start.
         //
         // Two conditions, and there used to be three. The third was *at least
@@ -1780,15 +1782,15 @@ impl DeviceDaemon {
                         .await;
                         return Ok(HandlerOutput::Single(resp));
                     }
-                    // Ensure kuid is running before any app install or launch.
-                    // kuid is normally started at daemon boot when apps are already
-                    // registered, but sideloads that happen after the daemon starts
-                    // would otherwise never trigger kuid supervision.
+                    // With the display server switched on, kuid is running before any
+                    // app install or launch, also when the switch was recorded after
+                    // the daemon booted. Switched off, this starts nothing.
                     if matches!(
                         request,
                         UserRequest::AppInstall { .. } | UserRequest::AppLaunch { .. }
                     ) {
                         ensure_kuid_running(
+                            ctx.device_db.as_ref(),
                             &sidecar_states,
                             &surface_proxy_for_kuid,
                             &quitting_for_kuid,
@@ -3773,10 +3775,13 @@ async fn supervise_khttpd(
 
 // -- kuid supervision ---------------------------------------------------------
 
-/// Start kuid supervision if it is not already running.
+/// Start kuid supervision if the display server is switched on and it is not
+/// already running.
 ///
-/// Called on `AppInstall` and `AppLaunch` so an app sideloaded after the daemon
-/// booted still gets a display server. Safe to call repeatedly — the guard on
+/// Called on `AppInstall` and `AppLaunch`, so a display server switched on after
+/// the daemon booted is there for the next app. The switch is
+/// [`display_server_enabled`], the reading the boot path takes: with nothing
+/// recorded, an install or a launch starts none. Safe to call repeatedly — the guard on
 /// `sidecar_states` prevents duplicate supervisor tasks.
 ///
 /// This used to mint a bootstrap token against `users.any()` and return early
@@ -3784,10 +3789,14 @@ async fn supervise_khttpd(
 /// "has anybody logged in?". kuid is authorised by the descriptor it is handed
 /// now, so there is nothing to mint and nobody to mint it for.
 async fn ensure_kuid_running(
+    device_db: &SqlitePool,
     sidecar_states: &Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: &Arc<SurfaceProxy>,
     quitting: &tokio::sync::watch::Receiver<bool>,
 ) {
+    if !display_server_enabled(device_db).await {
+        return;
+    }
     if sidecar_states
         .read()
         .unwrap()
@@ -3805,8 +3814,8 @@ async fn ensure_kuid_running(
     ));
 }
 
-/// Unlike `kquicd`/`khttpd`, `kuid` is spawned whenever there are any
-/// registered apps — display is always needed.  Exponential backoff
+/// `kuid` is spawned when `display-server.enabled` is on, at boot or at the next
+/// app install or launch, and never because an app is registered. Exponential backoff
 /// (1 s → 2 s → … → 60 s) on crash; clean exit (status 0) stops supervision.
 ///
 /// Not `#[cfg]`-split. The channel underneath it is a pair of pipes, and pipes

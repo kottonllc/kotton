@@ -2,7 +2,7 @@ set windows-shell := ["powershell", "-NoLogo", "-Command"]
 set working-directory := ".."
 
 # Headless profile — the daemons and the CLI.
-# Invoked as `just headless::build`, `just headless::run <user>`.
+# Invoked as `just headless::build`, `just headless::run`.
 
 # Build the headless binaries: the CLI and the four daemons.
 #

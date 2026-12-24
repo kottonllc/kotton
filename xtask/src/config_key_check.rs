@@ -102,8 +102,8 @@ struct NoWriterYet {
 const NO_WRITER_YET: &[NoWriterYet] = &[
     NoWriterYet {
         key: "display-server.enabled",
-        why: "read at boot by `kuserd` to decide whether to spawn `kuid`; defaults off, so \
-              the unsettable direction is *on*, and nothing here builds the window it starts",
+        why: "read by `kuserd` at boot and at an app install or launch to decide whether to \
+              start `kuid`; off with nothing recorded, so the unsettable direction is *on*, and nothing here builds the window it starts",
     },
     NoWriterYet {
         key: "peer-listen-port",

@@ -3522,25 +3522,29 @@ async fn prepare_launch(
 ///
 /// Not `apps/<id>/`. That tree is the user's own app collection, indexed by a
 /// per-user registry, and before an identity exists there is no user for it to
-/// belong to. This is the other kind of thing — code that shipped with the
-/// system, readable before anyone has logged in, and never listed as one of a
-/// user's apps.
+/// belong to. This is the other kind of thing — a system body, readable before
+/// anyone has logged in, and never listed as one of a user's apps.
+///
+/// This tree ships and stages no system shell, so nothing is there:
+/// [`app_launch_system_shell`] finds none and fails saying so, and
+/// `designated_shell_body` answers `None`.
 pub fn system_shell_dir(base: &Path) -> PathBuf {
     base.join("system").join("shell")
 }
 
-/// The body the **designated shell** runs from: the staged system copy, when the
-/// app the person designated is the one the system staged there.
+/// The body the **designated shell** runs from: the system copy, when there is one
+/// and it is the app the person designated. This tree ships and stages none, so here
+/// the answer is `None` and the registry's copy runs.
 ///
 /// Returns `(wasm path, manifest path)` inside [`system_shell_dir`], or `None` to
 /// leave the caller with whatever the user's app registry says.
 ///
 /// # One artifact, and why this is not a refresh step
 ///
-/// There can be two bodies of one program. `system/shell/` is what the system stages
-/// and what [`app_launch_system_shell`] runs for the welcome and the lock screen;
-/// `apps/sh.kotton.shell/app.wasm` is what [`app_install`] wrote into the user's
-/// collection, and nothing rewrites it when the staged copy changes. Run from the
+/// There can be two bodies of one program. `system/shell/` holds the system copy, where
+/// there is one, and [`app_launch_system_shell`] runs it for the welcome and the lock
+/// screen; `apps/sh.kotton.shell/app.wasm` is what [`app_install`] wrote into the user's
+/// collection, and nothing rewrites it when the system copy changes. Run from the
 /// second, the desk would keep the body from the day it was installed while the welcome
 /// and the lock screen moved on.
 ///
@@ -3551,22 +3555,21 @@ pub fn system_shell_dir(base: &Path) -> PathBuf {
 ///
 /// # The designation stays the person's
 ///
-/// `sh.kotton.shell` is the staged shell because it ships as the default, not because
-/// we wrote it — "point it at something else and that becomes the desktop"
-/// (`RFC-0087`). So this matches the staged manifest's own `app.id` against the app
-/// being launched and answers `None` when they differ: a person who designates their
-/// own shell runs *their* body, out of *their* registry, and the system's copy is not
-/// substituted for it. `designated` is the caller's single reading of `app_roles` —
+/// No app id is the shell by name — "point it at something else and that becomes the
+/// desktop" (`RFC-0087`). So this matches the `app.id` in the system copy's own manifest
+/// against the app being launched and answers `None` when they differ: a person who
+/// designates their own shell runs *their* body, out of *their* registry, and the
+/// system's copy is not substituted for it. `designated` is the caller's single reading of `app_roles` —
 /// the same one that sets [`RunnerInput::occupant`], so the two cannot disagree about
 /// who the shell is.
 ///
-/// # When it answers `None` for the shipped shell
+/// # When it answers `None` for the designated shell
 ///
-/// Only when the system staged nothing: no manifest at that path, or no `app.wasm`
-/// beside it. That is a machine that cannot draw a welcome screen either
-/// ([`app_launch_system_shell`] refuses on the same two conditions), and the registry
-/// copy is then the only body there is. It is not a fallback the stale case can reach —
-/// the stale case is a staged copy that is *present and newer*.
+/// When there is no system copy, which is what this tree leaves: no manifest at that
+/// path, or no `app.wasm` beside it. That is a machine that cannot draw a welcome
+/// screen either ([`app_launch_system_shell`] refuses on the same two conditions), and
+/// the registry copy is then the only body there is. It is not a fallback the stale case
+/// can reach — the stale case is a system copy that is *present and newer*.
 async fn designated_shell_body(
     base: &Path,
     app_id: &str,
@@ -3624,11 +3627,11 @@ async fn designated_shell_body(
 ///
 /// This grants `world occupant` — the `auth` interface, `create-identity` and
 /// `unlock` — with no designation behind it, because there is nobody *loaded*
-/// whose designation could be consulted. That is only defensible for code the
-/// system itself shipped, at a path a user's app can never be installed to, and
-/// for exactly one app. All three hold here: the directory is fixed, nothing
-/// writes it at runtime, and there is no `app_id` parameter to point somewhere
-/// else.
+/// whose designation could be consulted. That is only defensible for the system's
+/// own body, at a path a user's app can never be installed to, and for exactly one
+/// app. The directory is fixed, nothing in this tree writes it, and there is no
+/// `app_id` parameter to point somewhere else. This tree ships and stages no system
+/// shell, so the launch finds none and fails before anything is granted.
 ///
 /// **The seam, and where it is enforced.** The moment a user is loaded, their
 /// `app_roles` designation is authoritative and this path must never be taken
@@ -3677,7 +3680,7 @@ pub async fn app_launch_system_shell(
         .map_err(|e| {
             io::Error::other(format!(
                 "no system shell at {}: {e} — a fresh machine has nothing to draw. \
-                 This system builds no shell and ships none; one is staged there by hand.",
+                 This tree ships and stages no system shell.",
                 dir.display()
             ))
         })?;
@@ -3695,16 +3698,17 @@ pub async fn app_launch_system_shell(
 
     // The pre-auth system shell is launched from a directory on disk, before any
     // user exists to have approved anything — there is no registry row to read.
-    // Its capabilities are the ones the system shipped it with, which is exactly
-    // what `ConsentSource::SystemBundled` names: nobody was at the keyboard, and
-    // the review happened when this shell was compiled in. Written out here
-    // rather than falling back to the manifest silently, so that the one place
-    // the declaration *is* the grant says so out loud.
+    // Its capabilities are the ones its own manifest declares, which is what
+    // `ConsentSource::SystemBundled` names: nobody was at the keyboard. This tree
+    // ships and stages no system shell, and with none there the read above fails
+    // and this is not reached. Written out here rather than falling back to the
+    // manifest silently, so that the one place the declaration *is* the grant
+    // says so out loud.
     let approved: Vec<CapabilityGrant> = manifest.capabilities.iter().cloned().collect();
 
     // **Which screen this opens on is the registry's answer, not a constant.**
     //
-    // *What to run* is fixed here — a directory the system shipped — and that is
+    // *What to run* is fixed here — one directory, `system/shell/` — and that is
     // the whole of what this path decides for itself. *Which screen it opens on*
     // is a different question with a different reader, and until 2026-09-21 this
     // function answered it with the literal `welcome`, twice, once in the frame
