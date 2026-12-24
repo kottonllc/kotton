@@ -604,7 +604,7 @@ pub(crate) async fn login_with_recovery_key(
 ///
 /// Under the person's lock from the local section to the device's record of the
 /// person, and dialling no node under it: the fetch, which dials for the key log
-/// where the device holds none and writes nothing the lock orders, runs before
+/// and the recovery copy where the device holds no such log or copy and writes nothing the lock orders, runs before
 /// the lock is taken; the local section, which rotates, seals the roots, adopts
 /// them, installs the store it reloads with them and records the drive, the arm,
 /// the stand and the record of the person run under it, so no close or unlock of
@@ -628,7 +628,7 @@ pub(crate) async fn recover(
 ) -> io::Result<UserResponse> {
     use kotton_device::users::recover;
     // The fetch: what was asked read, the line's vault pointed at, and the key log
-    // fetched where the device holds none. Nothing the person's lock orders is
+    // and copy fetched where the device holds no such log or copy. Nothing the person's lock orders is
     // written, so no lock is held while it dials.
     let fetched = recover::fetch(runtime, db, &user_id, &recovery_key, &passphrase, &vault_line).await;
     let fetched = match fetched {

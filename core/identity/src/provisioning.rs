@@ -373,7 +373,9 @@ pub fn write_recovery_bundle_raw(
 
 /// Keep the recovery copies a person's device delivers, by this node's own log: what the node
 /// holds after is every copy it had and every copy delivered, less each one filed under words
-/// its log answers no claim by. `in_force` is `kel_verify::claimable_authorities` of that log.
+/// its log answers no claim by (`kel_verify::claimable_authorities`). The log is read here, under
+/// the lock the write holds, so of two deliveries at once the second keeps by a log no older than
+/// the first's, and what the first kept for words just added is not dropped by the second.
 /// So no delivery drops a copy the log answers for, whatever the device that sent it holds,
 /// and none brings back one the log does not. The un-keyed copy names no words and is kept.
 ///
@@ -382,21 +384,23 @@ pub fn write_recovery_bundle_raw(
 /// the two copies differ in nothing a person gets back. A change of those roots would have to
 /// change this.
 ///
-/// A log that answers nobody says nothing about which copies to keep, so with an `in_force`
-/// that is empty the delivery is refused and the file is as it was.
+/// A log that answers nobody says nothing about which copies to keep, so with one, or with
+/// none, the delivery is refused and the file is as it was.
 pub fn keep_delivered_recovery_copies(
     base_dir: &std::path::Path,
     user_id: &str,
     json: &str,
-    in_force: &std::collections::BTreeSet<[u8; 32]>,
 ) -> Result<()> {
-    anyhow::ensure!(!in_force.is_empty(), "the key log held here answers no recovery words; the copies kept are as they were");
     let mut set = RecoveryBundleSet::parse(json)?;
     let _writing = one_write_at_a_time();
+    let log = crate::kel_store::load_chain(base_dir, user_id)
+        .context("the key log held here does not read; the copies kept are as they were")?;
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
+    anyhow::ensure!(!in_force.is_empty(), "the key log held here answers no recovery words; the copies kept are as they were");
     let kept = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
     set.copies.extend(kept.copies);
     set.legacy = kept.legacy.or(set.legacy);
-    set.keep_only(in_force);
+    set.keep_only(&in_force);
     write_recovery_set(base_dir, user_id, &set)
 }
 
@@ -417,8 +421,14 @@ pub fn read_recovery_bundle(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("read {path:?}"))),
     };
+    open_recovery_bundle(&json, seed32)
+}
+
+/// [`read_recovery_bundle`], over the text of a recovery file in hand: what a node served,
+/// before it is written here.
+pub fn open_recovery_bundle(json: &str, seed32: &[u8; 32]) -> Result<Option<DataRoots>> {
     // The keyed set first: find the copy filed under this phrase's reserve pubkey.
-    if let Ok(set) = serde_json::from_str::<RecoveryBundleSet>(&json) {
+    if let Ok(set) = serde_json::from_str::<RecoveryBundleSet>(json) {
         let key = authority_key_hex(seed32);
         if let Some(bundle) = set.copies.get(&key) {
             return Ok(Some(open_bundle(bundle, seed32)?));
@@ -437,7 +447,7 @@ pub fn read_recovery_bundle(
         return Ok(None);
     }
     // A fully legacy file: a single bundle, no envelope.
-    let bundle: RecoveryBundle = serde_json::from_str(&json).context("parse recovery bundle")?;
+    let bundle: RecoveryBundle = serde_json::from_str(json).context("parse recovery bundle")?;
     Ok(Some(open_bundle(&bundle, seed32)?))
 }
 
@@ -3154,7 +3164,13 @@ mod recovery_set_tests {
         let bare = |n: u8| serde_json::to_string(&sealed_copy_under(&seed(n), &ms, &cek).unwrap()).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
-        let deliver = |json: &str, of: &[u8]| keep_delivered_recovery_copies(base, "u", json, &answers(of));
+        // Delivered to a node whose log answers the phrases in `of`.
+        let deliver = |json: &str, of: &[u8]| {
+            let set: Vec<_> = answers(of).into_iter().collect();
+            let log = kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]), &set);
+            crate::kel_store::save_chain(base, "u", &[log]).unwrap();
+            keep_delivered_recovery_copies(base, "u", json)
+        };
 
         deliver(&bare(0xA0), &[0xA0]).unwrap();
         assert_eq!(opens(base), [true, false, false, false], "an un-keyed copy, the first delivered");
@@ -3170,6 +3186,86 @@ mod recovery_set_tests {
         assert_eq!(read_recovery_bundle_raw(base, "u").unwrap(), before, "a refusal changed the file");
         deliver(r#"{"copies":{}}"#, &[0xA0, 0xC0]).unwrap();
         assert_eq!(opens(base), [true, false, true, false], "a copy under words the log answers no longer is kept");
+    }
+
+    /// **Deliveries at once, while words are added, drop no copy the log answers.** One device
+    /// adds a set of words at a time: the node's log is extended by the event that commits them,
+    /// and their copy, alone, is delivered. Two threads meanwhile deliver a file from before any
+    /// of them, again and again. When all are done a copy opens under every set the log answers.
+    #[test]
+    fn deliveries_at_once_while_words_are_added_drop_no_copy_the_log_answers() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_inception, kel_recovery_pubkey};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ADDED: u8 = 40;
+        let (ms, cek) = ([1u8; 32], [2u8; 32]);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let rung = |n: u8| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed(n), 0));
+        // The copy under each phrase, alone in a file, as a device sends it.
+        let copies: Vec<String> = (0..=ADDED)
+            .map(|n| {
+                let copy = std::collections::BTreeMap::from([(hex::encode(rung(n)), sealed_copy_under(&seed(n), &ms, &cek).unwrap())]);
+                serde_json::json!({ "copies": copy }).to_string()
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let mut set = vec![rung(0)];
+        let mut tip = build_inception(&sk, &set);
+        crate::kel_store::extend(base, "u", std::slice::from_ref(&tip)).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        keep_delivered_recovery_copies(base, "u", &copies[0]).unwrap();
+                    }
+                });
+            }
+            for n in 1..=ADDED {
+                set.push(rung(n));
+                tip = build_add_recovery(&tip, &set, &sk);
+                crate::kel_store::extend(base, "u", std::slice::from_ref(&tip)).unwrap();
+                keep_delivered_recovery_copies(base, "u", &copies[usize::from(n)]).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+
+        let lost: Vec<u8> = (0..=ADDED).filter(|n| read_recovery_bundle(base, "u", &seed(*n)).unwrap().is_none()).collect();
+        assert!(lost.is_empty(), "the log answers {} sets and no copy is kept under {lost:?}", set.len());
+    }
+
+    /// **A delivery that waited for a write keeps by the log as it stands after it.** A delivery
+    /// of an older file waits while another write holds the file. Before that write is done, the
+    /// log is extended by the event that commits a second set of words and their copy is
+    /// written. The delivery then finishes, and both copies open. The wait before the log is
+    /// extended is for a delivery that would read it early; one that is slow to start passes.
+    #[test]
+    fn a_delivery_that_waited_keeps_by_the_log_as_it_stands_after() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_inception, kel_recovery_pubkey};
+        let (ms, cek) = ([1u8; 32], [2u8; 32]);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let rung = |n: u8| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed(n), 0));
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let first = build_inception(&sk, &[rung(0xA0)]);
+        crate::kel_store::extend(base, "u", std::slice::from_ref(&first)).unwrap();
+        write_recovery_bundle(base, "u", &seed(0xA0), &ms, &cek).unwrap();
+        let older = read_recovery_bundle_raw(base, "u").unwrap().unwrap();
+
+        let writing = one_write_at_a_time();
+        std::thread::scope(|threads| {
+            let delivery = threads.spawn(|| keep_delivered_recovery_copies(base, "u", &older));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let second = build_add_recovery(&first, &[rung(0xA0), rung(0xB0)], &sk);
+            crate::kel_store::extend(base, "u", std::slice::from_ref(&second)).unwrap();
+            let mut set = load_recovery_set(base, "u").unwrap().unwrap();
+            set.copies.insert(authority_key_hex(&seed(0xB0)), sealed_copy_under(&seed(0xB0), &ms, &cek).unwrap());
+            write_recovery_set(base, "u", &set).unwrap();
+            drop(writing);
+            delivery.join().unwrap().unwrap();
+        });
+        assert_eq!(opens(base), [true, true, false, false]);
     }
 
     /// `recovery_authority_count` reads what `write_recovery_bundle` wrote, with
