@@ -8,8 +8,7 @@
 //! as a third uid that can write the directory and is not its owner.
 //!
 //! They need root to own a directory as another uid. Run as anyone else they say
-//! so on stderr and prove nothing; the relay's `bind-check` line runs them as root
-//! in the build container.
+//! so on stderr and prove nothing.
 //!
 //! Unix-only whole: uids, `chown` and mode bits have no Windows meaning. The guard
 //! is this file's own, where `cargo xtask windows-check` reads it.

@@ -1,5 +1,5 @@
 /.env
-# Every build output: the workspace target, xtask's, each guest app's, the relay's and the
+# Every build output: the workspace target, xtask's, the relay's and the
 # release archives, one directory to delete and one to `du` (`.cargo/config.toml`,
 # `xtask/src/out.rs`, `just clean`).
 /out/
@@ -46,8 +46,6 @@ target/
 
 # Local dev data (created by `just daemon` / KOTTON_BASE_DIR=.kotton.dev)
 /.kotton.dev/
-# Wiped and recreated by `just desktop::first-run` on every invocation.
-/.kotton.firstrun/
 # Same, created by test runs anywhere in the tree (e.g. tests/.kotton.dev/)
 **/.kotton.dev/
 # Any local KOTTON_BASE_DIR data dir (nodes harness .kotton.node-a/-b, ad-hoc
@@ -56,8 +54,6 @@ target/
 
 # VHS installer archives (download to /tmp, install to ~/.local/bin instead)
 vhs_*
-# Demo runtime data (created by `just demo::sync`)
-/.kotton.demo/
 
 # Environment files (contain secrets)
 .env
@@ -125,7 +121,7 @@ kerr.txt
 # under review on every commit that moves a pixel.
 /gallery/
 
-# Binaries handed to `infra/Dockerfile` (ARTIFACTS=prebuilt) by `just stack::prebuilt`
+# A relay binary handed to `infra/relay/Dockerfile` (ARTIFACTS=prebuilt)
 infra/prebuilt/*
 !infra/prebuilt/.gitkeep
 

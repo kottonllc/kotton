@@ -115,9 +115,7 @@ EXAMPLES:
 ///
 /// An app is the component and its manifest, and nothing else: the host renders what the
 /// component commits to its surface, and nothing in it loads a web page for an app, so
-/// the scaffold writes none. `guest/examples/hello` is this scaffold's output for the name
-/// `hello`, byte for byte but the SDK's dependency line, and `cargo xtask build-apps`
-/// builds it, so what this writes is held compiling by the tree's own gate.
+/// the scaffold writes none. This tree holds no SDK, so nothing here compiles what this writes.
 ///
 /// Writes files and nothing else; it asks the daemon nothing, so it is the command's
 /// `execute_without_session`, and the `kotton` door runs it without connecting.
@@ -235,9 +233,7 @@ kotton_app::app!(App);
 
 /// Every file `app new` writes for an app called `name`, as (path under the app's
 /// directory, contents), with `sdk` as the SDK's dependency entry. The command passes
-/// [`SDK_FROM_REPOSITORY`]; the test that holds `guest/examples/hello` to it, which is
-/// xtask's because the fixture is the tree's and not this crate's, passes the fixture's path
-/// entry, and the two outputs differ in that entry and nowhere else.
+/// [`SDK_FROM_REPOSITORY`].
 pub fn scaffold_files(name: &str, sdk: &str) -> Vec<(&'static str, String)> {
     let fill = |template: &str| {
         template
@@ -938,7 +934,7 @@ fn already_given(answer: &str, others: usize) -> String {
 
 /// Locate the compiled WASM file inside an app directory.
 /// Search order:
-///   1. `<app_dir>/app.wasm`             — pre-built artefact (e.g. from `cargo xtask build-apps`)
+///   1. `<app_dir>/app.wasm`             — pre-built artefact
 ///   2. `<app_dir>/logic/target/wasm32-wasip2/{release,debug}/*.wasm`
 ///   3. `<app_dir>/target/wasm32-wasip2/{release,debug}/*.wasm`
 fn find_wasm(app_dir: &std::path::Path) -> std::io::Result<PathBuf> {
@@ -1425,7 +1421,7 @@ mod scaffold_tests {
     use std::path::Path;
 
     /// The files under `dir`, as paths relative to it, but what a build leaves: the
-    /// lockfile it writes, `target/`, and the `app.wasm` `build-apps` copies out.
+    /// lockfile it writes, `target/`, and an `app.wasm` placed at the root.
     fn files_under(dir: &Path) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).expect("readable directory") {
@@ -1448,9 +1444,7 @@ mod scaffold_tests {
     }
 
     /// The command writes the scaffold's files, with the repository in the SDK's place, and
-    /// nothing else: no `ui/`, no web package. That the scaffold is a crate the tree compiles
-    /// is held by xtask (`the_scaffold_is_the_fixture_build_apps_compiles`): the fixture,
-    /// `guest/examples/hello`, is the tree's, and `cargo xtask build-apps` builds it.
+    /// nothing else: no `ui/`, no web package. Nothing in this tree compiles the scaffold.
     #[test]
     fn app_new_writes_the_scaffold_and_reaches_the_sdk_by_its_repository() {
         let tmp = tempfile::tempdir().unwrap();

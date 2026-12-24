@@ -25,7 +25,7 @@ hex = "0.4"
 # of numbers; base64 keeps it ~1.33x. Encoding only (see src/base64_bytes.rs).
 base64 = "0.22"
 
-# TypeScript codegen (opt-in, used by cargo xtask gen-types)
+# TypeScript codegen (opt-in; the command is beside `ts_export` in src/peer.rs)
 ts-rs = { version = "10", features = ["serde-compat"], optional = true }
 
 # Time for timestamps

@@ -15,8 +15,6 @@ use std::sync::Arc;
 /// `capabilities` should be a JSON-encoded `Vec<String>` like
 /// `["schema.read:<publisher>/<name>", "schema.write:<publisher>/<name>"]`.
 /// `wasm_hash` is a BLAKE3 hex digest of the WASM bytes, used by
-/// `auto_install_bundled_apps` to detect when a bundled app has changed
-/// and needs reinstalling without a manual data-directory wipe, and by
 /// `app verify` to confirm the on-disk binary matches the stored hash.
 // Allowed: one argument per `app_registry` column it writes, as `insert_paired_node` does for its table.
 #[allow(clippy::too_many_arguments)]
@@ -200,8 +198,7 @@ pub async fn get_bundle_path(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<O
 /// existed, or one whose approval was not recorded. That is deliberately not the
 /// same as `Ok(Some(empty))`, which means the user was asked and said no to
 /// everything. The sandbox treats both as "grants nothing", but only the first
-/// is a reason to re-run the ceremony, and a bundled app in that state is
-/// reinstalled at boot rather than left inert.
+/// is a reason to re-run the ceremony.
 ///
 /// The manifest is **not** consulted here, and that is the entire point of this
 /// function: `manifest.capabilities` is what the app asked for, and reading it

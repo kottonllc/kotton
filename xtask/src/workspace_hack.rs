@@ -19,7 +19,7 @@
 //! features the whole workspace turns on. Every workspace member **dev**-depends on it. Any
 //! test build selects at least one member, that member's dev-dependencies are active, and so
 //! every test build — any `-p`, `clippy --all-targets`, the integration suite — resolves each
-//! shared package to one feature set. That is `cargo hakari`'s shape with three differences,
+//! shared package to one feature set. That is `cargo hakari`'s shape with two differences,
 //! each a property this repository holds that hakari's model would break:
 //!
 //! 1. **A dev-dependency, not a dependency.** hakari's hack is a normal dependency, so a test
@@ -32,11 +32,6 @@
 //!    the variation that cost most was a member's: `kotton-store/test-support` on in some
 //!    selections and off in others, which re-hashes everything above the store. A
 //!    dev-dependency may form a cycle, so the hack can name members; a normal one could not.
-//! 3. **The renderer stack is not in it.** `kuid-desktop` and `kuid-gpu` pull wgpu, vello and
-//!    blitz; forcing those on every member would make `cargo test -p kotton-store` compile a
-//!    GPU stack. A package only [`LEAVES`] reach is left to their own feature sets, and the
-//!    generator prints the list. This tree holds no renderer, so no member is a leaf today and
-//!    every member is unified; the rule stays named for the day one is.
 //!
 //! One more thing hakari does that is needed here too: cargo builds a host dependency with
 //! the target profile's debuginfo when the same package is also a target dependency, so a
@@ -68,11 +63,6 @@ const PLATFORMS: &[&str] = &[
     "x86_64-pc-windows-msvc",
     "aarch64-apple-darwin",
 ];
-
-/// Members whose own closure is the renderer stack. A package only these reach is not
-/// unified, so the GPU and layout crates are never forced on a member that does not draw.
-/// Neither is in this tree, so nothing is a leaf here.
-pub const LEAVES: &[&str] = &["kuid", "kotton-css-support"];
 
 /// A package on one side of the build. `host` is a build script's or proc-macro's world.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -335,21 +325,6 @@ fn resolve_all(
     Ok((reference, per))
 }
 
-/// Package-sides only [`LEAVES`] reach: the renderer stack, left to its own feature sets.
-fn leaf_only(per: &[(String, Resolution)]) -> BTreeSet<Key> {
-    let mut owners: BTreeMap<&Key, BTreeSet<&str>> = BTreeMap::new();
-    for (m, r) in per {
-        for k in r.keys() {
-            owners.entry(k).or_default().insert(m.as_str());
-        }
-    }
-    owners
-        .into_iter()
-        .filter(|(_, o)| o.iter().all(|m| LEAVES.contains(m)))
-        .map(|(k, _)| k.clone())
-        .collect()
-}
-
 /// One way a member's own resolution differs from the workspace's.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Divergence {
@@ -364,10 +339,8 @@ pub struct Divergence {
 pub fn divergences(
     reference: &Resolution,
     per: &[(String, Resolution)],
-    leaf_only: &BTreeSet<Key>,
 ) -> Vec<Divergence> {
-    let skip =
-        |k: &Key| k.name == HACK || LEAVES.contains(&k.name.as_str()) || leaf_only.contains(k);
+    let skip = |k: &Key| k.name == HACK;
     let mut out = Vec::new();
     for (m, r) in per {
         for (k, fs) in r {
@@ -567,13 +540,11 @@ fn generate_inner(root: &Path) -> Result<(), String> {
     }
 
     let mut entries: BTreeMap<Key, BTreeMap<&'static str, String>> = BTreeMap::new();
-    let mut leaves: BTreeMap<&'static str, BTreeSet<Key>> = BTreeMap::new();
     for round in 1..=8 {
         let mut new = 0;
         for t in PLATFORMS {
             let (reference, per) = resolve_all(&members, Some(t))?;
-            let leaf = leaves.entry(t).or_insert_with(|| leaf_only(&per));
-            for d in divergences(&reference, &per, leaf) {
+            for d in divergences(&reference, &per) {
                 let feats = reference
                     .get(&d.key)
                     .ok_or("divergent key not in the workspace")?;
@@ -594,18 +565,7 @@ fn generate_inner(root: &Path) -> Result<(), String> {
         write(&dir.join("Cargo.toml"), &render(&entries, &members))?;
         println!("workspace-hack: round {round}, {new} new package-platform entries");
         if new == 0 {
-            let leaf: BTreeSet<String> = leaves
-                .values()
-                .flatten()
-                .map(|k| format!("{} {}", k.name, k.version))
-                .collect();
-            println!(
-                "workspace-hack: {} package-sides named; {} renderer-only packages left to {} \
-                 (see LEAVES).",
-                entries.len(),
-                leaf.len(),
-                LEAVES.join(" and ")
-            );
+            println!("workspace-hack: {} package-sides named.", entries.len());
             return Ok(());
         }
     }
@@ -743,12 +703,11 @@ pub fn check(root: &Path) {
             std::process::exit(1);
         }
     };
-    let leaf = leaf_only(&per);
-    let found = divergences(&reference, &per, &leaf);
+    let found = divergences(&reference, &per);
     let shared: BTreeSet<&Key> = per
         .iter()
         .flat_map(|(_, r)| r.keys())
-        .filter(|k| !leaf.contains(k) && k.name != HACK)
+        .filter(|k| k.name != HACK)
         .collect();
     for d in found.iter().take(20) {
         problems.push(format!(
@@ -768,11 +727,9 @@ pub fn check(root: &Path) {
         println!(
             "workspace-hack-check: OK — {} members, each resolved alone, give all {} shared \
              package-sides the workspace's features: one build of each for every test \
-             selection. {} renderer-only package-sides are left to {}.",
+             selection.",
             per.len(),
-            shared.len(),
-            leaf.len(),
-            LEAVES.join(" and ")
+            shared.len()
         );
         return;
     }
@@ -859,7 +816,7 @@ kotton-store v0.1.0 (/r/core/store) []
             "zeroize v1.9.0 [alloc]",
         ))
         .unwrap();
-        let d = divergences(&reference, &[("m".into(), narrower)], &BTreeSet::new());
+        let d = divergences(&reference, &[("m".into(), narrower)]);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].key.name, "zeroize");
     }
@@ -870,7 +827,7 @@ kotton-store v0.1.0 (/r/core/store) []
         // sides, so the side is part of the hash.
         let reference = parse_tree(TREE).unwrap();
         let one_side = parse_tree(&TREE.replace("|-- unicode-ident v1.0.24 []\n", "")).unwrap();
-        let d = divergences(&reference, &[("m".into(), one_side)], &BTreeSet::new());
+        let d = divergences(&reference, &[("m".into(), one_side)]);
         let named: BTreeSet<(String, bool)> =
             d.iter().map(|d| (d.key.name.clone(), d.key.host)).collect();
         assert_eq!(
@@ -881,28 +838,6 @@ kotton-store v0.1.0 (/r/core/store) []
             ]
             .into()
         );
-    }
-
-    #[test]
-    fn the_renderer_stack_is_never_forced_on_other_members() {
-        let reference = parse_tree(TREE).unwrap();
-        let mut kuid = parse_tree(TREE).unwrap();
-        let vello = Key {
-            name: "vello_cpu".into(),
-            version: "0.1.0".into(),
-            path: None,
-            host: false,
-        };
-        kuid.insert(vello.clone(), ["std".to_string()].into());
-        let per = vec![
-            ("kuid".to_string(), kuid),
-            ("kotton-store".to_string(), reference.clone()),
-        ];
-        let leaf = leaf_only(&per);
-        assert!(leaf.contains(&vello));
-        let mut wider = reference.clone();
-        wider.insert(vello, ["multithreading,std".to_string()].into());
-        assert!(divergences(&wider, &per, &leaf).is_empty());
     }
 
     #[test]

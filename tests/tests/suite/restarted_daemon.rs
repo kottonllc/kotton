@@ -488,7 +488,7 @@ async fn an_accounts_event_log_stops_at_the_lock_and_starts_at_the_credential() 
 /// the start — started neither, so its activity was logged only after the next
 /// restart found it unlocked
 /// (`TASK-an-identity-made-in-a-running-daemon-keeps-no-event-log`). `create_user`
-/// now starts the log beside its bundled-app install, the same point
+/// now starts the log at the same point
 /// `rekey_resident_store` starts it: the first time this identity's `agent.db`
 /// opens with a key.
 #[tokio::test]

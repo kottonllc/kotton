@@ -144,22 +144,8 @@ fn main() {
             );
             std::process::exit(2);
         }
-        Some("gen-types") => {
-            gen_types();
-        }
         Some("windows-check") => {
             windows_check::run();
-        }
-        Some("stage-shell") => {
-            // Staging on its own, for a caller that has already built and only
-            // wants the shell placed where its daemon will look.
-            stage_system_shell(&staging_base(
-                std::env::var("KOTTON_BASE_DIR").ok().as_deref(),
-            ));
-        }
-        Some("build-apps") => {
-            let force = std::env::args().any(|a| a == "--force");
-            build_apps(force, guest_target);
         }
         Some("build-relay") => {
             let rest: Vec<String> = args.collect();
@@ -200,20 +186,7 @@ fn main() {
             // Headless entry is identity-first — you're identified by your key, not
             // a username. There is no named path: the REPL always onboards (enter
             // your key, or create a new identity).
-            run(None, workspace_root, Profile::Headless);
-        }
-        Some("run::first-run") => {
-            first_run(workspace_root);
-        }
-        Some("run::desktop") => {
-            // Optional, and an empty string is the same as absent — `just` passes a
-            // defaulted parameter as `""` rather than omitting it. With no user the
-            // window onboards (`DEC-0077`); with one it opens that existing identity.
-            let user = args.next().filter(|u| !u.is_empty());
-            run(user.as_deref(), workspace_root, Profile::Desktop);
-        }
-        Some("demo::sync") => {
-            demo_sync(workspace_root);
+            run_headless(workspace_root);
         }
         Some("constitution-check") => {
             constitution_check();
@@ -240,12 +213,6 @@ fn main() {
         // Every binary an archive packs links only the system's crates and crates.io (#1).
         Some("ship-check") => {
             ship_check::ship_check(workspace_root);
-        }
-        Some("bind-check") => {
-            // Everything after the subcommand goes to `cargo test`, so
-            // `bind-check -- -p kuid --features ...` narrows the run.
-            let rest: Vec<String> = args.by_ref().skip_while(|a| a == "--").collect();
-            bind_check(&rest);
         }
         Some("key-reach-check") => {
             key_reach_check::run();
@@ -361,7 +328,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Unknown subcommand: {}\n\nAvailable:\n  gen-docs                                                   Re-generate docs/cli/reference.md (cargo xtask-docs)\n  gen-types                                                  Re-generate the TypeScript type surface from ts-rs annotations\n  build-apps [--force]                                       Compile bundled WASM apps for wasm32-wasip2\n  build-relay [cargo args]                                   Build kotton-relay into out/relay (or CARGO_TARGET_DIR) and print the binary's path\n  out [what]                                                 Print where a build output lives: target, xtask, relay, dist, bindwatch, guest/<app>, merge, release[/workspace|/relay]\n  release [--allow-dirty] [--no-build]                       Build the system's daemons and the CLI --release, pack them as one archive under out/dist/, and install-test it — prefer `just release::desktop`\n  release-test <archive>                                     Install an archive into a clean directory, run `kotton --help`, start it, and run `kotton id create` from it\n  release-server relay|vault|host [--not-a-release] [--no-build]  Build the relay or the vault for Linux, or both as the host's archive, pack it with its systemd units and SHA256SUMS under out/dist/, install-test it, and print its sha256\n  release-server-test <archive> [--relay <archive>]          Install a server or host archive into a clean root, start it there, and read /health or its first log line\n  story [--no-build]                                         Walk the preview's story with the real binaries, a home each: identity, host, second device, loss, recovery\n  run::headless                                              Run headless (kuserd + REPL). Assumes built — prefer `just headless::run`\n  run::desktop [user]                                        Run with the kuid display server; no user means the window onboards — prefer `just desktop::run`\n  run::first-run                                             Wipe .kotton.firstrun and start the daemon there with no user — prefer `just desktop::first-run`\n  demo::sync                                                 Two-node encrypted file transfer demo (QUIC)\n  doctor [--tier T]                                          Check this checkout has what it needs (lint | test | build | desktop | server)\n  constitution-check                                         Check the code against the principles it inspects: II, III and IV\n  tier-check                                                 Check the platform seam, and each repository's row: what it may link, and its owed list, printed, which only shrinks\n  exclude-check                                              Check every [workspace] exclude entry names a directory in the tree holding a tracked Cargo.toml\n  debug-check                                                Check no answer is printed by Debug outside tests, but the sites xtask/debug-owed.toml owes, a list which only shrinks\n  blindness-check                                            Check terminal storage backends hold no key material\n  vault-check                                                Check the vault names none of the crates that carry plaintext verbs, inference, the apps or the display\n  infer-check                                                Check core/infer links and names no socket\n  wx-check                                                   Check a server whose unit says MemoryDenyWriteExecute=yes links no code-emitting crate\n  ship-check                                                 Check every binary an archive packs links only the system's crates and crates.io, and print the cuts still owed\n  bind-check [-- args]                                       Run the tests and fail if any binds a non-loopback socket (Linux)\n  key-reach-check                                            Check each guarded key type, and the functions that reach its key, stay in the crates its row allows\n  residency-check                                            Check `device` may name a user store but not enumerate one\n  scope-check                                                Check a declared IPC scope names verbs the channel has\n  channel-check                                              Check one acceptor serves one request type\n  caller-check                                               Check no request is accepted without being told who sent it\n  relay-address-check                                        Check a relay's address is compared in one place\n  device-add-check                                           Check no code under core/ spells `device add --` (tests, comments skipped)\n  recovery-set-check                                         Check an event's carried recovery set is read through kel_verify::committed_set alone (tests skipped)\n  ed25519-check                                              Check every Ed25519 check made with ed25519-dalek is strict: clippy.toml refuses the unstrict one, one exemption, and one seam\n  threshold-surface-check                                    Check no public item of kotton-crypto names a crate of the threshold library\n  allowlist-check                                            Check the allowlist's element is the key type: each holder declares a set of kotton_ed25519::VerifyingKey, and no live set of byte arrays is declared\n  config-key-check                                           Check every device-config key read is also written\n  request-domains                                            Check every UserRequest variant has a domain\n  wire-check                                                 Check the request, peer-request, vault-peer-request, relay-operator, operator-verb and response wire surfaces match their recordings in core/wire, each peer verb records its door twin's block, and each \"Answered with `X`\" doc under core/wire/src names a recorded response variant whose \"Answer to\" doc names that verb back\n  wire-surface                                               Re-record those surfaces after a deliberate wire change, then print (exit 0) any peer verb whose block no longer matches its door twin's, and any answer a doc names that is not recorded or does not name the verb back\n  remote-request[-check]                                     Re-generate, or check, RemoteRequest from required_trust()'s Remote arms\n  windows-check                                              Check no Unix-only path is compiled on Windows too\n  suite-check                                                Check every integration test file is compiled into the suite\n  suite-shards <list> <n> <out-dir>                          Split the suite binary's --list into n shards of whole modules, refusing a module in no shard\n  port-check                                                 Check the relay and the vault compose onto one machine\n  license-check                                              Check every dependency's licence, every crate's and file's own, and LICENSE's table\n  third-party-notices                                        Print an archive's THIRD-PARTY-NOTICES\n  link-check                                                 Check relative Markdown links in docs/ and the root docs, and that none holds a merge-conflict marker\n  docs-check                                                 Check docs/cli/reference.md matches `gen-docs` output (cargo xtask-docs)\n  verb-check [--pinned]                                      Check the clap tree and the REPL's registry are the command-tree decision's, one tree for drive, pin and sync, and that no line a person reads names a retired verb (cargo xtask-docs)\n  schemas-check                                              Check every file of the core set under core/schemas/schemas/kotton/ is the protocol's file of that name byte for byte, or is named as not yet published there\n  docs-present-check                                         Check no page under docs/ or at the root, no line xtask prints and no Rust comment under the trees host-word-check reads (but the files not yet swept) names a record or narrates a date, and no file beside the pages names a record\n  claim-check [page…]                                        Check every `kotton` command README.md and docs/try-it.md (and each page named) give is one the binary has, every script they run is in the tree, and the walkthrough installs from the distribution\n  host-word-check                                            Check the copy a person reads says host, instance, relay or vault\n  facts-check                                                Check repo paths named in CLAUDE.md, README.md, CONTRIBUTING.md and docs/try-it.md exist\n  actions-check                                              Check every GitHub workflow is the release on a pushed tag or the pull-request lint, on Linux\n  signoff-check                                              Check no commit since origin/main is made as an agent and each is certified by a person\n  workspace-hack[-check]                                     Re-generate, or check, the one feature set every test build shares\n  merge <branch> -m <msg> [--no-fetch] [--no-push]           Merge a branch current with main into main, build the merged tree, run signoff-check at the tip, commit as the owner and push\n  worktrees [--prune]                                        Report each worktree's branch, age and out/ size; remove merged ones\n  reclaim [--dry-run]                                        Reclaim disk from this checkout's build caches\n  seed                                                       Populate a running daemon with a plausible household, through the real CLI",
+                "Unknown subcommand: {}\n\nAvailable:\n  gen-docs                                                   Re-generate docs/cli/reference.md (cargo xtask-docs)\n  build-relay [cargo args]                                   Build kotton-relay into out/relay (or CARGO_TARGET_DIR) and print the binary's path\n  out [what]                                                 Print where a build output lives: target, xtask, relay, dist, merge, release[/workspace|/relay]\n  release [--allow-dirty] [--no-build]                       Build the system's daemons and the CLI --release, pack them as one archive under out/dist/, and install-test it — prefer `just release::desktop`\n  release-test <archive>                                     Install an archive into a clean directory, run `kotton --help`, start it, and run `kotton id create` from it\n  release-server relay|vault|host [--not-a-release] [--no-build]  Build the relay or the vault for Linux, or both as the host's archive, pack it with its systemd units and SHA256SUMS under out/dist/, install-test it, and print its sha256\n  release-server-test <archive> [--relay <archive>]          Install a server or host archive into a clean root, start it there, and read /health or its first log line\n  story [--no-build]                                         Walk the preview's story with the real binaries, a home each: identity, host, second device, loss, recovery\n  run::headless                                              Run headless (kuserd + REPL). Assumes built — prefer `just headless::run`\n  doctor [--tier T]                                          Check this checkout has what it needs (lint | test | build | server)\n  constitution-check                                         Check the code against the principles it inspects: II, III and IV\n  tier-check                                                 Check the platform seam, and each repository's row: what it may link, and its owed list, printed, which only shrinks\n  exclude-check                                              Check every [workspace] exclude entry names a directory in the tree holding a tracked Cargo.toml\n  debug-check                                                Check no answer is printed by Debug outside tests, but the sites xtask/debug-owed.toml owes, a list which only shrinks\n  blindness-check                                            Check terminal storage backends hold no key material\n  vault-check                                                Check the vault names none of the crates that carry plaintext verbs, inference, the apps or the display\n  infer-check                                                Check core/infer links and names no socket\n  wx-check                                                   Check a server whose unit says MemoryDenyWriteExecute=yes links no code-emitting crate\n  ship-check                                                 Check every binary an archive packs links only the system's crates and crates.io, and print the cuts still owed\n  key-reach-check                                            Check each guarded key type, and the functions that reach its key, stay in the crates its row allows\n  residency-check                                            Check `device` may name a user store but not enumerate one\n  scope-check                                                Check a declared IPC scope names verbs the channel has\n  channel-check                                              Check one acceptor serves one request type\n  caller-check                                               Check no request is accepted without being told who sent it\n  relay-address-check                                        Check a relay's address is compared in one place\n  device-add-check                                           Check no code under core/ spells `device add --` (tests, comments skipped)\n  recovery-set-check                                         Check an event's carried recovery set is read through kel_verify::committed_set alone (tests skipped)\n  ed25519-check                                              Check every Ed25519 check made with ed25519-dalek is strict: clippy.toml refuses the unstrict one, one exemption, and one seam\n  threshold-surface-check                                    Check no public item of kotton-crypto names a crate of the threshold library\n  allowlist-check                                            Check the allowlist's element is the key type: each holder declares a set of kotton_ed25519::VerifyingKey, and no live set of byte arrays is declared\n  config-key-check                                           Check every device-config key read is also written\n  request-domains                                            Check every UserRequest variant has a domain\n  wire-check                                                 Check the request, peer-request, vault-peer-request, relay-operator, operator-verb and response wire surfaces match their recordings in core/wire, each peer verb records its door twin's block, and each \"Answered with `X`\" doc under core/wire/src names a recorded response variant whose \"Answer to\" doc names that verb back\n  wire-surface                                               Re-record those surfaces after a deliberate wire change, then print (exit 0) any peer verb whose block no longer matches its door twin's, and any answer a doc names that is not recorded or does not name the verb back\n  remote-request[-check]                                     Re-generate, or check, RemoteRequest from required_trust()'s Remote arms\n  windows-check                                              Check no Unix-only path is compiled on Windows too\n  suite-check                                                Check every integration test file is compiled into the suite\n  suite-shards <list> <n> <out-dir>                          Split the suite binary's --list into n shards of whole modules, refusing a module in no shard\n  port-check                                                 Check the relay and the vault compose onto one machine\n  license-check                                              Check every dependency's licence, every crate's and file's own, and LICENSE's table\n  third-party-notices                                        Print an archive's THIRD-PARTY-NOTICES\n  link-check                                                 Check relative Markdown links in docs/ and the root docs, and that none holds a merge-conflict marker\n  docs-check                                                 Check docs/cli/reference.md matches `gen-docs` output (cargo xtask-docs)\n  verb-check [--pinned]                                      Check the clap tree and the REPL's registry are the command-tree decision's, one tree for drive, pin and sync, and that no line a person reads names a retired verb (cargo xtask-docs)\n  schemas-check                                              Check every file of the core set under core/schemas/schemas/kotton/ is the protocol's file of that name byte for byte, or is named as not yet published there\n  docs-present-check                                         Check no page under docs/ or at the root, no line xtask prints and no Rust comment under the trees host-word-check reads (but the files not yet swept) names a record or narrates a date, and no file beside the pages names a record\n  claim-check [page…]                                        Check every `kotton` command README.md and docs/try-it.md (and each page named) give is one the binary has, every script they run is in the tree, and the walkthrough installs from the distribution\n  host-word-check                                            Check the copy a person reads says host, instance, relay or vault\n  facts-check                                                Check repo paths named in CLAUDE.md, README.md, CONTRIBUTING.md and docs/try-it.md exist\n  actions-check                                              Check every GitHub workflow is the release on a pushed tag or the pull-request lint, on Linux\n  signoff-check                                              Check no commit since origin/main is made as an agent and each is certified by a person\n  workspace-hack[-check]                                     Re-generate, or check, the one feature set every test build shares\n  merge <branch> -m <msg> [--no-fetch] [--no-push]           Merge a branch current with main into main, build the merged tree, run signoff-check at the tip, commit as the owner and push\n  worktrees [--prune]                                        Report each worktree's branch, age and out/ size; remove merged ones\n  reclaim [--dry-run]                                        Reclaim disk from this checkout's build caches\n  seed                                                       Populate a running daemon with a plausible household, through the real CLI",
                 other.unwrap_or("<none>")
             );
             std::process::exit(1);
@@ -400,257 +367,13 @@ fn build_relay(extra: &[String]) {
     println!("{}", bin.display());
 }
 
-/// Every guest app and example `build_apps` builds, as
-/// (app-dir, cargo-package-name, cdylib-filename-stem, manifest-subpath).
-///
-/// Rust/WASM logic lives in a `logic/` subdirectory of each app. The entries after the
-/// bundled apps are examples rather than apps, each with its reason beside it.
-const GUEST_APPS: [(&str, &str, &str, &str); 5] = [
-    (
-        "guest/apps/kotton-shell",
-        "kotton-shell-logic",
-        "kotton_shell_logic",
-        "logic",
-    ),
-    (
-        "guest/apps/kotton-editor",
-        "kotton-editor-logic",
-        "kotton_editor_logic",
-        "logic",
-    ),
-    // The project's records, as an app (RFC-0088 phase two): a third
-    // bundled guest in `world app`, reading one schema through `schema.kept`.
-    (
-        "guest/apps/kotton-records",
-        "kotton-records-logic",
-        "kotton_records_logic",
-        "logic",
-    ),
-    // What `kotton app new hello` writes, the SDK's dependency line aside; building it here
-    // holds the scaffold to the SDK.
-    ("guest/examples/hello", "hello", "hello", "."),
-    // The worked example an author copies once `hello` is not enough. Its `Cargo.toml` says
-    // the gate compiles it; building it here is what makes that true, so a change to the SDK
-    // that breaks the example an author starts from fails here, not in their checkout.
-    ("guest/examples/notes", "notes", "notes", "."),
-];
-
-/// The triple every guest app is built for.
-const GUEST_TRIPLE: &str = "wasm32-wasip2";
-
-/// The name each guest app's target is named for: its directory's last component.
-fn guest_app_name(dir: &'static str) -> &'static str {
-    dir.rsplit('/').next().expect("an app directory has a name")
-}
-
-/// Where a `build_apps` build of the guest app `app` into `target_dir` leaves its component:
-/// `<target_dir>/wasm32-wasip2/release/<lib>.wasm`, the path cargo reports for a target
-/// directory it was handed, which `build_apps` holds it to. `None` for an app it does not
-/// build.
-pub(crate) fn guest_wasm(target_dir: &Path, app: &str) -> Option<PathBuf> {
-    let (_, _, lib, _) = GUEST_APPS.iter().find(|(dir, ..)| guest_app_name(dir) == app)?;
-    Some(target_dir.join(GUEST_TRIPLE).join("release").join(format!("{lib}.wasm")))
-}
-
-/// Where `build-apps` builds the guest app `app`: a developer's convenience build,
-/// so `out/guest/<app>`, or `CARGO_TARGET_DIR` when that is exported (`out::own_target`).
-/// `release` builds no guest app and packs none: the system's archive carries the daemons and
-/// the CLI alone (`release::BINS`).
-fn guest_target(app: &str) -> PathBuf {
-    out::own_target(&format!("guest/{app}"))
-}
-
-/// Build every guest app and test fixture for `wasm32-wasip2`, each into `target_of(<app>)`,
-/// and copy each component to `<app dir>/app.wasm`, where `kuserd`'s build embeds it from when
-/// it is there. The caller names the target; [`guest_target`] is the only one passed, since
-/// `release` calls none of this.
-pub(crate) fn build_apps(force: bool, target_of: fn(&str) -> PathBuf) {
-    const TARGET: &str = GUEST_TRIPLE;
-    // Paths are the checkout's, whatever directory this was run from.
-    let root = out::root();
-
-    // Ensure the wasm32-wasip2 target is installed.
-    let status = Command::new("rustup")
-        .args(["target", "add", TARGET])
-        .status()
-        .expect("failed to run rustup");
-    if !status.success() {
-        eprintln!("Failed to add {TARGET} via rustup. Install rustup and retry.");
-        std::process::exit(1);
-    }
-
-
-    for (app_dir, package, lib_name, subpath) in &GUEST_APPS {
-        // Each app is its own workspace with its own Cargo.lock, and builds into the target
-        // the caller named for it. Cargo reads configuration from where it is run, not from
-        // the manifest it is handed, so this is passed rather than configured.
-        let app = Path::new(app_dir)
-            .file_name()
-            .expect("an app directory has a name")
-            .to_string_lossy();
-        let target_dir = target_of(&app);
-
-        // --force: wipe the wasm32-wasip2 target dir so Cargo does a clean rebuild.
-        // Useful when the WIT file changed but Cargo's fingerprint didn't catch it.
-        if force {
-            let wasm_dir = target_dir.join(TARGET);
-            if wasm_dir.exists() {
-                println!("[force] removing {}", wasm_dir.display());
-                fs::remove_dir_all(&wasm_dir).unwrap_or_else(|e| {
-                    eprintln!("Warning: could not remove {}: {e}", wasm_dir.display())
-                });
-            }
-        }
-        println!("Building {package} for {TARGET}…");
-
-        // App crates are excluded from the workspace (they target wasm32-wasip2).
-        // Use --manifest-path so cargo treats each as a standalone crate.
-        let manifest = root.join(format!("{app_dir}/{subpath}/Cargo.toml"));
-        let built = out::build_artifacts(
-            Command::new("cargo")
-                .args(["build", "--target", TARGET, "--release", "--manifest-path"])
-                .arg(&manifest)
-                .arg("--target-dir")
-                .arg(&target_dir)
-                .current_dir(&root),
-        )
-        .unwrap_or_else(|| {
-            eprintln!("cargo build failed for {package}");
-            std::process::exit(1);
-        });
-
-        // The wasm is where cargo said it put it. This used to be composed from
-        // `<app>/logic/target/…`, and panicked the first day a worktree exported
-        // `CARGO_TARGET_DIR` (`TASK-two-builds-break-under-a-shared-target-directory`).
-        let wasm_name = format!("{lib_name}.wasm");
-        let wasm_src = out::named(&built, &wasm_name).unwrap_or_else(|| {
-            eprintln!("cargo built {package} and reported no {wasm_name}");
-            std::process::exit(1);
-        });
-        // The release packs the shell from `guest_wasm`, so where cargo said it put the
-        // component is held to that path, here, where it can be asked.
-        let expected = guest_wasm(&target_dir, &app);
-        let same = expected.as_deref().and_then(|p| fs::canonicalize(p).ok())
-            == fs::canonicalize(wasm_src).ok();
-        if expected.is_none() || !same {
-            eprintln!(
-                "cargo put {package}'s component at {}, and the release reads it from {}",
-                wasm_src.display(),
-                expected.map_or_else(|| "nowhere".to_string(), |p| p.display().to_string())
-            );
-            std::process::exit(1);
-        }
-        let wasm_dst = root.join(format!("{app_dir}/app.wasm"));
-        fs::copy(wasm_src, &wasm_dst).unwrap_or_else(|e| {
-            panic!("Failed to copy {} → {}: {e}", wasm_src.display(), wasm_dst.display())
-        });
-        println!("  → {app_dir}/app.wasm");
-    }
-
-    println!("\nAll apps compiled.");
-}
-
-/// Copy the built shell into `<base>/system/shell/`, where a daemon with no
-/// resident user looks for something to draw.
-///
-/// A fresh machine has no user, so no per-user app registry, so nothing to
-/// resolve the `shell` role against — `app_launch_system_shell` reads this fixed
-/// device-scoped path instead. Something has to put the shell there. In a
-/// packaged Kotton that is the installer; here it is this.
-///
-/// Staging rather than embedding in the daemon binary: the wasm is a guest
-/// artifact built by a different toolchain for a different target, and
-/// `include_bytes!` would make `cargo build -p kuserd` fail on a checkout that
-/// has not run `build-apps` yet. The tradeoff is that the file can be missing at
-/// runtime, which `app_launch_system_shell` reports by name rather than by
-/// drawing nothing.
-/// The base dir the daemon this command is about to start will read.
-///
-/// `kotton_common::paths::base_dir()` is the same resolver `kuserd` uses, so
-/// `KOTTON_BASE_DIR` and the platform default are honoured identically. Staging
-/// against a *guess* is what the first draft did — it hardcoded `.kotton.dev`,
-/// which is right for `just dev` and wrong for `run::desktop`, where kuserd
-/// takes the platform default and would have found nothing to draw.
-fn staging_base(explicit: Option<&str>) -> PathBuf {
-    match explicit {
-        Some(dir) => PathBuf::from(dir),
-        None => kotton_common::paths::base_dir()
-            .unwrap_or_else(|e| panic!("cannot resolve the Kotton base dir: {e}")),
-    }
-}
-
-/// Whether `run` stages the shell before the daemon starts — the whole staging
-/// decision, as a function of the run rather than of what the run happens to reach.
-///
-/// **Every desktop run stages, with a user named or without one** (the owner, 2026-09-21,
-/// on `TASK-the-desktop-stages-the-shell-on-every-run-and-the-window-owns-the-credential`).
-/// The staged copy is the body the designated shell runs from on *every* path — the
-/// welcome, the lock screen, and the relaunch as a user, which `designated_shell_body`
-/// in `core/app/src/daemon/apps.rs` resolves to it. There is one body of the shell, so a
-/// run that skipped staging ran whatever the previous run left behind and no rebuild
-/// reached the desk.
-///
-/// `user` is a parameter and is not read, deliberately: this answer used to depend on it,
-/// on two reasons that are both gone. A named user does **not** have a shell of their own
-/// — the registry row carries the designation, not a second body. And the guard that
-/// withheld staging from a named run was not keeping bodies apart either; it was holding a
-/// second door shut, because with nothing staged the pre-identity launch failed, and that
-/// failure is what stopped a screen appearing while the terminal separately asked for a
-/// passphrase. The terminal no longer asks on any desktop path (`DEC-0077`: the window
-/// owns the credential), so there is nothing left for a guard to hold.
-///
-/// Headless stages nothing: it has no window, and its surface is the terminal.
-fn should_stage_shell(desktop: bool, _user: Option<&str>) -> bool {
-    desktop
-}
-
-fn stage_system_shell(base: &Path) {
-    let dst = base.join("system").join("shell");
-    if let Err(e) = fs::create_dir_all(&dst) {
-        eprintln!("Warning: could not create {}: {e}", dst.display());
-        return;
-    }
-    for (src, name) in [
-        ("guest/apps/kotton-shell/app.wasm", "app.wasm"),
-        ("guest/apps/kotton-shell/manifest.toml", "manifest.toml"),
-    ] {
-        if let Err(e) = fs::copy(src, dst.join(name)) {
-            eprintln!("Warning: could not stage {src}: {e}");
-            return;
-        }
-    }
-    println!("  → {} (the shell every path runs)", dst.display());
-}
-
-/// Run profile — selects whether the GUI shell (kuid + the WASM apps) is part of the
-/// run. The matching binaries are produced by `just <profile>::build`.
-#[derive(Clone, Copy)]
-enum Profile {
-    /// Core daemons + CLI + the WASM sandbox runner (compute) — no GPU/display server.
-    Headless,
-    /// Headless + the kuid display server and the GUI shell app (requires Python 3).
-    Desktop,
-}
-
-impl Profile {
-    fn is_desktop(self) -> bool {
-        matches!(self, Profile::Desktop)
-    }
-}
-
-/// Run Kotton for `user`: stage the shell (desktop), spawn kuserd, and hand over to the
-/// surface — the window on the desktop, the REPL headless. kuserd supervises kuid for the
-/// desktop GUI. Assumes the binaries are already built (the `just <profile>::run` recipe
-/// depends on `<profile>::build`).
-///
-/// It creates no identity and opens none: a name is checked here and unlocked in the
-/// window (`DEC-0077`). Every run stages the shell on the desktop, so the body the
-/// designated shell runs from is the build this recipe just made — `should_stage_shell`.
-fn run(user: Option<&str>, workspace_root: &Path, profile: Profile) {
+/// Run Kotton headless: start kuserd, wait for its door, and hand the terminal to the REPL,
+/// which onboards by key, so nobody is named here. When the REPL ends, kuserd is stopped.
+/// Assumes `kuserd` and `kotton` are built (`just headless::run` depends on
+/// `headless::build`).
+fn run_headless(workspace_root: &Path) {
     use std::io::BufRead;
     use std::process::Stdio;
-
-    let desktop = profile.is_desktop();
 
     // 0. Kill leftover daemons so their binaries aren't locked when cargo overwrites
     // them (Windows denies writes to a running .exe).
@@ -658,60 +381,27 @@ fn run(user: Option<&str>, workspace_root: &Path, profile: Profile) {
         kill_by_name(name);
     }
 
-    // Binaries (and, on desktop, the WASM apps) are produced by the
-    // `just <profile>::build` step the `run` recipe depends on — `run` only
-    // orchestrates: stage, spawn, hand over to the surface.
-
-    // Stage the shell before kuserd starts — on **every** desktop run, with a user named
-    // or without one. `run` sets no KOTTON_BASE_DIR, so this resolves the platform
-    // default: the same answer kuserd will get.
-    //
-    // The staged copy is the body the designated shell runs from on every path — the
-    // welcome, the lock screen, and the relaunch as a user (`designated_shell_body`
-    // resolves the designation to it; `TASK-the-drawn-ground-shows-for-a-second-and-the-
-    // relaunched-desk-is-flat`). A named user does not have a shell of their own, so the
-    // build this recipe just made is the body every path runs, and a rebuild reaches the
-    // desk. `should_stage_shell` carries the reasoning and is what the tests drive.
-    if should_stage_shell(desktop, user) {
-        stage_system_shell(&staging_base(
-            std::env::var("KOTTON_BASE_DIR").ok().as_deref(),
-        ));
-    }
-
-    // 1. Spawn kuserd.
-    let kuserd_bin = bin_path("kuserd");
-    let runner_bin = bin_path("kotton-runner");
-    // **`info`, matching `first-run`.** This defaulted to `warn` while `run::first-run`
-    // defaulted to `info`, so the same daemon logged differently depending on which recipe
-    // started it — and the quieter one is the recipe a person uses every day.
-    //
-    // That cost three rounds of debugging a window that would not draw, on 2026-09-17: the
-    // terminal says `[run] daemon log: …`, the person opens it, and finds four lines,
-    // because every line that would have said what happened — which shell launched, which
-    // surface opened, what the compositor did — is `INFO`. A log a person is pointed at,
-    // filtered to hide the events they were sent to read, is worse than no log: it looks
-    // like an answer.
+    // 1. Spawn kuserd. At `info`, because the log below is what a person is sent to read,
+    // and the lines that say what happened are `INFO`.
     let rust_log = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-    let mut kuserd_cmd = Command::new(&kuserd_bin);
-    kuserd_cmd
+    let mut kuserd = Command::new(bin_path("kuserd"))
         .current_dir(workspace_root)
         .env("RUST_LOG", &rust_log)
-        .env("KOTTON_RUNNER", &runner_bin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    prefer_x11(&mut kuserd_cmd);
-    let mut kuserd = kuserd_cmd.spawn().unwrap_or_else(|e| {
-        eprintln!("[run] failed to spawn kuserd: {e}");
-        std::process::exit(1);
-    });
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| {
+            eprintln!("[run] failed to spawn kuserd: {e}");
+            std::process::exit(1);
+        });
     let kuserd_pid = kuserd.id();
 
-    // 2. The daemon's output goes to a file, not the terminal. The terminal is where
-    // the person is asked for a passphrase and shown six digits; three WARN lines from
-    // the compositor landing on top of a hidden prompt was the owner's first run
-    // (2026-09-17). What still reaches the terminal is what a person must not miss —
-    // a panic, or an ERROR — one line each, and the path of the rest, once.
-    let log_path = staging_base(std::env::var("KOTTON_BASE_DIR").ok().as_deref())
+    // 2. The daemon's output goes to a file, not the terminal: the terminal is where the
+    // person is asked for a passphrase and shown six digits. What still reaches it is what a
+    // person must not miss, a panic or an ERROR, one line each, and the path of the rest,
+    // once. `run` sets no KOTTON_BASE_DIR, so this is the base directory kuserd resolves too.
+    let log_path = kotton_common::paths::base_dir()
+        .unwrap_or_else(|e| panic!("cannot resolve the Kotton base dir: {e}"))
         .join("logs")
         .join("kuserd.log");
     let log = open_daemon_log(&log_path);
@@ -737,23 +427,6 @@ fn run(user: Option<&str>, workspace_root: &Path, profile: Profile) {
                 if line.contains("panicked at") || line.contains(" ERROR ") {
                     eprintln!("[kuserd] {line}");
                 }
-                // **The two lifecycle facts the person needs, out of the daemon's own
-                // log** (`TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`).
-                //
-                // This recipe waits on the daemon and nothing else, so it cannot see the
-                // window at all; what it can see is what the daemon says. `kuserd` logs
-                // one of these two sentences when `kuid` leaves — which of them depends
-                // on which gesture the person made, and the daemon is the only process
-                // that knows both halves. See `kuid_left_the_window_up` in
-                // `core/kuserd/src/agent/mod.rs`.
-                //
-                // Matched against the constants rather than against a literal, so a
-                // reworded log line is a compile error's worth of join and not a
-                // sentence that quietly stops printing
-                // (`the_recipe_reads_the_lines_the_daemon_writes`).
-                if let Some(said) = the_daemon_said_something_the_person_needs(&line) {
-                    println!("[run] {said}");
-                }
             }
         });
     }
@@ -774,243 +447,33 @@ fn run(user: Option<&str>, workspace_root: &Path, profile: Profile) {
     }
     println!("[run] daemon ready");
 
-    let kotton_bin = bin_path("kotton");
-
-    // 4. A named identity must already exist. **This recipe does not create one, and it
-    // no longer opens one either** — naming one is checked here and unlocked in the
-    // window. With NO user there is nothing to check: the window (desktop) or the REPL
-    // (headless) onboards identity-first.
-    if let Some(user) = user {
-        //
-        // It used to: `kotton id create <user>`, which opens the terminal device and blocks
-        // on a hidden passphrase prompt — while the window, four hundred lines above, was
-        // showing the pre-identity welcome screen offering the same act. Two doors to one
-        // thing, neither aware of the other, and answering the wrong one left the run
-        // blocked forever on a prompt nobody was going to answer (`DEC-0077`).
-        //
-        // A username here means *open this identity*, never *create it*. Naming a new one
-        // stays a CLI act, which is also what `occupant_host` already intends: the window
-        // creates exactly one identity and does not name it, because a guest that could
-        // mint arbitrarily-named users would be a naming authority.
-        if !user_exists(&kotton_bin, workspace_root, user) {
-            eprintln!(
-                "[run] there is no identity '{user}' on this device.\n\
-                 \n\
-                 Create one and name it:      cargo run --bin kotton -- id create {user}\n\
-                 Or let the window do it:     just desktop::run        (no user)\n\
-                 \n\
-                 The window's welcome flow creates a single identity called 'owner'. To have\n\
-                 one under another name, create it first with the command above, then run\n\
-                 `just desktop::run {user}`."
-            );
-            kill_pid(kuserd_pid);
-            let _ = kuserd.wait();
-            std::process::exit(1);
-        }
-    }
-
-    // 5. **On the desktop the terminal stays out of it, named user or not.** kuserd stays
-    // up and supervises kuid, which opens the window; this waits on the daemon and Ctrl-C
-    // stops both.
-    //
-    // There is no authenticate step above this line and no terminal surface below it,
-    // because every terminal door here is a credential prompt: `kotton login <user>` asked
-    // outright, and `kotton repl <user>` asks through `connect_as`, which prompts for the
-    // PIN or recovery key whenever the cached session is missing or stale — a daemon
-    // restart, which is the first thing this recipe does. `DEC-0077` rules that the window
-    // owns the credential on every `desktop::*` path, so the step is deleted rather than
-    // held behind a condition: two doors to one act is what that decision closed, and a
-    // door that is merely shut is still a door. The window shows the welcome flow with
-    // nobody named, and the lock screen — or the chooser, once several identities are
-    // registered — with a name.
-    //
-    // 6. Windows: suppress STATUS_CONTROL_C_EXIT in this process, so that Ctrl-C reaches
-    // the children (kuserd, or the REPL) and this one survives long enough to clean up.
-    // It sits above the desktop's return on purpose: on the desktop, Ctrl-C ends kuserd,
-    // the wait below returns, and kuid is killed by name — none of which happens if the
-    // event kills xtask first.
+    // 4. Windows: suppress STATUS_CONTROL_C_EXIT in this process, so that Ctrl-C reaches
+    // the children and this one survives long enough to clean up.
     #[cfg(windows)]
     unsafe {
         SetConsoleCtrlHandler(Some(noop_ctrl_handler), 1);
     }
 
-    // Headless is untouched: the terminal is its window, so the REPL below is its surface
-    // and onboarding in it is the only door there is.
-    if desktop {
-        match user {
-            Some(user) => println!("[run] the window has '{user}' — unlock there. Ctrl-C to stop."),
-            None => println!(
-                "[run] the window is onboarding — create your identity there. Ctrl-C to stop."
-            ),
-        }
-        // Where the tray is, said once, because on Windows 11 it is usually not where a
-        // person looks first (`TASK-the-tray-icon-is-a-dark-square-on-a-dark-tray`). The
-        // owner's report was *"I'm not seeing anything in the windows tray area"* with
-        // an icon that was invisible **and** parked under the chevron; the mark is fixed
-        // in `kuid`, and this is the half of it that is a sentence.
-        println!("[run] {TRAY_NOTE}");
-        // **Unchanged, and deliberately so.** The wait is on the daemon, which is the
-        // long-running process; the window is a client of it. Closing the window does
-        // not end this wait — the log-reader thread above prints why, and the daemon
-        // keeps replicating. *Quit Kotton* ends the daemon, and that is what ends this.
-        let _ = kuserd.wait();
-        kill_by_name("kuid");
-        return;
-    }
-
-    // 7. Headless: drop into the REPL, which is this profile's whole surface. Ctrl-C exits.
+    // 5. The REPL, which is the whole surface. Ctrl-C exits.
     println!("[run] entering REPL — Ctrl-C or 'exit' to stop");
-    let mut repl_cmd = Command::new(&kotton_bin);
-    repl_cmd.current_dir(workspace_root);
-    match user {
-        // `run::headless` names nobody today (headless is identity-first — you are
-        // identified by your key), so this arm is here for the contract rather than for a
-        // caller: a named headless run opens that identity in its own terminal, which is
-        // the surface there. The desktop, where the window owns the credential, took its
-        // own branch above and never reaches this.
-        Some(user) => {
-            repl_cmd.args(["repl", user]);
-        }
-        None => {
-            repl_cmd.arg("repl");
-        }
-    }
-    let repl_status = repl_cmd.status().unwrap_or_else(|e| {
-        eprintln!("[run] failed to launch REPL: {e}");
-        kill_pid(kuserd_pid);
-        let _ = kuserd.wait();
-        std::process::exit(1);
-    });
+    let repl_status = Command::new(bin_path("kotton"))
+        .current_dir(workspace_root)
+        .arg("repl")
+        .status()
+        .unwrap_or_else(|e| {
+            eprintln!("[run] failed to launch REPL: {e}");
+            kill_pid(kuserd_pid);
+            let _ = kuserd.wait();
+            std::process::exit(1);
+        });
     if !repl_status.success() {
         eprintln!("[run] REPL exited with error");
     }
 
-    // 8. REPL exited — stop kuserd.
+    // 6. REPL exited — stop kuserd.
     kill_pid(kuserd_pid);
     let _ = kuserd.wait();
     eprintln!("[run] stopped");
-}
-
-/// Boot a machine nobody has ever logged into, and watch it draw.
-///
-/// `run::desktop` runs against whatever this machine already has — an identity or none —
-/// so bare it is *this machine with nobody logged in*, which is not the same thing. This wipes
-/// `.kotton.firstrun/` in the checkout to nothing, stages the shell there, and starts the
-/// daemon against it with no user at all — the path a real machine takes out of the box,
-/// where the shell comes from `system/shell/` because there is no per-user registry to
-/// resolve it in. Re-running wipes again, so first run stays first.
-///
-/// Lived in `just/desktop.just` as PowerShell until 2026-09-17, so it ran on one of
-/// the three platforms the README names. The keychain entries this install makes are
-/// scoped to its base directory (`OsSecrets::for_base_dir`), which is what lets
-/// `kotton device reset --yes` under the same variables wipe only this one.
-fn first_run(workspace_root: &Path) {
-    const BASE: &str = ".kotton.firstrun";
-    const IPC: &str = "kuserd-firstrun";
-
-    for name in &["kuserd", "kuid", "kdeviced"] {
-        kill_by_name(name);
-    }
-    let base = workspace_root.join(BASE);
-    if base.exists() {
-        if let Err(e) = fs::remove_dir_all(&base) {
-            eprintln!("[first-run] could not wipe {}: {e}", base.display());
-            std::process::exit(1);
-        }
-    }
-    fs::create_dir_all(&base).expect("failed to create the first-run base dir");
-    stage_system_shell(&base);
-
-    let runner_bin = bin_path("kotton-runner");
-    let rust_log = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-    println!(
-        "[first-run] a machine that has never had Kotton on it: {}",
-        base.display()
-    );
-    println!("[first-run] to reach it from another terminal:");
-    println!("[first-run]   KOTTON_BASE_DIR={BASE} KUSERD_IPC_NAME={IPC} kotton …");
-    println!("[first-run] Ctrl-C stops it; running this again wipes it.");
-    let mut cmd = Command::new(bin_path("kuserd"));
-    cmd.current_dir(workspace_root)
-        .env("KOTTON_BASE_DIR", BASE)
-        .env("KUSERD_IPC_NAME", IPC)
-        .env("KOTTON_RUNNER", &runner_bin)
-        .env("RUST_LOG", &rust_log);
-    prefer_x11(&mut cmd);
-    let child = cmd.spawn();
-    match child {
-        Ok(mut c) => {
-            #[cfg(windows)]
-            // SAFETY: standard Win32 call; the function pointer is valid for the
-            // lifetime of this process. Ctrl-C reaches the daemon, and this
-            // process waits for it instead of dying first.
-            unsafe {
-                SetConsoleCtrlHandler(Some(noop_ctrl_handler), 1);
-            }
-            let _ = c.wait();
-            eprintln!("[first-run] stopped");
-        }
-        Err(e) => {
-            eprintln!("[first-run] failed to spawn kuserd: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// On Linux, when a session offers both a Wayland and an X11 display, the window the
-/// daemon starts takes X11. **A concession, with its seam.** kuid's windowing is a
-/// pre-release winit, and its Wayland backend ended on a broken pipe the moment the
-/// window was focused under WSLg's Weston (2026-09-17,
-/// `TASK-the-window-dies-on-focus-under-wslg`); through Xwayland the same window took
-/// focus and input. Every earlier Linux run was X11, and the doctor's own
-/// window-manager row asks an X11 display. So X11 is the path that is known to work,
-/// and it is what a person gets unless they ask: `KUID_WAYLAND=1` keeps `WAYLAND_DISPLAY`
-/// for the child, which is the seam back, and the record above names what closes it.
-/// A session with no X11 display is left alone — there is nothing to fall back to.
-fn prefer_x11(cmd: &mut Command) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    let both =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_some();
-    if both && std::env::var_os("KUID_WAYLAND").is_none() {
-        cmd.env_remove("WAYLAND_DISPLAY");
-        println!("[run] the window runs on X11 here; KUID_WAYLAND=1 asks for Wayland instead");
-    }
-}
-
-/// Where the tray lives, in the one sentence a person on Windows 11 needs.
-///
-/// `TASK-the-tray-icon-is-a-dark-square-on-a-dark-tray`. Windows parks a new
-/// application's icon in the *hidden icons* overflow until the person promotes it, so
-/// even a correctly drawn mark is somewhere they have to be told about once.
-const TRAY_NOTE: &str = "the tray icon is in the notification area (on Windows 11 it may \
-                         be under the ^ overflow until you drag it out)";
-
-/// **What the person is told when the window goes away**, and it is one of two sentences.
-///
-/// `TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`. The recipe's wait
-/// is on the daemon, so the window's fate reaches it only through the daemon's log. Both
-/// sentences are owned by `kotton_common` and written by `kuserd`; this reads them back.
-///
-/// A free function over a line, rather than an `if` inside the reader thread, because it
-/// is the whole of the join between two processes' words and
-/// [`the_recipe_reads_the_lines_the_daemon_writes`] can then hold it to the constants
-/// themselves.
-fn the_daemon_said_something_the_person_needs(line: &str) -> Option<String> {
-    if line.contains(kotton_common::KUID_LEFT_LINE) {
-        // The record's sentence, in full. The daemon logs the fact; the recipe is where
-        // the person is told what to do about it, because *Ctrl-C* is a fact about this
-        // terminal rather than about the daemon.
-        return Some(format!(
-            "{} — Quit Kotton from the tray, or Ctrl-C, stops it",
-            kotton_common::KUID_LEFT_LINE
-        ));
-    }
-    if line.contains(kotton_common::DAEMON_QUIT_LINE) {
-        return Some(kotton_common::DAEMON_QUIT_LINE.to_string());
-    }
-    None
 }
 
 /// The file a spawned daemon's output is written to, truncated on each run so it is
@@ -1032,373 +495,6 @@ fn open_daemon_log(path: &Path) -> std::sync::Arc<std::sync::Mutex<Option<fs::Fi
     std::sync::Arc::new(std::sync::Mutex::new(file))
 }
 
-/// Return `true` if an identity named `user` already exists on this device.
-fn user_exists(kotton_bin: &Path, workspace_root: &Path, user: &str) -> bool {
-    Command::new(kotton_bin)
-        .args(["id", "list"])
-        .current_dir(workspace_root)
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.contains(user))
-        })
-        .unwrap_or(false)
-}
-
-/// Two-node encrypted file transfer demo.
-///
-/// Spins up two isolated `kuserd` processes (A and B), each in their own base
-/// directory under `.kotton.demo/`, exchanges their identities via the IPC
-/// protocol, writes a file on A, syncs it to B over a real QUIC
-/// connection, and prints the received content.
-///
-/// Runs on every platform without any shell prerequisites.
-fn demo_sync(workspace_root: &Path) {
-    use std::process::Stdio;
-
-    // ── 0. Build required binaries ────────────────────────────────────────────
-    // Kill any running binaries first so cargo can overwrite them on Windows.
-    for name in &["kuserd", "kotton"] {
-        kill_by_name(name);
-    }
-    println!("[demo] building kuserd + kotton …");
-    run_step(
-        Command::new("cargo")
-            .args(["build", "-p", "kuserd", "-p", "kotton-cli"])
-            .current_dir(workspace_root),
-        "build demo binaries",
-    );
-
-    // ── 1. Clean up previous demo state ──────────────────────────────────────
-    let demo_dir = workspace_root.join(".kotton.demo");
-    if demo_dir.exists() {
-        fs::remove_dir_all(&demo_dir).expect("clean .kotton.demo");
-    }
-    fs::create_dir_all(demo_dir.join("a")).expect("create .kotton.demo/a");
-    fs::create_dir_all(demo_dir.join("b")).expect("create .kotton.demo/b");
-
-    // ── 2. Pick free UDP ports for the two QUIC listeners ────────────────────
-    let port_a = free_port();
-    let port_b = free_port();
-
-    // ── 3. Unique IPC names ───────────────────────────────────────────────────
-    let ipc_a = "kotton-demo-a";
-    let ipc_b = "kotton-demo-b";
-
-    let kuserd_bin = bin_path("kuserd");
-    let kotton_bin = bin_path("kotton");
-
-    // ── 4. Spawn daemon A ─────────────────────────────────────────────────────
-    println!("[demo] starting node A (QUIC port {port_a}) …");
-    let base_a = workspace_root.join(".kotton.demo/a");
-    let mut proc_a = Command::new(&kuserd_bin)
-        .current_dir(workspace_root)
-        .env("KOTTON_BASE_DIR", &base_a)
-        .env("KUSERD_IPC_NAME", ipc_a)
-        .env("KOTTON_PEER_LISTEN_PORT", port_a.to_string())
-        .env(
-            "RUST_LOG",
-            "kotton_device::runtime::network=debug,kotton_store::runtime::user::sync=debug,warn",
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap_or_else(|e| {
-            eprintln!("[demo] failed to spawn kuserd A: {e}");
-            std::process::exit(1);
-        });
-
-    // ── 5. Spawn daemon B ─────────────────────────────────────────────────────
-    println!("[demo] starting node B (QUIC port {port_b}) …");
-    let base_b = workspace_root.join(".kotton.demo/b");
-    let mut proc_b = Command::new(&kuserd_bin)
-        .current_dir(workspace_root)
-        .env("KOTTON_BASE_DIR", &base_b)
-        .env("KUSERD_IPC_NAME", ipc_b)
-        .env("KOTTON_PEER_LISTEN_PORT", port_b.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|e| {
-            eprintln!("[demo] failed to spawn kuserd B: {e}");
-            std::process::exit(1);
-        });
-
-    // Helper: kill both on early exit.
-    let cleanup = |proc_a: &mut std::process::Child, proc_b: &mut std::process::Child| {
-        let _ = proc_a.kill();
-        let _ = proc_b.kill();
-        let _ = proc_a.wait();
-        let _ = proc_b.wait();
-    };
-
-    macro_rules! bail {
-        ($msg:expr) => {{
-            eprintln!("[demo] {}", $msg);
-            cleanup(&mut proc_a, &mut proc_b);
-            std::process::exit(1);
-        }};
-    }
-
-    // ── 6. Wait for both daemons to be ready ──────────────────────────────────
-    println!("[demo] waiting for daemon A …");
-    if !poll_ipc_ready(&isolated_kuserd_door(ipc_a, &base_a), 30) {
-        bail!("daemon A did not become ready");
-    }
-    println!("[demo] waiting for daemon B …");
-    if !poll_ipc_ready(&isolated_kuserd_door(ipc_b, &base_b), 30) {
-        bail!("daemon B did not become ready");
-    }
-
-    // Helper: run `kotton` against a specific daemon.
-    let run_kotton = |ipc: &str, base: &Path, args: &[&str]| -> std::process::Output {
-        Command::new(&kotton_bin)
-            .args(args)
-            .current_dir(workspace_root)
-            .env("KUSERD_IPC_NAME", ipc)
-            .env("KOTTON_BASE_DIR", base)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run kotton: {e}"))
-    };
-
-    // ── 7. Create user "demo" on both nodes ───────────────────────────────────
-    println!("[demo] creating user 'demo' on both nodes …");
-    let out = run_kotton(ipc_a, &base_a, &["id", "add", "demo"]);
-    if !out.status.success() {
-        bail!(format!(
-            "user add on A failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let out = run_kotton(ipc_b, &base_b, &["id", "add", "demo"]);
-    if !out.status.success() {
-        bail!(format!(
-            "user add on B failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    // ── 7b. Authenticate both users ─────────────────────────────────────────
-    println!("[demo] authenticating 'demo' on both nodes …");
-    let out = run_kotton(ipc_a, &base_a, &["login", "demo"]);
-    if !out.status.success() {
-        bail!(format!(
-            "login on A failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let out = run_kotton(ipc_b, &base_b, &["login", "demo"]);
-    if !out.status.success() {
-        bail!(format!(
-            "login on B failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    // ── 8. Read identities ────────────────────────────────────────────────────
-    println!("[demo] reading node identities …");
-    let out_a = run_kotton(ipc_a, &base_a, &["node", "identity"]);
-    let out_b = run_kotton(ipc_b, &base_b, &["node", "identity"]);
-    if !out_a.status.success() {
-        bail!(format!(
-            "node identity on A failed: {}",
-            String::from_utf8_lossy(&out_a.stderr)
-        ));
-    }
-    if !out_b.status.success() {
-        bail!(format!(
-            "node identity on B failed: {}",
-            String::from_utf8_lossy(&out_b.stderr)
-        ));
-    }
-
-    let parse_identity = |output: &[u8]| -> (String, String) {
-        let s = String::from_utf8_lossy(output);
-        let did = s
-            .lines()
-            .find(|l| l.starts_with("DID:"))
-            .map(|l| l.trim_start_matches("DID:").trim().to_string())
-            .unwrap_or_default();
-        let pubkey = s
-            .lines()
-            .find(|l| l.starts_with("pubkey:"))
-            .map(|l| l.trim_start_matches("pubkey:").trim().to_string())
-            .unwrap_or_default();
-        (did, pubkey)
-    };
-
-    let (did_a, pubkey_a) = parse_identity(&out_a.stdout);
-    let (did_b, pubkey_b) = parse_identity(&out_b.stdout);
-
-    if did_a.is_empty() || pubkey_a.is_empty() {
-        bail!("could not parse identity from node A");
-    }
-    if did_b.is_empty() || pubkey_b.is_empty() {
-        bail!("could not parse identity from node B");
-    }
-
-    println!("[demo] node A DID: {did_a}");
-    println!("[demo] node B DID: {did_b}");
-
-    // ── 9. Cross-register peers ───────────────────────────────────────────────
-    println!("[demo] registering nodes as peers of each other …");
-    let addr_b = format!("127.0.0.1:{port_b}");
-    let addr_a = format!("127.0.0.1:{port_a}");
-
-    let out = run_kotton(
-        ipc_a,
-        &base_a,
-        &[
-            "node",
-            "add",
-            "node-b",
-            "--peer-did",
-            &did_b,
-            "--pubkey-hex",
-            &pubkey_b,
-            "--peer-addr",
-            &addr_b,
-            "--user",
-            "demo",
-        ],
-    );
-    if !out.status.success() {
-        bail!(format!(
-            "node add (A->B) failed:\n  stdout: {}\n  stderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    let out = run_kotton(
-        ipc_b,
-        &base_b,
-        &[
-            "node",
-            "add",
-            "node-a",
-            "--peer-did",
-            &did_a,
-            "--pubkey-hex",
-            &pubkey_a,
-            "--peer-addr",
-            &addr_a,
-            "--user",
-            "demo",
-        ],
-    );
-    if !out.status.success() {
-        bail!(format!(
-            "node add (B->A) failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    // ── 10. Write a file on A ─────────────────────────────────────────────────
-    println!("[demo] writing file on node A ...");
-    let file_content = "hello from node A";
-    let out = run_kotton(
-        ipc_a,
-        &base_a,
-        &[
-            "vfs",
-            "write",
-            "local",
-            "/demo.txt",
-            file_content,
-            "--user",
-            "demo",
-        ],
-    );
-    if !out.status.success() {
-        bail!(format!(
-            "vfs write failed:\n  stdout: {}\n  stderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    // ── 11. Configure sync rule on A: push /demo.txt to node-b ───────────────
-    println!("[demo] configuring sync rule on A -> node-b ...");
-    let out = run_kotton(
-        ipc_a,
-        &base_a,
-        &[
-            "sync",
-            "add",
-            "/demo.txt",
-            "--to",
-            "node-b",
-            "--user",
-            "demo",
-        ],
-    );
-    if !out.status.success() {
-        bail!(format!(
-            "sync add failed:\n  stdout: {}\n  stderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    // ── 12. Trigger sync on A and wait for completion ─────────────────────────
-    println!("[demo] syncing A -> B over QUIC (waiting for completion) ...");
-    let out = run_kotton(ipc_a, &base_a, &["sync", "now", "--user", "demo"]);
-    if !out.status.success() {
-        bail!(format!(
-            "sync now failed:\n  stdout: {}\n  stderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    println!(
-        "[demo] sync result: {}",
-        String::from_utf8_lossy(&out.stdout).trim()
-    );
-
-    // ── 13. Read the file on B — sync now blocked until complete ──────────────
-    println!("[demo] reading file on node B ...");
-    let out = run_kotton(
-        ipc_b,
-        &base_b,
-        &["vfs", "read", "local", "/demo.txt", "--user", "demo"],
-    );
-    if !out.status.success() {
-        bail!(format!(
-            "vfs read on B failed:\n  stdout: {}\n  stderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let received = String::from_utf8_lossy(&out.stdout).to_string();
-
-    cleanup(&mut proc_a, &mut proc_b);
-
-    println!();
-    println!("=== DEMO SUCCESS ===");
-    println!("  Node A: {did_a}");
-    println!("  Node B: {did_b}");
-    println!();
-    println!("  Written on A:  {file_content}");
-    println!("  Read on B:     {}", received.trim());
-    println!();
-    if received.trim() != file_content {
-        eprintln!("WARNING: content mismatch (sync may be async — re-run to confirm)");
-        std::process::exit(1);
-    }
-    println!("File transferred A -> B over QUIC.");
-}
-
-/// Bind a UDP socket on :0 and return the OS-assigned port.
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .expect("bind :0 for port probe")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
 /// `kuserd`'s door as a recipe waits on it: the socket path on unix, the pipe name on
 /// Windows.
 #[cfg(unix)]
@@ -1417,30 +513,6 @@ fn kuserd_door_here() -> Door {
     #[cfg(windows)]
     {
         kotton_common::kuserd_ipc_name()
-    }
-}
-
-/// The door of a `kuserd` started with this process's environment plus
-/// `KOTTON_BASE_DIR=base_dir` and `KUSERD_IPC_NAME=ipc_name`, as the demo starts each
-/// node: `kuserd_door_in` over that environment. Until 2026-09-28 this set and restored
-/// the two variables on this process so the process-env rule would answer for another
-/// environment, which is what the `_in` form exists to replace
-/// (`TASK-a-suite-test-and-xtasks-poller-still-derive-kuserds-door-by-a-copy-of-the-rule`).
-fn isolated_kuserd_door(ipc_name: &str, base_dir: &Path) -> Door {
-    #[cfg(unix)]
-    {
-        let base = base_dir.to_string_lossy().into_owned();
-        let env = |key: &str| match key {
-            "KOTTON_BASE_DIR" => Some(base.clone()),
-            "KUSERD_IPC_NAME" => Some(ipc_name.to_string()),
-            _ => std::env::var(key).ok(),
-        };
-        kotton_common::paths::kuserd_door_in(&env).expect("resolve kuserd's door")
-    }
-    #[cfg(windows)]
-    {
-        let _ = base_dir;
-        ipc_name.to_string()
     }
 }
 
@@ -1483,17 +555,6 @@ fn bin_path(name: &str) -> std::path::PathBuf {
     }
 }
 
-/// Run a command and exit with an error if it fails.
-fn run_step(cmd: &mut Command, label: &str) {
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
-    if !status.success() {
-        eprintln!("[xtask] {label} failed");
-        std::process::exit(1);
-    }
-}
-
 /// Send SIGTERM (Unix) or TerminateProcess (Windows) to a process by PID.
 /// Kill all processes with the given executable name (best-effort, silent on failure).
 #[cfg(windows)]
@@ -1521,40 +582,6 @@ fn kill_pid(pid: u32) {
             .args(["-TERM", &pid.to_string()])
             .output();
     }
-}
-
-fn gen_types() {
-    // Resolve the workspace root relative to the xtask crate's manifest directory.
-    // The export dir must be absolute so that the test can write to it regardless
-    // of the cargo working directory.
-    let workspace_root = &out::root();
-    let export_dir = workspace_root
-        .join("packages/types/src")
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.join("packages/types/src"));
-
-    println!("Exporting TS types to {}", export_dir.display());
-
-    let status = Command::new("cargo")
-        .args([
-            "test",
-            "-p",
-            "kotton-wire",
-            "--features",
-            "ts-types",
-            "--",
-            "ts_export::export_ts_bindings",
-        ])
-        .env("TS_RS_EXPORT_DIR", &export_dir)
-        .current_dir(workspace_root)
-        .status()
-        .expect("failed to run cargo test");
-
-    if !status.success() {
-        eprintln!("gen-types failed");
-        std::process::exit(1);
-    }
-    println!("Done. Re-export via packages/types/src/index.ts");
 }
 
 /// Path of the generated CLI reference, relative to the workspace root.
@@ -2018,202 +1045,6 @@ fn collect_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 // ── Provider blindness ────────────────────────────────────────────────────────
-
-/// Run the test suite and fail if it opens a socket that faces the network.
-///
-/// `KOTTON_PAIR_LOCAL_ONLY=1` means *this run opens nothing off this machine* — the
-/// `Justfile` sets it for the whole suite so a Windows or macOS run raises no OS firewall
-/// dialog, which is a GUI prompt a background run sits blocked on. That claim went four
-/// months being false, across two separate sockets found by hand, because no gate could
-/// see a socket.
-///
-/// This is that gate. It runs `cargo test` with `tools/bindwatch` interposed on `bind(2)`
-/// (see that crate's docs for why interception beats a source scan and beats sampling
-/// `/proc/net`), then reports every non-loopback address the run bound and who bound it.
-///
-/// Recording rather than blocking is deliberate: the suite runs to completion and every
-/// violation is reported at once, instead of the first one cascading into unrelated
-/// failures.
-///
-/// Linux-only, by way of `LD_PRELOAD`. Windows and macOS are the platforms that actually
-/// raise the dialog, so the gate is a stand-in for them rather than a check of them — it
-/// says so on those platforms rather than printing a pass it did not earn. Giving it a
-/// second back end (`DYLD_INSERT_LIBRARIES`, or a Detours-style hook) is the seam left open.
-///
-/// Run locally: `cargo xtask bind-check [-- <cargo test args>]`
-fn bind_check(cargo_args: &[String]) {
-    /// The suite's own precondition — set here too so the gate measures what `just test`
-    /// runs, not a laxer variant of it.
-    const LOCAL_ONLY: (&str, &str) = ("KOTTON_PAIR_LOCAL_ONLY", "1");
-
-    let run_tests = |extra: &[(&str, &str)]| -> bool {
-        let mut cmd = Command::new("cargo");
-        cmd.arg("test")
-            .args(cargo_args)
-            .env(LOCAL_ONLY.0, LOCAL_ONLY.1);
-        for (k, v) in extra {
-            cmd.env(k, v);
-        }
-        cmd.status().map(|s| s.success()).unwrap_or_else(|e| {
-            eprintln!("bind-check: could not run cargo test: {e}");
-            std::process::exit(1);
-        })
-    };
-
-    // Compile first, as its own step, so a build failure can be *named* as one.
-    //
-    // Folded together, it could not be: `cargo test` exits non-zero whether the suite
-    // failed or never compiled, and this printed "tests failed (sockets were clean)"
-    // over three consecutive runs in which no test executed. Zero sockets is also what
-    // a build failure produces, so the reassuring half of that sentence was true and
-    // meant nothing — the exact "silence read as success" this gate exists to prevent,
-    // in the gate. Unarmed, too: nothing is measured during the build, so the process
-    // count below now counts test processes rather than rustc invocations.
-    let compiled = {
-        let mut cmd = Command::new("cargo");
-        cmd.arg("test")
-            .arg("--no-run")
-            .args(cargo_args)
-            .env(LOCAL_ONLY.0, LOCAL_ONLY.1);
-        cmd.status().map(|s| s.success()).unwrap_or_else(|e| {
-            eprintln!("bind-check: could not run cargo test --no-run: {e}");
-            std::process::exit(1);
-        })
-    };
-    if !compiled {
-        eprintln!(
-            "bind-check: COMPILATION FAILED — no test ran, so no socket was observed. \
-             This is not a clean run and not a test failure; the compiler error is above."
-        );
-        std::process::exit(1);
-    }
-
-    if !cfg!(target_os = "linux") {
-        // The build already succeeded above, so a failure here is the suite's.
-        // Say what was and was not checked. A gate that quietly does nothing off its home
-        // platform is how a claim rots while the output still reads green.
-        println!(
-            "bind-check: running tests without socket observation — the bind(2) shim is \
-             LD_PRELOAD, so it is Linux-only. Sockets are unchecked on this platform."
-        );
-        std::process::exit(if run_tests(&[]) { 0 } else { 1 });
-    }
-
-    // Build the shim. It is outside the workspace, so this is its own cargo invocation and
-    // its own target dir; release because it sits in front of every bind in the suite.
-    let manifest = Path::new("tools/bindwatch/Cargo.toml");
-    if !manifest.exists() {
-        eprintln!(
-            "bind-check: {} not found. Run from workspace root.",
-            manifest.display()
-        );
-        std::process::exit(1);
-    }
-    // bindwatch is a workspace of its own, so it builds into `out/bindwatch` (or
-    // `CARGO_TARGET_DIR`: a convenience build, decision 0014), and the shim is where cargo
-    // said it put it.
-    let built = out::build_artifacts(
-        Command::new("cargo")
-            .args(["build", "--release", "--quiet", "--manifest-path"])
-            .arg(manifest)
-            .arg("--target-dir")
-            .arg(out::own_target("bindwatch")),
-    )
-    .unwrap_or_else(|| {
-        eprintln!("bind-check: failed to build tools/bindwatch.");
-        std::process::exit(1);
-    });
-    let shim = out::named(&built, "libbindwatch.so")
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            eprintln!("bind-check: built the shim and cargo reported no libbindwatch.so");
-            std::process::exit(1);
-        });
-
-    // In this checkout's own `out/`, so `just clean` takes it, and **never** under
-    // `CARGO_TARGET_DIR`: a cache other checkouts share would give two concurrent
-    // bind-checks one log, and each run deletes it first, so one agent's run could erase
-    // the other's recorded binds and pass it. Absolute because test binaries do not all
-    // share this process's working directory.
-    let log = out::root().join(out::OUT).join("bindwatch.log");
-    let _ = fs::remove_file(&log);
-    if let Some(parent) = log.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let tests_passed = run_tests(&[
-        ("LD_PRELOAD", &shim.to_string_lossy()),
-        ("BINDWATCH_LOG", &log.to_string_lossy()),
-    ]);
-
-    // Absent file means no process ever wrote a line — including the load marker — which is
-    // the "measured nothing" case, not a clean run.
-    let recorded = fs::read_to_string(&log).unwrap_or_default();
-    let mut processes = 0usize;
-    let mut violations: Vec<(String, String)> = Vec::new();
-    for line in recorded.lines() {
-        let mut f = line.split('\t');
-        match (f.next(), f.next(), f.next(), f.next()) {
-            (Some("PROC"), Some(_), Some(_), _) => processes += 1,
-            (Some("BIND"), Some(who), Some(_), Some(addr)) => {
-                violations.push((who.to_string(), addr.to_string()))
-            }
-            _ => {}
-        }
-    }
-
-    // The instrument reporting its own absence. Without this, a statically linked test
-    // binary or a dropped LD_PRELOAD would print a pass over an unmeasured run — the same
-    // failure `read_required` guards against in the constitution-check, and the same one
-    // that let `ss` returning nothing read as a clean suite on 2026-08-21.
-    if processes == 0 {
-        eprintln!(
-            "bind-check: the bindwatch shim never loaded — no process announced itself in \
-             {}. Nothing was measured, so this is a broken gate rather than a clean run. \
-             Check that the test binaries are dynamically linked and that LD_PRELOAD \
-             survives to them.",
-            log.display()
-        );
-        std::process::exit(1);
-    }
-
-    violations.sort();
-    violations.dedup();
-
-    if violations.is_empty() {
-        println!(
-            "bind-check: OK — {processes} process(es) observed, no socket bound off this \
-             machine."
-        );
-        if !tests_passed {
-            eprintln!(
-                "bind-check: the suite compiled and ran, and tests failed. Sockets were \
-                 clean — that is a real finding here, unlike on a run that never built."
-            );
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    eprintln!("NETWORK-FACING SOCKETS ({}):", violations.len());
-    for (who, addr) in &violations {
-        eprintln!("  x {who} bound {addr}");
-    }
-    eprintln!(
-        "\n{processes} process(es) observed. `KOTTON_PAIR_LOCAL_ONLY=1` promises this run \
-         opens nothing off this machine; each address above breaks that promise and is what \
-         raises the firewall dialog on Windows and macOS.\n\n\
-         Bind loopback instead. `kotton_peer::scope` owns the switch and lists what honours \
-         it — inbound listeners take `scope::inbound_bind_ip()`, and an outbound socket \
-         derives its bind from the destination via `kotton_net::provider::transport::bind`. \
-         A socket in a primitive-tier crate cannot reach `scope`, which is a domain's \
-         (docs/design/processes.md, *Crates*): gate it at the \
-         domain-tier caller that constructs it, as `kotton_device::network` does for mDNS. A \
-         test that genuinely needs the network — real multicast, a real interface — is \
-         `#[ignore]`d and run with `-- --include-ignored`."
-    );
-    std::process::exit(1);
-}
 
 /// The vault is the binary in which the apps, the sandbox, the display, inference
 /// and every plaintext verb do not exist (RFC-0084 V1). This holds the dependency half of
@@ -2778,9 +1609,6 @@ fn verb_check_run(root: &Path, args: &[String]) {
             "  no line a person reads names a retired word ({}) but to point to what replaced it",
             retired.iter().map(|r| format!("`{}`", r.was())).collect::<Vec<_>>().join(", ")
         );
-        for (path, word, _, why) in retired_words::STILL_RUNS {
-            println!("  still runs: `{word}` in {path} — {why}");
-        }
         for (noun, verb, why) in verb_check::DEFERRED {
             println!("  deferred: `{noun} {verb}` — {why}");
         }
@@ -3200,97 +2028,5 @@ mod tests {
                  or the invariant it guards will pass vacuously."
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod staging_decision_tests {
-    use super::{should_stage_shell, the_daemon_said_something_the_person_needs, TRAY_NOTE};
-
-    /// **The decision this unit exists to change.** `just desktop::run` stages the build
-    /// it just made, with a user named and without one, because there is one body of the
-    /// shell and every path runs it — the welcome, the lock screen, and the relaunch as a
-    /// user. The run that skipped staging is why a rebuild stopped at the lock screen and
-    /// the desk stayed on whatever the last no-user run left in `system/shell/`.
-    #[test]
-    fn the_desktop_stages_the_shell_on_every_run() {
-        assert!(
-            should_stage_shell(true, None),
-            "the desktop with nobody named must stage: the welcome screen has no registry to resolve a shell in"
-        );
-        assert!(
-            should_stage_shell(true, Some("austin")),
-            "the desktop with a user named must stage too: the name selects an identity, it does not bring a shell of its own"
-        );
-    }
-
-    /// Headless has no window to draw a shell in, so it stages nothing and nothing about
-    /// this change reaches it — its surface is the terminal, and that is untouched.
-    #[test]
-    fn headless_stages_nothing_with_a_user_or_without() {
-        assert!(!should_stage_shell(false, None));
-        assert!(!should_stage_shell(false, Some("austin")));
-    }
-
-    /// **The recipe reads the lines the daemon writes** — and it is one join, not two
-    /// sentences that happen to match today.
-    ///
-    /// `TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`. The recipe
-    /// waits on the daemon and cannot see the window; the only way it learns the window
-    /// closed is by reading `kuserd`'s log. That is a string comparison between two
-    /// crates, and the failure mode of a string comparison between two crates is that
-    /// somebody rewords one side and the line silently stops printing, with nothing red.
-    ///
-    /// So both sentences live in `kotton_common`, `kuserd` logs them and this reads
-    /// them, and the test asserts the matcher answers to the constants rather than to a
-    /// literal copied out of them. A real log line is used, prefix and all, because the
-    /// matcher sees `tracing`'s formatting and not the bare message.
-    #[test]
-    fn the_recipe_reads_the_lines_the_daemon_writes() {
-        let as_logged = |msg: &str| format!("2026-09-22T00:00:00Z  INFO kuserd: {msg}");
-
-        let closed =
-            the_daemon_said_something_the_person_needs(&as_logged(kotton_common::KUID_LEFT_LINE))
-                .expect("the recipe did not recognise the window closing");
-        assert!(
-            closed.contains(kotton_common::KUID_LEFT_LINE),
-            "the recipe reworded the daemon's own sentence: {closed}"
-        );
-        assert!(
-            closed.contains("Quit Kotton from the tray, or Ctrl-C, stops it"),
-            "the person is told the daemon is still running and not how to stop it: {closed}"
-        );
-
-        let quit =
-            the_daemon_said_something_the_person_needs(&as_logged(kotton_common::DAEMON_QUIT_LINE))
-                .expect("the recipe did not recognise the daemon stopping");
-        assert!(quit.contains(kotton_common::DAEMON_QUIT_LINE));
-
-        // And it stays quiet about everything else. The daemon logs hundreds of lines a
-        // run; a matcher that fired on any of them would bury the one that matters.
-        for ordinary in [
-            "System daemon listening on UnixSocket(\"/run/user/1000/kuserd\")",
-            "kuid exited cleanly; stopping supervision",
-            "shutdown complete",
-        ] {
-            assert!(
-                the_daemon_said_something_the_person_needs(&as_logged(ordinary)).is_none(),
-                "the recipe spoke up about an ordinary log line: {ordinary}"
-            );
-        }
-    }
-
-    /// The tray note says where to look, including the place Windows 11 hides it.
-    ///
-    /// `TASK-the-tray-icon-is-a-dark-square-on-a-dark-tray` asks for this sentence by
-    /// name; without the chevron half it is advice to look where the owner already
-    /// looked.
-    #[test]
-    fn the_recipe_says_where_the_tray_icon_is() {
-        assert!(TRAY_NOTE.contains("notification area"));
-        assert!(
-            TRAY_NOTE.contains('^'),
-            "the overflow is where it actually is: {TRAY_NOTE}"
-        );
     }
 }

@@ -29,7 +29,7 @@
 //! exactly `TASK-nothing-checks-the-windows-build`'s example — an `IpcEndpoint`
 //! arm naming a `#[cfg(unix)]` variant unconditionally — and exactly the defect
 //! that prompted it: `tokio::net::unix::OwnedWriteHalf` as a struct field,
-//! shipped 2026-08-27, found by a person running `just desktop::build` on
+//! shipped 2026-08-27, found by a person building on
 //! Windows rather than by anything in the gate.
 //!
 //! It cannot see: a Unix-only type reached through an alias or a re-export, a

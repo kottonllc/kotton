@@ -45,8 +45,8 @@ restate its list.
 ## What it does not hold
 
 - **The integration suite** (`tests/`), which starts the daemons and the relay as processes,
-  is compiled on Windows and run by no workflow on any platform: it runs under `just test` on
-  the contributor's Linux machine, and the pull request records that run's exit. The relay
+  is compiled on Windows and not run there: the check `suite` runs every module of it on Linux
+  on every pull request, and `just test` runs it on a contributor's machine. The relay
   itself is a workspace of its own, released for Linux alone, and is not built on Windows;
   `cargo xtask windows-check`, a grep for Unix-only calls that runs in `just lint`, is what
   still reads it, and says so in its module doc.

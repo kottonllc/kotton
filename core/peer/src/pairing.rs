@@ -2257,8 +2257,7 @@ mod tests {
     /// would succeed whether or not `IPV6_V6ONLY` was ever set — the test would pass
     /// with the flag deleted, which is worse than not running. It binds `::` and
     /// `0.0.0.0` on purpose, and so it is excluded from a run that promised to open
-    /// nothing off this machine. `cargo test -- --include-ignored` runs it, and
-    /// `bind-check` will report the two sockets when it does.
+    /// nothing off this machine. `cargo test -- --include-ignored` runs it.
     #[test]
     #[ignore = "binds :: and 0.0.0.0 — the wildcard is the property under test"]
     fn the_v6_socket_never_yields_v4_mapped_peers() {

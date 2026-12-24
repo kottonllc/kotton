@@ -3,7 +3,7 @@ set working-directory := ".."
 
 # Releases: what a person installs, built once where a toolchain is.
 #
-#   just release::desktop build the desktop --release for this machine's platform, pack it as one archive under out/dist/, and install-test that archive
+#   just release::desktop build the system --release for this machine's platform, pack it as one archive under out/dist/, and install-test that archive
 #
 # The relay and the vault are released by `cargo xtask release-server relay|vault`,
 # which has no recipe here: it is Rust, so there is no shell for a platform to pick
@@ -30,6 +30,6 @@ set working-directory := ".."
 #   just release::desktop --allow-dirty
 #   just release::desktop --no-build          pack what out/target/release already holds
 #
-# Build the desktop --release, pack it as one archive under out/dist/, and install-test it
+# Build the system --release, pack it as one archive under out/dist/, and install-test it
 desktop *args:
     cargo xtask release {{args}}

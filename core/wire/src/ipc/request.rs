@@ -3074,8 +3074,7 @@ impl UserRequest {
     pub fn requires_session(&self) -> bool {
         // `AppInstall` mirrors `target_user_id`: a user-scoped install requires
         // that user's session, but an empty `user_id` is a system/bundled install
-        // (session-less by existing design — the daemon installs bundled apps at
-        // setup; H2 tracks its separate consent gap).
+        // (session-less by existing design; H2 tracks its separate consent gap).
         if let Self::AppInstall { user_id, .. } | Self::AppInstallPreview { user_id, .. } = self {
             return !user_id.is_empty();
         }

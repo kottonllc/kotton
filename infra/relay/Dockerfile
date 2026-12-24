@@ -39,7 +39,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --target-dir /build/target \
   && mkdir -p /out && cp /build/target/release/kotton-relay /out/
 
-# A relay binary handed in (`just stack::prebuilt`, ARTIFACTS=prebuilt).
+# A relay binary handed in, in `infra/prebuilt/` (ARTIFACTS=prebuilt).
 FROM ${RUNTIME_BASE} AS prebuilt
 COPY infra/prebuilt/ /out/
 

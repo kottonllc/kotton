@@ -5,7 +5,7 @@
 //! 1. The kuserd→kuid variants are absent from the user channel's wire surface.
 //! 2. An external client cannot express one to kuserd at all.
 //! 3. kuid has no socket name, because it has no socket.
-//! 4. `sidecar_states` map is seeded with the `"kuid"` key on daemon spawn.
+//! 4. `kuid` is started, and named in `sidecar_states`, only with the display server switched on.
 
 
 use crate::common::TestEnv;
@@ -167,8 +167,9 @@ fn kuid_has_no_socket_name_to_configure() {
 
 /// After the daemon spawns it must be able to serve `DaemonSidecars` without
 /// error.  kuid is a dynamic sidecar (not hard-coded in the static ORDER list),
-/// so it only appears when there are registered apps; this test verifies the
-/// response is well-formed and that the fixed sidecar entries are present.
+/// so it only appears once it has been started, which takes the display server
+/// switched on; this test verifies the response is well-formed and that the
+/// fixed sidecar entries are present.
 #[tokio::test]
 async fn kuid_sidecar_state_seeded_on_spawn() {
     let mut env = TestEnv::spawn().await;
@@ -190,11 +191,66 @@ async fn kuid_sidecar_state_seeded_on_spawn() {
                 "DaemonSidecarsResult must include kuserd self-entry; got: {:?}",
                 sidecars.iter().map(|s| &s.name).collect::<Vec<_>>(),
             );
-            // kuid is not hard-coded in ORDER so it only appears when apps are
-            // registered; on a fresh daemon it is absent — that is correct.
+            // kuid is not hard-coded in ORDER so it only appears once started; on a
+            // fresh daemon the display server is off and it is absent.
             // Just assert the response deserialised successfully (no panic above).
         }
         other => panic!("expected DaemonSidecarsResult, got: {other:?}"),
+    }
+}
+
+/// Whether the daemon has started `kuid`, by its own readout.
+async fn kuid_was_started(client: &mut IpcClient<UserRequest, UserResponse>) -> bool {
+    match client.send(&UserRequest::DaemonSidecars).await.expect("DaemonSidecars send") {
+        UserResponse::DaemonSidecarsResult { sidecars } => sidecars.iter().any(|s| s.name == "kuid"),
+        other => panic!("expected DaemonSidecarsResult, got: {other:?}"),
+    }
+}
+
+/// **An install and a launch start a display server only where it is switched on.**
+///
+/// Both requests name nothing that installs or runs: the display server is seen to before
+/// either is answered, so what they answer is not the subject. The last launch is the same
+/// request with the switch recorded on, so the first half cannot pass by looking somewhere
+/// `kuid` would never show.
+#[tokio::test]
+async fn an_install_or_a_launch_starts_no_display_server_until_it_is_switched_on() {
+    let mut env = TestEnv::spawn().await;
+    env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let token = env.client.session_token.clone().expect("session token");
+    let mut client = auth_client(&env.endpoint, &token).await;
+
+    let install = UserRequest::AppInstall {
+        user_id: USER.into(),
+        manifest_toml: String::new(),
+        wasm_bytes: Vec::new(),
+        approved: Vec::new(),
+        bindings: Vec::new(),
+    };
+    let launch = UserRequest::AppLaunch { app_id: "sh.kotton.absent".into(), launch_args: Vec::new() };
+
+    for request in [&install, &launch] {
+        client.send(request).await.expect("the daemon answers");
+        // The supervisor names `kuid` from a task of its own, so it is given time to.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!kuid_was_started(&mut client).await, "nothing recorded, and {request:?} started kuid");
+    }
+
+    let device_db = env.base_dir.join("system").join("device.db");
+    let db = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(device_db))
+        .await
+        .expect("open device.db");
+    sqlx::query("INSERT OR REPLACE INTO device_config (key, value) VALUES ('display-server.enabled', 'true')")
+        .execute(&db)
+        .await
+        .expect("record the switch");
+    db.close().await;
+
+    client.send(&launch).await.expect("the daemon answers");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !kuid_was_started(&mut client).await {
+        assert!(std::time::Instant::now() < deadline, "switched on, and a launch started no kuid");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
@@ -294,13 +350,11 @@ fn stage_a_shell_for_the_mock() -> tempfile::TempDir {
 /// Install the system shell into `user`'s store by hand, through the person's own
 /// install verb: the fixture manifest (see [`shell_manifest`]) and a placeholder module.
 ///
-/// A desktop build of `kuserd` embeds the shell, and `auto_install_bundled_apps` installs
-/// it on every user-database open by calling this same `app_install`. This repository
-/// builds no shell, so these cases make the same record themselves. `app_install` hashes
-/// and stores the bytes without opening them as a component, and the mock runner never
-/// loads them, so the record is the one a bundled install makes. The by-hand step adds
-/// one thing: it sets the `shell` role when the registry has none, which the bundled
-/// path does for the shell.
+/// This repository builds no shell and the daemon installs none, so these cases make the
+/// record themselves. `app_install` hashes and stores the bytes without opening them as a
+/// component, and the mock runner never loads them, so the record is the one a real shell's
+/// install makes. The by-hand step adds one thing: it sets the `shell` role when the
+/// registry has none.
 async fn install_the_shell_by_hand(client: &mut kotton::KottonClient, user: &str) {
     use crate::common::InstallApprovingAll as _;
     let manifest = std::fs::read_to_string(shell_manifest()).expect("read the shell's manifest");
@@ -963,7 +1017,7 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
         .await
         .expect("create_user");
 
-    // The shell, in the person's store, through the verb the bundled path uses.
+    // The shell, in the person's store, through the person's own install verb.
     install_the_shell_by_hand(&mut env.client, "owner").await;
 
     let resp = env
@@ -1061,7 +1115,7 @@ async fn the_shell_that_follows_an_unlock_carries_the_users_data_mount_and_did()
         .await
         .expect("create_user");
 
-    // The shell, in the person's store, through the verb the bundled path uses.
+    // The shell, in the person's store, through the person's own install verb.
     install_the_shell_by_hand(&mut env.client, "owner").await;
 
     // ── The unlock, through the host the lock screen calls ───────────────────
@@ -1334,7 +1388,7 @@ fn screen_of(resp: kotton_wire::UserResponse) -> (Option<String>, Option<String>
 /// **A device that knows who lives here opens the lock screen, not the welcome.**
 ///
 /// The owner reported this on 2026-09-20: an identity made in the window that
-/// morning, `just desktop::run` that evening, and a screen offering to *create a
+/// morning, the window opened again that evening, and a screen offering to *create a
 /// new identity* — whose one door then refused, because `create_identity` reads
 /// `device/users.json` and `device/users.json` knew.
 ///
@@ -1509,7 +1563,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
             .create_user("owner", crate::common::TEST_PASSPHRASE)
             .await
             .expect("create_user");
-        // The shell, in the person's store, through the verb the bundled path uses.
+        // The shell, in the person's store, through the person's own install verb.
         install_the_shell_by_hand(&mut client, "owner").await;
         serving.abort();
     }

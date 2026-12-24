@@ -1,6 +1,6 @@
 [build]
 # Every build output lives under one gitignored `out/` at the repository root — the
-# workspace's here, xtask's, each guest app's, the relay's, bindwatch's, the merge gate's
+# workspace's here, xtask's, the relay's, the merge gate's
 # (`out/merge`), the release builds' (`out/release`) and the release archives (`out/dist`)
 # beside it (`xtask/src/out.rs` hands cargo the rest; `cargo xtask out <what>` prints each).
 # A relative path in a config file resolves against the directory holding `.cargo/`, so
@@ -44,11 +44,6 @@ xtask-docs = "run --manifest-path xtask/Cargo.toml --target-dir out/xtask --feat
 linker = "rust-lld.exe"
 
 [env]
-# stylo (Blitz CSS engine) requires Python 3 for its build script.
-# python.exe on Windows resolves to a Windows Store stub; point stylo at the
-# real interpreter installed by scoop.
-PYTHON3 = { value = "python3", force = false }
-
 # OpenSSL — prefer the system OpenSSL over a from-source build.
 # bundled-sqlcipher links against system OpenSSL; OPENSSL_NO_VENDOR prevents
 # openssl-sys from triggering a Perl-based vendored build in any shell.

@@ -125,7 +125,7 @@ mod tests {
     /// RFC-0087 stage 2, whose `just test` went red on it.
     ///
     /// **And `out`**, where every build output has lived since 2026-09-26 — the
-    /// workspace's, xtask's, the guest apps' and the relay's, each holding the same
+    /// workspace's, xtask's and the relay's, each holding the same
     /// generated `.rs` (`crate::out`). `target` and `target-*` stay, for a checkout that
     /// still carries the trees from before.
     fn is_build_output(name: &str) -> bool {

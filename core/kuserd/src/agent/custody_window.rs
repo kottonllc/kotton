@@ -954,20 +954,13 @@ pub async fn open_person(
 /// **And the same rebuild is where `agent.db` first opens in this daemon's
 /// life for an identity that was locked at boot.** `user_agent_db` refused
 /// with *account is locked* while no key was resolvable
-/// (`open_user_agent_db`'s `Locked` arm), so the boot pass's own
-/// `auto_install_bundled_apps` never ran for this person, and nothing since
-/// has retried it — a fresh identity gets every bundled app and a returning,
-/// locked one does not, until the next restart repeats the same miss. Once
-/// the CEK is back, `agent.db` can open, so the install runs here, once,
-/// the same call the boot and create-identity doors make and not a copy of it —
-/// idempotent as it always was, so an identity already carrying every bundled
-/// app pays only the hash check.
+/// (`open_user_agent_db`'s `Locked` arm). Once the CEK is back it opens here.
 ///
 /// **And the account's event log starts here again.** A lock stops it
 /// ([`forget_open_databases`]) and a daemon that booted with the account locked
 /// never started it, because `agent.db` would not open; this is the first point
 /// after either at which the pool opens with the key, so the log is started
-/// beside the install, chained under the restored key.
+/// here, chained under the restored key.
 ///
 /// Rebuilds where the resident store holds no key, or where none is resident
 /// because a close dropped it ([`rebuild_cold`]), and nowhere else: unlocking an
@@ -1015,17 +1008,15 @@ async fn rekey_resident_store(
             )
             .await
             {
-                Ok(user_db) => {
-                    super::auto_install_bundled_apps(&user_db, base, user_id, runtime.secrets())
-                        .await;
+                Ok(_) => {
                     super::spawn_user_event_log(runtime, user_dbs, base, event_log_tasks, user_id)
                         .await;
                 }
                 Err(e) => tracing::warn!(
                     user_id,
                     error = %e,
-                    "unlocked, but the database could not be opened to install this \
-                     daemon's bundled apps; the next restart will retry"
+                    "unlocked, but the database could not be opened, so this account's \
+                     event log was not started"
                 ),
             }
             true

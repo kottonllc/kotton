@@ -127,18 +127,9 @@ async fn created_answer(
             let _ = device_users::register(base, &user_id, &result.did, copied.as_deref());
             let token = uuid::Uuid::new_v4().to_string();
             sessions::insert(sessions, token.clone(), user_id.clone());
-            // **The apps come with the identity, not with the recipe that made it.**
-            //
-            // The daemon's constructor seeds bundled apps for every user it finds at
-            // boot, which covers a returning one and misses a new one entirely — an
-            // identity created after startup would have no shell and no editor until the
-            // next restart. This is the door every creation passes through, so it is where the
-            // apps are given.
-            //
-            // Failure is reported and does not unwind the identity. The person has a real
-            // identity either way; what they lack is a surface, and the next boot's seeding
-            // pass installs it. Destroying a just-created identity because an app did not
-            // install would be the worse of the two.
+            // **The identity's database opens here, and its event log starts.** A failure is
+            // reported and does not unwind the identity: the person has a real identity
+            // either way, and the next start opens the database again.
             match crate::db::user_db::user_agent_db(
                 user_dbs,
                 base,
@@ -148,14 +139,7 @@ async fn created_answer(
             )
             .await
             {
-                Ok(user_db) => {
-                    super::super::auto_install_bundled_apps(
-                        &user_db,
-                        base,
-                        &user_id,
-                        runtime.secrets(),
-                    )
-                    .await;
+                Ok(_) => {
                     // This is the first point this identity's `agent.db` opens with a
                     // key, the same reason `rekey_resident_store` starts the log here, so
                     // an identity made in a running daemon keeps an event log.
@@ -171,8 +155,8 @@ async fn created_answer(
                 Err(e) => {
                     tracing::error!(
                         %user_id, error = %e,
-                        "created the identity but could not open its database to install its \
-                         apps; it will have no shell until the next daemon start"
+                        "created the identity but could not open its database; it keeps no \
+                         event log until the next daemon start"
                     );
                 }
             }
