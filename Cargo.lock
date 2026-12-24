@@ -7679,6 +7679,7 @@ dependencies = [
  "kotton-cli",
  "kotton-common",
  "kotton-pty-drive",
+ "kotton-wire",
  "serde_json",
  "syn 2.0.119",
  "tempfile",

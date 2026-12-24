@@ -646,6 +646,15 @@ pub(crate) const NEEDS: &[Need] = &[
     },
 ];
 
+/// Whether the Rust target `target` is installed: [`Probe::Target`]'s question, which
+/// `release-server` asks too before it builds.
+pub(crate) fn target_installed(target: &str) -> bool {
+    Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == target))
+}
+
 /// What a probe found.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Verdict {
@@ -677,16 +686,7 @@ fn check(probe: &Probe) -> Verdict {
                 .is_ok_and(|o| o.status.success()),
         ),
         Probe::OnPath(b) => verdict(on_path(b)),
-        Probe::Target(t) => verdict(
-            Command::new("rustup")
-                .args(["target", "list", "--installed"])
-                .output()
-                .is_ok_and(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|l| l.trim() == *t)
-                }),
-        ),
+        Probe::Target(t) => verdict(target_installed(t)),
         Probe::PkgConfig(lib) => match pkg_config_exists("pkg-config", lib) {
             Some(exists) => verdict(exists),
             None => Verdict::Unknown(

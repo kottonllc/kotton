@@ -13,6 +13,9 @@ kotton-pty-drive = { path = "../tools/pty-drive" }
 # Single source of truth for the daemon socket path — avoids re-implementing (and
 # drifting from) the resolver, which broke macOS onboarding (long $TMPDIR socket).
 kotton-common = { path = "../core/common" }
+# `InstanceLine`, the one reader and printer of an instance's line, which `kotton enrol` reads
+# by: `release-server-test` reads the line an install printed by it too. No tokio, no SQLite.
+kotton-wire = { path = "../core/wire" }
 # Where cargo put a build's output, read from `cargo metadata` and from a build's own
 # JSON messages rather than composed from a layout (`src/out.rs`).
 serde_json = { workspace = true }

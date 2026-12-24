@@ -107,6 +107,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kotton_wire::ipc::OperatedService;
+use kotton_wire::line::InstanceLine;
+
 use crate::release::{self, Revision};
 
 /// One server this releases.
@@ -371,6 +374,13 @@ pub fn release_server(workspace_root: &Path, args: &[String]) {
     // (`TASK-the-release-gates-parser-presence-refusals-guard-what-the-differentials-run-now-proves`).
     if let Some(why) = systemds_parser_refusal(systemds_parser::find()) {
         eprintln!("release-server: {why}\n  nothing was built.");
+        std::process::exit(1);
+    }
+
+    // Beside it, and before the differential's own builds: a build for a target whose standard
+    // library is not here fails, and the minutes before it are lost.
+    if !no_build && !crate::doctor::target_installed(&target) {
+        eprintln!("release-server: the Rust target {target} is not installed\n  install it: rustup target add {target}\n  nothing was built.");
         std::process::exit(1);
     }
 
@@ -1313,6 +1323,22 @@ fn instance_line<'a>(server: &Server, said: &'a str) -> Result<&'a str, String> 
     Ok(last)
 }
 
+/// That `line`, read by the decoder `kotton enrol` reads it by, is `server`'s and says it is
+/// reached at `given`, on the port its settings name: the relay at `http://<given>:7700`, the
+/// vault at `<given>:7710`.
+fn names_address(server: &Server, line: &str, given: &str) -> Result<(), String> {
+    let read = InstanceLine::parse(line).map_err(|e| format!("the {}'s line is not one `kotton enrol` reads, {e}: {line}", server.name))?;
+    let (kind, want) = if server.name == VAULT.name {
+        (OperatedService::Vault, format!("{given}:7710"))
+    } else {
+        (OperatedService::Relay, format!("http://{given}:7700"))
+    };
+    if read.kind != kind || read.texts() != [want.as_str()] {
+        return Err(format!("the {}'s line says it is a {} reached at {:?}, not at {want}: {line}", server.name, read.kind.word(), read.texts()));
+    }
+    Ok(())
+}
+
 /// That install.sh's `create` ran as the service's user, read from what it left before
 /// anything of this test touches it: install.sh asked `runuser -u kotton-<name> --` for
 /// it, and — with `uid`, where that user is the uid — the state directory is the uid's and
@@ -1429,12 +1455,7 @@ fn install_addressed(archive: &Path, server: &Server, root: &Path, uid: Option<u
     }
     let said = String::from_utf8_lossy(&out.stdout);
     let last = instance_line(server, &said)?;
-    let hint = last.rsplit_once('@').map(|(_, h)| h).unwrap_or("");
-    if !hint.contains(GIVEN_ADDR) {
-        return Err(format!(
-            "install.sh, given KOTTON_PUBLIC_ADDR={GIVEN_ADDR}, ended on a line that does not name it after its `@`: {last}\n{said}"
-        ));
-    }
+    names_address(server, last, GIVEN_ADDR).map_err(|e| format!("install.sh, given KOTTON_PUBLIC_ADDR={GIVEN_ADDR}: {e}\n{said}"))?;
     if server.name == RELAY.name {
         let advertise = format!("--advertise http://{GIVEN_ADDR}:");
         let asked = system.asked();
@@ -1558,11 +1579,7 @@ fn install_host_into(archive: &Path, root: &Path, uid: Option<u32>, addr: Option
         holds_its_install(root, server, &system)?;
         match addr {
             None => wrote_no_address(root, server)?,
-            Some(a) => {
-                if !line.rsplit_once('@').is_some_and(|(_, hint)| hint.contains(a)) {
-                    return Err(format!("given KOTTON_PUBLIC_ADDR={a}, the host's line names the {} without it after its `@`: {line}", server.name));
-                }
-            }
+            Some(a) => names_address(server, line, a).map_err(|e| format!("the host's install.sh, given KOTTON_PUBLIC_ADDR={a}: {e}"))?,
         }
     }
     if addr.is_none() {
@@ -4029,6 +4046,27 @@ mod tests {
             assert!(out.status.success(), "{}", release::said(&out));
             let said = String::from_utf8_lossy(&out.stdout);
             assert_eq!(said.lines().filter(|l| l.trim() == again).count(), 1, "{how:?}: {said}");
+        }
+    }
+
+    /// **A line's address is read as `kotton enrol` reads it, and compared with the one given**:
+    /// the line an instance prints passes; one naming another address or none, the other
+    /// server's, and one holding the address as plain text are refused.
+    #[test]
+    fn a_lines_address_is_read_by_the_clients_decoder() {
+        let line = |kind, at: &str| InstanceLine::new(kind, at, [7; 32]).unwrap().to_text();
+        let relay = line(OperatedService::Relay, &format!("http://{GIVEN_ADDR}:7700"));
+        let vault = line(OperatedService::Vault, &format!("{GIVEN_ADDR}:7710"));
+        names_address(&RELAY, &relay, GIVEN_ADDR).unwrap();
+        names_address(&VAULT, &vault, GIVEN_ADDR).unwrap();
+        for (server, wrong) in [
+            (RELAY, line(OperatedService::Relay, &format!("http://{SSH_ARRIVED_AT}:7700"))),
+            (RELAY, line(OperatedService::Relay, "")),
+            (RELAY, vault.clone()),
+            (VAULT, line(OperatedService::Vault, &format!("{SSH_ARRIVED_AT}:7710"))),
+            (VAULT, format!("kotton-instance:vault:{VAULT_OPERATOR_KEY}@{GIVEN_ADDR}:7710")),
+        ] {
+            assert!(names_address(&server, &wrong, GIVEN_ADDR).is_err(), "{}: {wrong}", server.name);
         }
     }
 

@@ -130,10 +130,12 @@ it:
 Its last output is the host's line, one row naming both instances:
 
 ```text
-kotton-instance:relay:<the relay's key>@http://<ip>:7700 kotton-instance:vault:<the vault's key>@<ip>:7710
+kotton-instance:relay:<the relay's key>@0101000800011e14c000020a kotton-instance:vault:<the vault's key>@01020007011e1ec000020a
 ```
 
-The line confers nothing: it says where each instance is and which key to expect there.
+This one is of a host at `192.0.2.10`: after each `@` is where that instance is reached, in
+hexadecimal, here `http://192.0.2.10:7700` and `192.0.2.10:7710`. The line confers nothing: it
+says where each instance is and which key to expect there.
 
 **Behind NAT or on a floating IP**, devices dial an address the ssh session did not arrive at.
 Give that one in front of the second line —
