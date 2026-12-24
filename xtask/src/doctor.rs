@@ -4,10 +4,9 @@
 //! ## Why
 //!
 //! `CONTRIBUTING.md` says `just lint` and `just test` must both pass, and that running them
-//! *"is not optional."* Measured against a fresh container on 2026-08-25, neither can run:
-//! `just` is not installed and nothing says to install it, `just test` fails on three system
-//! libraries, `wasm32-wasip2` is absent, and a missing `rg` makes `measure-check` pass while
-//! verifying nothing.
+//! *"is not optional."* On a fresh container neither can run: `just` is not installed, the
+//! encrypted database finds no OpenSSL to link, and a check that searches with `rg` has
+//! nothing to search with.
 //!
 //! Those facts were written down — in `ADVISORY.md`, whose own rule is that entries are
 //! **deleted when they stop being true**. A permanent prerequisite kept in a file designed to
@@ -17,42 +16,31 @@
 //!
 //! ## Tiers, because not everyone needs everything
 //!
-//! Blocking a documentation fix on the GTK stack is how a contributor decides the project is
-//! not worth the afternoon. So each requirement names the *smallest* thing it gates:
+//! Blocking a documentation fix on a musl toolchain is how a contributor decides the project
+//! is not worth the afternoon. So each requirement names the *smallest* thing it gates:
 //!
 //! | tier | what it unblocks |
 //! |---|---|
 //! | [`Tier::Lint`] | `just lint` — the gate every branch must pass |
 //! | [`Tier::Test`] | `just test` — the suite |
-//! | [`Tier::Build`] | `cargo xtask release` — the desktop's archive |
-//! | [`Tier::Desktop`] | `just desktop::run` — the window |
+//! | [`Tier::Build`] | `cargo xtask release` — the system's archive |
 //! | [`Tier::Server`] | `cargo xtask release-server` — a host's two archives |
 //!
-//! The first four are a ladder: `doctor` always *reports* all four and only *fails* on the
-//! one asked for, so you can see the whole picture without being blocked by the part you do
-//! not need yet. The build rung is what separates *building* the window from *running* it:
-//! the GTK stack is linked by a build and asked of no display, so `desktop` lists it and a
-//! runner with no window manager, no GPU and no framebuffer can still be held to it.
+//! The first two are a ladder: `doctor` always *reports* both and only *fails* on the one
+//! asked for, so you can see the whole picture without being blocked by the part you do not
+//! need yet.
 //!
-//! **`build` and `server` are each also asked for alone**, and reported with nothing else
-//! when they are. Building the desktop's archive needs `clang`, `pkg-config`, OpenSSL and the
-//! `wasm32-wasip2` target, which sit on the lint and test rungs, and needs none of `just`,
-//! `rg`, `git` or the settings parser that those rungs also ask for; so a row names the other
-//! tiers that read it (`Need::also`) and the lone report draws on them, rather than
-//! restating the rows or asking a release runner for tools it never runs. The release
-//! workflow installs what `doctor --tier build` names and then runs it.
+//! **`build` and `server` are beside the ladder, not on it**, and each is reported only when
+//! it is asked for, with nothing else. Building the system's archive needs a C compiler,
+//! `pkg-config` and OpenSSL, which sit on the lint rung, and needs none of `just`, `rg` or
+//! `git`, which that rung also asks for; so a row names the other tiers that read it
+//! (`Need::also`) and the lone report draws on them, rather than restating the rows or asking
+//! a release runner for tools it never runs. The release workflow installs what
+//! `doctor --tier build` names and then runs it.
 //!
-//! **`server` is beside the ladder, not on it**, and is reported only when it is asked for.
-//! Building a host's release needs none of the desktop's GTK and none of the suite's wasm
-//! target, and a contributor fixing a doc needs no musl toolchain — printing each tier's
-//! paste block to the other is how a report stops being believed. The rows are what
-//! `xtask/src/release_server.rs` builds with, and the words each fix uses are the words
-//! `docs/use/build-a-release.md` uses (`the_server_fixes_are_the_guides_words`): the owner
-//! once met a missing musl target that the old single runbook named in its step 5 and
-//! not in the block at its top, and prose only some readers reach is not a
-//! prerequisite list — the guide opens with it now. The build tier's rows are held to that
-//! same guide, and to `docs/use/linux.md` as well, since the window's contributor installs
-//! them from there.
+//! A contributor fixing a doc needs no musl toolchain: printing each tier's paste block to
+//! the other is how a report stops being believed. The server rows are what
+//! `xtask/src/release_server.rs` builds with.
 //!
 //! ## The rule this exists to hold
 //!
@@ -70,7 +58,6 @@ pub enum Tier {
     Lint,
     Test,
     Build,
-    Desktop,
     Server,
 }
 
@@ -80,7 +67,6 @@ impl Tier {
             Tier::Lint => "lint",
             Tier::Test => "test",
             Tier::Build => "build",
-            Tier::Desktop => "desktop",
             Tier::Server => "server",
         }
     }
@@ -89,7 +75,6 @@ impl Tier {
             "lint" => Some(Tier::Lint),
             "test" => Some(Tier::Test),
             "build" => Some(Tier::Build),
-            "desktop" => Some(Tier::Desktop),
             "server" => Some(Tier::Server),
             _ => None,
         }
@@ -101,13 +86,13 @@ impl Tier {
         match self {
             Tier::Server => &[Tier::Server],
             Tier::Build => &[Tier::Build],
-            _ => &[Tier::Lint, Tier::Test, Tier::Build, Tier::Desktop],
+            Tier::Lint | Tier::Test => &[Tier::Lint, Tier::Test],
         }
     }
     /// Whether a report for `self` lists `need`, drawn under `tier` — the tier the report
     /// is showing. A row is listed under its own tier, and under each tier it names in
-    /// `also` when that tier is the one asked for alone (`Build`): the part of the lint and
-    /// test rungs the archive's build reads, without `just`, `rg` or `git`.
+    /// `also` when that tier is the one asked for alone (`Build`): the part of the lint rung
+    /// the archive's build reads, without `just`, `rg` or `git`.
     fn lists(self, need: &Need, tier: Tier) -> bool {
         need.tier == tier || (self.shown() == [tier] && need.also.contains(&tier))
     }
@@ -117,85 +102,13 @@ impl Tier {
 enum Probe {
     /// A binary that answers `--version` on `PATH`.
     Bin(&'static str),
-    /// A binary that exists on `PATH`, found without running it — for a tool that
-    /// opens the display before it answers anything, so `--version` on a shell with
-    /// no display reports "not installed" for a tool that is (`xprop`, 2026-09-17).
+    /// A binary that exists on `PATH`, found without running it, for a tool
+    /// whose `--version` is another tool's answer (`musl-gcc`, a wrapper around `gcc`).
     OnPath(&'static str),
     /// A rustup target, from `rustup target list --installed`.
     Target(&'static str),
     /// A C library, from `pkg-config --exists`.
     PkgConfig(&'static str),
-    /// A shared library with no pkg-config file, from `ldconfig -p`.
-    ///
-    /// `libxdo` is the reason this exists. It ships **no `.pc` file**, so
-    /// `pkg-config --exists libxdo` fails whether or not the library is installed — this
-    /// reported it missing on a machine where `dpkg` said `ii` and `kuid` had just linked
-    /// against it. A probe that cannot succeed is worse than no probe: it sends someone to
-    /// install a thing they already have.
-    ///
-    /// It answers whether a library can be *loaded*, since `ldconfig` lists the versioned
-    /// name. That is the right question for a run-time library; for one the build links,
-    /// ask the linker with [`Probe::Links`] — `libxdo` moved there (#135).
-    Lib(&'static str),
-    /// A C library the **linker** can find as `-l<name>`, asked of the linker itself:
-    /// `cc` links an empty `main` against it.
-    ///
-    /// This is the build's own question. `cargo` ends in `cc … -lxdo`, which resolves the
-    /// unversioned `libxdo.so` that only the `-dev` package installs; the run-time package
-    /// installs `libxdo.so.3` and nothing the linker will take. [`Probe::Lib`] reads
-    /// `ldconfig -p`, which lists the versioned name and so answers "can it be loaded", a
-    /// different question: it passed on a machine that had the run-time library and no
-    /// headers, and the build then failed on `-lxdo` (#135). Asking `cc` also honours
-    /// whatever `LIBRARY_PATH` and multiarch directories this machine's compiler searches,
-    /// which a list of paths here would only approximate. It is for a library with no
-    /// `.pc` file ([`Probe::PkgConfig`] is the better question where there is one) that
-    /// the build links; a library only loaded at run time keeps [`Probe::Lib`].
-    Links(&'static str),
-    /// A window manager owns `$DISPLAY`.
-    ///
-    /// Not an installed thing — a *running* one, and the only requirement here
-    /// that is. It earns its place because of how it fails: X11 with no window
-    /// manager assigns keyboard focus to nobody, so kuid's window receives no key
-    /// events at all. The pointer still works, every menu and dock item still
-    /// responds to a click, and a screenshot looks perfect. You simply cannot
-    /// type, and nothing anywhere says why.
-    ///
-    /// winit cannot paper over it: its `focus_window` sends `_NET_ACTIVE_WINDOW`
-    /// to the root window, which is a request *to a window manager*. With none
-    /// running there is nobody to answer, so a client cannot focus itself.
-    /// Measured 2026-08-26, after an afternoon spent looking for the bug in the
-    /// input path.
-    ///
-    /// Skipped where it cannot apply: no `$DISPLAY` means no X session to check,
-    /// and macOS and Windows do not use one.
-    WindowManager,
-    /// A **hardware** Vulkan device, from `vulkaninfo --summary`.
-    ///
-    /// `DEC-0076`: the window renders on the GPU, and a machine that offers no hardware
-    /// adapter gets no window at all — a checkout runs `just headless::run`, and an
-    /// installed archive runs `kotton --help` at a terminal against the daemon already
-    /// running, which is what kuid's own refusal says. That is the one
-    /// requirement on this list whose absence is not a missing package, and it earns its
-    /// row the way the window-manager row does: by how it fails without one. A machine
-    /// that has a GPU, cannot reach it, and says so nowhere cost three separate stretches
-    /// of confusion in one day on the owner's WSL2 machine — the slow window, then a panic,
-    /// then an afternoon of backend archaeology — and every one of them would have been a
-    /// line in this report
-    /// (`TASK-the-shipped-window-renders-on-the-gpu-or-does-not-open`).
-    ///
-    /// **It reports `unknown` rather than `missing` when `vulkaninfo` is absent**, on the
-    /// same rule as [`Probe::WindowManager`]: the tool is how the question is asked, not
-    /// the thing being asked about, so its absence means *nobody asked*.
-    ///
-    /// Linux only, and the two platforms it skips are skipped for different reasons.
-    /// macOS renders through Metal, which every Mac wgpu supports has, so there is
-    /// nothing to ask. Windows renders through DX12, which `vulkaninfo` does not answer
-    /// for and which this checkout ships no tool to ask about at all — a row that always
-    /// said `unknown` there would make `doctor --tier desktop` exit non-zero on every
-    /// Windows machine, which is the "cannot tell reads as fine" failure inverted into a
-    /// report nobody believes. A Windows machine with no usable adapter learns it from
-    /// kuid's own refusal at startup, which says `Run \`kotton --help\` at a terminal`.
-    HardwareGpu,
     /// This machine is running the named `target_os`. For the one requirement that is not
     /// a package: the server release is built on Linux, and nobody has built it anywhere
     /// else.
@@ -206,43 +119,6 @@ enum Probe {
     /// one machine. No `.pc` file and, on Debian, no `ldconfig` entry: it lives under
     /// `…/systemd/`, outside the loader's path.
     SystemdsLibrary,
-}
-
-/// Whether `vulkaninfo --summary`'s output names a device that is not a software one.
-///
-/// `None` where the question was not answered at all: no `deviceType` line means
-/// `vulkaninfo` printed something this does not understand, and guessing from that is
-/// how a probe comes to report `missing` on a machine that is fine.
-///
-/// A free function so the parse is tested against real output rather than against a
-/// machine — including the output that made this row worth having, which came off a machine
-/// with an RTX 4070 Ti in it:
-///
-/// ```text
-/// GPU0: deviceType = PHYSICAL_DEVICE_TYPE_CPU   deviceName = llvmpipe
-/// ```
-fn vulkan_has_hardware(summary: &str) -> Option<bool> {
-    let mut saw_a_device = false;
-    let mut hardware = false;
-    for line in summary.lines() {
-        let Some((_, kind)) = line.split_once("deviceType") else {
-            continue;
-        };
-        // `deviceName` also contains the string on one-line summaries, so take the value
-        // after the `=` rather than the rest of the line.
-        let Some((_, kind)) = kind.split_once('=') else {
-            continue;
-        };
-        saw_a_device = true;
-        // Everything but `PHYSICAL_DEVICE_TYPE_CPU` is hardware, for the reason
-        // `gpu_verdict` in kuid accepts everything but `DeviceType::Cpu`: a software
-        // rasteriser says so about itself, and a rule that refuses what it cannot name
-        // turns away the device that has not shipped yet.
-        if !kind.trim_start().starts_with("PHYSICAL_DEVICE_TYPE_CPU") {
-            hardware = true;
-        }
-    }
-    saw_a_device.then_some(hardware)
 }
 
 /// How a requirement is installed — by installer, not by command line — so the report
@@ -265,9 +141,6 @@ pub(crate) enum Fix {
     Winget(&'static str),
     /// `xcode-select --install`
     Xcode,
-    /// A command line printed as it is, on a line of its own — for the thing that
-    /// has to be *run* after it is installed.
-    Shell(&'static str),
 }
 
 pub(crate) struct Need {
@@ -276,13 +149,11 @@ pub(crate) struct Need {
     pub(crate) tier: Tier,
     /// The `target_os` values this applies to. Empty means every platform.
     ///
-    /// Without it every requirement was checked everywhere, and the whole desktop
-    /// tier is Linux-specific: `pkg-config --exists gtk+-3.0` fails on a Mac that
-    /// renders through Cocoa, `ldconfig` does not exist there at all so
-    /// `Probe::Lib` answers unknown about a library that was never needed, and an
-    /// `apt-get` line is not advice on any of it. Telling a macOS contributor to
-    /// install four things their build does not use is worse than saying nothing,
-    /// because the point of this file is to be believed.
+    /// Without it every requirement would be checked everywhere, and most are Linux's: no
+    /// systemd parser exists on a Mac, `pkg-config` is not how Windows finds a library, and an
+    /// `apt-get` line is not advice on either. Telling a contributor to install things their
+    /// build does not use is worse than saying nothing, because the point of this file is to
+    /// be believed.
     pub(crate) only: &'static [&'static str],
     /// Other tiers that ask for this same row, for a report on one of them **alone**
     /// (`doctor --tier build`). The row stays in its own tier, so the ladder lists it once;
@@ -310,9 +181,7 @@ pub(crate) const NEEDS: &[Need] = &[
         only: &[],
         also: &[],
         breaks: "`just lint` and `just test` cannot be invoked at all",
-        // The platform's own package manager where its page sets the machine up with one:
-        // `docs/use/macos.md` brews `just` and `docs/use/windows.md` scoops it, and a
-        // `cargo install` there is a second route to a tool the page already installed.
+        // The platform's own package manager where it has one.
         fix: &[
             ("macos", Fix::Brew("just")),
             ("windows", Fix::Scoop("just")),
@@ -332,11 +201,10 @@ pub(crate) const NEEDS: &[Need] = &[
             ("", Fix::Cargo("ripgrep")),
         ],
     },
-    // The four below are what `cargo clippy --all-targets` on the workspace links on Linux
-    // with no window feature on: `tools/css-support` is a member with no feature gate, and
-    // its CSS engine reaches fontconfig; the encrypted database's bundled SQLCipher links
-    // the system OpenSSL (`OPENSSL_NO_VENDOR`, `.cargo/config.toml`); both are found by
-    // pkg-config and built by a C compiler. The lint workflow installs what this tier
+    // The three below are what `cargo clippy --all-targets` on the workspace builds with on
+    // Linux: the encrypted database's bundled SQLCipher links the system OpenSSL
+    // (`OPENSSL_NO_VENDOR`, `.cargo/config.toml`), which pkg-config finds, and a C compiler
+    // builds it and every other C source. The lint workflow installs what this tier
     // names and nothing else, so a library the gate links that is not here fails every
     // pull request on a bare runner before any check runs.
     Need {
@@ -356,15 +224,6 @@ pub(crate) const NEEDS: &[Need] = &[
         also: &[Tier::Build],
         breaks: "every crate that compiles C fails; clippy stops",
         fix: &[("linux", Fix::Apt("build-essential"))],
-    },
-    Need {
-        what: "fontconfig",
-        probe: Probe::PkgConfig("fontconfig"),
-        tier: Tier::Lint,
-        only: &["linux"],
-        also: &[Tier::Build],
-        breaks: "fontconfig-sys's build script fails; clippy stops at it",
-        fix: &[("linux", Fix::Apt("libfontconfig-dev"))],
     },
     Need {
         what: "openssl",
@@ -389,55 +248,16 @@ pub(crate) const NEEDS: &[Need] = &[
         ],
     },
     Need {
-        what: "wasm32-wasip2 target",
-        probe: Probe::Target("wasm32-wasip2"),
-        tier: Tier::Test,
-        only: &[],
-        also: &[Tier::Build],
-        breaks: "nothing under guest/ compiles",
-        fix: &[("", Fix::Rustup("wasm32-wasip2"))],
-    },
-    Need {
-        // The **wasm** half, not the native one: `ring`'s build script uses cc-rs, which
-        // reaches for clang on wasm targets because neither gcc nor MSVC can emit wasm at
-        // all. Learned 2026-09-11 in `infra/Dockerfile`, whose comment says *every machine
-        // that had built this before happened to have clang already* — and then written
-        // only there, so the same error was met on Windows on 2026-09-17, six days later.
-        // A row here is the lesson reaching the tool that could have said it.
-        what: "clang",
-        probe: Probe::Bin("clang"),
-        tier: Tier::Test,
-        only: &[],
-        also: &[Tier::Build],
-        breaks: "ring's build script fails, so nothing under guest/ builds",
-        fix: &[
-            ("linux", Fix::Apt("clang")),
-            ("macos", Fix::Xcode),
-            // `scoop`, not `winget`, because `docs/use/windows.md` sets up this machine
-            // with scoop and names `llvm` in the same line as openssl, python, just and
-            // ripgrep. The first version of this row said `winget install LLVM.LLVM` — in
-            // the same commit that added `llvm` to that scoop line. One dependency, one
-            // commit, two package managers.
-            ("windows", Fix::Scoop("llvm")),
-        ],
-    },
-    Need {
+        // `just test` on Linux: the settings differential (`infra/relay` and `kvaultd`'s
+        // tests, both Linux-only) calls systemd's own parser through it, and fails without it
+        // unless the machine declares `KOTTON_NO_SYSTEMD_PARSER`. The parser is the row below.
         what: "python3",
         probe: Probe::Bin("python3"),
-        // Lint, not Test: the workspace clippy runs stylo's build script through
-        // `tools/css-support`, so the gate needs it before any test does.
-        tier: Tier::Lint,
-        only: &[],
-        also: &[Tier::Build],
-        breaks: "the stylo CSS build script fails; clippy stops at it",
-        fix: &[
-            ("linux", Fix::Apt("python3")),
-            // The command line tools bring `python3`, and `docs/use/macos.md` installs them
-            // first for the C toolchain. This said `brew install python` until 2026-09-29,
-            // which the page never says.
-            ("macos", Fix::Xcode),
-            ("windows", Fix::Scoop("python")),
-        ],
+        tier: Tier::Test,
+        only: &["linux"],
+        also: &[],
+        breaks: "the settings differential fails; it cannot call the parser",
+        fix: &[("linux", Fix::Apt("python3"))],
     },
     Need {
         // `just test` on Linux: the settings differential (`infra/relay` and `kvaultd`'s
@@ -453,114 +273,6 @@ pub(crate) const NEEDS: &[Need] = &[
         breaks: "the settings differential fails, naming the missing library",
         fix: &[("linux", Fix::Apt("libsystemd-shared"))],
     },
-    // The build tier: the system libraries `cargo xtask release` links beyond the lint and test
-    // rungs (the rows above with `also: &[Tier::Build]` are the rest of what it reads). Nothing
-    // here is about running the window; that is the desktop tier, which lists these too, since
-    // a window has to be built before it opens.
-    Need {
-        what: "gtk+-3.0",
-        probe: Probe::PkgConfig("gtk+-3.0"),
-        tier: Tier::Build,
-        only: &["linux"],
-        also: &[],
-        breaks: "the desktop archive does not build: kuid needs gtk",
-        fix: &[("linux", Fix::Apt("libgtk-3-dev"))],
-    },
-    Need {
-        what: "pango",
-        probe: Probe::PkgConfig("pango"),
-        tier: Tier::Build,
-        only: &["linux"],
-        also: &[],
-        breaks: "pango-sys's build script fails, before the gtk error",
-        fix: &[("linux", Fix::Apt("libpango1.0-dev"))],
-    },
-    Need {
-        what: "libxdo",
-        probe: Probe::Links("xdo"),
-        tier: Tier::Build,
-        only: &["linux"],
-        also: &[],
-        breaks: "kuid fails to link on -lxdo, after pango",
-        fix: &[("linux", Fix::Apt("libxdo-dev"))],
-    },
-    Need {
-        what: "libxkbcommon-x11",
-        probe: Probe::Lib("libxkbcommon-x11"),
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "kuid panics at startup and kuserd restarts it in a loop",
-        fix: &[("linux", Fix::Apt("libxkbcommon-x11-0"))],
-    },
-    Need {
-        // The tool the next row asks the display with. Its own row because without
-        // it the next row cannot answer, and "cannot answer" used to print as
-        // "missing" with a window manager as the cure — on WSL2, which has one.
-        what: "xprop (x11-utils)",
-        probe: Probe::OnPath("xprop"),
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "doctor cannot tell whether a window manager is running",
-        fix: &[("linux", Fix::Apt("x11-utils"))],
-    },
-    Need {
-        what: "a window manager",
-        probe: Probe::WindowManager,
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "the window opens but cannot be typed into (no key focus)",
-        // Install, then run it. Any window manager will do; this is the smallest.
-        fix: &[
-            ("linux", Fix::Apt("matchbox-window-manager")),
-            (
-                "linux",
-                Fix::Shell("matchbox-window-manager -use_titlebar no &"),
-            ),
-        ],
-    },
-    Need {
-        // Loaded at run time by `tray-icon`, not linked, so the build cannot miss it.
-        // kuid catches the panic and runs without a tray, but the panic's text is the
-        // first thing in the log of a first run, and it reads as a crash.
-        what: "libayatana-appindicator3",
-        probe: Probe::Lib("libayatana-appindicator3"),
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "no system tray, and a panic in kuid's log at every start",
-        fix: &[("linux", Fix::Apt("libayatana-appindicator3-1"))],
-    },
-    Need {
-        // The tool, on its own row, exactly as `xprop` sits above the window-manager row
-        // it asks for: the package that answers the question is installable and the thing
-        // it asks about is not, so they are two requirements and only one of them has a
-        // cure a package manager can apply.
-        what: "vulkaninfo (vulkan-tools)",
-        probe: Probe::OnPath("vulkaninfo"),
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "doctor cannot tell whether this machine has a GPU to render on",
-        fix: &[("linux", Fix::Apt("vulkan-tools"))],
-    },
-    Need {
-        what: "a GPU the window can render on",
-        probe: Probe::HardwareGpu,
-        tier: Tier::Desktop,
-        only: &["linux"],
-        also: &[],
-        breaks: "no window opens at all; the window renders only on a GPU",
-        // Empty on purpose. No package installs a GPU, and the cure for one that is
-        // present but unreachable is a driver — the owner's WSL2 machine wanted a Windows
-        // driver reinstall, which is not a line this file can print for a machine it has
-        // never seen. Naming `vulkan-tools` here would be worse than nothing: this row
-        // only reports `missing` when `vulkaninfo` already ran, so the paste block would
-        // tell a person to install the tool that just answered them.
-        fix: &[],
-    },
     // The server tier: what `cargo xtask release-server relay|vault` builds with
     // (`release_server.rs`, measured 2026-09-26 on Ubuntu 24.04). Both servers are built for
     // `x86_64-unknown-linux-musl` and static. `git`, `tar` and `sha256sum` are used too, and
@@ -572,8 +284,7 @@ pub(crate) const NEEDS: &[Need] = &[
         only: &[],
         also: &[],
         breaks: "no one has built the release off Linux; it wants a cross-linker",
-        // No package makes a Mac Linux. `docs/use/build-a-release.md` says what is
-        // unmeasured, and this row is only a refusal to say `ok` about it.
+        // No package makes a Mac Linux: this row is only a refusal to say `ok` about it.
         fix: &[],
     },
     Need {
@@ -693,82 +404,6 @@ fn check(probe: &Probe) -> Verdict {
                 "pkg-config could not be run, so the library cannot be asked about".into(),
             ),
         },
-        Probe::Lib(lib) => match ldconfig_lists(LDCONFIG, lib) {
-            Some(listed) => verdict(listed),
-            None => Verdict::Unknown(
-                "ldconfig could not be run, so the library cannot be asked about".into(),
-            ),
-        },
-        Probe::Links(lib) => match links_against("cc", lib) {
-            Some(linked) => verdict(linked),
-            None => Verdict::Unknown("cc could not be run, so the linker cannot be asked".into()),
-        },
-        Probe::WindowManager => {
-            if !cfg!(target_os = "linux") || std::env::var_os("DISPLAY").is_none() {
-                return Verdict::Met;
-            }
-            if !on_path("xprop") {
-                return Verdict::Unknown(
-                    "xprop is not installed, so the display cannot be asked".into(),
-                );
-            }
-            // EWMH's own two-step, and it is not pedantry: a window manager that
-            // dies without cleaning up leaves `_NET_SUPPORTING_WM_CHECK` on the
-            // root window pointing at a window that no longer exists. Checking
-            // only the root property reports a live WM on a display that has none
-            // — measured, on the display this check was written against.
-            //
-            // So follow the pointer: the named window must still exist and still
-            // carry the property. If the WM is gone, `xprop -id` fails with
-            // BadWindow and prints nothing that matches.
-            let root = Command::new("xprop")
-                .args(["-root", "-notype", "_NET_SUPPORTING_WM_CHECK"])
-                .output();
-            let Ok(root) = root else {
-                return Verdict::Unknown("xprop could not be run".into());
-            };
-            if !root.status.success() {
-                // `unable to open display` — the display is named and not reachable
-                // from this shell. Not "no window manager": nothing was asked.
-                let display = std::env::var("DISPLAY").unwrap_or_default();
-                return Verdict::Unknown(format!(
-                    "DISPLAY={display} is set but cannot be opened from this shell"
-                ));
-            }
-            let text = String::from_utf8_lossy(&root.stdout);
-            let Some(id) = text.split("# ").nth(1).map(|s| s.trim().to_owned()) else {
-                return Verdict::Missing;
-            };
-            verdict(
-                Command::new("xprop")
-                    .args(["-id", &id, "_NET_SUPPORTING_WM_CHECK"])
-                    .output()
-                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("window id #")),
-            )
-        }
-        Probe::HardwareGpu => {
-            if !on_path("vulkaninfo") {
-                return Verdict::Unknown(
-                    "vulkaninfo is not installed, so this machine cannot be asked whether it \
-                     has a GPU"
-                        .into(),
-                );
-            }
-            let Ok(out) = Command::new("vulkaninfo").arg("--summary").output() else {
-                return Verdict::Unknown("vulkaninfo could not be run".into());
-            };
-            // vulkaninfo writes its loader warnings to stderr and its summary to stdout,
-            // and exits non-zero on some of those warnings while still printing a usable
-            // summary — the owner's WSL2 machine does exactly that, skipping one ICD and
-            // listing llvmpipe. So the status is not consulted; the output is.
-            let text = String::from_utf8_lossy(&out.stdout);
-            match vulkan_has_hardware(&text) {
-                Some(hardware) => verdict(hardware),
-                None => Verdict::Unknown(
-                    "vulkaninfo ran and named no device, so nothing was established".into(),
-                ),
-            }
-        }
         Probe::Os(os) => verdict(std::env::consts::OS == *os),
         Probe::SystemdsLibrary => {
             use crate::release_server::systemds_parser::{library_in, LIBRARY_DIRS};
@@ -793,70 +428,6 @@ fn pkg_config_exists(pkg_config: &str, lib: &str) -> Option<bool> {
         .map(|status| status.success())
 }
 
-/// Where `ldconfig` is looked for, in order: the bare name, then `/sbin/ldconfig`, which is
-/// where Debian keeps it and which a non-root user's `PATH` often leaves out.
-const LDCONFIG: &[&str] = &["ldconfig", "/sbin/ldconfig"];
-
-/// Whether the first of `ldconfig_tools` that can be run, as `-p`, lists a shared library
-/// named `lib`.
-///
-/// A tool that cannot be *spawned* hands the question to the next; one that runs and fails
-/// is the answer, and the next is not asked. `None` where none could be run, or the one that
-/// ran failed (a container with no `ld.so.cache` prints nothing and exits non-zero), for the
-/// reason [`pkg_config_exists`] gives: it is how the library is asked about, and where it
-/// does not exist (macOS, Windows, a container without it) or cannot answer, nobody asked.
-fn ldconfig_lists(ldconfig_tools: &[&str], lib: &str) -> Option<bool> {
-    let out = ldconfig_tools
-        .iter()
-        .find_map(|tool| Command::new(tool).arg("-p").output().ok())?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).contains(&format!("{lib}.")))
-}
-
-/// Whether `compiler` links an empty program against `-l<lib>` — what the build does, so
-/// it cannot disagree with the build about one machine.
-///
-/// `None` where the question was not asked: the compiler could not be run, or the
-/// directory its output goes in could not be made. `cc` is how the library is asked about,
-/// not the thing being asked about (it has its own row), so its absence means *nobody
-/// asked*, and answering "missing" would send someone to install a library they may
-/// already have — the rule [`check`] states for every probe whose tool is only the means.
-///
-/// The output goes into a directory of its own, made with `create_dir` under the temp
-/// directory (which fails rather than reuse a name someone else made) and removed on every
-/// path out. Never `/dev/null`: a linker run as root replaces its output path, and that
-/// path is not ours to replace. A pid-named file in the shared temp directory would be a
-/// name another user can plant.
-fn links_against(compiler: &str, lib: &str) -> Option<bool> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let dir = (0..16).find_map(|n| {
-        let dir =
-            std::env::temp_dir().join(format!("kotton-doctor-link-{}-{n}", std::process::id()));
-        std::fs::create_dir(&dir).ok().map(|()| dir)
-    })?;
-    let linked = (|| {
-        let mut child = Command::new(compiler)
-            .args(["-x", "c", "-", "-o"])
-            .arg(dir.join("probe"))
-            .arg(format!("-l{lib}"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // A write that fails means the compiler already exited; its status is the answer.
-            let _ = stdin.write_all(b"int main(void) { return 0; }\n");
-        }
-        child.wait().ok().map(|status| status.success())
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    linked
-}
-
 /// Every fix for a requirement on this platform: the entries naming it, or the
 /// entries naming no platform. Empty where nothing here knows how to install it.
 pub(crate) fn fixes_for(need: &Need, os: &str) -> Vec<Fix> {
@@ -878,8 +449,7 @@ pub(crate) fn fixes_for(need: &Need, os: &str) -> Vec<Fix> {
 
 /// The fixes for a set of requirements, merged by installer into the fewest lines: one
 /// `cargo install` naming every crate, one `apt-get` naming every package, and so on,
-/// in the order a person would run them. Shell lines stay verbatim and last, because
-/// they run things the lines above installed.
+/// in the order a person would run them.
 fn render_fixes(fixes: &[Fix], sudo: bool) -> Vec<String> {
     fn push(list: &mut Vec<&'static str>, item: &'static str) {
         for word in item.split_whitespace() {
@@ -897,7 +467,6 @@ fn render_fixes(fixes: &[Fix], sudo: bool) -> Vec<String> {
         Vec::new(),
     );
     let mut xcode = false;
-    let mut shell: Vec<&'static str> = Vec::new();
     for f in fixes {
         match f {
             Fix::Cargo(c) => push(&mut cargo, c),
@@ -907,11 +476,6 @@ fn render_fixes(fixes: &[Fix], sudo: bool) -> Vec<String> {
             Fix::Scoop(p) => push(&mut scoop, p),
             Fix::Winget(p) => push(&mut winget, p),
             Fix::Xcode => xcode = true,
-            Fix::Shell(line) => {
-                if !shell.contains(line) {
-                    shell.push(line);
-                }
-            }
         }
     }
     let mut out = Vec::new();
@@ -933,7 +497,6 @@ fn render_fixes(fixes: &[Fix], sudo: bool) -> Vec<String> {
     if xcode {
         out.push("xcode-select --install".to_owned());
     }
-    out.extend(shell.iter().map(|l| (*l).to_owned()));
     out
 }
 
@@ -1022,12 +585,18 @@ pub fn run(args: &[String]) {
         colored::control::set_override(false);
     }
 
-    let want = args
-        .iter()
-        .position(|a| a == "--tier")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| Tier::parse(s))
-        .unwrap_or(Tier::Lint);
+    // A tier this does not know is refused, never read as the default: a report on `lint`
+    // is not an answer about the tier that was asked for.
+    let want = match args.iter().position(|a| a == "--tier") {
+        None => Tier::Lint,
+        Some(i) => {
+            let named = args.get(i + 1).map_or("", String::as_str);
+            Tier::parse(named).unwrap_or_else(|| {
+                eprintln!("doctor: no tier `{named}`: --tier lint | test | build | server");
+                std::process::exit(2);
+            })
+        }
+    };
     let os = std::env::consts::OS;
 
     // Two passes over one list: the first draws the picture, the second says what to do.
@@ -1055,8 +624,8 @@ pub fn run(args: &[String]) {
             .collect();
         if group.is_empty() {
             // The header stays: a tier that vanishes reads as "doctor forgot it", and a
-            // summary naming a tier the report never showed is what a reader met on
-            // Windows, where every desktop requirement is Linux's.
+            // summary naming a tier the report never showed is what a reader would meet on
+            // Windows, where every build requirement is Linux's.
             println!(
                 "  {:<width$}  {}",
                 "ok".green(),
@@ -1205,8 +774,7 @@ fn gate_of(t: Tier) -> &'static str {
     match t {
         Tier::Lint => "just lint — the gate every branch must pass",
         Tier::Test => "just test — the suite",
-        Tier::Build => "cargo xtask release — the desktop's archive",
-        Tier::Desktop => "just desktop::run — the window",
+        Tier::Build => "cargo xtask release — the system's archive",
         Tier::Server => "cargo xtask release-server — a host's two archives",
     }
 }
@@ -1215,74 +783,23 @@ fn gate_of(t: Tier) -> &'static str {
 mod tests {
     use super::{Tier, NEEDS};
 
-    /// Every requirement names the platforms it applies to, and the desktop tier is
-    /// Linux-only in its current form.
+    /// Every library asked of `pkg-config` names the platforms it applies to.
     ///
-    /// The second half is the load-bearing one: `Probe::PkgConfig` and `Probe::Lib`
-    /// answer *unknown* where their tool does not exist, so an ungated Linux
-    /// requirement on a Mac is a "cannot tell" row that counts as not ready, for a
-    /// library the build never uses. This test is what stops the next requirement
-    /// being added without a platform.
+    /// [`super::Probe::PkgConfig`] answers *unknown* where its tool does not exist, so an
+    /// ungated Linux library on a Mac is a "cannot tell" row that counts as not ready, for a
+    /// library the build never uses.
     #[test]
-    fn every_desktop_requirement_names_its_platform() {
+    fn every_library_requirement_names_its_platform() {
         for need in NEEDS {
-            if matches!(need.tier, Tier::Desktop | Tier::Build) {
+            if matches!(need.probe, super::Probe::PkgConfig(_)) {
                 assert!(
                     !need.only.is_empty(),
-                    "`{}` is a desktop requirement with no platform — it will report \
-                     MISSING on macOS and Windows, where it is not needed at all",
+                    "`{}` is a library with no platform — it will report unknown on macOS and \
+                     Windows, where pkg-config is not how it is found",
                     need.what
                 );
             }
         }
-    }
-
-    /// The output that made this row worth having, verbatim from the owner's WSL2 machine
-    /// on 2026-09-17: one device, and it is software, on a machine with an RTX 4070 Ti.
-    #[test]
-    fn a_summary_naming_only_llvmpipe_is_not_a_gpu() {
-        let summary = "\
-Vulkan Instance Version: 1.3.204
-
-Devices:
-========
-GPU0:
-\tapiVersion         = 1.3.255
-\tdriverVersion      = 0.0.1
-\tvendorID           = 0x10005
-\tdeviceID           = 0x0000
-\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU
-\tdeviceName         = llvmpipe (LLVM 15.0.7, 256 bits)
-\tdriverID           = DRIVER_ID_MESA_LLVMPIPE
-";
-        assert_eq!(super::vulkan_has_hardware(summary), Some(false));
-    }
-
-    /// One hardware device among software ones is still a machine that can render.
-    #[test]
-    fn a_summary_naming_a_discrete_device_is_a_gpu() {
-        let summary = "\
-GPU0:
-\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-\tdeviceName         = NVIDIA GeForce RTX 4070 Ti
-GPU1:
-\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU
-\tdeviceName         = llvmpipe (LLVM 15.0.7, 256 bits)
-";
-        assert_eq!(super::vulkan_has_hardware(summary), Some(true));
-    }
-
-    /// Output with no device in it establishes nothing, and must not read as `missing`.
-    ///
-    /// This is the same rule the `xprop` row follows: the tool is how the question is
-    /// asked, and a question that was not answered is not a no.
-    #[test]
-    fn a_summary_with_no_device_line_says_nothing_either_way() {
-        assert_eq!(super::vulkan_has_hardware(""), None);
-        assert_eq!(
-            super::vulkan_has_hardware("ERROR: [Loader Message] Failed to CreateInstance\n"),
-            None
-        );
     }
 
     /// A platform list may only name real `target_os` values.
@@ -1301,82 +818,17 @@ GPU1:
         assert_eq!(fixes_for(just, "windows"), vec![Fix::Scoop("just")]);
         // A platform with no entry of its own gets the fallback, and only the fallback.
         assert_eq!(fixes_for(just, "freebsd"), vec![Fix::Cargo("just")]);
-        // Pinned because it was wrong once: `docs/use/windows.md` sets this machine up
-        // with scoop, and a fix line naming a second package manager sends a person to
-        // install one they do not have.
-        let clang = NEEDS.iter().find(|n| n.what == "clang").unwrap();
-        assert_eq!(fixes_for(clang, "windows"), vec![Fix::Scoop("llvm")]);
-        assert_eq!(fixes_for(clang, "linux"), vec![Fix::Apt("clang")]);
-        let wm = NEEDS.iter().find(|n| n.what == "a window manager").unwrap();
-        assert_eq!(fixes_for(wm, "linux").len(), 2);
-        assert_eq!(fixes_for(wm, "macos"), vec![]);
-    }
-
-    /// The linker probe asks the compiler and trusts its answer both ways: libc is always
-    /// there to link, and a name nothing installs is not. (The case this exists for, a
-    /// run-time `libxdo.so.3` with no `libxdo.so`, is the second one from the linker's
-    /// side: it finds no `-lxdo` either.) Unix only: Windows has no `cc`.
-    #[cfg(unix)]
-    #[test]
-    fn links_against_asks_the_linker() {
-        assert_eq!(super::links_against("cc", "c"), Some(true));
-        assert_eq!(
-            super::links_against("cc", "kotton-no-such-library-2026"),
-            Some(false)
-        );
-    }
-
-    /// A compiler that cannot be run is "nobody asked", not "not installed": the probe
-    /// takes the compiler's name so this is tested directly, with one nothing installs,
-    /// and `check` turns the `None` into `Unknown` (it has no other arm for it).
-    #[test]
-    fn links_against_without_a_compiler_does_not_answer() {
-        assert_eq!(
-            super::links_against("kotton-no-such-compiler-2026", "c"),
-            None
-        );
     }
 
     /// `pkg-config` is how a library is asked about, not the library: one that cannot be
     /// run is "nobody asked", not "not installed", so the probe takes the tool's name and
-    /// `check` turns the `None` into `Unknown`, as for the compiler above.
+    /// `check` turns the `None` into `Unknown`.
     #[test]
     fn pkg_config_without_pkg_config_does_not_answer() {
         assert_eq!(
             super::pkg_config_exists("kotton-no-such-pkg-config-2026", "openssl"),
             None
         );
-    }
-
-    /// The same for `ldconfig`, which does not exist at all on macOS and Windows.
-    #[test]
-    fn ldconfig_without_ldconfig_does_not_answer() {
-        assert_eq!(
-            super::ldconfig_lists(&["kotton-no-such-ldconfig-2026"], "libc"),
-            None
-        );
-    }
-
-    /// A tool that cannot be spawned hands the question to the next one (`/sbin/ldconfig`
-    /// after the bare name); one that runs and exits non-zero is the answer, and the next
-    /// is not asked. `true` and `false` stand in for an `ldconfig` that lists nothing and
-    /// one that fails.
-    #[cfg(unix)]
-    #[test]
-    fn ldconfig_falls_through_only_when_it_cannot_be_run() {
-        assert_eq!(
-            super::ldconfig_lists(&["kotton-no-such-ldconfig-2026", "true"], "libc"),
-            Some(false)
-        );
-        assert_eq!(super::ldconfig_lists(&["false", "true"], "libc"), None);
-        assert_eq!(
-            super::ldconfig_lists(
-                &["kotton-no-such-ldconfig-2026", "kotton-no-such-either-2026"],
-                "libc"
-            ),
-            None
-        );
-        assert_eq!(super::LDCONFIG.last(), Some(&"/sbin/ldconfig"));
     }
 
     /// **The closing line counts what is missing apart from what could not be asked.**
@@ -1413,17 +865,15 @@ GPU1:
         assert!(!super::on_path("kotton-no-such-binary-2026"));
     }
 
-    /// Fixes merge by installer into one line each, deduplicated, with shell lines
-    /// verbatim and last.
+    /// Fixes merge by installer into one line each, deduplicated.
     #[test]
     fn fixes_merge_into_one_line_per_installer() {
         use super::{render_fixes, Fix};
         let fixes = [
-            Fix::Apt("libgtk-3-dev"),
+            Fix::Apt("libssl-dev"),
             Fix::Cargo("just"),
-            Fix::Apt("libpango1.0-dev"),
-            Fix::Shell("matchbox-window-manager &"),
-            Fix::Apt("libgtk-3-dev"),
+            Fix::Apt("musl-tools"),
+            Fix::Apt("libssl-dev"),
             Fix::Cargo("ripgrep"),
         ];
         let lines = render_fixes(&fixes, false);
@@ -1431,15 +881,14 @@ GPU1:
             lines,
             vec![
                 "cargo install just ripgrep",
-                "apt-get update && apt-get install -y libgtk-3-dev libpango1.0-dev",
-                "matchbox-window-manager &",
+                "apt-get update && apt-get install -y libssl-dev musl-tools",
             ]
         );
         assert!(render_fixes(&[], false).is_empty());
         // A user who is not root is told `sudo`, on the system installer only.
         assert_eq!(
             render_fixes(&fixes, true)[1],
-            "sudo apt-get update && sudo apt-get install -y libgtk-3-dev libpango1.0-dev"
+            "sudo apt-get update && sudo apt-get install -y libssl-dev musl-tools"
         );
         assert_eq!(render_fixes(&fixes, true)[0], "cargo install just ripgrep");
     }
@@ -1447,8 +896,8 @@ GPU1:
     /// A long command becomes continuation lines that each fit and still paste as one.
     #[test]
     fn a_long_command_continues_within_the_width() {
-        let cmd = "apt-get update && apt-get install -y libgtk-3-dev libpango1.0-dev \
-                   libxkbcommon-x11-0 libxdo-dev matchbox-window-manager x11-utils";
+        let cmd = "apt-get update && apt-get install -y pkg-config build-essential \
+                   libssl-dev libsystemd-shared python3 musl-tools perl git";
         let lines = super::continue_at(cmd, 40, "  ");
         assert!(lines.len() > 1);
         for (i, l) in lines.iter().enumerate() {
@@ -1473,7 +922,7 @@ GPU1:
     fn every_line_fits_the_report() {
         colored::control::set_override(false);
         for (missing, unknown) in [(10, 10), (0, 10), (10, 0)] {
-            for last in super::not_ready(Tier::Desktop, missing, unknown).lines() {
+            for last in super::not_ready(Tier::Server, missing, unknown).lines() {
                 assert!(
                     last.chars().count() <= super::MAX_WIDTH,
                     "the last line is too long: {last:?}"
@@ -1494,22 +943,11 @@ GPU1:
                 super::TEXT_WIDTH,
                 need.breaks
             );
-            for (os, fix) in need.fix {
-                if let super::Fix::Shell(line) = fix {
-                    assert!(
-                        line.len() + 2 <= super::MAX_WIDTH,
-                        "`{}` on {os:?}: a shell line is {} chars: {line:?}",
-                        need.what,
-                        line.len()
-                    );
-                }
-            }
         }
         for tier in [
             Tier::Lint,
             Tier::Test,
             Tier::Build,
-            Tier::Desktop,
             Tier::Server,
         ] {
             let header = super::STATUS_WIDTH + 2 + 2 + super::gate_of(tier).len();
@@ -1522,18 +960,14 @@ GPU1:
     }
 
     /// **The server tier is reported alone, and the ladder never shows it.** A person
-    /// building a host's release is not told to install GTK, and a contributor asking about
-    /// `desktop` is not handed a musl toolchain to paste.
+    /// building a host's release is not told to install `just`, and a contributor asking about
+    /// `test` is not handed a musl toolchain to paste.
     #[test]
     fn the_server_tier_is_reported_alone_and_the_ladder_never_shows_it() {
         assert_eq!(Tier::parse("server"), Some(Tier::Server));
         assert_eq!(Tier::Server.shown(), &[Tier::Server]);
-        for rung in [Tier::Lint, Tier::Test, Tier::Desktop] {
-            assert!(!rung.shown().contains(&Tier::Server), "{}", rung.label());
-            assert_eq!(
-                rung.shown(),
-                &[Tier::Lint, Tier::Test, Tier::Build, Tier::Desktop]
-            );
+        for rung in [Tier::Lint, Tier::Test] {
+            assert_eq!(rung.shown(), &[Tier::Lint, Tier::Test], "{}", rung.label());
         }
     }
 
@@ -1547,56 +981,17 @@ GPU1:
             .collect()
     }
 
-    /// **The build tier is a rung of the window's ladder and also asked for alone**, so the
-    /// release runner can be held to what the archive builds with without being held to a
-    /// window manager. Alone it shows only itself; on the ladder it is one rung, between the
-    /// suite's and the window's.
+    /// **The build tier is reported alone**, so the release runner can be held to what the
+    /// archive builds with and to nothing the gate or the suite wants: none of `just`, `rg` or
+    /// `git`, nor what the suite's settings differential reads.
     #[test]
-    fn the_build_tier_is_a_rung_and_is_reported_alone() {
+    fn the_build_tier_is_reported_alone_and_asks_for_none_of_the_gates_tools() {
+        use super::Probe;
         assert_eq!(Tier::parse("build"), Some(Tier::Build));
         assert_eq!(Tier::Build.shown(), &[Tier::Build]);
-        assert!(Tier::Test < Tier::Build && Tier::Build < Tier::Desktop);
-        for rung in [Tier::Lint, Tier::Test, Tier::Desktop] {
-            assert!(rung.shown().contains(&Tier::Build), "{}", rung.label());
-        }
-        assert!(!Tier::Server.shown().contains(&Tier::Build));
-        // On the ladder no row is listed twice, though the build tier names rows the lint and
-        // test rungs own.
-        let ladder = listed(Tier::Desktop);
-        for (i, n) in ladder.iter().enumerate() {
-            assert!(
-                !ladder[i + 1..].iter().any(|m| std::ptr::eq(*m, *n)),
-                "`{}` is listed twice in the desktop report",
-                n.what
-            );
-        }
-    }
-
-    /// **The build tier asks for what the archive is built with and nothing about running
-    /// the window**: no window manager, no GPU, no framebuffer, none of the tools that ask
-    /// the display — and none of what only the lint and test rungs want (`just`, `rg`, `git`,
-    /// systemd's parser). Everything it does list, the desktop report lists too.
-    #[test]
-    fn the_build_tier_asks_for_nothing_about_running_the_window() {
-        use super::Probe;
+        assert_eq!(Tier::parse("desktop"), None, "there is no window to build here");
         let build = listed(Tier::Build);
-        for n in &build {
-            assert!(
-                !matches!(
-                    n.probe,
-                    Probe::WindowManager | Probe::HardwareGpu
-                ),
-                "`{}` is about running the window",
-                n.what
-            );
-            assert_ne!(n.tier, Tier::Desktop, "`{}` is the window's own row", n.what);
-            assert!(
-                listed(Tier::Desktop).iter().any(|m| std::ptr::eq(*m, *n)),
-                "the desktop report does not list `{}`, which a build needs",
-                n.what
-            );
-        }
-        for absent in ["xprop", "vulkaninfo", "just", "rg", "git"] {
+        for absent in ["just", "rg", "git", "python3"] {
             assert!(
                 !build.iter().any(|n| matches!(
                     n.probe,
@@ -1612,40 +1007,26 @@ GPU1:
     }
 
     /// **The build tier names every library and tool `cargo xtask release` reads on
-    /// Linux**: the C toolchain and `pkg-config`, the OpenSSL sqlcipher links (a row both
-    /// the lint workflow and the build need), fontconfig, GTK, pango and libxdo, `python3`
-    /// for stylo, and `clang` and the wasm target for the bundled apps.
+    /// Linux**: the C toolchain, `pkg-config`, and the OpenSSL sqlcipher links.
     #[test]
     fn the_build_tier_names_what_the_release_reads() {
-        use super::{fixes_for, Fix, Probe};
+        use super::{fixes_for, Fix};
         let build = listed(Tier::Build);
-        for pkg in [
-            "pkg-config",
-            "build-essential",
-            "libfontconfig-dev",
-            "libssl-dev",
-            "clang",
-            "python3",
-            "libgtk-3-dev",
-            "libpango1.0-dev",
-            "libxdo-dev",
-        ] {
+        for pkg in ["pkg-config", "build-essential", "libssl-dev"] {
             assert!(
                 build.iter().any(|n| fixes_for(n, "linux") == vec![Fix::Apt(pkg)]),
                 "the build tier has no row that installs `{pkg}`"
             );
         }
         assert!(
-            build
-                .iter()
-                .any(|n| matches!(n.probe, Probe::Target("wasm32-wasip2"))),
-            "the build tier has no row for the wasm target"
+            build.iter().flat_map(|n| fixes_for(n, "linux")).all(|f| matches!(f, Fix::Apt(_))),
+            "the release workflow installs the tier with apt alone, and a row wants more"
         );
     }
 
     /// **The release workflow installs what the build tier names and runs the tier**, in
-    /// place of a list of its own: the apt packages it installs are the tier's, exactly, the
-    /// rustup target is the tier's, and `doctor --tier build` is the step's last command.
+    /// place of a list of its own: the apt packages it installs are the tier's, exactly, and
+    /// `doctor --tier build` is the step's last command.
     #[test]
     fn the_release_workflow_installs_what_the_build_tier_names() {
         use super::{fixes_for, Fix};
@@ -1676,10 +1057,6 @@ GPU1:
         named.sort_unstable();
         named.dedup();
         assert_eq!(installed, named, "release.yml's apt line is not the build tier's");
-        assert!(
-            lines[..at].contains(&"rustup target add wasm32-wasip2"),
-            "the step does not add the wasm target the tier names"
-        );
     }
 
     /// **The server tier asks for what `release-server` builds with**: the target it names,

@@ -2,18 +2,16 @@
 //! Where build output lives, and how a tool finds it.
 //!
 //! **One directory, `out/`, at the repository root, holds every build output** — the
-//! workspace's target (`out/target`), xtask's own (`out/xtask`), each guest app's wasm
-//! target (`out/guest/<app>`), the relay's (`out/relay`), bindwatch's (`out/bindwatch`),
+//! workspace's target (`out/target`), xtask's own (`out/xtask`), the relay's (`out/relay`),
 //! the merge gate's (`out/merge`), the release builds' (`out/release`) and the release
 //! archives (`out/dist`). `.cargo/config.toml` sets the first with `build.target-dir` and
 //! the second with the `xtask` alias; this module hands cargo the rest. `just clean`
 //! deletes `out/` and nothing else
 //! (`TASK-build-outputs-live-under-out-and-the-tooling-reads-where-cargo-put-them`).
 //!
-//! **A tool never composes a path from a layout it assumed.** Until 2026-09-26 six trees
-//! lived in six places, and four tools composed the default one — `build-apps` from
-//! `<app>/logic/target`, the suite from `infra/relay/target`, `release` and
-//! `release-server` from `target/` — so exporting `CARGO_TARGET_DIR`, which
+//! **A tool never composes a path from a layout it assumed.** Until 2026-09-26 the
+//! trees lived in several places, and three tools composed the default one — the suite from
+//! `infra/relay/target`, `release` and `release-server` from `target/` — so exporting `CARGO_TARGET_DIR`, which
 //! the parallel-work guide recommended, turned each of them into a wrong red (36 measured
 //! on 2026-09-15; `TASK-two-builds-break-under-a-shared-target-directory`). So:
 //!
@@ -28,7 +26,7 @@
 //! names it** (decision 0014, `docs/design/decisions/`). Cargo keys a workspace's own crates
 //! by their path relative to the workspace root, so checkouts that build into one target
 //! share one freshness record per crate, and a build there can be another tree's. A
-//! developer's convenience build — `build-apps`, `build-relay`, bindwatch — asks
+//! developer's convenience build — `build-relay` — asks
 //! [`own_target`], which follows the variable, because a warm shared cache is the point of
 //! exporting it. A build whose output ships or gates — what `release` and `release-server`
 //! pack and test, and what `merge` checks — asks [`private_target`], which is `out/<what>`
@@ -100,7 +98,7 @@ pub fn workspace_target() -> PathBuf {
 }
 
 /// The target directory for a **developer's convenience build** of a workspace of its own —
-/// a guest app for `build-apps`, the relay for `build-relay`, bindwatch — named `sub`
+/// the relay for `build-relay` — named `sub`
 /// under `out/`, **or `CARGO_TARGET_DIR` when that is exported**: such a build follows the
 /// variable, so a fleet that shares a warm cache shares it here too. Never for an output that
 /// ships or gates; that is [`private_target`] (decision 0014).
@@ -197,8 +195,8 @@ pub fn named<'a>(built: &'a [PathBuf], name: &str) -> Option<&'a Path> {
 }
 
 /// What `cargo xtask out` answers, for its usage line and its refusal.
-const OUT_USAGE: &str = "cargo xtask out [target|xtask|dist|root|relay|bindwatch|guest/<app>\
-     |merge|release|release/workspace|release/relay]";
+const OUT_USAGE: &str = "cargo xtask out [target|xtask|dist|root|relay|merge|release\
+     |release/workspace|release/relay]";
 
 /// `cargo xtask out [what]` — print where that output lives, so a script or a recipe asks
 /// rather than composes. Each private target is asked of the module that builds there.
@@ -209,8 +207,8 @@ pub fn run(args: &[String]) {
         "xtask" => xtask_target(),
         "dist" => dist(),
         "root" => root().join(OUT),
-        // A developer's convenience builds: `CARGO_TARGET_DIR` when it is exported.
-        s if s == "relay" || s == "bindwatch" || s.starts_with("guest/") => own_target(s),
+        // A developer's convenience build: `CARGO_TARGET_DIR` when it is exported.
+        "relay" => own_target("relay"),
         // The gate's and the release's: this checkout's own, whatever the environment says.
         "merge" => crate::merge::own_target(&root()),
         "release" => crate::release::target(),
@@ -297,20 +295,20 @@ mod tests {
     #[test]
     fn artifacts_are_read_from_cargo_messages() {
         let stream = r#"{"reason":"compiler-message","message":{"rendered":"warning"}}
-{"reason":"compiler-artifact","target":{"kind":["cdylib"]},"filenames":["/x/out/guest/a/wasm32-wasip2/release/a.wasm"],"executable":null}
+{"reason":"compiler-artifact","target":{"kind":["cdylib"]},"filenames":["/x/out/target/debug/liba.so"],"executable":null}
 {"reason":"compiler-artifact","target":{"kind":["bin"]},"filenames":["/x/out/relay/debug/kotton-relay"],"executable":"/x/out/relay/debug/kotton-relay"}
 {"reason":"build-finished","success":true}"#;
         let got = artifacts_in(stream);
         assert_eq!(
             got,
             vec![
-                PathBuf::from("/x/out/guest/a/wasm32-wasip2/release/a.wasm"),
+                PathBuf::from("/x/out/target/debug/liba.so"),
                 PathBuf::from("/x/out/relay/debug/kotton-relay"),
             ]
         );
         assert_eq!(
-            named(&got, "a.wasm"),
-            Some(Path::new("/x/out/guest/a/wasm32-wasip2/release/a.wasm"))
+            named(&got, "liba.so"),
+            Some(Path::new("/x/out/target/debug/liba.so"))
         );
     }
 

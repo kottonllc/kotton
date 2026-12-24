@@ -31,8 +31,6 @@ fn app_new_writes_the_scaffold_with_no_daemon_and_no_identity() {
     );
 
     // Each file is the shell's scaffold, byte for byte, the SDK reached by its repository.
-    // That the scaffold is a crate the tree compiles is held where its fixture is
-    // (`guest/examples/hello`, by xtask's `the_scaffold_is_the_fixture_build_apps_compiles`).
     let app = dir.as_path().join("hello");
     for (file, contents) in kotton_shell::scaffold_files("hello", kotton_shell::SDK_FROM_REPOSITORY) {
         assert_eq!(std::fs::read_to_string(app.join(file)).unwrap(), contents, "{file} is the scaffold's");

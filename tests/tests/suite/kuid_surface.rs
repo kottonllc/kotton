@@ -294,13 +294,11 @@ fn stage_a_shell_for_the_mock() -> tempfile::TempDir {
 /// Install the system shell into `user`'s store by hand, through the person's own
 /// install verb: the fixture manifest (see [`shell_manifest`]) and a placeholder module.
 ///
-/// A desktop build of `kuserd` embeds the shell, and `auto_install_bundled_apps` installs
-/// it on every user-database open by calling this same `app_install`. This repository
-/// builds no shell, so these cases make the same record themselves. `app_install` hashes
-/// and stores the bytes without opening them as a component, and the mock runner never
-/// loads them, so the record is the one a bundled install makes. The by-hand step adds
-/// one thing: it sets the `shell` role when the registry has none, which the bundled
-/// path does for the shell.
+/// This repository builds no shell and the daemon installs none, so these cases make the
+/// record themselves. `app_install` hashes and stores the bytes without opening them as a
+/// component, and the mock runner never loads them, so the record is the one a real shell's
+/// install makes. The by-hand step adds one thing: it sets the `shell` role when the
+/// registry has none.
 async fn install_the_shell_by_hand(client: &mut kotton::KottonClient, user: &str) {
     use crate::common::InstallApprovingAll as _;
     let manifest = std::fs::read_to_string(shell_manifest()).expect("read the shell's manifest");
@@ -963,7 +961,7 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
         .await
         .expect("create_user");
 
-    // The shell, in the person's store, through the verb the bundled path uses.
+    // The shell, in the person's store, through the person's own install verb.
     install_the_shell_by_hand(&mut env.client, "owner").await;
 
     let resp = env
@@ -1061,7 +1059,7 @@ async fn the_shell_that_follows_an_unlock_carries_the_users_data_mount_and_did()
         .await
         .expect("create_user");
 
-    // The shell, in the person's store, through the verb the bundled path uses.
+    // The shell, in the person's store, through the person's own install verb.
     install_the_shell_by_hand(&mut env.client, "owner").await;
 
     // ── The unlock, through the host the lock screen calls ───────────────────
@@ -1334,7 +1332,7 @@ fn screen_of(resp: kotton_wire::UserResponse) -> (Option<String>, Option<String>
 /// **A device that knows who lives here opens the lock screen, not the welcome.**
 ///
 /// The owner reported this on 2026-09-20: an identity made in the window that
-/// morning, `just desktop::run` that evening, and a screen offering to *create a
+/// morning, the window opened again that evening, and a screen offering to *create a
 /// new identity* — whose one door then refused, because `create_identity` reads
 /// `device/users.json` and `device/users.json` knew.
 ///
@@ -1509,7 +1507,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
             .create_user("owner", crate::common::TEST_PASSPHRASE)
             .await
             .expect("create_user");
-        // The shell, in the person's store, through the verb the bundled path uses.
+        // The shell, in the person's store, through the person's own install verb.
         install_the_shell_by_hand(&mut client, "owner").await;
         serving.abort();
     }

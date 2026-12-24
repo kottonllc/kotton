@@ -10,7 +10,7 @@
 //! reserves, the question every dial asks first, since devices sync by way of a drive
 //! and never from each other — goes direct. The listener is gone when the session is.
 //!
-//! Under `KOTTON_PAIR_LOCAL_ONLY` (which `bind-check`, and so `just test`, sets)
+//! Under `KOTTON_PAIR_LOCAL_ONLY` (which `just test` sets)
 //! both ends bind loopback; without it they bind the machine's own address on its
 //! network, which in a container is still this machine.
 

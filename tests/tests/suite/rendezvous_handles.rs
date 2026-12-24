@@ -6,7 +6,7 @@
 //!
 //! Starts a `kotton-relay` of its own (`common::relay::spawn`, which asks `common::bins`
 //! for the built binary and fails naming it when it is not). `KOTTON_RELAY_ADDR` names a
-//! relay already running to use in its place (`just dev_services` provides one).
+//! relay already running to use in its place (`just nodes::relay` runs one).
 
 use ed25519_dalek::SigningKey;
 use kotton_peer::rendezvous;

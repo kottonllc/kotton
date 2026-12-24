@@ -47,7 +47,7 @@
 #     runs them on Linux, in `just lint`; here they compile above and do not run.
 #   - kotton-mock-runner (`tests/fixtures/mock-runner`): a fixture binary with no tests.
 #
-# `KOTTON_PAIR_LOCAL_ONLY` declares the run same-machine, as `cargo xtask bind-check` does on
+# `KOTTON_PAIR_LOCAL_ONLY` declares the run same-machine, as `just test` does on
 # Linux: every inbound socket binds loopback and no mDNS advertise is made, so no test raises
 # the Windows Defender firewall dialog that would leave a run waiting on a prompt nobody sees.
 #

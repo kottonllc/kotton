@@ -84,16 +84,15 @@ pub const BINS: &[&str] = &["kuserd", "kdeviced", "kquicd", "ksyncd", "kotton"];
 /// Binaries `kuserd` still starts by name from beside itself, none of which this repository
 /// builds or the archive carries, each with the switch that starts it and the repository
 /// kotton-protocol RFC 0001 gives it. With the switch off the daemon never reaches for it;
-/// with it on, the daemon's supervisor finds no file and says so. `kuid`'s switch is on by
-/// default and reached wherever a display is (on Linux, `DISPLAY` or `WAYLAND_DISPLAY` set),
-/// so on a desktop the installed daemon looks for a window it was not shipped.
+/// with it on, the daemon's supervisor finds no file and says so. Every switch is off by
+/// default, so an installed daemon looks for none of them until a person asks for one.
 /// The cut is the daemon's: its code that starts them goes with them, and this list shrinks
 /// to nothing as it does. `the_pack_carries_every_sidecar_the_daemon_starts_by_name` holds
 /// it to exactly the names the daemon's source still starts and the archive does not carry.
 pub(crate) const STARTED_BUT_NOT_BUILT_HERE: &[(&str, &str)] = &[
     ("kinferd", "`inference.enabled`; the inference runtime is kotton-infer's"),
     ("khttpd", "the web shell's switch; the gateway is kotton-web's"),
-    ("kuid", "`display-server.enabled`, on unless set false; the window is kotton-compositor's"),
+    ("kuid", "`display-server.enabled`, off unless set true; the window is kotton-compositor's"),
     ("kotton-runner", "an app launch (`resolve_runner`); the sandbox host is still to be cut as a process of the system's"),
 ];
 

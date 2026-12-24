@@ -19,21 +19,15 @@ pub const LOCAL_MOUNT: &str = "local";
 
 /// What `kuserd` logs when the window is gone and the daemon is staying up.
 ///
-/// `TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`. The
-/// recipe (`cargo xtask run::desktop`) waits on the daemon, so the only thing it
-/// can say about the window is what it reads in the daemon's output — and a
-/// recipe grepping for a sentence written somewhere else is a line that stops
-/// printing the day somebody rewords a log message, with nothing failing.
-///
-/// So the sentence is one constant, `kuserd` logs it and the recipe matches it,
-/// and `the_recipe_reads_the_lines_the_daemon_writes` in `xtask` holds the two
-/// together. It is a *convention between two processes*, which is what this
-/// crate is for.
+/// Whatever started the daemon with a window waits on the daemon, so the only thing it can
+/// say about the window is what it reads in the daemon's output. The sentence is one
+/// constant so that `kuserd` logs it and a launcher matches it: a *convention between two
+/// processes*, which is what this crate is for.
 pub const KUID_LEFT_LINE: &str = "the window closed; the daemon is still running";
 
 /// What `kuserd` logs when it is stopping because the person quit.
 ///
-/// The other half of [`KUID_LEFT_LINE`], and read by the recipe for the same
+/// The other half of [`KUID_LEFT_LINE`], and read by a launcher for the same
 /// reason: it is how a person reading the terminal can tell *the daemon ended
 /// because I asked it to* from *the daemon died*.
 pub const DAEMON_QUIT_LINE: &str = "Quit Kotton: the daemon is stopping";

@@ -43,13 +43,13 @@
 //! check on the receiving side, which needs a forge setting or a server this repository does
 //! not run.
 //!
-//! It does not build the guest apps (`wasm32-wasip2`, `cargo xtask build-apps`) or run tests.
+//! It does not run tests.
 //! `cargo check` is the floor that would have stopped `96eb0b9`, cheap on a warm cache; the
 //! branch's own `just test` is the bar, and step 2 is what makes that run describe this tree.
 //! That run builds wherever its contributor pointed it, a shared target included, so it
 //! describes this tree only as far as the touch rule reaches. The check here is the exit that
 //! counts for the merged workspace and the relay compiling, and for nothing else: a test's
-//! exit and a guest crate's build stand on the branch's run and the assessor's
+//! exit stands on the branch's run and the assessor's
 //! (docs/design/decisions/0018).
 //!
 //! ## Why the builds have a target of their own

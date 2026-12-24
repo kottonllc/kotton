@@ -1797,8 +1797,7 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 /// the approval column existed reaches none of the user's data until it is
 /// installed again. That is the correct direction for a security fix — the
 /// failure is visible and recoverable, where the other direction is silent and
-/// is the bug. Bundled apps repair themselves at boot; see
-/// `auto_install_bundled_apps`.
+/// is the bug.
 async fn approved_for(user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<CapabilityGrant> {
     match ardb::get_approved(user_db, app_id).await {
         Ok(Some(set)) => set.grants_slice().to_vec(),
@@ -2133,8 +2132,8 @@ pub async fn app_install(
     // Build and sign a GrantEnvelope over the *approved* capabilities. Note what
     // is not here: `manifest.capabilities`. The manifest says what the app wants;
     // only `approved` says what anyone agreed to, and only that is signed.
-    // Best-effort: if the identity key isn't in the keychain (e.g. during
-    // bundled-app boot before any user has logged in), skip gracefully.
+    // Best-effort: if the identity key isn't in the keychain (e.g. an install
+    // before any user has logged in), skip gracefully.
     // Self-issued: the user granting capabilities to an app on their own device,
     // the case `GrantEnvelope::expires_at` documents `None` for; revocation is
     // the control, enforced on every access. When the consent prompt lets a
@@ -3538,27 +3537,12 @@ pub fn system_shell_dir(base: &Path) -> PathBuf {
 ///
 /// # One artifact, and why this is not a refresh step
 ///
-/// There were two bodies of one program. `system/shell/` is what `cargo xtask
-/// build-apps` stages and what [`app_launch_system_shell`] runs for the welcome and
-/// the lock screen; `apps/sh.kotton.shell/app.wasm` is what [`app_install`] wrote
-/// into the user's collection when their identity was born, and the pass that would
-/// rewrite it (`auto_install_bundled_apps`) ran at daemon start over *loaded* users
-/// and at identity creation only — never on the unlock that relaunches the shell as
-/// the person. So every build reached the welcome and the lock screen, and the desk
-/// kept the body from the day the identity was made. Measured 2026-09-21: a desk
-/// drawing the previous day's stylesheet, and every on-sight check of a shell-side
-/// change since that identity was created looking at it
-/// (`TASK-the-drawn-ground-shows-for-a-second-and-the-relaunched-desk-is-flat`).
-///
-/// **That third gap is narrower since.** `auto_install_bundled_apps` now also runs
-/// on the unlock that rebuilds a *keyless* resident store — the shape a real
-/// restart-then-unlock takes — so a shell rebuilt between restarts does reach an
-/// identity that was locked at boot
-/// (`custody_window::rekey_resident_store`,
-/// `TASK-an-app-bundled-after-an-identity-was-made-never-reaches-it`). It still does
-/// not run on a lock/unlock cycle over a store that stayed resident and keyed the
-/// whole time, so a build landing mid-session is the case this section's argument
-/// still covers.
+/// There can be two bodies of one program. `system/shell/` is what the system stages
+/// and what [`app_launch_system_shell`] runs for the welcome and the lock screen;
+/// `apps/sh.kotton.shell/app.wasm` is what [`app_install`] wrote into the user's
+/// collection, and nothing rewrites it when the staged copy changes. Run from the
+/// second, the desk would keep the body from the day it was installed while the welcome
+/// and the lock screen moved on.
 ///
 /// A refresh step is what *two bodies* make necessary. One body, resolved on every
 /// path, deletes the step and the class of bug with it. The registry row stays: it is
@@ -3693,7 +3677,7 @@ pub async fn app_launch_system_shell(
         .map_err(|e| {
             io::Error::other(format!(
                 "no system shell at {}: {e} — a fresh machine has nothing to draw. \
-                 `cargo xtask build-apps` stages it; a packaged install ships it.",
+                 This system builds no shell and ships none; one is staged there by hand.",
                 dir.display()
             ))
         })?;
@@ -7815,7 +7799,7 @@ mod host_call_tests {
 ///
 /// The defect these pin
 /// (`TASK-the-drawn-ground-shows-for-a-second-and-the-relaunched-desk-is-flat`) was two
-/// bodies of one program: `system/shell/`, rebuilt by every `cargo xtask build-apps`, and
+/// bodies of one program: `system/shell/`, replaced by every staging, and
 /// `apps/sh.kotton.shell/app.wasm`, written into the user's collection the day their
 /// identity was born and never rewritten. The welcome and the lock screen ran the first;
 /// the relaunch as the person ran the second. What the owner saw was a desk painting the
@@ -7879,7 +7863,7 @@ mod one_shell_tests {
         assert_eq!(
             PathBuf::from(&wasm),
             system_shell_dir(tmp.path()).join("app.wasm"),
-            "the body is the staged copy `cargo xtask build-apps` writes"
+            "the body is the staged copy"
         );
         assert_eq!(
             manifest_path,

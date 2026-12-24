@@ -76,11 +76,7 @@
 //! only for whether it points to the replacement.
 //!
 //! **What it does not read.** [`NOT_READ`]: the files whose subject is the retired words
-//! themselves. And [`STILL_RUNS`]: a printed line that names a retired word because the
-//! code beside it still runs it, each with the issue that moves it. An entry is the line's exact
-//! text, not its file, so a new literal saying the word in the same file is read; an entry whose
-//! line is gone or edited is refused, naming the text it looked for: re-key it or drop it, so the
-//! list only shrinks.
+//! themselves.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -98,15 +94,6 @@ pub const NOT_READ: &[(&str, &str)] = &[
         "its fixture is the command-tree decision's Today column, which lists the retired words",
     ),
     ("xtask/src/retired_words.rs", "its tests plant the words"),
-];
-
-/// A printed line that names a retired word because the code beside it still runs it: the file,
-/// the word, the line's exact text (what the literal prints, trimmed), and the issue that moves
-/// it off the word. Keyed on the line and not the file, so a new literal saying the word in the
-/// same file is read.
-pub const STILL_RUNS: &[(&str, &str, &str, &str)] = &[
-    ("xtask/src/main.rs", "sync add", "sync add failed:", "#178: `demo::sync` still drives `sync add <path> --to <node>`"),
-    ("xtask/src/main.rs", "sync now", "sync now failed:", "#178: `demo::sync` still drives `sync now`"),
 ];
 
 /// A word a table retired: the noun, the word after it, what replaced it, and how it is kept.
@@ -190,10 +177,9 @@ pub fn retired(tables: &BTreeMap<String, Vec<(String, Is)>>) -> Result<Vec<Retir
 }
 
 /// `file:line: what` for every line a person reads that names a retired word and not its
-/// replacement, and for every [`STILL_RUNS`] entry that is stale.
+/// replacement.
 pub fn findings(root: &Path, retired: &[Retired]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut used = vec![false; STILL_RUNS.len()];
     for rel in crate::host_word_check::paths_read(root) {
         if NOT_READ.iter().any(|(p, _)| *p == rel) {
             continue;
@@ -214,13 +200,8 @@ pub fn findings(root: &Path, retired: &[Retired]) -> Vec<String> {
                 .collect()
         };
         for ((chars, at), subject) in lines {
-            let line_text: String = chars.iter().collect();
             for (i, r) in unpointed(&chars, retired, subject.as_deref()) {
                 let was = r.was();
-                if let Some(k) = STILL_RUNS.iter().position(|(p, w, l, _)| *p == rel && *w == was && *l == line_text.trim()) {
-                    used[k] = true;
-                    continue;
-                }
                 let kept = if r.gone { "refuses it, exit 2" } else { "still runs it as an alias" };
                 out.push(format!(
                     "{rel}:{}: says `{was}`, a word `{}`'s verb table retired for `{}` (the tree {kept}): \
@@ -228,14 +209,6 @@ pub fn findings(root: &Path, retired: &[Retired]) -> Vec<String> {
                     at[i], r.noun, r.now, r.suggestion()
                 ));
             }
-        }
-    }
-    for (k, (path, word, text, why)) in STILL_RUNS.iter().enumerate() {
-        if !used[k] {
-            out.push(format!(
-                "{path}: listed as still running `{word}` ({why}), but no printed line there reads `{text}` with it: \
-                 re-key the entry to the line's new text, or drop it"
-            ));
         }
     }
     out
@@ -517,12 +490,6 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
-        // The files STILL_RUNS names, saying their words, so a fixture's findings are its own.
-        let main = dir.path().join("xtask/src/main.rs");
-        if !main.exists() {
-            std::fs::create_dir_all(main.parent().unwrap()).unwrap();
-            std::fs::write(main, "fn d() { bail!(\"sync add failed:\\n x\"); bail!(\"sync now failed:\\n x\"); }\n").unwrap();
-        }
         dir
     }
 
@@ -647,14 +614,13 @@ fn sync_now() { run(&[\"sync\", \"now\", \"--user\", \"demo\"]); let _ = \"sync 
         assert!(got[1].starts_with("infra/release/README.txt:1: says `device admit`"), "{got:#?}");
     }
 
-    /// **A file whose subject is the words is not read, and an entry that still runs one is
-    /// held to it**: once the file no longer says the word, the entry is refused.
+    /// **A file whose subject is the words is not read**, and xtask's others are.
     #[test]
-    fn the_files_not_read_and_a_stale_still_runs_entry() {
+    fn the_files_not_read_are_the_named_ones() {
         assert_eq!(found(&[("xtask/src/verb_check.rs", "const T: &str = \"| `sync now` | `sync` |\";\n")]), Vec::<String>::new());
         let got = found(&[("xtask/src/main.rs", "fn d() { bail!(\"sync now failed:\\n x\"); }\n")]);
         assert_eq!(got.len(), 1, "{got:#?}");
-        assert!(got[0].starts_with("xtask/src/main.rs: listed as still running `sync add`"), "{got:#?}");
+        assert!(got[0].starts_with("xtask/src/main.rs:1: says `sync now`"), "{got:#?}");
     }
 
     /// **A finding's own suggestion is a line the sweep accepts**, for every retired word, and
@@ -686,17 +652,6 @@ fn sync_now() { run(&[\"sync\", \"now\", \"--user\", \"demo\"]); let _ = \"sync 
         assert!(found_with(&t, "`drive open` is `vault <name>`\n").is_empty());
     }
 
-    /// **A STILL_RUNS entry whose line was edited names the text it looked for**, and says to
-    /// re-key or drop it; the edited line is itself refused.
-    #[test]
-    fn an_edited_still_runs_line_names_the_text_looked_for() {
-        let main = "fn d() { bail!(\"sync add failed again:\\n x\"); bail!(\"sync now failed:\\n x\"); }\n";
-        let got = found(&[("xtask/src/main.rs", main)]);
-        assert_eq!(got.len(), 2, "{got:#?}");
-        assert!(got[0].starts_with("xtask/src/main.rs:1: says `sync add`"), "{got:#?}");
-        assert!(got[1].contains("`sync add failed:`") && got[1].contains("re-key"), "{got:#?}");
-    }
-
     /// **Case and whitespace are not a way round**: a sentence-start capital, a no-break space
     /// and a tab between noun and word are the words, and are refused.
     #[test]
@@ -721,16 +676,6 @@ fn sync_now() { run(&[\"sync\", \"now\", \"--user\", \"demo\"]); let _ = \"sync 
         let got = found(&[("client/cli/src/x.rs", src)]);
         assert_eq!(got.len(), 1, "{got:#?}");
         assert!(got[0].starts_with("client/cli/src/x.rs:1: says `sync now`"), "{got:#?}");
-    }
-
-    /// **STILL_RUNS exempts a line, not a file**: the two `demo::sync` lines pass; a new
-    /// literal in the same file saying either word is refused.
-    #[test]
-    fn still_runs_is_the_line_not_the_file() {
-        let main = "fn d() { bail!(\"sync add failed:\\n x\"); bail!(\"sync now failed:\\n x\"); }\nfn n() { hint(\"run sync add first\"); hint(\"then `sync now`\"); }\n";
-        let got = found(&[("xtask/src/main.rs", main)]);
-        assert_eq!(got.len(), 2, "{got:#?}");
-        assert!(got.iter().all(|g| g.starts_with("xtask/src/main.rs:2: says")), "{got:#?}");
     }
 
     /// **The pointer is the replacement whole.** "run `sync now` or `sync <remote>`" passes
@@ -830,7 +775,7 @@ It syncs, now. `list` it.
     #[test]
     fn every_named_path_and_helper_exists() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask has a parent");
-        for path in NOT_READ.iter().map(|(p, _)| *p).chain(STILL_RUNS.iter().map(|(p, _, _, _)| *p)) {
+        for (path, _) in NOT_READ {
             assert!(root.join(path).is_file(), "{path} is not in this tree");
         }
         let shell = std::fs::read_to_string(root.join("client/shell/src/commands/mod.rs")).unwrap();

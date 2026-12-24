@@ -15,9 +15,8 @@
 # contributor's rustup does on a clean clone; there is no separate install step to disagree
 # with the file, and `just lint` holds the workspace to `-D warnings` on that version alone. `just` is the release's own binary (below) because the Justfile's modules need a newer
 # `just` than the runner's distribution carries. The apt line is what
-# `cargo xtask doctor --tier lint` names on Linux: `rg`, and the system libraries the
-# workspace clippy links with no window feature on (fontconfig under the shell's CSS engine,
-# OpenSSL under the encrypted database) with the compiler and pkg-config that find them.
+# `cargo xtask doctor --tier lint` names on Linux: `rg`, and OpenSSL, which the
+# encrypted database links, with the compiler and pkg-config that find it.
 # `doctor` itself then runs, and exits non-zero on anything still missing, so a library the
 # gate grows to need is named here before clippy fails on it.
 #
@@ -102,7 +101,7 @@ jobs:
       - name: Install what `cargo xtask doctor --tier lint` names
         run: |
           sudo apt-get update
-          sudo apt-get install -y ripgrep pkg-config build-essential libfontconfig-dev libssl-dev python3
+          sudo apt-get install -y ripgrep pkg-config build-essential libssl-dev
           just_version=1.59.0
           just_sha256=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
           tarball="just-$just_version-x86_64-unknown-linux-musl.tar.gz"

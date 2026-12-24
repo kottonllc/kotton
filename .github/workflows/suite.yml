@@ -137,12 +137,12 @@ jobs:
           restore-keys: |
             suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-      # The system libraries the build links, as in `lint.yml`.
+      # The system library the build links, and what finds it, as in `lint.yml`.
       - name: Install what the build links
         if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config build-essential libfontconfig-dev libssl-dev python3
+          sudo apt-get install -y pkg-config build-essential libssl-dev
 
       # The binaries the suite runs as processes, as `just test_suite` builds them, then the
       # suite's binary, whose path cargo reports.

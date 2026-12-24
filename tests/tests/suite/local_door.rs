@@ -18,7 +18,7 @@
 //! narrows an open door to loopback, and a door on loopback is still a door these tests
 //! must find.
 //!
-//! Linux-only, as `bind-check` is: the table it reads is Linux's.
+//! Linux-only: the table it reads is Linux's.
 
 #![cfg(target_os = "linux")]
 
@@ -86,9 +86,7 @@ async fn a_fresh_device_binds_no_port_and_announces_nothing() {
         env.client.create_user("fresh", TEST_PASSPHRASE).await.expect("create_user");
         // Sampled every 100 ms for six seconds — the keeper's first pass and a second
         // one after it — and every socket seen at any sample is reported. A socket held
-        // for less than a sample can slip between two; `bind-check`, which `just test`
-        // runs over this suite, sees every non-loopback `bind(2)` exactly and is the
-        // instrument for that case.
+        // for less than a sample can slip between two, and nothing here sees it.
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..60 {
             seen.extend(inet_sockets_of_this_process());

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use crate::bundled::bundled_apps;
 use crate::event_log::SqliteEventLog;
 use crate::infer_proxy::InferProxy;
 use crate::surface_proxy::SurfaceProxy;
@@ -15,7 +14,6 @@ use kotton_diag::service::spawn_subscriber_task;
 use kotton_diag::service::EventScope;
 use kotton_ipc::{ChannelAcceptor, HandlerOutput, PeerUsers};
 use kotton_peer::door::Peer;
-use kotton_schemas::AppManifest;
 use kotton_session::service::tokens as sessions;
 use kotton_sys::ipc::IpcEndpoint;
 use kotton_sys::secret::SecretsStore;
@@ -684,7 +682,7 @@ impl DeviceDaemon {
             users.install_at_start(user_id, user_rt);
         }
 
-        // â”€â”€ Step 6: per-user databases; bundled apps + roles per user â”€â”€â”€â”€â”€â”€â”€â”€
+        // â”€â”€ Step 6: per-user databases; roles per user â”€â”€â”€â”€â”€â”€â”€â”€
         // One loaded principal under supervision, every
         // loaded user on a legacy unsupervised boot. A user whose database
         // fails to open still gets a running daemon — their apps simply are
@@ -705,7 +703,6 @@ impl DeviceDaemon {
             {
                 Ok(user_db) => {
                     // Default roles are seeded by the open itself (user_db.rs).
-                    auto_install_bundled_apps(&user_db, &base, uid, runtime.secrets()).await;
                     apps_installed += app_registry_db::count_apps(&user_db).await.unwrap_or(0);
                     // Revoked guest-session ids live per-user now (3b-v); the
                     // in-memory rejection set is the union over loaded users.
@@ -1010,7 +1007,7 @@ impl DeviceDaemon {
             users.install_at_start(user_id, user_rt);
         }
 
-        // Per-user databases; bundled apps + roles per user.
+        // Per-user databases; roles per user.
         let user_dbs: crate::db::user_db::UserDbMap = Arc::new(RwLock::new(HashMap::new()));
         let loaded_users: Vec<String> = users.ids();
         let mut apps_installed = 0u32;
@@ -1027,7 +1024,6 @@ impl DeviceDaemon {
             {
                 Ok(user_db) => {
                     // Default roles are seeded by the open itself (user_db.rs).
-                    auto_install_bundled_apps(&user_db, &base, uid, runtime.secrets()).await;
                     apps_installed += app_registry_db::count_apps(&user_db).await.unwrap_or(0);
                     // Revoked guest-session ids live per-user now (3b-v); the
                     // in-memory rejection set is the union over loaded users.
@@ -1279,7 +1275,7 @@ impl DeviceDaemon {
     /// sitting in its cache, where every later read finds it and succeeds. A process
     /// that actually restarted would hold none of them.
     ///
-    /// After that helper alone, `app_list` still answers with both bundled apps,
+    /// After that helper alone, `app_list` still answers with every app installed,
     /// because the `agent.db` pool is still in `user_dbs`; with the `agent.db` half
     /// and not the rest, the inbox and the unread count still answer, because
     /// `RecordStores` holds the `records.db` handle the message host opened while
@@ -1579,9 +1575,8 @@ impl DeviceDaemon {
 
         // ── Spawn kinferd if inference.enabled = "true" ─────────────────────
         //
-        // Off by default, on the `quic-gateway.enabled` pattern rather than
-        // `display-server.enabled`'s: a gateway earns its process when the
-        // person turns it on, and so does this. Until `kotton model add` exists
+        // Off by default, on the `quic-gateway.enabled` pattern: a gateway earns
+        // its process when the person turns it on, and so does this. Until `kotton model add` exists
         // there is nothing for the runtime to load, so the default costs a process
         // and buys nothing.
         //
@@ -1628,8 +1623,9 @@ impl DeviceDaemon {
         }
 
         // ── Spawn kuid compositor sidecar ───────────────────────────────────────────
-        // Spawn kuid when the operator has not disabled it and the platform can
-        // show a window.
+        // Spawn kuid when the operator has enabled it and the platform can show a
+        // window. Off by default: no build here carries `kuid`, so a daemon that
+        // looked for one unasked would find nothing to start.
         //
         // Two conditions, and there used to be three. The third was *at least
         // one app is registered*, read from the resident user's app registry —
@@ -1648,15 +1644,7 @@ impl DeviceDaemon {
         // authorised by the descriptor it is handed, so there is no user to
         // resolve before spawning it and nothing to look a registry up for.
         {
-            let display_enabled = kotton_device::config::db::get_key(
-                this.device_db.as_ref(),
-                "display-server.enabled",
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v != "false")
-            .unwrap_or(true);
+            let display_enabled = display_server_enabled(this.device_db.as_ref()).await;
 
             #[cfg(target_os = "linux")]
             let display_available = std::env::var_os("DISPLAY").is_some()
@@ -3043,7 +3031,34 @@ async fn handle_peer_request(
     })
 }
 
-// â”€â”€ Bundled app auto-install â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+/// Whether the display server is switched on: `display-server.enabled`, off when nothing is
+/// recorded, and on for any recorded value but `false`.
+async fn display_server_enabled(device_db: &SqlitePool) -> bool {
+    kotton_device::config::db::get_key(device_db, "display-server.enabled")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|v| v != "false")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_display_server_is_off_until_it_is_switched_on() {
+    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("CREATE TABLE device_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!display_server_enabled(&db).await, "nothing recorded is off");
+    for (value, on) in [("true", true), ("false", false)] {
+        sqlx::query("INSERT OR REPLACE INTO device_config VALUES ('display-server.enabled', ?)")
+            .bind(value)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(display_server_enabled(&db).await, on, "`{value}`");
+    }
+}
 
 /// Locate a sidecar binary sitting next to the running `kuserd` executable.
 ///
@@ -3061,11 +3076,6 @@ fn sidecar_bin(name: &str) -> std::path::PathBuf {
     }
 }
 
-/// Install any bundled first-party app that is not yet in the `app_registry`.
-///
-/// Called once at daemon startup via `new_with_base`.  Errors are logged but
-/// do not abort startup â€” a broken bundled app should not prevent the daemon
-/// from serving other requests.
 /// Give `user_id` their own event log, chained under their key when it is
 /// resolvable, and register the task so logout can stop it.
 ///
@@ -3158,93 +3168,6 @@ fn spawn_device_event_log(runtime: &DeviceRuntime, db: &SqlitePool) -> JoinHandl
     )
 }
 
-async fn auto_install_bundled_apps(
-    user_db: &Arc<SqlitePool>,
-    base: &Path,
-    // Whose database this is.
-    //
-    // Never `""`, on the reasoning that a bundled app is installed "at boot time" with nobody
-    // present. That is true of a boot pass and is not true here: this runs on a *user
-    // database open*, so the user exists, their KEL is on disk and their signing key is
-    // reachable. The empty string takes the `identity key not available; skipping
-    // GrantEnvelope` arm and leaves every bundled install unsigned.
-    user_id: &str,
-    secrets: &dyn SecretsStore,
-) {
-    for app in bundled_apps() {
-        // Parse just enough of the manifest to get the app_id.
-        let app_id = match AppManifest::from_toml(app.manifest_toml) {
-            Ok(m) => m.app.id.as_str().to_owned(),
-            Err(e) => {
-                eprintln!("[bundled] failed to parse manifest: {e}");
-                continue;
-            }
-        };
-
-        // Compute BLAKE3 of the embedded WASM bytes — the same hash
-        // `kotton_app::daemon::apps::app_install` stores as `wasm_hash`. A
-        // SHA-256 of the bytes would never match the stored BLAKE3 digest, so the
-        // skip below would be dead and every bundled app rewritten on every
-        // call, at every boot — invisible, because a rewrite with identical bytes
-        // looks like nothing happened. The unlock caller's test asserts an
-        // already-current app's `installed_at` does not move.
-        let current_hash = blake3::hash(app.wasm_bytes).to_hex().to_string();
-
-        // Check stored hash â€” if it matches, skip reinstall.
-        let stored_hash = app_registry_db::get_wasm_hash(user_db, &app_id)
-            .await
-            .unwrap_or(None);
-
-        // A row from before the approval column existed has no recorded
-        // approval, and an app with no recorded approval now launches with no
-        // capabilities at all: the approval is enforced, not only signed.
-        // For a bundled app that is repairable without asking anyone: the system
-        // approved these when it compiled them in, so reinstall to write that
-        // down. Without this, upgrading would leave the shell running and unable
-        // to reach the user's files, which is a failure mode that looks like a
-        // bug rather than a security posture.
-        let has_approval = app_registry_db::get_approved(user_db, &app_id)
-            .await
-            .unwrap_or(None)
-            .is_some();
-
-        if stored_hash.as_deref() == Some(current_hash.as_str()) && has_approval {
-            tracing::debug!(%app_id, "bundled app up to date, skipping reinstall");
-            continue;
-        }
-
-        if !has_approval && stored_hash.is_some() {
-            println!("[bundled] recording the system approval for {app_id}…");
-        }
-
-        if stored_hash.is_some() {
-            println!("[bundled] WASM changed for {app_id}, reinstallingâ€¦");
-        }
-
-        match kotton_app::daemon::apps::app_install(
-            user_db,
-            base,
-            user_id,
-            app.manifest_toml.to_owned(),
-            app.wasm_bytes.to_vec(),
-            None,
-            secrets,
-            // Compiled into this binary and installed at boot with nobody at the
-            // keyboard. Named rather than defaulted so the absence of a human is
-            // visible here: no user key exists yet at this point, so no envelope
-            // is signed either — a bundled app runs on its declared set until a
-            // user approves it.
-            kotton_schemas::ApprovedCapabilities::system_bundled(bundled_manifest_capabilities(
-                app.manifest_toml,
-            )),
-        )
-        .await
-        {
-            Ok(_) => println!("[bundled] installed {app_id}"),
-            Err(e) => eprintln!("[bundled] failed to install {app_id}: {e:?}"),
-        }
-    }
-}
 // â"€â"€ ksyncd supervision â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 
 /// Stop supervising `name` and say why — once, at error, and on the readout
@@ -4312,22 +4235,6 @@ pub async fn supervise_kinferd(
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
     }
-}
-
-/// The capabilities a bundled app's manifest declares.
-///
-/// Bundled apps ship inside this binary, so "what the manifest asks for" and
-/// "what the system approved" are the same statement — the review happened when
-/// the app was compiled in. Written as a function rather than inlined so the
-/// step is visible: `ApprovedCapabilities` has no `From<AppManifest>` precisely
-/// so that this conversion has to be spelled somewhere a reader can find it.
-///
-/// An unparseable bundled manifest approves nothing; `app_install` will fail on
-/// the same manifest a moment later and report why.
-fn bundled_manifest_capabilities(manifest_toml: &str) -> Vec<kotton_schemas::CapabilityGrant> {
-    kotton_schemas::AppManifest::from_toml(manifest_toml)
-        .map(|m| m.capabilities.iter().cloned().collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

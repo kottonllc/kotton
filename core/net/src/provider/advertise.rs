@@ -111,7 +111,7 @@ mod tests {
     }
 
     /// Localhost is the one name that resolves without a network, so it is the one that can
-    /// be asserted in a suite that must not reach out. `bind-check` would catch it if it did.
+    /// be asserted in a suite that must not reach out.
     #[tokio::test]
     async fn a_name_is_resolved_and_v4_is_preferred() {
         let a = resolve_advertise("localhost:7711").await.expect("localhost resolves");

@@ -69,11 +69,9 @@ members = [
     "core/kdeviced",
     "core/kvaultd",
 
-    # the scenario harness: drives a real topology of the above (infra/scenarios)
+    # the daemon's sidecars: the QUIC gateway and the sync process
     "core/kquicd",
     "core/ksyncd",
-    # `kinferd`: the inference runtime as its own keyless process,
-    # reached only over the pipe pair `kuserd` hands it at spawn.
 
     # dissolving — the move to domains; does not exist in the target
 
@@ -91,10 +89,6 @@ members = [
 
     # xtask - Internal code-generation tasks (cargo xtask gen-docs, etc.)
     "xtask",
-
-    # Test instruments — not part of a node. `css-support` measures what the
-    # renderer we ship actually supports, so the design system's floor is a
-    # test rather than an assumption.
 
     # Integration test harness — tests daemon + SDK as black boxes
     "tests",
@@ -201,12 +195,8 @@ todo = "warn"
 # ── Dev profile ───────────────────────────────────────────────────────────────
 # Optimize DEPENDENCIES at opt-level 3 even in debug builds, while keeping our own
 # crates unoptimized (fast incremental builds, debuggable), except kotton-store
-# (below). This is the standard fix
-# for software-rendered apps: `kuid` rasterizes the whole desktop on the CPU via
-# `vello_cpu` (GPU is blocked on Windows — see compositor/01), and an UNOPTIMIZED
-# software rasterizer is unusably slow (10–50× the release cost). Optimizing the
-# vello_cpu / blitz / parley / stylo dependency tree makes `just desktop::run`
-# (a debug build) fluid without forcing a full release build.
+# (below). The cryptography, the encrypted database and the wire codecs
+# are dependencies, and a debug build runs them on every request.
 # First rebuild after adding this recompiles all deps optimized (one-time, ~minutes);
 # subsequent builds are cached and fast.
 [profile.dev.package."*"]

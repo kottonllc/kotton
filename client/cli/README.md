@@ -27,14 +27,7 @@ kotton> app add ./apps/kotton-shell
 kotton> exit
 ```
 
-For the GUI, register an app first, then start the display server:
-
-```
-just app::sideload ./apps/kotton-shell alice
-just kuid::start
-```
-
-Or combined: `just desktop::run alice` after `just user::auth alice` and `just app::sideload ./apps/kotton-shell alice`.
+The terminal is the surface here: this repository builds no window.
 
 ## REPL commands
 

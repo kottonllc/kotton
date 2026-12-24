@@ -62,36 +62,6 @@ async fn main() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::other(e.to_string()))?,
     );
 
-    // An installed Kotton carries its shell beside the daemon; stage it before the
-    // daemon can be asked to draw (`kuserd::installed`). A checkout has none there,
-    // and xtask has already staged.
-    stage_the_shell_that_shipped();
-
     let daemon = std::sync::Arc::new(DeviceDaemon::new(endpoint).await?);
     daemon.run().await
-}
-
-/// Stage the shell that shipped beside this executable, if one did.
-///
-/// A failure is logged and the daemon starts anyway: a daemon with no shell to
-/// draw still serves the CLI, and `app_launch_system_shell` names the missing
-/// body when the window asks for it.
-fn stage_the_shell_that_shipped() {
-    let exe_dir = match std::env::current_exe() {
-        Ok(exe) => exe.parent().map(std::path::Path::to_path_buf),
-        Err(e) => {
-            tracing::warn!("cannot tell where this daemon runs from, so no shipped shell is staged: {e}");
-            None
-        }
-    };
-    let (Some(exe_dir), Ok(base)) = (exe_dir, kotton_common::paths::base_dir()) else {
-        return;
-    };
-    match kuserd::installed::stage_the_shell_that_shipped(&exe_dir, &base) {
-        Ok(Some(dst)) => {
-            tracing::info!("staged the shell that shipped with this daemon into {}", dst.display())
-        }
-        Ok(None) => {}
-        Err(e) => tracing::error!("could not stage the shell that shipped with this daemon: {e}"),
-    }
 }

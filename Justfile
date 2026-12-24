@@ -17,8 +17,8 @@ set dotenv-load
 # `xtask/src/out.rs`.
 relay_target := env_var_or_default("CARGO_TARGET_DIR", "out/relay")
 
-# A daemon reads no relay from its environment: point it at a local
-# dev-services relay with `kotton config relay set http://localhost:7700`.
+# A daemon reads no relay from its environment: point it at a local relay
+# (`just nodes::relay`) with `kotton config relay set http://localhost:7700`.
 #
 # KOTTON_BASE_DIR, KDEVICED_IPC_NAME, and KUSERD_IPC_NAME can be set to isolate a daemon instance
 # (e.g. in CI or when running `just daemon-dev`). Do not set these for normal
@@ -39,14 +39,8 @@ relay_target := env_var_or_default("CARGO_TARGET_DIR", "out/relay")
 #   Perl is no longer required — the vendored OpenSSL build was dropped.
 #   You also need MSVC Build Tools (Visual Studio Installer → "Desktop development with C++").
 #
-# Required for desktop builds only (just desktop::build / just desktop::build-release):
-#   scoop install python
-#
-#   Python 3 is required by the stylo CSS engine, a transitive dep of blitz-shell.
-#   It runs a code-generation step at compile time. Not needed for headless/server nodes.
-#
-# On Linux/macOS: libssl-dev (Debian/Ubuntu) or openssl (Homebrew); python3 is
-# usually pre-installed. No manual env vars needed.
+# On Linux/macOS: libssl-dev (Debian/Ubuntu) or openssl (Homebrew). No manual env vars
+# needed; `cargo xtask doctor` names the rest.
 # ------------------------------------------------------------------------------
 
 # -- modules ------------------------------------------------------------------
@@ -55,21 +49,14 @@ relay_target := env_var_or_default("CARGO_TARGET_DIR", "out/relay")
 # start / deploy). Component daemons and management areas are domains too.
 
 # Profiles — full lifecycle per profile:
-#   `just headless::build|build-release|run <user>`
-#   `just desktop::build|build-release|run <user>`  (requires Python 3)
+#   `just headless::build|build-release|run`
 #   `just cli::build|build-release`
 # `run` provisions the identity on first launch (no separate setup step).
 mod cli 'just/cli.just'
 mod headless 'just/headless.just'
-mod desktop 'just/desktop.just'
-
-# WASM build targets: `just wasm::apps` (guest apps), `just wasm::runner` (sandbox runner)
-mod wasm 'just/wasm.just'
 
 # kotton-relay infra: `just relay::build`, `just relay::deploy`, `just relay::down`, `just relay::logs`
 mod relay 'just/relay.just'
-# Real topologies of real images — the scenario harness (infra/scenarios)
-mod stack 'just/stack.just'
 # A rented host has no recipes: the guides in docs/use/ are the commands, typed on the host.
 # What a host runs is `cargo xtask release-server relay|vault`: two archives, no Docker.
 mod release 'just/release.just'
@@ -77,7 +64,6 @@ mod release 'just/release.just'
 # Component daemons: `just <name>::build`, `just <name>::start` (kuserd also `::dev`)
 mod kuserd 'just/kuserd.just'
 mod kdeviced 'just/kdeviced.just'
-mod kuid 'just/kuid.just'
 
 # User management: `just user::add`, `just user::auth`, `just user::list`, `just user::rm`
 mod user 'just/user.just'
@@ -87,9 +73,6 @@ mod app 'just/app.just'
 
 # Code generation: `just gen::docs`, `just gen::docs_check`
 mod gen 'just/gen.just'
-
-# Demo recipes: `just demo::sync`
-mod demo 'just/demo.just'
 
 # Two-node local harness: `just nodes::a`, `just nodes::b`, `just nodes::repl-a <user>`
 mod nodes 'just/nodes.just'
@@ -119,83 +102,26 @@ stop:
 terminal user:
     cargo run --bin kotton -- repl {{user}}
 
-# Build everything for development: WASM apps + desktop binaries + sandbox runner.
-build-all:
-    cargo xtask build-apps
-    cargo build --bin kotton --bin kdeviced --bin kuserd --bin kuid --bin kotton-runner --features kuid/kuid-desktop,kuid/kuid-gpu
-
 # -- testing -------------------------------------------------------------------
 
-# Run all tests.
-# Two binaries must exist before the integration suite runs, because some tests
-# spawn real processes rather than linking a library:
-#   * kotton-mock-runner — a workspace member, not a dev-dep (binary-only crates
-#     can't be deps), so `cargo test` never builds it.
-#   * kuserd — `cargo test` builds test targets and the bins of the package under
-#     test, but not a dependency crate's bin, so two_node_transfer's
-#     `env!("KUSERD_BIN")` points at a path that doesn't exist yet.
-# Both fail as "No such file or directory" at spawn, which reads like a broken
-# test rather than a missing prerequisite — hence building them here.
-# Mutation unit tests in kuid require the kuid-desktop feature.
+# KOTTON_PAIR_LOCAL_ONLY declares the run of each recipe below same-machine: each inbound socket binds
+# loopback and no mDNS advertise is made, so no test raises the Windows firewall dialog a
+# background run would sit blocked on. `kotton_peer::scope` owns the switch and lists what
+# honors it. It is a declaration: nothing in this repository observes the sockets a run opens.
+# A recipe-level attribute and not a `VAR=value cargo` prefix, which PowerShell reads as a
+# command name.
+
+# The binaries are built first because the suite runs them as processes, and `cargo test`
+# builds none of them: each belongs to a crate that is not the one under test.
 #
-# `cargo xtask bind-check` is `cargo test` with the promise enforced.
-# KOTTON_PAIR_LOCAL_ONLY declares the run same-machine: every inbound socket binds
-# loopback and the mDNS multicast advertise is skipped. Both daemons in a two-node
-# test share a host and dial 127.0.0.1, so a LAN-facing socket reaches nobody it
-# needs to — and opening one makes Windows Defender raise a firewall dialog. That
-# dialog is a GUI prompt: a background or CI run sits blocked on it and looks like a
-# slow test rather than a stuck one.
-#
-# That claim was false for four months across two separate sockets, because nothing
-# checked it: a gate cannot see a socket by reading source. bind-check sets the
-# variable and runs the suite with `tools/bindwatch` interposed on bind(2), so a
-# non-loopback bind fails the run and names the test binary that made it. It is
-# Linux-only (LD_PRELOAD) and says so on the platforms it cannot observe, rather
-# than printing a pass it did not earn.
-#
-# `kotton_peer::scope` owns the switch and lists what honors it. It used to live in
-# the pairing module and cover only the pairing listener, which is why the QUIC peer
-# listener — bound by peer_sync, introduction and every joined_device
-# case — kept raising the dialog anyway.
-#
-# `scope` is domain-tier, so primitive-tier code cannot consult it. mDNS lives in
-# `kotton-net`, and starting a runtime does not reach it. The `kotton-net` unit tests
-# that construct a live ServiceDaemon are `#[ignore]`d — they bind :5353, which no
-# env var set here can prevent. `-- --include-ignored` runs them, and bind-check
-# will report the socket when it does.
-#
-# One recipe on every platform: bind-check sets the variable itself, so this no
-# longer needs a PowerShell arm to avoid the inline `VAR=value cmd` prefix that
-# PowerShell reads as a command name.
+# Run all tests
+[env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test:
-    # `kotton` is here because `tests/suite/cli_identity.rs` runs it as a process —
-    # the first tests in the repository that do (2026-09-11). It was not in this
-    # list, so all four of them failed under `just test` on `main` with the
-    # harness's own message ("the `kotton` CLI is not built"), while passing for
-    # anyone who ran `cargo test --workspace` by hand. A test added to prove the
-    # CLI works, not run by the gate that exists to run it. `kvaultd` is here for
-    # `suite/headless.rs`, which installs it with the self-host adapter and starts it as
-    # its unit does. `kquicd` is here for `suite/did_transport.rs`, which runs the QUIC
-    # gateway against the suite's daemon as a second door.
-    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
     # The relay is its own workspace; the relay tests spawn this binary, from `out/relay`.
     cargo xtask build-relay
-    cargo xtask bind-check
-    # The shipped renderer, not the seam. The window renders on the GPU, so `kuid-gpu` is what
-    # `just desktop::build` produces, and a gate that compiles the other build is a gate
-    # that has never compiled the binary a person is handed. It also decides whether the
-    # refusal is tested at all: `gpu_refusal` in `core/kuid/src/main.rs` is cfg'd on
-    # `kuid-gpu`, so under the old feature set those four tests existed and nothing ran
-    # them. Needs no GPU — `gpu_verdict` is a function of what an adapter says about
-    # itself, and every renderer test here draws into an image with `vello_cpu`.
-    cargo xtask bind-check -- -p kuid --features kuid/kuid-desktop,kuid/kuid-gpu
-    # And the seam still has to compile. `anyrender_vello_cpu` stays in the
-    # tree as a build-time opt-in, for a machine that cannot open a window at all, so it
-    # is code the project still owns. `check`
-    # rather than `test`: the ruling says this path is unmeasured, and the two feature
-    # sets share every test but the type alias under them.
-    cargo check -p kuid --features kuid/kuid-desktop --all-targets
-    cargo xtask bind-check -- --manifest-path infra/relay/Cargo.toml --target-dir {{relay_target}}
+    cargo test --workspace --locked
+    cargo test --locked --manifest-path infra/relay/Cargo.toml --target-dir {{relay_target}}
 
 # `cargo test -p kotton-integration-tests` builds none of the binaries the suite runs as
 # processes (each is bin-only; see tests/build.rs), so a narrow run needs them built first,
@@ -209,14 +135,16 @@ test:
 # green without running.
 #
 # Build every input the integration suite needs, then run the suite tests named, exactly.
+[env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test_suite +tests:
-    cargo build --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
     cargo xtask build-relay
-    cargo xtask bind-check -- -p kotton-integration-tests --test suite -- --exact {{tests}}
+    cargo test --locked -p kotton-integration-tests --test suite -- --exact {{tests}}
 
 # Run tests for a specific crate (e.g. `just test_crate kotton-shell`)
+[env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test_crate crate:
-    cargo xtask bind-check -- -p {{crate}}
+    cargo test --locked -p {{crate}}
 
 # -- hygiene & CI --------------------------------------------------------------
 
@@ -232,8 +160,8 @@ kill:
 # Wipe a DEVELOPMENT base directory — `just dev`'s `.kotton.dev`, or one you name.
 #
 # **This is not the product's clean install, and the default is not where a person's
-# Kotton lives.** `just headless::run` and `just desktop::run` set no KOTTON_BASE_DIR,
-# so they use the platform default (`%LOCALAPPDATA%\Kotton`, `~/Library/Application
+# Kotton lives.** `just headless::run` sets no KOTTON_BASE_DIR,
+# so it uses the platform default (`%LOCALAPPDATA%\Kotton`, `~/Library/Application
 # Support/Kotton`, `~/.local/share/kotton`). Running bare `just nuke` after following
 # the README therefore deletes a directory you never wrote to and exits 0, which is
 # how it read as a clean install while cleaning nothing.
@@ -271,6 +199,17 @@ nuke base_dir=".kotton.dev":
     Write-Host "Nuked {{base_dir}} + Kotton keychain entries"
     Write-Host "NOTE: this was a dev wipe. A real device is 'kotton device reset'."
 
+# Start this device fresh: `kotton device reset`, through cargo, for when the
+# binary is not on your path. Says what it would delete and refuses without
+# `--yes`: `just reset --yes`.
+#
+# Stops every Kotton process first. The verb refuses under a live daemon, and a
+# daemon is usually live here: on Unix, Ctrl-C on `just headless::run` ends xtask
+# before it can stop the kuserd it started. A reset is the one command where stopping
+# everything first is always what the person means.
+reset *args: kill
+    cargo run --bin kotton -- device reset {{args}}
+
 # Wipe an isolated data directory for CI (defaults to /tmp/kotton-ci on Unix). Only
 # the data dir — CI runs isolated, so it does not touch the shared OS keychain.
 [unix]
@@ -291,7 +230,7 @@ ci-nuke base_dir="$env:TEMP/kotton-ci":
 # when it fails.
 lint:
     # First, and about the machine rather than the code: every gate below assumes its tools
-    # exist. Fails only on the `lint` tier, so a contributor without the GTK stack is not
+    # exist. Fails only on the `lint` tier, so a contributor without the suite's tools is not
     # blocked from fixing a document.
     cargo xtask doctor
     # `--all-targets`, not bare `cargo clippy`: bare clippy builds the lib target only, so
@@ -461,7 +400,7 @@ worktrees *ARGS:
     cargo xtask worktrees {{ARGS}}
 
 # Delete every build output this checkout holds, which is `out/` and nothing else — the
-# workspace target, xtask's, the guest apps', the relay's, the merge gate's, the release builds'
+# workspace target, xtask's, the relay's, the merge gate's, the release builds'
 # and the release archives (`.cargo/config.toml`, `xtask/src/out.rs`). The next build is cold.
 # A `CARGO_TARGET_DIR` exported to somewhere else is a cache somebody shares and is not this
 # checkout's to delete; `cargo clean` there, knowingly.
@@ -474,7 +413,7 @@ clean:
     if (Test-Path out) { Remove-Item -Recurse -Force out }
 
 # Reclaim disk from this checkout's build caches (`out/target`, `out/xtask`, `out/merge`,
-# `out/release`'s workspace, relay and guest-app targets). It is safe while a build may
+# `out/release`'s workspace and relay targets). It is safe while a build may
 # be live because it takes cargo's own `.cargo-lock` on each profile directory first, so it
 # waits for the build rather than racing it; the ten-minute age floor is a second guard, not
 # the reason. `--dry-run` prints the plan.
@@ -485,35 +424,6 @@ reclaim *ARGS:
 # Check that docs build cleanly
 rustdoc:
     cargo doc --no-deps
-
-# -- dev services (Docker Compose) -------------------------------------------
-#
-# Starts the local dev stack: kotton-relay.
-# Requires Docker with Compose v2 (`docker compose` not `docker-compose`).
-#
-# Service addresses:
-#   kotton-relay  http://localhost:7700
-
-# Start all dev services in the background
-dev_services:
-    docker compose up -d --build
-    @echo ""
-    @echo "Dev services running:"
-    @echo "  relay       http://localhost:7700"
-    @echo ""
-    @echo "Point Kotton at it: kotton config relay set http://localhost:7700"
-
-# Stop and remove all dev service containers (data volumes are preserved)
-dev_services_stop:
-    docker compose down
-
-# Stop and remove containers AND wipe all persistent volumes
-dev_services_clean:
-    docker compose down -v
-
-# Follow logs from all dev services
-dev_services_logs:
-    docker compose logs -f
 
 # Run the relay suites on their own. Each test spawns its own `kotton-relay`
 # (`common::relay`), so nothing needs to be running first — these are
