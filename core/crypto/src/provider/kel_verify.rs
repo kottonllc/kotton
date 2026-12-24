@@ -816,6 +816,53 @@ pub fn phrase_rung(chain: &[KelEvent], seed32: &[u8; 32]) -> Option<u64> {
     })
 }
 
+/// The authorities a claim over `chain`'s identity is answered to, as RFC 0005 has it
+/// (*Recovery keeps its door, and the door opens less*): each one some event commits, after
+/// which the chain holds no recovery rotation, or holds a first one under an authority that
+/// event did not commit; and each one a recovery revealed on the way to one of those.
+///
+/// So the set the tip commits is answered, and so is an authority the log committed before the
+/// one a later recovery was made under. One committed beside that one or after it is not, once
+/// that recovery is in the log. What the log accepts is not decided here: a rotation extends
+/// it by the set its tip commits and no other ([`validate`]).
+///
+/// A device with words alone does not know which rung of their ladder the log commits, and tries
+/// the first ones, so a phrase is known by its first rung however many recoveries it has made.
+/// The chain says which rungs are a phrase's own, with no key derived: a recovery rotation
+/// shows the one authority it revealed, and what it committed that was not committed before it
+/// is that authority's next. So the chain is read back from its tip, and a revealed authority
+/// is taken where what its rotation led to is taken already. Where several phrases stood before
+/// a recovery, the reveal names the one that made it, and nothing leads to the others. The
+/// count of recoveries does not bound it.
+///
+/// The chain is one that replays, as a key log's writer keeps it. Of one that does not, an event
+/// whose set does not make its commitment gives no member, and is taken to have led on from what
+/// it revealed.
+pub fn claimable_authorities(chain: &[KelEvent]) -> std::collections::BTreeSet<[u8; 32]> {
+    let mut claimable = std::collections::BTreeSet::new();
+    // The authority of the first recovery rotation after the event being read.
+    let mut next_recovery: Option<&[u8; 32]> = None;
+    for (at, event) in chain.iter().enumerate().rev() {
+        if let Some(set) = committed_set(event).filter(|set| next_recovery.is_none_or(|by| !set.contains(by))) {
+            claimable.extend(set.iter().copied());
+        }
+        let Some(revealed) = revealed_key(event) else { continue };
+        let leads = match carried_set(event) {
+            Carried::Makes(set) => {
+                let before = tip_set(&chain[..at]).unwrap_or_default();
+                set.iter().any(|m| claimable.contains(m) && !before.contains(m))
+            }
+            Carried::Nothing => false,
+            Carried::DoesNotMake => true,
+        };
+        if leads {
+            claimable.insert(*revealed);
+        }
+        next_recovery = Some(revealed);
+    }
+    claimable
+}
+
 /// The recovery authority `event` revealed, where it is a recovery rotation.
 fn revealed_key(event: &KelEvent) -> Option<&[u8; 32]> {
     match &event.authorization {
@@ -1865,6 +1912,79 @@ mod tests {
             log.push(rotation_by_phrase(&log, &[21; 32], &SigningKey::from_bytes(&[9; 32]), 0).expect("rotates"));
             resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
         }
+    }
+
+    /// **Which authorities a claim is answered to, by when the log committed them.** Of three
+    /// phrases added in turn, the second recovers six times: it is claimable from its first rung
+    /// to its seventh, the first, committed before it, is claimable still, and the third,
+    /// committed after it, is not. Two more are added; the first of those recovers, and it is
+    /// claimable by both its rungs beside every authority committed before it, and the last is
+    /// not. A tip that carries no set of its own changes none of it.
+    #[test]
+    fn a_phrase_is_claimable_unless_one_committed_no_later_recovered_after_it() {
+        let claimable = |log: &[KelEvent], rungs: &[(u8, u64)]| {
+            let want: std::collections::BTreeSet<_> = rungs.iter().map(|(n, r)| rung_of(*n, *r)).collect();
+            assert_eq!(claimable_authorities(log), want, "{rungs:?}");
+            let prev = log.last().unwrap();
+            let mut carried_on = log.to_vec();
+            carried_on.push(KelEvent {
+                seq: prev.seq + 1,
+                prev_event_digest: Some(digest(prev)),
+                kind: EventKind::RotationCooperative,
+                recovery_set: Vec::new(),
+                authorization: Authorization::Quorum { sig: Vec::new() },
+                contest_window: None,
+                ..prev.clone()
+            });
+            assert_eq!(claimable_authorities(&carried_on), want, "{rungs:?}, the tip carrying no set");
+        };
+        let (mut log, _) = log_of_phrases(&[20, 21, 22]);
+        claimable(&log, &[(20, 0), (21, 0), (22, 0)]);
+        for made in 1..=6u8 {
+            log.push(rotation_by_phrase(&log, &[21; 32], &SigningKey::from_bytes(&[30 + made; 32]), 0).unwrap());
+            let rungs: Vec<_> = (0..=u64::from(made)).map(|r| (21, r)).chain([(20, 0)]).collect();
+            claimable(&log, &rungs);
+        }
+        let key = SigningKey::from_bytes(&[36; 32]);
+        add_phrase(&mut log, 23, &key);
+        add_phrase(&mut log, 24, &key);
+        let sixth: Vec<_> = (0..=6).map(|r| (21, r)).chain([(20, 0)]).collect();
+        claimable(&log, &[&sixth[..], &[(23, 0), (24, 0)]].concat());
+        log.push(rotation_by_phrase(&log, &[23; 32], &SigningKey::from_bytes(&[37; 32]), 0).unwrap());
+        resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
+        claimable(&log, &[&sixth[..], &[(23, 0), (23, 1)]].concat());
+        assert!(claimable_authorities(&[]).is_empty());
+    }
+
+    /// **A rotation that keeps another phrase standing leads on from its own reveal alone.**
+    /// Validation takes a recovery rotation that commits more than one authority. Here it
+    /// commits the next rung of the phrase that made it and carries another's; when that other
+    /// recovers in its turn, the first is claimable by none of its rungs. A recovery that
+    /// commits nothing leaves nothing claimable, and words added after it are claimable alone.
+    #[test]
+    fn a_carried_member_does_not_lead_back_to_the_phrase_that_carried_it() {
+        let committing = |log: &[KelEvent], n: u8, set: Vec<[u8; 32]>, onto: &SigningKey| {
+            let mut e = rotation_by_phrase(log, &[n; 32], onto, 0).unwrap();
+            e.recovery_commitment = if set.is_empty() { empty_recovery_root() } else { recovery_root(&set) };
+            e.recovery_set = set;
+            let by = SigningKey::from_bytes(&derive_kel_recovery_key(&[n; 32], phrase_rung(log, &[n; 32]).unwrap()));
+            let signature = by.sign(e.canonical().as_bytes()).to_bytes().to_vec();
+            if let Authorization::Mnemonic { sig, .. } = &mut e.authorization {
+                *sig = signature;
+            }
+            e
+        };
+        let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
+        let (mut log, _) = log_of_phrases(&[20, 21]);
+        log.push(committing(&log, 20, vec![rung_of(20, 1), rung_of(21, 0)], &key(30)));
+        assert_eq!(claimable_authorities(&log), [rung_of(20, 0), rung_of(20, 1), rung_of(21, 0)].into());
+        log.push(rotation_by_phrase(&log, &[21; 32], &key(31), 0).unwrap());
+        assert_eq!(claimable_authorities(&log), [rung_of(21, 0), rung_of(21, 1)].into());
+        log.push(committing(&log, 21, Vec::new(), &key(32)));
+        assert!(claimable_authorities(&log).is_empty());
+        add_phrase(&mut log, 22, &key(32));
+        assert_eq!(claimable_authorities(&log), [rung_of(22, 0)].into());
+        resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
     }
 
     /// The whole point. A node current only on the inception is offered one rotation event,

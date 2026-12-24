@@ -316,20 +316,24 @@ pub async fn finalize_joined_node(
     // Now the identity + directory exist — store the delivered KEL, through the log's one
     // writer: a log this device already holds is extended by what it lacks, and a second join
     // with the same log writes no event twice.
-    kotton_identity::kel_store::extend(runtime.base_dir(), user_id, &joined.kel)
+    let log = kotton_identity::kel_store::extend(runtime.base_dir(), user_id, &joined.kel)
         .map_err(|e| io::Error::other(format!("store delivered KEL: {e}")))?;
     // This node can now admit a device that proves control of the identity's
     // root — the tip it will verify against, and the recovery authorities a
     // phrase-only device can claim. Learned here, at the moment the
     // chain arrives, so the listener that is already up sees it without a restart.
     if let Some(admission) = runtime.admission_for(user_id) {
-        admission.learn_chain(&joined.kel);
+        admission.learn_chain(&log);
     }
-    if let Some(bundle) = joined.recovery_bundle.as_deref() {
-        kotton_identity::provisioning::write_recovery_bundle_raw(
+    // The copies it was handed, kept by the log this node holds now, beside any it had. A log
+    // that answers no recovery words has none to keep, and the join stands without them.
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
+    if let Some(bundle) = joined.recovery_bundle.as_deref().filter(|_| !in_force.is_empty()) {
+        kotton_identity::provisioning::keep_delivered_recovery_copies(
             runtime.base_dir(),
             user_id,
             bundle,
+            &in_force,
         )
         .map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
     }
@@ -2559,6 +2563,63 @@ mod handed_drive_tests {
         assert_eq!(chain, kel, "the key log is the one delivered");
         kotton_crypto::kel_verify::resolve_current_key(&chain, &kotton_crypto::kel_verify::LocalArbiter, false)
             .expect("the key log replays");
+    }
+
+    /// **A join keeps the copies it is handed by the log the node then holds.** A node joined
+    /// with three sets of words opens all three. Joined again with the log a recovery by the
+    /// second ends and the copies from before it, and again with the older log, it holds none
+    /// for the third, which the log committed after the words used; and a join handed no copy
+    /// drops none.
+    #[tokio::test]
+    async fn a_join_keeps_the_copies_the_log_it_then_holds_answers() {
+        use kotton_crypto::{kdf, kel_verify as kel};
+        use kotton_identity::provisioning::{read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle};
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let runtime = crate::runtime::DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let rung = |n: u8| kel::kel_recovery_pubkey(&kdf::derive_kel_recovery_key(&[n; 32], 0));
+        let key = ed25519_dalek::SigningKey::from_bytes(&kdf::derive_identity_key(&[20; 32]));
+        let mut before = vec![kel::build_user_inception(&[20; 32])];
+        for set in [&[rung(20), rung(21)][..], &[rung(20), rung(21), rung(22)]] {
+            before.push(kel::build_add_recovery(before.last().unwrap(), set, &key));
+        }
+        let mut after = before.clone();
+        after.push(kel::rotation_by_phrase(&before, &[21; 32], &ed25519_dalek::SigningKey::from_bytes(&[8; 32]), 0).unwrap());
+        let device = tempfile::tempdir().unwrap();
+        for n in [20, 21, 22] {
+            write_recovery_bundle(device.path(), "alice", &[n; 32], &[1; 32], &[2; 32]).unwrap();
+        }
+        let copies = read_recovery_bundle_raw(device.path(), "alice").unwrap().unwrap();
+
+        let issuer = a_node("issuer", 1);
+        for (case, log, recovery_bundle, opens) in [
+            ("the first", &before, copies.as_str(), [true; 3]),
+            ("one that lacks the copies", &before, r#"{"copies":{}}"#, [true; 3]),
+            ("one after the recovery", &after, &copies, [true, true, false]),
+            ("one with the older log", &before, &copies, [true, true, false]),
+        ] {
+            let joined = kotton_peer::pairing::JoinedNode {
+                root_did: issuer.device_did.clone(),
+                peer: issuer.clone(),
+                data_keys: None,
+                kel: log.clone(),
+                recovery_bundle: Some(recovery_bundle.to_string()),
+                gateway: None,
+                drives: Vec::new(),
+            };
+            let answer =
+                super::finalize_joined_node(&runtime, &NobodyResident, &db, &Default::default(), "alice", None, None, joined)
+                    .await;
+            assert!(matches!(answer, Ok(UserResponse::PairingComplete { .. })), "{case}: {answer:?}");
+            let held = [20, 21, 22].map(|n| read_recovery_bundle(temp.path(), "alice", &[n; 32]).unwrap().is_some());
+            assert_eq!(held, opens, "{case}");
+        }
     }
 
     /// A drive at a vault under `key`, its DID naming those bytes as did:key does.

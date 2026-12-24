@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use kotton_schemas::membership::Posture;
 use kotton_sys::store::key::NotCanonical;
 use kotton_wire::ipc::DriveDescriptor;
+use kotton_wire::peer::PairedNode;
 
 use super::device::ENROL_POSTURES;
 use super::{Command, CommandOutput, Verb};
@@ -170,15 +171,53 @@ fn refused_said(n: u32) -> String {
     )
 }
 
+/// The line of each vault `drives` live on, one per vault, as the recovery card prints it
+/// ([`super::id::line_said`]), from the nodes paired here. A move's unfinished tree is not
+/// the drive, so it names no vault.
+fn lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
+    let mut keys: Vec<&str> = Vec::new();
+    for d in drives.iter().filter(|d| !d.unfinished) {
+        if !keys.contains(&d.vault_key.as_str()) {
+            keys.push(&d.vault_key);
+        }
+    }
+    let hex_of = |n: &PairedNode| -> String { n.public_key.iter().map(|b| format!("{b:02x}")).collect() };
+    keys.iter()
+        .filter_map(|key| nodes.iter().find(|n| hex_of(n) == *key))
+        .flat_map(|node| super::id::line_said(node, "keeps your things"))
+        .collect()
+}
+
+/// What `drive list` says after its table: the line to keep under the recovery words, for
+/// each vault the drives live on.
+fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
+    let lines = lines_said(drives, nodes);
+    if lines.is_empty() {
+        return lines;
+    }
+    let mut out = vec![Out::Note(
+        "On paper with your recovery words, keep the line of each vault your drives live on:".to_string(),
+    )];
+    out.extend(lines);
+    out
+}
+
 /// What `drive move` says of the move's answer (`kotton::DriveMoved`): where
-/// the drive lives now, and, when the move refused any key the vault it left
-/// listed, a note counting them. No note for none.
-fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved) -> Vec<Out> {
+/// the drive lives now; that the line on the person's recovery paper has changed, with the
+/// line of the vault it lives on now, from the nodes paired here; and, when the move
+/// refused any key the vault it left listed, a note counting them. No such note for none.
+fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedNode]) -> Vec<Out> {
     let vault = moved.drives.first().map(|d| d.vault.clone()).unwrap_or_else(|| to.to_string());
     let mut out = vec![Out::Confirm {
         action: format!("drive moved to '{vault}'; your other devices follow it there at their next sync"),
         subject: name.to_string(),
     }];
+    out.push(Out::Note(format!(
+        "The line on your recovery paper has changed: a new machine brings '{name}' back from '{vault}' now. Your \
+         words are the same. Write this line under them:"
+    )));
+    out.extend(lines_said(&moved.drives, nodes));
+    out.push(Out::Hint("`drive list` prints the line of each vault your drives live on".to_string()));
     if moved.keys_refused > 0 {
         out.push(Out::Note(refused_said(moved.keys_refused)));
     }
@@ -218,8 +257,10 @@ async fn run(line: Line<'_>, state: &mut ShellState) -> Result<CommandOutput> {
                 shapes.extend(noted);
                 return Ok(CommandOutput::shapes(shapes));
             }
+            let nodes = client.lock().await.list_nodes(&user_id).await.map_err(|e| said("list", e))?;
             let mut shapes = vec![table(&drives)];
             shapes.extend(noted);
+            shapes.extend(list_lines_said(&drives, &nodes));
             Ok(CommandOutput::shapes(shapes))
         }
         Line::Show { name, json: as_json } => {
@@ -248,7 +289,10 @@ async fn run(line: Line<'_>, state: &mut ShellState) -> Result<CommandOutput> {
         }
         Line::Move { name, to, from } => {
             let moved = client.lock().await.drive_move(&user_id, name, to, from).await.map_err(|e| said("move", e))?;
-            Ok(CommandOutput::shapes(moved_said(name, to, &moved)))
+            // The drive is moved whatever this read answers; `drive list`, which the answer
+            // names, says the line again.
+            let nodes = client.lock().await.list_nodes(&user_id).await.map(|n| n.rows).unwrap_or_default();
+            Ok(CommandOutput::shapes(moved_said(name, to, &moved, &nodes)))
         }
         // The ceremony takes the lock for itself.
         Line::Enrol { invite, posture } => super::device::enrol_vault(&invite, posture, state).await,
@@ -302,7 +346,8 @@ drive — your drives: where your things live
 
 USAGE:
   drive create <name> [--on <vault>]   make a drive on one of your vaults
-  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole
+  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole;
+                                       and the line of each vault they live on, to keep with your recovery words
   drive show <name> [--json]           one drive, on each vault it is kept on
   drive move <name> --to <vault> [--from <vault>]
                                        carry a drive, sealed, to another of your vaults
@@ -324,6 +369,10 @@ after the other vault has the drive is finished by running it again. A key the
 vault lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
 and every device's files follow it there.
+
+A machine that holds nothing of yours recovers with your words and the line of
+the vault your things live on, so a move changes the line and not the words:
+`move` prints the new line, and `list` prints the current ones at any time.
 
 `enrol` takes the invite a vault's landlord gave you (`vault invite <name>`
 at theirs): this device meets the vault at the invite's relay, and you type
@@ -509,21 +558,66 @@ mod tests {
             out.iter().filter_map(|o| if let Out::Note(n) = o { Some(n.clone()) } else { None }).collect()
         };
 
-        let none = moved_said("photos", "vault-2", &answered(0));
-        assert!(matches!(&none[..], [Out::Confirm { action, .. }] if action.contains("'vault-2'")), "{none:?}");
-        assert!(notes(&none).is_empty(), "a move that refused nothing printed a note: {none:?}");
+        let none = moved_said("photos", "vault-2", &answered(0), &[]);
+        assert!(matches!(&none[0], Out::Confirm { action, .. } if action.contains("'vault-2'")), "{none:?}");
+        assert!(!notes(&none).iter().any(|n| n.contains("refused")), "a move that refused nothing says it did: {none:?}");
 
-        let one = notes(&moved_said("photos", "vault-2", &answered(1)));
+        // The note of the keys is the last one a move says.
+        let notes = |out: &[Out]| notes(out).split_off(1);
+        let one = notes(&moved_said("photos", "vault-2", &answered(1), &[]));
         assert_eq!(one, vec![refused_said(1)]);
         assert!(one[0].contains(&format!("listed {};", NotCanonical::counted(1))), "{one:?}");
         assert!(one[0].contains("listed 1 key that is not a storage key") && one[0].contains("refused it"), "{one:?}");
         assert!(one[0].contains("names it: `logs --level warn`") && !one[0].contains("in the REPL"), "the note does not say where the key is named: {one:?}");
 
-        let three = notes(&moved_said("photos", "vault-2", &answered(3)));
+        let three = notes(&moved_said("photos", "vault-2", &answered(3), &[]));
         assert_eq!(three, vec![refused_said(3)]);
         assert!(three[0].contains(&format!("listed {};", NotCanonical::counted(3))), "{three:?}");
         assert!(three[0].contains("listed 3 keys that are not storage keys") && three[0].contains("refused them"), "{three:?}");
         assert!(three[0].contains("names them: `logs --level warn`") && !three[0].contains("in the REPL"), "the note does not say where the keys are named: {three:?}");
+    }
+
+    /// **`drive move` says the line on the recovery paper has changed and prints the new one,
+    /// and `drive list` prints the line of each vault the drives live on**: one per vault
+    /// however many drives it keeps, none for a vault that keeps no drive, and none for a
+    /// move's unfinished tree. Each is the line `kotton id recover` reads.
+    #[test]
+    fn a_move_and_a_list_print_the_line_of_the_vault_the_drive_lives_on() {
+        let node = |label: &str, n: u8| PairedNode {
+            id: label.into(),
+            device_did: kotton_wire::did::Did::new("key", label),
+            public_key: [n; 32],
+            paired_at: 0,
+            addresses: vec![format!("203.0.113.{n}:7710").parse().unwrap()],
+            relay_url: None,
+            posture: None,
+        };
+        let drive = |name: &str, n: u8, unfinished| DriveDescriptor {
+            id: None,
+            name: name.into(),
+            vault: format!("vault-{n}"),
+            vault_key: format!("{n:02x}").repeat(32),
+            size: None,
+            pinned_whole: vec![],
+            unfinished,
+        };
+        let line = |n: u8| super::super::id::recovery_line(&node("", n)).unwrap().0;
+        let printed = |out: &[Out]| -> Vec<String> {
+            out.iter().filter_map(|o| if let Out::Reveal(l) = o { Some(l.clone()) } else { None }).collect()
+        };
+        let nodes = [node("vault-1", 1), node("vault-2", 2), node("vault-3", 3)];
+
+        let moved = kotton::DriveMoved { drives: vec![drive("personal", 2, false)], keys_refused: 0 };
+        let said = moved_said("personal", "vault-2", &moved, &nodes);
+        assert_eq!(printed(&said), [line(2)]);
+        assert!(
+            said.iter().any(|o| matches!(o, Out::Note(n) if n.contains("recovery paper has changed"))),
+            "a move does not say the line has changed: {said:?}"
+        );
+
+        let drives = [drive("personal", 2, false), drive("photos", 1, false), drive("work", 2, false), drive("old", 3, true)];
+        assert_eq!(printed(&list_lines_said(&drives, &nodes)), [line(2), line(1)]);
+        assert!(list_lines_said(&[], &nodes).is_empty());
     }
 
     #[test]

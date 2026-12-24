@@ -6,6 +6,7 @@ use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
 use kotton_diag::service::{Event, EventCategory, EventLevel, EventScope};
 use kotton_session::service::tokens as sessions;
+use kotton_wire::ipc::SealedVerb;
 use serde_json::json;
 use std::io;
 
@@ -344,10 +345,14 @@ pub(crate) async fn add_recovery_phrase(
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
     let added = kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), &user_id).await;
+    let copy = added.is_ok().then(|| words_changed(runtime, &user_id)).flatten();
     drop(held);
     match added {
         Ok(recovery_key) => {
-            let copies_delivered_to = deliver_recovery_copy(runtime, db, &user_id).await;
+            let copies_delivered_to = match copy {
+                Some(copy) => deliver_recovery_copy(runtime, db, &user_id, copy, To::Drives).await,
+                None => Vec::new(),
+            };
             Ok(UserResponse::RecoveryPhraseAdded {
                 recovery_key: kotton_wire::ipc::SecretText::new(recovery_key),
                 copies_delivered_to,
@@ -359,7 +364,42 @@ pub(crate) async fn add_recovery_phrase(
     }
 }
 
-/// Hand the copy just sealed to every node a drive of the person's is reached
+/// The recovery copy as this device keeps it, and the log it goes with.
+struct CopyToHand {
+    bundle: String,
+    kel: Vec<kotton_wire::kel::KelEvent>,
+}
+
+/// After the person's words changed here, under the lock they changed under: this node's own
+/// index is taught the log as it now stands, and the copy to hand on is read with that log, so
+/// the two are of one moment. `None` where there is no copy to hand on, or no log to go with
+/// it ([`chain_with_the_copy`]).
+fn words_changed(runtime: &DeviceRuntime, user_id: &str) -> Option<CopyToHand> {
+    let kel = match chain_with_the_copy(runtime.base_dir(), user_id) {
+        Ok(kel) => kel,
+        Err(why) => {
+            tracing::warn!("{why}");
+            return None;
+        }
+    };
+    if let Some(admission) = runtime.admission_for(user_id) {
+        admission.learn_chain(&kel);
+    }
+    let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id).ok().flatten()?;
+    Some(CopyToHand { bundle, kel })
+}
+
+/// Which nodes a recovery copy is handed to.
+#[derive(PartialEq, Eq)]
+enum To {
+    /// Every node a drive of the person's is reached through: words added.
+    Drives,
+    /// Those, and every other node the person pairs that says it keeps a copy: a rotation,
+    /// after which each keeps by its own log.
+    DrivesAndEveryKeeper,
+}
+
+/// Hand `copy` to every node a drive of the person's is reached
 /// through (`kotton_peer::daemon::drives`) — a vault, which holds nothing it can
 /// open — so a vault enrolled before the phrase existed can serve a recovery. Best effort, node by node: one that is asleep
 /// is logged and skipped, and the caller is told which ones have it. The copy goes
@@ -369,32 +409,33 @@ async fn deliver_recovery_copy(
     runtime: &DeviceRuntime,
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: &str,
+    copy: CopyToHand,
+    to: To,
 ) -> Vec<kotton_wire::peer::PairedNode> {
-    let Ok(Some(bundle)) =
-        kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id)
-    else {
-        return Vec::new();
-    };
-    // The events that authorize the copy travel with it, and the copy goes with
-    // them or not at all: read before any node is listed or dialled. Loaded
-    // once: it is the same chain for every node, and it is the chain as of the
-    // `add_recovery` event this function was called immediately after.
-    let chain = match chain_with_the_copy(runtime.base_dir(), user_id) {
-        Ok(chain) => chain,
-        Err(why) => {
-            tracing::warn!("{why}");
-            return Vec::new();
-        }
-    };
-    let nodes = match kotton_peer::daemon::drives::nodes(db, user_id).await {
+    // The events that authorize the copy travel with it: the same for every node.
+    let CopyToHand { bundle, kel: chain } = copy;
+    let mut nodes = match kotton_peer::daemon::drives::nodes(db, user_id).await {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!(error = %e, "recovery copy: could not list blind nodes");
             return Vec::new();
         }
     };
+    let drives = nodes.len();
+    if to == To::DrivesAndEveryKeeper {
+        match kotton_peer::daemon::db::list_paired_nodes(db, user_id).await {
+            Ok(paired) => {
+                for node in paired {
+                    if !nodes.iter().any(|n| n.public_key == node.public_key) {
+                        nodes.push(node);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "recovery copy: could not list the paired nodes"),
+        }
+    }
     let mut delivered = Vec::new();
-    for node in nodes {
+    for (at, node) in nodes.into_iter().enumerate() {
         let label = node.id.clone();
         // Kept because `connect` takes the node by value, and because the whole
         // row is the answer: a wiped device needs every field of it to reach
@@ -402,6 +443,12 @@ async fn deliver_recovery_copy(
         let card = node.clone();
         let outcome = async {
             let client = runtime.dialer().connect(node, user_id).await?;
+            if at >= drives {
+                let kept = client.send_sealed(SealedVerb::RecoveryFetch { user_id: user_id.to_string() }).await?;
+                if !matches!(kept, UserResponse::RecoveryMaterial { bundle: Some(_), .. }) {
+                    return Ok(false);
+                }
+            }
             let answer = client
                 .send(&kotton_wire::UserRequest::RecoveryStore {
                     user_id: user_id.to_string(),
@@ -409,11 +456,13 @@ async fn deliver_recovery_copy(
                     kel: chain.clone(),
                 })
                 .await?;
-            recovery_copy_taken(answer).map_err(|why| anyhow::anyhow!(why))
+            kotton_device::users::recover::copy_taken(answer).map_err(|why| anyhow::anyhow!(why))?;
+            anyhow::Ok(true)
         }
         .await;
         match outcome {
-            Ok(()) => delivered.push(card),
+            Ok(true) => delivered.push(card),
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(node = %label, error = %e, "recovery copy not delivered; the node gets it when it is next reachable and the phrase is set again")
             }
@@ -437,21 +486,6 @@ fn chain_with_the_copy(base: &std::path::Path, user_id: &str) -> Result<Vec<kott
         Err(e) => Err(format!(
             "the recovery copy was sent to no node: this device cannot read this person's log, and the copy goes with it: {e:#}"
         )),
-    }
-}
-
-/// Whether the blind node took the recovery copy, read from its answer to
-/// `RecoveryStore`. Its `Error` is said as data, to a bounded length
-/// ([`kotton_wire::note::quoted_cut`]; how another node's text is printed),
-/// and any answer but `Ok` by its name and no field of it
-/// ([`kotton_wire::ipc::unasked`]; how an answer not asked for is said): the
-/// log line that says the copy was not delivered prints this and nothing
-/// else of the answer.
-fn recovery_copy_taken(answer: UserResponse) -> Result<(), String> {
-    match answer {
-        UserResponse::Ok => Ok(()),
-        UserResponse::Error { message } => Err(format!("the node answered: {}", kotton_wire::note::quoted_cut(&message))),
-        other => Err(format!("the node answered {}", kotton_wire::ipc::unasked(&other))),
     }
 }
 
@@ -716,11 +750,13 @@ fn recovery_failed(runtime: &DeviceRuntime, user_id: &str, e: &anyhow::Error) ->
 /// a recovery, a credential set, a hardware binding, an added recovery phrase,
 /// a removal or another rotation of the same person run one at a time, so the sealed copy, the key
 /// log and what custody holds name one identity key when each returns. It arms
-/// nothing.
+/// nothing. The recovery copy the rotation wrote is read under that lock and handed
+/// to the person's nodes once it is let go.
 pub(crate) async fn rotate_identity(
     runtime: &DeviceRuntime,
     gates: &crate::agent::custody_window::PersonGates,
     asking: &Asking,
+    db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: String,
     recovery_key: String,
     credential: Option<String>,
@@ -732,6 +768,7 @@ pub(crate) async fn rotate_identity(
     let rotated = runtime
         .rotate_identity_via_mnemonic(&user_id, &recovery_key, credential.as_deref())
         .await;
+    let copy = rotated.is_ok().then(|| words_changed(runtime, &user_id)).flatten();
     drop(held);
     match rotated {
         Ok(kotton_device::users::commands::RotatedIdentity { new_key_hex, words_retired }) => {
@@ -754,6 +791,11 @@ pub(crate) async fn rotate_identity(
             // dials there. One who has not yet sends to the old door and waits
             // in their own outbox until the note reaches them.
             runtime.contacts_changed().notify_one();
+            // The copies go to each node that keeps one, as after a recovery, with the log it
+            // then keeps them by. Best effort, node by node, with the lock let go.
+            if let Some(copy) = copy {
+                deliver_recovery_copy(runtime, db, &user_id, copy, To::DrivesAndEveryKeeper).await;
+            }
             Ok(UserResponse::IdentityRotated { new_key_hex, words_retired })
         }
         Err(e) => Ok(UserResponse::Error {
@@ -816,16 +858,16 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
     /// what the log line prints of the answer.
     #[test]
     fn a_blind_nodes_refusal_of_the_recovery_copy_is_printed_as_data_and_to_the_bound() {
-        assert_eq!(recovery_copy_taken(UserResponse::Ok), Ok(()));
+        assert_eq!(kotton_device::users::recover::copy_taken(UserResponse::Ok), Ok(()));
         let long = "b".repeat(MAX_SAID_CHARS + 2);
         for text in ["no `room`\nhere", long.as_str()] {
-            let said = recovery_copy_taken(UserResponse::Error { message: text.to_string() }).expect_err("a refusal was taken");
+            let said = kotton_device::users::recover::copy_taken(UserResponse::Error { message: text.to_string() }).expect_err("a refusal was taken");
             assert_eq!(said, format!("the node answered: {}", quoted_cut(text)));
             assert!(!said.contains('\n') && !said.contains(text), "{said}");
         }
-        let said = recovery_copy_taken(UserResponse::Error { message: "no `room`\nhere".into() }).unwrap_err();
+        let said = kotton_device::users::recover::copy_taken(UserResponse::Error { message: "no `room`\nhere".into() }).unwrap_err();
         assert_eq!(said, "the node answered: `no \\u{60}room\\u{60}\\nhere`");
-        let said = recovery_copy_taken(UserResponse::VaultFull { held: 17, quota: 9 }).unwrap_err();
+        let said = kotton_device::users::recover::copy_taken(UserResponse::VaultFull { held: 17, quota: 9 }).unwrap_err();
         assert_eq!(said, "the node answered `VaultFull`");
     }
 

@@ -15,7 +15,7 @@ use kotton_common::crypto::kdf_labels;
 use kotton_crypto::OperationalRoots;
 use kotton_identity::kel_store;
 use kotton_identity::provisioning::{
-    read_recovery_bundle, write_recovery_bundle, write_recovery_bundle_raw,
+    read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw,
 };
 use kotton_wire::kel::KelEvent;
 use sqlx::SqlitePool;
@@ -35,7 +35,9 @@ use std::sync::Arc;
 /// are saved, where there were any; the
 /// identity is rotated onto the device key the fetch made; every session `sessions` holds for
 /// the name ends; the roots and the device key
-/// are held in memory custody; the copy sealed under the old passphrase is removed and the roots sealed under the
+/// are held in memory custody; the recovery copy is written anew under the words used, beside
+/// the copies under words the key log still answers and no others; the copy sealed under the
+/// old passphrase is removed and the roots sealed under the
 /// new one; the policy is recorded; the person is recorded with their DID; the store is reloaded and
 /// installed in `users`, which installs under the lock its door holds; and the line's vault is
 /// recorded as the person's drive. It arms nothing and stands nobody.
@@ -64,7 +66,13 @@ pub async fn install(
             let (user_id, vault) = wiped(fetched);
             // The phrase proved: the vault the person's line names is one of theirs.
             let drive_not_recorded = record_the_drive(db, &user_id, vault.as_ref()).await;
-            Ok(Installed { user_id, did, new_key_hex, rotation, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
+            // The copy the section wrote, read under the lock it was written under, for the
+            // admissions to hand to each node that keeps one.
+            let copy = read_recovery_bundle_raw(runtime.base_dir(), &user_id).unwrap_or_else(|e| {
+                tracing::warn!(user_id = %user_id, "the recovery copy could not be read to hand on: {e:#}");
+                None
+            });
+            Ok(Installed { user_id, did, new_key_hex, rotation, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -244,11 +252,13 @@ async fn section(
     // memory held the person before, and the seal below reads them from memory.
     kotton_identity::provisioning::hold_recovered(runtime, user_id, &roots, &device_key)
         .map_err(|e| rotated("its keys could not be held", e, false))?;
-    // Re-seal the copy this device keeps: the same two data roots, and — if the
-    // fetched copy was an old one that carried a signing key — without it.
-    write_recovery_bundle(base, user_id, seed32, &roots.master_secret, &roots.cek)
-        .map_err(|e| rotated("the copy sealed under the phrase could not be written", e, true))?;
+    // The copies this device keeps from here: the same two data roots, sealed under the words
+    // used, beside those under words the log answers with the rotation in it. A stop before
+    // this leaves the file as it stood, whose copy under the same words opens.
     chain.push(rotation.clone());
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(&chain);
+    write_recovery_bundle_after_a_rotation(base, user_id, seed32, &roots.master_secret, &roots.cek, &in_force)
+        .map_err(|e| rotated("the copy sealed under the phrase could not be written", e, true))?;
     if let Some(admission) = runtime.admission_for(user_id) {
         admission.learn_chain(&chain);
     }

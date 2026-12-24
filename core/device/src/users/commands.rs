@@ -15,7 +15,7 @@
 //! it, which is the test for these.
 //! The runtime is passed by reference; all writes go through its interior-mutable fields.
 
-use kotton_identity::provisioning::{delete_all_user_secrets, resolve_master_secret, resolve_operational_cek, store_operational_roots, write_recovery_bundle};
+use kotton_identity::provisioning::{delete_all_user_secrets, resolve_master_secret, resolve_operational_cek, store_operational_roots, write_recovery_bundle, write_recovery_bundle_after_a_rotation};
 use kotton_identity::ProvisioningHost;
 use crate::registry as storage;
 use kotton_peer::devices::DeviceInfo;
@@ -931,6 +931,13 @@ fn add_recovery_phrase_proved_by(
 /// the staged vault is written, or lands with the key it retired kept, its
 /// vault sealing the new key, and nothing of the person's in the platform's
 /// store. The new key of a person with no vault is written through the store.
+///
+/// **The recovery copies follow the log.** Once the rotation is in the key log, the file of
+/// sealed copies is written with the copy under the words used and those under words the log
+/// still answers ([`write_recovery_bundle_after_a_rotation`]). The roots it seals are read before anything
+/// is written, and a person whose roots do not read is refused with nothing changed. A
+/// write that fails after the key log took the rotation leaves the file as it stood, which
+/// is logged and does not undo the rotation.
 pub async fn rotate_identity_via_mnemonic(
     rt: &dyn ProvisioningHost,
     user_id: &str,
@@ -989,6 +996,19 @@ pub async fn rotate_identity_via_mnemonic(
         let read = read.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
         (None, read.as_deref().map(|text| key_being_retired(text)).transpose()?)
     };
+
+    // The data roots the copy under these words seals, read while nothing is written yet.
+    let refused = "the rotation was refused and nothing changed";
+    let master_secret = zeroize::Zeroizing::new(
+        resolve_master_secret(rt.secrets(), user_id)
+            .context(refused)?
+            .ok_or_else(|| anyhow!("no master_secret for '{user_id}'; {refused}"))?,
+    );
+    let cek = zeroize::Zeroizing::new(
+        resolve_operational_cek(rt.secrets(), user_id)
+            .context(refused)?
+            .ok_or_else(|| anyhow!("no CEK for '{user_id}'; {refused}"))?,
+    );
 
     // A fresh random operational key (operational material is random, not
     // mnemonic-derived — only the reserve lineage is).
@@ -1058,6 +1078,14 @@ pub async fn rotate_identity_via_mnemonic(
         }
     }
     let Rotation { words_retired, .. } = rotated?;
+    let written = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e)).and_then(|seed32| {
+        let log = kotton_identity::kel_store::load_chain(rt.base_dir(), user_id)?;
+        let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
+        write_recovery_bundle_after_a_rotation(rt.base_dir(), user_id, &seed32, &master_secret, &cek, &in_force)
+    });
+    if let Err(e) = written {
+        tracing::warn!(user_id = %user_id, "the key was rotated, and its recovery copy is as it stood: {e:#}");
+    }
     Ok(RotatedIdentity { new_key_hex: hex::encode(new_sk.verifying_key().to_bytes()), words_retired })
 }
 
@@ -4167,5 +4195,31 @@ mod tests {
             assert!(rotate(retired.clone()).await.is_err(), "a retired set rotates the identity");
         }
         assert_eq!(rotate(words[1].clone()).await.expect("the second set again").words_retired, 0);
+    }
+
+    /// **After a rotation the recovery copies open under the words used and the words the log
+    /// committed before them, and under none it committed after**, and words added then have
+    /// one beside them. A rotation that is refused leaves the file the bytes it was.
+    #[tokio::test]
+    async fn after_a_rotation_the_recovery_copies_open_under_the_words_the_log_answers() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let mut words = Vec::new();
+        for _ in 0..3 {
+            words.push(add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.expect("words"));
+        }
+        let opens = |phrase: &String| {
+            let seed = try_mnemonic_to_seed32(phrase).unwrap();
+            kotton_identity::provisioning::read_recovery_bundle(rt.base_dir(), "alice", &seed).unwrap().is_some()
+        };
+        let before = stored(rt.base_dir());
+        assert!(rotate_identity_via_mnemonic(&rt, "alice", &words[1], Some("not-her-passphrase")).await.is_err());
+        assert!(stored(rt.base_dir()) == before, "a refused rotation changed the log or the copy");
+
+        rotate_identity_via_mnemonic(&rt, "alice", &words[1], Some(TEST_PASSPHRASE)).await.expect("the second set rotates");
+        assert_eq!([opens(&words[0]), opens(&words[1]), opens(&words[2])], [true, true, false]);
+        words.push(add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.expect("words after it"));
+        assert_eq!([0, 1, 2, 3].map(|n| opens(&words[n])), [true, true, false, true]);
     }
 }

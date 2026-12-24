@@ -558,8 +558,9 @@ pub enum UserRequest {
         ///
         /// The receiver takes only events past its own tip and replays the whole
         /// chain before keeping it, so this widens nothing: a peer cannot insert
-        /// an authority the identity did not sign for. Empty from a pre-2026-09-12
-        /// sender, which the receiver treats as "nothing new offered".
+        /// an authority the identity did not sign for. The node keeps
+        /// a copy for each set of words its own log answers, of those it had and those
+        /// delivered, and no other.
         #[serde(default)]
         kel: Vec<crate::kel::KelEvent>,
     },

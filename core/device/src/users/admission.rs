@@ -127,9 +127,8 @@ impl Chains {
 ///
 /// **A blind node's copy of an identity's chain has to track the identity's.**
 /// It is the only thing the node can check a recovery claim against
-/// (`Admission::learn_chain` indexes each set an inception, an add-recovery or a
-/// recovery rotation carries, read through `kel_verify::committed_set`, which
-/// returns a set only where it makes its event's commitment), so a chain that
+/// (`Admission::learn_chain` indexes what `kel_verify::claimable_authorities` reads
+/// from the chain), so a chain that
 /// stops at the moment of enrolment can only admit the authorities that existed
 /// then.
 ///
@@ -151,9 +150,8 @@ impl Chains {
 /// the beginning: each event must be authorized by the key state its predecessor
 /// established. The read, the comparison, the replay and the write are one call
 /// under the key log's own lock ([`Chains::adopt`]). And what the index
-/// learns of an event is the set `kel_verify::committed_set` returns for it, the
-/// set that makes the commitment the event's signature covers, never a set it
-/// merely carries. A peer cannot insert an authority the identity did not sign
+/// learns of an event is a set that makes the commitment the event's signature
+/// covers, never a set it merely carries. A peer cannot insert an authority the identity did not sign
 /// for — which is why the same helper is
 /// safe for `persist_admitted`, where the offering device is not yet paired at
 /// all, and narrower here, where it already is.
@@ -420,6 +418,37 @@ mod named_by_key_tests {
             assert!(paired_keys.read().unwrap().is_empty(), "{did}: a key was admitted");
             assert!(rt.node_admission().admitted(k.as_bytes()).is_some(), "{did}: the admission was taken");
         }
+    }
+
+    /// **A paired node answers a claim to words in force**, by the log it adopts from a peer:
+    /// two sets of words are known by their first rung; after the events of a rotation by the
+    /// first, that one alone is; a peer's events that are older, or that the log does not
+    /// take, change nothing.
+    #[tokio::test]
+    async fn a_paired_node_answers_a_claim_to_words_in_force() {
+        use kotton_crypto::kel_verify::{build_add_recovery, kel_recovery_pubkey, rotation_by_phrase};
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, _db, aid) = a_device_hosting_alice(&temp).await;
+        let words = |n: u8| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[n; 32], 0));
+        let sk = kotton_identity::identity_signing_key_for("alice", rt.secrets()).unwrap();
+        let mut log = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        log.push(build_add_recovery(log.last().unwrap(), &[words(20)], &sk));
+        log.push(build_add_recovery(log.last().unwrap(), &[words(20), words(21)], &sk));
+        let older = log.clone();
+        let chains = Chains::new(rt.base_dir().clone(), Admission::default());
+        let knows = |n: u8| chains.admission.authority(&words(n));
+        chains.adopt("alice", &log).unwrap();
+        assert_eq!([knows(20), knows(21)], [Some(aid.clone()), Some(aid.clone())]);
+
+        let rotation = rotation_by_phrase(&log, &[20; 32], &ed25519_dalek::SigningKey::from_bytes(&[3; 32]), 0).unwrap();
+        log.push(rotation.clone());
+        chains.adopt("alice", &[rotation]).unwrap();
+        assert_eq!([knows(20), knows(21)], [Some(aid.clone()), None], "after the rotation");
+
+        chains.adopt("alice", &older).expect("events held already are a no-op");
+        let not_taken = build_add_recovery(older.last().unwrap(), &[words(20), words(21), words(22)], &sk);
+        chains.adopt("alice", &[not_taken]).expect_err("another event at a sequence the log holds");
+        assert_eq!([knows(20), knows(21), knows(22)], [Some(aid), None, None], "after events the log did not take");
     }
 
     /// **A device admitted on proof whose key has a row under another spelling
