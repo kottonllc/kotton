@@ -41,7 +41,8 @@
 //! for the log and the copy, and is refused, with nothing written, unless of the log held and
 //! the log served one is the other's beginning ([`longer_of`]), the words are an authority in
 //! the longer, and the copy opens under them. The longer log is the one rotated and kept. Where
-//! it was the one held, the vault is offered the events it had not seen with the rotation.
+//! it was the one held, the vault is offered the events it had not seen with the rotation, and
+//! the recovery is refused where one connection does not carry them all.
 //!
 //! ## Three calls, and which of them dials
 //!
@@ -672,8 +673,31 @@ async fn gather(
 /// words open: the line's vault is asked for both, at the line's address and before any row is
 /// written, with the device key made here in hand. What it serves is taken only where its log
 /// and `held` are one the beginning of the other, the words are an authority in the longer,
-/// and the copy opens under them. A refusal names the vault asked, and nothing was changed.
+/// and the copy opens under them. Nothing was changed by a refusal. Where the words are an
+/// authority in `held`, it names the vault asked and says what it answered; where they are not,
+/// and until the vault's log has proved them, every refusal is one sentence, which says nothing
+/// of what this device pairs or holds.
 async fn fetch_beside_a_held_log(
+    runtime: &DeviceRuntime,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    held: &[KelEvent],
+    seed32: &[u8; 32],
+    key: [u8; 32],
+    addr: std::net::SocketAddr,
+) -> Result<(Arc<kotton_device_key::DeviceKey>, Material)> {
+    let proved = phrase_holds_authority(held, seed32);
+    ask_the_lines_vault(runtime, db, user_id, held, seed32, key, addr).await.map_err(|e| {
+        if proved {
+            e
+        } else {
+            anyhow!("the line does not name a vault that answered for these words; nothing was changed")
+        }
+    })
+}
+
+/// [`fetch_beside_a_held_log`], with every refusal said in full.
+async fn ask_the_lines_vault(
     runtime: &DeviceRuntime,
     db: &Arc<SqlitePool>,
     user_id: &str,
@@ -1567,6 +1591,12 @@ pub(super) mod tests {
             let e = refused.expect_err("a device's key recovered as a vault");
             assert!(e.to_string().contains("not as a vault") && e.to_string().contains("nothing was changed"), "{e}");
             assert!(rt.recovery_dials.came("alice").is_empty(), "the device was dialled as a vault");
+        }
+        // Words her log does not commit are answered one sentence, whatever the line's key is here.
+        let one = "the line does not name a vault that answered for these words; nothing was changed";
+        for (what, line) in [("her device", line_of(key(6), ADDR)), ("no node of hers", line_of(key(9), "127.0.0.1:1"))] {
+            let refused = recover(&rt, &NobodyResident, &pool, "alice", NOT_THEIRS, NEW_PASSPHRASE, &line).await;
+            assert_eq!(refused.expect_err(what).to_string(), one, "{what}");
         }
         let row = &rows(&pool).await[0];
         assert_eq!((row.id.as_str(), row.posture.as_deref()), ("laptop", Some("full")));

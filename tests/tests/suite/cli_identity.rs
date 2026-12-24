@@ -1385,7 +1385,7 @@ async fn a_joined_device_ahead_of_the_vaults_log_keeps_it_and_the_vault_catches_
 /// **A recovery a joined device refuses changes nothing on it.** Words that prove nothing, a
 /// line at an address nobody answers, and a vault that is off are each refused, saying nothing
 /// was changed; where nobody answers, the refusal names the host asked, by its label and
-/// address. After each her key log, sealed copy, registry, nodes and drives are as they were,
+/// address, and words her log does not commit are told only that no vault answered for them. After each her key log, sealed copy, registry, nodes and drives are as they were,
 /// no recovery copy is there, and her files read on the session she had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_host_asked() {
@@ -1402,17 +1402,18 @@ async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_hos
     let elsewhere = kotton_wire::line::InstanceLine::new(vaults, &nobody.to_string(), key);
     let elsewhere = elsewhere.expect("a vault's line").to_text();
     let mut vault = Some(vault);
+    let label = "'vault'".to_string();
     for (case, phrase, line, names) in [
-        ("words that prove nothing", NOT_THEIRS, a.line.clone(), at),
-        ("a line where nobody answers", a.phrase.as_str(), elsewhere, nobody),
-        ("the vault is off", a.phrase.as_str(), a.line.clone(), at),
+        ("words that prove nothing", NOT_THEIRS, a.line.clone(), vec!["does not name a vault that answered for these words".to_string()]),
+        ("a line where nobody answers", a.phrase.as_str(), elsewhere, vec![label.clone(), nobody.to_string()]),
+        ("the vault is off", a.phrase.as_str(), a.line.clone(), vec![label, at.to_string()]),
     ] {
         if case == "the vault is off" {
             vault.take().unwrap().stop().await;
         }
         let refused = joined.recovers_with(&Words { phrase: phrase.to_string(), line });
         assert!(!refused.ok, "{case}: recovered.\n{refused}");
-        for says in ["nothing was changed", "'vault'", names.to_string().as_str()] {
+        for says in names.iter().map(String::as_str).chain(["nothing was changed"]) {
             assert!(refused.transcript.contains(says), "{case}: the refusal does not say `{says}`.\n{refused}");
         }
         assert_eq!(as_it_stands(&joined).await, before, "{case}");

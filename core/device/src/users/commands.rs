@@ -542,8 +542,9 @@ pub fn phrase_holds_authority(chain: &[kotton_wire::kel::KelEvent], seed32: &[u8
 
 /// Whether the words whose seed is `seed32` would recover the identity whose log is `log`, by
 /// making the recovery: the rotation [`rotate_identity_to_key`] would write, onto a key made
-/// for this and dropped, and the whole log replayed with it on the end.
-pub(super) fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> Result<()> {
+/// for this and dropped, and the whole log replayed with it on the end. Answers that rotation,
+/// which is written nowhere.
+pub(super) fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> Result<kotton_wire::kel::KelEvent> {
     use kotton_crypto::kel_verify::{resolve_current_key, rotation_by_phrase, LocalArbiter};
     let onto = ed25519_dalek::SigningKey::from_bytes(&generate_cek()?);
     let rotation = rotation_by_phrase(log, seed32, &onto, RECOVERY_CONTEST_MIN_SECONDS).map_err(|why| anyhow!(why))?;
@@ -552,7 +553,7 @@ pub(super) fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32
     if speaks.as_bytes() != &onto.verifying_key().to_bytes() {
         return Err(anyhow!("a recovery by them does not install the key it names"));
     }
-    Ok(())
+    Ok(rotation)
 }
 
 // ── Key health and migration — `core/crypto`'s ────────────────────────────────
@@ -802,7 +803,7 @@ pub async fn add_recovery_phrase(
     secrets: &(dyn SecretsStore + Send + Sync),
     user_id: &str,
 ) -> Result<String> {
-    add_recovery_phrase_proved_by(base_dir, secrets, user_id, would_recover)
+    add_recovery_phrase_proved_by(base_dir, secrets, user_id, |log, seed32| would_recover(log, seed32).map(drop))
 }
 
 /// [`add_recovery_phrase`], the proof of the words given by its caller: a case hands one that

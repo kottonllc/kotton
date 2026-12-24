@@ -20,7 +20,8 @@ use kotton_identity::provisioning::{
     keep_delivered_recovery_copies, open_recovery_bundle, read_recovery_bundle, read_recovery_bundle_raw,
     write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw,
 };
-use kotton_wire::kel::KelEvent;
+use kotton_wire::handshake::AskReply;
+use kotton_wire::kel::{Authorization, KelEvent};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
@@ -33,8 +34,9 @@ use std::sync::Arc;
 /// checked against it again. Where the fetch carries a log and a copy for a device that holds
 /// a log, the longer of the two logs is taken where one is the other's beginning and the
 /// recovery is refused where they part; the words are proved in it, the copy opened and the
-/// rotation tried before anything is written; and the log and the copies fetched are then kept
-/// beside what the device has. It reads what attempts are limited to here again, and holds the
+/// rotation tried before anything is written, and the recovery is refused where the vault lacks
+/// more events than one connection carries to it with the rotation. The log is then kept, and,
+/// once the rotation is written, the copies fetched, beside what the device has. It reads what attempts are limited to here again, and holds the
 /// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
 /// in this order: where the device holds no key log of the name, a claim of it is removed,
 /// or, where it holds no record of the name, every row it keeps under the name but the line's
@@ -143,9 +145,12 @@ async fn section(
     // 1–2, read again here: the key log the device holds now, whatever the fetch read.
     let held = kel_store::load_chain(base, user_id)?;
     // The data roots, where the copy was opened before it was written, and what the vault lacks.
-    let (mut opened, mut not_seen) = (None, None);
+    // The copies served beside a held log wait there for the rotation.
+    let (mut opened, mut not_seen, mut served_copies) = (None, None, None);
     let mut chain = match (fetched.material.take(), held.is_empty()) {
-        // Beside the log held: everything that can refuse is asked before the first write.
+        // Beside the log held: what the words, the log and the copy served can be refused for is
+        // asked before the first write, which extends the log. The copies served are kept after
+        // the rotation, so a stop before it leaves none here and the vault is asked again.
         (Some((served, bundle)), false) if fetched.beside_a_held_log => {
             let longer = longer_of(&held, &served).ok_or_else(|| {
                 anyhow!(
@@ -163,12 +168,20 @@ async fn section(
             if opened.is_none() {
                 return Err(anyhow!("no recovery copy of '{user_id}' served opens under these words; {}", unchanged()));
             }
-            would_recover(longer, seed32)
+            let trial = would_recover(longer, seed32)
                 .map_err(|e| anyhow!("these words would not recover '{user_id}' ({e:#}); {}", unchanged()))?;
             not_seen = (longer.len() > served.len()).then(|| longer[served.len()..].to_vec());
-            let longer = kel_store::write_whole(base, user_id, longer)?;
-            keep_delivered_recovery_copies(base, user_id, &bundle)?;
-            longer
+            if let Some(events) = not_seen.as_deref().filter(|events| !one_connection_carries(events, trial)) {
+                return Err(anyhow!(
+                    "this device holds {} events of '{user_id}''s key history that the vault the line names has \
+                     not seen, more than one connection carries to it, so the vault could not take this \
+                     recovery; {}. The same words recover a machine that holds nothing",
+                    events.len(),
+                    unchanged()
+                ));
+            }
+            served_copies = Some(bundle);
+            kel_store::write_whole(base, user_id, longer)?
         }
         (Some((fetched_log, bundle)), true) if !fetched.beside_a_held_log => {
             // The words, proved here against the key log carried, by the section itself and
@@ -295,6 +308,10 @@ async fn section(
     // The copies this device keeps from here: the same two data roots, sealed under the words
     // used, beside those under words the log answers with the rotation in it. A stop before
     // this leaves the file as it stood, whose copy under the same words opens.
+    if let Some(bundle) = served_copies {
+        keep_delivered_recovery_copies(base, user_id, &bundle)
+            .map_err(|e| rotated("the recovery copies served could not be kept", e, true))?;
+    }
     chain.push(rotation.clone());
     let in_force = kotton_crypto::kel_verify::claimable_authorities(&chain);
     write_recovery_bundle_after_a_rotation(base, user_id, seed32, &roots.master_secret, &roots.cek, &in_force)
@@ -349,6 +366,20 @@ async fn section(
         .context("reopen the user's store with its keys")?;
 
     Ok(Section { did, rotation, not_seen, sealed_copy_removed, words_retired })
+}
+
+/// Whether one connection carries `not_seen` and a recovery's rotation after them to a node, as
+/// the transport measures it: [`AskReply::latest_of`] takes them all. `trial` is a rotation of
+/// the same log by the same words onto another key; the real one differs in that key and in its
+/// signature, whose bytes are as long in an event's JSON as they are large, so each is measured
+/// at its longest.
+fn one_connection_carries(not_seen: &[KelEvent], mut trial: KelEvent) -> bool {
+    trial.key_state.group_key = [u8::MAX; 32];
+    if let Authorization::Mnemonic { sig, .. } = &mut trial.authorization {
+        sig.fill(u8::MAX);
+    }
+    let offered: Result<Vec<_>, _> = not_seen.iter().chain([&trial]).map(serde_json::to_vec).collect();
+    offered.is_ok_and(|all| matches!(AskReply::latest_of(&all), AskReply::Events(taken) if taken.len() == all.len()))
 }
 
 #[cfg(test)]
@@ -643,6 +674,159 @@ mod tests {
             let not_seen = installed.not_seen.as_ref().map(|(at, events)| (*at, &events[..]));
             assert_eq!(not_seen, (served.len() < two.len()).then_some((key(9), &two[one.len()..])), "{case}");
             assert!(read_recovery_bundle(base, "alice", &seed).unwrap().is_some(), "{case}: no copy opens after");
+        }
+    }
+
+    /// `event`, signed by `sk`.
+    fn signed_by(sk: &ed25519_dalek::SigningKey, mut event: KelEvent) -> KelEvent {
+        use ed25519_dalek::Signer as _;
+        let sig = sk.sign(event.canonical().as_bytes()).to_bytes().to_vec();
+        event.authorization = Authorization::Quorum { sig };
+        event
+    }
+
+    /// **A recovery the vault could not take is refused before the first write.** A device holds
+    /// events the vault has not seen: 63 small ones, which with the rotation are as many as one
+    /// connection carries, and 64; and as many large ones as its bytes hold, and one more. Where
+    /// one connection carries them the recovery installs, and what is offered is all carried.
+    /// Where it does not, the refusal counts them and says nothing was changed, and the log, the
+    /// sealed copy and the registry are byte for byte as they were with no copy written. The
+    /// same words and the same material then install on a machine that holds nothing.
+    #[tokio::test]
+    async fn a_recovery_whose_events_one_connection_does_not_carry_is_refused() {
+        use kotton_crypto::kel_verify::{build_add_recovery, digest, kel_recovery_pubkey, tip_set};
+        use kotton_wire::kel::EventKind;
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let base = rt.base_dir();
+        let (served, copies) = (kel_store::load_chain(base, "alice").unwrap(), read_recovery_bundle_raw(base, "alice").unwrap().unwrap());
+        let sk = rt.secrets().get_secret(&kdf_labels::identity_signing_key("alice")).unwrap().unwrap();
+        let sk = key_being_retired(&sk).unwrap();
+        // One event more, of each size: an interaction, which carries no set, and a set of words
+        // added, which carries every member there is.
+        let small = |log: &[KelEvent]| {
+            let prev = log.last().unwrap();
+            let after = KelEvent {
+                seq: prev.seq + 1,
+                prev_event_digest: Some(digest(prev)),
+                kind: EventKind::Interaction,
+                recovery_set: vec![],
+                contest_window: None,
+                ..prev.clone()
+            };
+            signed_by(&sk, after)
+        };
+        let large = |log: &[KelEvent]| {
+            let mut set = tip_set(log).unwrap().to_vec();
+            set.extend((0..4u8).map(|n| kel_recovery_pubkey(&[log.len() as u8 * 4 + n; 32])));
+            build_add_recovery(log.last().unwrap(), &set, &sk)
+        };
+        let grown = |n: usize, next: &dyn Fn(&[KelEvent]) -> KelEvent| {
+            let mut log = served.clone();
+            for _ in 0..n {
+                log.push(next(&log));
+            }
+            log
+        };
+        let seed = kotton_crypto::try_mnemonic_to_seed32(&phrase).unwrap();
+        // Measured here by the sum the handshake's frame holds, with a rotation as it is made.
+        let bytes = |log: &[KelEvent]| {
+            let rotation = would_recover(log, &seed).unwrap();
+            let events = log[served.len()..].iter().chain([&rotation]);
+            1 + events.map(|e| 2 + serde_json::to_vec(e).unwrap().len()).sum::<usize>()
+        };
+        let frame = kotton_wire::handshake::MAX_FRAME_PLAINTEXT;
+        let fits = (1..64).take_while(|n| bytes(&grown(*n, &large)) <= frame).last().unwrap();
+        assert!(fits < 62, "the premise: the bytes run out before the count, at {fits}");
+        assert!(bytes(&grown(64, &small)) <= frame, "the premise: the count runs out before the bytes");
+
+        let recovery = kotton_identity::provisioning::recovery_bundle_path(base, "alice");
+        let dir = base.join("users").join("alice");
+        let files = [dir.join("identity").join("kel.json"), dir.join(VAULT_FILE), base.join("system").join("users.json")];
+        let read = || files.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>();
+        let pool = agent_db().await;
+        let line = line_of(key(9), ADDR);
+        for (case, held, carried) in [
+            ("one event past the count", grown(64, &small), false),
+            ("one event past the bytes", grown(fits + 1, &large), false),
+            ("as many as the count", grown(63, &small), true),
+            ("as many as the bytes", grown(fits, &large), true),
+        ] {
+            let unseen = held.len() - served.len();
+            kel_store::save_chain(base, "alice", &held).unwrap();
+            std::fs::write(&recovery, &copies).unwrap();
+            let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line).await.unwrap();
+            std::fs::remove_file(&recovery).unwrap();
+            let material = || Some((served.clone(), Some(zeroize::Zeroizing::new(copies.clone()))));
+            (fetched.material, fetched.beside_a_held_log) = (material(), true);
+            let before = read();
+            let installed = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await;
+            if carried {
+                let installed = installed.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                let (_, not_seen) = installed.not_seen.as_ref().expect(case);
+                let offered: Vec<_> = not_seen.iter().chain([&installed.rotation]).map(|e| serde_json::to_vec(e).unwrap()).collect();
+                let AskReply::Events(taken) = AskReply::latest_of(&offered) else { panic!("{case}: no events") };
+                assert_eq!((not_seen.len(), taken.len()), (unseen, unseen + 1), "{case}: what is offered is cut");
+                continue;
+            }
+            let said = format!("{:#}", installed.err().expect(case));
+            for says in [&format!("holds {unseen} events")[..], "more than one connection carries", "history was changed", "recover a machine that holds nothing"] {
+                assert!(said.contains(says), "{case}: {said}");
+            }
+            assert!(read() == before && !recovery.exists(), "{case}: a file changed");
+
+            // The refusal's last sentence.
+            let cold_dir = tempfile::tempdir().unwrap();
+            let cold = a_claim_of_alice(&cold_dir, &pool).await;
+            std::fs::write(&recovery, &copies).unwrap();
+            let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line).await.unwrap();
+            std::fs::remove_file(&recovery).unwrap();
+            fetched.material = material();
+            let claims = RemovesClaims::new(&cold, &pool);
+            let clean = install(&cold, &NobodyResident, &NoSessions, &claims, &pool, fetched).await;
+            let clean = clean.unwrap_or_else(|e| panic!("{case}: a machine that holds nothing did not recover: {e:#}"));
+            assert_eq!(kel_store::load_chain(cold.base_dir(), "alice").unwrap(), [&served[..], &[clean.rotation]].concat(), "{case}");
+        }
+    }
+
+    /// **A stop at the rotation leaves no recovery copy, and the retry asks the vault again.** On
+    /// a device that holds alice's log and no copy, the key being retired cannot be kept, so the
+    /// rotation is refused after the copy served was opened. No copy is written; a recovery then
+    /// dials for one, and with what is served again it installs, and both copies served open.
+    #[tokio::test]
+    async fn a_refusal_at_the_rotation_leaves_no_copy_and_the_retry_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, first) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let base = rt.base_dir();
+        let second = crate::users::commands::add_recovery_phrase(base, rt.secrets(), "alice").await.unwrap();
+        let (log, copies) = (kel_store::load_chain(base, "alice").unwrap(), read_recovery_bundle_raw(base, "alice").unwrap().unwrap());
+        let recovery = kotton_identity::provisioning::recovery_bundle_path(base, "alice");
+        let retired = base.join("users").join("alice").join("identity").join("retired-keys.json");
+        let pool = agent_db().await;
+        let line = line_of(key(9), "127.0.0.1:1");
+        // What a fetch on this device carries, the copy served taken off it again.
+        let served = || async {
+            std::fs::write(&recovery, &copies).unwrap();
+            let mut fetched = fetch(&rt, &pool, "alice", &second, NEW_PASSPHRASE, &line).await.unwrap();
+            std::fs::remove_file(&recovery).unwrap();
+            (fetched.material, fetched.beside_a_held_log) = (Some((log.clone(), Some(zeroize::Zeroizing::new(copies.clone())))), true);
+            fetched
+        };
+
+        std::fs::create_dir_all(&retired).unwrap();
+        let e = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, served().await).await.err().expect("the premise: the rotation is refused");
+        assert!(format!("{e:#}").contains("retiring identity key"), "{e:#}");
+        assert_eq!(kel_store::load_chain(base, "alice").unwrap(), log, "the premise: nothing was rotated");
+        assert!(!recovery.exists(), "a refusal at the rotation left a recovery copy");
+
+        std::fs::remove_dir(&retired).unwrap();
+        assert!(fetch(&rt, &pool, "alice", &second, NEW_PASSPHRASE, &line).await.is_err(), "the premise: nobody answers there");
+        assert!(rt.recovery_dials.came("alice").iter().all(|(dial, _)| *dial == Dial::Fetch), "{:?}", rt.recovery_dials.came("alice"));
+        assert!(!rt.recovery_dials.came("alice").is_empty(), "the retry did not ask the vault");
+        install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, served().await).await.expect("the retry installs");
+        for words in [&first, &second] {
+            let seed = kotton_crypto::try_mnemonic_to_seed32(words).unwrap();
+            assert!(read_recovery_bundle(base, "alice", &seed).unwrap().is_some(), "a copy served was not kept");
         }
     }
 
