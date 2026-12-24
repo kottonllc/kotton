@@ -395,7 +395,7 @@ enum To {
     /// Every node a drive of the person's is reached through: words added.
     Drives,
     /// Those, and every other node the person pairs that says it keeps a copy: a rotation,
-    /// whose copy goes in place of each one kept.
+    /// after which each keeps by its own log.
     DrivesAndEveryKeeper,
 }
 
@@ -791,8 +791,8 @@ pub(crate) async fn rotate_identity(
             // dials there. One who has not yet sends to the old door and waits
             // in their own outbox until the note reaches them.
             runtime.contacts_changed().notify_one();
-            // The copy under the words used goes in place of the one each node keeps, as after
-            // a recovery. Best effort, node by node, with the lock let go.
+            // The copies go to each node that keeps one, as after a recovery, with the log it
+            // then keeps them by. Best effort, node by node, with the lock let go.
             if let Some(copy) = copy {
                 deliver_recovery_copy(runtime, db, &user_id, copy, To::DrivesAndEveryKeeper).await;
             }

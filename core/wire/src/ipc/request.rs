@@ -558,10 +558,9 @@ pub enum UserRequest {
         ///
         /// The receiver takes only events past its own tip and replays the whole
         /// chain before keeping it, so this widens nothing: a peer cannot insert
-        /// an authority the identity did not sign for. Which copies the node keeps is
-        /// the sender's to say, so a copy goes in place of the one kept only where the
-        /// events end at the tip the receiver then holds: one sent with an older log, or
-        /// with no events, is refused and the copy kept is as it was.
+        /// an authority the identity did not sign for. The node keeps
+        /// a copy for each set of words its own log answers, of those it had and those
+        /// delivered, and no other.
         #[serde(default)]
         kel: Vec<crate::kel::KelEvent>,
     },

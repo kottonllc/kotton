@@ -119,20 +119,6 @@ impl Chains {
         self.admission.learn_chain(&chain);
         Ok(())
     }
-
-    /// Whether the recovery copy delivered with `events` is one to keep in place of the copy
-    /// kept here, asked once those events are adopted ([`Self::adopt`]): they end at the tip
-    /// this node holds. The copies in a delivery are those of the words in force at the log it
-    /// came with, so one that came with an older log, or with none, is not kept, and the
-    /// reason is the answer.
-    pub fn takes_copy_with(&self, user_id: &str, events: &[KelEvent]) -> Result<(), String> {
-        match (events.last(), self.chain(user_id).last()) {
-            (Some(offered), Some(held)) if offered == held => Ok(()),
-            _ => Err("the key events offered with the recovery copy do not end where the log held here does; \
-                      the copy kept is as it was"
-                .to_string()),
-        }
-    }
 }
 
 /// Extend the key log this node already holds with the events a peer offered past its tip,
@@ -141,8 +127,8 @@ impl Chains {
 ///
 /// **A blind node's copy of an identity's chain has to track the identity's.**
 /// It is the only thing the node can check a recovery claim against
-/// (`Admission::learn_chain` indexes the authorities of the words in force at the
-/// chain's tip, `kel_verify::claimable_authorities`), so a chain that
+/// (`Admission::learn_chain` indexes what `kel_verify::claimable_authorities` reads
+/// from the chain), so a chain that
 /// stops at the moment of enrolment can only admit the authorities that existed
 /// then.
 ///
@@ -435,10 +421,9 @@ mod named_by_key_tests {
     }
 
     /// **A paired node answers a claim to words in force**, by the log it adopts from a peer:
-    /// two sets of words are known by their first rung; after the events of a rotation by one
-    /// of them, that one alone is; a peer's events that are older, or that the log does not
-    /// take, change nothing. A copy delivered with a log older than the one held is not one
-    /// to keep, nor one delivered with none.
+    /// two sets of words are known by their first rung; after the events of a rotation by the
+    /// first, that one alone is; a peer's events that are older, or that the log does not
+    /// take, change nothing.
     #[tokio::test]
     async fn a_paired_node_answers_a_claim_to_words_in_force() {
         use kotton_crypto::kel_verify::{build_add_recovery, kel_recovery_pubkey, rotation_by_phrase};
@@ -454,21 +439,16 @@ mod named_by_key_tests {
         let knows = |n: u8| chains.admission.authority(&words(n));
         chains.adopt("alice", &log).unwrap();
         assert_eq!([knows(20), knows(21)], [Some(aid.clone()), Some(aid.clone())]);
-        chains.takes_copy_with("alice", &log).expect("the copy that goes with the log held");
 
         let rotation = rotation_by_phrase(&log, &[20; 32], &ed25519_dalek::SigningKey::from_bytes(&[3; 32]), 0).unwrap();
         log.push(rotation.clone());
         chains.adopt("alice", &[rotation]).unwrap();
         assert_eq!([knows(20), knows(21)], [Some(aid.clone()), None], "after the rotation");
-        chains.takes_copy_with("alice", &log).expect("the copy that goes with the log held");
 
         chains.adopt("alice", &older).expect("events held already are a no-op");
         let not_taken = build_add_recovery(older.last().unwrap(), &[words(20), words(21), words(22)], &sk);
         chains.adopt("alice", &[not_taken]).expect_err("another event at a sequence the log holds");
         assert_eq!([knows(20), knows(21), knows(22)], [Some(aid), None, None], "after events the log did not take");
-        for events in [&older[..], &[]] {
-            chains.takes_copy_with("alice", events).expect_err("a copy that came with an older log, or none");
-        }
     }
 
     /// **A device admitted on proof whose key has a row under another spelling

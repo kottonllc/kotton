@@ -217,7 +217,7 @@ pub enum Admitted {
 pub struct Admission {
     /// AID → the latest key event this node holds for that identity.
     pub tips: KnownTips,
-    /// Recovery public key → the AID whose words in force it belongs to: what
+    /// Recovery public key → the AID a claim by it is answered for: what
     /// `kel_verify::claimable_authorities` returns for a hosted chain, and no other value.
     /// Written by [`Self::learn_chain`] and [`Self::forget`] alone, and read through
     /// [`Self::authority`].
@@ -230,10 +230,11 @@ impl Admission {
     /// Learn (or re-learn) a hosted identity's chain: its tip, and the recovery authorities a
     /// claim is answered to.
     ///
-    /// A claim is answered to words in force. The identity's entries are made anew from the
-    /// chain on each call, and are what `kel_verify::claimable_authorities` returns for it: the
-    /// set in force at its tip, and each rung a recovery revealed on the way to a member of it,
-    /// so words in force are known by the first rung whatever rung they stand on now. A set that
+    /// The identity's entries are made anew from the chain on each call, and are what
+    /// `kel_verify::claimable_authorities` returns for it: the set in force at its tip, each
+    /// authority committed before the one a later recovery was made under, and each rung a
+    /// recovery revealed on the way to one of those, so words are known by the first rung
+    /// whatever rung they stand on now. A set that
     /// does not make its event's commitment teaches the index nothing, and a member that is no
     /// Ed25519 key is not indexed.
     ///
@@ -276,7 +277,7 @@ impl Admission {
         });
     }
 
-    /// The hosted identity `reserve_pub` is a recovery authority of, by words in force, if
+    /// The hosted identity `reserve_pub` answers a claim by, if
     /// any: what both doors read a recovery claim against.
     pub fn authority(&self, reserve_pub: &[u8; 32]) -> Option<String> {
         self.authorities.read().unwrap().get(reserve_pub).cloned()
@@ -637,8 +638,8 @@ mod admission_tests {
         next
     }
 
-    /// **A claim is answered to words in force.** Of two phrases, one recovers, and a claim by
-    /// the other is refused at the door that learned both. Words in force claim by their first
+    /// **A claim is answered to words in force.** Of two phrases, the first recovers, and a claim
+    /// by the other is refused at the door that learned both. Words in force claim by their first
     /// rung after none, one and six recoveries; and two phrases added after them claim beside
     /// them. A door that learns the chain at once answers as one that learned each step.
     #[test]
@@ -668,6 +669,21 @@ mod admission_tests {
             assert_eq!(door.by_claim(&rung(&[n; 32], 0)), aid, "phrase {n}, in force after the recoveries");
         }
         assert_eq!(door.by_claim(&rung(&[21; 32], 0)), None);
+    }
+
+    /// **Words the log committed before the words a recovery used are answered after it**, by
+    /// the door that learned each step and by one that learns the chain at once.
+    #[test]
+    fn a_claim_by_words_committed_before_the_words_a_recovery_used_is_answered() {
+        let (mut chain, _) = chain_of(&[20, 21, 22]);
+        let aid = Some(chain[0].aid.to_string());
+        let (door, admission) = hosting(&chain);
+        recovers(&mut chain, 21, 100);
+        admission.learn_chain(&chain);
+        for door in [&door, &hosting(&chain).0] {
+            let answered = [20, 21, 22].map(|n| door.by_claim(&rung(&[n; 32], 0)));
+            assert_eq!(answered, [aid.clone(), aid.clone(), None]);
+        }
     }
 
     /// **A chain older than the one held, or of another branch, changes nothing**, and neither

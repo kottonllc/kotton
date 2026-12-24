@@ -27,8 +27,8 @@
 //! 5. Dial each node offering that one event. The node's door admits by proof
 //!    and its handler persists membership, after which the device is an ordinary
 //!    paired device there and the next sync pulls everything back. A node that keeps a
-//!    recovery copy is handed, on the same connection, the one this recovery wrote,
-//!    sealed under the words used, in place of the one it kept.
+//!    recovery copy is handed, on the same connection, the copies this device keeps
+//!    since, and keeps by its own log.
 //!
 //! No node vouches for anything, issues anything, or learns a secret: the chain is
 //! public by construction, the copy opens under the phrase alone, and the phrase never
@@ -61,7 +61,7 @@
 //!   people, offering the rotation: each dial reads the person's device key as custody
 //!   holds it then, which is the key the rotation names. Where the person's unlock has
 //!   ended by a dial, that dial is refused before any address is dialled and the node is
-//!   counted as not admitting. A node that keeps a recovery copy is handed the one
+//!   counted as not admitting. A node that keeps a recovery copy is handed the ones
 //!   [`install`] wrote. It writes nothing on the device.
 //!
 //! The door takes the person's lock after [`fetch`], holds it across [`install`], the arm,
@@ -147,7 +147,7 @@ pub use crate::users::recover_local::install;
 ///
 /// A device with only the phrase cannot know which rung the chain is standing on —
 /// that is in the chain it is trying to fetch. Rung 0 is always enough for a node that
-/// holds the whole chain: it answers words in force by their first rung, however many
+/// holds the whole chain: it answers words by their first rung, however many
 /// recoveries they have made (`kel_verify::claimable_authorities`). The rest cover a node
 /// that has collapsed to its tip after that many recoveries.
 const CLAIM_RUNGS: u64 = 4;
@@ -211,8 +211,8 @@ pub struct Installed {
     pub(super) did: String,
     pub(super) new_key_hex: String,
     pub(super) rotation: KelEvent,
-    /// The recovery copy the local section wrote, as it stands in its file: sealed under the
-    /// words used, for [`admit`] to hand to each node that keeps one.
+    /// The recovery copies the local section wrote, as they stand in their file, for [`admit`] to
+    /// hand to each node that keeps one.
     pub(super) copy: Option<String>,
     pub(super) nodes: Vec<PairedNode>,
     pub(super) sealed_copy_removed: bool,
@@ -632,7 +632,7 @@ async fn gather(
 /// runtime's dialer for people ([`admissions_dialer`]). A node that does not admit, a dial
 /// refused because the person's unlock has ended among them, is counted as not admitting:
 /// the device is recovered, and a node is admitted later by dialling it. A node that admits
-/// and keeps a recovery copy is handed the one this recovery wrote. It writes nothing on the
+/// and keeps a recovery copy is handed the ones this recovery wrote. It writes nothing on the
 /// device.
 pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
     let user_id = installed.user_id.as_str();
@@ -760,7 +760,7 @@ fn material_in(node_id: &str, user_id: &str, answer: UserResponse) -> Result<(Ve
 }
 
 /// Step 5, at one node: present the rotation, confirm the node now stands on it, and, where
-/// it keeps a recovery copy, hand it `copy` in place of that one. The node is admitted at
+/// it keeps a recovery copy, hand it `copy`, which it keeps by its own log. The node is admitted at
 /// whether or not it takes the copy: the one it keeps already opens under the words used.
 async fn admit_at(
     dialer: &kotton_peer::dialer::Dialer,
@@ -1255,22 +1255,23 @@ pub(super) mod tests {
         }
     }
 
-    /// **After a recovery the recovery copy opens under the words used and no others.** Two
-    /// sets of words have a copy; one recovers, and its copy is the one this device keeps and
-    /// the one it hands to its nodes.
+    /// **After a recovery the recovery copies open under the words used and the words the log
+    /// committed before them, and under none it committed after.** Three sets of words have a
+    /// copy, and the second recovers.
     #[tokio::test]
-    async fn after_a_recovery_the_recovery_copy_opens_under_the_words_used_alone() {
+    async fn after_a_recovery_the_recovery_copies_open_under_the_words_the_log_answers() {
         let temp = tempfile::tempdir().unwrap();
         let (rt, first) = a_device_that_kept_its_sealed_copy(&temp).await;
         let second = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let third = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
         let opens = |phrase: &str| {
             let seed = try_mnemonic_to_seed32(phrase).unwrap();
             kotton_identity::provisioning::read_recovery_bundle(rt.base_dir(), "alice", &seed).unwrap().is_some()
         };
-        assert_eq!([opens(&first), opens(&second)], [true, true], "the premise");
+        assert_eq!([&first, &second, &third].map(|w| opens(w)), [true; 3], "the premise");
         let pool = agent_db().await;
         proved(&rt, &pool, &second).await.unwrap();
-        assert_eq!([opens(&first), opens(&second)], [false, true]);
+        assert_eq!([&first, &second, &third].map(|w| opens(w)), [true, true, false]);
     }
 
     /// **A recovery where the device held the person keeps the key it retires.**

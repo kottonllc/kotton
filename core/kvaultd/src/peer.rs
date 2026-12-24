@@ -356,14 +356,12 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                     ),
                 };
             }
-            let chains = kotton_device::users::admission::Chains::of(&ctx.runtime, Some(&user_id));
-            if let Err(message) = chains.takes_copy_with(&user_id, &kel) {
-                return UserResponse::Error { message };
-            }
-            match kotton_identity::provisioning::write_recovery_bundle_raw(
+            let log = kotton_device::users::admission::Chains::of(&ctx.runtime, Some(&user_id)).chain(&user_id);
+            match kotton_identity::provisioning::keep_delivered_recovery_copies(
                 ctx.runtime.base_dir(),
                 &user_id,
                 &bundle,
+                &kotton_crypto::kel_verify::claimable_authorities(&log),
             ) {
                 Ok(()) => {
                     tracing::info!(peer_did = %peer_did, user_id = %user_id, "kept a delivered recovery copy");

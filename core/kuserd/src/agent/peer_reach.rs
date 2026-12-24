@@ -196,10 +196,8 @@ impl Recovery {
                 message: format!("the key events offered with the recovery copy do not replay: {e}"),
             };
         }
-        if let Err(message) = self.chains.takes_copy_with(user_id.as_str(), kel) {
-            return UserResponse::Error { message };
-        }
-        match kotton_identity::provisioning::write_recovery_bundle_raw(&self.base, user_id.as_str(), bundle) {
+        let in_force = kotton_crypto::kel_verify::claimable_authorities(&self.chains.chain(user_id.as_str()));
+        match kotton_identity::provisioning::keep_delivered_recovery_copies(&self.base, user_id.as_str(), bundle, &in_force) {
             Ok(()) => {
                 tracing::info!(peer_did = %peer_did, user_id = %user_id, events = kel.len(), "kept a delivered recovery copy");
                 UserResponse::Ok
@@ -211,3 +209,92 @@ impl Recovery {
     }
 }
 
+
+#[cfg(test)]
+mod delivered_copies {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use kotton_crypto::kel_verify::{build_add_recovery, build_fresh_inception, kel_recovery_pubkey, rotation_by_phrase, tip_set};
+    use kotton_identity::provisioning::{read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle};
+    use kotton_wire::kel::KelEvent;
+
+    /// A node of alice's, and her log as her devices write it.
+    struct Node {
+        base: tempfile::TempDir,
+        recovery: Recovery,
+        log: Vec<KelEvent>,
+    }
+
+    const KEY: [u8; 32] = [7; 32];
+
+    impl Node {
+        fn new() -> Self {
+            let base = tempfile::tempdir().unwrap();
+            let chains = Chains::new(base.path().to_path_buf(), kotton_net::transport::Admission::default());
+            let recovery = Recovery::new(base.path().to_path_buf(), chains);
+            let log = vec![build_fresh_inception(&SigningKey::from_bytes(&KEY))];
+            kotton_identity::kel_store::extend(base.path(), "alice", &log).unwrap();
+            Self { base, recovery, log }
+        }
+
+        /// Phrase `n` joins the log, and a copy under that phrase alone is delivered.
+        fn made_and_delivered(&mut self, n: u8) {
+            let mut set = tip_set(&self.log).unwrap_or_default().to_vec();
+            set.push(kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[n; 32], 0)));
+            self.log.push(build_add_recovery(self.log.last().unwrap(), &set, &SigningKey::from_bytes(&KEY)));
+            self.takes(&copies(&[n]), &self.log);
+        }
+
+        fn takes(&self, bundle: &str, log: &[KelEvent]) {
+            let answer = self.recovery.store("did:key:hers", &UserId::parse("alice").unwrap(), bundle, log);
+            assert!(matches!(answer, UserResponse::Ok), "the delivery was refused: {answer:?}");
+        }
+
+        /// Which of the phrases 20, 21 and 22 open a copy the node keeps.
+        fn opens(&self) -> [bool; 3] {
+            [20, 21, 22].map(|n| read_recovery_bundle(self.base.path(), "alice", &[n; 32]).unwrap().is_some())
+        }
+    }
+
+    /// A recovery file that holds a copy under each phrase in `of`.
+    fn copies(of: &[u8]) -> String {
+        let device = tempfile::tempdir().unwrap();
+        for n in of {
+            write_recovery_bundle(device.path(), "alice", &[*n; 32], &[1; 32], &[2; 32]).unwrap();
+        }
+        read_recovery_bundle_raw(device.path(), "alice").unwrap().unwrap()
+    }
+
+    /// **Copies delivered in turn, none with the others, all open here.**
+    #[test]
+    fn copies_delivered_in_turn_all_open() {
+        let mut node = Node::new();
+        (20..=22).for_each(|n| node.made_and_delivered(n));
+        assert_eq!(node.opens(), [true; 3]);
+        node.takes(&copies(&[20]), &node.log[..2]);
+        assert_eq!(node.opens(), [true; 3], "after a late delivery, with an older log");
+    }
+
+    /// **A delivery that holds no copy drops none.**
+    #[test]
+    fn a_delivery_that_holds_no_copy_drops_none() {
+        let mut node = Node::new();
+        node.made_and_delivered(20);
+        node.takes(r#"{"copies":{}}"#, &node.log);
+        assert_eq!(node.opens(), [true, false, false]);
+    }
+
+    /// **A copy delivered under words the node's log answers no longer is not kept.** Three
+    /// sets of words are made and the second recovers; the first, committed before it, is kept.
+    /// So it is of a delivery that comes with the log as it stood before the recovery.
+    #[test]
+    fn a_delivered_copy_under_retired_words_is_not_kept() {
+        let mut node = Node::new();
+        (20..=22).for_each(|n| node.made_and_delivered(n));
+        node.log.push(rotation_by_phrase(&node.log, &[21; 32], &SigningKey::from_bytes(&[8; 32]), 0).unwrap());
+        for log in [&node.log[..], &node.log[..4]] {
+            node.takes(&copies(&[20, 21, 22]), log);
+            assert_eq!(node.opens(), [true, true, false], "with a log of {} events", log.len());
+        }
+    }
+}

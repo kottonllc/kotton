@@ -149,7 +149,7 @@ struct RecoveryBundle {
 /// `hex(K_rec[0])` — the same reserve pubkey the KEL commits in `recovery_set` —
 /// so the set of phrases that can unseal the roots grows with the set the KEL
 /// commits, by construction rather than by remembering to.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct RecoveryBundleSet {
     /// `hex(reserve pubkey)` → the copy that key opens. The map key is the join
     /// to the KEL: a phrase derives its `K_rec[0]`, and the copy it can open is
@@ -162,6 +162,26 @@ struct RecoveryBundleSet {
     /// next time that phrase's copy is written under its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy: Option<RecoveryBundle>,
+}
+
+impl RecoveryBundleSet {
+    /// A recovery file's text as a keyed set, a single bundle taken into the `legacy` slot.
+    fn parse(json: &str) -> Result<Self> {
+        // The keyed set first; a legacy bare bundle (no `copies`) falls through to
+        // the `legacy` slot so its one phrase keeps working.
+        if let Ok(set) = serde_json::from_str::<Self>(json) {
+            return Ok(set);
+        }
+        let legacy = serde_json::from_str(json).context("recovery bundle is neither a keyed set nor a single bundle")?;
+        Ok(Self { copies: std::collections::BTreeMap::new(), legacy: Some(legacy) })
+    }
+
+    /// Keep the copies filed under a member of `in_force`, and the un-keyed one, which names
+    /// no words it could be held to.
+    fn keep_only(&mut self, in_force: &std::collections::BTreeSet<[u8; 32]>) {
+        let keys: std::collections::BTreeSet<String> = in_force.iter().map(hex::encode).collect();
+        self.copies.retain(|key, _| keys.contains(key));
+    }
 }
 
 /// The `hex(K_rec[0])` a phrase seed maps to — the reserve pubkey the KEL commits
@@ -187,17 +207,7 @@ fn load_recovery_set(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("read {path:?}"))),
     };
-    // The keyed set first; a legacy bare bundle (no `copies`) falls through to
-    // the `legacy` slot so its one phrase keeps working.
-    if let Ok(set) = serde_json::from_str::<RecoveryBundleSet>(&json) {
-        return Ok(Some(set));
-    }
-    let legacy: RecoveryBundle =
-        serde_json::from_str(&json).context("recovery file is neither a keyed set nor a bundle")?;
-    Ok(Some(RecoveryBundleSet {
-        copies: std::collections::BTreeMap::new(),
-        legacy: Some(legacy),
-    }))
+    RecoveryBundleSet::parse(&json).map(Some)
 }
 
 /// The two roots a phrase may put back: the data roots. The identity key is not
@@ -223,46 +233,52 @@ pub fn write_recovery_bundle(
     master_secret: &[u8; 32],
     cek: &[u8; 32],
 ) -> Result<()> {
-    let bundle = sealed_copy_under(seed32, master_secret, cek)?;
-    // Grow, never replace. Add this phrase's copy under its reserve pubkey,
-    // keeping every other phrase's copy — the mirror of the KEL's `recovery_set`,
-    // which only ever gains members (TASK-a-second-recovery-phrase-silently-
-    // disinherits-the-first). A second phrase used to overwrite the first here.
-    let mut set = load_recovery_set(base_dir, user_id)?.unwrap_or(RecoveryBundleSet {
-        copies: std::collections::BTreeMap::new(),
-        legacy: None,
-    });
-    let key = authority_key_hex(seed32);
-    // Writing this phrase's own copy retires the un-keyed legacy slot when it was
-    // that phrase's: the copy now has a home under its key.
-    if set.legacy.is_some() && !set.copies.contains_key(&key) {
-        // Only clear it if this seed opens the legacy copy — otherwise the legacy
-        // belongs to a different phrase and must be kept.
-        if let Some(legacy) = &set.legacy {
-            if unwrap_cek_recovery(&legacy.cek, seed32).is_ok() {
-                set.legacy = None;
-            }
-        }
-    }
-    set.copies.insert(key, bundle);
-    write_recovery_set(base_dir, user_id, &set)
+    write_copy_beside(base_dir, user_id, seed32, master_secret, cek, None)
 }
 
-/// Seal the copy of the two data roots under the words a recovery rotation was made by, as
-/// the only copy the file holds: those words are the ones in force once the key log ends with
-/// their rotation, and [`write_recovery_bundle`] seals each set added after beside it.
+/// [`write_recovery_bundle`], after the recovery rotation those words made is in the key log:
+/// of the other copies the file holds, those the log answers no claim by any longer are left
+/// out. `in_force` is `kel_verify::claimable_authorities` of the log with that rotation in it.
 ///
-/// Called once the rotation is in the key log. Until this returns, the file is the one that
-/// stood before, whose copy under the same words opens.
-pub fn write_the_only_recovery_copy(
+/// Until this returns, the file is the one that stood before, whose copy under the same words
+/// opens.
+pub fn write_recovery_bundle_after_a_rotation(
     base_dir: &std::path::Path,
     user_id: &str,
     seed32: &[u8; 32],
     master_secret: &[u8; 32],
     cek: &[u8; 32],
+    in_force: &std::collections::BTreeSet<[u8; 32]>,
 ) -> Result<()> {
-    let only = (authority_key_hex(seed32), sealed_copy_under(seed32, master_secret, cek)?);
-    write_recovery_set(base_dir, user_id, &RecoveryBundleSet { copies: [only].into(), legacy: None })
+    write_copy_beside(base_dir, user_id, seed32, master_secret, cek, Some(in_force))
+}
+
+fn write_copy_beside(
+    base_dir: &std::path::Path,
+    user_id: &str,
+    seed32: &[u8; 32],
+    master_secret: &[u8; 32],
+    cek: &[u8; 32],
+    in_force: Option<&std::collections::BTreeSet<[u8; 32]>>,
+) -> Result<()> {
+    let bundle = sealed_copy_under(seed32, master_secret, cek)?;
+    let key = authority_key_hex(seed32);
+    let _writing = one_write_at_a_time();
+    // This phrase's copy goes under its reserve pubkey, beside every other phrase's.
+    let mut set = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
+    // Writing this phrase's own copy retires the un-keyed legacy slot when it was
+    // that phrase's: the copy now has a home under its key. Where this seed does not
+    // open it, it belongs to a different phrase and is kept.
+    if !set.copies.contains_key(&key)
+        && set.legacy.as_ref().is_some_and(|legacy| unwrap_cek_recovery(&legacy.cek, seed32).is_ok())
+    {
+        set.legacy = None;
+    }
+    if let Some(in_force) = in_force {
+        set.keep_only(in_force);
+    }
+    set.copies.insert(key, bundle);
+    write_recovery_set(base_dir, user_id, &set)
 }
 
 /// The two data roots, sealed under a phrase's seed.
@@ -279,12 +295,17 @@ fn write_recovery_set(base_dir: &std::path::Path, user_id: &str, set: &RecoveryB
     write_recovery_file(base_dir, user_id, &json)
 }
 
-/// The one writer of the recovery file: whole, through [`write_replacing`], so a stop at any
-/// point leaves the file that stood before or the new one, and one write at a time, since two
-/// deliveries to a node name one temporary file.
-fn write_recovery_file(base_dir: &std::path::Path, user_id: &str, json: &str) -> Result<()> {
+/// Held by each writer of a recovery file from before it reads the file until its write is
+/// done, so of two at once the second finds what the first wrote.
+fn one_write_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writing = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The one write of the recovery file: whole, through [`write_replacing`], so a stop at any
+/// point leaves the file that stood before or the new one. Its caller holds
+/// [`one_write_at_a_time`].
+fn write_recovery_file(base_dir: &std::path::Path, user_id: &str, json: &str) -> Result<()> {
     let path = recovery_bundle_path(base_dir, user_id);
     if let Some(parent) = path.parent() {
         kotton_common::fs::create_dir_all_owner_only(parent).with_context(|| format!("create {parent:?}"))?;
@@ -331,8 +352,9 @@ pub fn read_recovery_bundle_raw(
     }
 }
 
-/// Keep a recovery bundle another device wrote, verbatim, in place of the one kept: which
-/// copies a node keeps is decided by the device that delivers them.
+/// Keep the recovery bundle fetched with the log it goes with, verbatim, on a device that
+/// recovers and held no log of the person. What a person's device delivers to a node comes in
+/// by [`keep_delivered_recovery_copies`].
 ///
 /// Parsed before it is written so that a node never stores something it would
 /// later fail to serve as a bundle — but the parse checks *shape*, not contents:
@@ -344,12 +366,38 @@ pub fn write_recovery_bundle_raw(
 ) -> Result<()> {
     // Accept either the keyed set (current) or a legacy single bundle: a node
     // stores the blob opaquely, and both are valid shapes it may be handed.
-    if serde_json::from_str::<RecoveryBundleSet>(json).is_err()
-        && serde_json::from_str::<RecoveryBundle>(json).is_err()
-    {
-        anyhow::bail!("recovery bundle is neither a keyed set nor a single bundle");
-    }
+    RecoveryBundleSet::parse(json)?;
+    let _writing = one_write_at_a_time();
     write_recovery_file(base_dir, user_id, json)
+}
+
+/// Keep the recovery copies a person's device delivers, by this node's own log: what the node
+/// holds after is every copy it had and every copy delivered, less each one filed under words
+/// its log answers no claim by. `in_force` is `kel_verify::claimable_authorities` of that log.
+/// So no delivery drops a copy the log answers for, whatever the device that sent it holds,
+/// and none brings back one the log does not. The un-keyed copy names no words and is kept.
+///
+/// **Where both hold a copy under one set of words, the kept one stands.** That rests on a
+/// recovery installing the same data roots: every copy of an identity's seals the same two, so
+/// the two copies differ in nothing a person gets back. A change of those roots would have to
+/// change this.
+///
+/// A log that answers nobody says nothing about which copies to keep, so with an `in_force`
+/// that is empty the delivery is refused and the file is as it was.
+pub fn keep_delivered_recovery_copies(
+    base_dir: &std::path::Path,
+    user_id: &str,
+    json: &str,
+    in_force: &std::collections::BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    anyhow::ensure!(!in_force.is_empty(), "the key log held here answers no recovery words; the copies kept are as they were");
+    let mut set = RecoveryBundleSet::parse(json)?;
+    let _writing = one_write_at_a_time();
+    let kept = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
+    set.copies.extend(kept.copies);
+    set.legacy = kept.legacy.or(set.legacy);
+    set.keep_only(in_force);
+    write_recovery_set(base_dir, user_id, &set)
 }
 
 /// Read and unseal the recovery bundle with the mnemonic seed, if present.
@@ -3055,31 +3103,73 @@ mod recovery_set_tests {
         }
     }
 
-    /// **The copy a recovery writes is the only one kept**, and words added after it are
-    /// sealed beside it. Three sets have a copy, one of them in the un-keyed slot; the copy
-    /// written under the second is the one the file holds then, and neither of the others
-    /// opens anything in it.
+    /// The first rung of each phrase in `of`, as a log that answers them gives it.
+    fn answers(of: &[u8]) -> std::collections::BTreeSet<[u8; 32]> {
+        of.iter()
+            .map(|n| kotton_crypto::kel_verify::kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed(*n), 0)))
+            .collect()
+    }
+
+    /// Which of the phrases 0xA0, 0xB0, 0xC0 and 0xD0 open a copy in the file under `base`.
+    fn opens(base: &Path) -> [bool; 4] {
+        [0xA0, 0xB0, 0xC0, 0xD0].map(|n| {
+            read_recovery_bundle(base, "u", &seed(n)).unwrap().is_some_and(|d| d.master_secret == [1; 32] && d.cek == [2; 32])
+        })
+    }
+
+    /// **After a rotation the file holds the copy under the words used and those the log still
+    /// answers**, and words added after it are sealed beside them. A write leaves nothing
+    /// beside the file it replaced.
     #[test]
-    fn the_only_copy_opens_under_its_words_and_no_others() {
+    fn after_a_rotation_the_file_holds_the_copies_the_log_answers() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
-        std::fs::create_dir_all(base.join("users").join("u")).unwrap();
         let (ms, cek) = ([1u8; 32], [2u8; 32]);
-        let bare = sealed_copy_under(&seed(0xAA), &ms, &cek).unwrap();
-        std::fs::write(recovery_bundle_path(base, "u"), serde_json::to_string(&bare).unwrap()).unwrap();
-        for added in [0xBB, 0xCC] {
-            write_recovery_bundle(base, "u", &seed(added), &ms, &cek).unwrap();
+        for n in [0xA0, 0xB0, 0xC0] {
+            write_recovery_bundle(base, "u", &seed(n), &ms, &cek).unwrap();
         }
-        let opens = |n: u8| read_recovery_bundle(base, "u", &seed(n)).unwrap().is_some_and(|d| d.master_secret == ms && d.cek == cek);
-        assert!([0xAA, 0xBB, 0xCC].map(opens) == [true; 3], "the premise: each set has a copy");
-
-        write_the_only_recovery_copy(base, "u", &seed(0xBB), &ms, &cek).unwrap();
-        assert!([0xAA, 0xBB, 0xCC].map(opens) == [false, true, false]);
-        assert_eq!(recovery_authority_count(base, "u"), 1);
-        write_recovery_bundle(base, "u", &seed(0xDD), &ms, &cek).unwrap();
-        assert!([0xAA, 0xBB, 0xCC, 0xDD].map(opens) == [false, true, false, true]);
+        write_recovery_bundle_after_a_rotation(base, "u", &seed(0xB0), &ms, &cek, &answers(&[0xA0, 0xB0])).unwrap();
+        assert_eq!(opens(base), [true, true, false, false]);
+        assert_eq!(recovery_authority_count(base, "u"), 2);
+        write_recovery_bundle(base, "u", &seed(0xD0), &ms, &cek).unwrap();
+        assert_eq!(opens(base), [true, true, false, true]);
         let left: Vec<_> = std::fs::read_dir(base.join("users/u")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["recovery.json"], "a write left a file beside the one it replaced");
+    }
+
+    /// **A node keeps the copies its log answers, whatever a delivery holds or lacks.** The
+    /// un-keyed copy it had stands, and an un-keyed one is taken where it had none; a copy
+    /// delivered under words its log does not answer is not kept; a delivery that is no bundle,
+    /// and one to a node whose log answers nobody, is refused, and the file is as it was.
+    #[test]
+    fn a_node_keeps_the_copies_its_log_answers() {
+        let (ms, cek) = ([1u8; 32], [2u8; 32]);
+        let copies = |of: &[u8]| {
+            let tmp = tempfile::tempdir().unwrap();
+            for n in of {
+                write_recovery_bundle(tmp.path(), "u", &seed(*n), &ms, &cek).unwrap();
+            }
+            read_recovery_bundle_raw(tmp.path(), "u").unwrap().unwrap()
+        };
+        let bare = |n: u8| serde_json::to_string(&sealed_copy_under(&seed(n), &ms, &cek).unwrap()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let deliver = |json: &str, of: &[u8]| keep_delivered_recovery_copies(base, "u", json, &answers(of));
+
+        deliver(&bare(0xA0), &[0xA0]).unwrap();
+        assert_eq!(opens(base), [true, false, false, false], "an un-keyed copy, the first delivered");
+        deliver(&bare(0xD0), &[0xA0]).unwrap();
+        assert_eq!(opens(base), [true, false, false, false], "the un-keyed copy it had stands");
+        deliver(&copies(&[0xB0]), &[0xA0, 0xB0]).unwrap();
+        deliver(&copies(&[0xC0, 0xD0]), &[0xA0, 0xB0, 0xC0]).unwrap();
+        assert_eq!(opens(base), [true, true, true, false], "a delivery that lacks a copy drops none");
+
+        let before = read_recovery_bundle_raw(base, "u").unwrap();
+        assert!(deliver("{}", &[0xA0]).is_err());
+        assert!(deliver(&copies(&[0xD0]), &[]).is_err());
+        assert_eq!(read_recovery_bundle_raw(base, "u").unwrap(), before, "a refusal changed the file");
+        deliver(r#"{"copies":{}}"#, &[0xA0, 0xC0]).unwrap();
+        assert_eq!(opens(base), [true, false, true, false], "a copy under words the log answers no longer is kept");
     }
 
     /// `recovery_authority_count` reads what `write_recovery_bundle` wrote, with
