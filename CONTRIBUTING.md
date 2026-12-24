@@ -33,7 +33,8 @@ The last line runs one module of the integration suite; run it for each module w
 exercise what you changed (`tests/tests/suite/`, one file a module), or `just test_suite
 <case>…` for cases by their exact names. You need not run the whole suite: the check `suite`
 ([`.github/workflows/suite.yml`](.github/workflows/suite.yml)) runs every module of it on every
-pull request, in shards, and names every red case. It is read but not yet required: four
+pull request, in shards, and names every red case, and walks the preview's story with the
+binaries a person runs, which `cargo xtask story` does here. It is read but not yet required: four
 `vault::` cases are red on its runner, the two quota cases (#218) and
 `a_recovery_onto_a_claimed_name_keeps_nothing_the_claim_wrote` and
 `a_claim_made_between_a_recoverys_fetch_and_its_lock_is_removed` (#1022). Until they pass, a red
