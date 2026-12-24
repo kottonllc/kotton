@@ -3,8 +3,8 @@
 #![cfg(unix)]
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `cargo xtask story`: the developer preview's one story, walked with the binaries a person
-//! runs — make an identity, keep a folder, stand up a host, add a device, lose both devices,
-//! get everything back.
+//! runs — make an identity, keep a folder, stand up a host, add a device, lose the first,
+//! recover on the second, lose that too, get everything back.
 //!
 //! `kotton`, `kuserd`, `kvaultd` and `kotton-relay` run as processes of their own on this one
 //! machine. A machine of the story is a directory: each has its own `HOME`, so its own daemon,
@@ -20,8 +20,11 @@
 //! store is one for the whole login, and every home here, and the developer's own, would write
 //! the same names in it. So no daemon of a device is restarted in the story.
 //!
-//! **Each set of words is tried alone**, against the host as it stood when the devices were
-//! lost: a recovery retires the other sets, so the host's state is put back between the two.
+//! **Each set of words is tried alone**, against the host as it stood at a loss: a recovery
+//! retires the other sets, so the host's state is put back between them. The first two sets are
+//! tried against the host as the first device's loss left it, had the second been lost with it;
+//! the set the second device recovered with, and the one it made after, against the host as the
+//! second's loss left it.
 //!
 //! **Nothing is left**, whatever ends this: [`Guard`].
 
@@ -50,6 +53,7 @@ const BINARY: &str = "tape-side-b.bin";
 const EMPTY: &str = "unwritten-verse.txt";
 const NESTED: &str = "drafts-in-pencil/second-chorus.txt";
 const FROM_SECOND: &str = "verse-from-the-second-device.txt";
+const AFTER_THE_LOSS: &str = "bridge-written-after-the-loss.txt";
 
 /// How long one command, or one thing waited for, may take.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -702,26 +706,53 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     second.runs(&["sync"], &[])?;
     second.holds(&files)?;
 
-    begins("step 6: both devices are lost, processes and homes");
+    begins("step 6: the first device is lost; the second recovers with set 1 of the words, makes set 3, and a change made there syncs");
     first.lost(guard)?;
+    // The host as the first loss left it, copied at rest.
+    host.stops(guard)?;
+    let at_first_loss = (scratch.join("host-at-the-first-loss"), files.clone());
+    copy_whole(&host.root, &at_first_loss.0)?;
+    host.starts(guard)?;
+    let vaults = line.split_whitespace().last().unwrap_or_default();
+    InstanceLine::vault(vaults).map_err(|e| format!("the host's line ends on no vault's: {e}: {vaults}"))?;
+    second.runs(&["id", "recover"], &[PERSON, &sets[0], vaults, ""]).map_err(|e| with_host(&host, e))?;
+    second.holds(&files)?;
+    let card = second.runs(&["id", "add-recovery", PERSON], &[]).map_err(|e| with_host(&host, e))?;
+    sets.push(words_on(&card).ok_or(format!("`kotton id add-recovery` printed no twenty-four words\n{card}"))?);
+    if sets[..2].contains(&sets[2]) {
+        return Err("the words made after the recovery are words made before it".into());
+    }
+    let written = Files::from([(AFTER_THE_LOSS.to_string(), b"a bridge, written on the device that was left\n".to_vec())]);
+    write_all(&second.home, &written)?;
+    let from = format!("host:{}", second.home.join(AFTER_THE_LOSS).display());
+    second.runs(&["cp", &from, &format!("/{FOLDER}/{AFTER_THE_LOSS}")], &[])?;
+    second.runs(&["sync"], &[]).map_err(|e| with_host(&host, e))?;
+    files.extend(written);
+    second.holds(&files)?;
+
+    begins("step 7: the second device is lost too, processes and homes");
     second.lost(guard)?;
     host.stops(guard)?;
     // At rest, with all that was written since step 4 and what it wrote as it stopped.
     host.holds_nothing_readable(&files)?;
-    // The host as the loss left it, which each set of words is tried against.
-    let at_loss = scratch.join("host-at-the-loss");
-    copy_whole(&host.root, &at_loss)?;
+    // The host as the last loss left it.
+    let at_last_loss = (scratch.join("host-at-the-last-loss"), files);
+    copy_whole(&host.root, &at_last_loss.0)?;
 
-    let vaults = line.split_whitespace().last().unwrap_or_default();
-    InstanceLine::vault(vaults).map_err(|e| format!("the host's line ends on no vault's: {e}: {vaults}"))?;
-    for (set, (words, name)) in sets.iter().zip(["third", "fourth"]).enumerate() {
-        begins(&format!("step 7: on a machine that held nothing, set {} of the words alone brings back every file", set + 1));
+    for (set, lost, (at_loss, files), name) in [
+        (1, "first", &at_first_loss, "third"),
+        (2, "first", &at_first_loss, "fourth"),
+        (1, "last", &at_last_loss, "fifth"),
+        (3, "last", &at_last_loss, "sixth"),
+    ] {
+        let words = &sets[set - 1];
+        begins(&format!("step 8: from the {lost} loss, on a machine that held nothing, set {set} of the words alone brings back every file"));
         std::fs::remove_dir_all(&host.root).map_err(|e| e.to_string())?;
-        copy_whole(&at_loss, &host.root)?;
+        copy_whole(at_loss, &host.root)?;
         host.starts(guard)?;
         let clean = Machine::new(guard, programs, &scratch, name)?;
         clean.runs(&["id", "recover"], &[PERSON, words, vaults, ""]).map_err(|e| with_host(&host, e))?;
-        clean.holds(&files).map_err(|e| with_host(&host, e))?;
+        clean.holds(files).map_err(|e| with_host(&host, e))?;
         clean.lost(guard)?;
         host.stops(guard)?;
     }
