@@ -2038,7 +2038,7 @@ fn a_recovery_beneath_100_events_an_admitted_device_shows_is_held_from_the_first
 
 /// When the side last left `k` at a recovery.
 fn left_on(k: &KeptChain) -> Option<u64> {
-    k.left.map(|(t, _)| t)
+    k.left.map(|l| l.on)
 }
 
 /// `side` shown `count` recoveries made alone over the saved chain at `at`, and those chains: all
@@ -2620,6 +2620,16 @@ fn a_side_takes_nothing_from_a_rotation_it_could_not_check() {
     assert!(marked_runs > 0);
 }
 
+/// Where the 64 of what an initiator not admitted shows of `c` are counted from, read from the moves
+/// `side` made and from which kept chains it marks as left in the last 30 days: the parting, or the
+/// furthest `c` follows, of any of those, what the side held when it left it.
+fn left_past_the_parting(side: &Holder, c: &Chain) -> usize {
+    let marked: Vec<&KeptChain> = side.beside.iter().filter(|k| left_on(k).is_some_and(|t| side.now - t < ANSWER)).collect();
+    let at_a_recovery = |from: &Chain, to: &Chain| settle(to, from) == Ok(Settled::Neither) || rotations(to, parting(from, to)).any(|(j, _)| !Seen::current(to, j, from));
+    let left = side.moves.iter().filter(|(_, from, to)| marked.iter().any(|k| is_prefix(from, &k.chain)) && !is_prefix(from, to) && at_a_recovery(from, to));
+    left.map(|(_, from, _)| parting(c, from)).fold(parting(c, side.held()), usize::max)
+}
+
 /// How many of something a property runs over: what the environment's `name` says, or `default`.
 fn how_many(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is a number")))
@@ -2660,12 +2670,16 @@ fn long_log(seed: u64) -> Vec<Written> {
 /// Over generated histories, each show by a device the side admits or by an initiator it does
 /// not, of a chain whole or of a beginning of it: of each chain kept, no more than 64 events are
 /// ones that neither an admitted device showed nor the side held; and an initiator not admitted
-/// adds none past the 64th from the parting as that stands at its showing.
+/// adds none past the 64th from the parting as that stands at its showing, or from where the chain
+/// leaves one the side left at a recovery, as the side held it.
 #[test]
 fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admitted_showed() {
-    let (mut shows, mut longer, mut most, mut moved_down) = (0, 0, 0, 0);
+    let (mut shows, mut longer, mut most, mut moved_down, mut onto_left) = (0, 0, 0, 0, 0);
     for seed in 0..how_many("KOTTON_KEL_LONG_LOGS", LONG_LOGS) {
-        let chains = chains_of(seed, &long_log(seed));
+        let writers = long_log(seed);
+        let chains = chains_of(seed, &writers);
+        // The chain last grown past one the side left.
+        let mut onto: Option<Written> = None;
         let mut d = Draw(seed ^ 0x40);
         let mut side = Holder::new(chains[0].clone(), T0);
         // The events an admitted device showed the side, or that it held.
@@ -2678,7 +2692,21 @@ fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admit
             let admitted = d.below(3) == 0;
             let mut before = side.clone();
             before.at(t);
-            let p = parting(&c, before.held());
+            // Some of what is shown follows a chain the side left at a recovery to its end, or near it,
+            // and goes on by 64 events or by more, and some goes on from the last of those.
+            let left = before.beside.iter().filter_map(|k| Some(beginning(&k.chain, k.left?.held_to))).next_back();
+            let grown = left.filter(|_| !admitted && d.below(2) == 0).and_then(|l| {
+                let near = l.taken.len() - d.below(l.taken.len().min(3));
+                let from = match onto.take().filter(|_| d.below(2) == 0) {
+                    Some(w) => w,
+                    None => rebuild(&writers.iter().find(|w| w.events.len() >= near && w.events[near - 1].digest() == l.at(near - 1).1)?.events[..near]),
+                };
+                (!from.ended).then(|| from.longer([MAX_KEPT_EVENTS, 150][d.below(2)], &mut d))
+            });
+            let c = grown.as_ref().map_or(c, Written::chain);
+            onto = grown.or(onto);
+            let p = left_past_the_parting(&before, &c);
+            onto_left += usize::from(p > parting(&c, before.held()) && c.len() > p);
             let kept_before: BTreeSet<[u8; 32]> = before.beside().flat_map(|k| digests(k, 0, k.len())).collect();
             side.shown(c.clone(), t, admitted).unwrap();
             if admitted {
@@ -2687,7 +2715,7 @@ fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admit
                 longer += 1;
                 let past = digests(&c, p + MAX_KEPT_EVENTS, c.len());
                 let new = side.beside().chain([side.held()]).flat_map(|k| digests(k, 0, k.len())).filter(|e| past.contains(e) && !kept_before.contains(e) && !known.contains(e)).count();
-                assert_eq!(new, 0, "seed {seed}: events past the 64th from the parting");
+                assert_eq!(new, 0, "seed {seed}: events past the 64th from where they are counted");
             }
             for (_, from, to) in &side.moves[moves..] {
                 known.extend(digests(from, 0, from.len()));
@@ -2703,8 +2731,8 @@ fn a_side_keeps_no_more_than_64_events_of_a_chain_that_only_initiators_not_admit
             shows += 1;
         }
     }
-    eprintln!("a_side_keeps_no_more_than_64_events...: {shows} shows, {longer} of more than 64 by an initiator not admitted; at most {most} kept; {moved_down} chains left");
-    assert!(longer > 0 && moved_down > 0);
+    eprintln!("a_side_keeps_no_more_than_64_events...: {shows} shows, {longer} of more than 64 by an initiator not admitted; at most {most} kept; {moved_down} chains left; {onto_left} went on from one left at a recovery");
+    assert!(longer > 0 && moved_down > 0 && onto_left > 0);
     assert_eq!(most, MAX_KEPT_EVENTS);
 }
 
@@ -2726,6 +2754,34 @@ fn a_chain_within_64_events_is_weighed_and_kept_alike_whoever_shows_it() {
             assert_eq!(admitted.written(), not.written(), "seed {seed}");
         }
     }
+}
+
+/// "A device it has not admitted shows it at most 64 events that join the log ... or that join a
+/// chain it left at a recovery less than 30 days ago": over logs of long chains, one that goes no
+/// further than that from what the side held is weighed and kept alike whoever shows it.
+#[test]
+fn a_chain_within_64_events_of_a_left_chain_as_the_side_held_it_is_weighed_and_kept_alike_whoever_shows_it() {
+    let (mut near, mut far) = (0, 0);
+    for seed in 0..how_many("KOTTON_KEL_LONG_LOGS", LONG_LOGS) {
+        let chains = chains_of(seed, &long_log(seed));
+        let mut d = Draw(seed ^ 0xa12);
+        let mut admitted = Holder::new(chains[0].clone(), T0);
+        let mut not = admitted.clone();
+        let mut t = T0;
+        for _ in 0..2 * LONG_SHOWS {
+            t += d.below(6) as u64 * DAY;
+            let c = &chains[d.below(chains.len())];
+            admitted.at(t);
+            let from = left_past_the_parting(&admitted, c);
+            let within = c.len() <= from + MAX_KEPT_EVENTS;
+            near += usize::from(within && c.len() > parting(c, admitted.held()) + MAX_KEPT_EVENTS);
+            far += usize::from(!within);
+            assert_eq!(admitted.shown(c.clone(), t, true), not.shown(c.clone(), t, !within), "seed {seed}");
+            assert_eq!(admitted.written(), not.written(), "seed {seed}");
+        }
+    }
+    eprintln!("a_chain_within_64_events_of_a_left_chain...: {near} within 64 of a left chain and not of the parting, {far} further");
+    assert!(near > 0 && far > 0);
 }
 
 /// Over generated histories a kept chain is marked left at a recovery when the side's moves say
@@ -2790,12 +2846,16 @@ impl Written {
     }
 }
 
-/// What a side keeps of `c` when it counts it again: 64 events from `parting`, and the last event
-/// of `c`, a rotation.
-fn counted_from(c: &Chain, parting: usize) -> Vec<[u8; 32]> {
-    let mut kept = digests(c, parting, parting + MAX_KEPT_EVENTS);
-    kept.push(last(c));
-    kept
+/// What a side keeps of `c` when it counts it again: 64 events from `parting`, and apart from them
+/// the last event of `c`, a rotation.
+fn counted_from(c: &Chain, parting: usize) -> (Vec<[u8; 32]>, Option<[u8; 32]>) {
+    (digests(c, parting, parting + MAX_KEPT_EVENTS), Some(last(c)))
+}
+
+/// What `side` keeps of the `i`-th chain beside the one held: the events in a row, and the rotation
+/// above them.
+fn row_and_above(side: &Holder, i: usize) -> (Vec<[u8; 32]>, Option<[u8; 32]>) {
+    (side.kept_events(i), side.beside[i].above.as_ref().map(|a| a.digest))
 }
 
 /// A side that held a chain of 102 events under a recovery made alone, shown at [`T0`], until the
@@ -2821,7 +2881,7 @@ fn counted_again() -> (Holder, Written, Written, Chain, Draw, u8) {
 fn a_chain_the_held_chain_comes_to_stand_over_is_counted_again_with_its_rotation_and_its_day() {
     let (mut side, _, long, held, _, _) = counted_again();
     let long = long.chain();
-    assert_eq!(side.kept_events(0), counted_from(&long, 2), "64 events and the rotation above them");
+    assert_eq!(row_and_above(&side, 0), counted_from(&long, 2), "64 events and the rotation above them");
     assert_eq!(side.first_shown[&last(&long)].0, T0, "with the day it was first shown");
     assert_eq!(side.answer(&long), Answer::Kept);
     // It acts on nothing kept so, and shown the chain again it knows the rotation and its day.
@@ -2830,7 +2890,7 @@ fn a_chain_the_held_chain_comes_to_stand_over_is_counted_again_with_its_rotation
     assert_eq!(side.shown(long.clone(), T0 + 9 * DAY, true), Ok(Shown::KeptBeside));
     assert_eq!((side.held(), side.beside().len()), (&held, 1));
     assert_eq!(side.first_shown[&last(&long)].0, T0);
-    assert_eq!(side.kept_events(0), counted_from(&long, 2));
+    assert_eq!(row_and_above(&side, 0), counted_from(&long, 2));
 }
 
 #[test]
@@ -2858,7 +2918,7 @@ fn a_chain_the_held_chain_stands_over_is_whole_while_its_backing_is_honoured_and
     side.at(T0 + ANSWER - 1);
     assert_eq!(side.kept_events(0), digests(&long, 2, long.len()));
     side.at(T0 + ANSWER);
-    assert_eq!(side.kept_events(0), counted_from(&long, 2));
+    assert_eq!(row_and_above(&side, 0), counted_from(&long, 2));
 }
 
 #[test]
@@ -2891,11 +2951,11 @@ fn a_rotation_kept_above_is_kept_when_the_held_chain_comes_to_hold_every_event_k
     side.shown(long.clone(), T0, true).unwrap();
     side.at(T0 + HOLD);
     let i = side.beside().position(|k| is_prefix(k, &long)).unwrap();
-    assert_eq!(side.kept_events(i), counted_from(&long, 2));
+    assert_eq!(row_and_above(&side, i), counted_from(&long, 2));
     assert_eq!(side.shown(taken.clone(), T0 + 8 * DAY, true), Ok(Shown::Replaced));
     assert_eq!(side.held(), &taken);
     let i = side.beside().position(|k| is_prefix(k, &long)).expect("still kept");
-    assert_eq!(side.kept_events(i), [last(&long)], "of it the held chain holds the rest");
+    assert_eq!(row_and_above(&side, i), (vec![], Some(last(&long))), "of it the held chain holds the rest");
     // Shown again, whole: the two part past the events that were kept, and are equal there.
     assert_eq!(side.shown(long.clone(), T0 + 9 * DAY, true), Ok(Shown::LeftEqual));
     assert!(side.beside().any(|k| k == &long));
@@ -2911,18 +2971,18 @@ fn two_chains_that_share_the_events_kept_are_two_where_their_rotations_differ_an
     let device = n;
     let other = stem.longer(1, &mut d).rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by).chain();
     assert_eq!(side.shown(other.clone(), T0 + 2 * DAY, true), Ok(Shown::KeptBeside));
-    assert_eq!((side.kept_events(0), side.kept_events(1)), (counted_from(&long.chain(), 2), counted_from(&other, 2)));
+    assert_eq!((row_and_above(&side, 0), row_and_above(&side, 1)), (counted_from(&long.chain(), 2), counted_from(&other, 2)));
     // One that holds no rotation is, as kept, a beginning of either.
     assert_eq!(side.shown(stem.longer(9, &mut d).chain(), T0 + 2 * DAY, true), Ok(Shown::KeptBeside));
     assert_eq!((side.beside().len(), side.not_kept()), (2, 0));
     // Both end at one event, and are told apart when read back.
     let after = restarted(&side, 0);
-    assert_eq!((after.kept_events(0), after.kept_events(1)), (side.kept_events(0), side.kept_events(1)));
+    assert_eq!((row_and_above(&after, 0), row_and_above(&after, 1)), (row_and_above(&side, 0), row_and_above(&side, 1)));
     assert_eq!(after.written(), side.written());
 }
 
-/// What `side` would write in the shape before this one: each chain with one instant for when it
-/// was left, no rotation above the events kept, no order among those left, no mark on the held.
+/// What `side` would write in form 1: each chain with one instant for when it was left, no rotation
+/// above the events kept, no order among those left, no mark on the held.
 fn in_form_1(side: &Holder) -> Vec<u8> {
     let mut out = vec![1];
     out.extend(last(&side.held));
@@ -2935,6 +2995,42 @@ fn in_form_1(side: &Holder) -> Vec<u8> {
         put_pair(&mut out, k.shown);
         put_instant(&mut out, left_on(k));
     }
+    ended_as_every_form(out, side)
+}
+
+/// What `side` would write in form 2: this form without how much it held of each chain it left.
+fn in_form_2(side: &Holder) -> Vec<u8> {
+    let mut out = vec![2];
+    out.extend(last(&side.held));
+    put_pair(&mut out, side.held_shown);
+    for n in [side.now, side.shows, side.not_kept, side.lefts, side.beside.len() as u64] {
+        put(&mut out, n);
+    }
+    for k in &side.beside {
+        out.extend(last(&k.chain));
+        out.push(u8::from(k.above.is_some()));
+        if let Some(a) = &k.above {
+            out.extend(a.digest);
+            put(&mut out, a.at as u64);
+            out.extend(a.leaf);
+        }
+        put_pair(&mut out, k.shown);
+        out.push(u8::from(k.left.is_some()));
+        if let Some(l) = k.left {
+            put_pair(&mut out, l.order());
+        }
+    }
+    put(&mut out, side.held_left.len() as u64);
+    for (&len, l) in &side.held_left {
+        put(&mut out, len as u64);
+        put_pair(&mut out, l.order());
+    }
+    ended_as_every_form(out, side)
+}
+
+/// `out` with what follows the chains in every form: the days, the roots, the rotations held, and
+/// the digest of it all.
+fn ended_as_every_form(mut out: Vec<u8>, side: &Holder) -> Vec<u8> {
     put(&mut out, side.first_shown.len() as u64);
     for (d, &t) in &side.first_shown {
         out.extend(d);
@@ -2956,19 +3052,35 @@ fn in_form_1(side: &Holder) -> Vec<u8> {
     out
 }
 
+/// Whole bytes in another form are told from damage by that form's number, and are read back as no
+/// side; those in this form are read back.
 #[test]
-fn a_record_in_the_earlier_form_is_refused_and_one_in_this_form_reads_back() {
+fn a_whole_record_in_another_form_is_refused_by_its_number_and_one_in_this_form_reads_back() {
     let (saved, mut n) = saved();
     let own = saved.longer(100, &mut Draw(4));
+    let mut left = 0;
     for mut side in [side(&saved, T0), side(&own, T0), counted_again().0] {
         side.shown(saved.rotated(Made::Alone, &mut n).chain(), T0 + DAY, true).unwrap();
         for at in [T0 + DAY, T0 + DAY + HOLD, T0 + DAY + HOLD + ANSWER] {
             side.at(at);
+            left += side.beside.iter().filter(|k| k.left.is_some()).count();
             assert_eq!(restarted(&side, 0).written(), side.written());
-            let read = Holder::read_back(&in_form_1(&side), side.held().clone(), side.beside().cloned().collect(), 0);
-            assert_eq!(read.map(|_| ()), Err(NotReadBack::NotWhole));
+            let read = |bytes: &[u8]| Holder::read_back(bytes, side.held().clone(), side.beside().cloned().collect(), 0).map(|_| ());
+            let mut next = side.written();
+            next.truncate(next.len() - 32);
+            next[0] += 1;
+            let whole = blake3::hash(&next);
+            next.extend(whole.as_bytes());
+            for (form, mut bytes) in [(1, in_form_1(&side)), (2, in_form_2(&side)), (WRITTEN + 1, next)] {
+                assert_eq!(read(&bytes), Err(NotReadBack::AnotherForm(form)));
+                *bytes.last_mut().unwrap() ^= 1;
+                assert_eq!(read(&bytes), Err(NotReadBack::NotWhole), "form {form}, damaged");
+            }
         }
     }
+    assert!(left > 0);
+    let none = blake3::hash(&[]);
+    assert_eq!(Holder::read_back(none.as_bytes(), own.chain(), Vec::new(), 0).map(|_| ()), Err(NotReadBack::NotWhole), "no form is named");
 }
 
 #[test]
@@ -3076,6 +3188,263 @@ fn of_a_chain_an_initiator_not_admitted_shows_the_64_are_counted_again_when_the_
         assert_eq!(side.shown(theirs.clone(), T0 + HOLD, false), Ok(Shown::KeptBeside));
         assert_eq!(kept(&side), 12 + MAX_KEPT_EVENTS);
     }
+}
+
+// ── A chain a side left at a recovery, shown by an initiator it has not admitted ──
+
+/// When [`left_at`] acts on the recovery, and so leaves its chain.
+const LEFT: u64 = T0 + HOLD;
+
+/// A side that held the saved chain and `past` events more until it acted, at [`LEFT`], on a
+/// recovery made alone over the saved chain: the side, the chain it left, and the one it holds.
+fn left_at(past: usize) -> (Holder, Written, Chain, Draw, u8) {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1080);
+    let own = saved.longer(past, &mut d);
+    let mut side = side(&own, T0);
+    let t = saved.rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(t.clone(), T0, true), Ok(Shown::Holding));
+    side.at(LEFT);
+    assert_eq!((side.held(), side.beside().eq([&own.chain()])), (&t, true));
+    (side, own, t, d, n)
+}
+
+/// Where `side` held the one chain it marks as left to when it left it.
+fn held_to(side: &Holder) -> usize {
+    let mut marked = side.beside.iter().filter_map(|k| k.left);
+    let l = marked.next().unwrap();
+    assert_eq!(marked.next(), None);
+    l.held_to
+}
+
+/// An answer "is shown there for those 30 days however far the chain the side left runs past the
+/// parting": over the end of the chain left it is taken at once, and across a restart.
+#[test]
+fn an_answer_over_the_end_of_a_left_chain_is_taken_however_far_that_runs_past_the_parting() {
+    for past in [1, 63, 64, 100, 290] {
+        let (side, own, _, _, mut n) = left_at(past);
+        let answer = own.rotated(Made::BesideDevice, &mut n).chain();
+        for mut side in [side.clone(), restarted(&side, LEFT)] {
+            assert_eq!(side.shown(answer.clone(), LEFT + DAY, false), Ok(Shown::Replaced), "{past}");
+            assert_eq!(side.held(), &answer);
+            assert_eq!(side.answer(&answer), Answer::Holds { acted: Some(LEFT + DAY), answer_until: None }, "{past}: its backing honoured");
+        }
+    }
+}
+
+/// "After the 30 days the side keeps what it has": the answer is taken to the second before they
+/// end, and at that second and after it is not.
+#[test]
+fn an_answer_over_the_end_of_a_left_chain_is_taken_until_the_30_days_end_and_not_after() {
+    for past in [1, 63, 64, 100, 290] {
+        for (after, taken) in [(ANSWER - 1, true), (ANSWER, false), (ANSWER + DAY, false)] {
+            let (mut side, own, held, _, mut n) = left_at(past);
+            let answer = own.rotated(Made::BesideDevice, &mut n).chain();
+            side.shown(answer.clone(), LEFT + after, false).unwrap();
+            assert_eq!(side.held(), if taken { &answer } else { &held }, "{past}, {after}");
+            let saved = own.events.len() - past;
+            assert!(taken || side.beside().all(|c| c.len() <= saved + MAX_KEPT_EVENTS), "{past}, {after}: counted from the parting");
+        }
+    }
+}
+
+/// "The 64 are counted from where it leaves that chain as the side held it when it left it": the
+/// events a device wrote that the side was not shown are among them, and its answer.
+#[test]
+fn an_answer_over_events_the_side_was_not_shown_is_taken_where_it_is_the_64th_and_not_the_65th() {
+    for (more, taken) in [(63, true), (64, false)] {
+        let (mut side, own, held, mut d, mut n) = left_at(100);
+        let answer = own.longer(more, &mut d).rotated(Made::BesideDevice, &mut n).chain();
+        side.shown(answer.clone(), LEFT + DAY, false).unwrap();
+        assert_eq!(side.held(), if taken { &answer } else { &held }, "{more}");
+        assert!(taken || side.beside().eq([&beginning(&answer, own.events.len() + MAX_KEPT_EVENTS)]));
+        // Of a device the side admits it is taken wherever it ends.
+        side.shown(answer.clone(), LEFT + 2 * DAY, true).unwrap();
+        assert_eq!(side.held(), &answer, "{more}");
+    }
+}
+
+/// Where the 64 are counted from "nothing shown since moves": 64 at a time or whole, an initiator
+/// not admitted has 64 events kept past what the side held, across a restart too; a device the side
+/// admits has every one kept and moves the count no more; and the answer over the end the side held
+/// is then taken.
+#[test]
+fn nothing_shown_since_moves_where_the_64_of_a_left_chain_are_counted_from() {
+    let (mut side, own, held, mut d, mut n) = left_at(100);
+    let end = own.events.len();
+    let long = own.longer(300, &mut d);
+    let theirs = long.chain();
+    let other = own.longer(200, &mut d).chain();
+    for ends in [&[end + 64, end + 128, end + 192, end + 300][..], &[end + 300, end + 300]] {
+        for &e in ends {
+            assert_eq!(side.shown(beginning(&theirs, e), LEFT + DAY, false), Ok(Shown::KeptBeside));
+            assert!(side.beside().eq([&beginning(&theirs, end + MAX_KEPT_EVENTS)]));
+            assert_eq!(held_to(&side), end);
+            side = restarted(&side, LEFT + DAY);
+        }
+    }
+    assert_eq!(side.shown(beginning(&theirs, end + 150), LEFT + 2 * DAY, true), Ok(Shown::KeptBeside));
+    assert_eq!(side.shown(theirs.clone(), LEFT + 2 * DAY, false), Ok(Shown::KeptBeside));
+    assert!(side.beside().eq([&beginning(&theirs, end + 150)]));
+    assert_eq!(held_to(&side), end);
+    // Another chain past the end the side held is counted from there too. It is weighed as shown, and
+    // the chain held stands over it and it is not the one left, so it is then counted again: the 64
+    // from the parting are events of the chain left, and the two are one chain kept.
+    assert_eq!(side.counted_from(&other), end);
+    assert_eq!(side.shown(other, LEFT + 2 * DAY, false), Ok(Shown::KeptBeside));
+    assert!(side.beside().eq([&beginning(&theirs, end + 150)]));
+    assert_eq!((side.held(), held_to(&side)), (&held, end));
+    let answer = own.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(answer.clone(), LEFT + 3 * DAY, false), Ok(Shown::Replaced));
+    assert_eq!(side.held(), &answer);
+}
+
+/// "As the side held it when it left it": where the chain a side leaves is a beginning of one it
+/// keeps already, with a rotation over its end and events past that an initiator not admitted
+/// showed, the one chain then kept is marked with the length of the chain left.
+#[test]
+fn a_left_chain_that_is_a_beginning_of_a_kept_one_is_marked_with_its_own_length() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1081);
+    let own = saved.longer(100, &mut d);
+    let end = own.events.len();
+    let mut side = side(&own, T0);
+    let t = saved.rotated(Made::Alone, &mut n).chain();
+    side.shown(t.clone(), T0, true).unwrap();
+    let past = own.rotated(Made::Alone, &mut n).longer(200, &mut d).chain();
+    assert_eq!(side.shown(past.clone(), T0 + DAY, false), Ok(Shown::Holding));
+    side.at(LEFT);
+    assert_eq!(side.held(), &t);
+    for _ in 0..2 {
+        assert!(side.beside().eq([&beginning(&past, end + MAX_KEPT_EVENTS)]));
+        assert_eq!(held_to(&side), end);
+        side.shown(past.clone(), LEFT + DAY, false).unwrap();
+    }
+    let answer = own.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(answer.clone(), LEFT + DAY, false), Ok(Shown::Replaced));
+    assert_eq!(side.held(), &answer);
+}
+
+/// The chain left is one "the side left at a recovery less than 30 days ago and keeps": of one it
+/// no longer keeps the 64 are counted from the parting.
+#[test]
+fn a_left_chain_the_side_no_longer_keeps_is_counted_from_the_parting() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1082);
+    // Authorities added one at a time, and after each a rotation under the one just added: each
+    // stands over every one after it.
+    let mut more = saved.clone();
+    let mut rungs: Vec<Written> = Vec::new();
+    for _ in 0..=MAX_KEPT_CHAINS {
+        more = more.added(&mut n);
+        let by = authority(n, false);
+        n += 1;
+        let device = n;
+        rungs.push(more.rotated_under(Made::Alone, &mut n, vec![device], [device; 32], &by));
+    }
+    rungs.reverse();
+    let mut side = side(&saved, T0);
+    for (i, r) in rungs[..MAX_KEPT_CHAINS].iter().enumerate() {
+        side.shown(r.chain(), shown_at(i as u64), true).unwrap();
+    }
+    side.at(LEFT + DAY);
+    // The last of them, 100 events on, is left for a recovery made alone over its rotation.
+    let base = &rungs[MAX_KEPT_CHAINS - 1];
+    assert_eq!(side.held(), &base.chain());
+    let own = base.longer(100, &mut d);
+    let end = own.events.len();
+    assert_eq!(side.shown(own.chain(), LEFT + DAY, true), Ok(Shown::Extended));
+    let t = base.rotated(Made::Alone, &mut n).chain();
+    assert_eq!(side.shown(t.clone(), LEFT + DAY, true), Ok(Shown::Holding));
+    let left = LEFT + DAY + HOLD;
+    side.at(left);
+    assert_eq!((side.held(), side.beside().len(), side.not_kept()), (&t, MAX_KEPT_CHAINS, 0));
+    let answer = own.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.counted_from(&answer), end);
+    let mut keeps = side.clone();
+    assert_eq!(keeps.shown(answer.clone(), left + DAY, false), Ok(Shown::Replaced));
+    // One more it never drops: of the chains it left, all in those days, the last left goes.
+    assert_eq!(side.shown(rungs[MAX_KEPT_CHAINS].chain(), left, true), Ok(Shown::Holding));
+    assert!(!side.beside().any(|c| is_prefix(&own.chain(), c)));
+    assert_eq!(side.counted_from(&answer), base.events.len());
+    side.shown(answer.clone(), left + DAY, false).unwrap();
+    assert_eq!(side.held(), &t);
+    assert!(side.beside().all(|c| parting(c, &answer) <= base.events.len() + MAX_KEPT_EVENTS));
+}
+
+/// A chain left by a move at no recovery is none the side left at one: it is counted from the
+/// parting.
+#[test]
+fn a_chain_left_at_no_recovery_is_counted_from_the_parting() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1083);
+    // A count event sets no root, so the root in force is the saved chain's.
+    let own = (0..100).fold(saved.admitted(&mut n), |w, _| Grown::count(&w));
+    let stem = rebuild(&own.events[..saved.events.len() + 1]);
+    let mut side = side(&own, T0);
+    assert_eq!(side.shown(stem.rotated(Made::BesideDevice, &mut n).chain(), T0, true), Ok(Shown::Replaced));
+    assert_eq!(side.beside.iter().map(|k| k.left).collect::<Vec<_>>(), [None]);
+    let past = own.longer(1, &mut d).chain();
+    assert_eq!(side.counted_from(&past), stem.events.len());
+    side.shown(past, T0 + DAY, false).unwrap();
+    assert!(side.beside().eq([&beginning(&own.chain(), stem.events.len() + MAX_KEPT_EVENTS)]));
+}
+
+/// The rule names no person's chain: the one a side left for an answer is heard by the same count,
+/// and the side stays with the answer, whose backing it honoured.
+#[test]
+fn a_chain_left_for_an_answer_is_heard_by_the_same_count_and_the_side_stays() {
+    let (saved, mut n) = saved();
+    let mut d = Draw(1084);
+    let mut side = side(&saved, T0);
+    let t = saved.rotated(Made::Alone, &mut n);
+    side.shown(t.chain(), T0, true).unwrap();
+    side.at(LEFT);
+    let long = t.longer(100, &mut d);
+    assert_eq!(side.shown(long.chain(), LEFT, true), Ok(Shown::Extended));
+    let answer = saved.rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(answer.clone(), LEFT + DAY, true), Ok(Shown::Replaced));
+    let back = long.longer(40, &mut d).rotated(Made::BesideDevice, &mut n).chain();
+    assert_eq!(side.shown(back.clone(), LEFT + 2 * DAY, false), Ok(Shown::LeftEqual));
+    assert!(side.beside().eq([&back]));
+    side.at(LEFT + 60 * DAY);
+    assert_eq!(side.held(), &answer);
+}
+
+/// A chain left more than once, or made one with another, is marked with the later leaving and the
+/// most the side held of it; and once counted again with no more than the events kept.
+#[test]
+fn a_mark_keeps_the_later_leaving_and_the_most_held_and_no_more_than_is_kept() {
+    let (a, b) = (Left { on: 5, nth: 2, held_to: 90 }, Left { on: 5, nth: 3, held_to: 70 });
+    let both = Some(Left { on: 5, nth: 3, held_to: 90 });
+    assert_eq!((Left::of_both(Some(a), Some(b)), Left::of_both(Some(b), Some(a))), (both, both));
+    assert_eq!((Left::of_both(Some(a), None), Left::of_both(None, Some(a)), Left::of_both(None, None)), (Some(a), Some(a), None));
+    let (mut side, own, _, _, _) = left_at(100);
+    side.at(LEFT + ANSWER - 1);
+    assert_eq!(held_to(&side), own.events.len());
+    side.at(LEFT + ANSWER);
+    assert_eq!(held_to(&side), own.events.len() - 100 + MAX_KEPT_EVENTS);
+}
+
+/// What a side writes carries how much it held of each chain it left, and a number past the end of
+/// the chain is not one a side writes.
+#[test]
+fn what_a_side_held_of_a_chain_it_left_reads_back_and_is_refused_past_the_chains_end() {
+    let (side, own, t, mut d, _) = left_at(100);
+    let after = restarted(&side, 0);
+    assert_eq!((held_to(&after), after.written()), (own.events.len(), side.written()));
+    let read = |s: &Holder| Holder::read_back(&s.written(), s.held().clone(), s.beside().cloned().collect(), 0).map(|_| ());
+    let mut past = side.clone();
+    past.beside[0].left.as_mut().unwrap().held_to += 1;
+    assert_eq!(read(&past), Err(NotReadBack::NotWhole));
+    // The same of the mark of a chain it holds again.
+    let mut again = side.clone();
+    again.act(own.longer(1, &mut d).chain());
+    assert_eq!(again.held_left.values().map(|l| l.held_to).collect::<Vec<_>>(), [own.events.len()]);
+    assert!(again.beside().eq([&t]));
+    assert_eq!(read(&again), Ok(()));
+    again.held_left.values_mut().for_each(|l| l.held_to += 1);
+    assert_eq!(read(&again), Err(NotReadBack::NotWhole));
 }
 
 #[test]
@@ -3325,6 +3694,9 @@ struct Tally {
     kept_apart: usize,
     /// Shows answered apart in what is kept, and in nothing taken or held.
     shown_apart: usize,
+    /// Shows by an initiator not admitted of a chain that follows one the side left at a recovery past
+    /// the last event it would keep from the parting, and goes on from there.
+    past_the_parting: usize,
 }
 
 /// Each rotation `side` is holding through its days, and when it was first shown.
@@ -3364,7 +3736,12 @@ fn differs(chains: &[Chain], most: usize, steps: &[(u64, Step)], tally: &mut Tal
                 let c = if events == chains[chain].len() { chains[chain].clone() } else { beginning(&chains[chain], events) };
                 side.at(t);
                 every.at(t);
-                let was = if admitted { c.clone() } else { beginning(&c, parting(&c, side.held()) + most) };
+                let (from, p) = (left_past_the_parting(&side, &c), parting(&c, side.held()));
+                if side.counted_from(&c) != from || every.counted_from(&c) != left_past_the_parting(&every, &c) {
+                    return not(format!("where the events of the chain shown are counted from: {} and not {from}, or at the other side", side.counted_from(&c)));
+                }
+                let was = if admitted { c.clone() } else { beginning(&c, from + most) };
+                tally.past_the_parting += usize::from(!admitted && from >= p + most && c.len() > from);
                 if !shown.iter().any(|s| s.len() == was.len() && last(s) == last(&was)) {
                     shown.push(was);
                 }
@@ -3416,6 +3793,8 @@ fn differs(chains: &[Chain], most: usize, steps: &[(u64, Step)], tally: &mut Tal
             return not("more chains than the bound".into());
         }
         for k in &side.beside {
+            // After two are made one the first found may be another than the one counted: what is read
+            // of it then can pass over a chain here, and never fails one that is counted right.
             let of = shown.iter().find(|c| k.is_in(c)).unwrap_or(&k.chain);
             let p = parting(of, side.held());
             let under = settle(of, side.held()) == Ok(Settled::Second);
@@ -3497,6 +3876,7 @@ fn twins(name: &str, log_of: impl Fn(u64) -> (Vec<Chain>, usize) + Sync) {
                 t.answers += tally.answers;
                 t.kept_apart += tally.kept_apart;
                 t.shown_apart += tally.shown_apart;
+                t.past_the_parting += tally.past_the_parting;
                 all.1.extend(different);
             });
         }
@@ -3512,7 +3892,7 @@ fn twins(name: &str, log_of: impl Fn(u64) -> (Vec<Chain>, usize) + Sync) {
         let steps = least(&chains, most, steps);
         panic!("log {log}, history {h}: {:?} at {steps:#?}", differs_or_panics(&chains, most, &steps, &mut Tally::default()));
     }
-    assert!(tally.moves > 0 && tally.holding > 0 && tally.counted > 0 && tally.above > 0 && tally.restarts > 0 && tally.not_admitted > 0);
+    assert!(tally.moves > 0 && tally.holding > 0 && tally.counted > 0 && tally.above > 0 && tally.restarts > 0 && tally.not_admitted > 0 && tally.past_the_parting > 0);
 }
 
 /// Over generated histories, a side that counts chains again and one that keeps every event it is
@@ -3520,6 +3900,7 @@ fn twins(name: &str, log_of: impl Fn(u64) -> (Vec<Chain>, usize) + Sync) {
 /// reach, hold the same rotations to the same days and answer the same of what they hold; they
 /// differ in whether they keep a chain beside, which is counted. After every step the rule gives
 /// neither a move. The first keeps no more than 16 chains, and 64 events of each it counts again.
+/// Each counts the 64 of what is shown it from where the moves it made say it should.
 #[test]
 fn a_side_that_counts_again_decides_as_one_that_keeps_every_event() {
     twins("a_side_that_counts_again...", |log| (twin_log(log), MAX_KEPT_EVENTS));
