@@ -723,6 +723,7 @@ pub(crate) async fn recover(
                 sealed_copy_removed: done.sealed_copy_removed,
                 words_retired: done.words_retired,
                 drive_not_recorded: done.drive_not_recorded,
+                not_taken: done.not_taken,
             })
         }
         Err(e) => {

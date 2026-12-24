@@ -193,6 +193,12 @@ pub enum UserResponse {
         /// recovering again would rotate again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drive_not_recorded: Option<String>,
+        /// For each of the person's paired nodes that did not take the recovery, what they are
+        /// told of it: its label, why where that is known, and what brings it up to date;
+        /// absent when every one took it. Said beside the success: the device is recovered,
+        /// and its next dial to that node offers it the recovery again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_taken: Vec<String>,
     },
     /// Answer to `RecoveryFetch`: the identity's public chain and, when this node
     /// holds one, its phrase-sealed recovery copy as the JSON it was written in.

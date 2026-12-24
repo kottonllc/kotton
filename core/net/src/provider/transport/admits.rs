@@ -145,7 +145,7 @@ impl Admits for HeldKeys {
         // Each event's JSON: the log in today's form, which no event's fixed bytes carry. The
         // log that names devices has its fixed form (`kotton_wire::kel::DeviceKelEvent`), and
         // this site reads it once a connection carries that log.
-        let offered: Vec<kotton_wire::kel::KelEvent> = events
+        let mut offered: Vec<kotton_wire::kel::KelEvent> = events
             .iter()
             .map(|e| serde_json::from_slice(e).ok())
             .collect::<Option<_>>()?;
@@ -166,6 +166,15 @@ impl Admits for HeldKeys {
             initiator,
         )?;
         let tip = self.admission.tips.read().unwrap().get(&aid).cloned()?;
+        // The initiator offers its latest events, not knowing where this door's log stands: what
+        // is read is what follows the tip held, where the offer has it. An offer that ends on the
+        // tip brings nothing, and admits nobody.
+        if let Some(at) = offered.iter().position(|e| *e == tip) {
+            offered.drain(..=at);
+        }
+        if offered.is_empty() {
+            return None;
+        }
         kotton_crypto::kel_verify::admits_device(
             &tip,
             &offered,
@@ -199,7 +208,8 @@ impl Admits for HeldKeys {
 /// connection ([`Peer::Claim`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admitted {
-    /// The events offered continued the tip this node held and named the device key.
+    /// The events offered continued the tip this node held and named the device key: `events`
+    /// is those that follow the tip, and none the node held.
     /// The handler persists membership and advances the tip (rule 4).
     ByProof {
         aid: String,

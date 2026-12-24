@@ -314,11 +314,12 @@ pub trait MakesClaim: Send + Sync {
 }
 
 /// What a dialer offers a door that asks for its events: the key events it holds that the
-/// door may not, or a recovery claim in their place. Empty for every ordinary dial, which is
-/// then asked nothing.
+/// door may not, or a recovery claim in their place. A door that admits the dialer's key asks
+/// for neither.
 #[derive(Clone, Default)]
 pub struct CircuitOffer {
-    /// The key events since the door's tip, oldest first: usually one, a recovery rotation.
+    /// The key log the dialer holds, oldest first; the latest events of it that one frame
+    /// carries are what a door that asks is sent, and it reads those that follow its own tip.
     pub events: Vec<kotton_wire::kel::KelEvent>,
     /// What makes a recovery claim, for a device that holds nothing else.
     pub claim: Option<Arc<dyn MakesClaim>>,
@@ -2162,6 +2163,51 @@ mod tests {
                     events: vec![rotation.clone()],
                 })
             );
+        }
+    }
+
+    /// **A door reads an offer from its own tip.** At a door whose tip is `T`, a device whose key
+    /// `R1` names is admitted by `[T, R1]`, and by those with an event from before `T`, and what
+    /// is recorded is `R1` alone. An offer whose events do not follow the tip admits nobody:
+    /// `R2`, which follows `R1`, alone; `T` with an event over it a stranger signed; `T` alone,
+    /// from the key it names, since nothing follows it.
+    #[tokio::test]
+    async fn a_door_reads_an_offer_from_its_own_tip() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_inception, build_mnemonic_rotation, kel_recovery_pubkey};
+        use kotton_wire::kel::KeyState;
+        let seed = [42u8; 32];
+        let rung = |i| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, i));
+        let (first, r1_key, r2_key, stranger, door_key) = (key(30), key(31), key(33), key(34), key(32));
+        let inception = build_inception(&first, &[]);
+        let tip = build_add_recovery(&inception, &[rung(0)], &first);
+        let r1 = build_mnemonic_rotation(&tip, &seed, 0, &r1_key, 0, &[rung(1)]);
+        let r2 = build_mnemonic_rotation(&r1, &seed, 1, &r2_key, 0, &[rung(1)]);
+        let mut forged = build_add_recovery(&tip, &[rung(0)], &stranger);
+        forged.key_state = KeyState { group_key: pub_of(&stranger), ..forged.key_state };
+        forged = {
+            use ed25519_dalek::Signer as _;
+            let sig = stranger.sign(forged.canonical().as_bytes()).to_bytes().to_vec();
+            kotton_wire::kel::KelEvent { authorization: kotton_wire::kel::Authorization::Quorum { sig }, ..forged }
+        };
+
+        for (what, dialer, events, admitted) in [
+            ("the tip and what follows it", &r1_key, vec![tip.clone(), r1.clone()], true),
+            ("an event before the tip too", &r1_key, vec![inception.clone(), tip.clone(), r1.clone()], true),
+            ("what follows an event not held", &r2_key, vec![r2.clone()], false),
+            ("an event a stranger signed", &stranger, vec![tip.clone(), forged], false),
+            ("the tip alone, from its key", &first, vec![inception.clone(), tip.clone()], false),
+        ] {
+            let admission = Admission::default();
+            admission.tips.write().unwrap().insert(tip.aid.to_string(), tip.clone());
+            let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+            let door = door_admitting(&door_key, &[], admission.clone());
+            let server = tokio::spawn(async move { RelayedConnection::accept(s_io, &door, place()).await.map(drop) });
+            let offer = CircuitOffer { events, claim: None };
+            let dialled = RelayedConnection::connect(c_io, dialer, &pub_of(&door_key), &offer).await;
+            assert_eq!(dialled.is_ok(), admitted, "{what}: the dialler's reading");
+            assert_eq!(server.await.unwrap().is_ok(), admitted, "{what}: the door's reading");
+            let recorded = admitted.then(|| Admitted::ByProof { aid: tip.aid.to_string(), events: vec![r1.clone()] });
+            assert_eq!(admission.admitted(&pub_of(dialer)), recorded, "{what}: what is recorded");
         }
     }
 

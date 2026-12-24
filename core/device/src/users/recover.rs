@@ -25,7 +25,8 @@
 //!    with that passphrase's record, and the roots are sealed under the passphrase
 //!    the person chose for this device before the recovery began, with the lock
 //!    policy set to it. A recovered device is never held without a sealed copy.
-//! 5. Dial each node offering that one event. The node's door admits by proof
+//! 5. Dial each node, offering the log's latest events, that one last, as every dial for a
+//!    person does ([`DeviceRuntime::dialer`]). The node's door admits by proof
 //!    and its handler persists membership, after which the device is an ordinary
 //!    paired device there and the next sync pulls everything back. A node that keeps a
 //!    recovery copy is handed, on the same connection, the copies this device keeps
@@ -41,8 +42,8 @@
 //! for the log and the copy, and is refused, with nothing written, unless of the log held and
 //! the log served one is the other's beginning ([`longer_of`]), the words are an authority in
 //! the longer, and the copy opens under them. The longer log is the one rotated and kept. Where
-//! it was the one held, the vault is offered the events it had not seen with the rotation, and
-//! the recovery is refused where one connection does not carry them all.
+//! it was the one held, the vault is offered the events it had not seen with the rotation, as
+//! the log's latest, and the recovery is refused where one connection does not carry them all.
 //!
 //! ## Three calls, and which of them dials
 //!
@@ -172,6 +173,9 @@ pub struct Recovered {
     pub new_key_hex: String,
     /// How many of the user's paired nodes admitted this device on the rotation.
     pub nodes_admitted: usize,
+    /// For each paired node that did not, what the person is told: which it is, by its label,
+    /// that it was not reached where that is what happened, and what brings it up to date.
+    pub not_taken: Vec<String>,
     /// Whether this device kept a copy of the identity key sealed under the
     /// person's old passphrase, now replaced: it sealed the key the rotation
     /// replaced. Either way the roots are sealed under the new passphrase.
@@ -228,9 +232,8 @@ pub struct Installed {
     pub(super) did: String,
     pub(super) new_key_hex: String,
     pub(super) rotation: KelEvent,
-    /// The events of the person's log the line's vault served a log without, with its key: it
-    /// is offered them before the rotation, which continues them. `None` where it lacked none.
-    pub(super) not_seen: Option<([u8; 32], Vec<KelEvent>)>,
+    /// The key of the line's vault, by which [`admit`] says a node is a vault.
+    pub(super) vault_key: Option<[u8; 32]>,
     /// The recovery copies the local section wrote, as they stand in their file, for [`admit`] to
     /// hand to each node that keeps one.
     pub(super) copy: Option<String>,
@@ -278,8 +281,10 @@ impl LineVault {
 /// written ([`fetch_beside_a_held_log`]), and a refusal there changes nothing.
 ///
 /// **Not idempotent, deliberately.** A second recovery rotates again and climbs the
-/// reserve ladder a rung; the first one's local state is complete on its own, so
-/// a node that failed to admit is retried by dialling it, not by recovering again.
+/// reserve ladder a rung; the first one's local state is complete on its own, and every later
+/// dial for the person offers the log it left ([`DeviceRuntime::dialer`]), so a node that did
+/// not admit is brought up to date by the next dial that reaches it, a sync's among them, as
+/// far as one handshake carries, and not by recovering again.
 pub async fn fetch(
     runtime: &DeviceRuntime,
     db: &Arc<SqlitePool>,
@@ -781,26 +786,31 @@ fn opened_by_the_words(bundle: Option<&Zeroizing<String>>, from: &str, user_id: 
 /// The third of a recovery's three calls (module doc), made once the door has let the
 /// person's lock go: each node is dialled to be admitted on the rotation, through the
 /// runtime's dialer for people ([`admissions_dialer`]). A node that does not admit, a dial
-/// refused because the person's unlock has ended among them, is counted as not admitting:
-/// the device is recovered, and a node is admitted later by dialling it. A node that admits
-/// and keeps a recovery copy is handed the ones this recovery wrote. It writes nothing on the
-/// device.
+/// refused because the person's unlock has ended among them, is named in what this answers
+/// ([`Recovered::not_taken`]): the device is recovered, and the next dial that reaches the node
+/// offers it the same events. A node that admits and keeps a recovery copy is handed the ones
+/// this recovery wrote. It writes nothing on the device.
 pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
     let user_id = installed.user_id.as_str();
     let dialer = admissions_dialer(runtime);
     // 5. Be admitted where the data is.
     let mut nodes_admitted = 0;
+    let mut not_taken = Vec::new();
     for node in &installed.nodes {
         let label = node.id.clone();
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id, &label).await;
-        let not_seen = installed.not_seen.as_ref().filter(|(key, _)| *key == node.public_key).map_or(&[][..], |(_, events)| events);
-        let admitted = admit_at(&dialer, node.clone(), user_id, not_seen, &installed.rotation, installed.copy.as_deref()).await;
+        let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation, installed.copy.as_deref()).await;
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.went(dial_holds::Dial::Admission, user_id, &admitted);
         match admitted {
             Ok(()) => nodes_admitted += 1,
-            Err(e) => tracing::warn!(user_id, node = %label, error = %e, "recover: node did not admit this device"),
+            Err(e) => {
+                tracing::warn!(user_id, node = %label, error = %e, "recover: node did not admit this device");
+                let vault = installed.vault_key == Some(node.public_key)
+                    || node.posture.as_deref() == Some(kotton_schemas::membership::Posture::BlindStorage.as_str());
+                not_taken.push(did_not_take(&label, vault, e.is::<kotton_peer::dialer::NotReached>()));
+            }
         }
     }
     drop(dialer);
@@ -808,10 +818,23 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         did: installed.did.clone(),
         new_key_hex: installed.new_key_hex.clone(),
         nodes_admitted,
+        not_taken,
         sealed_copy_removed: installed.sealed_copy_removed,
         words_retired: installed.words_retired,
         drive_not_recorded: installed.drive_not_recorded.clone(),
     }
+}
+
+/// What a person is told of a node that did not take their recovery: named as a vault where it
+/// is one, and as not reached where nothing answered as it. A sync dials vaults alone, so
+/// `kotton sync` is named for one alone.
+fn did_not_take(label: &str, vault: bool, not_reached: bool) -> String {
+    let (which, sync) = if vault { ("The vault ", "; `kotton sync` does it now") } else { ("", "") };
+    let (why, then) = if not_reached { (": it was not reached", "brings it up to date") } else { ("", "offers it the recovery again") };
+    format!(
+        "{which}'{label}' did not take the recovery{why}. Nothing is lost, and this device {then} the next \
+         time it reaches it{sync}. Do not recover again for this."
+    )
 }
 
 /// Record the line's vault as `user_id`'s drive, now the phrase has proved: by the local
@@ -911,20 +934,18 @@ fn material_in(node_id: &str, user_id: &str, answer: UserResponse) -> Result<(Ve
     }
 }
 
-/// Step 5, at one node: present the rotation, after the events of the log the node was found
-/// without (`not_seen`), confirm the node now stands on it, and, where
-/// it keeps a recovery copy, hand it `copy`, which it keeps by its own log. The node is admitted at
-/// whether or not it takes the copy: the one it keeps already opens under the words used.
+/// Step 5, at one node: dial it, which offers the person's log, the rotation its last event,
+/// confirm the node now stands on the rotation, and, where it keeps a recovery copy, hand it
+/// `copy`, which it keeps by its own log. The node is admitted at whether or not it takes the
+/// copy: the one it keeps already opens under the words used.
 async fn admit_at(
     dialer: &kotton_peer::dialer::Dialer,
     node: PairedNode,
     user_id: &str,
-    not_seen: &[KelEvent],
     rotation: &KelEvent,
     copy: Option<&str>,
 ) -> Result<()> {
     let label = node.id.clone();
-    let dialer = dialer.clone().with_offer([not_seen, std::slice::from_ref(rotation)].concat());
     let client = dialer.connect(node, user_id).await?;
     let req = SealedVerb::RecoveryFetch {
         user_id: user_id.to_string(),
@@ -1213,12 +1234,78 @@ pub(super) mod tests {
         assert_eq!(admissions_dialer(&rt).proves_for("alice"), None, "the admissions prove a key once her unlock has ended");
         let done = admit(&rt, installed).await;
         assert_eq!(done.nodes_admitted, 0);
+        let [said] = &done.not_taken[..] else { panic!("one vault did not admit: {:?}", done.not_taken) };
+        assert!(said.starts_with("The vault 'vault' did not take the recovery. "), "a dial that was not made is said as one: {said}");
         let came = rt.recovery_dials.came("alice");
         assert_eq!(came.len(), 1, "{came:?}");
         let (dial, ended) = &came[0];
         assert_eq!(*dial, dial_holds::Dial::Admission);
         let refused = ended.clone().expect("the admission ended").expect_err("the admission was admitted");
         assert!(refused.contains("nothing is dialled"), "the admission dialled an address: {refused}");
+    }
+
+    /// A door stood by a test, in a private module, which `channel-check` reads as no acceptor.
+    #[cfg(test)]
+    mod at_a_door {
+        use super::*;
+
+        /// **A dial for a person that is asked offers the latest events of their log.** Once
+        /// alice's recovery is written, her device's ordinary dial reaches a door whose log of hers
+        /// stops before the rotation, and which holds no key of hers. The door asks, and admits the
+        /// device by the rotation, which is what it records.
+        #[tokio::test]
+        async fn an_ordinary_dial_that_is_asked_offers_the_logs_latest_events() {
+            use kotton_net::transport::Admitted;
+            let temp = tempfile::tempdir().unwrap();
+            let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+            let pool = agent_db().await;
+            let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+            let (sessions, claims) = (crate::users::residency::NoSessions, crate::users::residency::NoClaims);
+            install(&rt, &NobodyResident, &sessions, &claims, &pool, fetched).await.unwrap();
+            let log = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+            let (rotation, before) = log.split_last().unwrap();
+
+            let door = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+            let public = door.verifying_key().to_bytes();
+            let there = kotton_peer::Reachability::new(Default::default());
+            there.stand_node(door).unwrap();
+            there.serve_standing(&public, kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+            let admission = there.admission_of(&public).unwrap();
+            admission.learn_chain(before);
+            let listener = there.bind_peer_listener(0).await.unwrap();
+            let node = PairedNode {
+                id: "vault".into(),
+                device_did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&public).unwrap(),
+                public_key: public,
+                paired_at: 0,
+                addresses: vec![(std::net::Ipv4Addr::LOCALHOST, listener.local_addr().port()).into()],
+                relay_url: None,
+                posture: None,
+            };
+            // The connection is let go once admitted: what the dial then asks is not answered.
+            let accepts = tokio::spawn(async move { while listener.accept().await.is_some() {} });
+            let dialled = rt.dialer().connect(node, "alice").await;
+            accepts.abort();
+            dialled.expect("the door admits the dial by what it offered");
+            let named = *rt.device_public_key("alice").unwrap().as_bytes();
+            let recorded = Admitted::ByProof { aid: rotation.aid.to_string(), events: vec![rotation.clone()] };
+            assert_eq!(admission.admitted(&named), Some(recorded));
+        }
+    }
+
+    /// **What is said of a node that did not take a recovery is what is known of it**: it is
+    /// called a vault where it is one, a sync is named for a vault alone, and it was not reached
+    /// only where that is so.
+    #[test]
+    fn a_node_that_did_not_take_a_recovery_is_said_as_it_is() {
+        assert_eq!(
+            did_not_take("vault", true, true),
+            "The vault 'vault' did not take the recovery: it was not reached. Nothing is lost, and this device \
+             brings it up to date the next time it reaches it; `kotton sync` does it now. Do not recover again for this."
+        );
+        let other = did_not_take("laptop", false, false);
+        assert!(other.starts_with("'laptop' did not take the recovery. "), "{other}");
+        assert!(!other.contains("vault") && !other.contains("reached.") && !other.contains("sync"), "{other}");
     }
 
     /// **The local section's source names no connection.** `recover_local.rs`, its cases

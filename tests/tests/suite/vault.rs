@@ -32,6 +32,8 @@ pub(crate) struct RunningVault {
     pub(crate) ipc: crate::common::Door,
     op_port: u16,
     pub(crate) vault: Arc<Vault>,
+    secrets: Arc<dyn SecretsStore + Send + Sync>,
+    shelves: Arc<dyn kotton_sys::store::Shelves>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
     /// The operator the vault was created for (RFC-0084 V18): the suite's own,
     /// which no test speaks under — a test's operators are enrolled beside it.
@@ -42,12 +44,59 @@ impl RunningVault {
     /// Stop this vault: its daemon ends and its endpoint closes, so from here
     /// on it answers no device. Its disk is removed when `stop` returns.
     pub(crate) async fn stop(self) {
-        let RunningVault { task, vault, _base, .. } = self;
+        drop(self.goes_off().await);
+    }
+
+    /// Stop this vault as [`Self::stop`] does, its disk and its keys kept, to start again.
+    async fn goes_off(self) -> VaultOff {
+        let RunningVault { task, vault, _base, op_port, secrets, shelves, creator, .. } = self;
         task.abort();
         let _ = task.await;
         vault.shutdown().await;
-        drop(vault);
-        drop(_base);
+        VaultOff { base: _base, op_port, secrets, shelves, creator }
+    }
+}
+
+/// A vault that is not running: its directory, its keys, and the port it answered at.
+struct VaultOff {
+    base: tempfile::TempDir,
+    op_port: u16,
+    secrets: Arc<dyn SecretsStore + Send + Sync>,
+    shelves: Arc<dyn kotton_sys::store::Shelves>,
+    creator: ed25519_dalek::SigningKey,
+}
+
+impl VaultOff {
+    /// Start it on its directory and under its keys, answering at its port, or at a free one
+    /// where that is 0.
+    async fn starts(self, label: &str) -> RunningVault {
+        let VaultOff { base, op_port, secrets, shelves, creator } = self;
+        let ipc = unique_ipc();
+        let vault = Arc::new(
+            Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), Arc::clone(&secrets), Arc::clone(&shelves))
+                .await
+                .expect("vault"),
+        );
+        // A listener that was closed lets its port go a moment after, once its last connection has.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while let Err(e) = vault.start_peer_listener_background(op_port).await {
+            assert!(op_port != 0 && tokio::time::Instant::now() < deadline, "vault peer listener: {e:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let op_port = crate::common::peer_port(vault.runtime());
+        let task = tokio::spawn(Arc::clone(&vault).run());
+        wait_for_daemon(&ipc, label).await;
+        RunningVault {
+            base_path: base.path().to_owned(),
+            _base: base,
+            ipc,
+            op_port,
+            vault,
+            secrets,
+            shelves,
+            task,
+            creator,
+        }
     }
 }
 
@@ -58,30 +107,9 @@ pub(crate) async fn spawn_vault(label: &str) -> RunningVault {
 /// A vault whose pools rest on `shelves` — the landlord's disk, or a bucket.
 async fn spawn_vault_on(label: &str, shelves: Arc<dyn kotton_sys::store::Shelves>) -> RunningVault {
     let base = tempfile::tempdir().expect("vault base");
-    let ipc = unique_ipc();
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
     let creator = crate::common::create_vault(base.path()).await;
-    let vault = Arc::new(
-        Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), secrets, shelves)
-            .await
-            .expect("vault"),
-    );
-    vault
-        .start_peer_listener_background(0)
-        .await
-        .expect("vault peer listener");
-    let op_port = crate::common::peer_port(vault.runtime());
-    let task = tokio::spawn(Arc::clone(&vault).run());
-    wait_for_daemon(&ipc, label).await;
-    RunningVault {
-        base_path: base.path().to_owned(),
-        _base: base,
-        ipc,
-        op_port,
-        vault,
-        task,
-        creator,
-    }
+    VaultOff { base, op_port: 0, secrets, shelves, creator }.starts(label).await
 }
 
 /// A vault standing at the relay at `relay_addr`, told so in process
@@ -109,6 +137,16 @@ impl RunningDevice {
     pub(crate) fn machine_db_path(&self) -> std::path::PathBuf {
         self._base.path().join("system").join("agent.db")
     }
+
+    /// Stop this device's daemon, and start another on its directory and platform store.
+    async fn restarts(self, label: &str) -> RunningDevice {
+        let RunningDevice { _base, secrets, daemon, _task, .. } = self;
+        _task.abort();
+        let _ = _task.await;
+        daemon.shutdown().await;
+        drop(daemon);
+        device_on(_base, secrets, label, kotton_device::config::db::RelayChoice::None).await
+    }
 }
 
 pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
@@ -118,8 +156,17 @@ pub(crate) async fn spawn_device(label: &str) -> RunningDevice {
 /// [`spawn_device`], told `relay` as its relay: a device that stands where a case reads it.
 pub(crate) async fn spawn_device_at(label: &str, relay: kotton_device::config::db::RelayChoice) -> RunningDevice {
     let base = tempfile::tempdir().expect("device base");
+    device_on(base, Arc::new(MemorySecrets::new()), label, relay).await
+}
+
+/// A device's daemon on `base`, over the platform store `secrets`.
+async fn device_on(
+    base: tempfile::TempDir,
+    secrets: Arc<dyn SecretsStore + Send + Sync>,
+    label: &str,
+    relay: kotton_device::config::db::RelayChoice,
+) -> RunningDevice {
     let ipc = unique_ipc();
-    let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
     // Its relay, stated to this daemon: none for a bare device, which has never wanted one,
     // and reading `KOTTON_RELAY_URL` for it meant picking up whatever another
     // test had set process-wide in the same window
@@ -303,6 +350,7 @@ pub(crate) async fn recover_from(
     );
     assert!(recovered.did.starts_with("did:kel:"), "{}", recovered.did);
     assert_eq!(recovered.drive_not_recorded, None, "the line's vault was not recorded as the drive");
+    assert!(recovered.not_taken.is_empty(), "the vault took it, and the answer says not: {:?}", recovered.not_taken);
     client.schema_register(user, &notes_schema()).await.expect("schema on cold");
     client
         .remote_add(
@@ -783,6 +831,70 @@ async fn a_fetched_chain_carrying_a_set_it_does_not_commit_is_refused_and_teache
         "the device keeps the refused chain"
     );
     assert_eq!(runtime.node_admission().authority(&x), None, "the set the inception carried taught the index");
+}
+
+/// **A recovery the vault was off for reaches it the next time the device does.** Alice's
+/// recovery onto a clean device is held as it is about to dial her vault; the vault goes off
+/// and the dial is let go. The recovery stands. The vault then starts again on its directory
+/// and at its port, and the device syncs, once as it stands and once after its daemon
+/// restarts: the vault's log is the device's, which ends on the rotation, the device is paired
+/// there, and a file from before the loss reads back.
+#[tokio::test]
+async fn a_recovery_the_vault_was_off_for_reaches_it_at_the_next_sync() {
+    use kotton_device::users::recover::dial_holds::Dial;
+    init_crypto();
+    for restarts in [false, true] {
+        let case = if restarts { "after the device restarts" } else { "as the device stands" };
+        let vault = spawn_vault("vault").await;
+        let (phrase, identity) = {
+            let device = spawn_device("device E").await;
+            let mut client = connect_when_ready(&device.ipc, "client E").await;
+            let phrase = a_person_with_things(&mut client, "alice", NOTE).await;
+            let (mut client, identity) = enrol_vault(client, &vault, "alice", "vault").await;
+            let (job, _) = client.sync_drives("alice").await.expect("the sync before the loss");
+            client.sync_await("alice", job, 120).await.expect("the sync before the loss ends");
+            (phrase, identity)
+        };
+
+        let mut cold = spawn_device("cold device").await;
+        let hold = cold.daemon.runtime().recovery_dials.hold(Dial::Admission, "alice");
+        let mut owner = connect_when_ready(&cold.ipc, "owner").await;
+        let line = identity.line();
+        let recovering = tokio::spawn(async move {
+            let recovered = owner.recover("alice", &phrase, NEW_PASSPHRASE, &line).await;
+            (owner, recovered)
+        });
+        tokio::time::timeout(Duration::from_secs(60), hold.reached()).await.expect("the admission is about to dial");
+        let off = vault.goes_off().await;
+        hold.release();
+        let (mut owner, recovered) = recovering.await.expect("the recovery's task");
+        let recovered = recovered.expect("the recovery stands with the vault off");
+        assert_eq!(recovered.drive_not_recorded, None, "{case}");
+        let [said] = &recovered.not_taken[..] else { panic!("{case}: one vault, and not one said: {:?}", recovered.not_taken) };
+        assert!(said.starts_with("The vault 'vault' did not take the recovery: it was not reached."), "{case}: {said}");
+
+        let vault = off.starts("vault").await;
+        if restarts {
+            drop(owner);
+            cold = cold.restarts("cold device, restarted").await;
+            owner = connect_when_ready(&cold.ipc, "owner").await;
+        }
+        assert_eq!(owner.unlock_with_pin("alice", NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+        let (job, drives) = owner.sync_drives("alice").await.unwrap_or_else(|e| panic!("{case}: the sync: {e}"));
+        assert_eq!(drives, 1, "{case}: the vault is her drive");
+        owner.sync_await("alice", job, 120).await.unwrap_or_else(|e| panic!("{case}: the sync: {e}"));
+
+        let log = |base: &std::path::Path| kotton_identity::kel_store::load_chain(base, "alice").unwrap();
+        let held = log(&vault.base_path);
+        assert_eq!(held, log(cold._base.path()), "{case}: the vault's log is not the device's");
+        assert_eq!(hex::encode(held.last().unwrap().key_state.group_key), recovered.new_key_hex, "{case}: the log does not end on the rotation");
+        let db = Arc::new(kotton_device::db::open_machine_db(kvaultd::instance::machine_db(&vault.base_path)).await.expect("the vault's database"));
+        let paired = kotton_peer::daemon::db::list_paired_nodes(&db, "alice").await.expect("the vault's rows");
+        let device = cold.daemon.runtime().device_public_key("alice").expect("her device key");
+        assert!(paired.iter().any(|n| n.public_key == *device.as_bytes()), "{case}: the device is not paired at the vault");
+        assert_eq!(owner.read_file("alice", "notes.txt").await.expect("a file from before the loss").as_slice(), NOTE, "{case}");
+        vault.stop().await;
+    }
 }
 
 /// The same demonstration with the vault's pools on an S3-compatible bucket

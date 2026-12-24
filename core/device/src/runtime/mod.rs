@@ -504,13 +504,14 @@ impl DeviceRuntime {
     /// and is refused before any address is dialled where none reads for them. It asks what a
     /// key is to the person a connect names of the question this runtime was built with; a
     /// runtime built with none hands out a dialer that reads every node as one the person has
-    /// no row for.
+    /// no row for. A door that asks is offered the latest events of that person's key log.
     pub fn dialer(&self) -> kotton_peer::dialer::Dialer {
         self.asking(kotton_peer::dialer::Dialer::for_people(
             Arc::new(self.peoples_keys()),
             Arc::clone(&self.reachability),
             Arc::clone(&self.event_bus),
         ))
+        .offering(Arc::new(people::KeyLogs(self.base_dir.clone())))
     }
 
     /// A dialer that proves `key` for `user_id` alone, for a step that holds a person's key
