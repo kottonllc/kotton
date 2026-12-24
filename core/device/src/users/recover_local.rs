@@ -175,7 +175,7 @@ async fn section(
                 return Err(anyhow!(
                     "this device holds {} events of '{user_id}''s key history that the vault the line names has \
                      not seen, more than one connection carries to it, so the vault could not take this \
-                     recovery; {}. The same words recover a machine that holds nothing",
+                     recovery; {}",
                     events.len(),
                     unchanged()
                 ));
@@ -770,12 +770,12 @@ mod tests {
                 continue;
             }
             let said = format!("{:#}", installed.err().expect(case));
-            for says in [&format!("holds {unseen} events")[..], "more than one connection carries", "history was changed", "recover a machine that holds nothing"] {
+            for says in [&format!("holds {unseen} events")[..], "more than one connection carries", "history was changed"] {
                 assert!(said.contains(says), "{case}: {said}");
             }
             assert!(read() == before && !recovery.exists(), "{case}: a file changed");
 
-            // The refusal's last sentence.
+            // A machine that holds nothing recovers by the same words and material.
             let cold_dir = tempfile::tempdir().unwrap();
             let cold = a_claim_of_alice(&cold_dir, &pool).await;
             std::fs::write(&recovery, &copies).unwrap();
