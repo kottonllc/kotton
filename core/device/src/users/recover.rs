@@ -174,7 +174,7 @@ pub struct Recovered {
     /// How many of the user's paired nodes admitted this device on the rotation.
     pub nodes_admitted: usize,
     /// For each paired node that did not, what the person is told: which it is, by its label,
-    /// that it was not reached where that is what happened, and what brings it up to date.
+    /// that it was not reached where that is what happened, and that the next dial offers it again.
     pub not_taken: Vec<String>,
     /// Whether this device kept a copy of the identity key sealed under the
     /// person's old passphrase, now replaced: it sealed the key the rotation
@@ -283,8 +283,8 @@ impl LineVault {
 /// **Not idempotent, deliberately.** A second recovery rotates again and climbs the
 /// reserve ladder a rung; the first one's local state is complete on its own, and every later
 /// dial for the person offers the log it left ([`DeviceRuntime::dialer`]), so a node that did
-/// not admit is brought up to date by the next dial that reaches it, a sync's among them, as
-/// far as one handshake carries, and not by recovering again.
+/// not admit is offered it by the next dial that reaches it, a sync's among them, and takes it
+/// where it follows the node's own log and one handshake carries it; not by recovering again.
 pub async fn fetch(
     runtime: &DeviceRuntime,
     db: &Arc<SqlitePool>,
@@ -830,10 +830,10 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
 /// `kotton sync` is named for one alone.
 fn did_not_take(label: &str, vault: bool, not_reached: bool) -> String {
     let (which, sync) = if vault { ("The vault ", "; `kotton sync` does it now") } else { ("", "") };
-    let (why, then) = if not_reached { (": it was not reached", "brings it up to date") } else { ("", "offers it the recovery again") };
+    let why = if not_reached { ": it was not reached" } else { "" };
     format!(
-        "{which}'{label}' did not take the recovery{why}. Nothing is lost, and this device {then} the next \
-         time it reaches it{sync}. Do not recover again for this."
+        "{which}'{label}' did not take the recovery{why}. Nothing is lost, and this device offers it the recovery \
+         again the next time it reaches it{sync}. Do not recover again for this."
     )
 }
 
@@ -1301,7 +1301,7 @@ pub(super) mod tests {
         assert_eq!(
             did_not_take("vault", true, true),
             "The vault 'vault' did not take the recovery: it was not reached. Nothing is lost, and this device \
-             brings it up to date the next time it reaches it; `kotton sync` does it now. Do not recover again for this."
+             offers it the recovery again the next time it reaches it; `kotton sync` does it now. Do not recover again for this."
         );
         let other = did_not_take("laptop", false, false);
         assert!(other.starts_with("'laptop' did not take the recovery. "), "{other}");

@@ -592,8 +592,17 @@ async fn a_share_her_vault_carries_while_her_device_is_off_is_filed_whole() {
         assert!(std::time::Instant::now() < deadline, "alice's pickup never took the signatures: {readings:?}");
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let outbox = a.users.get("alice").expect("alice is resident").list_daemon_objects("/network/outbox/").await;
-    assert_eq!(outbox.expect("her outbox"), Vec::<String>::new(), "a range was left in her outbox");
+    // The share reads delivered before the pickup drops its last range.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let outbox = a.users.get("alice").expect("alice is resident").list_daemon_objects("/network/outbox/").await;
+        let left = outbox.expect("her outbox");
+        if left.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "a range was left in her outbox: {left:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// The household of RFC-0090's group tests: four people on four daemons

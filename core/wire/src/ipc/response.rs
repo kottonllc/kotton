@@ -194,7 +194,7 @@ pub enum UserResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drive_not_recorded: Option<String>,
         /// For each of the person's paired nodes that did not take the recovery, what they are
-        /// told of it: its label, why where that is known, and what brings it up to date;
+        /// told of it: its label, why where that is known, and that it is offered again;
         /// absent when every one took it. Said beside the success: the device is recovered,
         /// and its next dial to that node offers it the recovery again.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
