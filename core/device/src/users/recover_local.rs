@@ -4,9 +4,11 @@
 //! no connection and makes none: it reads, writes and installs on this device alone, and
 //! trusts nothing the fetch read of the person's key log.
 
-use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes, Rotation};
+use crate::users::commands::{
+    key_being_retired, phrase_holds_authority, rotate_identity_to_key, would_recover, NewKeyGoes, Rotation,
+};
 use crate::users::recover::{
-    holds_nothing_of, record_the_drive, record_the_person, taken_back, unchanged, wiped, Fetched, Installed,
+    holds_nothing_of, longer_of, record_the_drive, record_the_person, taken_back, unchanged, wiped, Fetched, Installed,
 };
 use crate::users::residency::{Claims, Residency, Sessions};
 use crate::DeviceRuntime;
@@ -15,7 +17,8 @@ use kotton_common::crypto::kdf_labels;
 use kotton_crypto::OperationalRoots;
 use kotton_identity::kel_store;
 use kotton_identity::provisioning::{
-    read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw,
+    keep_delivered_recovery_copies, open_recovery_bundle, read_recovery_bundle, read_recovery_bundle_raw,
+    write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw,
 };
 use kotton_wire::kel::KelEvent;
 use sqlx::SqlitePool;
@@ -27,7 +30,11 @@ use std::sync::Arc;
 /// It reads the person's key log again. Where the fetch found none and the device holds one
 /// now, or found one and the device holds none now, the recovery is refused there, with
 /// nothing the person's lock orders written by it. Where the device holds one, the words are
-/// checked against it again. It reads what attempts are limited to here again, and holds the
+/// checked against it again. Where the fetch carries a log and a copy for a device that holds
+/// a log, the longer of the two logs is taken where one is the other's beginning and the
+/// recovery is refused where they part; the words are proved in it, the copy opened and the
+/// rotation tried before anything is written; and the log and the copies fetched are then kept
+/// beside what the device has. It reads what attempts are limited to here again, and holds the
 /// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
 /// in this order: where the device holds no key log of the name, a claim of it is removed,
 /// or, where it holds no record of the name, every row it keeps under the name but the line's
@@ -60,7 +67,7 @@ pub async fn install(
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
-        Ok(Section { did, rotation, sealed_copy_removed, words_retired }) => {
+        Ok(Section { did, rotation, not_seen, sealed_copy_removed, words_retired }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
             let (user_id, vault) = wiped(fetched);
@@ -72,7 +79,8 @@ pub async fn install(
                 tracing::warn!(user_id = %user_id, "the recovery copy could not be read to hand on: {e:#}");
                 None
             });
-            Ok(Installed { user_id, did, new_key_hex, rotation, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
+            let not_seen = vault.as_ref().map(|v| *v.key()).zip(not_seen);
+            Ok(Installed { user_id, did, new_key_hex, rotation, not_seen, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -93,6 +101,8 @@ pub async fn install(
 struct Section {
     did: String,
     rotation: KelEvent,
+    /// The events the log the line's vault served was without, where it was the shorter.
+    not_seen: Option<Vec<KelEvent>>,
     sealed_copy_removed: bool,
     words_retired: u32,
 }
@@ -132,8 +142,35 @@ async fn section(
 
     // 1–2, read again here: the key log the device holds now, whatever the fetch read.
     let held = kel_store::load_chain(base, user_id)?;
+    // The data roots, where the copy was opened before it was written, and what the vault lacks.
+    let (mut opened, mut not_seen) = (None, None);
     let mut chain = match (fetched.material.take(), held.is_empty()) {
-        (Some((fetched_log, bundle)), true) => {
+        // Beside the log held: everything that can refuse is asked before the first write.
+        (Some((served, bundle)), false) if fetched.beside_a_held_log => {
+            let longer = longer_of(&held, &served).ok_or_else(|| {
+                anyhow!(
+                    "the key history the vault serves for '{user_id}' and the one this device holds part, so \
+                     neither was taken; {}",
+                    unchanged()
+                )
+            })?;
+            if !phrase_holds_authority(longer, seed32) {
+                return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; {}", unchanged()));
+            }
+            let bundle = bundle.ok_or_else(|| anyhow!("no recovery copy of '{user_id}' was served; {}", unchanged()))?;
+            opened = open_recovery_bundle(&bundle, seed32)
+                .map_err(|e| anyhow!("the recovery copy served does not open: {e:#}; {}", unchanged()))?;
+            if opened.is_none() {
+                return Err(anyhow!("no recovery copy of '{user_id}' served opens under these words; {}", unchanged()));
+            }
+            would_recover(longer, seed32)
+                .map_err(|e| anyhow!("these words would not recover '{user_id}' ({e:#}); {}", unchanged()))?;
+            not_seen = (longer.len() > served.len()).then(|| longer[served.len()..].to_vec());
+            let longer = kel_store::write_whole(base, user_id, longer)?;
+            keep_delivered_recovery_copies(base, user_id, &bundle, &kotton_crypto::kel_verify::claimable_authorities(&longer))?;
+            longer
+        }
+        (Some((fetched_log, bundle)), true) if !fetched.beside_a_held_log => {
             // The words, proved here against the key log carried, by the section itself and
             // before anything is written or removed: words that prove nothing change nothing.
             if !phrase_holds_authority(&fetched_log, seed32) {
@@ -174,7 +211,7 @@ async fn section(
             }
             held
         }
-        (Some(_), false) | (None, true) => {
+        (Some(_), _) | (None, true) => {
             return Err(anyhow!(
                 "the key history of '{user_id}' on this device changed while the recovery fetched; {}",
                 unchanged()
@@ -188,11 +225,14 @@ async fn section(
 
     // 3. The data roots, out of the copy the phrase opens. Only those: the copy
     // holds no signing key, and step 4 makes one by rotation.
-    let data = read_recovery_bundle(base, user_id, seed32)?.ok_or_else(|| {
+    let read = match opened {
+        Some(data) => Some(data),
+        None => read_recovery_bundle(base, user_id, seed32)?,
+    };
+    let data = read.ok_or_else(|| {
         anyhow!(
-            "'{user_id}' has no recovery copy on this device and none of its paired nodes \
-             kept one, so the phrase can prove the identity but not open the data. A copy is \
-             delivered to a blind node when it is enrolled after the phrase is set up."
+            "'{user_id}' has no recovery copy on this device that these words open, so the phrase \
+             can prove the identity but not open the data"
         )
     })?;
 
@@ -308,7 +348,7 @@ async fn section(
         .await
         .context("reopen the user's store with its keys")?;
 
-    Ok(Section { did, rotation, sealed_copy_removed, words_retired })
+    Ok(Section { did, rotation, not_seen, sealed_copy_removed, words_retired })
 }
 
 #[cfg(test)]
@@ -524,6 +564,85 @@ mod tests {
             assert!(format!("{e:#}").contains(said) && format!("{e:#}").contains(unchanged), "{case}: {e:#}");
             assert_eq!(rt.device_public_key("alice").map(|k| *k.as_bytes()), read_before, "{case}: another device key reads for her");
             assert!(rows(&pool).await.is_empty(), "{case}: the node the line added was left");
+        }
+    }
+
+    /// **What was fetched beside a held key log is held to that log again, under the lock.** On a
+    /// device that holds alice's log and no recovery copy: a log that parts from hers, a longer
+    /// log with a copy the words do not open, a log with no copy, and words the longer log does
+    /// not commit are each refused, saying nothing was changed, with her log, her sealed copy and
+    /// the registry byte for byte as they were and no copy written. An older log is served
+    /// next, with a copy that opens: her longer log stands under the one rotation, and the
+    /// events the older was without are carried to the admissions with it. A longer log is
+    /// served last and is the one rotated.
+    #[tokio::test]
+    async fn a_log_fetched_beside_a_held_one_is_taken_only_where_one_begins_the_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, first) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let base = rt.base_dir();
+        let load = || kel_store::load_chain(base, "alice").unwrap();
+        let bundle = || Some(zeroize::Zeroizing::new(read_recovery_bundle_raw(base, "alice").unwrap().expect("a copy")));
+        let made = |phrase: &str| kotton_crypto::try_mnemonic_to_seed32(phrase).unwrap();
+        let (one, first_alone) = (load(), bundle());
+        let parted_words = crate::users::commands::add_recovery_phrase(base, rt.secrets(), "alice").await.unwrap();
+        let (parted, parted_copies) = (load(), bundle());
+        kel_store::save_chain(base, "alice", &one).unwrap();
+        let second = crate::users::commands::add_recovery_phrase(base, rt.secrets(), "alice").await.unwrap();
+        let (two, both) = (load(), bundle());
+        assert!(phrase_holds_authority(&two, &made(&second)) && !phrase_holds_authority(&two, &made(&parted_words)));
+
+        let recovery = kotton_identity::provisioning::recovery_bundle_path(base, "alice");
+        let dir = base.join("users").join("alice");
+        let files = [dir.join("identity").join("kel.json"), dir.join(VAULT_FILE), base.join("system").join("users.json")];
+        let read = || files.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>();
+        let pool = agent_db().await;
+        let line = line_of(key(9), ADDR);
+        // The fetch runs on the device as it holds a copy, and what a node served is put in its
+        // place, as a fetch on a device with none carries it.
+        let stand = |held: &[KelEvent]| {
+            kel_store::save_chain(base, "alice", held).unwrap();
+            std::fs::write(&recovery, both.as_ref().unwrap().as_bytes()).unwrap();
+        };
+        for (case, held, words, served, copy, says) in [
+            ("the logs part", &two, &first, &parted, &parted_copies, "part, so neither was taken"),
+            ("the copy is another's", &two, &second, &two, &first_alone, "opens under these words"),
+            ("no copy", &one, &first, &two, &None, "no recovery copy"),
+        ] {
+            stand(held);
+            let mut fetched = fetch(&rt, &pool, "alice", words, NEW_PASSPHRASE, &line).await.unwrap();
+            std::fs::remove_file(&recovery).unwrap();
+            (fetched.material, fetched.beside_a_held_log) = (Some((served.clone(), copy.clone())), true);
+            let before = read();
+            let e = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.err().expect(case);
+            let said = format!("{e:#}");
+            assert!(said.contains(says) && said.contains("nothing of 'alice''s keys or key history was changed"), "{case}: {said}");
+            assert!(read() == before && !recovery.exists(), "{case}: a file changed");
+        }
+
+        // The longer log retired the words: they are no authority in it, whatever is served.
+        let seed = made(&first);
+        let onto = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let rotation = kotton_crypto::kel_verify::rotation_by_phrase(&two, &seed, &onto, 0).unwrap();
+        stand(&two);
+        let mut fetched = fetch(&rt, &pool, "alice", &second, NEW_PASSPHRASE, &line).await.unwrap();
+        std::fs::remove_file(&recovery).unwrap();
+        (fetched.material, fetched.beside_a_held_log) = (Some((two.clone(), both.clone())), true);
+        kel_store::save_chain(base, "alice", &[&two[..], &[rotation]].concat()).unwrap();
+        let before = read();
+        let e = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.err().expect("retired words");
+        assert!(format!("{e:#}").contains("not an authority"), "{e:#}");
+        assert!(read() == before && !recovery.exists(), "retired words: a file changed");
+
+        for (case, held, served, copy) in [("an older log", &two, &one, &first_alone), ("a longer log", &one, &two, &both)] {
+            stand(held);
+            let mut fetched = fetch(&rt, &pool, "alice", &first, NEW_PASSPHRASE, &line).await.unwrap();
+            std::fs::remove_file(&recovery).unwrap();
+            (fetched.material, fetched.beside_a_held_log) = (Some((served.clone(), copy.clone())), true);
+            let installed = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.expect(case);
+            assert_eq!(load(), [&two[..], std::slice::from_ref(&installed.rotation)].concat(), "{case}");
+            let not_seen = installed.not_seen.as_ref().map(|(at, events)| (*at, &events[..]));
+            assert_eq!(not_seen, (served.len() < two.len()).then_some((key(9), &two[one.len()..])), "{case}");
+            assert!(read_recovery_bundle(base, "alice", &seed).unwrap().is_some(), "{case}: no copy opens after");
         }
     }
 

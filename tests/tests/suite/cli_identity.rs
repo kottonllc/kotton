@@ -929,14 +929,21 @@ impl Machine {
             !recovered.transcript.contains("nothing came back"),
             "{case}: a recovery that brought her things says that nothing came back.\n{recovered}"
         );
+        self.reads_her_things(case).await;
+    }
+
+    /// Every one of [`her_things`], read here on the session cached here and compared byte for
+    /// byte; answers the connection they were read on.
+    async fn reads_her_things(&self, case: &str) -> kotton::KottonClient {
         let token = std::fs::read_to_string(crate::common::cli::session_file(&self.env.base_dir, USER))
-            .unwrap_or_else(|e| panic!("{case}: the recovery cached no session: {e}"));
-        let mut conn = crate::common::connect_when_ready(&self.env.endpoint, "the recovered machine").await;
+            .unwrap_or_else(|e| panic!("{case}: no session is cached: {e}"));
+        let mut conn = crate::common::connect_when_ready(&self.env.endpoint, "alice's machine").await;
         conn.authenticate(token.trim()).await.unwrap_or_else(|e| panic!("{case}: the cached session: {e}"));
         for (name, bytes) in her_things() {
             let got = conn.read_file(USER, name).await.unwrap_or_else(|e| panic!("{case}: read {name}: {e}"));
             assert!(got == bytes, "{case}: {name} came back changed");
         }
+        conn
     }
 }
 
@@ -1215,6 +1222,12 @@ async fn after_a_drive_moves_the_words_made_before_and_the_line_printed_after_re
 async fn alice_with_words_and_a_joined_device() -> (Machine, Machine, crate::vault::RunningVault, Words) {
     let (hers, vault) = alice_and_her_vault(true).await;
     let a = hers.adds_words();
+    let joined = joins_from(&hers).await;
+    (hers, joined, vault, a)
+}
+
+/// A second device that joins `alice` from her machine, in full.
+async fn joins_from(hers: &Machine) -> Machine {
     let joined = Machine::clean().await;
     let token = hers.env.client.session_token.clone().expect("create_user bound a session");
     let mut have = crate::common::connect_when_ready(&hers.env.endpoint, "alice's device").await;
@@ -1224,7 +1237,7 @@ async fn alice_with_words_and_a_joined_device() -> (Machine, Machine, crate::vau
     let (_have, new, _) =
         crate::common::enroll_streamed_as(have, new, USER, "device-a", "device-b", full).await;
     joined.cli.seed_session(USER, new.session_token.as_deref().expect("the join issued a session"));
-    (hers, joined, vault, a)
+    joined
 }
 
 /// **A device that joined makes no words, and trying takes nothing from the words there are.**
@@ -1246,6 +1259,165 @@ async fn a_joined_device_makes_no_words_and_the_words_made_before_it_joined_reco
     let recovered = clean.recovers_with(&a);
     assert!(recovered.ok, "the words made before the join did not recover.\n{recovered}");
     clean.holds_her_things("the words made before the join", &recovered).await;
+}
+
+/// A joined device of alice's as a recovery finds it, for a case to compare: her key log, her
+/// sealed copy and the device's registry as bytes, her recovery copies, the nodes she pairs
+/// there and the drives recorded there.
+async fn as_it_stands(joined: &Machine) -> (Vec<Option<Vec<u8>>>, Vec<PairedRow>, Vec<VaultRow>, Vec<MadeDrive>) {
+    let base = &joined.env.base_dir;
+    let hers = base.join("users").join(USER);
+    let files = [
+        hers.join("identity").join("kel.json"),
+        hers.join(kotton_identity::provisioning::VAULT_FILE),
+        kotton_identity::provisioning::recovery_bundle_path(base, USER),
+        base.join("system").join("users.json"),
+    ];
+    (
+        files.iter().map(|f| std::fs::read(f).ok()).collect(),
+        paired_rows_of(joined).await,
+        vault_rows_of(&joined.env.daemon, USER).await,
+        made_drives_of(&joined.env.daemon, USER).await,
+    )
+}
+
+/// A node a device pairs, by its key, its label, its posture and its addresses.
+type PairedRow = (String, String, Option<String>, Vec<std::net::SocketAddr>);
+
+async fn paired_rows_of(machine: &Machine) -> Vec<PairedRow> {
+    kotton_peer::daemon::db::list_paired_nodes(&machine.env.daemon.machine_db(), USER)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| (hex::encode(n.public_key), n.id, n.posture, n.addresses))
+        .collect()
+}
+
+/// **A joined device recovers on itself, and then does what the person's own device does.**
+/// Alice's first machine is gone and the second, which joined it, holds her files, her drives
+/// and her pairings and no recovery copy. `kotton id recover` there with the words made before
+/// it joined ends with the identity on it: her files read, the nodes and drives are the ones
+/// it had, and `id add-recovery`, which it was refused before, makes a second set. What she
+/// writes then reaches the vault. Each set, tried alone on a clean machine from a history of
+/// its own, brings back every file, the new one among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_device_recovers_with_her_words_and_both_sets_recover_after() {
+    for with_b in [false, true] {
+        let case = if with_b { "the words made on it after" } else { "the words made before it joined" };
+        let (hers, joined, vault, a) = alice_with_words_and_a_joined_device().await;
+        let synced = joined.cli.run(&["sync", "--user", USER]);
+        assert!(synced.status.success(), "{case}: the joined device's sync.\n{}", said(&synced));
+        let refused = joined.cli.run(&["id", "add-recovery", USER]);
+        assert!(!refused.status.success(), "{case}: the premise, a joined device makes no words.\n{}", said(&refused));
+        drop(hers);
+        let (_, nodes, vaults, made) = as_it_stands(&joined).await;
+
+        let here = joined.recovers_with(&a);
+        assert!(here.ok, "{case}: the joined device did not recover.\n{here}");
+        assert_eq!(paired_rows_of(&joined).await, nodes, "{case}: the nodes she pairs there");
+        assert_eq!(vault_rows_of(&joined.env.daemon, USER).await, vaults, "{case}: the vaults recorded there");
+        assert_eq!(made_drives_of(&joined.env.daemon, USER).await, made, "{case}: the drives recorded there");
+        joined.reads_her_things(case).await.write_file(USER, "after.txt", b"written after").await.expect("write");
+
+        let b = joined.adds_words();
+        let synced = joined.cli.run(&["sync", "--user", USER]);
+        assert!(synced.status.success(), "{case}: the sync after the recovery.\n{}", said(&synced));
+        assert_eq!(answered_by(&vault, &[&a, &b]), [IN_FORCE; 2], "{case}");
+        drop(joined);
+
+        let clean = Machine::clean().await;
+        let recovered = clean.recovers_with(if with_b { &b } else { &a });
+        assert!(recovered.ok, "{case} did not recover.\n{recovered}");
+        clean.holds_her_things(case, &recovered).await;
+        let after = clean.reads_her_things(case).await.read_file(USER, "after.txt").await;
+        assert_eq!(after.expect("read after.txt"), b"written after", "{case}");
+    }
+}
+
+/// **A joined device whose key log is behind the vault's recovers with words made since.**
+/// Alice makes a second set of words on her first machine after the second joined it, so the
+/// second device's log commits only the first. With the second set it takes the vault's longer
+/// log, whose beginning is its own, and recovers on it; both sets are answered after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_device_behind_the_vaults_log_recovers_with_words_made_since() {
+    let (hers, joined, vault, a) = alice_with_words_and_a_joined_device().await;
+    let b = hers.adds_words();
+    drop(hers);
+    let log = |base: &std::path::Path| kotton_identity::kel_store::load_chain(base, USER).unwrap();
+    let (held, served) = (log(&joined.env.base_dir), log(&vault.base_path));
+    assert!(served.len() > held.len() && served.starts_with(&held), "the premise: the device is behind");
+
+    let recovered = joined.recovers_with(&b);
+    assert!(recovered.ok, "the words made since the join did not recover.\n{recovered}");
+    let stands = log(&joined.env.base_dir);
+    assert!(stands.starts_with(&served) && stands.len() == served.len() + 1, "the longer log and one rotation");
+    assert_eq!(log(&vault.base_path), stands, "the vault stands on the recovery");
+    joined.reads_her_things("behind the vault").await;
+    assert_eq!(answered_by(&vault, &[&a, &b]), [IN_FORCE; 2]);
+}
+
+/// **A joined device whose key log is ahead of the vault's keeps it, and the vault catches up.**
+/// Words are made on alice's first machine while the vault is told nothing, and a second device
+/// joins with the longer log. The first set recovers there: the event the vault had not seen
+/// stands in the device's log and in the vault's, under the rotation, and her things sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_device_ahead_of_the_vaults_log_keeps_it_and_the_vault_catches_up() {
+    let (hers, vault) = alice_and_her_vault(true).await;
+    let a = hers.adds_words();
+    let runtime = hers.env.daemon.runtime();
+    kotton_device::users::commands::add_recovery_phrase(runtime.base_dir(), runtime.secrets(), USER).await.unwrap();
+    let joined = joins_from(&hers).await;
+    drop((runtime, hers));
+    let log = |base: &std::path::Path| kotton_identity::kel_store::load_chain(base, USER).unwrap();
+    let (held, served) = (log(&joined.env.base_dir), log(&vault.base_path));
+    assert!(held.len() > served.len() && held.starts_with(&served), "the premise: the device is ahead");
+
+    let recovered = joined.recovers_with(&a);
+    assert!(recovered.ok, "the joined device did not recover.\n{recovered}");
+    let stands = log(&joined.env.base_dir);
+    assert!(stands.starts_with(&held) && stands.len() == held.len() + 1, "the log it held and one rotation");
+    assert_eq!(log(&vault.base_path), stands, "the vault stands on the recovery");
+    joined.reads_her_things("ahead of the vault").await;
+    let synced = joined.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the sync after the recovery.\n{}", said(&synced));
+}
+
+/// **A recovery a joined device refuses changes nothing on it.** Words that prove nothing, a
+/// line at an address nobody answers, and a vault that is off are each refused, saying nothing
+/// was changed; where nobody answers, the refusal names the host asked, by its label and
+/// address. After each her key log, sealed copy, registry, nodes and drives are as they were,
+/// no recovery copy is there, and her files read on the session she had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_host_asked() {
+    let (hers, joined, vault, a) = alice_with_words_and_a_joined_device().await;
+    let synced = joined.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the joined device's sync.\n{}", said(&synced));
+    drop(hers);
+    let before = as_it_stands(&joined).await;
+    assert_eq!(before.0[2], None, "the premise: a joined device holds no recovery copy");
+
+    let (key, at) = kotton_wire::line::InstanceLine::vault(&a.line).expect("the words' line");
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let vaults = kotton_wire::ipc::OperatedService::Vault;
+    let elsewhere = kotton_wire::line::InstanceLine::new(vaults, &nobody.to_string(), key);
+    let elsewhere = elsewhere.expect("a vault's line").to_text();
+    let mut vault = Some(vault);
+    for (case, phrase, line, names) in [
+        ("words that prove nothing", NOT_THEIRS, a.line.clone(), at),
+        ("a line where nobody answers", a.phrase.as_str(), elsewhere, nobody),
+        ("the vault is off", a.phrase.as_str(), a.line.clone(), at),
+    ] {
+        if case == "the vault is off" {
+            vault.take().unwrap().stop().await;
+        }
+        let refused = joined.recovers_with(&Words { phrase: phrase.to_string(), line });
+        assert!(!refused.ok, "{case}: recovered.\n{refused}");
+        for says in ["nothing was changed", "'vault'", names.to_string().as_str()] {
+            assert!(refused.transcript.contains(says), "{case}: the refusal does not say `{says}`.\n{refused}");
+        }
+        assert_eq!(as_it_stands(&joined).await, before, "{case}");
+        joined.reads_her_things(case).await;
+    }
 }
 
 /// **A log an earlier build wrote with a second `id add-recovery` recovers with either set.**

@@ -104,8 +104,8 @@ pub enum UserRequest {
     /// `LoginWithRecoveryKey` keeps no key and stays that way; this is the verb
     /// that restores the person's keys, under a passphrase. It is asked under the
     /// phrase and needs no session and no claim before it: where this device
-    /// holds the person's key log, the phrase is proved against it before the
-    /// line is read or anything is written. Otherwise it asks the user's paired nodes for
+    /// holds the person's key log and a recovery copy, the phrase is proved against the log
+    /// before the line is read or anything is written. Otherwise it asks the line's vault for
     /// the identity's public chain and phrase-sealed recovery copy, proves the
     /// phrase against the chain, installs the data roots, and rotates the
     /// identity onto **this device's key** — the rotation is what every node then

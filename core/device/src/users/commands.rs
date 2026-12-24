@@ -543,7 +543,7 @@ pub fn phrase_holds_authority(chain: &[kotton_wire::kel::KelEvent], seed32: &[u8
 /// Whether the words whose seed is `seed32` would recover the identity whose log is `log`, by
 /// making the recovery: the rotation [`rotate_identity_to_key`] would write, onto a key made
 /// for this and dropped, and the whole log replayed with it on the end.
-fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> Result<()> {
+pub(super) fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> Result<()> {
     use kotton_crypto::kel_verify::{resolve_current_key, rotation_by_phrase, LocalArbiter};
     let onto = ed25519_dalek::SigningKey::from_bytes(&generate_cek()?);
     let rotation = rotation_by_phrase(log, seed32, &onto, RECOVERY_CONTEST_MIN_SECONDS).map_err(|why| anyhow!(why))?;

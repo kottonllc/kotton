@@ -417,8 +417,14 @@ pub fn read_recovery_bundle(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("read {path:?}"))),
     };
+    open_recovery_bundle(&json, seed32)
+}
+
+/// [`read_recovery_bundle`], over the text of a recovery file in hand: what a node served,
+/// before it is written here.
+pub fn open_recovery_bundle(json: &str, seed32: &[u8; 32]) -> Result<Option<DataRoots>> {
     // The keyed set first: find the copy filed under this phrase's reserve pubkey.
-    if let Ok(set) = serde_json::from_str::<RecoveryBundleSet>(&json) {
+    if let Ok(set) = serde_json::from_str::<RecoveryBundleSet>(json) {
         let key = authority_key_hex(seed32);
         if let Some(bundle) = set.copies.get(&key) {
             return Ok(Some(open_bundle(bundle, seed32)?));
@@ -437,7 +443,7 @@ pub fn read_recovery_bundle(
         return Ok(None);
     }
     // A fully legacy file: a single bundle, no envelope.
-    let bundle: RecoveryBundle = serde_json::from_str(&json).context("parse recovery bundle")?;
+    let bundle: RecoveryBundle = serde_json::from_str(json).context("parse recovery bundle")?;
     Ok(Some(open_bundle(&bundle, seed32)?))
 }
 
