@@ -2451,7 +2451,7 @@ fn start_vault(root: &Path, scratch: &Path, relay_port: u16, uid: Option<u32>) -
 /// (`daemon_socket_path_in`) over the env file `run_installed` starts it with, and
 /// nothing else — `EnvironmentFile=` as the unit reads it, `PATH` aside.
 #[cfg(unix)]
-fn door(env_file: &Path) -> Result<PathBuf, String> {
+pub(crate) fn door(env_file: &Path) -> Result<PathBuf, String> {
     let text = std::fs::read_to_string(env_file).map_err(|e| format!("{}: {e}", env_file.display()))?;
     let pairs = env_pairs(&text).map_err(|e| format!("{}: {e}", env_file.display()))?;
     // The last assignment wins, as it does when `run_installed` sets them in order.

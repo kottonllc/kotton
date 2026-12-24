@@ -36,7 +36,7 @@ use kotton_wire::line::InstanceLine;
 
 use crate::release::{said, SYSTEM_PATH};
 use crate::release_server::{
-    edit_env, free_port, health, host_line, installed_command, lay_out_host, service_dir, service_uid, Server,
+    door, edit_env, free_port, health, host_line, installed_command, lay_out_host, service_dir, service_uid, Server,
     StandInSystem, RELAY, VAULT,
 };
 
@@ -140,6 +140,7 @@ struct Guard {
 
 const GUARD: &str = r#"
 trap '' INT TERM HUP
+set -f
 groups= dirs=
 while read -r what which; do
     case $what in
@@ -156,7 +157,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.3
 done
 for g in $groups; do kill -s KILL -- "-$g" 2>/dev/null; done
-rm -rf $dirs
+rm -rf -- $dirs
 "#;
 
 impl Guard {
@@ -467,6 +468,11 @@ impl Host {
         }
         self.running.push(guard.starts(installed_command(&self.root, &RELAY, &self.log_of(&RELAY), self.uid)?)?);
         health(self.relay_port).map_err(|e| format!("{e}\n{}", self.logs()))?;
+        // Under a long temporary directory the vault's door is outside the root, as a device's is.
+        let door = door(&self.root.join("etc/kotton").join(VAULT.env()))?;
+        if let Some(outside) = kotton_common::paths::daemon_socket_fallback_dir(&door) {
+            guard.removes(outside)?;
+        }
         self.running.push(guard.starts(installed_command(&self.root, &VAULT, &self.log_of(&VAULT), self.uid)?)?);
         let log = self.log_of(&VAULT);
         if !until(|| std::fs::read_to_string(&log).is_ok_and(|t| t.contains("vault serving"))) {
@@ -610,8 +616,12 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     let mut guard = Guard::new()?;
     let guard = &mut guard;
     let scratch = std::env::temp_dir().join(format!("kotton-story-{}", std::process::id()));
-    guard.removes(&scratch)?;
+    // Made first: one that is there already is another's, and is not removed.
     std::fs::create_dir(&scratch).map_err(|e| format!("cannot make {}: {e}", scratch.display()))?;
+    if let Err(e) = guard.removes(&scratch) {
+        let _ = std::fs::remove_dir(&scratch);
+        return Err(e);
+    }
     let mut begins = |what: &str| {
         *step = what.to_string();
         println!("story: {what}");
@@ -690,12 +700,13 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     files.extend(changed);
     second.runs(&["sync"], &[])?;
     second.holds(&files)?;
-    host.holds_nothing_readable(&files)?;
 
     begins("step 6: both devices are lost, processes and homes");
     first.lost(guard)?;
     second.lost(guard)?;
     host.stops(guard)?;
+    // At rest, with all that was written since step 4 and what it wrote as it stopped.
+    host.holds_nothing_readable(&files)?;
     // The host as the loss left it, which each set of words is tried against.
     let at_loss = scratch.join("host-at-the-loss");
     copy_whole(&host.root, &at_loss)?;
