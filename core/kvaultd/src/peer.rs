@@ -356,6 +356,10 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                     ),
                 };
             }
+            let chains = kotton_device::users::admission::Chains::of(&ctx.runtime, Some(&user_id));
+            if let Err(message) = chains.takes_copy_with(&user_id, &kel) {
+                return UserResponse::Error { message };
+            }
             match kotton_identity::provisioning::write_recovery_bundle_raw(
                 ctx.runtime.base_dir(),
                 &user_id,

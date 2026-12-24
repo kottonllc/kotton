@@ -316,16 +316,18 @@ pub async fn finalize_joined_node(
     // Now the identity + directory exist — store the delivered KEL, through the log's one
     // writer: a log this device already holds is extended by what it lacks, and a second join
     // with the same log writes no event twice.
-    kotton_identity::kel_store::extend(runtime.base_dir(), user_id, &joined.kel)
+    let log = kotton_identity::kel_store::extend(runtime.base_dir(), user_id, &joined.kel)
         .map_err(|e| io::Error::other(format!("store delivered KEL: {e}")))?;
     // This node can now admit a device that proves control of the identity's
     // root — the tip it will verify against, and the recovery authorities a
     // phrase-only device can claim. Learned here, at the moment the
     // chain arrives, so the listener that is already up sees it without a restart.
     if let Some(admission) = runtime.admission_for(user_id) {
-        admission.learn_chain(&joined.kel);
+        admission.learn_chain(&log);
     }
-    if let Some(bundle) = joined.recovery_bundle.as_deref() {
+    // The copy goes with the log it came with: one handed with a log older than the one held
+    // here leaves the copy kept as it is.
+    if let Some(bundle) = joined.recovery_bundle.as_deref().filter(|_| joined.kel.last() == log.last()) {
         kotton_identity::provisioning::write_recovery_bundle_raw(
             runtime.base_dir(),
             user_id,

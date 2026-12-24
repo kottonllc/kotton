@@ -1318,6 +1318,7 @@ async fn answer_request(
                 runtime,
                 gates,
                 &asking,
+                db,
                 user_id,
                 recovery_key.expose().to_owned(),
                 credential.map(|c| c.expose().to_owned()),

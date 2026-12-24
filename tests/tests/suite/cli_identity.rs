@@ -1033,6 +1033,110 @@ async fn words_made_after_a_recovery_recover_and_so_do_the_words_it_was_made_wit
     }
 }
 
+/// Which of `sets` the vault answers for `alice`: each named by whether a claim by its first
+/// rung, the one a clean machine makes, is answered for her, and whether the copy the vault
+/// keeps opens under it.
+fn answered_by(vault: &crate::vault::RunningVault, sets: &[&Words]) -> Vec<(bool, bool)> {
+    sets.iter()
+        .map(|words| {
+            let seed = kotton_crypto::try_mnemonic_to_seed32(&words.phrase).expect("the words are a phrase");
+            let first = kotton_crypto::kel_verify::kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+            let copy = kotton_identity::provisioning::read_recovery_bundle(&vault.base_path, USER, &seed);
+            (vault.vault.runtime().node_admission().authority(&first).is_some(), copy.expect("the vault's copy reads").is_some())
+        })
+        .collect()
+}
+
+const IN_FORCE: (bool, bool) = (true, true);
+const NOT_IN_FORCE: (bool, bool) = (false, false);
+
+/// A clean machine given `words` that are not in force is refused by the vault itself: it is
+/// served no key history to hold the words against.
+async fn is_served_nothing(case: &str, words: &Words) {
+    let refused = Machine::clean().await.recovers_with(words);
+    assert!(!refused.ok, "{case}: words that are not in force recovered.\n{refused}");
+    assert!(
+        !refused.transcript.contains("is not an authority for the identity"),
+        "{case}: the vault served the key history to words that are not in force.\n{refused}"
+    );
+}
+
+/// **A vault answers words in force, and keeps the copy sealed under them alone.** Alice has
+/// two sets of words. She recovers with the first seven times, each on a clean machine: on its
+/// first rung, on its second, and on to its seventh, and her things come back on the first, the
+/// second and the seventh. After each, the vault answers the first set by its first rung and
+/// its copy opens under it; the second set it does not answer, and nothing it keeps opens
+/// under it. Two sets made after that are answered beside the first, and the last of them
+/// recovers alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_answers_words_in_force_however_many_recoveries_they_have_made() {
+    let (hers, vault) = alice_and_her_vault(true).await;
+    let (first, second) = (hers.adds_words(), hers.adds_words());
+    assert_eq!(answered_by(&vault, &[&first, &second]), [IN_FORCE; 2], "the premise");
+    drop(hers);
+
+    let mut stands_on = None;
+    for rung in 0..=6 {
+        drop(stands_on.take());
+        let clean = Machine::clean().await;
+        let case = format!("the first set, on rung {rung}");
+        let recovered = clean.recovers_with(&first);
+        assert!(recovered.ok, "{case} did not recover.\n{recovered}");
+        assert_eq!(answered_by(&vault, &[&first, &second]), [IN_FORCE, NOT_IN_FORCE], "after {case}");
+        if [0, 1, 6].contains(&rung) {
+            clean.holds_her_things(&case, &recovered).await;
+        }
+        if rung == 0 {
+            is_served_nothing("the second set, after the first recovered", &second).await;
+        }
+        stands_on = Some(clean);
+    }
+
+    let hers = stands_on.expect("the machine she recovered on last");
+    let (third, fourth) = (hers.adds_words(), hers.adds_words());
+    drop(hers);
+    assert_eq!(
+        answered_by(&vault, &[&first, &second, &third, &fourth]),
+        [IN_FORCE, NOT_IN_FORCE, IN_FORCE, IN_FORCE],
+        "with two sets made after the recoveries"
+    );
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&fourth);
+    assert!(recovered.ok, "the last set did not recover.\n{recovered}");
+    clean.holds_her_things("the last set", &recovered).await;
+    assert_eq!(
+        answered_by(&vault, &[&first, &second, &third, &fourth]),
+        [NOT_IN_FORCE, NOT_IN_FORCE, NOT_IN_FORCE, IN_FORCE],
+        "after the last set recovered"
+    );
+}
+
+/// **After `kotton id rotate` the vault answers the words it was made with, and its copy opens
+/// under them alone.** Alice has two sets of words and rotates her key with the second; the
+/// vault is told as the command runs, with no sync after it. The second set then recovers on a
+/// clean machine, with her things.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_rotation_the_vault_answers_the_words_it_was_made_with() {
+    let (hers, vault) = alice_and_her_vault(true).await;
+    let (first, second) = (hers.adds_words(), hers.adds_words());
+    let rotated = hers.cli.run_on_a_terminal(&["id", "rotate", USER], &[&second.phrase, TEST_PASSPHRASE]);
+    assert!(rotated.ok, "`kotton id rotate` failed.\n{rotated}");
+    assert_eq!(answered_by(&vault, &[&first, &second]), [NOT_IN_FORCE, IN_FORCE]);
+    let own = hers.env.daemon.runtime();
+    let seed = kotton_crypto::try_mnemonic_to_seed32(&first.phrase).unwrap();
+    assert!(
+        kotton_identity::provisioning::read_recovery_bundle(own.base_dir(), USER, &seed).unwrap().is_none(),
+        "her own machine keeps a copy under words that are not in force"
+    );
+    drop((own, hers));
+
+    is_served_nothing("the first set, after the rotation", &first).await;
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&second);
+    assert!(recovered.ok, "the words of the rotation did not recover.\n{recovered}");
+    clean.holds_her_things("the words of the rotation", &recovered).await;
+}
+
 /// **A log an earlier build wrote with a second `id add-recovery` recovers with either set.**
 /// The two events and the copy are built here as that build's `add_recovery_phrase` built
 /// them, step for step, and written where it wrote them; the vault is handed them at its

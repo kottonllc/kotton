@@ -210,47 +210,54 @@ pub enum Admitted {
 /// Everything a node knows that lets it admit a device it was never told about.
 ///
 /// Three live maps behind one handle, shared between the doors and the daemon that keeps
-/// them current: the identity tips (one event per identity), the recovery authorities each
-/// hosted chain has committed, and the admissions a door has granted and the handler has
+/// them current: the identity tips (one event per identity), the recovery authorities a
+/// claim on each hosted chain is answered to, and the admissions a door has granted and the handler has
 /// not yet persisted. Cloning shares.
 #[derive(Debug, Clone, Default)]
 pub struct Admission {
     /// AID → the latest key event this node holds for that identity.
     pub tips: KnownTips,
-    /// Recovery public key → the AID whose chain committed it: each member of each set
-    /// `kel_verify::committed_set` returns for an event of a hosted chain, and no other
-    /// value. A set is carried by an inception, an add-recovery and a recovery rotation;
-    /// `committed_set` is what reads one. Written by [`Self::learn_chain`] and
-    /// [`Self::forget`] alone, and read through [`Self::authority`].
+    /// Recovery public key → the AID whose words in force it belongs to: what
+    /// `kel_verify::claimable_authorities` returns for a hosted chain, and no other value.
+    /// Written by [`Self::learn_chain`] and [`Self::forget`] alone, and read through
+    /// [`Self::authority`].
     pub(crate) authorities: Arc<RwLock<std::collections::HashMap<[u8; 32], String>>>,
     /// Device key → how it was admitted, pending persistence.
     pub admitted: Arc<RwLock<std::collections::HashMap<[u8; 32], Admitted>>>,
 }
 
 impl Admission {
-    /// Learn (or re-learn) a hosted identity's chain: its tip, and every recovery
-    /// authority any of its events committed.
+    /// Learn (or re-learn) a hosted identity's chain: its tip, and the recovery authorities a
+    /// claim is answered to.
     ///
-    /// An event's authorities are what `kel_verify::committed_set` returns for it: the set
-    /// an inception, an add-recovery or a recovery rotation carries, where that set makes
-    /// the event's commitment. A set that does not make it teaches the index nothing, and
-    /// a member that is no Ed25519 key is not indexed.
+    /// A claim is answered to words in force. The identity's entries are made anew from the
+    /// chain on each call, and are what `kel_verify::claimable_authorities` returns for it: the
+    /// set in force at its tip, and each rung a recovery revealed on the way to a member of it,
+    /// so words in force are known by the first rung whatever rung they stand on now. A set that
+    /// does not make its event's commitment teaches the index nothing, and a member that is no
+    /// Ed25519 key is not indexed.
     ///
-    /// Indexes the whole chain, not just the tip, on purpose. A phrase added by a
-    /// `RotationAddRecovery` appears in that event's set and in no later one, and a
-    /// recovering device can only sign with a rung it knows it holds — the first.
+    /// A chain that does not hold the tip held for the identity, an older one or another's
+    /// branch, changes nothing. The caller hands a chain its key log's writer took, or the log
+    /// as stored; one the writer refused never comes here.
     pub fn learn_chain(&self, chain: &[kotton_wire::kel::KelEvent]) {
         let Some(tip) = chain.last() else { return };
         let aid = tip.aid.to_string();
+        // The tips' lock is held across both, so two chains learned at once are learned one
+        // after the other, each against the tip the other left.
+        let mut tips = self.tips.write().unwrap();
+        if tips.get(&aid).is_some_and(|held| !chain.contains(held)) {
+            return;
+        }
+        let claimable = kotton_crypto::kel_verify::claimable_authorities(chain);
         {
             let mut authorities = self.authorities.write().unwrap();
-            for set in chain.iter().filter_map(kotton_crypto::kel_verify::committed_set) {
-                for member in set.iter().filter(|m| VerifyingKey::from_bytes(m).is_ok()) {
-                    authorities.insert(*member, aid.clone());
-                }
+            authorities.retain(|_, owner| *owner != aid);
+            for member in claimable.iter().filter(|m| VerifyingKey::from_bytes(m).is_ok()) {
+                authorities.insert(*member, aid.clone());
             }
         }
-        self.tips.write().unwrap().insert(aid, tip.clone());
+        tips.insert(aid, tip.clone());
     }
 
     /// Forget an identity this node no longer hosts: its tip, every recovery
@@ -260,7 +267,7 @@ impl Admission {
     /// of its phrases is a stranger at the handshake.
     ///
     /// Keyed by AID alone. A caller hosting the same identity under another name
-    /// re-learns that chain afterwards, which is additive and restores it.
+    /// re-learns that chain afterwards, which restores it.
     pub fn forget(&self, aid: &str) {
         self.tips.write().unwrap().remove(aid);
         self.authorities.write().unwrap().retain(|_, owner| owner != aid);
@@ -269,7 +276,7 @@ impl Admission {
         });
     }
 
-    /// The hosted identity whose chain committed `reserve_pub` as a recovery authority, if
+    /// The hosted identity `reserve_pub` is a recovery authority of, by words in force, if
     /// any: what both doors read a recovery claim against.
     pub fn authority(&self, reserve_pub: &[u8; 32]) -> Option<String> {
         self.authorities.read().unwrap().get(reserve_pub).cloned()
@@ -547,8 +554,9 @@ mod admission_tests {
         assert_eq!(door.by_claim(&rung(&other_seed, 0)), Some(other.aid.to_string()), "the identity not forgotten is still admitted");
     }
 
-    /// The honest chain the tests below change one event of resolves, and every member of
-    /// every set it commits is indexed.
+    /// The honest chain the tests below change one event of resolves, and the index holds the
+    /// set in force at its tip and the two rungs whose rotations led there, and not the key a
+    /// recovery left out.
     #[test]
     fn the_hosted_chain_of_every_kind_is_honest() {
         let chain = a_hosted_chain_of_every_kind(&[42u8; 32]);
@@ -560,29 +568,29 @@ mod admission_tests {
         let admission = Admission::default();
         admission.learn_chain(&chain);
         let aid = chain[0].aid.to_string();
-        for e in &chain {
-            for m in kotton_crypto::kel_verify::committed_set(e).unwrap_or_default() {
-                assert_eq!(admission.authority(m), Some(aid.clone()));
-            }
+        let seed = [42u8; 32];
+        for held in [rung(&seed, 0), rung(&seed, 1), key_of(62)] {
+            assert_eq!(admission.authority(&held), Some(aid.clone()));
         }
+        assert_eq!(admission.authority(&key_of(61)), None, "a key a recovery left out is held");
+    }
+
+    /// The Ed25519 key of the seed `[n; 32]`.
+    fn key_of(n: u8) -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes()
     }
 
     /// For each kind of event, a chain in which that one event carries a set that does not
-    /// make its commitment (the set it commits and one key more) teaches the index none of
-    /// that set's members but those another event commits, and every member of every other
-    /// event's set. A claim by the key no event commits is refused as a stranger is, and
-    /// nothing is recorded; the phrase the chain commits still admits.
+    /// make its commitment (the set it commits and one key more) teaches the index no key of
+    /// that set alone: a claim by the key no event commits is refused as a stranger is, and
+    /// nothing is recorded. The phrase the chain commits still admits, and every key the index
+    /// holds is one another event's set commits or a recovery revealed.
     #[test]
     fn a_carried_set_that_does_not_make_its_commitment_teaches_the_index_nothing() {
         use kotton_crypto::kel_verify::committed_set;
         let seed = [42u8; 32];
         let honest = a_hosted_chain_of_every_kind(&seed);
-        let x = ed25519_dalek::SigningKey::from_bytes(&[33u8; 32]).verifying_key().to_bytes();
-        let everyone: std::collections::BTreeSet<[u8; 32]> = honest
-            .iter()
-            .flat_map(|e| committed_set(e).unwrap_or_default().to_vec())
-            .chain([x])
-            .collect();
+        let x = key_of(33);
         for at in 0..honest.len() {
             let mut chain = honest.clone();
             let mut carried = committed_set(&chain[at]).unwrap_or_default().to_vec();
@@ -590,27 +598,99 @@ mod admission_tests {
             chain[at].recovery_set = carried;
             assert_eq!(committed_set(&chain[at]), None);
             let kind = chain[at].kind;
-            let taught: std::collections::BTreeSet<[u8; 32]> = chain
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != at)
-                .flat_map(|(_, e)| committed_set(e).unwrap_or_default().to_vec())
-                .collect();
-            assert!(!taught.contains(&x));
+            let mut known: std::collections::BTreeSet<[u8; 32]> =
+                chain.iter().flat_map(|e| committed_set(e).unwrap_or_default().to_vec()).collect();
+            known.extend([rung(&seed, 0), rung(&seed, 1)]);
 
             let (door, admission) = hosting(&chain);
-            for m in &everyone {
-                assert_eq!(
-                    admission.authority(m).is_some(),
-                    taught.contains(m),
-                    "{kind:?}: the index holds {m:?} where the other events' sets {}",
-                    if taught.contains(m) { "hold it" } else { "do not" }
-                );
+            for m in admission.authorities.read().unwrap().keys() {
+                assert!(known.contains(m), "{kind:?}: the index holds {m:?}, which no event commits");
             }
             assert_eq!(door.by_claim(&x), None, "{kind:?}: refused as a stranger is");
             assert!(admission.admitted.read().unwrap().is_empty(), "{kind:?}: nothing is recorded");
             assert!(door.by_claim(&rung(&seed, 0)).is_some(), "{kind:?}: the committed phrase admits");
         }
+    }
+
+    /// The chain of an identity whose phrases are `[n; 32]` for each `n` in `phrases`, and the
+    /// key it stands on.
+    fn chain_of(phrases: &[u8]) -> (Vec<kotton_wire::kel::KelEvent>, ed25519_dalek::SigningKey) {
+        let start = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut chain = vec![kotton_crypto::kel_verify::build_fresh_inception(&start)];
+        for n in phrases {
+            adds(&mut chain, *n, &start);
+        }
+        (chain, start)
+    }
+
+    /// The phrase `[n; 32]` added to `chain`, which stands on `by`.
+    fn adds(chain: &mut Vec<kotton_wire::kel::KelEvent>, n: u8, by: &ed25519_dalek::SigningKey) {
+        let mut set = kotton_crypto::kel_verify::tip_set(chain).unwrap_or_default().to_vec();
+        set.push(rung(&[n; 32], 0));
+        chain.push(kotton_crypto::kel_verify::build_add_recovery(chain.last().unwrap(), &set, by));
+    }
+
+    /// A recovery of `chain` by the phrase `[n; 32]`, onto the key returned.
+    fn recovers(chain: &mut Vec<kotton_wire::kel::KelEvent>, n: u8, onto: u8) -> ed25519_dalek::SigningKey {
+        let next = ed25519_dalek::SigningKey::from_bytes(&[onto; 32]);
+        chain.push(kotton_crypto::kel_verify::rotation_by_phrase(chain, &[n; 32], &next, 0).expect("the phrase recovers"));
+        next
+    }
+
+    /// **A claim is answered to words in force.** Of two phrases, one recovers, and a claim by
+    /// the other is refused at the door that learned both. Words in force claim by their first
+    /// rung after none, one and six recoveries; and two phrases added after them claim beside
+    /// them. A door that learns the chain at once answers as one that learned each step.
+    #[test]
+    fn a_claim_is_answered_to_words_in_force_and_to_no_others() {
+        let (mut chain, _) = chain_of(&[20, 21]);
+        let aid = Some(chain[0].aid.to_string());
+        let (door, admission) = hosting(&chain);
+        for n in [20, 21] {
+            assert_eq!(door.by_claim(&rung(&[n; 32], 0)), aid, "phrase {n}, in force");
+        }
+        let mut stands = recovers(&mut chain, 20, 100);
+        for made in 1..=6 {
+            if made > 1 {
+                stands = recovers(&mut chain, 20, 99 + made);
+            }
+            admission.learn_chain(&chain);
+            let (at_once, _) = hosting(&chain);
+            for door in [&door, &at_once] {
+                assert_eq!(door.by_claim(&rung(&[20; 32], 0)), aid, "after {made} recoveries, by the first rung");
+                assert_eq!(door.by_claim(&rung(&[21; 32], 0)), None, "after {made} recoveries, the words it retired");
+            }
+        }
+        adds(&mut chain, 22, &stands);
+        adds(&mut chain, 23, &stands);
+        admission.learn_chain(&chain);
+        for n in [20, 22, 23] {
+            assert_eq!(door.by_claim(&rung(&[n; 32], 0)), aid, "phrase {n}, in force after the recoveries");
+        }
+        assert_eq!(door.by_claim(&rung(&[21; 32], 0)), None);
+    }
+
+    /// **A chain older than the one held, or of another branch, changes nothing**, and neither
+    /// does an empty one or another identity's: the tip and every claim are as they were.
+    #[test]
+    fn a_chain_that_does_not_hold_the_tip_held_changes_nothing() {
+        let (mut chain, start) = chain_of(&[20]);
+        let mut branch = chain.clone();
+        adds(&mut chain, 21, &start);
+        let older = chain.clone();
+        recovers(&mut chain, 21, 100);
+        adds(&mut branch, 22, &start);
+        let (door, admission) = hosting(&chain);
+        let held = || (admission.authorities.read().unwrap().clone(), admission.tips.read().unwrap().clone());
+        let before = held();
+        for (which, other) in [("older", &older), ("another branch", &branch), ("empty", &Vec::new())] {
+            admission.learn_chain(other);
+            assert!(held() == before, "a chain that is {which} changed the index");
+        }
+        let theirs = build_user_inception(&[77u8; 32]);
+        admission.learn_chain(std::slice::from_ref(&theirs));
+        assert_eq!(door.by_claim(&rung(&[21; 32], 0)), Some(chain[0].aid.to_string()));
+        assert_eq!(door.by_claim(&rung(&[77; 32], 0)), Some(theirs.aid.to_string()));
     }
 
     /// A member that is no Ed25519 key is not indexed, though its set makes its commitment.

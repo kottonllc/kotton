@@ -196,6 +196,9 @@ impl Recovery {
                 message: format!("the key events offered with the recovery copy do not replay: {e}"),
             };
         }
+        if let Err(message) = self.chains.takes_copy_with(user_id.as_str(), kel) {
+            return UserResponse::Error { message };
+        }
         match kotton_identity::provisioning::write_recovery_bundle_raw(&self.base, user_id.as_str(), bundle) {
             Ok(()) => {
                 tracing::info!(peer_did = %peer_did, user_id = %user_id, events = kel.len(), "kept a delivered recovery copy");

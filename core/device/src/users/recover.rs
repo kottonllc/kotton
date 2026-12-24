@@ -26,7 +26,9 @@
 //!    policy set to it. A recovered device is never held without a sealed copy.
 //! 5. Dial each node offering that one event. The node's door admits by proof
 //!    and its handler persists membership, after which the device is an ordinary
-//!    paired device there and the next sync pulls everything back.
+//!    paired device there and the next sync pulls everything back. A node that keeps a
+//!    recovery copy is handed, on the same connection, the one this recovery wrote,
+//!    sealed under the words used, in place of the one it kept.
 //!
 //! No node vouches for anything, issues anything, or learns a secret: the chain is
 //! public by construction, the copy opens under the phrase alone, and the phrase never
@@ -59,7 +61,8 @@
 //!   people, offering the rotation: each dial reads the person's device key as custody
 //!   holds it then, which is the key the rotation names. Where the person's unlock has
 //!   ended by a dial, that dial is refused before any address is dialled and the node is
-//!   counted as not admitting. It writes nothing on the device.
+//!   counted as not admitting. A node that keeps a recovery copy is handed the one
+//!   [`install`] wrote. It writes nothing on the device.
 //!
 //! The door takes the person's lock after [`fetch`], holds it across [`install`], the arm,
 //! the stand and the device's record of the person, and lets it go before [`admit`], so
@@ -143,10 +146,10 @@ pub use crate::users::recover_local::install;
 /// How many rungs of the phrase's ladder a fetch tries before giving up on a node.
 ///
 /// A device with only the phrase cannot know which rung the chain is standing on —
-/// that is in the chain it is trying to fetch. Rung 0 is committed by the event that
-/// added the phrase and stays in the chain, so it is always enough for a node that
-/// holds the whole chain; the rest cover a node that has collapsed to its tip after
-/// that many recoveries, which is a bound on the ladder a person climbs in a lifetime.
+/// that is in the chain it is trying to fetch. Rung 0 is always enough for a node that
+/// holds the whole chain: it answers words in force by their first rung, however many
+/// recoveries they have made (`kel_verify::claimable_authorities`). The rest cover a node
+/// that has collapsed to its tip after that many recoveries.
 const CLAIM_RUNGS: u64 = 4;
 
 /// What a recovery leaves behind, as [`admit`] answers it.
@@ -208,6 +211,9 @@ pub struct Installed {
     pub(super) did: String,
     pub(super) new_key_hex: String,
     pub(super) rotation: KelEvent,
+    /// The recovery copy the local section wrote, as it stands in its file: sealed under the
+    /// words used, for [`admit`] to hand to each node that keeps one.
+    pub(super) copy: Option<String>,
     pub(super) nodes: Vec<PairedNode>,
     pub(super) sealed_copy_removed: bool,
     pub(super) words_retired: u32,
@@ -625,8 +631,9 @@ async fn gather(
 /// person's lock go: each node is dialled to be admitted on the rotation, through the
 /// runtime's dialer for people ([`admissions_dialer`]). A node that does not admit, a dial
 /// refused because the person's unlock has ended among them, is counted as not admitting:
-/// the device is recovered, and a node is admitted later by dialling it. It writes nothing
-/// on the device.
+/// the device is recovered, and a node is admitted later by dialling it. A node that admits
+/// and keeps a recovery copy is handed the one this recovery wrote. It writes nothing on the
+/// device.
 pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
     let user_id = installed.user_id.as_str();
     let dialer = admissions_dialer(runtime);
@@ -636,7 +643,7 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         let label = node.id.clone();
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id, &label).await;
-        let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation).await;
+        let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation, installed.copy.as_deref()).await;
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.went(dial_holds::Dial::Admission, user_id, &admitted);
         match admitted {
@@ -752,19 +759,52 @@ fn material_in(node_id: &str, user_id: &str, answer: UserResponse) -> Result<(Ve
     }
 }
 
-/// Step 5, at one node: present the rotation, and confirm the node now stands on it.
+/// Step 5, at one node: present the rotation, confirm the node now stands on it, and, where
+/// it keeps a recovery copy, hand it `copy` in place of that one. The node is admitted at
+/// whether or not it takes the copy: the one it keeps already opens under the words used.
 async fn admit_at(
     dialer: &kotton_peer::dialer::Dialer,
     node: PairedNode,
     user_id: &str,
     rotation: &KelEvent,
+    copy: Option<&str>,
 ) -> Result<()> {
+    let label = node.id.clone();
     let dialer = dialer.clone().with_offer(vec![rotation.clone()]);
     let client = dialer.connect(node, user_id).await?;
     let req = SealedVerb::RecoveryFetch {
         user_id: user_id.to_string(),
     };
-    rotation_recorded(client.send_sealed(req).await?, rotation)
+    let answer = client.send_sealed(req).await?;
+    let keeps_one = matches!(&answer, UserResponse::RecoveryMaterial { bundle: Some(_), .. });
+    rotation_recorded(answer, rotation)?;
+    if let Some(copy) = copy.filter(|_| keeps_one) {
+        let store = SealedVerb::RecoveryStore {
+            user_id: user_id.to_string(),
+            bundle: copy.to_string(),
+            kel: vec![rotation.clone()],
+        };
+        let taken = client.send_sealed(store).await.and_then(|answer| copy_taken(answer).map_err(|why| anyhow!(why)));
+        if let Err(e) = taken {
+            tracing::warn!(user_id, node = %label, error = %e, "recover: the node did not take the recovery copy");
+        }
+    }
+    Ok(())
+}
+
+/// Whether a node took the recovery copy handed to it, read from its answer to
+/// `RecoveryStore`. Its `Error` is said as data, to a bounded length
+/// ([`kotton_wire::note::quoted_cut`]; how another node's text is printed),
+/// and any answer but `Ok` by its name and no field of it
+/// ([`kotton_wire::ipc::unasked`]; how an answer not asked for is said): the
+/// log line that says the copy was not delivered prints this and nothing
+/// else of the answer.
+pub fn copy_taken(answer: UserResponse) -> Result<(), String> {
+    match answer {
+        UserResponse::Ok => Ok(()),
+        UserResponse::Error { message } => Err(format!("the node answered: {}", kotton_wire::note::quoted_cut(&message))),
+        other => Err(format!("the node answered {}", kotton_wire::ipc::unasked(&other))),
+    }
 }
 
 /// Whether a node's answer to the fetch after the rotation stands on it. The
@@ -1213,6 +1253,24 @@ pub(super) mod tests {
         for label in &four {
             assert_eq!(platform.get_secret(label).unwrap(), None, "after the recovery the platform holds {label}");
         }
+    }
+
+    /// **After a recovery the recovery copy opens under the words used and no others.** Two
+    /// sets of words have a copy; one recovers, and its copy is the one this device keeps and
+    /// the one it hands to its nodes.
+    #[tokio::test]
+    async fn after_a_recovery_the_recovery_copy_opens_under_the_words_used_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, first) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let second = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let opens = |phrase: &str| {
+            let seed = try_mnemonic_to_seed32(phrase).unwrap();
+            kotton_identity::provisioning::read_recovery_bundle(rt.base_dir(), "alice", &seed).unwrap().is_some()
+        };
+        assert_eq!([opens(&first), opens(&second)], [true, true], "the premise");
+        let pool = agent_db().await;
+        proved(&rt, &pool, &second).await.unwrap();
+        assert_eq!([opens(&first), opens(&second)], [false, true]);
     }
 
     /// **A recovery where the device held the person keeps the key it retires.**

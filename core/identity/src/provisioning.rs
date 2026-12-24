@@ -223,11 +223,7 @@ pub fn write_recovery_bundle(
     master_secret: &[u8; 32],
     cek: &[u8; 32],
 ) -> Result<()> {
-    let bundle = RecoveryBundle {
-        master_secret: wrap_master_secret_recovery(seed32, master_secret)?,
-        identity_key: None,
-        cek: wrap_cek_recovery(seed32, cek, 0)?,
-    };
+    let bundle = sealed_copy_under(seed32, master_secret, cek)?;
     // Grow, never replace. Add this phrase's copy under its reserve pubkey,
     // keeping every other phrase's copy — the mirror of the KEL's `recovery_set`,
     // which only ever gains members (TASK-a-second-recovery-phrase-silently-
@@ -249,13 +245,51 @@ pub fn write_recovery_bundle(
         }
     }
     set.copies.insert(key, bundle);
-    let json = serde_json::to_string_pretty(&set).context("serialise recovery bundle set")?;
+    write_recovery_set(base_dir, user_id, &set)
+}
+
+/// Seal the copy of the two data roots under the words a recovery rotation was made by, as
+/// the only copy the file holds: those words are the ones in force once the key log ends with
+/// their rotation, and [`write_recovery_bundle`] seals each set added after beside it.
+///
+/// Called once the rotation is in the key log. Until this returns, the file is the one that
+/// stood before, whose copy under the same words opens.
+pub fn write_the_only_recovery_copy(
+    base_dir: &std::path::Path,
+    user_id: &str,
+    seed32: &[u8; 32],
+    master_secret: &[u8; 32],
+    cek: &[u8; 32],
+) -> Result<()> {
+    let only = (authority_key_hex(seed32), sealed_copy_under(seed32, master_secret, cek)?);
+    write_recovery_set(base_dir, user_id, &RecoveryBundleSet { copies: [only].into(), legacy: None })
+}
+
+/// The two data roots, sealed under a phrase's seed.
+fn sealed_copy_under(seed32: &[u8; 32], master_secret: &[u8; 32], cek: &[u8; 32]) -> Result<RecoveryBundle> {
+    Ok(RecoveryBundle {
+        master_secret: wrap_master_secret_recovery(seed32, master_secret)?,
+        identity_key: None,
+        cek: wrap_cek_recovery(seed32, cek, 0)?,
+    })
+}
+
+fn write_recovery_set(base_dir: &std::path::Path, user_id: &str, set: &RecoveryBundleSet) -> Result<()> {
+    let json = serde_json::to_string_pretty(set).context("serialise recovery bundle set")?;
+    write_recovery_file(base_dir, user_id, &json)
+}
+
+/// The one writer of the recovery file: whole, through [`write_replacing`], so a stop at any
+/// point leaves the file that stood before or the new one, and one write at a time, since two
+/// deliveries to a node name one temporary file.
+fn write_recovery_file(base_dir: &std::path::Path, user_id: &str, json: &str) -> Result<()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let path = recovery_bundle_path(base_dir, user_id);
     if let Some(parent) = path.parent() {
         kotton_common::fs::create_dir_all_owner_only(parent).with_context(|| format!("create {parent:?}"))?;
     }
-    std::fs::write(&path, json).with_context(|| format!("write {path:?}"))?;
-    Ok(())
+    write_replacing(&path, json.as_bytes())
 }
 
 /// A binding whose key carries the credential as its auth value is tied to
@@ -297,7 +331,8 @@ pub fn read_recovery_bundle_raw(
     }
 }
 
-/// Keep a recovery bundle another device wrote, verbatim.
+/// Keep a recovery bundle another device wrote, verbatim, in place of the one kept: which
+/// copies a node keeps is decided by the device that delivers them.
 ///
 /// Parsed before it is written so that a node never stores something it would
 /// later fail to serve as a bundle — but the parse checks *shape*, not contents:
@@ -314,12 +349,7 @@ pub fn write_recovery_bundle_raw(
     {
         anyhow::bail!("recovery bundle is neither a keyed set nor a single bundle");
     }
-    let path = recovery_bundle_path(base_dir, user_id);
-    if let Some(parent) = path.parent() {
-        kotton_common::fs::create_dir_all_owner_only(parent).with_context(|| format!("create {parent:?}"))?;
-    }
-    std::fs::write(&path, json).with_context(|| format!("write {path:?}"))?;
-    Ok(())
+    write_recovery_file(base_dir, user_id, json)
 }
 
 /// Read and unseal the recovery bundle with the mnemonic seed, if present.
@@ -3023,6 +3053,33 @@ mod recovery_set_tests {
                 "{label} survived delete_all_device_secrets"
             );
         }
+    }
+
+    /// **The copy a recovery writes is the only one kept**, and words added after it are
+    /// sealed beside it. Three sets have a copy, one of them in the un-keyed slot; the copy
+    /// written under the second is the one the file holds then, and neither of the others
+    /// opens anything in it.
+    #[test]
+    fn the_only_copy_opens_under_its_words_and_no_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("users").join("u")).unwrap();
+        let (ms, cek) = ([1u8; 32], [2u8; 32]);
+        let bare = sealed_copy_under(&seed(0xAA), &ms, &cek).unwrap();
+        std::fs::write(recovery_bundle_path(base, "u"), serde_json::to_string(&bare).unwrap()).unwrap();
+        for added in [0xBB, 0xCC] {
+            write_recovery_bundle(base, "u", &seed(added), &ms, &cek).unwrap();
+        }
+        let opens = |n: u8| read_recovery_bundle(base, "u", &seed(n)).unwrap().is_some_and(|d| d.master_secret == ms && d.cek == cek);
+        assert!([0xAA, 0xBB, 0xCC].map(opens) == [true; 3], "the premise: each set has a copy");
+
+        write_the_only_recovery_copy(base, "u", &seed(0xBB), &ms, &cek).unwrap();
+        assert!([0xAA, 0xBB, 0xCC].map(opens) == [false, true, false]);
+        assert_eq!(recovery_authority_count(base, "u"), 1);
+        write_recovery_bundle(base, "u", &seed(0xDD), &ms, &cek).unwrap();
+        assert!([0xAA, 0xBB, 0xCC, 0xDD].map(opens) == [false, true, false, true]);
+        let left: Vec<_> = std::fs::read_dir(base.join("users/u")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["recovery.json"], "a write left a file beside the one it replaced");
     }
 
     /// `recovery_authority_count` reads what `write_recovery_bundle` wrote, with
