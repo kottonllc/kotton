@@ -39,6 +39,9 @@ pub struct Recovery {
     /// recovery replaced. Either way the roots are sealed under the passphrase
     /// the recovery was given.
     pub sealed_copy_removed: bool,
+    /// How many other sets of recovery words made for this identity the recovery
+    /// retired: they recover it no longer.
+    pub words_retired: u32,
     /// Why the vault the line names was not recorded as the person's drive,
     /// when the phrase proved and the record could not be written; `None` when
     /// it is recorded. Said beside the success: recovering again would rotate
@@ -260,13 +263,25 @@ impl KottonClient {
         recovery_key: &str,
         credential: Option<&str>,
     ) -> io::Result<String> {
+        Ok(self.rotate_identity_counting_retired(user_id, recovery_key, credential).await?.0)
+    }
+
+    /// [`rotate_identity`](Self::rotate_identity), with how many other sets of recovery
+    /// words the rotation retired: the person is to be told, since those recover the
+    /// identity no longer.
+    pub async fn rotate_identity_counting_retired(
+        &mut self,
+        user_id: &str,
+        recovery_key: &str,
+        credential: Option<&str>,
+    ) -> io::Result<(String, u32)> {
         let request = UserRequest::RotateIdentity {
             user_id: user_id.to_string(),
             recovery_key: kotton_wire::ipc::SecretText::new(recovery_key),
             credential: credential.map(kotton_wire::ipc::SecretText::new),
         };
         match self.client.send(&request).await? {
-            UserResponse::IdentityRotated { new_key_hex } => Ok(new_key_hex),
+            UserResponse::IdentityRotated { new_key_hex, words_retired } => Ok((new_key_hex, words_retired)),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
         }
@@ -301,8 +316,8 @@ impl KottonClient {
             vault_line: vault_line.trim().to_string(),
         };
         match self.client.send(&request).await? {
-            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, drive_not_recorded } => {
-                Ok(Recovery { did, new_key_hex, sealed_copy_removed, drive_not_recorded })
+            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded } => {
+                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

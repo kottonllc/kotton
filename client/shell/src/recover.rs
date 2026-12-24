@@ -105,6 +105,40 @@ pub async fn send(client: &mut kotton::KottonClient, name: &str, card: &Card) ->
     client.recover(name, &card.phrase, &card.passphrase, &card.line).await
 }
 
+/// What a person is told where a recovery or a rotation retired other sets of their words
+/// (`words_retired`), at the time; nothing where it retired none.
+pub fn words_retired(name: &str, retired: u32) -> Option<Out> {
+    let sets = match retired {
+        0 => return None,
+        1 => "1 other set of recovery words made for".to_string(),
+        n => format!("{n} other sets of recovery words made for"),
+    };
+    Some(Out::Warn {
+        what: format!("⚠ {sets} '{name}' no longer {} it.", if retired == 1 { "recovers" } else { "recover" }),
+        consequence: format!(
+            "only the words you just used recover it now: destroy the paper of every other set; \
+             `kotton id add-recovery {name}` makes another set"
+        ),
+    })
+}
+
+/// What a person is told where a recovery's sync brought nothing back, with the likely reason:
+/// `held_here`, that this machine held the identity before, or that nothing had been sent to
+/// the vault.
+pub fn nothing_came_back(held_here: bool) -> Out {
+    Out::Warn {
+        what: "⚠ nothing came back from the vault.".to_string(),
+        consequence: if held_here {
+            "most likely because this machine held the identity already, and what the vault keeps is here or a \
+             sync already running is bringing it; `kotton sync` looks again"
+        } else {
+            "most likely because no machine of yours had sent it anything; on one that still has your things, \
+             `kotton sync` sends them, and then `kotton sync` here brings them back"
+        }
+        .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +221,22 @@ mod tests {
         ] {
             let (got, _) = asked(&answers);
             assert_eq!(got.expect_err("an answer was missing"), NotAsked::NobodyToAsk(what), "{answers:?}");
+        }
+    }
+
+    /// **A retired set is told and counted, and none is not.** What comes back empty says so
+    /// and why, by whether the machine held the identity.
+    #[test]
+    fn what_a_recovery_retired_or_did_not_bring_back_is_a_warning() {
+        assert!(words_retired("sam", 0).is_none(), "nothing retired is said to be something");
+        for (n, says) in [(1, "1 other set of"), (2, "2 other sets of")] {
+            let Some(Out::Warn { what, consequence }) = words_retired("sam", n) else { panic!("{n}: no warning") };
+            assert!(what.contains(says) && what.contains("'sam'"), "{what}");
+            assert!(consequence.contains("kotton id add-recovery sam"), "{consequence}");
+        }
+        for (held, says) in [(true, "held the identity already"), (false, "had sent it anything")] {
+            let Out::Warn { what, consequence } = nothing_came_back(held) else { panic!("not a warning") };
+            assert!(what.contains("nothing came back") && consequence.contains(says), "{what} {consequence}");
         }
     }
 }

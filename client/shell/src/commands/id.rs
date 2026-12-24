@@ -262,19 +262,22 @@ async fn rotate(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput> 
     let Some(passphrase) = state.ask_hidden(&mut said, &format!("passphrase for '{username}' (hidden)"))? else {
         return Ok(nobody_to_ask("rotate", "your passphrase", &username));
     };
-    let new_key = state
+    let (new_key, retired) = state
         .client
         .lock()
         .await
-        .rotate_identity(&username, &phrase, Some(&passphrase))
+        .rotate_identity_counting_retired(&username, &phrase, Some(&passphrase))
         .await
         .map_err(|e| anyhow::anyhow!("id rotate: {e}"))?;
-    Ok(CommandOutput::shapes(vec![
+    let told = crate::recover::words_retired(&username, retired);
+    let mut said = vec![
         Out::Confirm { action: "rotated the identity key for".to_string(), subject: username },
         Out::Record(vec![("new key".to_string(), new_key)]),
         Out::Note("Your identity is unchanged; the previous key no longer signs for it.".to_string()),
-        Out::Hint("re-enrol your other devices so they rejoin under the new key".to_string()),
-    ]))
+    ];
+    said.extend(told);
+    said.push(Out::Hint("re-enrol your other devices so they rejoin under the new key".to_string()));
+    Ok(CommandOutput::shapes(said))
 }
 
 /// `id recover [<name>]`: take this identity back onto this device from the
@@ -326,17 +329,21 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         match client.unlock_with_pin(&username, &card.passphrase).await {
             Ok(kotton::PinUnlock::Unlocked) => {}
             _ => {
+                let told = crate::recover::words_retired(&username, recovered.words_retired)
+                    .map(|out| format!("\n{}", crate::out::render_shape(&out)))
+                    .unwrap_or_default();
                 return Ok(CommandOutput::error(
                     1,
                     format!(
                         "id recover: '{username}' is recovered on this device, and the passphrase it was sealed \
-                         under did not open it — `id unlock` opens it; do not recover again"
+                         under did not open it — `id unlock` opens it; do not recover again{told}"
                     ),
-                ))
+                ));
             }
         }
         recovered
     };
+    let told = crate::recover::words_retired(&username, recovered.words_retired);
     let mut said = vec![
         Out::Confirm { action: "recovered onto this device".to_string(), subject: username },
         Out::Record(vec![
@@ -349,6 +356,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
     } else {
         "The recovered key is sealed here under the passphrase you chose.".to_string()
     }));
+    said.extend(told);
     match recovered.drive_not_recorded {
         None => said.push(Out::Hint("`sync` brings your files and records back from your drive".to_string())),
         Some(why) => said.push(Out::Warn {

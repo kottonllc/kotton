@@ -23,7 +23,6 @@ use crate::registry::{ComponentVersions, UserRecord};
 use kotton_identity::kel_store;
 use kotton_store::runtime::UserKeys;
 use kotton_store::runtime::user::UserStore;
-use kotton_crypto::kel_verify::build_mnemonic_rotation;
 use anyhow::{anyhow, Context, Result};
 use kotton_sys::crypto::MnemonicProvider;
 use kotton_sys::secret::SecretsStore;
@@ -532,22 +531,28 @@ pub(crate) fn register_this_device(
 
 /// Does this phrase hold recovery authority over `chain`?
 ///
-/// Derives the rung of the phrase's ladder the chain is standing on and asks
-/// whether the tip's committed set contains it — the same check a recovery
-/// event is held to by `validate`, so a phrase that passes here produces an
-/// event that is accepted rather than one that looks right and is rejected.
-/// Verifies rather than derives: the AID is random and the phrase cannot compute
-/// it, and this is the stronger question anyway ("may this phrase act for it?").
+/// Whether the set the tip commits holds the phrase on any rung it can stand on
+/// (`kel_verify::phrase_rung`), which is what [`rotate_identity_to_key`] then reveals, so a
+/// phrase that passes here produces an event that is accepted rather than one that looks right
+/// and is rejected. Verifies rather than derives: the AID is random and the phrase cannot
+/// compute it, and this is the stronger question anyway ("may this phrase act for it?").
 pub fn phrase_holds_authority(chain: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> bool {
-    // One implementation, `kel_verify`'s: a node serving a chain to a recovering
-    // device asks the identical question, and two copies of a test that gates the
-    // same authority is the shape that produced the `next_recovery_index` bug. It
-    // also reads past a `RotationCooperative` tip, which carries no set of its own.
-    let index = kotton_crypto::kel_verify::next_recovery_index(chain);
-    let member = kotton_crypto::kel_verify::kel_recovery_pubkey(
-        &kotton_crypto::kdf::derive_kel_recovery_key(seed32, index),
-    );
-    kotton_crypto::kel_verify::tip_commits_recovery_key(chain, &member)
+    kotton_crypto::kel_verify::phrase_rung(chain, seed32).is_some()
+}
+
+/// Whether the words whose seed is `seed32` would recover the identity whose log is `log`, by
+/// making the recovery: the rotation [`rotate_identity_to_key`] would write, onto a key made
+/// for this and dropped, and the whole log replayed with it on the end.
+fn would_recover(log: &[kotton_wire::kel::KelEvent], seed32: &[u8; 32]) -> Result<()> {
+    use kotton_crypto::kel_verify::{resolve_current_key, rotation_by_phrase, LocalArbiter};
+    let onto = ed25519_dalek::SigningKey::from_bytes(&generate_cek()?);
+    let rotation = rotation_by_phrase(log, seed32, &onto, RECOVERY_CONTEST_MIN_SECONDS).map_err(|why| anyhow!(why))?;
+    let recovered = [log, std::slice::from_ref(&rotation)].concat();
+    let speaks = resolve_current_key(&recovered, &LocalArbiter, false).map_err(|why| anyhow!(why))?;
+    if speaks.as_bytes() != &onto.verifying_key().to_bytes() {
+        return Err(anyhow!("a recovery by them does not install the key it names"));
+    }
+    Ok(())
 }
 
 // ── Key health and migration — `core/crypto`'s ────────────────────────────────
@@ -788,10 +793,25 @@ pub(crate) fn history_writer(rt: &dyn ProvisioningHost, user_id: &str) -> Result
 /// Adding a *second* authority later goes through this same path and costs no more
 /// than the first, which is the point — adding devices and storage are ordinary
 /// repeated actions, not ceremonies.
+///
+/// **The words are proved before anyone has them.** What they would do is done, over the
+/// log as it will stand with them added ([`would_recover`]), before the log or the copies are
+/// written; where they would not recover it the answer is a refusal and nothing is changed.
 pub async fn add_recovery_phrase(
     base_dir: &Path,
     secrets: &(dyn SecretsStore + Send + Sync),
     user_id: &str,
+) -> Result<String> {
+    add_recovery_phrase_proved_by(base_dir, secrets, user_id, would_recover)
+}
+
+/// [`add_recovery_phrase`], the proof of the words given by its caller: a case hands one that
+/// refuses.
+fn add_recovery_phrase_proved_by(
+    base_dir: &Path,
+    secrets: &(dyn SecretsStore + Send + Sync),
+    user_id: &str,
+    recovers: impl Fn(&[kotton_wire::kel::KelEvent], &[u8; 32]) -> Result<()>,
 ) -> Result<String> {
     let chain = kotton_identity::kel_store::load_chain(base_dir, user_id)?;
     let prev = chain
@@ -848,15 +868,20 @@ pub async fn add_recovery_phrase(
         .map_err(|_| anyhow!("identity signing key is not 32 bytes"))?;
     let sk = ed25519_dalek::SigningKey::from_bytes(&signing_bytes);
 
-    let event = kotton_crypto::kel_verify::build_add_recovery(prev, &set, &sk);
-    kotton_identity::kel_store::extend(base_dir, user_id, std::slice::from_ref(&event))?;
-
-    // Seal recovery copies of the random roots under the new phrase. Until this
-    // point the identity had no phrase, so there was nothing to seal them to.
+    // Everything the words are for is in hand before anything is written: the roots the
+    // copy seals, and the proof that the words recover the log as it will stand.
     let master_secret = resolve_master_secret(secrets, user_id)?
         .ok_or_else(|| anyhow!("no master_secret for '{user_id}'"))?;
     let cek = resolve_operational_cek(secrets, user_id)?
         .ok_or_else(|| anyhow!("no CEK for '{user_id}'"))?;
+    let event = kotton_crypto::kel_verify::build_add_recovery(prev, &set, &sk);
+    let stands = [&chain[..], std::slice::from_ref(&event)].concat();
+    recovers(&stands, &seed32).map_err(|why| {
+        anyhow!("the words just made would not recover '{user_id}' ({why:#}), so none were added; nothing was changed")
+    })?;
+
+    kotton_identity::kel_store::extend(base_dir, user_id, std::slice::from_ref(&event))?;
+    // The copies of the random roots this phrase opens, sealed beside the other phrases'.
     write_recovery_bundle(base_dir, user_id, &seed32, &master_secret, &cek)?;
 
     Ok(mnemonic)
@@ -873,8 +898,9 @@ pub async fn add_recovery_phrase(
 /// signatures by the old (compromised) key stop verifying.
 ///
 /// Single-device (lone factor) today: the rotation finalizes immediately. Returns
-/// the new operational verifying key (hex). Errors if the mnemonic does not match
-/// this identity or the user has no KEL (a legacy `did:key` account cannot rotate).
+/// the new operational verifying key (hex) and how many other sets of words it retired.
+/// Errors if the mnemonic does not match this identity or the user has no KEL (a legacy
+/// `did:key` account cannot rotate).
 ///
 /// **The vault follows the key.** A person with a vault keeps the durable copy of
 /// their roots there, and every unlock restores what it seals; a rotation that
@@ -910,7 +936,7 @@ pub async fn rotate_identity_via_mnemonic(
     user_id: &str,
     recovery_key: &str,
     credential: Option<&str>,
-) -> Result<String> {
+) -> Result<RotatedIdentity> {
     let has_vault =
         kotton_identity::provisioning::pin_is_set(&rt.base_dir().join("users").join(user_id));
     let (reseal_under, retiring) = if has_vault {
@@ -1031,8 +1057,26 @@ pub async fn rotate_identity_via_mnemonic(
             ),
         }
     }
-    rotated?;
-    Ok(hex::encode(new_sk.verifying_key().to_bytes()))
+    let Rotation { words_retired, .. } = rotated?;
+    Ok(RotatedIdentity { new_key_hex: hex::encode(new_sk.verifying_key().to_bytes()), words_retired })
+}
+
+/// A recovery rotation [`rotate_identity_to_key`] wrote.
+pub struct Rotation {
+    /// The event, as the key log now ends.
+    pub event: kotton_wire::kel::KelEvent,
+    /// How many other sets of recovery words the log committed until this rotation retired
+    /// them (`kel_verify::authorities_retired`).
+    pub words_retired: u32,
+}
+
+/// What a person's own rotation leaves ([`rotate_identity_via_mnemonic`]).
+#[derive(Debug)]
+pub struct RotatedIdentity {
+    /// The new operational verifying key, hex.
+    pub new_key_hex: String,
+    /// How many other sets of recovery words the rotation retired.
+    pub words_retired: u32,
 }
 
 /// Where [`rotate_identity_to_key`] places the new key once the key log names it.
@@ -1066,7 +1110,8 @@ pub(crate) fn key_being_retired(text: &str) -> Result<ed25519_dalek::SigningKey>
 /// `recover` passes **this device's own** key, because a node admits a recovered
 /// device by comparing the key its handshake proved to the chain's current key
 /// (`admits_device`) — the rotation is what turns the device into the identity's
-/// signer. Returns the event, which is what the recovering device then offers.
+/// signer. Returns the event, which is what the recovering device then offers, and
+/// how many other sets of words it retired, which the person is told.
 ///
 /// **It is handed the key it retires and reads no store for it.** Each caller
 /// reads that key once, where it proves what it must (`retiring`): `None` is a
@@ -1080,71 +1125,23 @@ pub async fn rotate_identity_to_key(
     new_sk: &ed25519_dalek::SigningKey,
     retiring: Option<&ed25519_dalek::SigningKey>,
     new_key_goes: NewKeyGoes<'_>,
-) -> Result<kotton_wire::kel::KelEvent> {
+) -> Result<Rotation> {
     Bip39MnemonicProvider
         .validate(recovery_key)
         .map_err(|e| anyhow!("Invalid mnemonic: {}", e))?;
     let seed32 = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e))?;
 
     let chain = kotton_identity::kel_store::load_chain(base_dir, user_id)?;
-    let prev = chain
-        .last()
-        .ok_or_else(|| anyhow!("user '{user_id}' has no KEL to rotate (legacy did:key account)"))?;
-
-    // The reserve index is the number of recovery rotations already applied (0 for
-    // the first — the inception committed `pub(K_rec[0])`). Counted by the shared
-    // helper rather than inline: a second copy of this rule is easy to get
-    // wrong by omitting guardian recoveries, which builds an event against the
-    // wrong rung.
-    let recovery_index = kotton_crypto::kel_verify::next_recovery_index(&chain);
-
-    // The phrase must hold recovery authority over *this* identity. It used to be
-    // checked by reconstructing the AID from the mnemonic and comparing — which
-    // only worked while the identity derived from the phrase, and asked the weaker
-    // question anyway ("did this phrase mint this identity?" rather than "may this
-    // phrase act for it?").
-    //
-    // Checked against the committed set instead: derive the reserve key for the
-    // rung this chain is standing on, and require it to be a member. That is the
-    // same verification a recovery event will be held to by `validate`, so a phrase
-    // that passes here produces an event that is accepted rather than one that
-    // looks right and is rejected downstream.
-    let reserve = kotton_crypto::kel_verify::kel_recovery_pubkey(
-        &kotton_crypto::kdf::derive_kel_recovery_key(&seed32, recovery_index),
-    );
-    let holds_authority = kotton_crypto::kel_verify::committed_set(prev)
-        .and_then(|set| kotton_crypto::kel_verify::recovery_proof(set, &reserve))
-        .is_some_and(|proof| {
-            kotton_crypto::kel_verify::verify_recovery_inclusion(
-                &prev.recovery_commitment,
-                &reserve,
-                &proof,
-            )
-        });
-    if !holds_authority {
-        return Err(anyhow!(
-            "this recovery phrase is not an authority for this identity"
-        ));
+    if chain.is_empty() {
+        return Err(anyhow!("user '{user_id}' has no KEL to rotate (legacy did:key account)"));
     }
 
-    let new_identity_key = new_sk.to_bytes();
-    // The prior commitment is a *set*, so building the event needs
-    // the set it commits to, not just the key being revealed. Today every identity
-    // commits a one-member set holding the mnemonic reserve, so that is what is
-    // passed; when an identity can hold several authorities this is where the rest
-    // of them have to come from, and `build_mnemonic_rotation`'s doc says why that
-    // is an open question rather than an oversight.
-    let prior_set = [kotton_crypto::kel_verify::kel_recovery_pubkey(
-        &kotton_crypto::kdf::derive_kel_recovery_key(&seed32, recovery_index),
-    )];
-    let rotation = build_mnemonic_rotation(
-        prev,
-        &seed32,
-        recovery_index,
-        new_sk,
-        RECOVERY_CONTEST_MIN_SECONDS,
-        &prior_set,
-    );
+    // The phrase must hold recovery authority over *this* identity: it stands on a rung of the
+    // set the tip commits, and the rotation it makes there is one the log takes. Built and
+    // checked by the one function `add_recovery_phrase` proves new words by.
+    let rotation = kotton_crypto::kel_verify::rotation_by_phrase(&chain, &seed32, new_sk, RECOVERY_CONTEST_MIN_SECONDS)
+        .map_err(|why| anyhow!(why))?;
+    let words_retired = kotton_crypto::kel_verify::authorities_retired(&chain, &rotation) as u32;
 
     // Keep the key being replaced — sealed to its successor, beside the key log —
     // so that what was sealed to it still opens for the person: every message they
@@ -1167,7 +1164,7 @@ pub async fn rotate_identity_to_key(
     // Place the new key so all future signing uses it, where the caller said: the
     // store, or memory custody where it still holds the person and nowhere else.
     // The AID (UserRecord.did) is unchanged — the identity is continuous.
-    let new_identity_key = zeroize::Zeroizing::new(hex::encode(new_identity_key));
+    let new_identity_key = zeroize::Zeroizing::new(hex::encode(new_sk.to_bytes()));
     match new_key_goes {
         NewKeyGoes::Store => secrets
             .set_secret(&kdf_labels::identity_signing_key(user_id), &new_identity_key)
@@ -1200,7 +1197,7 @@ pub async fn rotate_identity_to_key(
         let _ = secrets.delete_secret(&label);
     }
 
-    Ok(rotation)
+    Ok(Rotation { event: rotation, words_retired })
 }
 
 /// Remove a user from this device (local only).
@@ -2140,7 +2137,8 @@ mod tests {
         let new_key_hex =
             rotate_identity_via_mnemonic(&rt, "alice", &phrase, Some(TEST_PASSPHRASE))
                 .await
-                .unwrap();
+                .unwrap()
+                .new_key_hex;
         let new_key: [u8; 32] = hex::decode(&new_key_hex).unwrap().try_into().unwrap();
 
         // The AID (identity) survives; the authoritative key is now the new one.
@@ -2956,10 +2954,10 @@ mod tests {
                         rotated += 1;
                         assert!(k > read, "{run}: rotated with the end at or before the read of the key it retires");
                         let installed = kel_store::resolve_current_key_for(rt.base_dir(), "alice", false).unwrap().unwrap();
-                        assert_eq!(hex::encode(installed.as_bytes()), public, "{run}: the key the log installs");
+                        assert_eq!(hex::encode(installed.as_bytes()), public.new_key_hex, "{run}: the key the log installs");
                         kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.expect("the unlock");
                         let held = held_signing_key(&rt, "alice");
-                        assert_eq!(hex::encode(held.verifying_key().to_bytes()), public, "{run}: the key held after the unlock");
+                        assert_eq!(hex::encode(held.verifying_key().to_bytes()), public.new_key_hex, "{run}: the key held after the unlock");
                         let sealed = kotton_identity::provisioning::open_vault_under(&rt, "alice", TEST_PASSPHRASE).unwrap();
                         assert_eq!(sealed.identity_key, held.to_bytes(), "{run}: the sealed copy");
                         let kept = kotton_identity::retired_keys::open(rt.base_dir(), "alice", &held).unwrap();
@@ -3059,7 +3057,7 @@ mod tests {
         let (rt, platform, phrase) = alice_with_no_sealed_copy(&temp).await;
         let before = platform_key(&platform, "alice");
 
-        let public = rotate_identity_via_mnemonic(&rt, "alice", &phrase, None).await.expect("the rotation");
+        let public = rotate_identity_via_mnemonic(&rt, "alice", &phrase, None).await.expect("the rotation").new_key_hex;
 
         let after = platform_key(&platform, "alice");
         assert_eq!(hex::encode(after.verifying_key().to_bytes()), public, "the new key is the store's");
@@ -3135,7 +3133,8 @@ mod tests {
         let new_key_hex =
             rotate_identity_via_mnemonic(&rt, "alice", &phrase, Some(TEST_PASSPHRASE))
                 .await
-                .unwrap();
+                .unwrap()
+                .new_key_hex;
 
         let sealed =
             kotton_identity::provisioning::open_vault_under(&rt, "alice", TEST_PASSPHRASE)
@@ -3468,7 +3467,7 @@ mod tests {
         let current = ed25519_dalek::SigningKey::from_bytes(
             &<[u8; 32]>::try_from(hex::decode(held_key(&restarted, "alice")).unwrap()).unwrap(),
         );
-        assert_eq!(hex::encode(current.verifying_key().to_bytes()), next);
+        assert_eq!(hex::encode(current.verifying_key().to_bytes()), next.new_key_hex);
         let kept = kotton_identity::retired_keys::open(rt.base_dir(), "alice", &current).unwrap();
         assert!(
             kept.iter().any(|k| k.to_bytes() == installed.to_bytes()),
@@ -4057,5 +4056,116 @@ mod tests {
             "re-auth with correct mnemonic should succeed: {:?}",
             login_result.err()
         );
+    }
+
+    /// A key log and its sealed copies as the build of commit 171dc8b wrote them, with the
+    /// words it made: `tests/fixtures/key_log_171dc8b/`.
+    fn written_by_171dc8b(json: &str) -> (Vec<String>, Vec<kotton_wire::kel::KelEvent>, String) {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        (
+            serde_json::from_value(v["words"].take()).unwrap(),
+            serde_json::from_value(v["log"].take()).unwrap(),
+            v["copies"].to_string(),
+        )
+    }
+
+    /// **A log an earlier build wrote recovers with either set of its words.** Two logs that
+    /// build wrote: one of two sets of words added in turn, and one of a set added after a
+    /// recovery by the first. Each set alone rotates the log onto a new key, the log replays to
+    /// that key, and the copy kept for that set opens; words that are nobody's are refused and
+    /// leave the log as it was.
+    #[tokio::test]
+    async fn a_log_an_earlier_build_wrote_recovers_with_either_set() {
+        let mut refused = Vec::new();
+        for (case, json) in [
+            ("two sets of words", include_str!("../../tests/fixtures/key_log_171dc8b/two_sets_of_words.json")),
+            ("words added after a recovery", include_str!("../../tests/fixtures/key_log_171dc8b/words_after_a_recovery.json")),
+        ] {
+            let (words, log, copies) = written_by_171dc8b(json);
+            assert_eq!(words.len(), 2, "{case}: the premise");
+            for (n, phrase) in words.iter().enumerate() {
+                let temp = TempDir::new().unwrap();
+                let secrets = kotton_secret::MemorySecrets::new();
+                kel_store::save_chain(temp.path(), "alice", &log).unwrap();
+                kotton_identity::provisioning::write_recovery_bundle_raw(temp.path(), "alice", &copies).unwrap();
+                let new_sk = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+                let onto = |words: String| {
+                    let (base, secrets, new_sk) = (temp.path(), &secrets, &new_sk);
+                    async move {
+                        rotate_identity_to_key(base, secrets, "alice", &words, new_sk, None, NewKeyGoes::WithTheRoots).await.map(|_| ())
+                    }
+                };
+
+                let stranger = Bip39MnemonicProvider.generate().unwrap();
+                assert!(onto(stranger).await.is_err(), "{case}: words that are nobody's rotated the log");
+                assert!(kel_store::load_chain(temp.path(), "alice").unwrap() == log, "{case}: a refusal changed the log");
+
+                if let Err(e) = onto(phrase.clone()).await {
+                    refused.push(format!("{case}, set {}: {e:#}", n + 1));
+                    continue;
+                }
+                let speaks = kel_store::resolve_current_key_for(temp.path(), "alice", false).unwrap().unwrap();
+                assert_eq!(*speaks.as_bytes(), new_sk.verifying_key().to_bytes(), "{case}, set {}", n + 1);
+                let seed = try_mnemonic_to_seed32(phrase).unwrap();
+                let roots = kotton_identity::provisioning::read_recovery_bundle(temp.path(), "alice", &seed).unwrap();
+                assert!(roots.is_some(), "{case}, set {}: no copy opens under these words", n + 1);
+            }
+        }
+        assert!(refused.is_empty(), "sets that do not recover:\n{}", refused.join("\n"));
+    }
+
+    /// **Words that would not recover the log are not added, and nothing is changed.** The
+    /// proof is handed the log as it will stand, with the words' event on its end, and the
+    /// words' own seed; where it refuses, the call refuses and says so, and the key log and the
+    /// sealed copies are the bytes they were. The proof itself refuses words the log does not
+    /// commit, and takes those it does.
+    #[tokio::test]
+    async fn words_that_would_not_recover_the_log_are_not_added_and_nothing_is_changed() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let first = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.expect("the first words");
+        let files = [
+            rt.base_dir().join("users/alice/identity/kel.json"),
+            kotton_identity::provisioning::recovery_bundle_path(rt.base_dir(), "alice"),
+        ];
+        let read = || files.clone().map(|p| std::fs::read(p).unwrap());
+        let (before, log) = (read(), kel_store::load_chain(rt.base_dir(), "alice").unwrap());
+
+        let refused = add_recovery_phrase_proved_by(rt.base_dir(), rt.secrets(), "alice", |stands, seed| {
+            assert_eq!(stands.len(), log.len() + 1, "the proof is not asked of the log as it will stand");
+            assert!(phrase_holds_authority(stands, seed), "the proof is asked of other words");
+            Err(anyhow!("no recovery"))
+        });
+        let why = refused.expect_err("words that would not recover were added").to_string();
+        assert!(why.contains("no recovery") && why.contains("nothing was changed"), "{why}");
+        assert!(read() == before, "a refusal changed the key log or the copies");
+
+        let seed = |words: &str| try_mnemonic_to_seed32(words).unwrap();
+        would_recover(&log, &seed(&first)).expect("words the log commits recover it");
+        let stranger = Bip39MnemonicProvider.generate().unwrap();
+        assert!(would_recover(&log, &seed(&stranger)).is_err(), "words the log does not commit recover it");
+    }
+
+    /// **A rotation says how many other sets of words it retired**, and those rotate nothing
+    /// after it.
+    #[tokio::test]
+    async fn a_rotation_counts_the_words_it_retired() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let mut words = Vec::new();
+        for _ in 0..3 {
+            words.push(add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.expect("words"));
+        }
+        let rotate = |phrase: String| {
+            let rt = &rt;
+            async move { rotate_identity_via_mnemonic(rt, "alice", &phrase, Some(TEST_PASSPHRASE)).await }
+        };
+        assert_eq!(rotate(words[1].clone()).await.expect("the second set rotates").words_retired, 2);
+        for retired in [&words[0], &words[2]] {
+            assert!(rotate(retired.clone()).await.is_err(), "a retired set rotates the identity");
+        }
+        assert_eq!(rotate(words[1].clone()).await.expect("the second set again").words_retired, 0);
     }
 }

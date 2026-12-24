@@ -4,7 +4,7 @@
 //! no connection and makes none: it reads, writes and installs on this device alone, and
 //! trusts nothing the fetch read of the person's key log.
 
-use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes};
+use crate::users::commands::{key_being_retired, phrase_holds_authority, rotate_identity_to_key, NewKeyGoes, Rotation};
 use crate::users::recover::{
     holds_nothing_of, record_the_drive, record_the_person, taken_back, unchanged, wiped, Fetched, Installed,
 };
@@ -58,13 +58,13 @@ pub async fn install(
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
-        Ok(Section { did, rotation, sealed_copy_removed }) => {
+        Ok(Section { did, rotation, sealed_copy_removed, words_retired }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
             let (user_id, vault) = wiped(fetched);
             // The phrase proved: the vault the person's line names is one of theirs.
             let drive_not_recorded = record_the_drive(db, &user_id, vault.as_ref()).await;
-            Ok(Installed { user_id, did, new_key_hex, rotation, nodes, sealed_copy_removed, drive_not_recorded })
+            Ok(Installed { user_id, did, new_key_hex, rotation, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -86,6 +86,7 @@ struct Section {
     did: String,
     rotation: KelEvent,
     sealed_copy_removed: bool,
+    words_retired: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,7 +198,7 @@ async fn section(
     let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
     let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
     let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
-    let rotation = rotate_identity_to_key(
+    let Rotation { event: rotation, words_retired } = rotate_identity_to_key(
         base,
         runtime.secrets(),
         user_id,
@@ -297,7 +298,7 @@ async fn section(
         .await
         .context("reopen the user's store with its keys")?;
 
-    Ok(Section { did, rotation, sealed_copy_removed })
+    Ok(Section { did, rotation, sealed_copy_removed, words_retired })
 }
 
 #[cfg(test)]

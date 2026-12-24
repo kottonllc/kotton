@@ -27,6 +27,10 @@ pub enum ImportFormat {
 pub struct SyncOutcome {
     /// Number of files pushed or pulled.
     pub files: u32,
+    /// How many packs the pass brought to this device: things it did not hold, apart from what
+    /// it sent and from a superblock both sides held.
+    #[serde(default)]
+    pub pulled: u32,
     /// Total bytes transferred (pushed + pulled).
     pub bytes: u64,
     // No record count: records ride the packs as sealed segments, so what a
