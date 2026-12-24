@@ -19,5 +19,4 @@
 //! enforcing nothing is the failure mode this domain exists to prevent, and it
 //! has happened here: a stale envelope once went inert while still presenting as
 //! valid. Every read path returns what it actually verified.
-pub mod ephemeral;
 pub mod daemon;

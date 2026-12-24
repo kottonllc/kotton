@@ -34,7 +34,6 @@ getrandom = { workspace = true }
 multibase = "0.9"
 bip39 = { workspace = true }
 anyhow = { workspace = true }
-async-trait = "0.1"
 x25519-dalek = { workspace = true }
 curve25519-dalek = { workspace = true }
 # SLH-DSA-SHA2-256s (FIPS 205), the second half of a phrase's kept key (RFC 0005). Pinned to

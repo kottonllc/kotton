@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Decentralized identifiers: `did:key`, and the resolvers that read a DID document.
+//! Decentralized identifiers: `did:key`.
 //!
 //! A `did:key` that [`DidKeyMethod`] makes or reads names an Ed25519 key that passed the rule
 //! ([`kotton_ed25519::VerifyingKey::from_bytes`], re-exported as `kotton_crypto::ed25519`), or
@@ -13,8 +13,7 @@
 //! only where the DID equals that string of the key it reads, so another spelling of the same
 //! bytes, under any other base the multibase codec reads, names no key. Two strings never name
 //! one key, as the protocol's Ed25519 rule says: a list of admitted keys, an index by key and a
-//! `did:key` compare as bytes. [`DidKeyMethod::to_document`], and [`DidKeyResolver`] through
-//! it, go through the decode.
+//! `did:key` compare as bytes. [`DidKeyMethod::to_document`] goes through the decode.
 //!
 //! **The key is held by `DidKeyMethod` only.** The tree has two other readers of a `did:key`:
 //! `kotton_schemas::Publisher::new`, and the relay's `ed25519_key_from_did`. All three read
@@ -37,9 +36,6 @@
 //! network readout's kept credentials and the admitting side of a join each say it.
 //!
 //! [`DidError::InvalidKey`]: kotton_wire::did::DidError::InvalidKey
-//! [`DidKeyResolver`]: resolver::DidKeyResolver
 pub mod key_method;
-pub mod resolver;
 
 pub use key_method::{DidKeyMethod, NoKey};
-pub use resolver::{CompositeDidResolver, DidKeyResolver, DidResolver, DidWebResolver};

@@ -54,9 +54,7 @@ pub use session::{
     AuthError, AuthRequest, AuthResult, AuthenticationProvider, AuthenticationResult, Credentials,
     RequestAuthError, RequestAuthProvider, RequestAuthResult,
 };
-pub use crypto::{
-    Decryptor, Encryptor, Hasher, KeyDeriver, KeypairGenerator, RandomSource, Signer, Verifier,
-};
+pub use crypto::{Hasher, KeypairGenerator, RandomSource, Signer, Verifier};
 pub use crypto::suite::CryptoSuite;
 pub use fs::{FileMetadata, Filesystem, FilesystemError, FilesystemResult};
 // `Connection` and `Listener` are deliberately **not** re-exported here.

@@ -2781,7 +2781,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
- "async-trait",
  "base64 0.22.1",
  "bip39",
  "blake3",
@@ -2920,7 +2919,6 @@ dependencies = [
 name = "kotton-grant"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
  "kotton-common",

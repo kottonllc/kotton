@@ -9,18 +9,15 @@ zero/config-only structs. Nothing in this crate holds mutable runtime state.
 
 | Algorithm                       | Types                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------- |
-| ChaCha20-Poly1305 AEAD          | `ChaCha20Encryptor`, `ChaCha20Decryptor`                                              |
-| AES-256-GCM AEAD                | `AesGcmEncryptor`, `AesGcmDecryptor`                                                  |
 | BLAKE3                          | `Blake3Hasher`; `kdf::derive_master_secret`, `derive_db_key`, `derive_migration_seed` |
 | SHA-256                         | `Sha256Hasher`                                                                        |
 | Ed25519                         | `Ed25519Keypair`, `Ed25519Signer`, `Ed25519Verifier`                                  |
 | ML-DSA (FIPS 204, post-quantum) | `MlDsaSuite`                                                                          |
 | Ed25519 with SLH-DSA-SHA2-256s (FIPS 205): a phrase's kept key | `kept_pair::KeptKey`, `KeptSignature`, `KeptSigningKey` |
-| PBKDF2-HMAC-SHA256              | `Pbkdf2Deriver`                                                                       |
 | Argon2id (PIN wrapping)         | `pin_wrap::wrap_seed`, `pin_wrap::unwrap_seed`                                        |
 | BIP-39 mnemonic                 | `Bip39MnemonicProvider`, `kdf::master_from_mnemonic`                                  |
 | SLIP-10 HD derivation           | `Slip10Deriver`                                                                       |
-| `did:key` + `did:web`           | `DidKeyMethod`, `DidKeyResolver`, `DidWebResolver`                                    |
+| `did:key`                       | `DidKeyMethod`                                                                        |
 | OS CSPRNG                       | `OsRandom`                                                                            |
 
 **Key hierarchy:**
