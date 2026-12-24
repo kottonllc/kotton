@@ -21,9 +21,8 @@ kotton-crypto = { path = "../crypto" }
 # Reachability parameters belong to the peer domain and are re-exported into
 # RuntimeConfig rather than redefined here.
 kotton-peer = { path = "../peer" }
-# `network` builds transports and discovery from this machine's config.
-# Domain -> primitive, which is the legal direction; a `net` that named
-# TransportConfig would be the inversion.
+# `runtime` binds the peer listener and the local-network door on it.
+# Domain -> primitive, which is the legal direction.
 kotton-net = { path = "../net" }
 # `runtime` — `DeviceRuntime` and the services it starts (RFC-0080 step 6).
 # None of these is a path to a user's data: `record` for the schema registry,
@@ -85,7 +84,6 @@ kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 kotton-store = { path = "../store", features = ["test-support"] }
 tempfile = "3.8"
 zeroize = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # A relay written for a test: it completes the relay's channel under a key it is given, as
 # `kotton-relay` does, so a relay is proved by its channel. Both are already in the tree.
 kotton-handshake = { path = "../handshake" }

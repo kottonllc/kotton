@@ -6,17 +6,12 @@
 //!
 //! - **blake3**: BLAKE3 hasher
 //! - **sha256**: SHA-256 hasher
-//! - **aes_gcm**: AES-256-GCM encryption/decryption
-//! - **chacha20**: ChaCha20-Poly1305 encryption/decryption
 //! - **ed25519**: Ed25519 signing/verification and keypair generation
-//! - **pbkdf2**: PBKDF2-HMAC-SHA256 key derivation
 //! - **os_random**: OS-provided cryptographically secure random number generation
 //! - **did**: DID method implementations (did:key)
 
-pub mod aes_gcm;
 pub mod blake3;
 pub mod cek_recovery;
-pub mod chacha20;
 pub mod daily_credential;
 pub mod did;
 pub mod ed25519;
@@ -31,7 +26,6 @@ pub mod pair_handle;
 /// (see that crate's docs); this is the name every caller here has always used.
 pub use kotton_pair::handshake as pair_handshake;
 pub mod path_blind;
-pub mod pbkdf2;
 pub mod pin_wrap;
 pub mod recovery;
 pub mod sha256;
@@ -41,10 +35,7 @@ pub mod x25519;
 
 pub use self::blake3::Blake3Hasher;
 pub use self::sha256::Sha256Hasher;
-pub use aes_gcm::{AesGcmDecryptor, AesGcmEncryptor};
 pub use cek_recovery::{generate_cek, unwrap_cek_recovery, wrap_cek_recovery, CekRecovery};
-pub use chacha20::{ChaCha20Decryptor, ChaCha20Encryptor};
-pub use did::resolver::{CompositeDidResolver, DidKeyResolver, DidResolver, DidWebResolver};
 pub use did::{DidKeyMethod, NoKey};
 pub use ed25519::{Ed25519Keypair, Ed25519Signer, Ed25519Verifier};
 pub use kdf::{
@@ -71,7 +62,6 @@ pub use pair_handshake::{
     verify_commitment,
     PairEphemeral, PairSession, EnrollmentSide, Transcript as PairTranscript,
 };
-pub use pbkdf2::Pbkdf2Deriver;
 pub use pin_wrap::{unwrap_seed, wrap_seed, WrappedSeed};
 pub use suite::Ed25519Suite;
 pub use suite::ED25519_LIBRARY_TAG;

@@ -42,8 +42,8 @@ pub struct Peer {
 
 /// Network discovery trait (read-only).
 ///
-/// Find peers on the network. The implementations are `kotton-net`'s
-/// `StaticDiscovery` (an explicit peer list) and `MdnsDiscovery` (the local network).
+/// Find peers on the network. The implementation is `kotton-net`'s `MdnsDiscovery`
+/// (the local network).
 pub trait Discovery: Send + Sync {
     /// Discover peers on the network.
     ///

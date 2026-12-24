@@ -1396,9 +1396,8 @@ impl DeviceDaemon {
         // exactly when its first frames land.
         this.start_compositor_events();
 
-        // Start the runtime's configured transports and discovery. The accept
-        // loops do not read this: each ends when its listener closes or its
-        // handle is aborted, which shutdown does.
+        // Start the runtime. The accept loops do not read this: each ends when
+        // its listener closes or its handle is aborted, which shutdown does.
         this.runtime.start().await.map_err(io::Error::other)?;
 
         // â”€â”€ Auto-start peer listener if configured â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

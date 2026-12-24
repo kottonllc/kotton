@@ -2781,7 +2781,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
- "async-trait",
  "base64 0.22.1",
  "bip39",
  "blake3",
@@ -2844,7 +2843,6 @@ dependencies = [
  "kotton-wire",
  "rand 0.8.8",
  "rustix 1.1.4",
- "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -2921,7 +2919,6 @@ dependencies = [
 name = "kotton-grant"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
  "kotton-common",
@@ -3105,9 +3102,7 @@ name = "kotton-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.21.7",
- "core-foundation 0.9.4",
  "curve25519-dalek",
  "ed25519-dalek",
  "futures",
@@ -3125,13 +3120,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "system-configuration",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite 0.21.0",
  "tracing",
  "url",
- "windows 0.58.0",
  "workspace-hack",
  "x25519-dalek",
  "x509-parser",
@@ -6074,27 +6067,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "system-configuration"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c879d448e9d986b661742763247d3693ed13609438cf3d006f51f5368a5ba6b"
-dependencies = [
- "bitflags 2.13.1",
- "core-foundation 0.9.4",
- "system-configuration-sys",
-]
-
-[[package]]
-name = "system-configuration-sys"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
-dependencies = [
- "core-foundation-sys",
- "libc",
 ]
 
 [[package]]

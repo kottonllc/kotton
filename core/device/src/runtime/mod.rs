@@ -2,9 +2,8 @@
 //! `DeviceRuntime` — the machine, running.
 //!
 //! It holds what a node *is while switched on*: its identity and
-//! configuration, the transports and discovery it started, the fingerprint →
-//! user_id routing table, the mount locks, and the lifecycle that starts and
-//! stops all of it.
+//! configuration, the fingerprint → user_id routing table, the mount locks, and
+//! the lifecycle that starts and stops all of it.
 //!
 //! **It reaches no user's data, and that is checkable rather than asserted:**
 //! this crate does not depend on `kotton-store` and names no `UserStore`
@@ -25,8 +24,6 @@ mod provisioning;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(test)]
-mod multi_transport_tests;
-#[cfg(test)]
 mod boot_announces_nothing_tests;
 pub(crate) mod network;
 pub(crate) mod people;
@@ -35,10 +32,9 @@ use crate::config::RuntimeConfig;
 use kotton_peer::Reachability;
 use kotton_record::SchemaRegistry;
 use anyhow::Result;
-use kotton_sys::net::{Connection, Discovery, Transport};
 use kotton_sys::secret::SecretsStore;
 use kotton_secret::SealedCustody;
-use kotton_diag::{Event, EventBus, EventCategory, EventLevel};
+use kotton_diag::EventBus;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -83,9 +79,6 @@ pub struct DeviceRuntime {
     pub(crate) machine_key: ed25519_dalek::SigningKey,
 
     // Network infrastructure
-    pub(crate) transports: Arc<RwLock<Vec<Box<dyn Transport>>>>, // All configured transports
-    pub(crate) discoveries: Arc<RwLock<Vec<Box<dyn Discovery>>>>, // All configured discovery mechanisms
-    pub(crate) active_connections: Arc<Mutex<HashMap<String, Box<dyn Connection>>>>, // peer_id â†’ connection
     pub(crate) accept_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>, // Accept loop tasks
 
     /// How this device is reached by the other devices its user owns: the live
@@ -329,11 +322,6 @@ impl DeviceRuntime {
         devices: Option<kotton_secret::DeviceStore>,
         copy_secrets: Option<kotton_secret::DeviceStore>,
     ) -> Result<Self> {
-        // Validate config
-        config
-            .validate()
-            .map_err(|e| anyhow::anyhow!("Invalid configuration: {}", e))?;
-
         // Every secrets read in this process goes through custody: operational
         // roots the user has a sealed vault for are held in memory here and
         // nowhere else, and everything else passes through to the platform.
@@ -396,9 +384,6 @@ impl DeviceRuntime {
             reach_changed: Arc::new(tokio::sync::Notify::new()),
             device_fingerprint: device_identity.fingerprint,
             machine_key,
-            transports: Arc::new(RwLock::new(Vec::new())),
-            discoveries: Arc::new(RwLock::new(Vec::new())),
-            active_connections: Arc::new(Mutex::new(HashMap::new())),
             accept_tasks: Arc::new(Mutex::new(Vec::new())),
             reachability,
             local_door: Default::default(),
@@ -718,115 +703,6 @@ impl DeviceRuntime {
     /// Check if runtime is started
     pub fn is_started(&self) -> bool {
         *self.started.read().unwrap()
-    }
-
-
-    // ====================
-    // Runtime Methods (business logic that composes platform traits)
-    // ====================
-
-    /// Connect to a peer using the first available compatible transport
-    ///
-    /// Selects a transport based on address type and capability.
-    // TODO: refactor transports to Arc<dyn Transport> so the read guard
-    // can be dropped before the connect() await.  Safe for now: the guard is
-    // read-only, no writer runs concurrently during connect.
-    #[allow(clippy::await_holding_lock)]
-    pub async fn connect_to_peer(
-        &self,
-        peer_id: String,
-        address: &kotton_sys::net::Address,
-    ) -> Result<()> {
-        self.event_bus
-            .publish(Event::with_payload(
-                EventCategory::Network,
-                EventLevel::Info,
-                format!("Connecting to peer {} at {:?}", peer_id, address),
-                serde_json::json!({
-                    "peer_id": peer_id,
-                }),
-            ))
-            .ok();
-
-        // Find compatible transport
-        let transports = self.transports.read().unwrap();
-        let compatible_transport = transports.iter().find(|t| {
-            t.supported_address_types()
-                .contains(&address.address_type())
-        });
-
-        let transport = compatible_transport.ok_or_else(|| {
-            anyhow::anyhow!(
-                "No compatible transport for address type: {:?}",
-                address.address_type()
-            )
-        })?;
-
-        // Establish connection
-        let connection = transport
-            .connect(address)
-            .await
-            .map_err(|e| anyhow::anyhow!("Connection failed: {}", e))?;
-
-        // Store active connection
-        self.active_connections
-            .lock()
-            .await
-            .insert(peer_id.clone(), connection);
-
-        self.event_bus
-            .publish(Event::new(
-                EventCategory::Network,
-                EventLevel::Info,
-                format!("Connected to peer {}", peer_id),
-            ))
-            .ok();
-
-        Ok(())
-    }
-
-    /// Send message to a peer
-    ///
-    /// Uses existing connection or fails if not connected.
-    pub async fn send_message(&self, peer_id: &str, data: &[u8]) -> Result<()> {
-        let connections = self.active_connections.lock().await;
-        let connection = connections
-            .get(peer_id)
-            .ok_or_else(|| anyhow::anyhow!("Not connected to peer: {}", peer_id))?;
-
-        connection
-            .send(data)
-            .await
-            .map_err(|e| anyhow::anyhow!("Send failed: {}", e))?;
-
-        self.event_bus
-            .publish(Event::with_payload(
-                EventCategory::Network,
-                EventLevel::Debug,
-                format!("Sent {} bytes to {}", data.len(), peer_id),
-                serde_json::json!({
-                    "peer_id": peer_id,
-                    "bytes": data.len(),
-                }),
-            ))
-            .ok();
-
-        Ok(())
-    }
-
-    /// Get count of active transports
-    pub fn transport_count(&self) -> usize {
-        self.transports.read().unwrap().len()
-    }
-
-    /// Get count of active connections
-    pub async fn connection_count(&self) -> usize {
-        self.active_connections.lock().await.len()
-    }
-
-    /// Get count of active discovery mechanisms
-    pub fn discovery_count(&self) -> usize {
-        self.discoveries.read().unwrap().len()
     }
 }
 
@@ -1164,20 +1040,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_system_runtime_rejects_invalid_config() {
-        let mut config = RuntimeConfig::default();
-        config.stores = vec![crate::config::StorageConfig::S3 {
-            bucket: "".to_string(), // Invalid: empty bucket
-            region: "us-east-1".to_string(),
-            credentials: None,
-        }];
-
-        let temp = tempfile::tempdir().unwrap();
-        let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, std::sync::Arc::new(kotton_secret::MemorySecrets::new())).await;
-        assert!(runtime.is_err());
-    }
-
-    #[tokio::test]
     async fn test_event_bus_access() {
         let config = RuntimeConfig::default();
         let temp = tempfile::tempdir().unwrap();
@@ -1195,16 +1057,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_config_access() {
-        let config = RuntimeConfig::full_node(std::path::PathBuf::from("/data"));
+        let config = RuntimeConfig { peer_listen_port: Some(7734), ..RuntimeConfig::default() };
         let temp = tempfile::tempdir().unwrap();
-        let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config.clone(), std::sync::Arc::new(kotton_secret::MemorySecrets::new()))
+        let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, std::sync::Arc::new(kotton_secret::MemorySecrets::new()))
             .await
             .unwrap();
 
-        let runtime_config = runtime.config();
-        assert_eq!(runtime_config.transports.len(), 1);
-        assert_eq!(runtime_config.stores.len(), 1);
-        assert!(runtime_config.relay.is_some());
+        assert_eq!(runtime.config().peer_listen_port, Some(7734));
     }
 
     /// A `file` node (`KOTTON_SECRETS=file`) whose `secrets.json` does not parse

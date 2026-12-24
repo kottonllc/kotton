@@ -12,7 +12,7 @@ mocked in tests without touching any higher-layer code.
 | Module           | Key traits                                                                             |
 | ---------------- | -------------------------------------------------------------------------------------- |
 | `auth`           | `AuthenticationProvider`, `RequestAuthProvider`                                        |
-| `crypto`         | `Encryptor`, `Decryptor`, `Signer`, `Verifier`, `Hasher`, `KeyDeriver`, `RandomSource` |
+| `crypto`         | `Signer`, `Verifier`, `Hasher`, `RandomSource`                                         |
 | `crypto_suite`   | `CryptoSuite` — bundles a matched set of crypto primitives                             |
 | `filesystem`     | `Filesystem` — async read/write/metadata                                               |
 | `ipc`            | `IpcConnection`, `IpcListener` — transport-agnostic message passing                    |

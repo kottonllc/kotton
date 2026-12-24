@@ -11,12 +11,11 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use kotton_crypto::ed25519::VerifyingKey;
-use kotton_sys::net::{Address, Transport, TransportError};
+use kotton_sys::net::TransportError;
 use tokio::net::UdpSocket;
 
 use super::beneath::{self, Ceremony, UNSENT_NAME};
 use super::connection::{self, QuicDoorListener};
-use super::QuicTransport;
 use crate::transport::relayed::{FIRST_FRAME_WAIT, MAX_LISTENER_OPENING};
 use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys};
 
@@ -209,9 +208,9 @@ fn every_listener_config() -> Vec<(&'static str, quinn::ServerConfig)> {
 }
 
 /// **The client's hello holds no server name and no protocol name**, under every dial
-/// configuration `beneath` builds, on the direct rung's dial and on every `QuicTransport`'s
-/// connect. The control is the dial's own TLS with the server name and a protocol name turned
-/// on, read the same way: both extensions are found.
+/// configuration `beneath` builds and on the direct rung's dial. The control is the dial's own
+/// TLS with the server name and a protocol name turned on, read the same way: both extensions
+/// are found.
 #[tokio::test]
 async fn a_hello_holds_no_server_name_and_no_protocol_name() {
     // The process's default provider, as every binary installs it at its start.
@@ -230,19 +229,9 @@ async fn a_hello_holds_no_server_name_and_no_protocol_name() {
         })
     })
     .await;
-    let transports: [(&str, QuicTransport); 1] = [("new", QuicTransport::new().unwrap())];
     let mut read = vec![("the direct dial", direct)];
     for (name, config) in every_dial_config() {
         read.push((name, hello_of(raw_dial(config)).await));
-    }
-    for (name, transport) in transports {
-        let extensions = hello_of(|addr| {
-            tokio::spawn(async move {
-                let _ = transport.connect(&Address::Quic(addr)).await;
-            })
-        })
-        .await;
-        read.push((name, extensions));
     }
     for (name, extensions) in read {
         assert!(!extensions.is_empty(), "{name}: the hello was read");
