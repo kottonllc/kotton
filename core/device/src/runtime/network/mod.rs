@@ -2,8 +2,7 @@
 //! Network layer scaffolding for DeviceRuntime
 //!
 //! These modules implement the network-facing capabilities of DeviceRuntime:
-//! transport instantiation, discovery, connection accept loops, and permission
-//! checks.
+//! its listeners, the local-network door, and the connection accept loops.
 //!
 //! `routing.rs` and `lifecycle.rs` are in `device/`, not here. Neither is
 //! network code: routing maps a device fingerprint to the user who owns it, and
@@ -17,14 +16,11 @@
 //!   exist only while the person has opened it.
 //! - `introduction.rs` — the listener a relay's introduction opens for one of the
 //!   person's devices, for one session.
-//! - `transport.rs`, `accept.rs` — scaffolded, not yet wired.
+//! - `accept.rs` — the accept loop a door's listener is served by.
 
 mod accept;
-// `discovery` and `transport` are reachable from `device::lifecycle`, which starts
-// them — the device owns the network, not the reverse.
 pub(crate) mod peer_listener;
 /// The local-network door's socket and beacon, which exist only while it is open.
 pub mod local_door;
 /// The listener an introduction opens: one device, one address, one token, one session.
 pub mod introduction;
-mod permissions;

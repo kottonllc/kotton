@@ -4,8 +4,8 @@
 //!
 //! The local-network door is the only thing that may put this device's name on a LAN,
 //! and only while the person holds it open (`runtime::network::local_door`). This holds
-//! that no `RuntimeConfig` reaches mDNS around it: `full_node`, the preset a standing
-//! `_kotton._tcp` registration would come from, starts and holds no socket on
+//! that starting a runtime does not reach mDNS around it: built from the configuration
+//! every daemon starts from, `RuntimeConfig::default`, it starts and holds no socket on
 //! `:5353` — the port every mDNS registration and browse binds.
 //!
 //! The instrument is the process's own socket table, so the test re-runs its own binary
@@ -14,10 +14,9 @@
 
 #![cfg(target_os = "linux")]
 
-use crate::config::{RuntimeConfig, TransportConfig};
+use crate::config::RuntimeConfig;
 use crate::runtime::DeviceRuntime;
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 const CHILD: &str = "KOTTON_BOOT_ANNOUNCES_NOTHING_CHILD";
@@ -48,22 +47,15 @@ fn mdns_sockets_of_this_process() -> Vec<String> {
     found
 }
 
-/// `full_node` boots, and nothing on `:5353` is ever held: no mDNS registration, no
-/// browse, no discovery mechanism at all.
+/// A runtime boots, and nothing on `:5353` is ever held: no mDNS registration and no
+/// browse.
 #[tokio::test]
-async fn the_full_node_preset_boots_and_registers_no_mdns_service() {
+async fn a_runtime_boots_and_registers_no_mdns_service() {
     if std::env::var_os(CHILD).is_some() {
-        // The preset as shipped, with its listener moved to an ephemeral loopback port
-        // so the test does not contend for 7734. Discovery is left exactly as the preset
-        // names it — that is the thing under test.
         let temp = tempfile::tempdir().unwrap();
-        let mut config = RuntimeConfig::full_node(temp.path().join("store"));
-        config.transports = vec![TransportConfig::Tcp {
-            listen_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-        }];
         let runtime = DeviceRuntime::new_with_secrets(
             temp.path().to_path_buf(),
-            config,
+            RuntimeConfig::default(),
             std::sync::Arc::new(kotton_secret::MemorySecrets::new()),
         )
         .await
@@ -75,19 +67,18 @@ async fn the_full_node_preset_boots_and_registers_no_mdns_service() {
             seen.extend(mdns_sockets_of_this_process());
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        println!("{MARK} {} discoveries {}", seen.len(), runtime.discovery_count());
+        println!("{MARK} {}", seen.len());
         for s in &seen {
             println!("  {s}");
         }
-        assert!(seen.is_empty(), "full_node holds mDNS sockets: {seen:?}");
-        assert_eq!(runtime.discovery_count(), 0, "full_node started a discovery mechanism");
+        assert!(seen.is_empty(), "a booted runtime holds mDNS sockets: {seen:?}");
         return;
     }
 
     let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args([
             "--exact",
-            "runtime::boot_announces_nothing_tests::the_full_node_preset_boots_and_registers_no_mdns_service",
+            "runtime::boot_announces_nothing_tests::a_runtime_boots_and_registers_no_mdns_service",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -96,7 +87,7 @@ async fn the_full_node_preset_boots_and_registers_no_mdns_service() {
         .expect("run the child");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains(&format!("{MARK} 0 discoveries 0")),
+        stdout.contains(&format!("{MARK} 0")),
         "the child did not report a clean boot (exit {:?}):\n{stdout}\n{}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr),

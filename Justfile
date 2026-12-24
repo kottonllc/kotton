@@ -159,8 +159,7 @@ build-all:
 # case — kept raising the dialog anyway.
 #
 # `scope` is domain-tier, so primitive-tier code cannot consult it. mDNS lives in
-# `kotton-net`: its boot path is gated at the domain-tier caller instead
-# (`kotton_device::network::instantiate_discovery`), and the `kotton-net` unit tests
+# `kotton-net`, and starting a runtime does not reach it. The `kotton-net` unit tests
 # that construct a live ServiceDaemon are `#[ignore]`d — they bind :5353, which no
 # env var set here can prevent. `-- --include-ignored` runs them, and bind-check
 # will report the socket when it does.

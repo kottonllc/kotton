@@ -6,7 +6,8 @@ use anyhow::Result;
 use kotton_diag::{Event, EventCategory, EventLevel};
 
 impl DeviceRuntime {
-    /// Start the runtime and all configured services
+    /// Mark the runtime started. It opens no socket: the peer listener and the
+    /// local-network door are opened by their own calls.
     pub async fn start(&self) -> Result<()> {
         // Gate check: use a short scope so the lock is released before any await.
         {
@@ -22,64 +23,6 @@ impl DeviceRuntime {
                 "DeviceRuntime starting",
             ))
             .ok(); // Ignore error if no subscribers
-
-        // Instantiate and start all configured transports
-        let mut transports_vec = Vec::new();
-
-        for (idx, transport_config) in self.config.transports.iter().enumerate() {
-            self.event_bus
-                .publish(Event::new(
-                    EventCategory::Network,
-                    EventLevel::Info,
-                    format!("Initializing transport {}: {:?}", idx, transport_config),
-                ))
-                .ok();
-
-            let instance =
-                crate::network::instantiate_transport(transport_config, &self.event_bus)
-                    .await?;
-
-            // Note: Listener management deferred to daemon integration
-            // Accept loops require Arc<DeviceRuntime> which tests don't provide
-            if instance.listener.is_some() {
-                self.event_bus
-                    .publish(Event::new(
-                        EventCategory::Network,
-                        EventLevel::Debug,
-                        format!(
-                            "Listener created for {} (accept loop deferred to daemon)",
-                            instance.name
-                        ),
-                    ))
-                    .ok();
-            }
-
-            transports_vec.push(instance.transport);
-        }
-
-        // Store initialized transports
-        *self.transports.write().unwrap() = transports_vec;
-
-        // Instantiate and start all configured discovery mechanisms
-        let mut discoveries_vec = Vec::new();
-
-        for (idx, discovery_method) in self.config.discovery.iter().enumerate() {
-            self.event_bus
-                .publish(Event::new(
-                    EventCategory::Network,
-                    EventLevel::Info,
-                    format!("Initializing discovery {}: {:?}", idx, discovery_method),
-                ))
-                .ok();
-
-            let discovery =
-                crate::network::instantiate_discovery(discovery_method, &self.event_bus)
-                    .await?;
-            discoveries_vec.push(discovery);
-        }
-
-        // Store initialized discoveries
-        *self.discoveries.write().unwrap() = discoveries_vec;
 
         *self.started.write().unwrap() = true;
 

@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Addressing for the transports this tree builds
+//! Addressing for a discovered peer
 //!
-//! The `Address` enum is the one type a transport is handed to dial or listen on.
-//! The transports built here read these forms, each its own and no other:
-//! - `Tcp`: the TCP transport, its `SocketAddr`
-//! - `Quic`: the QUIC transports, its `SocketAddr`
-//! - `WebSocket`: the WebSocket transport, its `url` alone
-//!
-//! No transport reads `Udp`, `Http`, `Bluetooth` or `WebRtc`, nor the WebSocket
-//! address's `auth`: a transport handed one of those variants refuses it with
-//! `UnsupportedAddress`, and the WebSocket transport dials and listens without
-//! credentials whatever `auth` holds. `Address` derives `Serialize` and `Deserialize`,
+//! The `Address` enum is what a [`super::Peer`] is listed at, and what the
+//! [`super::Transport`] trait is handed to dial or listen on. Nothing in this tree
+//! implements that trait: the QUIC doors, the dials to them and the relay's circuits
+//! take a socket address or a URL. `Address` derives `Serialize` and `Deserialize`,
 //! so these forms stay as they are; one leaves by a change of its own.
 
 use serde::{Deserialize, Serialize};

@@ -2,10 +2,8 @@
 //! Network discovery implementations
 
 pub mod mdns;
-pub mod r#static;
 
 pub use mdns::{
     advertise_pairing_offer, announce_door, browse_doors, browse_pairing_offers, DiscoveredOffer, DoorAnnouncement, HeardDoor,
     MdnsDiscovery, PairingOffer,
 };
-pub use r#static::StaticDiscovery;

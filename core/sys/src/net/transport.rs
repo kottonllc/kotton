@@ -39,7 +39,7 @@ pub type TransportResult<T> = Result<T, TransportError>;
 pub trait Transport: Send + Sync {
     /// What address types can this transport connect to?
     ///
-    /// Example: TcpTransport returns `[AddressType::Tcp]`
+    /// Example: a TCP transport returns `[AddressType::Tcp]`
     fn supported_address_types(&self) -> &[AddressType];
 
     /// Can this transport listen for incoming connections?

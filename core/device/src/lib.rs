@@ -32,7 +32,6 @@ pub mod users;
 pub mod config;
 pub mod db;
 pub mod identity;
-pub mod network;
 pub mod registry;
 pub mod runtime;
 
@@ -40,8 +39,5 @@ pub use runtime::DeviceRuntime;
 pub use runtime::network::introduction::Introducer;
 pub use runtime::network::local_door::{DoorReading, LocalWay};
 
-pub use config::{
-    DiscoveryMethod, NatNetworkConfig, PermissionConfig, PermissionMode, RelayConfig,
-    RuntimeConfig, StorageConfig, TransportConfig,
-};
+pub use config::{NatNetworkConfig, RuntimeConfig};
 pub use identity::{ensure_device_identity, DeviceIdentity};
