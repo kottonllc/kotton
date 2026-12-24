@@ -167,7 +167,7 @@ async fn section(
                 .map_err(|e| anyhow!("these words would not recover '{user_id}' ({e:#}); {}", unchanged()))?;
             not_seen = (longer.len() > served.len()).then(|| longer[served.len()..].to_vec());
             let longer = kel_store::write_whole(base, user_id, longer)?;
-            keep_delivered_recovery_copies(base, user_id, &bundle, &kotton_crypto::kel_verify::claimable_authorities(&longer))?;
+            keep_delivered_recovery_copies(base, user_id, &bundle)?;
             longer
         }
         (Some((fetched_log, bundle)), true) if !fetched.beside_a_held_log => {

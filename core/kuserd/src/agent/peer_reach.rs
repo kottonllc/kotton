@@ -196,8 +196,7 @@ impl Recovery {
                 message: format!("the key events offered with the recovery copy do not replay: {e}"),
             };
         }
-        let in_force = kotton_crypto::kel_verify::claimable_authorities(&self.chains.chain(user_id.as_str()));
-        match kotton_identity::provisioning::keep_delivered_recovery_copies(&self.base, user_id.as_str(), bundle, &in_force) {
+        match kotton_identity::provisioning::keep_delivered_recovery_copies(&self.base, user_id.as_str(), bundle) {
             Ok(()) => {
                 tracing::info!(peer_did = %peer_did, user_id = %user_id, events = kel.len(), "kept a delivered recovery copy");
                 UserResponse::Ok

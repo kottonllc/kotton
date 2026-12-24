@@ -327,15 +327,10 @@ pub async fn finalize_joined_node(
     }
     // The copies it was handed, kept by the log this node holds now, beside any it had. A log
     // that answers no recovery words has none to keep, and the join stands without them.
-    let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
-    if let Some(bundle) = joined.recovery_bundle.as_deref().filter(|_| !in_force.is_empty()) {
-        kotton_identity::provisioning::keep_delivered_recovery_copies(
-            runtime.base_dir(),
-            user_id,
-            bundle,
-            &in_force,
-        )
-        .map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
+    let answers_words = !kotton_crypto::kel_verify::claimable_authorities(&log).is_empty();
+    if let Some(bundle) = joined.recovery_bundle.as_deref().filter(|_| answers_words) {
+        kotton_identity::provisioning::keep_delivered_recovery_copies(runtime.base_dir(), user_id, bundle)
+            .map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
     }
 
     // A node that was handed no data keys — a vault, a blind payload — cannot
