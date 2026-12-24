@@ -833,8 +833,10 @@ fn revealed_key(event: &KelEvent) -> Option<&[u8; 32]> {
 /// ([`tip_set`]).
 ///
 /// **It commits that phrase's next rung and nothing else.** The other phrases of the set are
-/// retired by it, as kotton-protocol has it (RFC 0003, `identity rotate`: "the other phrases
-/// are retired by it"); [`authorities_retired`] says how many.
+/// retired by it, which is what RFC 0005 says a recovery rotation in the reference does
+/// ("commits one key and drops every other phrase and guardian"); RFC 0003's `identity rotate`
+/// keeps one committed before this phrase standing beneath the rotation, by a rule of parting
+/// the reference does not build. [`authorities_retired`] says how many.
 pub fn rotation_by_phrase(
     chain: &[KelEvent],
     seed32: &[u8; 32],

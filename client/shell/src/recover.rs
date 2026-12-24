@@ -114,9 +114,10 @@ pub fn words_retired(name: &str, retired: u32) -> Option<Out> {
         n => format!("{n} other sets of recovery words made for"),
     };
     Some(Out::Warn {
-        what: format!("⚠ {sets} '{name}' no longer {}.", if retired == 1 { "works" } else { "work" }),
+        what: format!("⚠ {sets} '{name}' no longer {} it.", if retired == 1 { "recovers" } else { "recover" }),
         consequence: format!(
-            "only the words you just used recover it now; `kotton id add-recovery {name}` makes another set"
+            "only the words you just used recover it now: destroy the paper of every other set; \
+             `kotton id add-recovery {name}` makes another set"
         ),
     })
 }
@@ -128,8 +129,8 @@ pub fn nothing_came_back(held_here: bool) -> Out {
     Out::Warn {
         what: "⚠ nothing came back from the vault.".to_string(),
         consequence: if held_here {
-            "most likely because this machine held the identity already, and what the vault keeps is here; \
-             `kotton sync` looks again"
+            "most likely because this machine held the identity already, and what the vault keeps is here or a \
+             sync already running is bringing it; `kotton sync` looks again"
         } else {
             "most likely because no machine of yours had sent it anything; on one that still has your things, \
              `kotton sync` sends them, and then `kotton sync` here brings them back"
