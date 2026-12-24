@@ -940,7 +940,8 @@ drive — your drives: where your things live
 
 USAGE:
   drive create <name> [--on <vault>]   make a drive on one of your vaults
-  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole
+  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole;
+                                       and the line of each vault they live on, to keep with your recovery words
   drive show <name> [--json]           one drive, on each vault it is kept on
   drive move <name> --to <vault> [--from <vault>]
                                        carry a drive, sealed, to another of your vaults
@@ -962,6 +963,10 @@ after the other vault has the drive is finished by running it again. A key the
 vault lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
 and every device's files follow it there.
+
+A machine that holds nothing of yours recovers with your words and the line of
+the vault your things live on, so a move changes the line and not the words:
+`move` prints the new line, and `list` prints the current ones at any time.
 
 `enrol` takes the invite a vault's landlord gave you (`vault invite <name>`
 at theirs): this device meets the vault at the invite's relay, and you type

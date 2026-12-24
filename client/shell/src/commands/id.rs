@@ -426,28 +426,31 @@ pub fn recovery_card(
         "Write both on paper: the 24 words, and the line under them. They are shown this once.".to_string(),
     ));
     out.push(Out::Reveal(phrase.to_string()));
-    for node in copies {
-        match recovery_line(node) {
-            Some((line, addr)) => {
-                out.push(Out::Reveal(line));
-                if !is_dialable_from_a_wiped_device(&addr) {
-                    out.push(Out::Warn {
-                        what: format!("⚠ {addr} is a private address."),
-                        consequence: "a machine on another network cannot reach this vault to recover from it"
-                            .to_string(),
-                    });
-                }
-            }
-            None => out.push(Out::Warn {
-                what: format!("⚠ '{}' keeps a copy, and no address was recorded for it.", node.id),
-                consequence: "it has no line a new machine can dial".to_string(),
-            }),
-        }
-    }
+    out.extend(copies.iter().flat_map(|node| line_said(node, "keeps a copy")));
     out.push(Out::Note(format!(
         "On any machine, `kotton id recover` asks for your name, '{username}', the words and the line."
     )));
     out
+}
+
+/// A vault's line as it is printed for the paper: the line, and a warning where a machine
+/// elsewhere cannot dial the address in it; or, where no address was recorded, that it has
+/// none. `why` says, after the vault's label, what the person keeps the line for.
+pub(super) fn line_said(node: &kotton_wire::peer::PairedNode, why: &str) -> Vec<Out> {
+    let Some((line, addr)) = recovery_line(node) else {
+        return vec![Out::Warn {
+            what: format!("⚠ '{}' {why}, and no address was recorded for it.", node.id),
+            consequence: "it has no line a new machine can dial".to_string(),
+        }];
+    };
+    let mut said = vec![Out::Reveal(line)];
+    if !is_dialable_from_a_wiped_device(&addr) {
+        said.push(Out::Warn {
+            what: format!("⚠ {addr} is a private address."),
+            consequence: "a machine on another network cannot reach this vault to recover from it".to_string(),
+        });
+    }
+    said
 }
 
 /// The vault's line for a node that keeps a copy, and the address in it:

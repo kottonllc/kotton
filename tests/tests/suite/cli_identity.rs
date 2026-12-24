@@ -1137,6 +1137,54 @@ async fn after_a_rotation_the_vault_answers_the_words_it_was_made_with() {
     clean.holds_her_things("the words of the rotation", &recovered).await;
 }
 
+/// **After a drive moves, the words made before the move and the line printed after it recover
+/// everything.** Alice makes her words with two vaults enrolled, then moves `personal`, where
+/// her things live, to the second. `kotton drive move` says the line on her paper has changed
+/// and prints the new one, and `kotton drive list` prints the same line again, with no new
+/// words. Her machine is then gone, and so is the vault she left. A clean machine given the
+/// words and that line brings back every file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_drive_moves_the_words_made_before_and_the_line_printed_after_recover() {
+    let (hers, first) = alice_and_her_vault(true).await;
+    let second = crate::vault::spawn_vault("the second vault").await;
+    let token = hers.env.client.session_token.clone().expect("create_user bound a session");
+    let mut alice = crate::common::connect_when_ready(&hers.env.endpoint, "alice's device").await;
+    alice.authenticate(&token).await.expect("present the session");
+    let (alice, second_id) = crate::vault::enrol_vault(alice, &second, USER, "vault-2").await;
+    drop(alice);
+    let words = hers.adds_words();
+    assert_ne!(words.line, second_id.line(), "the premise: the line on the paper is the first vault's");
+
+    let run = |args: &[&str]| {
+        let out = hers.cli.run(&[&["drive", "--user", USER], args].concat());
+        assert!(out.status.success(), "`kotton drive {}` failed.\n{}", args.join(" "), said(&out));
+        out
+    };
+    let before = run(&["list"]);
+    assert_eq!(the_vaults_line(&String::from_utf8_lossy(&before.stdout)), Some(words.line.clone()), "{}", said(&before));
+
+    let moved = run(&["move", FIRST_DRIVE_NAME, "--to", "vault-2"]);
+    let new_line = the_vaults_line(&String::from_utf8_lossy(&moved.stdout));
+    assert_eq!(new_line, Some(second_id.line()), "the move did not print the new line.\n{}", said(&moved));
+    assert!(said(&moved).contains("recovery paper has changed"), "{}", said(&moved));
+    let listed = run(&["list"]);
+    let printed: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("kotton-instance:vault:"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(printed, [second_id.line()], "the current line, and no other.\n{}", said(&listed));
+    assert!(twenty_four_words(&said(&listed)).is_none(), "`drive list` made words.\n{}", said(&listed));
+    drop(hers);
+    first.stop().await;
+
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&Words { phrase: words.phrase, line: printed[0].clone() });
+    assert!(recovered.ok, "the words and the line printed after the move did not recover.\n{recovered}");
+    clean.holds_her_things("after the move", &recovered).await;
+}
+
 /// **A log an earlier build wrote with a second `id add-recovery` recovers with either set.**
 /// The two events and the copy are built here as that build's `add_recovery_phrase` built
 /// them, step for step, and written where it wrote them; the vault is handed them at its
