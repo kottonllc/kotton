@@ -10,7 +10,9 @@ use wasmtime::component::Resource;
 use super::kotton::app::files::{DirEntry, Host, HostDirectory};
 use super::AppState;
 use crate::file_port::FilePort;
-use crate::limits::OVER_FRAME;
+use crate::limits::{
+    over_listing, over_names, over_path, over_read, LISTING_MAX, OVER_FRAME, PATH_MAX, READ_MAX,
+};
 
 /// A directory an app holds, made from a grant the host checked.
 ///
@@ -41,8 +43,12 @@ impl DirHandle {
     /// The path in the person's tree that `name` is, through this handle.
     ///
     /// `..` is resolved in the name before the root is put before it, so a name that
-    /// climbs is a name beneath the root and no other.
+    /// climbs is a name beneath the root and no other. A name over [`PATH_MAX`] is refused
+    /// as the app wrote it, so that how long the root is makes no difference it could see.
     fn resolve(&self, name: &str) -> Result<String, String> {
+        if name.len() > PATH_MAX {
+            return Err(over_path());
+        }
         let name = in_tree(name);
         if let Some(only) = &self.only {
             if name[1..] != *only {
@@ -183,12 +189,21 @@ impl HostDirectory for AppState {
         self.directory(&this).is_ok_and(|h| h.writable)
     }
 
-    async fn read(&mut self, this: Resource<DirHandle>, path: String) -> Result<Vec<u8>, String> {
+    async fn read(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>, String> {
         let handle = self.directory(&this)?;
         let at = handle.to_read(&path)?;
+        if length as usize > READ_MAX {
+            return Err(over_read());
+        }
         handle
             .port
-            .read(at)
+            .read(at, offset, length)
             .await
             .map_err(|e| failed("read", &path, &["not found"], e))
     }
@@ -232,6 +247,8 @@ impl HostDirectory for AppState {
         &mut self,
         this: Resource<DirHandle>,
         path: String,
+        after: Option<String>,
+        limit: u32,
     ) -> Result<Vec<DirEntry>, String> {
         let handle = self.directory(&this)?;
         // A handle on one file has nothing beneath it to list, whatever is at that name.
@@ -239,26 +256,53 @@ impl HostDirectory for AppState {
             return Err(format!("permission denied: '{}' is a file", handle.label));
         }
         let at = handle.to_read(&path)?;
-        let children = handle
-            .port
-            .list(at)
-            .await
-            .map_err(|e| failed("list-entries", &path, &[], e))?;
-        // The store names a child by itself. The app gets a name it can pass back.
-        let folder = to_object_key(&path);
-        Ok(children
-            .into_iter()
-            .map(|child| DirEntry {
-                name: if folder.is_empty() {
-                    child.name
-                } else {
-                    format!("{folder}/{}", child.name)
-                },
-                is_dir: child.is_dir,
-                size: child.size,
-                modified: child.modified,
-            })
-            .collect())
+        if limit == 0 || limit > LISTING_MAX {
+            return Err(over_listing());
+        }
+        // The store names a child by itself. The app gets a name it can pass back, here as
+        // `after` and to the other verbs as a path.
+        let mut beneath = to_object_key(&path);
+        if !beneath.is_empty() {
+            beneath.push('/');
+        }
+        let mut after = match after {
+            None => None,
+            Some(name) if name.len() > PATH_MAX => return Err(over_path()),
+            Some(name) => Some(
+                name.strip_prefix(&beneath)
+                    .ok_or("'after' is not a name in this folder")?
+                    .to_string(),
+            ),
+        };
+        // The daemon ends a page where its frame would be too long, and the app is promised
+        // that a short list is the last. So its list is made of as many pages as it takes.
+        let mut entries: Vec<DirEntry> = Vec::new();
+        let mut names = 0;
+        loop {
+            let left = limit - entries.len() as u32;
+            let page = handle
+                .port
+                .list(at.clone(), after, left)
+                .await
+                .map_err(|e| failed("list-entries", &path, &[], e))?;
+            after = page.entries.last().map(|child| child.name.clone());
+            for child in page.entries.into_iter().take(left as usize) {
+                let name = format!("{beneath}{}", child.name);
+                names += name.len();
+                if names > READ_MAX {
+                    return Err(over_names());
+                }
+                entries.push(DirEntry {
+                    name,
+                    is_dir: child.is_dir,
+                    size: child.size,
+                    modified: child.modified,
+                });
+            }
+            if !page.more || after.is_none() || entries.len() == limit as usize {
+                return Ok(entries);
+            }
+        }
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

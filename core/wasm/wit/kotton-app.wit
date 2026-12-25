@@ -19,6 +19,9 @@ package kotton:app;
 /// granted, each as a `directory` handle, and every read or write is relative to
 /// one of those handles. An app holding no handle can name no file, and an app
 /// holding one cannot name past its root.
+///
+/// What one call may ask for is bounded, and an `err` past a bound starts with
+/// `over the limit: ` and says the bound. A path is at most 4096 bytes.
 interface files {
   /// One immediate child of a listed directory.
   record dir-entry {
@@ -52,10 +55,14 @@ interface files {
     /// `err("permission denied: ...")`. Ask before offering a save button.
     writable: func() -> bool;
 
-    /// Read the full contents of a file.
-    read: func(path: string) -> result<list<u8>, string>;
+    /// Read at most `length` bytes of a file, from `offset`.
+    ///
+    /// Fewer than `length` come back only at the end of the file, and none at or
+    /// past it. So a file is read whole by asking for the next range until one
+    /// comes back short. `length` is at most 4194304 (4 MiB).
+    read: func(path: string, offset: u64, length: u32) -> result<list<u8>, string>;
 
-    /// Create or overwrite a file.
+    /// Create or overwrite a file. One call carries the whole of it.
     write: func(path: string, data: list<u8>) -> result<_, string>;
 
     /// Delete a file. `err("not found")` if no file was there.
@@ -67,8 +74,15 @@ interface files {
     /// deleted. `err("already exists")` if a file or a folder is at the path.
     create-dir: func(path: string) -> result<_, string>;
 
-    /// List the immediate children of `path`, in no particular order.
-    list-entries: func(path: string) -> result<list<dir-entry>, string>;
+    /// List at most `limit` of the immediate children of `path`, in the order
+    /// of the bytes of their names.
+    ///
+    /// With `after`, a `name` this folder's listing gave, the list starts at the
+    /// first child after it, whether or not that child is still there. A list
+    /// shorter than `limit` is the last. `limit` is from 1 to 1024. The names of
+    /// one list are at most 4194304 bytes together, which 1024 names of the
+    /// longest path fit in; ask for fewer where a list would be over.
+    list-entries: func(path: string, after: option<string>, limit: u32) -> result<list<dir-entry>, string>;
   }
 
   /// The roots this app holds, one handle each. Empty means the app was granted

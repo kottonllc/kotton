@@ -99,7 +99,8 @@ async fn asked_to_read(env: &mut TestEnv, app_id: &str, names: &[&str]) -> Value
 }
 
 /// **The bytes an app reads are the bytes the person kept**, in the folder it was granted and
-/// in a folder inside that one, and they are what the person's own read of the file answers.
+/// in a folder inside that one, and they are what the person's own read of the file answers. The
+/// probe asks for 100 bytes at a time, so the first file is read in three ranges.
 ///
 /// Multi-threaded because `Cli::run` blocks until its child exits, and the daemon the child
 /// talks to is in this process.
@@ -113,6 +114,8 @@ async fn an_app_reads_the_bytes_a_person_kept() {
         let own = env.client.read_file(USER, &format!("/{GRANTED}/{name}")).await.expect("the person's own read");
         assert_eq!(own, kept, "{name}, as the person reads it");
     }
+    assert_eq!(report["reads"][0]["ranges"], 3, "{report}");
+    assert_eq!(report["reads"][1]["ranges"], 1, "{report}");
 }
 
 /// **A file outside the granted folder is not an app's to read**, by a name that climbs out of

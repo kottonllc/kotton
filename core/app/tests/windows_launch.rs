@@ -108,9 +108,10 @@ impl Files {
 
 #[async_trait::async_trait]
 impl PersonalTree for Files {
-    async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+    async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
         self.asked(path);
-        self.kept.get(path).cloned().ok_or_else(|| "not found".to_owned())
+        let kept = self.kept.get(path).ok_or_else(|| "not found".to_owned())?;
+        Ok(kept.iter().skip(offset as usize).take(length as usize).copied().collect())
     }
     async fn write(&self, path: &str, _: &[u8]) -> Result<(), String> {
         self.asked(path);
@@ -124,7 +125,7 @@ impl PersonalTree for Files {
         self.asked(path);
         Err("this tree is only read".to_owned())
     }
-    async fn list(&self, path: &str) -> Result<Vec<RunnerDirEntry>, String> {
+    async fn list(&self, path: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
         self.asked(path);
         Err("this tree lists nothing".to_owned())
     }

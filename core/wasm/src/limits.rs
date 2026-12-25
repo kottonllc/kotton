@@ -8,8 +8,12 @@
 //! - **Memory.** [`store_limits`] caps the app's linear memory and tables. Growth past the
 //!   cap is refused, as it is when an operating system has no more to give.
 //! - **The host's side.** What a call queues ([`Queue`]), the handles an app holds
-//!   ([`HANDLES_MAX`]), one frame to the daemon ([`FRAME_MAX`]) and the app's standard error
-//!   ([`APP_STDERR_MAX`]) are each capped by a constant here.
+//!   ([`HANDLES_MAX`]), one frame to the daemon ([`FRAME_MAX`]), one frame from it
+//!   ([`DAEMON_FRAME_MAX`]) and the app's standard error ([`APP_STDERR_MAX`]) are each capped
+//!   by a constant here.
+//! - **What one files call asks for.** The bytes of a read ([`READ_MAX`]), the entries of a
+//!   listing ([`LISTING_MAX`]) and a path ([`PATH_MAX`]). The daemon holds the same three
+//!   itself, because the runner is where an app's code runs.
 //!
 //! A queue is emptied into the answer to its call, or dropped when the call fails, so its caps
 //! are one call's. The exception is what an app asks for in `on-surface-error`: that has no
@@ -24,24 +28,26 @@
 //!   16 KiB of raises), 128 of the call's arguments, which is the engine's own default for one
 //!   call, and 64 of the frame. A file write that is sent holds 189: the queues, 48 of the
 //!   file, 64 of its base64 string and 64 of the frame.
+//! - **29 MiB while it takes a file read:** the queues, 6 of the daemon's frame, 6 of the
+//!   base64 string and 4 of the file. No frame it reads is over 16.
 //! - **77 MiB while it answers:** the queues and the frame.
 //!
 //! The daemon, reading the frames this runner writes, holds at most:
 //!
 //! - **176 MiB for a file write:** 64 of the frame, 64 of the base64 string and 48 of the file.
-//! - **587 MiB for an answer with every queue full:** 55 of the frame, and 532 while it is
-//!   decoded, because each byte of a patch is a number in the JSON and is held as 32 bytes
-//!   until the whole answer is read.
+//! - **52 MiB for an answer with every queue full:** 23 of the frame, and 29 while it is
+//!   decoded, where its patches are one: 16 of the base64 string, 12 of the patch and 1 of
+//!   the launches.
 //!
 //! These count the bytes in a buffer; one that grew may have as much again reserved. The
 //! daemon's cap is on a frame's bytes and not on what they decode to.
 //!
 //! # Not bounded here
 //!
-//! What the daemon sends in answer to a call, a file read or a listing, has no cap of its own,
-//! and neither has what is made of it in either process. A call carries a whole file until the
-//! contract has ranged reads and writes. A file's name is bounded only as an argument, and is
-//! copied while it is resolved; those copies are not in the sums.
+//! A write is still one call that carries a whole file, so a file over [`FRAME_MAX`]'s share
+//! is not an app's to write. What the store opens to answer a call is the store's: a file not
+//! yet packed is opened whole for each range of it, and a folder is listed whole for each
+//! page of it. Neither is in the sums.
 //!
 //! `KOTTON_GUEST_CALL_DEADLINE_MS` (30 000 unset) and `KOTTON_GUEST_MEMORY_MAX_MB` (256
 //! unset) set the first two. The rest are constants and not settings.
@@ -77,12 +83,62 @@ pub(crate) const FRAME_MAX: usize = 64 * 1024 * 1024;
 pub(crate) const OVER_FRAME: &str =
     "over the limit: this call is larger than the 67108864 bytes one frame to the daemon may be";
 
+/// The bytes of one frame the daemon writes to the runner, its newline included: an op, or
+/// the answer to a host call.
+///
+/// The daemon writes no longer a frame than this (`MAX_RUNNER_STDIN` in
+/// `core/app/src/daemon/apps.rs`, which is at most as large). The largest answers are a file
+/// read and a listing, each under 6 MiB. The rest is room for the first frame, which carries
+/// an app's manifest and its grants, and for a message.
+pub(crate) const DAEMON_FRAME_MAX: usize = 16 * 1024 * 1024;
+
+/// Why a runner sent a frame over [`DAEMON_FRAME_MAX`] ends.
+pub(crate) const OVER_DAEMON_FRAME: &str =
+    "over the limit: the daemon sent a frame larger than the 16777216 bytes one may be";
+
+/// The bytes one file read may ask for. A larger file is read in ranges.
+///
+/// It holds a photo or a long document in one call, and crosses in base64 as 5.6 MiB, so it
+/// fits a frame of the daemon's with room to spare.
+pub(crate) const READ_MAX: usize = 4 * 1024 * 1024;
+
+/// The entries one listing may ask for. A larger folder is listed in pages.
+///
+/// It is more than a window shows. The names of one listing may be [`READ_MAX`] bytes, which
+/// is this many of the longest path, so every folder an app can name its way through pages.
+pub(crate) const LISTING_MAX: u32 = 1024;
+
+/// The bytes of a path an app passes, which is what Linux takes for one.
+pub(crate) const PATH_MAX: usize = 4096;
+
+const _: () = assert!(LISTING_MAX as usize * PATH_MAX == READ_MAX);
+
+/// What an app is told of a read over [`READ_MAX`].
+pub(crate) fn over_read() -> String {
+    format!("over the limit: one read may ask for {READ_MAX} bytes")
+}
+
+/// What an app is told of a listing of no entries, or of more than [`LISTING_MAX`].
+pub(crate) fn over_listing() -> String {
+    format!("over the limit: one listing may ask for 1 to {LISTING_MAX} entries")
+}
+
+/// What an app is told of a listing whose names are over [`READ_MAX`] bytes together.
+pub(crate) fn over_names() -> String {
+    format!("over the limit: the names of one listing may be {READ_MAX} bytes; ask for fewer")
+}
+
+/// What an app is told of a path over [`PATH_MAX`].
+pub(crate) fn over_path() -> String {
+    format!("over the limit: a path may be {PATH_MAX} bytes")
+}
+
 /// The patches one call may commit, with any that `on-surface-error` left for it. So it is for
 /// [`RAISES`] and [`LAUNCHES`].
 ///
 /// A call renders once, or once for each of its surfaces, so thousands is far past any use.
 /// The 12 MiB is the patches' own bytes: a list of 10,000 rows at a kibibyte of elements each
-/// fits, and a byte is at most four on the wire, so they take at most 48 of a frame's 64 MiB.
+/// fits, and they cross in base64, so they take at most 17 of a frame's 64 MiB.
 pub(crate) const PATCHES: QueueLimit = QueueLimit {
     what: "patches",
     count: 4096,

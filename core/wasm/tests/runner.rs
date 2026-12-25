@@ -15,15 +15,15 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{RunnerInput, RunnerOp, RunnerOutput, SurfaceHandle};
 
-/// An app that reads `today.md` through its first directory when it is sent `!read`, and
-/// commits what it was answered: the file, or the error.
+/// An app that reads 64 bytes of `today.md` from the seventh through its first directory when
+/// it is sent `!read`, and commits what it was answered: the bytes, or the error.
 fn reads_a_file() -> Vec<u8> {
     guest::app(
         r#"(import "kotton:app/files" "preopens" (func $preopens (param i32)))
-           (import "kotton:app/files" "[method]directory.read" (func $read (param i32 i32 i32 i32)))
+           (import "kotton:app/files" "[method]directory.read" (func $read (param i32 i32 i32 i64 i32 i32)))
            (data (i32.const 96) "today.md")"#,
         r#"(call $preopens (global.get $ret))
-           (call $read (i32.load (i32.load (global.get $ret))) (i32.const 96) (i32.const 8) (global.get $ret))
+           (call $read (i32.load (i32.load (global.get $ret))) (i32.const 96) (i32.const 8) (i64.const 7) (i32.const 64) (global.get $ret))
            (call $say (i32.load offset=4 (global.get $ret)) (i32.load offset=8 (global.get $ret)))"#,
     )
 }
@@ -339,6 +339,36 @@ fn a_call_over_one_frame_is_refused_to_the_app_and_not_sent() {
     assert_eq!(runner.said(), b"still here");
 }
 
+/// The limit on what the daemon sends, through the process: a frame of exactly the cap is read,
+/// and one a byte over ends the runner, which says so on its standard error.
+#[test]
+fn a_frame_over_the_cap_ends_the_runner() {
+    const CAP: usize = 16 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stderr");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut runner = Runner::start_writing_to(file.into(), &guest::app("", ""), &[], |_| {});
+    assert!(matches!(runner.answer(), RunnerOutput::Launched { .. }));
+
+    // A whole frame, and spaces before its newline.
+    let msg = "still here".into();
+    let op = RunnerOp::Message { msg };
+    let message = serde_json::to_string(&RunnerMessage { op }).unwrap();
+    let frame = |len: usize| format!("{message}{}", " ".repeat(len - message.len()));
+    runner.write(&frame(CAP - 1));
+    assert_eq!(runner.said(), b"still here");
+    runner.write(&frame(CAP));
+    let mut answered = String::new();
+    runner.stdout.read_line(&mut answered).unwrap();
+    assert_eq!(answered, "", "it answered a frame over the cap");
+    assert!(!runner.child.wait().unwrap().success());
+    let said = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        said.contains("over the limit: ") && said.contains(&CAP.to_string()),
+        "{said}"
+    );
+}
+
 /// A file is read by asking the daemon, at the path beneath the handle, and by nothing
 /// else: the person's directory is a path the runner was sent and does not open.
 #[test]
@@ -354,6 +384,8 @@ fn a_file_is_read_by_asking_the_daemon() {
     });
     let read = RunnerFileVerb::Read {
         path: "/notes/today.md".into(),
+        offset: 7,
+        length: 64,
     };
     assert_eq!(runner.call(), RunnerHostCall::Files { verb: read });
     runner.reply(RunnerHostReply::FileContent {

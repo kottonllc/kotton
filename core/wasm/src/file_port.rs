@@ -13,6 +13,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::host_channel::{unrelated_reply, RunnerChannel};
 
+/// Some of a directory's children, in the order of the bytes of their names.
+pub struct Page {
+    pub entries: Vec<RunnerDirEntry>,
+    /// Whether others come after the last of these.
+    pub more: bool,
+}
+
 /// The person's own tree.
 ///
 /// Every `path` is absolute in that tree (`/notes/a.md`). The sandbox made it, from an
@@ -20,16 +27,16 @@ use crate::host_channel::{unrelated_reply, RunnerChannel};
 /// it. The daemon holds the path to its own record of the grant before it asks the store.
 #[async_trait::async_trait]
 pub trait FilePort: Send + Sync {
-    /// A file's whole contents.
-    async fn read(&self, path: String) -> Result<Vec<u8>, String>;
+    /// At most `length` bytes of a file from `offset`, and none at or past its end.
+    async fn read(&self, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     /// Create or overwrite a file.
     async fn write(&self, path: String, data: Vec<u8>) -> Result<(), String>;
     /// Delete a file. `Err("not found")` when there was none.
     async fn delete(&self, path: String) -> Result<(), String>;
     /// Make an empty folder. `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: String) -> Result<(), String>;
-    /// A directory's immediate children.
-    async fn list(&self, path: String) -> Result<Vec<RunnerDirEntry>, String>;
+    /// At most `limit` of a directory's immediate children, those after the name `after`.
+    async fn list(&self, path: String, after: Option<String>, limit: u32) -> Result<Page, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: String) -> Result<Option<RunnerPathKind>, String>;
 }
@@ -75,8 +82,13 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    async fn read(&self, path: String) -> Result<Vec<u8>, String> {
-        match self.ask(RunnerFileVerb::Read { path }).await? {
+    async fn read(&self, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        let verb = RunnerFileVerb::Read {
+            path,
+            offset,
+            length,
+        };
+        match self.ask(verb).await? {
             RunnerHostReply::FileContent { data } => Ok(data),
             other => Err(unrelated_reply("files.read", &other)),
         }
@@ -97,9 +109,12 @@ where
             .await
     }
 
-    async fn list(&self, path: String) -> Result<Vec<RunnerDirEntry>, String> {
-        match self.ask(RunnerFileVerb::List { path }).await? {
-            RunnerHostReply::FileEntries { entries } => Ok(entries),
+    async fn list(&self, path: String, after: Option<String>, limit: u32) -> Result<Page, String> {
+        match self
+            .ask(RunnerFileVerb::List { path, after, limit })
+            .await?
+        {
+            RunnerHostReply::FileEntries { entries, more } => Ok(Page { entries, more }),
             other => Err(unrelated_reply("files.list-entries", &other)),
         }
     }
@@ -121,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
         let err = StdioFilePort::new(answering(opened()))
-            .read("/notes/today.md".into())
+            .read("/notes/today.md".into(), 0, 1)
             .await
             .unwrap_err();
         names_only(&err, "files.read", "MessageOpened", &[OPENED]);

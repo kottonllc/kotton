@@ -17,10 +17,12 @@
 use kotton_wire::runner::{
     RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerOp, RunnerOutput,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::Mutex;
 
-use crate::limits::{FRAME_MAX, OVER_FRAME};
+use crate::limits::{DAEMON_FRAME_MAX, FRAME_MAX, OVER_DAEMON_FRAME, OVER_FRAME};
 
 /// The runner's stdin and stdout, owned once. Generic, so a test drives it in memory.
 pub struct RunnerChannel<R, W> {
@@ -30,6 +32,9 @@ pub struct RunnerChannel<R, W> {
 struct Streams<R, W> {
     reader: BufReader<R>,
     writer: W,
+    /// The daemon sent a frame over the cap. What follows in the stream is the rest of that
+    /// frame, so nothing more is written, and the runner ends when it has an answer to write.
+    ended: bool,
 }
 
 /// What an app is told when the daemon answered `call` with a reply of another kind:
@@ -53,6 +58,9 @@ pub enum ChannelError {
     Undecodable { column: usize },
     /// The frame would be longer than the 64 MiB a frame may be. None of it was written.
     OverLimit,
+    /// The daemon's frame is longer than the 16 MiB one of its frames may be. It was read no
+    /// further, and this channel answers nothing after it.
+    Ended,
 }
 
 /// The frame that asks the daemon for `call`, of at most `most` bytes. One that is over is
@@ -152,6 +160,7 @@ impl std::fmt::Display for ChannelError {
                 write!(f, "a frame that could not be decoded, at column {column}")
             }
             Self::OverLimit => write!(f, "{OVER_FRAME}"),
+            Self::Ended => write!(f, "{OVER_DAEMON_FRAME}"),
         }
     }
 }
@@ -166,13 +175,14 @@ where
             io: Mutex::new(Streams {
                 reader: BufReader::new(reader),
                 writer,
+                ended: false,
             }),
         }
     }
 
     /// Read the next frame as `T`. The init frame and the ops after it are different
     /// shapes on one stream, and the caller says which it expects. Blank lines are
-    /// skipped.
+    /// skipped. A line over the cap (`DAEMON_FRAME_MAX`) ends the channel.
     pub async fn next_frame<T: serde::de::DeserializeOwned>(&self) -> Result<T, ChannelError> {
         Self::read(&mut *self.io.lock().await).await
     }
@@ -180,18 +190,23 @@ where
     async fn read<T: serde::de::DeserializeOwned>(
         io: &mut Streams<R, W>,
     ) -> Result<T, ChannelError> {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match io.reader.read_line(&mut line).await {
+            let mut frame = (&mut io.reader).take(DAEMON_FRAME_MAX as u64 + 1);
+            match frame.read_until(b'\n', &mut line).await {
                 Ok(0) => return Err(ChannelError::Eof),
+                Ok(read) if read > DAEMON_FRAME_MAX => {
+                    io.ended = true;
+                    return Err(ChannelError::Ended);
+                }
                 Ok(_) => {}
                 Err(e) => return Err(ChannelError::Fault(format!("read: {e}"))),
             }
-            if line.trim().is_empty() {
+            if line.trim_ascii().is_empty() {
                 continue;
             }
-            return serde_json::from_str(line.trim())
+            return serde_json::from_slice(line.trim_ascii())
                 .map_err(|e| ChannelError::Undecodable { column: e.column() });
         }
     }
@@ -203,6 +218,9 @@ where
     }
 
     async fn write(io: &mut Streams<R, W>, frame: &[u8]) -> Result<(), ChannelError> {
+        if io.ended {
+            return Err(ChannelError::Ended);
+        }
         let fault = |e: std::io::Error| ChannelError::Fault(format!("write: {e}"));
         io.writer.write_all(frame).await.map_err(fault)?;
         io.writer.flush().await.map_err(fault)
@@ -456,6 +474,31 @@ mod tests {
         assert!(OVER_FRAME.contains(&FRAME_MAX.to_string()));
         channel.round_trip(call()).await.unwrap();
         assert_eq!(*asked.lock().unwrap(), vec![call()]);
+    }
+
+    /// **A daemon's frame over the cap ends the channel.** What waits for it is told, and
+    /// nothing is written after it, so the runner has no answer to give and ends. One of
+    /// exactly the cap is read.
+    #[tokio::test]
+    async fn a_frame_over_the_cap_ends_the_channel() {
+        let reply = serde_json::to_string(&RunnerMessage {
+            op: RunnerOp::HostReply { reply: opened() },
+        })
+        .unwrap();
+        // Spaces before the newline, to `len` bytes with it.
+        let padded = |len: usize| format!("{reply}{}\n", " ".repeat(len - 1 - reply.len()));
+        let (channel, _) = writing(padded(DAEMON_FRAME_MAX));
+        channel.round_trip(call()).await.unwrap();
+
+        let (channel, asked) = writing(padded(DAEMON_FRAME_MAX + 1));
+        let err = channel.round_trip(call()).await.unwrap_err();
+        assert!(err.contains(OVER_DAEMON_FRAME), "{err}");
+        assert!(OVER_DAEMON_FRAME.contains(&DAEMON_FRAME_MAX.to_string()));
+        channel.round_trip(call()).await.unwrap_err();
+        let answer = RunnerOutput::SurfaceErrorHandled;
+        let ended = channel.emit(&answer).await.unwrap_err();
+        assert!(matches!(ended, ChannelError::Ended));
+        assert_eq!(asked.lock().unwrap().len(), 1, "it wrote after the end");
     }
 
     #[tokio::test]
