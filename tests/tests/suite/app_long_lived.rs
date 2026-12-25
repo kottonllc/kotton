@@ -3,7 +3,7 @@
 //!
 //! A long-lived app's runner subprocess is kept alive across multiple
 //! `app_message` calls. These tests verify subprocess reuse, lazy spawn,
-//! crash recovery, and teardown on uninstall.
+//! crash recovery, and teardown on update and on uninstall.
 //!
 //! Tests that mutate `MOCK_RUNNER_MODE` use `#[serial_test::serial]`.
 
@@ -147,6 +147,38 @@ async fn long_lived_crash_respawns_on_next_message() {
         result.is_ok(),
         "app_message should succeed after daemon respawns the crashed runner, got: {result:?}"
     );
+}
+
+/// An update by the same publisher ends the app's running instance: the next message is
+/// answered by a new process, whose counter starts again.
+#[tokio::test]
+#[serial]
+async fn an_update_ends_the_running_instance() {
+    let mut env = TestEnv::spawn_with_mock_runner_authed().await;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
+    let signed = |manifest: &str| kotton_app::app_signature::signed_manifest(manifest, STUB_WASM, &key).unwrap();
+    let (app_id, _, _) = env
+        .client
+        .app_install_approving_all(USER, signed(LONG_LIVED_MANIFEST), STUB_WASM.to_vec())
+        .await
+        .expect("app_install");
+
+    let ping = || r#"{"type":"ping"}"#.to_string();
+    env.client.app_message(&app_id, ping()).await.expect("the first message starts the runner");
+    let running = env.client.app_message(&app_id, ping()).await.expect("the second message");
+    let running = extract_counter(&running).expect("a counter");
+
+    env.client
+        .app_install_approving_all(USER, signed(&LONG_LIVED_MANIFEST.replace("0.1.0", "0.2.0")), STUB_WASM.to_vec())
+        .await
+        .expect("the update");
+    let apps = env.client.app_list().await.expect("app_list");
+    let app = apps.iter().find(|a| a.app_id == app_id).expect("still installed");
+    assert!(!app.running, "the instance is live after the update");
+
+    let after = env.client.app_message(&app_id, ping()).await.expect("a message after the update");
+    let after = extract_counter(&after).expect("a counter");
+    assert!(after < running, "one process answers before and after the update ({running}, then {after})");
 }
 
 /// Uninstalling a long-lived app should tear down its running instance.

@@ -2553,7 +2553,7 @@ async fn answer_request(
                 )
                 .map_err(std::io::Error::other)?
             };
-            kotton_app::daemon::apps::app_install(
+            let installed = kotton_app::daemon::apps::app_install(
                 &user_db,
                 base,
                 &user_id,
@@ -2563,7 +2563,15 @@ async fn answer_request(
                 runtime.secrets(),
                 approved,
             )
-            .await
+            .await?;
+            // An app reaches what a person approved for it: an instance that is live holds the
+            // body and the reach it started with, so an update ends it, as an uninstall does.
+            if let UserResponse::AppInstalled { app_id, .. } = &installed {
+                if let Some(mut instance) = live_instances.lock().await.remove(app_id) {
+                    kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
+                }
+            }
+            Ok(installed)
         }
         UserRequest::AppUninstall { app_id } => {
             // If a long-lived runner is active, send on-terminate before uninstalling.

@@ -1356,6 +1356,49 @@ fn manifest_path_for(base: &Path, app_id: &str) -> PathBuf {
     base.join("apps").join(app_id).join("manifest.toml")
 }
 
+/// The path of the database an app keeps its own records in.
+fn app_data_path_for(base: &Path, app_id: &str) -> PathBuf {
+    base.join("app_data").join(format!("{app_id}.db"))
+}
+
+/// Remove an app's database and the files SQLite keeps beside it. One that is not there is
+/// removed already.
+async fn remove_app_data(base: &Path, app_id: &str) -> io::Result<()> {
+    let db = app_data_path_for(base, app_id);
+    for beside in ["", "-wal", "-shm", "-journal"] {
+        let mut file = db.clone().into_os_string();
+        file.push(beside);
+        match fs::remove_file(&file).await {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(io::Error::other(format!("could not remove the data of {app_id}: {e}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the app installed under `app_id` is signed by `publisher`: its manifest, as it is
+/// on disk, names that key and carries that key's signature over itself and the body beside
+/// it. A file that is missing or does not read is not signed by anyone.
+async fn installed_is_signed_by(base: &Path, app_id: &str, publisher: &str) -> bool {
+    let Ok(manifest_toml) = fs::read_to_string(manifest_path_for(base, app_id)).await else {
+        return false;
+    };
+    let Ok(code) = fs::read(wasm_path_for(base, app_id)).await else {
+        return false;
+    };
+    let Ok(manifest) = AppManifest::from_toml(&manifest_toml) else {
+        return false;
+    };
+    match (&manifest.publisher_did, &manifest.publisher_signature) {
+        (Some(did), Some(signature)) => {
+            did == publisher && crate::app_signature::verify(did, signature, &manifest_toml, &code).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Current UTC timestamp as an ISO 8601 / RFC 3339 string.
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
@@ -1978,10 +2021,12 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
 /// 3. Verify the publisher's signature over the manifest and the code if `[publisher]` is
 ///    present (`crate::app_signature`), refusing a signed manifest with no canonical form;
 ///    warn if absent
-/// 4. Write `manifest.toml` to `{base}/apps/{app_id}/manifest.toml`
+/// 4. If the id is installed, refuse unless the installed app and this one are signed by the
+///    same publisher
 /// 5. Write `.wasm` bytes to `{base}/apps/{app_id}/app.wasm`
-/// 6. Insert row in `app_registry`
-/// 7. Register each `handler_for` NSID in `handler_registry`
+/// 6. Insert row in `app_registry`, then write `{base}/apps/{app_id}/manifest.toml`
+/// 7. Remove the grants stored for the id, and register each `handler_for` NSID in
+///    `handler_registry`
 /// 8. Build + sign a `GrantEnvelope` over **`approved`** — never over what the
 ///    manifest declared
 /// 9. Persist the envelope in `app_grant_envelopes`
@@ -2061,6 +2106,23 @@ pub async fn app_install(
         }
     }
 
+    // Over an installed id this is an update, and only the publisher that signed the
+    // installed app may make one. The new manifest's signature is checked above, so what is
+    // left is that the installed one is signed by the same key.
+    if ardb::get_wasm_hash(user_db, &app_id).await?.is_some() {
+        let same_publisher = match &manifest.publisher_did {
+            Some(did) => installed_is_signed_by(base, &app_id, did).await,
+            None => false,
+        };
+        if !same_publisher {
+            return Err(io::Error::other(format!(
+                "install refused: {app_id} is already installed, and an update is signed by the \
+                 publisher that signed the installed app — uninstall it first with \
+                 `app rm {app_id}`, which removes its data too"
+            )));
+        }
+    }
+
     // Create per-app directory and write files
     let wasm_path = wasm_path_for(base, &app_id);
     let manifest_path = manifest_path_for(base, &app_id);
@@ -2120,6 +2182,10 @@ pub async fn app_install(
     // leaves the old row beside the old manifest rather than beside this one. The insert
     // needs nothing of the file but its path, which the row does not hold.
     fs::write(&manifest_path, manifest_toml.as_bytes()).await?;
+
+    // An app reaches what a person approved for it: the grants stored under this id go
+    // before this approval's is stored, so its reach is this approval's alone.
+    grant_db::delete_envelopes_for_app(user_db, &app_id).await?;
 
     // Register handler_for entries in the handler registry
     for nsid in &manifest.app.handler_for {
@@ -2906,17 +2972,22 @@ async fn rebind_legacy_envelopes(
 
 /// Uninstall a WASM app.
 ///
-/// Removes the WASM file, the manifest, the `app_registry` row, and all
-/// handler entries for this app.
+/// Removes the app's data, the WASM file, the manifest, the `app_registry` row, and all
+/// handler entries and grants for this app. The data goes first: if it cannot be removed the
+/// app is still installed, and the uninstall can be asked for again.
 pub async fn app_uninstall(
     user_db: &Arc<SqlitePool>,
     base: &Path,
     app_id: String,
 ) -> io::Result<UserResponse> {
-    let deleted = ardb::delete_app(user_db, &app_id).await?;
-    if !deleted {
+    if ardb::get_wasm_hash(user_db, &app_id).await?.is_none() {
         return Ok(UserResponse::AppNotFound { app_id });
     }
+    // Only an app id names a data file.
+    if kotton_schemas::AppId::new(app_id.as_str()).is_ok() {
+        remove_app_data(base, &app_id).await?;
+    }
+    ardb::delete_app(user_db, &app_id).await?;
 
     // Remove files (best-effort — don't fail if already gone)
     let _ = fs::remove_file(wasm_path_for(base, &app_id)).await;
@@ -3269,11 +3340,7 @@ async fn prepare_launch(
     // Per-app record isolation is this line: the host derives the path from the
     // app id it resolved, and the guest never names it. Not encrypted at rest —
     // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
-    let app_data_path = base
-        .join("app_data")
-        .join(format!("{app_id}.db"))
-        .to_string_lossy()
-        .into_owned();
+    let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     // What the user approved at install. Not `manifest.capabilities` — that is
     // what the app asked for, and reading the request as the grant is the defect
@@ -4260,11 +4327,7 @@ pub async fn app_message(
     // Per-app record isolation is this line: the host derives the path from the
     // app id it resolved, and the guest never names it. Not encrypted at rest —
     // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
-    let app_data_path = base
-        .join("app_data")
-        .join(format!("{app_id}.db"))
-        .to_string_lossy()
-        .into_owned();
+    let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     let approved = approved_for(user_db, &app_id).await;
     let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
@@ -9133,6 +9196,177 @@ desc    = "The folder this editor reads and saves files in."
             "the first instance is gone from the map, not left behind the failed launch"
         );
     }
+
+    // ── Installing over an id, and uninstalling ──────────────────────────────
+
+    const LEDGER: &str = "com.example.ledger";
+
+    fn key(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// The ledger's manifest at `version`, signed over `code` by `publisher` if there is one.
+    fn ledger(version: &str, code: &[u8], publisher: Option<u8>) -> String {
+        let manifest = format!(
+            "[app]\nid = \"{LEDGER}\"\nname = \"Ledger\"\nversion = \"{version}\"\n\n\
+             [[capabilities]]\nid = \"home\"\ntype = \"vfs-tree\"\naccess = [\"read\"]\ndefault = \"/notes\"\n"
+        );
+        match publisher {
+            Some(seed) => crate::app_signature::signed_manifest(&manifest, code, &key(seed)).expect("signed"),
+            None => manifest,
+        }
+    }
+
+    /// A person with an identity, and their database as the daemon's own migrations make it.
+    async fn a_person_and_their_database() -> (tempfile::TempDir, Arc<SqlitePool>) {
+        let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kuserd/migrations_user");
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory db");
+        sqlx::migrate::Migrator::new(migrations).await.expect("read").run(&db).await.expect("migrated");
+        (a_person_with_files("trip-notes.md"), Arc::new(db))
+    }
+
+    /// Install `manifest` and `code` for the person, who approves reading `at`.
+    async fn install_at(base: &Path, db: &Arc<SqlitePool>, manifest: String, code: &[u8], at: &str) -> io::Result<UserResponse> {
+        let shapes = AppManifest::from_toml(&manifest).unwrap().vfs_shapes();
+        let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), at.into())], vec![]).unwrap();
+        app_install(db, base, OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
+    }
+
+    /// Every file under `dir`, with its bytes.
+    fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if entry.is_dir() {
+                found.extend(files(&entry));
+            } else {
+                found.insert(entry.clone(), std::fs::read(&entry).unwrap());
+            }
+        }
+        found
+    }
+
+    /// The registry's rows and the grants stored, as they are in the database.
+    async fn recorded(db: &Arc<SqlitePool>) -> (Vec<(String, String, String, String, String)>, Vec<(String, String)>) {
+        let rows = sqlx::query_as("SELECT app_id, version, installed_at, wasm_hash, approved_json FROM app_registry")
+            .fetch_all(db.as_ref())
+            .await
+            .unwrap();
+        let grants = sqlx::query_as("SELECT app_id, envelope_json FROM app_grant_envelopes")
+            .fetch_all(db.as_ref())
+            .await
+            .unwrap();
+        (rows, grants)
+    }
+
+    /// Install the ledger signed by `first`, then hold that one signed by `second` is refused
+    /// over it, and that nothing on disk or in the database changed.
+    async fn refused_over(first: Option<u8>, second: Option<u8>) {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", first), b"one", "/notes").await.expect("the first install");
+        let before = (files(tmp.path()), recorded(&db).await);
+        assert_eq!((before.1 .0.len(), before.1 .1.len()), (1, 1), "one row and one grant");
+
+        let err = install_at(tmp.path(), &db, ledger("2.0.0", b"two", second), b"two", "/journal")
+            .await
+            .expect_err("an install over another's id");
+        assert!(err.to_string().contains(&format!("uninstall it first with `app rm {LEDGER}`")), "{err}");
+        assert_eq!((files(tmp.path()), recorded(&db).await), before, "a refused install changed something");
+    }
+
+    #[tokio::test]
+    async fn an_install_over_another_publishers_app_is_refused() {
+        refused_over(Some(1), Some(2)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_install_over_a_signed_app_is_refused() {
+        refused_over(Some(1), None).await;
+    }
+
+    #[tokio::test]
+    async fn a_signed_install_over_an_unsigned_app_is_refused() {
+        refused_over(None, Some(1)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_install_over_an_unsigned_app_is_refused() {
+        refused_over(None, None).await;
+    }
+
+    /// **The installed app's signature is checked, not only the key it names**: over a body
+    /// the installed manifest's signature does not cover, that key's update is refused.
+    #[tokio::test]
+    async fn an_update_over_a_body_the_publisher_did_not_sign_is_refused() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        std::fs::write(wasm_path_for(tmp.path(), LEDGER), b"other").unwrap();
+        let before = (files(tmp.path()), recorded(&db).await);
+        install_at(tmp.path(), &db, ledger("2.0.0", b"two", Some(1)), b"two", "/journal")
+            .await
+            .expect_err("the installed app is not signed by its key");
+        assert_eq!((files(tmp.path()), recorded(&db).await), before, "a refused install changed something");
+    }
+
+    /// **An app reaches what a person approved for it**: the same publisher's update goes
+    /// ahead, and what the app then reaches is the update's approval alone.
+    #[tokio::test]
+    async fn an_update_by_the_same_publisher_reaches_only_what_was_approved_for_it() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        install_at(tmp.path(), &db, ledger("2.0.0", b"two", Some(1)), b"two", "/journal").await.expect("updated");
+
+        let rows = recorded(&db).await.0;
+        let envelopes = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap();
+        assert_eq!((rows.len(), rows[0].1.as_str()), (1, "2.0.0"));
+        assert_eq!(std::fs::read(wasm_path_for(tmp.path(), LEDGER)).unwrap(), b"two");
+        assert_eq!(envelopes.len(), 1, "the update's grant and no other: {envelopes:?}");
+        let run = RunnerInput {
+            manifest_toml: String::new(),
+            wasm_path: String::new(),
+            app_data_path: String::new(),
+            envelopes,
+            approved: approved_for(&db, LEDGER).await,
+            revoked_ids: vec![],
+            trusted_issuers: vec![],
+            kel_keys: vec![],
+            user_vfs_path: Some("/base/users/owner/data".into()),
+            occupant: false,
+            roots: None,
+            op: RunnerOp::Message { msg: String::new() },
+        };
+        let reach = PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap();
+        assert!(reach.allows(&CapabilityKind::Read, "/journal/a.md"));
+        assert!(!reach.allows(&CapabilityKind::Read, "/notes/a.md"), "the update reaches what it was not approved for");
+    }
+
+    /// **Uninstalling an app removes its data**, SQLite's files beside it with it and another
+    /// app's left, and an install after it starts with none.
+    #[tokio::test]
+    async fn an_uninstall_leaves_no_data_and_an_install_after_it_starts_with_none() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let data = app_data_path_for(tmp.path(), LEDGER);
+        let folder = data.parent().unwrap().to_path_buf();
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
+        std::fs::create_dir_all(&folder).unwrap();
+        for beside in ["", "-wal", "-shm", "-journal"] {
+            std::fs::write(folder.join(format!("{LEDGER}.db{beside}")), b"records").unwrap();
+        }
+        let neighbour = app_data_path_for(tmp.path(), EDITOR);
+        std::fs::write(&neighbour, b"the editor's").unwrap();
+
+        let answer = app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        assert!(matches!(answer, UserResponse::AppUninstalled), "{answer:?}");
+        assert_eq!(files(&folder).into_keys().collect::<Vec<_>>(), vec![neighbour.clone()]);
+        assert_eq!(recorded(&db).await, (vec![], vec![]));
+
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(2)), b"one", "/notes").await.expect("installed anew");
+        assert_eq!(files(&folder).into_keys().collect::<Vec<_>>(), vec![neighbour]);
+        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("no data file is no error");
+    }
 }
 
 #[cfg(test)]
@@ -9239,8 +9473,12 @@ mod bound_from_record_tests {
     #[tokio::test]
     async fn an_install_whose_insert_fails_leaves_the_old_manifest() {
         let base = tempfile::tempdir().unwrap();
-        // No `app_registry` here, so the insert fails.
+        // An `app_registry` that says what is installed and has no column to insert a name in.
         let pool = Arc::new(sqlx::SqlitePool::connect(":memory:").await.expect("in-memory db"));
+        sqlx::query("CREATE TABLE app_registry (app_id TEXT PRIMARY KEY, wasm_hash TEXT)")
+            .execute(pool.as_ref())
+            .await
+            .expect("create app_registry");
         let manifest = |default: &str| {
             format!(
                 "[app]\nid = \"com.example.order\"\nname = \"Order\"\nversion = \"1.0.0\"\n\n\
@@ -9255,8 +9493,8 @@ mod bound_from_record_tests {
         let approved = ApprovedCapabilities::from_bindings(&shapes, &[], Vec::new()).unwrap();
         let err = super::app_install(&pool, base.path(), "", moved, b"code".to_vec(), None, &NoSecrets, approved)
             .await
-            .expect_err("an insert into no table");
-        assert!(err.to_string().contains("app_registry"), "{err}");
+            .expect_err("an insert the table does not take");
+        assert!(err.to_string().contains("app_registry has no column"), "{err}");
         assert_eq!(std::fs::read_to_string(&on_disk).unwrap(), manifest("/notes"));
     }
 
