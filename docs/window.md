@@ -25,10 +25,7 @@ tree only what the preview uses, without that tree's history, which stays where 
 depends on this tree by a pinned commit, so a change here reaches one of them only through a
 pull request there that moves the pin.
 
-Four lines of this differ from the protocol's decision as it reads: it cuts a repository as a
-move with its history, it gives the desk and the first-party apps a repository of their own,
-it has no row for `kotton-files`, and it keeps the app contract in `kotton-protocol`. A change to its wording is proposed there and is a
-maintainer's to merge; this page follows whatever that settles. The desk's directory is laid
+This is the protocol's decision as it reads. The desk's directory is laid
 out so that moving it to a repository of its own is a move and nothing else.
 
 Not settled here: whether, on Windows, the preview runs any app but the desk and Files.
