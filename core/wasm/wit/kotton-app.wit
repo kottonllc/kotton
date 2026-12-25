@@ -81,7 +81,9 @@ interface files {
     /// first child after it, whether or not that child is still there. A list
     /// shorter than `limit` is the last. `limit` is from 1 to 1024. The names of
     /// one list are at most 4194304 bytes together, which 1024 names of the
-    /// longest path fit in; ask for fewer where a list would be over.
+    /// longest path fit in; ask for fewer where a list would be over. Paging while
+    /// the folder changes gives no entry twice, and can miss a name made at or
+    /// before the one last returned.
     list-entries: func(path: string, after: option<string>, limit: u32) -> result<list<dir-entry>, string>;
   }
 

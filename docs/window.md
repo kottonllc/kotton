@@ -94,6 +94,13 @@ children after a name, in the order of the bytes of their names, and a list shor
 asked for is the last. The daemon ends a page where the frame that carries it would be over
 4 MiB, and the sandbox host asks on until it has what the app asked for.
 
+**A path is measured beneath the folder granted.** The sandbox host measures the name an app
+passes, before the folder's own path is put in front of it. The daemon measures the whole path
+the runner sent, against the cap added to the length of the longest path the app was granted, so
+with several grants it measures beneath the longest. Both measure the name a list starts after
+by itself, without the folder it is in. A child whose own name is over the cap is listed and
+cannot be named back, as a path or as `after`.
+
 **A write is still one call that carries the whole file.** It crosses to the daemon in base64,
 so the largest an app can write is just under 48 MiB; a larger one is refused before it is
 encoded.
@@ -110,7 +117,7 @@ With every cap at its most, for one app and beside its own memory in the engine:
 | The runner | it takes a file read | 29 MiB: 13 of queues, 6 of the frame, 6 of the base64, 4 of the file |
 | The runner | it answers | 77 MiB: 13 of queues, 64 of the frame |
 | The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
-| The daemon | it answers a file read | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
+| The daemon | it answers a read of a file already packed | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
 | The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
 
 The daemon's caps are on a frame's bytes, and not on what they decode to. What the store opens
@@ -171,7 +178,12 @@ and the trust of the daemon's own executable, and from nowhere else.
   [`windows.md`](windows.md) lists what that run is to hold.
 - The caps on what an app may cost (above) are each held by a test at its boundary, except that
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
-  its own, have tests on Unix only.
+  its own, have tests on Unix only. That an app whose first frame is over the cap does not start
+  has no launch test.
+- Owed before the switch is turned on: the store reads a file that is not yet packed whole for
+  each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
+  bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
+  it decodes it by kind.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, tells an app that is
   not the desk neither the person's name nor their identifier, and adds nothing to the

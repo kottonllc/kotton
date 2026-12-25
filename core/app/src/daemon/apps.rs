@@ -751,7 +751,8 @@ fn now_rfc3339() -> String {
 /// The process is started with `--long-lived`; initialization is sent as a
 /// newline-terminated JSON line, then subsequent messages use `RunnerMessage`.
 pub struct LongLivedInstance {
-    pub stdin: tokio::io::BufWriter<RunnerStdin>,
+    /// Written by [`Self::write`] alone, so that every frame is one [`runner_frame`] capped.
+    stdin: tokio::io::BufWriter<RunnerStdin>,
     pub stdout: BufReader<RunnerStdout>,
     child: RunnerChild,
     /// Every surface this instance holds, launch surface first (RFC-0087).

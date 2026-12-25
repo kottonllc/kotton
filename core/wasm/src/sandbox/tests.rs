@@ -860,6 +860,55 @@ async fn a_folder_is_listed_a_page_at_a_time() {
     }
 }
 
+/// **A name of the longest a path may be is paged past in any folder**: `after` is measured
+/// as the daemon measures it, by the child's own name, and one byte more is refused.
+#[tokio::test]
+async fn the_longest_name_is_paged_past_in_a_nested_folder() {
+    let longest = "a".repeat(PATH_MAX);
+    let files = [format!("/notes/in/{longest}"), "/notes/in/b".into()];
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "x")).collect();
+    let mut state = over(&Tree::holding(&files), "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let mut after = None;
+    for name in [format!("in/{longest}"), "in/b".into()] {
+        let page = state.list_entries(lent(&dir), "in".into(), after, 1).await;
+        let page: Vec<_> = page.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(page, [name]);
+        after = page.into_iter().next();
+    }
+    let longer = Some(format!("in/{longest}a"));
+    let listed = state.list_entries(lent(&dir), "in".into(), longer, 1).await;
+    assert_eq!(listed.err().unwrap(), limits::over_path());
+}
+
+/// **The daemon's refusal past a bound reaches the app as it came**, and only words that
+/// start as the contract says one does, up to a length.
+#[tokio::test]
+async fn a_refusal_of_the_daemons_past_a_bound_is_told_to_the_app() {
+    let bound = "over the limit: a path may be 4096 bytes".to_string();
+    let filled = |bytes: usize| format!("{bound:a<bytes$}");
+    for (message, told) in [
+        (bound.clone(), true),
+        (filled(256), true),
+        (filled(257), false),
+        (format!("/clinic/2f9c: {bound}"), false),
+        ("over the limit".into(), false),
+    ] {
+        let port = StdioFilePort::new(answering(RunnerHostReply::FileFailed {
+            message: message.clone(),
+        }));
+        let ports = Ports {
+            files: Some(Arc::new(port)),
+            ..Ports::default()
+        };
+        let mut state = AppState::new(&manifest(""), approved(both("/notes")), ports);
+        let dir = the_one(&mut state).await;
+        let why = state.read(lent(&dir), "a".into(), 0, 1).await.unwrap_err();
+        let hidden = "files.read 'a': the host could not do this";
+        assert_eq!(why, if told { message.as_str() } else { hidden });
+    }
+}
+
 /// The names of one listing are held up to their cap, however many pages they came in.
 #[tokio::test]
 async fn the_names_of_one_listing_are_bounded() {

@@ -182,7 +182,8 @@ where
 
     /// Read the next frame as `T`. The init frame and the ops after it are different
     /// shapes on one stream, and the caller says which it expects. Blank lines are
-    /// skipped. A line over the cap (`DAEMON_FRAME_MAX`) ends the channel.
+    /// skipped. A line over the cap (`DAEMON_FRAME_MAX`) ends the channel, and a channel
+    /// that ended reads nothing more.
     pub async fn next_frame<T: serde::de::DeserializeOwned>(&self) -> Result<T, ChannelError> {
         Self::read(&mut *self.io.lock().await).await
     }
@@ -190,6 +191,9 @@ where
     async fn read<T: serde::de::DeserializeOwned>(
         io: &mut Streams<R, W>,
     ) -> Result<T, ChannelError> {
+        if io.ended {
+            return Err(ChannelError::Ended);
+        }
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -499,6 +503,8 @@ mod tests {
         let ended = channel.emit(&answer).await.unwrap_err();
         assert!(matches!(ended, ChannelError::Ended));
         assert_eq!(asked.lock().unwrap().len(), 1, "it wrote after the end");
+        let read = channel.next_frame::<RunnerMessage>().await.unwrap_err();
+        assert!(matches!(read, ChannelError::Ended), "it read after the end");
     }
 
     #[tokio::test]

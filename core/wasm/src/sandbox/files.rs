@@ -11,7 +11,7 @@ use super::kotton::app::files::{DirEntry, Host, HostDirectory};
 use super::AppState;
 use crate::file_port::FilePort;
 use crate::limits::{
-    over_listing, over_names, over_path, over_read, LISTING_MAX, OVER_FRAME, PATH_MAX, READ_MAX,
+    over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
 };
 
 /// A directory an app holds, made from a grant the host checked.
@@ -85,14 +85,21 @@ impl DirHandle {
     }
 }
 
+/// What the contract says an error past a bound starts with.
+const OVER: &str = "over the limit: ";
+
+/// The bytes of a refusal past a bound that an app is told. Each names one bound, in fewer.
+const OVER_WORDS_MAX: usize = 256;
+
 /// What the app is told when the daemon could not do `verb` on `name`.
 ///
-/// `promised` is what the contract says the verb answers, and passes as it came. So does
-/// [`OVER_FRAME`], which the host says of a call it did not make. Any other words are the
-/// store's and can hold the path the handle does not tell, so they go to the log and the app
-/// is told which of its own names failed.
+/// `promised` is what the contract says the verb answers, and passes as it came. So does a
+/// refusal past a bound, the daemon's or the host's own, up to [`OVER_WORDS_MAX`]. Any other
+/// words are the store's and can hold the path the handle does not tell, so they go to the
+/// log and the app is told which of its own names failed.
 fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
-    if words == OVER_FRAME || promised.contains(&words.as_str()) {
+    let over = words.starts_with(OVER) && words.len() <= OVER_WORDS_MAX;
+    if over || promised.contains(&words.as_str()) {
         return words;
     }
     tracing::warn!(%verb, %words, "a files call failed");
@@ -267,12 +274,13 @@ impl HostDirectory for AppState {
         }
         let mut after = match after {
             None => None,
-            Some(name) if name.len() > PATH_MAX => return Err(over_path()),
-            Some(name) => Some(
-                name.strip_prefix(&beneath)
-                    .ok_or("'after' is not a name in this folder")?
-                    .to_string(),
-            ),
+            // The child's own name is what the daemon is sent and measures, so it is what is
+            // measured here.
+            Some(name) => match name.strip_prefix(&beneath) {
+                None => return Err("'after' is not a name in this folder".into()),
+                Some(child) if child.len() > PATH_MAX => return Err(over_path()),
+                Some(child) => Some(child.to_string()),
+            },
         };
         // The daemon ends a page where its frame would be too long, and the app is promised
         // that a short list is the last. So its list is made of as many pages as it takes.
