@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kotton_app::daemon::apps::{
-    app_install, app_launch, AppHost, LongLivedInstance, PersonalTree, RegisteredUser,
+    app_install, app_launch, AppHost, LongLivedInstance, PersonalTree,
 };
 use kotton_diag::service::EventBus;
 use kotton_schemas::{AppManifest, ApprovedCapabilities};
@@ -167,9 +167,6 @@ impl AppHost for Host {
     fn events(&self) -> &Arc<EventBus> {
         &self.events
     }
-    fn registered_users(&self) -> Vec<RegisteredUser> {
-        vec![RegisteredUser { user_id: USER.to_owned(), display_name: None }]
-    }
     fn secrets(&self) -> &dyn SecretsStore {
         &NoKeys
     }
@@ -306,7 +303,6 @@ impl Desk {
             self.app_id.clone(),
             args,
             Some(USER.to_owned()),
-            None,
         );
         tokio::time::timeout(PATIENCE, launched)
             .await

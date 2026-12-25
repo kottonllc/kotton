@@ -20,7 +20,7 @@ pub(crate) struct NewIdentity {
     /// (`device_users::mint_user_id`) and never shows it.
     pub user_id: String,
     /// The credential the identity is sealed under.
-    pub passphrase: String,
+    pub passphrase: kotton_wire::ipc::SecretText,
     /// What the desktop calls the person; `None` from a door that asks for no
     /// name (the CLI's, which names the id instead). The registry's write
     /// normalises it (`device_users::register`); the window's door also
@@ -66,7 +66,7 @@ pub(crate) async fn create_user(
         Ok(held) => held,
         Err(refused) => return Ok(refused.answer(&user_id)),
     };
-    let created = runtime.create_user(&user_id, &passphrase).await;
+    let created = runtime.create_user(&user_id, passphrase.expose()).await;
     let answered =
         created_answer(runtime, users, gates, &held, user_dbs, event_log_tasks, base, &user_id, display_name, created, sessions, stands)
             .await;

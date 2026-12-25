@@ -7,7 +7,6 @@
 //! the standing through `DeviceRuntime` and names no key.
 
 use super::*;
-use kotton_app::daemon::apps::OccupantHost as _;
 use kotton_wire::ipc::{LockMode, StandingState};
 
 const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
@@ -90,23 +89,9 @@ async fn unlocked(ctx: &AgentContext, user_id: &str) -> Conn {
     }
 }
 
-/// The lock screen's door: `OccupantHost::unlock_with_pin`.
-async fn unlocked_at_the_lock_screen(ctx: &AgentContext, user_id: &str) {
-    let host = occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-    );
-    host.unlock_with_pin(user_id, PASSPHRASE).await.expect("the lock screen opens");
+/// The window's door: `front_door::unlock`.
+async fn unlocked_at_the_window(ctx: &AgentContext, user_id: &str) {
+    front_door::unlock(ctx, user_id, PASSPHRASE).await.expect("the window's door opens");
 }
 
 /// The time custody holds `user_id` open until, as their standing must read it.
@@ -152,12 +137,12 @@ async fn alice_and_a_joined_bob_started(base: &Path, keeps: fn(&str) -> bool) ->
 }
 
 /// **An unlock at either door arms and stands.** In one run at `UnlockWithPin` and in its own
-/// run at the lock screen's door: after the unlock the person stands, and their standing's
+/// run at the window's door: after the unlock the person stands, and their standing's
 /// time is the window custody holds them open for. A second unlock while they stand leaves
 /// the standing's identity as it was, and its time the window's.
 #[tokio::test]
 async fn an_unlock_at_either_door_arms_and_stands() {
-    for door in ["UnlockWithPin", "the lock screen"] {
+    for door in ["UnlockWithPin", "the window"] {
         let temp = a_base();
         let daemon = created_then_booted(temp.path(), memory(), &["alice"]).await;
         let ctx = daemon.agent_context();
@@ -165,7 +150,7 @@ async fn an_unlock_at_either_door_arms_and_stands() {
         let unlock = || async {
             match door {
                 "UnlockWithPin" => drop(unlocked(&ctx, "alice").await),
-                _ => unlocked_at_the_lock_screen(&ctx, "alice").await,
+                _ => unlocked_at_the_window(&ctx, "alice").await,
             }
         };
         unlock().await;

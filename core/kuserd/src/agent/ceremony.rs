@@ -72,7 +72,7 @@ pub struct Ceremonies {
     pub base: PathBuf,
     pub db: Arc<SqlitePool>,
     pub record_stores: RecordStores,
-    /// How a person comes to stand, for the lock screen's unlock
+    /// How a person comes to stand, at an unlock
     /// (`custody_window::open_person`).
     pub stands: super::standing::Stands,
     pub pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
@@ -369,40 +369,17 @@ impl Ceremonies {
         self.running.lock().await.remove(&user_id);
     }
 
-    /// The app the ceremony's frames go to, and the store to read it from.
-    ///
-    /// The `shell` designation in the user's own `app_roles` — the same reading
-    /// that decides whether a host call is serviced at all. Not a value any
-    /// caller supplies: a guest that could name the target could aim a push at
-    /// another app.
-    async fn shell_app(&self, user_id: &str) -> Option<(String, Arc<SqlitePool>)> {
-        let user_db = super::dispatch::user_db_named(
-            &self.runtime,
-            &self.user_dbs,
-            &self.base,
-            user_id,
-        )
-        .await
-        .ok()?;
-        let app_id = kotton_app::daemon::db::role_db::get_role(&user_db, "shell")
-            .await
-            .ok()
-            .flatten()?;
-        Some((app_id, user_db))
-    }
-
-    /// Hand one pairing frame to the shell, as an `on-message` push.
+    /// Hand one pairing frame to the desk, as an `on-message` push.
     async fn push(&self, user_id: &str, state: RunnerPairingState) {
         self.push_frame(user_id, PAIRING_FRAME_KIND, &state).await;
     }
 
-    /// Hand one frame of any sender to the shell.
+    /// Hand one frame of any sender to the desk, where the one that is up is `user_id`'s.
     ///
     /// Named-frame rather than pairing-shaped, because there is a second
     /// sender: joining a network pushes its own states on the same channel
-    /// under [`JOINING_FRAME_KIND`]. Everything below this line — resolving the
-    /// shell designation, building the three hosts, handing the message over —
-    /// is common to both and is not duplicated.
+    /// under [`JOINING_FRAME_KIND`]. Everything below this line — building the
+    /// hosts, handing the message over — is common to both and is not duplicated.
     pub(crate) async fn push_frame<T: serde::Serialize>(
         &self,
         user_id: &str,
@@ -416,15 +393,10 @@ impl Ceremonies {
                 return;
             }
         };
-        let Some((app_id, user_db)) = self.shell_app(user_id).await else {
-            tracing::warn!(kind, "a host frame had nowhere to go: no app holds the shell designation");
-            return;
-        };
         let host = super::app_host::app_host(
             &self.events,
             &self.surface,
             self.runner.as_path(),
-            &self.base,
             self.secrets.as_ref(),
             &self.users,
             self.hand_overs.clone(),
@@ -443,19 +415,16 @@ impl Ceremonies {
             &self.device_db,
             &self.connected_peers,
         );
-        if let Err(e) = kotton_app::daemon::apps::app_message(
+        if let Err(e) = kotton_app::daemon::apps::tell_the_desk(
             &host,
-            &user_db,
-            &self.base,
             Arc::clone(&self.live_instances),
-            app_id.clone(),
+            Some(user_id),
             msg,
-            Some(user_id.to_string()),
             Some(&occupant),
         )
         .await
         {
-            tracing::warn!(%app_id, kind, "could not hand a host frame to the shell: {e}");
+            tracing::warn!(kind, "could not hand a host frame to the desk: {e}");
         }
     }
 }

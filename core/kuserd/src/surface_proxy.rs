@@ -52,10 +52,9 @@
 //!
 //! What this buys is not tidiness. Given an app id, `kuid` could decide which
 //! surface is the desktop by comparing it against a hardcoded
-//! `"sh.kotton.shell"` — the designation losing to a constant in the process
-//! least entitled to hold it, which `launch_designated_shell` exists to end
-//! (`agent/compositor.rs`). With no app id on this wire there is nothing to
-//! compare.
+//! `"sh.kotton.shell"`, which any installed app may also carry: the desk is the
+//! program the daemon started as one, and only the daemon knows which that is.
+//! With no app id on this wire there is nothing to compare.
 //!
 //! ## What is sent before a compositor attaches
 //!
@@ -228,9 +227,9 @@ pub const NO_DESK: &str =
 ///   primary path (`guest/sdk/kotton-app/src/render.rs`). The
 ///   shell's own boot is `commit_css` (a `0x01` document establishing `<head>`
 ///   and an empty `<body>`) followed by `commit_component` (a `0x02` batch
-///   against that body) — two patches, measured on the welcome screen's boot.
+///   against that body) — two patches, measured on its boot.
 ///   Keeping "the latest" there delivers the batch without the document it
-///   mutates, which is the welcome screen not drawing. `kuid` says the same
+///   mutates, which is the desk not drawing. `kuid` says the same
 ///   thing from its side about its own buffer: *"a surface may send multiple
 ///   patches before Open fires … so we queue all of them and replay in order"*
 ///   (`core/kuid/src/main.rs`).

@@ -71,7 +71,7 @@ pub trait UserResources: Send + Sync + 'static {
     /// segments are in place, from the one function both sync entry points
     /// share. The engine does not know what the copies are; the host does. The
     /// one there is today is the display name every device caches beside its
-    /// user id so a lock screen can greet the person before their store opens
+    /// user id so the window can ask for the person by name before their store opens
     /// (`TASK-a-persons-name-travels-with-their-identity`): the name is a sealed
     /// record in the store, and a pass is how a record another device wrote
     /// arrives here.

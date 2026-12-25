@@ -17,18 +17,10 @@
 /// remains for the replication paths, which legitimately address one.
 pub const LOCAL_MOUNT: &str = "local";
 
-/// What `kuserd` logs when the window is gone and the daemon is staying up.
+/// What `kuserd` logs when it is stopping because the person closed the window.
 ///
-/// Whatever started the daemon with a window waits on the daemon, so the only thing it can
-/// say about the window is what it reads in the daemon's output. The sentence is one
-/// constant so that `kuserd` logs it and a launcher matches it: a *convention between two
-/// processes*, which is what this crate is for.
-pub const KUID_LEFT_LINE: &str = "the window closed; the daemon is still running";
-
-/// What `kuserd` logs when it is stopping because the person quit.
-///
-/// The other half of [`KUID_LEFT_LINE`], and read by a launcher for the same
-/// reason: it is how a person reading the terminal can tell *the daemon ended
+/// Read by a launcher, so it is one constant: a *convention between two processes*, which
+/// is what this crate is for. It is how a person reading the terminal can tell *the daemon ended
 /// because I asked it to* from *the daemon died*.
 pub const DAEMON_QUIT_LINE: &str = "Quit Kotton: the daemon is stopping";
 

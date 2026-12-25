@@ -10,7 +10,6 @@
 //! root to it.
 
 use super::*;
-use kotton_app::daemon::apps::OccupantHost as _;
 use kotton_common::crypto::kdf_labels;
 use kotton_sys::secret::{SecretsError, SecretsResult};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,55 +167,35 @@ fn alices_roots(written: Vec<String>) -> Vec<String> {
     written.into_iter().filter(|label| Keychain::is_alices_root(label)).collect()
 }
 
-/// **The lock screen's door opens the same way** — `open_session`, reached
-/// through `OccupantHost::unlock_with_pin`.
+/// **The window's door opens the same way**: `front_door::unlock`.
 #[tokio::test]
-async fn the_lock_screen_door_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
+async fn the_windows_door_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     alice_created(temp.path(), &keychain).await;
     let daemon = booted(temp.path(), &keychain).await;
     let ctx = daemon.agent_context();
-    let host = occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-    );
 
     keychain.locked.store(true, Ordering::SeqCst);
-    host.unlock_with_pin("alice", PASSPHRASE).await.expect("the unlock opens from the copy");
+    front_door::unlock(&ctx, "alice", PASSPHRASE).await.expect("the unlock opens from the copy");
     assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
     assert_eq!(sessions_for(&ctx, "alice"), 1, "the session the credential opened is kept");
     assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
 }
 
-/// What the compositor decides on when the shell starts: the user database the
-/// window would open, through the call `compositor.rs` makes. `Locked` is the
-/// arm that draws the unlock screen; anything else is "no shell can start".
-async fn what_the_window_meets(ctx: &AgentContext) -> io::Error {
+/// Why the one loaded person's database does not open, by the call `compositor.rs` makes.
+async fn why_the_database_is_shut(ctx: &AgentContext) -> io::Error {
     match dispatch::user_db_for_compositor(&ctx.runtime, &ctx.users, &ctx.user_dbs, &ctx.base).await {
-        Ok(_) => panic!("the user database opened; the window would draw the desk"),
+        Ok(_) => panic!("the user database opened; it was meant to be shut"),
         Err(e) => e,
     }
 }
 
-/// **After a boot over a keychain that cannot be read, the window offers the
-/// unlock screen** — the error the compositor meets is `Locked`, not the
-/// "will not open, no credential fixes it" arm. For a person with a sealed copy
-/// the keychain is not asked, so the reason is that no key is held; the screen
-/// is the only door a person at the machine has to the unlock that makes them
-/// whole.
+/// **After a boot over a keychain that cannot be read, the window asks for the person's
+/// passphrase**, and their database is said to be locked and not to be unreadable. For a
+/// person with a sealed copy the keychain is not asked, so the reason is that no key is held.
 #[tokio::test]
-async fn after_a_locked_keychain_boot_the_window_offers_the_unlock_screen() {
+async fn after_a_locked_keychain_boot_the_window_asks_for_the_passphrase() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     alice_created(temp.path(), &keychain).await;
@@ -224,18 +203,18 @@ async fn after_a_locked_keychain_boot_the_window_offers_the_unlock_screen() {
     let daemon = booted(temp.path(), &keychain).await;
     let ctx = daemon.agent_context();
 
-    let e = what_the_window_meets(&ctx).await;
-    let locked = kotton_record::open::Locked::in_error(&e);
-    assert!(locked.is_some(), "an unreadable keychain must reach the unlock screen, not \"no shell can start\": {e}");
+    let asked_for = front_door::who_is_here(&ctx).expect("the device's list reads");
+    assert_eq!(asked_for, Some(("alice".to_string(), String::new())), "she gave no name, and her id is not one");
+    let e = why_the_database_is_shut(&ctx).await;
+    assert!(kotton_record::open::Locked::in_error(&e).is_some(), "said as locked: {e}");
     assert!(e.to_string().contains("no key for 'alice'"), "and say why: {e}");
 }
 
-/// **A user database that is genuinely corrupt still takes the "will not open"
-/// path**: no unlock screen that could never succeed. The keychain answers and
-/// holds the roots of a person with no sealed copy on the device, whose roots
+/// **A user database that is genuinely corrupt is not said to be locked.** The keychain
+/// answers and holds the roots of a person with no sealed copy on the device, whose roots
 /// are read from it; the file is not a database.
 #[tokio::test]
-async fn a_corrupt_user_database_is_not_offered_the_unlock_screen() {
+async fn a_corrupt_user_database_is_not_said_to_be_locked() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
     {
@@ -263,10 +242,10 @@ async fn a_corrupt_user_database_is_not_offered_the_unlock_screen() {
     let daemon = booted(temp.path(), &keychain).await;
     let ctx = daemon.agent_context();
 
-    let e = what_the_window_meets(&ctx).await;
+    let e = why_the_database_is_shut(&ctx).await;
     assert!(
         kotton_record::open::Locked::in_error(&e).is_none(),
-        "a database that will not open must not be offered a credential prompt: {e}"
+        "no credential opens it: {e}"
     );
 }
 

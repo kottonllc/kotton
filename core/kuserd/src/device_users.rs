@@ -44,7 +44,7 @@ pub struct UserRecord {
     /// **A cache, not the source.**
     /// The name is the person's, so it is kept as a sealed record in their own
     /// store ([`crate::own_name`]) and travels to their other devices with it.
-    /// This copy exists because the lock screen greets the person before
+    /// This copy exists because the window asks for the person by name before
     /// anything of theirs is unlocked and so cannot read that record; it is
     /// written from the record — when a write reaches it, and when a sync pass
     /// lands one ([`cache_display_name`]) — and never read back into it.
@@ -172,10 +172,8 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 ///
 /// Trimmed; `Ok(None)` when nothing is left, which is how a person clears
 /// their name and how a caller with no name to give says so. Refused with a
-/// reason when it holds a control character — the shell's own name field
-/// already drops those, and the launch carries several names in one argument
-/// separated by U+001F, which only holds while no name can contain one — or
-/// when it runs past [`MAX_DISPLAY_NAME_CHARS`].
+/// reason when it holds a control character, which is no part of a name a screen
+/// can show, or when it runs past [`MAX_DISPLAY_NAME_CHARS`].
 pub fn normalize_display_name(raw: &str) -> io::Result<Option<String>> {
     let name = raw.trim();
     if name.is_empty() {

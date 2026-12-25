@@ -861,7 +861,7 @@ async fn forget_open_databases(
 }
 
 /// **An unlock, one function for both doors that open a person**: the
-/// `UnlockWithPin` arm and the lock screen's `open_session`, each of which has
+/// `UnlockWithPin` arm and the window's `front_door::unlock`, each of which has
 /// verified the credential before it calls. Takes the person's lock and, under
 /// it, restores the roots from the sealed copy where memory custody does not
 /// hold them ([`restore_roots_if_absent`]) — or, with `repair`, restores them and
@@ -1084,7 +1084,7 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
 /// After a credential is proved: restore the operational roots from the sealed
 /// copy when memory custody does not hold them. The one presence check both
 /// doors make, inside [`open_person`] and under the person's lock — the
-/// `UnlockWithPin` arm and the lock screen's `open_session` — so the two cannot
+/// `UnlockWithPin` arm and the window's `front_door::unlock` — so the two cannot
 /// disagree about what "absent" means.
 ///
 /// A copy that does not open under the credential the record accepted is an
@@ -3204,7 +3204,6 @@ mod tests {
         use super::repair::*;
         use super::*;
         use crate::agent::*;
-        use kotton_app::daemon::apps::OccupantHost as _;
         use kotton_wire::ipc::{CustodyState, StandingState};
 
         /// Every root of alice's her copy seals, in the platform's store in the
@@ -3357,21 +3356,7 @@ mod tests {
                         other => panic!("at {door}: {other:?}"),
                     },
                     _ => {
-                        let host = occupant_host::occupant_host(
-                            &ctx.runtime,
-                            &ctx.users,
-                            &ctx.sessions,
-                            &ctx.base,
-                            &ctx.db,
-                            &ctx.record_stores,
-                            &ctx.ceremonies,
-                            &ctx.user_dbs,
-                            &ctx.event_log_tasks,
-                            &ctx.gates,
-                            &ctx.device_db,
-                            &ctx.connected_peers,
-                        );
-                        host.unlock_with_pin("alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
+                        front_door::unlock(&ctx, "alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
                     }
                 }
             })
@@ -3388,10 +3373,10 @@ mod tests {
             refused_at("UnlockWithPin").await;
         }
 
-        /// The same, in its own run, at the lock screen's door.
+        /// The same, in its own run, at the window's door.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn an_unlock_whose_arm_finds_nothing_held_is_refused_at_the_lock_screen() {
-            refused_at("the lock screen").await;
+        async fn an_unlock_whose_arm_finds_nothing_held_is_refused_at_the_window() {
+            refused_at("the window").await;
         }
 
         async fn refused_at(door: &'static str) {

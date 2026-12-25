@@ -530,7 +530,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             self.base,
             handlers::user::NewIdentity {
                 user_id: device_users::mint_user_id(),
-                passphrase: passphrase.to_string(),
+                passphrase: kotton_wire::ipc::SecretText::new(passphrase),
                 display_name,
             },
             self.sessions,

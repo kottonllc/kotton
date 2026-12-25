@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The front door, met from the window's side of the channel: what the daemon asks before a
+//! person is unlocked, what it does with each answer, and the desk it starts after.
+//!
+//! [`Window`] stands where `kuid` does, and the mock runner where the desk's program runs.
+//! That no line of the daemon's log holds a passphrase or a word is `kuserd`'s own test, in
+//! `agent::front_door_tests`, where the log can be read.
+
+use std::time::Duration;
+
+use kotton_wire::ipc::SecretText;
+use kotton_wire::{CompositorEvent, PromptAnswer};
+use serde_json::{json, Value};
+
+use crate::common::window::{put_a_desk_at, Window};
+use crate::common::{InstallApprovingAll as _, TestEnv, TEST_PASSPHRASE};
+
+/// Long enough to say that a question was not asked, or an app not started.
+const A_WHILE: Duration = Duration::from_secs(2);
+
+fn typed(passphrase: &str) -> PromptAnswer {
+    PromptAnswer::Typed(SecretText::new(passphrase))
+}
+
+fn new_identity(name: &str, passphrase: &str) -> PromptAnswer {
+    PromptAnswer::NewIdentity { name: name.into(), passphrase: SecretText::new(passphrase) }
+}
+
+/// Who this device holds: each id, and the name beside it.
+fn people(env: &TestEnv) -> Vec<(String, Option<String>)> {
+    let held = kuserd::device_users::load(&env.base_dir).expect("the device's list reads");
+    held.into_iter().map(|(id, record)| (id, record.display_name)).collect()
+}
+
+/// How many recovery authorities `user_id`'s identity commits to.
+fn ways_back(env: &TestEnv, user_id: &str) -> usize {
+    let chain = kotton_identity::kel_store::load_chain(&env.base_dir, user_id).expect("their key log");
+    chain.last().expect("an identity has a first event").recovery_set.len()
+}
+
+/// Answer the welcome as Ana does, and return the id of the offer that follows.
+async fn welcome_ana(window: &mut Window) -> u64 {
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Welcome": { "refused": null } }));
+    window.answer(id, new_identity("Ana", TEST_PASSPHRASE)).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!("RecoveryOffer"));
+    id
+}
+
+/// **A device that holds nobody welcomes a person, and an answer it cannot use makes
+/// nothing.** A passphrase too weak and a name that cannot be shown are each asked again with
+/// why. The good answer makes one identity, unlocked, and is followed by the offer of recovery
+/// words, which `Later` leaves unmade. No surface is opened until then: what a person meets
+/// before their desk is no app's.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_fresh_device_welcomes_a_person_and_later_starts_the_desk_with_no_words_made() {
+    let env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Welcome": { "refused": null } }));
+    window.answer(id, new_identity("Ana", "weak")).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Welcome": { "refused": "WeakPassphrase" } }));
+    window.answer(id, new_identity("Ana\u{7}", TEST_PASSPHRASE)).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Welcome": { "refused": "NameNotUsable" } }));
+    assert_eq!(people(&env), [], "an answer that was refused made somebody");
+
+    window.answer(id, new_identity("Ana", TEST_PASSPHRASE)).await;
+    let (offer, asked) = window.asked().await;
+    assert_eq!(asked, json!("RecoveryOffer"));
+    let held = people(&env);
+    let [(ana, Some(name))] = held.as_slice() else { panic!("one person, with a name: {held:?}") };
+    assert_eq!(name, "Ana");
+    assert!(env.users.get(ana).is_some_and(|store| store.sealing_keys().is_some()), "made, and not unlocked");
+    assert!(!window.every_frame().iter().any(|f| f.contains("SurfaceOpen")), "an app was drawn before the desk");
+
+    window.answer(offer, PromptAnswer::Later).await;
+    window.the_desk().await;
+    assert_eq!(ways_back(&env, ana), 0, "words were made for a person who said later");
+    assert!(window.asks_nothing(A_WHILE).await);
+    for frame in window.every_frame() {
+        assert!(!frame.contains("RecoveryWords") && !frame.contains(TEST_PASSPHRASE), "{frame}");
+    }
+}
+
+/// **A person who asks to see their recovery words now is shown twenty-four, once, and they
+/// recover the identity.** The desk starts once they have been seen, and the one frame that
+/// carried them is the prompt that showed them.
+#[tokio::test]
+#[serial_test::serial]
+async fn words_asked_for_now_are_shown_once_and_recover_the_identity() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Now).await;
+
+    let (id, asked) = window.asked().await;
+    let words = asked["RecoveryWords"]["words"].as_str().expect("the words").to_owned();
+    assert_eq!(words.split_whitespace().count(), 24);
+    let (ana, _) = people(&env).remove(0);
+    assert_eq!(ways_back(&env, &ana), 1, "one set was asked for");
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "the desk started over the words");
+
+    window.answer(id, PromptAnswer::Seen).await;
+    window.the_desk().await;
+    let carried: Vec<_> = window.every_frame().into_iter().filter(|f| f.contains(&words)).collect();
+    assert_eq!(carried.len(), 1, "the words crossed more than once");
+    assert!(carried[0].contains("RecoveryWords"));
+
+    let (recovered, _) = env
+        .client
+        .login_with_recovery_key(&words, Some(ana.clone()), None)
+        .await
+        .expect("the words recover the identity they were made for");
+    assert_eq!(recovered, ana);
+}
+
+/// **A device that holds somebody asks for their passphrase, by the name they gave.** A wrong
+/// one, and an answer of a kind the question does not take, are asked again; nothing is drawn
+/// until the right one, and then it is the desk.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_person_is_asked_for_their_passphrase_until_it_is_right_and_then_drawn_their_desk() {
+    let env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let (first, ana) = {
+        let mut window = Window::open(&env.daemon).await;
+        let offer = welcome_ana(&mut window).await;
+        window.answer(offer, PromptAnswer::Later).await;
+        (window.the_desk().await, people(&env).remove(0).0)
+    };
+
+    // She locks, and the next window finds nobody in.
+    let mut client = kotton::KottonClient::connect_to(env.endpoint.clone()).await.expect("connect");
+    client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    client.lock_custody(&ana).await.expect("and locks");
+    let mut window = Window::open(&env.daemon).await;
+
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Unlock": { "name": "Ana", "refused": null } }));
+    window.answer(id, typed("not her passphrase")).await;
+    let (id, asked) = window.asked().await;
+    assert!(asked["Unlock"]["refused"]["Wrong"]["attempts_remaining"].is_u64(), "{asked}");
+    window.answer(id, PromptAnswer::Now).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Unlock": { "name": "Ana", "refused": null } }), "an answer of another kind is none");
+
+    window.answer(id, typed(TEST_PASSPHRASE)).await;
+    assert_ne!(window.the_desk().await, first, "a desk is started, and not the one before drawn again");
+    assert!(!window.every_frame().iter().any(|f| f.contains(TEST_PASSPHRASE)), "it came back");
+}
+
+/// **A question whose window went is asked of the next one, and a person who is in is not
+/// asked again.** The window that comes after they are let in is drawn a desk and asks nothing.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_next_window_is_asked_what_the_last_one_left_and_nothing_once_a_person_is_in() {
+    let env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+
+    let mut gone = Window::open(&env.daemon).await;
+    assert!(gone.asked().await.1.get("Welcome").is_some());
+    drop(gone);
+
+    let mut gone = Window::open(&env.daemon).await;
+    welcome_ana(&mut gone).await;
+    drop(gone);
+
+    let mut window = Window::open(&env.daemon).await;
+    let (offer, asked) = window.asked().await;
+    assert_eq!(asked, json!("RecoveryOffer"), "she is in, and has not answered this");
+    window.answer(offer, PromptAnswer::Later).await;
+    window.the_desk().await;
+    drop(window);
+
+    let mut window = Window::open(&env.daemon).await;
+    window.the_desk().await;
+    assert!(window.asks_nothing(A_WHILE).await, "a person who is in was asked again");
+    assert_eq!(people(&env).len(), 1);
+}
+
+/// **With no desk beside the daemon, the window says so, and no program in the daemon's own
+/// directory is run in its place.** A desk put beside it is started for the next window.
+#[tokio::test]
+#[serial_test::serial]
+async fn with_no_desk_beside_the_daemon_the_window_says_so_and_nothing_else_is_run() {
+    let env = TestEnv::spawn().await;
+    for elsewhere in ["desk", "system/shell", "app_data/desk"] {
+        put_a_desk_at(&env.base_dir.join(elsewhere));
+    }
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!("NoDesk"));
+    window.answer(id, PromptAnswer::Seen).await;
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "a program from the base directory ran");
+    drop(window);
+
+    put_a_desk_at(&env.desk);
+    Window::open(&env.daemon).await.the_desk().await;
+}
+
+/// **An installed app is an app, whatever id it carries and whatever role names it.** This one
+/// carries the desk's id and holds the `shell` role. It is drawn as a window and not as the
+/// desk, it does not take the desk's place, and nothing it does raises a question.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_installed_app_with_the_desks_id_is_not_the_desk_and_raises_no_question() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    let desk = window.the_desk().await;
+
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    let manifest = std::fs::read_to_string(env.desk.join("manifest.toml")).expect("the desk's manifest");
+    let (app, _, _) = env
+        .client
+        .app_install_approving_all(&ana, manifest, b"not a component".to_vec())
+        .await
+        .expect("it installs as any app does");
+    assert_eq!(app, "sh.kotton.shell");
+    env.client.app_set_role("shell", &app).await.expect("the role is hers to give");
+    env.client.app_launch(&app, vec![]).await.expect("it launches as any app does");
+
+    let opened: Value = window.next("SurfaceOpen").await;
+    assert_eq!(opened["role"], json!(kotton_wire::SurfaceRole::Window), "{opened}");
+    let desk = json!(desk);
+    assert!(
+        !window.every_frame().iter().any(|f| {
+            let frame: Value = serde_json::from_str(f).unwrap();
+            frame["SurfaceClose"]["handle"] == desk
+        }),
+        "the app took the desk's place"
+    );
+    assert!(window.asks_nothing(A_WHILE).await);
+}
+
+/// **Closing the window quits Kotton.** The daemon stops serving, from the front door as from
+/// the desk.
+#[tokio::test]
+#[serial_test::serial]
+async fn closing_the_window_stops_the_daemon() {
+    let env = TestEnv::spawn().await;
+    let mut window = Window::open(&env.daemon).await;
+    window.asked().await;
+    window.say(CompositorEvent::QuitRequested).await;
+
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while kotton::KottonClient::connect_to(env.endpoint.clone()).await.is_ok() {
+        assert!(std::time::Instant::now() < until, "the window was closed and the daemon still answers");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

@@ -36,19 +36,19 @@ mod device_operator;
 pub mod custody_window;
 mod dispatch;
 mod file_host;
+mod front_door;
+#[cfg(test)]
+mod front_door_tests;
 mod peer_reach;
 mod handlers;
 mod liveness;
 mod mailbox;
 mod message_host;
 pub(crate) mod network_readout;
-/// **`pub` so the suite can drive an unlock through the host the guest calls.**
-/// The interface the desktop's lock screen uses is `auth.unlock-with-pin`, and
-/// `DaemonOccupantHost` is the only implementation of it; a test that drove
-/// anything else would be testing a second answer to the same question. Nothing
-/// here is authority a caller did not already hold — the struct is a bundle of
-/// borrows of a `DeviceDaemon`'s own state, and only a caller with that state
-/// can build one.
+/// **`pub` so the suite can ask what the desk asks, through the host that answers it.**
+/// `DaemonOccupantHost` is the only answer to a desk's calls. Nothing here is authority a
+/// caller did not already hold — the struct is a bundle of borrows of a `DeviceDaemon`'s own
+/// state, and only a caller with that state can build one.
 pub mod occupant_host;
 mod operator;
 pub use operator::commands_the_copy_tells_a_person_to_type;
@@ -448,6 +448,12 @@ pub struct DeviceDaemon {
     /// says otherwise. The suite names another to a daemon it builds with
     /// `with_runner`, which is compiled for tests alone.
     runner: PathBuf,
+    /// The desk: the directory `desk/`, holding `app.wasm` and `manifest.toml`.
+    ///
+    /// Beside the daemon's own executable for the reason [`Self::runner`] is, and *the
+    /// program there is the desk* is a fact of the same kind. It may not be there, which
+    /// the window says when a person is let in. The suite names another with `with_desk`.
+    desk_body: PathBuf,
 }
 
 impl DeviceDaemon {
@@ -460,6 +466,14 @@ impl DeviceDaemon {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_runner(mut self, runner: PathBuf) -> Self {
         self.runner = runner;
+        self
+    }
+
+    /// Start the desk from this directory instead of the one beside the daemon. For the
+    /// reason, and with the reach, of [`Self::with_runner`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_desk(mut self, body: PathBuf) -> Self {
+        self.desk_body = body;
         self
     }
 
@@ -697,6 +711,7 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
+        let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
         // Made here rather than in the struct literal below because
         // `Ceremonies` carries both too, and two
         // connected-peer sets would mean a readout's answer depending on which
@@ -787,6 +802,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            desk_body,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -992,6 +1008,7 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
+        let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
         // Made here rather than in the struct literal below because
         // `Ceremonies` carries both too, and two
         // connected-peer sets would mean a readout's answer depending on which
@@ -1085,6 +1102,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            desk_body,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -1265,6 +1283,8 @@ impl DeviceDaemon {
         // between spawning a compositor and being ready to hear from it is
         // exactly when its first frames land.
         this.start_compositor_events();
+        // Waits for a compositor, at boot or whenever the display server is switched on.
+        this.start_front_door();
 
         // Start the runtime. The accept loops do not read this: each ends when
         // its listener closes or its handle is aborted, which shutdown does.
@@ -1514,7 +1534,7 @@ impl DeviceDaemon {
         //
         // The count was standing in for "is there anything worth showing?" It
         // was answering that from the wrong side. What is worth showing on a
-        // fresh machine is the welcome screen, and requiring an app registry to
+        // fresh machine is the welcome, and requiring an app registry to
         // decide that guarantees the one case it most needs to allow is the one
         // it refuses.
         //
@@ -1536,31 +1556,10 @@ impl DeviceDaemon {
                         kuid_bin,
                         Arc::clone(&this.sidecar_states),
                         Arc::clone(&this.surface_proxy),
-                        this.quit.subscribe(),
+                        Arc::clone(&this.quit),
                     ));
                 }
 
-                // Draw something. Nothing else will: `kuid` used to resolve the
-                // `shell` role and launch it, and that work moved here when its
-                // client connection went away — so if the daemon does not start
-                // the desktop, no part of the system does.
-                //
-                // Spawned rather than awaited: the compositor is still forking,
-                // and the first `SurfaceOpen` is held in the proxy's backlog
-                // until it attaches (`SurfaceProxy`, "What is sent before a
-                // compositor attaches").
-                //
-                // Without that backlog the proxy would drop what arrives early,
-                // and this one arrives about 14 ms before `supervise_kuid`
-                // attaches on the owner's machine — so the desktop would never
-                // appear.
-                let shell = Arc::clone(&this);
-                tokio::spawn(async move {
-                    // No session at a boot: nobody has typed anything yet, so
-                    // the shell opens on the welcome or unlock screen and gets
-                    // no data mount. See `launch_designated_shell`.
-                    let _ = shell.launch_designated_shell("boot", None).await;
-                });
             }
         }
         println!("System daemon listening on {:?}", this.endpoint);
@@ -1582,7 +1581,7 @@ impl DeviceDaemon {
         let surface_proxy_for_kuid = Arc::clone(&this.surface_proxy);
         // **The one way out of serving that is not a failure.**
         //
-        // Quitting Kotton stops the daemon; closing the window does not.
+        // Closing Kotton's window stops the daemon.
         // The accept loop below runs until the listener fails; quitting is the
         // other end of the same `serve`, so it is raced here rather than given
         // a path of its own. Whichever finishes, [`Self::run`] performs the
@@ -1596,17 +1595,15 @@ impl DeviceDaemon {
         // Subscribed before the accept future is built, so a quit that arrives
         // during startup is not missed: `wait_for` reads the current value
         // first, and the value is the whole state — a `Notify` would have to
-        // store a permit for the same case, and would still say nothing to
-        // `supervise_kuid`, which needs to *read* the flag rather than wait on
-        // it (see [`kuid_left_the_window_up`]).
+        // store a permit for the same case.
         let mut quitting = this.quit.subscribe();
         // A second handle, for the supervision a late `AppInstall` may start.
-        let quitting_for_kuid = this.quit.subscribe();
+        let quit_for_kuid = Arc::clone(&this.quit);
         let accepting =
             server.accept_with_session_streaming(move |request, caller, conn_session| {
                 let ctx = ctx.clone();
                 let surface_proxy_for_kuid = Arc::clone(&surface_proxy_for_kuid);
-                let quitting_for_kuid = quitting_for_kuid.clone();
+                let quit_for_kuid = Arc::clone(&quit_for_kuid);
                 let sessions = Arc::clone(&sessions);
                 let sidecar_states = Arc::clone(&sidecar_states);
                 let pending_confirms = Arc::clone(&pending_confirms);
@@ -1672,7 +1669,7 @@ impl DeviceDaemon {
                             ctx.device_db.as_ref(),
                             &sidecar_states,
                             &surface_proxy_for_kuid,
-                            &quitting_for_kuid,
+                            &quit_for_kuid,
                         )
                         .await;
                     }
@@ -1697,10 +1694,9 @@ impl DeviceDaemon {
 
     /// **Stop serving, and let `run` close what this daemon holds.**
     ///
-    /// The person chose *Quit Kotton*. `kuid` reported that gesture up the
-    /// surface channel it already holds and is leaving; this is kuserd deciding
-    /// what the gesture costs, which is the whole of the split between *closing
-    /// a window* and *quitting*.
+    /// The person closed Kotton's window. `kuid` reported that up the surface
+    /// channel it already holds, or left with status 0, and this is kuserd deciding
+    /// what the gesture costs.
     ///
     /// Returns immediately — the teardown happens where every other teardown
     /// happens. Nothing here ends the process either: `serve` returns to `run`,
@@ -2960,6 +2956,11 @@ fn beside_the_daemon(name: &str) -> io::Result<PathBuf> {
 
 /// [`beside_the_daemon`], for the executable `exe` names.
 fn beside(exe: io::Result<PathBuf>, name: &str) -> io::Result<PathBuf> {
+    Ok(dir_of(exe, name)?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// The directory the executable `exe` names is in, where `name` is looked for.
+fn dir_of(exe: io::Result<PathBuf>, name: &str) -> io::Result<PathBuf> {
     let unknown = |why: String| io::Error::other(format!("cannot look for {name} beside this daemon: {why}"));
     let exe = exe.map_err(|e| unknown(format!("where its executable is cannot be read: {e}")))?;
     if !exe.is_absolute() {
@@ -2968,7 +2969,7 @@ fn beside(exe: io::Result<PathBuf>, name: &str) -> io::Result<PathBuf> {
     let resolved = std::fs::canonicalize(&exe)
         .map_err(|e| unknown(format!("{} does not resolve to a file: {e}", exe.display())))?;
     match resolved.parent() {
-        Some(dir) => Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))),
+        Some(dir) => Ok(dir.to_path_buf()),
         None => Err(unknown(format!("{} is not a path to a file", resolved.display()))),
     }
 }
@@ -3710,7 +3711,7 @@ async fn ensure_kuid_running(
     device_db: &SqlitePool,
     sidecar_states: &Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: &Arc<SurfaceProxy>,
-    quitting: &tokio::sync::watch::Receiver<bool>,
+    quit: &Arc<tokio::sync::watch::Sender<bool>>,
 ) {
     if !display_server_enabled(device_db).await {
         return;
@@ -3732,41 +3733,30 @@ async fn ensure_kuid_running(
         kuid_bin,
         Arc::clone(sidecar_states),
         Arc::clone(surface_proxy),
-        quitting.clone(),
+        Arc::clone(quit),
     ));
 }
 
 /// `kuid` is spawned when `display-server.enabled` is on, at boot or at the next
 /// app install or launch, and never because an app is registered. Exponential backoff
-/// (1 s → 2 s → … → 60 s) on crash; clean exit (status 0) stops supervision.
+/// (1 s → 2 s → … → 60 s) on crash.
+///
+/// A clean exit (status 0) is the person closing Kotton's window, so it stops the daemon,
+/// whether or not kuid said so first ([`CompositorEvent::QuitRequested`](kotton_wire::CompositorEvent)).
+/// Any other exit is a failure of the compositor, which is started again; the front door then
+/// asks again, or starts the desk again, of the one that attaches.
 ///
 /// Not `#[cfg]`-split. The channel underneath it is a pair of pipes, and pipes
 /// exist identically on both platforms, so there is one function — and no
 /// guarantee is true on one platform and asserted on both, by construction
 /// rather than by a guard.
-/// **Did the window close and leave a daemon behind?**
-///
-/// Quitting Kotton stops the daemon; closing the window does not. The two
-/// gestures are indistinguishable at the exit status — closing the window is an ordinary, successful leave, and *Quit Kotton*
-/// is too — so the daemon's own state is what separates them, and it is read
-/// here rather than in the middle of a supervision loop nothing can call.
-///
-/// A crash is neither: `supervise_kuid` restarts it, so no window has finally
-/// closed and there is nothing to tell the person.
-fn kuid_left_the_window_up(exited_cleanly: bool, the_person_quit: bool) -> bool {
-    exited_cleanly && !the_person_quit
-}
-
 async fn supervise_kuid(
     // A parameter for the reason `supervise_kinferd`'s is one: a test hands it a path.
     kuid_bin: PathBuf,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: Arc<SurfaceProxy>,
-    // Whether the daemon is stopping because the person quit. Read, never
-    // awaited: a clean `kuid` exit means two different things depending on
-    // which gesture produced it, and this is the only thing that tells them
-    // apart — see `kuid_left_the_window_up`.
-    quitting: tokio::sync::watch::Receiver<bool>,
+    // What stops the daemon: see [`DeviceDaemon::quit`].
+    quit: Arc<tokio::sync::watch::Sender<bool>>,
 ) {
     // kuid is told nothing about how to reach kuserd, because it has no reason
     // to reach it: the pair handed in below is the whole conversation, both
@@ -3879,16 +3869,8 @@ async fn supervise_kuid(
 
         match result {
             Ok(status) if status.success() => {
-                tracing::info!("kuid exited cleanly; stopping supervision");
-                // **Which gesture was it?** Both leave through the same clean
-                // exit, and only one of them leaves a daemon behind. The
-                // sentence below is the recipe's, read out of this log
-                // (`kotton_common::KUID_LEFT_LINE`), so saying it on the quit
-                // path would tell the person the daemon is still running an
-                // instant before it stops.
-                if kuid_left_the_window_up(status.success(), *quitting.borrow()) {
-                    tracing::info!("{}", kotton_common::KUID_LEFT_LINE);
-                }
+                tracing::info!("kuid exited cleanly: the window was closed, so the daemon stops");
+                quit.send_replace(true);
                 return;
             }
             Ok(status) => {
@@ -4222,42 +4204,6 @@ mod co_member_tests;
 #[cfg(test)]
 mod ceremony_ends_tests;
 
-/// **The two gestures, told apart by the one fact that distinguishes them.**
-///
-/// Quitting Kotton stops the daemon; closing the window does not. kuid
-/// decides which gesture it saw (`core/kuid/src/main.rs`, `what_leaving_means`)
-/// and reports *Quit* up the surface channel; this is the daemon's half —
-/// having heard it or not, what does a clean `kuid` exit now mean?
-#[cfg(test)]
-mod leaving {
-    use super::kuid_left_the_window_up;
-
-    /// The X: kuid leaves cleanly, nobody quit, and the daemon is still there
-    /// to be told about.
-    #[test]
-    fn the_x_leaves_a_daemon_to_tell_the_person_about() {
-        assert!(kuid_left_the_window_up(true, false));
-    }
-
-    /// *Quit Kotton*: the same clean exit, and the sentence would be a lie.
-    ///
-    /// This is the assertion with teeth. The exit status is identical on both
-    /// paths by design — both are ordinary, complete leaves — so a supervisor reading the status alone cannot help but say
-    /// *the daemon is still running* while `serve` is returning.
-    #[test]
-    fn quitting_says_nothing_about_a_daemon_that_is_stopping() {
-        assert!(!kuid_left_the_window_up(true, true));
-    }
-
-    /// A crash is neither gesture: supervision restarts it, so no window has
-    /// finally closed.
-    #[test]
-    fn a_crash_is_not_a_window_closing() {
-        assert!(!kuid_left_the_window_up(false, false));
-        assert!(!kuid_left_the_window_up(false, true));
-    }
-}
-
 #[cfg(test)]
 mod what_the_daemon_starts {
     use super::*;
@@ -4312,13 +4258,40 @@ mod what_the_daemon_starts {
     async fn a_kuid_that_did_not_spawn_is_not_running() {
         let dir = tempfile::tempdir().unwrap();
         let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
-        let (_quit, quitting) = tokio::sync::watch::channel(false);
-        supervise_kuid(dir.path().join("kuid"), Arc::clone(&states), Arc::new(SurfaceProxy::new()), quitting).await;
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        supervise_kuid(dir.path().join("kuid"), Arc::clone(&states), Arc::new(SurfaceProxy::new()), Arc::clone(&quit)).await;
+        assert!(!*quit.borrow(), "a window that never was is not one the person closed");
 
         let states = states.read().unwrap();
         let kuid = states.get("kuid").expect("its state is kept");
         assert!(!kuid.running, "a kuid that never ran is said to run");
         assert!(kuid.failed.as_deref().is_some_and(|why| why.contains("could not spawn")), "{:?}", kuid.failed);
+    }
+
+    /// **A kuid that exits with status 0 stops the daemon, and one that exits with another is
+    /// started again.** This one exits 3 the first time it runs and 0 the second, so the daemon
+    /// is stopped once and by the second, and each run had a channel attached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kuid_that_exits_cleanly_stops_the_daemon_and_one_that_fails_is_started_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (kuid, ran) = (dir.path().join("kuid"), dir.path().join("ran"));
+        std::fs::write(&kuid, format!("#!/bin/sh\n[ -e '{0}' ] && exit 0\n: > '{0}'\nexit 3\n", ran.display())).unwrap();
+        std::fs::set_permissions(&kuid, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let surface = Arc::new(SurfaceProxy::new());
+        let attachments = surface.attachments();
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        let supervised = supervise_kuid(kuid, Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit));
+        tokio::time::timeout(std::time::Duration::from_secs(30), supervised)
+            .await
+            .expect("supervision went on past a clean exit");
+
+        assert!(*quit.borrow(), "the window was closed and the daemon was not stopped");
+        assert_eq!(*attachments.borrow(), 2, "the kuid that failed was not started again");
+        assert_eq!(states.read().unwrap()["kuid"].restart_count, 1);
     }
 }
 

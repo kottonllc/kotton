@@ -1806,13 +1806,8 @@ pub enum UserRequest {
     ///   never receives the person's path.
     /// - The daemon adds `"notice"` when the keys of the person the launch is
     ///   for are not loaded and the list does not already carry it.
-    /// - An app is not told who the person is. Into the launch of the app the
-    ///   person designated their shell, and into no other app's, the daemon
-    ///   adds `"display_name"` and `"did"` for the person the launch is for,
-    ///   and `"mode"` for the screen the session is on, each only when the list
-    ///   does not already carry it; and with `"mode"` on the lock screen
-    ///   `"users"` and `"names"`, the people registered on this device and what
-    ///   they are called.
+    /// - An app is not told who the person is, and the daemon adds nothing that
+    ///   says so.
     ///
     /// Every other key, `"record_url"` (a `kotton://records/<publisher>/<name>/<id>` deep
     /// link) among them, reaches the app unchanged. An empty list opens the
