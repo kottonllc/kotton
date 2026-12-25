@@ -64,7 +64,6 @@ async fn run() -> io::Result<()> {
         Commands::Relay { user, args } => kotton_cli::bridge::run_verb(user, "relay", args, json).await,
         Commands::Vault { user, args } => kotton_cli::bridge::run_verb(user, "vault", args, json).await,
         Commands::Grant(cmd) => cmd.execute().await,
-        Commands::Extension(cmd) => cmd.execute().await,
         Commands::Contact(cmd) => cmd.execute().await,
         Commands::Message(cmd) => cmd.execute().await,
         Commands::Org(cmd) => cmd.execute().await,

@@ -930,9 +930,6 @@ kinds! {
     AppInstallPreview => WritesNothing,
     AppUninstall => RunsToItsEnd("stops the app, then removes its row, its files, its handlers and its grants"),
     AppVerify => WritesNothing,
-    ExtensionInstall => RunsToItsEnd("writes the extension's files, its row and its grant"),
-    ExtensionList => WritesNothing,
-    ExtensionRemove => RunsToItsEnd("removes the extension's grants, its row and its files"),
     AppList => WritesNothing,
     AppRegisterBundle => WritesOnce("one insert or replace; said again it writes the same row"),
     AppGetBundlePath => WritesNothing,
@@ -2596,36 +2593,6 @@ async fn answer_request(
             kotton_app::daemon::apps::app_verify(&user_db, base, &app_id).await
         }
 
-        // Confined extensions. Separate verbs from the
-        // app ones on purpose: different consent story, different world.
-        // `user_id` is held to the session's user by `target_user_id`.
-        UserRequest::ExtensionInstall {
-            user_id,
-            manifest_toml,
-            wasm_bytes,
-        } => {
-            let user_db = session_db().await?;
-            handlers::extensions::extension_install(
-                &user_db,
-                base,
-                &user_id,
-                manifest_toml,
-                wasm_bytes,
-                runtime.secrets(),
-            )
-            .await
-        }
-        UserRequest::ExtensionList { user_id: _ } => {
-            let user_db = session_db().await?;
-            handlers::extensions::extension_list(&user_db).await
-        }
-        UserRequest::ExtensionRemove {
-            user_id: _,
-            extension_id,
-        } => {
-            let user_db = session_db().await?;
-            handlers::extensions::extension_remove(&user_db, base, &extension_id).await
-        }
         UserRequest::AppList => {
             let live_ids: std::collections::HashSet<String> =
                 live_instances.lock().await.keys().cloned().collect();
@@ -4029,7 +3996,7 @@ mod kinds_tests {
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
                 "WebShellSet", "BrowserDeviceRevoke", "RecordInsert", "RecordDelete", "Import",
                 "SchemaRegister", "UnregisterHandler", "SetDefaultHandler", "AppInstall",
-                "AppUninstall", "ExtensionInstall", "ExtensionRemove", "AppLaunch",
+                "AppUninstall", "AppLaunch",
                 "AppMessage", "OrgNew", "OrgGrantIssue", "OrgMemberRemove", "OrgRootCreate",
                 "OrgRootInvite", "OrgFrostNew", "OrgFrostJoin", "OrgFrostSignBegin",
                 "OrgFrostSignFinalize", "ContactAdd", "MessageSend", "MessageChannelSend",

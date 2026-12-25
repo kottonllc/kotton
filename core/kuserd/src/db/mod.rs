@@ -11,7 +11,6 @@
 // `device_config_db` is `kotton_device::config::db` — the machine's own
 // configuration storage, not the daemon's.
 pub mod event_log_db;
-pub mod extension_registry_db;
 pub mod user_db;
 
 /// Tests for the network tables, which live in `peer` but migrate from here.
@@ -20,9 +19,7 @@ mod network_db_tests;
 
 /// Map a `sqlx` error to `io::Error`.
 ///
-/// Lives here because **eight** of the modules below use it. In
-/// `app_registry_db`, `extension_registry_db` would reach into the app domain
-/// for an error mapper — and follow it into another crate. A shared utility parked in one
+/// Lives here because the modules below share it: a shared utility parked in one
 /// domain's module is a dependency waiting to be mistaken for a real one.
 pub(crate) fn db_err(e: sqlx::Error) -> std::io::Error {
     std::io::Error::other(e.to_string())

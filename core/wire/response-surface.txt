@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 193
+# variants: 190
 ActiveSession
     user_id: String
 AppBundlePath
@@ -134,17 +134,6 @@ EventLogIntegrity
 EventStream
     event: EventEntry
 EventStreamEnd
-ExtensionInstalled
-    extension_id: String
-    name: String
-    class: String
-    content_hash: String
-    signed: bool
-    consent_summary: Vec<String>
-ExtensionList
-    extensions: Vec<InstalledExtension>
-ExtensionRemoved
-    extension_id: String
 FileData
     #[serde(with = "crate::base64_bytes")]
     data: Vec<u8>

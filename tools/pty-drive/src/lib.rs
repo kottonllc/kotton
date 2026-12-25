@@ -17,8 +17,8 @@
 //!
 //! It was written for `tests/tests/suite/common/cli.rs`, which uses it to run the
 //! identity ceremony as separate processes
-//! (`TASK-no-test-walks-the-cli-the-way-a-person-does`). `cargo xtask seed` needs
-//! exactly the same thing and cannot reach a test target, so the choice was one
+//! (`TASK-no-test-walks-the-cli-the-way-a-person-does`). `cargo xtask story` and
+//! `cargo xtask release-test` need exactly the same thing and cannot reach a test target, so the choice was one
 //! definition here or two that drift. The repository's own rule about a second
 //! definition being the beginning of a different product applies to its tools.
 //!

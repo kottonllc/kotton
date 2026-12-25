@@ -24,12 +24,13 @@
 //! ## Host calls (RFC-0049, extended by DEC-0045)
 //!
 //! An ordinary app only ever *answers* the daemon: one op in, one result out.
-//! Two guests invert that mid-op, for the same underlying reason — they need a
+//! Two guests can invert that mid-op, for the same underlying reason — they need a
 //! capability the runner process deliberately does not hold, because a sandbox
 //! escape must land somewhere with nothing worth stealing:
 //!
 //! - a **fetcher**, calling the network and writing quarantine while its
-//!   `fetch` export runs (credentials and the object store are the daemon's);
+//!   `fetch` export runs (credentials and the object store are the daemon's) —
+//!   kept in this protocol, and no daemon here runs one or answers its calls;
 //! - the **occupant**, creating or unlocking an identity while `on-input` runs
 //!   (key material is the daemon's, and more so).
 //!
@@ -267,7 +268,8 @@ pub enum RunnerOp {
         /// Human-readable rejection reason from the compositor.
         reason: String,
     },
-    /// Run one fetch cycle of an installed **fetcher** extension (RFC-0049).
+    /// Run one fetch cycle of a **fetcher** guest. Kept in the runner protocol; no
+    /// daemon here sends it.
     ///
     /// `config` is the user-supplied configuration for this instance (a feed
     /// URL, a calendar id) — user-authored values, so they may legitimately
@@ -332,7 +334,8 @@ pub struct HostResponse {
 /// Something the runner needs the daemon to do on a confined extension's
 /// behalf, mid-op (RFC-0049).
 ///
-/// These mirror `kotton_wasm::extension::FetcherPort`. They exist as wire
+/// The network and quarantine calls are a fetcher's, kept in the runner protocol: no
+/// daemon here services one, and a runner that raises one is dropped. They exist as wire
 /// frames rather than in-process calls because the capabilities behind them —
 /// endpoint policy, host-held credentials, the object store — must stay on the
 /// daemon side of the process boundary.

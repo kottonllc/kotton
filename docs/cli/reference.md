@@ -61,10 +61,6 @@ This document contains the help content for the `Kotton` command-line program.
 * [`Kotton grant`↴](#Kotton-grant)
 * [`Kotton grant revoke`↴](#Kotton-grant-revoke)
 * [`Kotton grant import`↴](#Kotton-grant-import)
-* [`Kotton extension`↴](#Kotton-extension)
-* [`Kotton extension install`↴](#Kotton-extension-install)
-* [`Kotton extension list`↴](#Kotton-extension-list)
-* [`Kotton extension remove`↴](#Kotton-extension-remove)
 * [`Kotton contact`↴](#Kotton-contact)
 * [`Kotton contact pair`↴](#Kotton-contact-pair)
 * [`Kotton contact join`↴](#Kotton-contact-join)
@@ -150,7 +146,6 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `relay` — This device's relay (set, clear, status), and a relay of your own (rule, invite, rotate, forget) — shares the REPL's `relay` verb
 * `vault` — A vault of your own (people, invite, digits, space, drop, stand, move, forget) — shares the REPL's `vault` verb
 * `grant` — Grant management (revoke, import)
-* `extension` — Confined extensions (install, list, remove)
 * `contact` — The people you can message — pair, join, list
 * `message` — Messaging (send, inbox, channels)
 * `org` — Org identity management (new, show, list, grant, member)
@@ -1386,67 +1381,6 @@ The envelope must be a JSON file. Pass `--stdin` to read from stdin instead of a
 
 * `--stdin` — Read the envelope JSON from stdin instead of a file
 * `--user <USER>` — User ID to act on
-
-
-
-## `Kotton extension`
-
-Confined extensions (install, list, remove)
-
-**Usage:** `Kotton extension <COMMAND>`
-
-###### **Subcommands:**
-
-* `install` — Install an extension from an unpacked package directory
-* `list` — List installed extensions
-* `remove` — Remove an extension and revoke its grants
-
-
-
-## `Kotton extension install`
-
-Install an extension from an unpacked package directory.
-
-The directory must contain `manifest.toml` and `extension.wasm`. The daemon computes the content hash from the bytes, verifies any publisher signature against it, and shows you exactly what the extension asked for before anything is granted.
-
-**Usage:** `Kotton extension install [OPTIONS] --user <USER> <DIR>`
-
-###### **Arguments:**
-
-* `<DIR>` — Directory containing `manifest.toml` and `extension.wasm`
-
-###### **Options:**
-
-* `--user <USER>` — User ID to install for
-* `--yes` — Skip the confirmation prompt. Intended for scripts; a human installing an extension should read what it asked for
-
-
-
-## `Kotton extension list`
-
-List installed extensions
-
-**Usage:** `Kotton extension list --user <USER>`
-
-###### **Options:**
-
-* `--user <USER>`
-
-
-
-## `Kotton extension remove`
-
-Remove an extension and revoke its grants
-
-**Usage:** `Kotton extension remove --user <USER> <EXTENSION_ID>`
-
-###### **Arguments:**
-
-* `<EXTENSION_ID>`
-
-###### **Options:**
-
-* `--user <USER>`
 
 
 

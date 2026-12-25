@@ -1761,39 +1761,6 @@ pub enum UserRequest {
         app_id: String,
     },
 
-    // ── Confined extensions (RFC-0049 / RFC-0050) ─────────────────────────────
-    /// Install a confined extension from an already-obtained package.
-    ///
-    /// Deliberately separate from [`Self::AppInstall`]: an app declares which of
-    /// the user's data it wants; an extension declares which *class* it is, and
-    /// the class selects the WIT world that decides what it can reach at all.
-    /// The verbs stay apart so no handler can confuse the two consent stories.
-    ///
-    /// The daemon computes the content hash from `wasm_bytes` (never trusting a
-    /// package's claim about its own identity), verifies the publisher
-    /// signature if present, parses every declared endpoint pattern, and mints
-    /// capabilities **derived from the class** rather than requested.
-    ExtensionInstall {
-        /// The user on whose behalf the extension is installed; the daemon signs
-        /// the resulting `GrantEnvelope` with this user's identity key.
-        user_id: String,
-        /// TOML-encoded extension manifest (see `kotton_schemas::ExtensionManifest`).
-        manifest_toml: String,
-        /// The compiled WASM component.
-        wasm_bytes: Vec<u8>,
-    },
-    /// List installed extensions.
-    ExtensionList {
-        user_id: String,
-    },
-    /// Uninstall an extension: remove the package, drop the registry row, and
-    /// **revoke its grants** — the last of which is what actually removes its
-    /// authority, since the signed envelope rather than the row is the
-    /// capability.
-    ExtensionRemove {
-        user_id: String,
-        extension_id: String,
-    },
     /// List all installed apps on this device (WASM + bundle).
     AppList,
     /// Register a pre-built web bundle as an installed app.
@@ -2789,9 +2756,6 @@ impl UserRequest {
             // classified at the end of this match, each with its reason.
             Self::AddRecoveryPhrase { user_id } => Some(user_id),
             Self::StorageReload { user_id } => Some(user_id),
-            Self::ExtensionInstall { user_id, .. } => Some(user_id),
-            Self::ExtensionList { user_id } => Some(user_id),
-            Self::ExtensionRemove { user_id, .. } => Some(user_id),
             Self::ContactPairStart { user_id, .. } => Some(user_id),
             Self::ContactPairJoin { user_id, .. } => Some(user_id),
             Self::ReadFile { user_id, .. } => Some(user_id),
@@ -3259,9 +3223,6 @@ impl UserRequest {
             Self::AppGrants { .. } => "AppGrants",
             Self::AppUninstall { .. } => "AppUninstall",
             Self::AppVerify { .. } => "AppVerify",
-            Self::ExtensionInstall { .. } => "ExtensionInstall",
-            Self::ExtensionList { .. } => "ExtensionList",
-            Self::ExtensionRemove { .. } => "ExtensionRemove",
             Self::AppList => "AppList",
             Self::AppRegisterBundle { .. } => "AppRegisterBundle",
             Self::AppGetBundlePath { .. } => "AppGetBundlePath",
@@ -3751,33 +3712,16 @@ impl UserRequest {
             // needs no tier to keep it out. A trust tier is a check, and this is
             // what removing the reachability instead looks like at the far end.
 
-            // Confined extensions (RFC-0049 / RFC-0050) — **Local only**.
+            // `AppInstall` — **Local only**.
             //
-            // Installing an extension mints capabilities and writes code that
-            // will subsequently execute. A peer link or a browser session must
-            // never be able to do either, however well authenticated: the
-            // consent that authorises an extension is a decision made at the
-            // machine, not a request arriving over the network.
-            //
-            // `ExtensionList` is Local too, though it is only a read. It
-            // enumerates what runs on this device and where each extension may
-            // connect — a reconnaissance surface with no legitimate remote
-            // caller. `AppInstall` used to sit in the Remote-eligible block for
-            // historical reasons; it no longer does — see the arm below.
-            Self::ExtensionInstall { .. }
-            | Self::ExtensionList { .. }
-            | Self::ExtensionRemove { .. } => Local,
-
-            // `AppInstall` — **Local only**, for the reason immediately above.
-            //
-            // It sat in the Remote-eligible block until 2026-08-23, and the comment
-            // above named that as history rather than precedent. Reading what it
-            // does settles it: `install_app` writes a `.wasm` file to the app store,
-            // registers the app as a handler for every NSID in `handler_for`, and
-            // **builds and signs a `GrantEnvelope` binding the app's declared
-            // capabilities to the user's DID** (`core/app/src/daemon/apps.rs`). That
-            // is both halves of the extension rule — code that will subsequently
-            // execute, and minted capability — so the same answer follows.
+            // `install_app` writes a `.wasm` file to the app store, registers the app as
+            // a handler for every NSID in `handler_for`, and **builds and signs a
+            // `GrantEnvelope` binding the app's declared capabilities to the user's DID**
+            // (`core/app/src/daemon/apps.rs`). Code that will subsequently execute, and
+            // minted capability: a peer link or a browser session must never be able to
+            // do either, however well authenticated, because the consent that authorises
+            // an install is a decision made at the machine, not a request arriving over
+            // the network.
             //
             // Nothing legitimate is lost. The only caller is the shell's
             // `app install <path>`, which runs at the machine; there is no browser
@@ -4271,9 +4215,8 @@ mod trust_origin_tests {
     }
 
     /// Installing an app is a decision made at the machine, not a request that
-    /// arrives over the network — the same rule as a confined extension, and for
-    /// the same two reasons: it writes code that will subsequently execute, and it
-    /// mints a signed capability grant bound to the user's DID.
+    /// arrives over the network, for two reasons: it writes code that will
+    /// subsequently execute, and it mints a signed capability grant bound to the user's DID.
     ///
     /// Pinned against `AppLaunch`, which stays Remote-eligible, because the pair is
     /// the thing that is easy to get wrong: running an app the user already chose to
@@ -5029,9 +4972,6 @@ mod target_user_id_tests {
             UserRequest::SchemaGet { user_id: u(), nsid: s() },
             UserRequest::AppInstall { user_id: u(), manifest_toml: s(), wasm_bytes: vec![], approved: vec![], bindings: vec![] },
             UserRequest::AppInstallPreview { user_id: u(), manifest_toml: s(), wasm_bytes: vec![] },
-            UserRequest::ExtensionInstall { user_id: u(), manifest_toml: s(), wasm_bytes: vec![] },
-            UserRequest::ExtensionList { user_id: u() },
-            UserRequest::ExtensionRemove { user_id: u(), extension_id: s() },
             UserRequest::TrustAdd { user_id: u(), org_did: s() },
             UserRequest::TrustRemove { user_id: u(), org_did: s() },
             UserRequest::TrustList { user_id: u() },

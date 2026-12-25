@@ -13,8 +13,7 @@
 //! ## What it removes, and only from where
 //!
 //! It works inside this checkout's large build caches — the workspace's target as cargo
-//! reports it (`out/target`, or `$CARGO_TARGET_DIR`), xtask's `out/xtask`, the merge
-//! gate's two under `out/merge` (`merge::caches`), and the release builds' under
+//! reports it (`out/target`, or `$CARGO_TARGET_DIR`), xtask's `out/xtask`, and the release builds' under
 //! `out/release` — the workspace's and the relay's (`release::caches`) —
 //! and nowhere else; a cache that does not exist is skipped. The
 //! relay's `out/relay`, `/opt` and every other directory are not
@@ -229,13 +228,11 @@ fn skip_busy(plan: &mut Plan, busy: &[PathBuf]) {
 }
 
 /// This checkout's build caches, and nothing else: where cargo says the workspace builds,
-/// where the alias builds xtask (`out.rs`), where the merge gate checks each workspace
-/// (`merge::caches`) and where the release builds (`release::caches`), each asked of the
-/// module that builds there.
+/// where the alias builds xtask (`out.rs`) and where the release builds
+/// (`release::caches`), each asked of the module that builds there.
 fn roots() -> Vec<PathBuf> {
     let root = crate::out::root();
     let mut roots = vec![crate::out::workspace_target(), crate::out::xtask_target()];
-    roots.extend(crate::merge::caches(&root));
     roots.extend(crate::release::caches(&root));
     roots
 }
@@ -546,15 +543,15 @@ mod tests {
     }
 
     /// The roots are every build cache this checkout's tools build in: the workspace's and
-    /// xtask's, and each one `merge::caches` and `release::caches` name, asked of those
-    /// modules rather than listed here.
+    /// xtask's, and each one `release::caches` names, asked of that
+    /// module rather than listed here.
     #[test]
-    fn the_roots_are_every_cache_the_gate_and_the_release_build_in() {
+    fn the_roots_are_every_cache_the_workspace_and_the_release_build_in() {
         let roots = roots();
         let root = crate::out::root();
         assert!(roots.contains(&crate::out::workspace_target()));
         assert!(roots.contains(&crate::out::xtask_target()));
-        for cache in crate::merge::caches(&root).into_iter().chain(crate::release::caches(&root)) {
+        for cache in crate::release::caches(&root) {
             assert!(roots.contains(&cache), "reclaim does not reach {}", cache.display());
         }
     }

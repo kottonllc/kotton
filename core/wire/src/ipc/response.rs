@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::{
-    AppGrantEnvelope, ConfigItem, EventEntry, HandlerEntry, InstalledApp, InstalledExtension,
+    AppGrantEnvelope, ConfigItem, EventEntry, HandlerEntry, InstalledApp,
     KeyHealth, LockMode,
     OrgEntry,
     OrgGrantEntry, OrgRootDelegation, SchemaGrantEntry, SyncDirection, SyncOutcome,
@@ -1194,30 +1194,6 @@ pub enum UserResponse {
         channel_did: String,
     },
 
-    // ── Confined extensions (RFC-0049 / RFC-0050) ─────────────────────────────
-    /// An extension was installed and its grants minted.
-    ExtensionInstalled {
-        extension_id: String,
-        name: String,
-        /// `"fetcher"` | `"storage-backend"` — the WIT world it runs against.
-        class: String,
-        /// BLAKE3 hex, computed by the daemon from the bytes.
-        content_hash: String,
-        /// `false` when the package carried no publisher signature. A fact to
-        /// surface, not an error (RFC-0013: provenance is shown, not gated).
-        signed: bool,
-        /// The exact lines shown to the user before consent, so a caller cannot
-        /// render a softer version than the one the daemon enforced.
-        consent_summary: Vec<String>,
-    },
-    /// Installed extensions on this device.
-    ExtensionList {
-        extensions: Vec<InstalledExtension>,
-    },
-    /// The extension was removed and its grants revoked.
-    ExtensionRemoved {
-        extension_id: String,
-    },
     /// Answer to `AppVerify`: the re-hashed binary compared against the stored hash.
     AppVerifyResult {
         app_id: String,
@@ -1646,7 +1622,7 @@ variant_names!(UserResponse {
     SchemaGetResult, SchemaNotFound, SchemaGrantListResult, SchemaGrantUpdated, SchemaGrantRevoked,
     SchemaQuotaUpdated, HandlerRegistered, HandlerUnregistered, HandlerInfo, HandlerNotFound,
     HandlerList, DefaultHandlerSet, AppInstalled, AppInstallPreview, AppGrants, AppUninstalled,
-    ChannelCreated, ExtensionInstalled, ExtensionList, ExtensionRemoved, AppVerifyResult,
+    ChannelCreated, AppVerifyResult,
     TrustAdded, TrustRemoved, TrustedIssuers, GrantRevoked, GrantImported, OrgCreated, OrgInfo,
     OrgList, OrgGrantIssued, OrgGrantList, OrgMemberRemoved, OrgRootCreated, OrgRootInvited,
     OrgFrostCreated, OrgFrostJoined, OrgFrostSignSession, OrgFrostContributed, OrgFrostSigned,

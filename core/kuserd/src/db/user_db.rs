@@ -313,7 +313,8 @@ enum DrainScope {
 /// lists are explicit so the copy is column-order-independent; each new slice
 /// appends here.
 const DRAINED_TABLES: &[(&str, &str, DrainScope)] = &[
-    // 3b-i
+    // Nothing but this reads or writes `extension_registry`. Its row here is kept so that a
+    // row still in the machine-wide file moves to the person it belongs to, as the rest do.
     (
         "extension_registry",
         "extension_id, name, version, class, description, wasm_path, content_hash, \

@@ -130,7 +130,7 @@ pub const COMMENT_TREES: &[&str] = crate::host_word_check::RUST_TREES;
 /// How many paths [`COMMENTS_NOT_READ`] holds. The check refuses a list whose length is not
 /// this, so the list does not grow in length unnoticed; a stage that sweeps files lowers it by
 /// as many. It does not catch a swap: one path off and another on leaves the length as it was.
-pub const UNSWEPT_FILES: usize = 251;
+pub const UNSWEPT_FILES: usize = 240;
 
 /// Files under [`COMMENT_TREES`] whose comments still cite a record or narrate a date, and are
 /// not read in them until they are swept. A path joins the list only as a line in the diff,
@@ -145,7 +145,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "client/cli/src/commands/config.rs",
     "client/cli/src/commands/contact.rs",
     "client/cli/src/commands/device.rs",
-    "client/cli/src/commands/extension.rs",
     "client/cli/src/commands/id.rs",
     "client/cli/src/commands/message.rs",
     "client/cli/src/commands/mod.rs",
@@ -171,12 +170,8 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/app/src/daemon/db/mod.rs",
     "core/app/src/daemon/handlers_registry.rs",
     "core/app/src/daemon/mod.rs",
-    "core/app/src/extension_host.rs",
-    "core/app/src/extension_install.rs",
-    "core/app/src/fetch_session.rs",
     "core/app/src/lib.rs",
     "core/app/src/provision.rs",
-    "core/app/src/quarantine.rs",
     "core/common/src/base32.rs",
     "core/common/src/crypto.rs",
     "core/common/src/fs.rs",
@@ -280,9 +275,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/org/src/daemon/mod.rs",
     "core/org/src/daemon/orgs.rs",
     "core/org/src/lib.rs",
-    "core/outbound/src/lib.rs",
-    "core/outbound/src/policy.rs",
-    "core/outbound/src/provider/mod.rs",
     "core/pair/src/browser.rs",
     "core/pair/src/channel.rs",
     "core/pair/src/handshake.rs",
@@ -313,7 +305,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/schemas/src/app_manifest.rs",
     "core/schemas/src/capability.rs",
     "core/schemas/src/core.rs",
-    "core/schemas/src/extension_manifest.rs",
     "core/schemas/src/field.rs",
     "core/schemas/src/membership.rs",
     "core/sealed/src/lib.rs",
@@ -333,7 +324,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/sync/src/host.rs",
     "core/sys/src/crypto/suite.rs",
     "core/sys/src/lib.rs",
-    "core/sys/src/outbound.rs",
     "core/sys/src/secret/mod.rs",
     "core/sys/src/store/mod.rs",
     "core/wire/src/grant.rs",
@@ -383,7 +373,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "xtask/src/residency_check.rs",
     "xtask/src/rg.rs",
     "xtask/src/scope_check.rs",
-    "xtask/src/seed.rs",
     "xtask/src/signoff_check.rs",
     "xtask/src/tree.rs",
     "xtask/src/windows_check.rs",

@@ -7,10 +7,7 @@
 
 /// Map a `sqlx` error to `io::Error`.
 ///
-/// A local copy rather than a reach back into `kuserd`: this was one of seven
-/// identical definitions across that crate's db modules, and the one
-/// `extension_registry_db` happened to import — which is what made a two-line
-/// helper look like a domain dependency when this crate was extracted.
+/// A local copy rather than a reach back into `kuserd`, which depends on this crate.
 pub(crate) fn db_err(e: sqlx::Error) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }

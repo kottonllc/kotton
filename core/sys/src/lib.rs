@@ -32,14 +32,6 @@ pub mod crypto;
 pub mod fs;
 pub mod ipc;
 pub mod net;
-/// Egress to the public internet — the seam confined code reaches through.
-///
-/// A sibling of [`net`] rather than a child of it. RFC-0054 split `outbound`
-/// from `net` as domains because the authority differs: egress is granted
-/// per-extension, while the peer mesh runs on peer authority. This file had
-/// stayed nested under `net` by naming convention, importing nothing from its
-/// former siblings.
-pub mod outbound;
 pub mod store;
 pub mod proc;
 pub mod secret;

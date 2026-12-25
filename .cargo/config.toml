@@ -1,13 +1,11 @@
 [build]
 # Every build output lives under one gitignored `out/` at the repository root — the
-# workspace's here, xtask's, the relay's, the merge gate's
-# (`out/merge`), the release builds' (`out/release`) and the release archives (`out/dist`)
+# workspace's here, xtask's, the relay's, the release builds' (`out/release`) and the release archives (`out/dist`)
 # beside it (`xtask/src/out.rs` hands cargo the rest; `cargo xtask out <what>` prints each).
 # A relative path in a config file resolves against the directory holding `.cargo/`, so
 # this is `<checkout>/out/target` wherever in the checkout cargo runs. `CARGO_TARGET_DIR`
 # still wins over this key when a person or a fleet exports it, and over every developer
-# convenience build; a build that ships or gates — the merge gate's and every release
-# build — names a `--target-dir` of its own under `out/` and never follows the variable
+# convenience build; a build that ships — every release build — names a `--target-dir` of its own under `out/` and never follows the variable
 # (docs/design/decisions/0014). One thing to delete (`just clean`), one thing to `du`
 # (TASK-build-outputs-live-under-out-and-the-tooling-reads-where-cargo-put-them).
 target-dir = "out/target"

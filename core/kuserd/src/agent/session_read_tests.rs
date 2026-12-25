@@ -195,63 +195,6 @@ async fn from_alice(ctx: &super::super::AgentContext, request: UserRequest) -> U
         .expect("answered")
 }
 
-/// **A request naming another user is refused (#428).**
-///
-/// The Extension verbs name a user and require a session, so the session
-/// guard holds the name to the session's user (`target_user_id`), as it does
-/// every other such verb. From alice's session, naming bob or naming nobody
-/// is the guard's refusal, and nothing of bob's is answered; naming alice is
-/// answered from her own database.
-#[tokio::test]
-async fn a_request_naming_another_user_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = alice_and_bob(dir.path()).await;
-    let ctx = daemon.agent_context();
-    let bobs = db_of(&ctx, "bob").await;
-    crate::db::extension_registry_db::insert_extension(
-        &bobs,
-        &crate::db::extension_registry_db::ExtensionRow {
-            extension_id: "org.bob.fetcher".into(),
-            name: "bob's fetcher".into(),
-            version: "1.0.0".into(),
-            class: "fetcher".into(),
-            description: "bob's own".into(),
-            wasm_path: "/nowhere".into(),
-            content_hash: "0".into(),
-            publisher_did: None,
-            network_json: None,
-            credential_slots: vec![],
-            installed_at: 0,
-        },
-    )
-    .await
-    .expect("bob's extension is registered");
-    sessions::insert(&ctx.sessions, ALICE_SESSION.to_string(), "alice".to_string());
-
-    for named in ["", "bob"] {
-        for request in [
-            UserRequest::ExtensionList { user_id: named.into() },
-            UserRequest::ExtensionRemove { user_id: named.into(), extension_id: "org.bob.fetcher".into() },
-            UserRequest::ExtensionInstall { user_id: named.into(), manifest_toml: String::new(), wasm_bytes: vec![] },
-        ] {
-            let verb = request.variant_name();
-            let resp = from_alice(&ctx, request).await;
-            assert!(
-                matches!(resp, UserResponse::NoActiveSession),
-                "{verb} naming {named:?} from alice's session is refused: {resp:?}"
-            );
-        }
-    }
-    let kept = crate::db::extension_registry_db::list_extensions(&bobs).await.expect("bob's list reads");
-    assert_eq!(kept.len(), 1, "bob's extension is still registered");
-
-    let own = from_alice(&ctx, UserRequest::ExtensionList { user_id: "alice".into() }).await;
-    assert!(
-        matches!(own, UserResponse::ExtensionList { ref extensions } if extensions.is_empty()),
-        "alice's own (empty) list: {own:?}"
-    );
-}
-
 /// **`AddRecoveryPhrase` naming another user is refused, and that user's key
 /// log is unchanged.**
 #[tokio::test]
@@ -268,8 +211,9 @@ async fn add_recovery_phrase_naming_another_user_is_refused() {
     assert_eq!(chain_len(), before, "bob's key log was appended to");
 }
 
-/// **`StorageReload` naming another user is refused** by the session guard,
-/// which answers before any handler runs, so nothing is reloaded.
+/// **`StorageReload` naming another user, or nobody, is refused** by the session
+/// guard (#428), which answers before any handler runs, so nothing is reloaded.
+/// Naming alice, whose session it is, passes the guard.
 #[tokio::test]
 async fn storage_reload_naming_another_user_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -277,8 +221,12 @@ async fn storage_reload_naming_another_user_is_refused() {
     let ctx = daemon.agent_context();
     sessions::insert(&ctx.sessions, ALICE_SESSION.to_string(), "alice".to_string());
 
-    let resp = from_alice(&ctx, UserRequest::StorageReload { user_id: "bob".into() }).await;
-    assert!(matches!(resp, UserResponse::NoActiveSession), "refused: {resp:?}");
+    for named in ["", "bob"] {
+        let resp = from_alice(&ctx, UserRequest::StorageReload { user_id: named.into() }).await;
+        assert!(matches!(resp, UserResponse::NoActiveSession), "naming {named:?} is refused: {resp:?}");
+    }
+    let own = from_alice(&ctx, UserRequest::StorageReload { user_id: "alice".into() }).await;
+    assert!(!matches!(own, UserResponse::NoActiveSession), "her own name passes the guard: {own:?}");
 }
 
 /// **A contact ceremony naming another user is refused, and no contact is

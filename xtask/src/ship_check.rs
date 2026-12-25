@@ -151,11 +151,6 @@ pub(crate) const NOT_THE_SYSTEMS: &[NotTheSystems] = &[
         cut: "kuserd and kotton-peer link kotton-org: place orgs in a repository, then cut them from the system",
     },
     NotTheSystems {
-        name: "kotton-outbound",
-        belongs: "mediated outbound HTTP for confined extensions, which goes with the sandbox host",
-        cut: "kotton-app links kotton-outbound: it leaves the system with the app host",
-    },
-    NotTheSystems {
         name: "kotton-infer",
         belongs: "the inference runtime is kotton-infer's",
         cut: "kuserd alone links kotton-infer, directly, for the inference channel's frames: it leaves when the daemon reaches inference over the protocol, through a sandbox host that spawns it (kottonllc/kotton#16, kottonllc/kotton#27); the wire, the device crate and the client name a model by kotton-schemas' manifest, so no other binary links it, the vault and the relay among them",
@@ -494,7 +489,7 @@ mod tests {
              1kotton-infer v0.1.0 (/r/core/infer)\n\
              2serde v1.0.0\n\
              1kotton-app v0.1.0 (/r/core/app)\n\
-             2kotton-outbound v0.1.0 (/r/core/outbound)\n",
+             2kotton-grant v0.1.0 (/r/core/grant)\n",
         );
         assert_eq!(j.refused, Vec::<String>::new());
         assert_eq!(j.owed["kotton-infer"], ["kuserd".to_string()].into());
@@ -502,7 +497,7 @@ mod tests {
         assert!(j.system.contains("kotton-schemas") && !j.owed.contains_key("kotton-wire"));
         assert_eq!(j.owed["kotton-app"], ["kuserd".to_string()].into());
         // Reached through another finding: it goes when that one does.
-        assert_eq!(j.owed["kotton-outbound"], ["kotton-app".to_string()].into());
+        assert_eq!(j.owed["kotton-grant"], ["kotton-app".to_string()].into());
     }
 
     /// Everything else of this repository's, anything from outside it, and anything from git

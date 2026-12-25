@@ -75,8 +75,6 @@ pub struct AppInstallPreview {
     /// `false` means unsigned, or a signature that does not check — say so in the prompt.
     pub publisher_verified: bool,
 }
-use crate::extensions::InstallOutcome;
-use kotton_wire::ipc::InstalledExtension;
 
 /// The result of launching a WASM app.
 ///
@@ -200,35 +198,6 @@ impl App<'_> {
     /// Assign an app to a role. See [`KottonClient::app_set_role`].
     pub async fn set_role(&mut self, role: &str, app_id: &str) -> io::Result<()> {
         self.client.app_set_role(role, app_id).await
-    }
-
-    // -- Extensions -----------------------------------------------------------
-    //
-    // An extension is an app that extends the shell rather than opening a
-    // window. Same confinement, same grants, same install path -- so it is this
-    // domain rather than one of its own, which is what RFC-0054 means by naming
-    // capabilities rather than form factors.
-
-    /// Install an extension. See [`KottonClient::extension_install`].
-    pub async fn install_extension(
-        &mut self,
-        manifest_toml: String,
-        wasm_bytes: Vec<u8>,
-    ) -> io::Result<InstallOutcome> {
-        let u = self.user_id.clone();
-        self.client.extension_install(&u, manifest_toml, wasm_bytes).await
-    }
-
-    /// Every installed extension. See [`KottonClient::extension_list`].
-    pub async fn extensions(&mut self) -> io::Result<Vec<InstalledExtension>> {
-        let u = self.user_id.clone();
-        self.client.extension_list(&u).await
-    }
-
-    /// Remove an extension. See [`KottonClient::extension_remove`].
-    pub async fn remove_extension(&mut self, extension_id: &str) -> io::Result<String> {
-        let u = self.user_id.clone();
-        self.client.extension_remove(&u, extension_id).await
     }
 }
 

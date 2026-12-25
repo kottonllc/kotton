@@ -30,6 +30,6 @@ pub mod wire;
 pub use channel::AeadChannel;
 pub use pake::{Pake, PakeRole};
 pub use handshake::{
-    commit, derive_pair_keys, derive_session, derive_session_with, hmac_sha256, hmac_sha256_var, verify_commitment,
+    commit, derive_pair_keys, derive_session, derive_session_with, hmac_sha256, verify_commitment,
     EnrollmentSide, PairEphemeral, PairSession, Transcript,
 };

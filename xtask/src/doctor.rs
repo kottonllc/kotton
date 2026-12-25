@@ -240,7 +240,7 @@ pub(crate) const NEEDS: &[Need] = &[
         tier: Tier::Lint,
         only: &[],
         also: &[],
-        breaks: "signoff-check, merge, and every check's repo root",
+        breaks: "signoff-check, and every check's repo root",
         fix: &[
             ("linux", Fix::Apt("git")),
             ("macos", Fix::Xcode),

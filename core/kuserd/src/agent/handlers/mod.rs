@@ -4,7 +4,6 @@
 //! `agent/mod.rs` owns the dispatch (the `match` table) and the central
 //! session-auth guard.  Each submodule owns the business logic for its slice.
 
-pub mod extensions;
 // The handlers are `kotton_device::users::files`; their tests are here,
 // because they need this crate's `DaemonFileHost`.
 pub(crate) mod device_config;
