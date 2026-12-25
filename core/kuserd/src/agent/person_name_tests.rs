@@ -186,8 +186,6 @@ async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_
         &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
     );
     let err = host
         .unlock_with_pin(SPELLED, PASSPHRASE)

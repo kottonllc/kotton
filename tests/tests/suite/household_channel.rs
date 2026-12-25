@@ -868,7 +868,6 @@ async fn a_member_who_wrote_no_grant_removes_another_and_the_rest_read_on() {
 async fn a_member_leaves_by_saying_so_and_the_elector_alone_rotates() {
     use crate::common::{self, TestEnv, TEST_PASSPHRASE};
     use crate::contact_pairing::{mailbox_open_for, pair_as};
-    use kotton_app::daemon::apps::OccupantHost as _;
     use kotton_wire::ipc::Delivery;
     const GRANT: &str = kotton_common::namespace::NSID_CHANNEL_KEY_GRANT;
     const LEAVING: &str = "did:key:zHouseholdLeave";
@@ -1036,15 +1035,15 @@ async fn a_member_leaves_by_saying_so_and_the_elector_alone_rotates() {
     three.sort();
     assert_eq!(granted, three, "{electing} granted epoch 4 to the three who remain, and only them");
 
-    // The leaver's node holds no key for the channel, and the share sheet does
-    // not offer it; a remaining member's sheet offers it, three people.
+    // The leaver's node holds no key for the channel, and lists no such
+    // group; a remaining member's lists it, three people.
     assert_eq!(grants(&mut people[leaver].0, leaving).await, Vec::<serde_json::Value>::new(), "the leaver's node kept a grant");
     assert!(
-        people[leaver].0.daemon.occupant_host().message_groups().await.expect("the leaver's groups").is_empty(),
-        "the leaver's sheet offers the channel"
+        people[leaver].0.daemon.groups_of(people[leaver].1).await.expect("the leaver's groups").is_empty(),
+        "the leaver's node lists the channel"
     );
-    let groups = people[other].0.daemon.occupant_host().message_groups().await.expect("a remaining member's groups");
-    assert_eq!(groups.iter().map(|g| (g.channel_did.as_str(), g.members)).collect::<Vec<_>>(), vec![(LEAVING, 3)]);
+    let groups = people[other].0.daemon.groups_of(people[other].1).await.expect("a remaining member's groups");
+    assert_eq!(groups, vec![(LEAVING.to_owned(), 3)]);
 
     // The other two read on at the elector's epoch, and so does the elector.
     let mut everything = before.clone();

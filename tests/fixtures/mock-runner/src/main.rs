@@ -125,13 +125,11 @@ fn respond(
                 raises: vec![],
             },
             RunnerOp::SurfaceError { .. } => RunnerOutput::SurfaceErrorHandled,
-            // Extension ops (RFC-0049). The mock stands in for an *app* runner;
-            // a fetch cycle here is a no-op that wrote nothing, and a host
-            // reply arriving with no fetch in flight is a protocol error rather
-            // than something to absorb silently.
-            RunnerOp::Fetch { .. } => RunnerOutput::Fetched { wrote: vec![] },
+            // A reply is read where its call waits, so one that arrives here
+            // answers no call: a protocol error rather than something to absorb
+            // silently.
             RunnerOp::HostReply { .. } => RunnerOutput::Error {
-                message: "host reply with no fetch in flight".to_string(),
+                message: "host reply with no call in flight".to_string(),
             },
         }),
     }

@@ -22,14 +22,9 @@ use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, SecretText, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
-    RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerContact, RunnerContactVerb, RunnerDeviceVerb,
-    RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerPathKind, RunnerIdentity, RunnerInferError, RunnerInferOptions,
-    RunnerInferVerb, RunnerJoinVerb, RunnerLandlordVerb, RunnerOperatorBox, RunnerOperatorVerb, RunnerMessageVerb, RunnerMetering,
-    RunnerGrantVerb, RunnerGroup, RunnerHolding, RunnerModelInfo, RunnerOpener, RunnerNetworkVerb, RunnerTenant,
-    RunnerKeptRecord, RunnerPairedDevice, RunnerPassage, RunnerRecord, RunnerRecordVerb,
-    RunnerRelay, RunnerRoot,
-    RunnerRoots, RunnerSealedMessage, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
-    RootsUnread,
+    RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
+    RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
+    RunnerPathKind, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
@@ -181,11 +176,8 @@ pub trait AppHost: Send + Sync {
 
     /// The binary that runs an app — the sandbox, as a process.
     ///
-    /// Stated once by the host rather than read from the environment at each
-    /// spawn, which is what this file did until 2026-09-05: two sites each
-    /// consulted `KOTTON_RUNNER`, so *which process is the sandbox* was a name
-    /// any environment could set between one launch and the next. The daemon
-    /// resolves it at start and this is the only place the answer comes from.
+    /// Stated once by the host: the daemon finds it beside its own executable at
+    /// start, and this is the only place the answer comes from.
     fn runner(&self) -> &Path;
 
     /// This person's roots, as the occupant may read them (RFC-0071 R11–R16).
@@ -241,9 +233,8 @@ pub trait AppHost: Send + Sync {
 /// A person's own tree, as the sealed store answers it — the daemon's half of
 /// the runner's `FilePort`.
 ///
-/// The verbs of `resource directory` in `interface files`, `kind` that the
-/// sandbox asks to shape a handle, and `logged` that the occupant's
-/// `roots.logged` asks under read authority — and nothing wider: no mount, no
+/// The verbs of `resource directory` in `interface files`, and `kind` that the
+/// sandbox asks to shape a handle — and nothing wider: no mount, no
 /// store name, no sealed blob. Every `path` is
 /// absolute in the person's tree and was checked against the asking instance's
 /// grant before it got here ([`service_files_call`]). A write is sealed,
@@ -272,78 +263,6 @@ pub trait PersonalTree: Send + Sync {
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
-    /// The generation at which `path`'s current version entered the tree's
-    /// history log; `None` while it has not (a write still loose).
-    async fn logged(&self, path: &str) -> Result<Option<u64>, String>;
-}
-
-/// What the daemon can answer about inference, for any guest that imported
-/// `infer` (RFC-0085, `DEC-0073`).
-///
-/// **Separate from [`OccupantHost`] because inference is not occupant-only.**
-/// Auth, devices, messages and contacts are the shell's — a guest holds them
-/// only by being the app the person designated. Any app may declare `infer.run`;
-/// what it may not do is name a model it was not shown, and that is a different
-/// rule enforced in a different place.
-///
-/// Implemented by the daemon, which is the only process that can answer: which
-/// models are active is a fact in the person's **sealed** store, and the weights
-/// are a sealed object only an unlocked context opens.
-#[async_trait::async_trait]
-pub trait InferHost: Send + Sync {
-    /// The active model of each kind, as `DEC-0073` defines active.
-    ///
-    /// **This is the join.** The store decides which model answers; this is
-    /// where that decision reaches the guest, and every later check that a guest
-    /// named a model it was shown is a check against this list.
-    async fn models(&self) -> Result<Vec<RunnerModelInfo>, RunnerInferError>;
-
-    /// Embed one text with a model the guest was shown.
-    async fn embed(&self, model: &str, text: &str) -> Result<Vec<f32>, RunnerInferError>;
-
-    /// Begin one generation, returning the handle the runner will pull.
-    ///
-    /// The template is **not** a parameter: the daemon fills it from the
-    /// manifest of the model the person installed, which is why a guest cannot
-    /// put anything in front of the question.
-    async fn generate(
-        &self,
-        model: &str,
-        question: &str,
-        passages: Vec<RunnerPassage>,
-        options: RunnerInferOptions,
-    ) -> Result<u64, RunnerInferError>;
-
-    /// The next token of a generation, or `None` at the end. The metering rides
-    /// the terminating reply and is numbers only (IN9).
-    async fn next_token(
-        &self,
-        generation: u64,
-    ) -> Result<(Option<String>, Option<RunnerMetering>), RunnerInferError>;
-
-    /// The guest dropped its resource. Everything for this generation goes.
-    async fn drop_generation(&self, generation: u64);
-}
-
-/// What the daemon can answer about the records a person keeps, for any guest
-/// that calls `schema.kept` (RFC-0071 R17; RFC-0088 phase two).
-///
-/// **Separate from [`OccupantHost`] for the reason [`InferHost`] is.** A root's
-/// own verbs — `records` and `add-record` on a held `root` — are the occupant's,
-/// because only the occupant is handed roots. `schema.kept` names no root: it
-/// is R17's *an app holding `schema.read` on a schema sees that schema's
-/// records in every root the person is a member of*, and any app may hold that
-/// grant. The grant is checked by the sandbox before the frame is sent; what
-/// this answers from is the person's membership, read before any row is.
-///
-/// Per person, like [`InferHost`]: built for the user a request's session names,
-/// and on the compositor's paths — which carry no session — for the one person
-/// loaded, or for nobody when there are two (`the_one_loaded` in `kuserd`).
-#[async_trait::async_trait]
-pub trait RecordsHost: Send + Sync {
-    /// One schema's live records in every root this person is a member of,
-    /// each with the person's word for its root.
-    async fn kept_records(&self, nsid: &str) -> Result<Vec<RunnerKeptRecord>, String>;
 }
 
 /// The pre-auth verbs, as the daemon's side of the occupant channel (DEC-0045).
@@ -405,21 +324,12 @@ pub trait OccupantHost: Send + Sync {
     /// handed over, not by which call site remembered to check.
     async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String>;
 
-    /// Revoke a device's pairing. Article IV's "revocable" half.
-    async fn revoke_device(&self, did: &str) -> Result<(), String>;
-
     /// Every browser admitted for this person, oldest first.
     ///
     /// On this trait for the reason `list_devices` is: a browser is paired
     /// *like a device* (DEC-0053), so it is part of who may act as you, and
     /// who may read that is answered by which host was handed over.
     async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String>;
-
-    /// Revoke one admitted browser, by the name it was admitted under.
-    ///
-    /// The daemon's act and the same one `BrowserDeviceRevoke` performs — the
-    /// row, the sessions its admission minted, and every channel it holds open.
-    async fn revoke_browser(&self, name: &str) -> Result<(), String>;
 
     /// The relay this device is paired with, if one is named (`interface network`).
     ///
@@ -441,252 +351,6 @@ pub trait OccupantHost: Send + Sync {
     /// person's own sealed credentials and record; nothing is dialled.
     async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String>;
 
-    /// Admit a vault's invite (`kotton-invite:vault:…`) under the blind
-    /// posture, or stand at a relay by its invite (`kotton-invite:relay:…`).
-    ///
-    /// `UserRequest::DeviceAdmit`, which `kotton drive enrol <invite> --blind`
-    /// already sends. The posture is not an argument: only the blind posture is
-    /// admitted this way, because a vault holds no key and this door cannot
-    /// make one that does (`DEC-0068`).
-    async fn join_admit(&self, invite: String) -> Result<(), String>;
-
-    /// Answer the join this occupant is running with the six digits the
-    /// person typed off the other end's `sas=` line.
-    ///
-    /// No token crosses this boundary, for the reason [`Self::pair_confirm`]
-    /// takes none — and no verdict either: the implementor holds the SAS and
-    /// compares, so a yes/no the person never earned cannot be said here
-    /// (RFC-0076's asymmetric confirm).
-    async fn join_confirm(&self, typed: String) -> Result<(), String>;
-
-    /// Abandon a join in progress. Idempotent.
-    async fn join_cancel(&self) -> Result<(), String>;
-
-    /// Stand this device at the relay the last admit offered, on the
-    /// person's yes. The implementor kept the offer; nothing crosses here.
-    async fn join_take_relay(&self) -> Result<(), String>;
-
-    /// Who the vault `vault` keeps for (`interface landlord`).
-    ///
-    /// On this trait for the reason the joining verbs are, with a sharper form
-    /// again: these speak under the operator credential of a vault or a relay
-    /// the person runs, and *who may do that* should be answered by which host was handed
-    /// over. Behind all three is `UserRequest::AsOperator`, the request the
-    /// desktop's `vault` and `relay` commands already send; the credential stays where
-    /// `enrol` kept it and never crosses to the guest.
-    async fn landlord_people(&self, vault: String) -> Result<Vec<RunnerTenant>, String>;
-
-    /// Mint `name`'s invite on the vault and, once it is minted, set
-    /// `space_bytes` aside for them; answers with the invite
-    /// (`OperatorVerb::Invite`). A refused mint sets no number.
-    async fn landlord_invite(
-        &self,
-        vault: String,
-        name: String,
-        space_bytes: u64,
-    ) -> Result<String, String>;
-
-    /// Drop one person's pool on the vault (`OperatorVerb::Drop`).
-    async fn landlord_drop(&self, vault: String, name: String) -> Result<(), String>;
-
-    /// Who may use the relay `relay`, as the relay reports it
-    /// (`OperatorVerb::ReadRule`).
-    async fn landlord_rule(&self, relay: String) -> Result<kotton_wire::rendezvous::AdmissionRule, String>;
-
-    /// Set who may use the relay (`OperatorVerb::SetRule`), answered with
-    /// the rule the relay then reports. The guest names a rule and nothing
-    /// else; every key behind it stays in the daemon.
-    async fn landlord_set_rule(
-        &self,
-        relay: String,
-        rule: kotton_wire::rendezvous::AdmissionRule,
-    ) -> Result<kotton_wire::rendezvous::AdmissionRule, String>;
-
-    /// Settings' one door: what a pasted code names, writing nothing
-    /// (`TASK-settings-has-one-door-and-it-takes-a-code`). An invite's words
-    /// are a bearer's; the implementor logs none of them.
-    async fn landlord_resolve(&self, code: String) -> Result<kotton_wire::runner::RunnerResolved, String>;
-
-    /// Paste a vault's or a relay's line: the terminal's `enrol` of one line,
-    /// completing the key this desktop minted for the instance the line names
-    /// (`operator::complete`, beside `UserRequest::OperatorEnrolLines`'s handler). The code may be anything
-    /// pasted, an invite's words included; the implementor logs none of it.
-    async fn landlord_enrol(&self, code: String) -> Result<kotton_wire::runner::RunnerEnrolled, String>;
-
-    /// Stand the vault `vault` at the relay this person runs as `relay`
-    /// (`OperatorVerb::Move`).
-    async fn landlord_move_vault(&self, vault: String, relay: String) -> Result<(), String>;
-
-    /// This machine's operators, as the person asking may read them
-    /// (`interface operators`,
-    /// `TASK-this-devices-operators-box-speaks-to-kdeviced-under-the-persons-own-key`).
-    ///
-    /// On this trait for the landlord's reason: each verb is spoken to
-    /// `kdeviced` under the person's own operator key, which the host keeps
-    /// sealed in their store and the guest never holds, and *who may* is
-    /// answered by which host was handed over.
-    async fn operators(&self) -> Result<RunnerOperatorBox, String>;
-
-    /// Make `person` an operator — by the key their own daemon proved, never
-    /// one this caller names (`OperatorAdd`).
-    async fn operator_add(&self, person: String) -> Result<(), String>;
-
-    /// Step `person` down, once the platform has asked on its own layer and
-    /// heard their name typed back (`DEC-0081`).
-    async fn operator_remove(&self, person: String) -> Result<(), String>;
-
-    /// Seal a message to `to_did` and hand it over, answering with the record id
-    /// and the one word the sender is owed (`DEC-0056`).
-    async fn message_send(
-        &self,
-        to_did: &str,
-        body: &str,
-    ) -> Result<(String, Option<String>), String>;
-
-    /// Share a file with `to_did` — a direct message whose `type` is `share`,
-    /// on [`Self::message_send`]'s path (RFC-0090, *Delivery › To one person*) —
-    /// answering as that does. `origin` stays on the sender's own copy.
-    async fn message_share(
-        &self,
-        to_did: &str,
-        name: &str,
-        data: &[u8],
-        origin: Option<&str>,
-    ) -> Result<(String, Option<String>), String>;
-
-    /// Seal a message to a channel's key and file it.
-    async fn message_channel_send(&self, channel_did: &str, body: &str) -> Result<String, String>;
-
-    /// Share a file with the group that holds `channel_did`'s key — a channel
-    /// message whose `type` is `share`, on [`Self::message_channel_send`]'s
-    /// path (RFC-0090, *Delivery › To a group*) — answering the record id as
-    /// that does. `origin` is not kept: every copy of a share to a group, the
-    /// sender's own included, is under the group's key, so none carries it.
-    async fn message_channel_share(
-        &self,
-        channel_did: &str,
-        name: &str,
-        data: &[u8],
-        origin: Option<&str>,
-    ) -> Result<String, String>;
-
-    /// The channels this person holds a key for, each with how many people
-    /// hold its current epoch, from their own grants and nothing else.
-    async fn message_groups(&self) -> Result<Vec<RunnerGroup>, String>;
-
-    /// A channel's messages, newest first, still sealed.
-    async fn message_channel_history(
-        &self,
-        channel_did: &str,
-        before_id: Option<String>,
-        limit: u32,
-    ) -> Result<Vec<RunnerSealedMessage>, String>;
-
-    /// The messages addressed to this person, still sealed.
-    async fn message_poll_inbox(&self) -> Result<Vec<RunnerSealedMessage>, String>;
-
-    /// Everyone this person has paired with.
-    ///
-    /// On this trait for the same reason `list_devices` is: *who a person knows*
-    /// is the shape of their account, and who may read it should be answered by
-    /// which host was handed over.
-    async fn list_contacts(&self) -> Result<Vec<RunnerContact>, String>;
-
-    /// Begin the RFC-0022 ceremony, as the side that speaks the words or the
-    /// side that heard them.
-    ///
-    /// The answer does not come back through this call: the frames are pushed at
-    /// `on-message` as they happen. **Which app they are pushed to is not a
-    /// parameter** — the implementation resolves the `shell` designation from the
-    /// user's own `app_roles`, the same reading that decides whether a host call
-    /// is serviced at all. Only the occupant can reach these verbs, so there is
-    /// exactly one right answer, and taking it as an argument would let a guest
-    /// name where a push lands.
-    async fn pair_start(&self, label: Option<String>, ttl_seconds: u64) -> Result<(), String>;
-
-    async fn pair_join(&self, code: String, label: Option<String>) -> Result<(), String>;
-
-    /// Answer the digits of the ceremony this occupant started. No token crosses
-    /// this boundary — see `agent::ceremony`.
-    async fn pair_confirm(&self, matched: bool) -> Result<(), String>;
-
-    async fn pair_cancel(&self) -> Result<(), String>;
-
-    /// Open one, on the node.
-    ///
-    /// On this trait for the same reason `list_devices` is: the key that opens
-    /// it is the person's, it stays here, and *who may ask for plaintext* should
-    /// be answered by which host was handed over rather than by which call site
-    /// remembered to check.
-    async fn message_open(&self, message: RunnerSealedMessage) -> Result<String, String>;
-
-    /// How many messages this person has not read (`DEC-0061`).
-    async fn message_unread_count(&self) -> Result<u64, String>;
-
-    /// Both directions of one conversation, from this person's own store,
-    /// still sealed (`TASK-messages-is-the-drawn-one`).
-    async fn message_conversation(&self, peer_did: &str) -> Result<Vec<RunnerSealedMessage>, String>;
-
-    /// The one word each message this person sent `peer_did` reads as
-    /// (`DEC-0056`).
-    async fn message_deliveries(
-        &self,
-        peer_did: &str,
-    ) -> Result<Vec<kotton_wire::ipc::DeliveryReading>, String>;
-
-    /// How many of `peer_did`'s messages this person has not read.
-    async fn message_unread_from(&self, peer_did: &str) -> Result<u64, String>;
-
-    /// Advance one conversation's read mark to `(filed_at, message_id)`.
-    ///
-    /// The only **write** the occupant makes to a person's own store through
-    /// this trait, and it is deliberately the narrowest one available: it can
-    /// move one conversation's watermark forwards and can express nothing else.
-    /// Read state never leaves the person — a sender who learned it would know
-    /// more than the four words `DEC-0056` allows them.
-    /// Answers whether the mark actually moved, rather than `()`. The surface
-    /// has nothing to do differently either way, but a frame field that is
-    /// always `true` is a field that says nothing, and this one is read by the
-    /// daemon's own tests.
-    async fn message_mark_read(
-        &self,
-        peer_did: &str,
-        filed_at: u64,
-        message_id: &str,
-    ) -> Result<bool, String>;
-
-    /// One schema's live records in one of the person's roots (RFC-0071 R17).
-    ///
-    /// On this trait because roots are: the occupant is the one guest handed
-    /// the person's roots, so it is the one that can name one. The root is an
-    /// id the daemon itself handed over, and the implementation asks the
-    /// person's membership before it reads a row (R12) — a name the guest
-    /// holds is not the authority.
-    async fn root_records(&self, root: &str, nsid: &str) -> Result<Vec<RunnerRecord>, String>;
-
-    /// Write one record into one of the person's roots, answering its id.
-    /// Refused for a root the person is not a member of.
-    async fn root_add_record(&self, root: &str, nsid: &str, data: &str) -> Result<String, String>;
-
-    /// What another installed app holds in the person's files, by shape
-    /// (`interface grants`).
-    ///
-    /// On this trait because the answer is the person's grant tables, which the
-    /// daemon holding their database reads — an implementation answers with
-    /// [`app_holdings`] over that database, so there is one reading of what an
-    /// app was granted. `covering` is answered from this list here, in
-    /// [`service_host_call`], so the path predicate lives beside the rule that
-    /// no target leaves.
-    async fn app_holdings(&self, app_id: &str) -> Result<Vec<HeldShape>, String>;
-
-    /// The installed apps a file can be opened in (`grants.opens-files`) —
-    /// the share sheet's *An app* (RFC-0090, unit 5).
-    ///
-    /// On this trait for the reason [`app_holdings`](Self::app_holdings) is:
-    /// the registry and the role table are the person's database. An
-    /// implementation answers with [`app_file_openers`] over it, so there is
-    /// one rule for which apps take a file.
-    async fn file_openers(&self) -> Result<Vec<RunnerOpener>, String>;
 }
 
 /// Whether `app_id` is the app the user designated to fill the `shell` role.
@@ -700,194 +364,27 @@ async fn is_occupant(user_db: &Arc<SqlitePool>, app_id: &str) -> bool {
     matches!(role_db::get_role(user_db, "shell").await, Ok(Some(id)) if id == app_id)
 }
 
-/// Service one host call from a running guest, or refuse it.
+/// Answer one host call that is the **occupant's** to make, or refuse it.
 ///
-/// The only call an app-world op can legitimately raise is an auth verb from
-/// the occupant. Everything else — a fetcher's network or quarantine call, an
-/// auth verb from a guest that is not the occupant — reaches here only if a
-/// runner emitted a frame its guest's world cannot produce. That is a bug in
-/// the confinement boundary, so it returns `Err`, which drops the instance,
-/// rather than a reply that lets it continue.
-/// Service one inference verb.
-///
-/// Every arm answers with a reply rather than an `Err`: a failure here is data
-/// the guest receives, not a fault that drops its instance. That differs from
-/// the occupant frames above on purpose — an occupant frame from a non-occupant
-/// means the runner emitted something its world could not produce, which is a
-/// bug in the boundary. An inference frame is one any app may send.
-async fn service_infer(verb: RunnerInferVerb, host: &dyn InferHost) -> RunnerHostReply {
-    match verb {
-        RunnerInferVerb::Models => match host.models().await {
-            Ok(models) => RunnerHostReply::InferModels { models },
-            Err(error) => RunnerHostReply::InferFailed { error },
-        },
-        RunnerInferVerb::Embed { model, text } => match host.embed(&model, &text).await {
-            Ok(vector) => RunnerHostReply::InferEmbedding { vector },
-            Err(error) => RunnerHostReply::InferFailed { error },
-        },
-        RunnerInferVerb::Generate {
-            model,
-            question,
-            passages,
-            options,
-        } => match host.generate(&model, &question, passages, options).await {
-            Ok(generation) => RunnerHostReply::InferGeneration { generation },
-            Err(error) => RunnerHostReply::InferFailed { error },
-        },
-        RunnerInferVerb::Next { generation } => match host.next_token(generation).await {
-            Ok((text, metering)) => RunnerHostReply::InferToken { text, metering },
-            Err(error) => RunnerHostReply::InferFailed { error },
-        },
-        RunnerInferVerb::Drop { generation } => {
-            host.drop_generation(generation).await;
-            // Nothing to report: the guest has already let go of the resource
-            // and is not waiting on this. The reply exists because the channel
-            // is request/reply, not because anyone reads it.
-            RunnerHostReply::InferToken {
-                text: None,
-                metering: None,
-            }
-        }
-    }
-}
-
-/// Which occupant interface a frame came from. A local shape, so the match
-/// above reads as two interfaces rather than as a flat list of verbs.
-enum OccupantCall {
-    Auth(RunnerAuthVerb),
-    Devices(RunnerDeviceVerb),
-    Messages(RunnerMessageVerb),
-    Contacts(RunnerContactVerb),
-    Network(RunnerNetworkVerb),
-    Joining(RunnerJoinVerb),
-    Records(RunnerRecordVerb),
-    Landlord(RunnerLandlordVerb),
-    Operators(RunnerOperatorVerb),
-    Grants(RunnerGrantVerb),
-}
-
+/// The surface and files calls are any app's and are answered where the instance is
+/// ([`drain_until_result`]). Every other call on this wire is the occupant's: who the person
+/// is, their devices and their network. One of those from a guest that is not the occupant
+/// reaches here only if a runner emitted a frame its guest's world cannot produce. That is a
+/// bug in the confinement boundary, so it returns `Err`, which drops the instance, rather
+/// than a reply that lets it continue.
 async fn service_host_call(
     call: RunnerHostCall,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerHostReply> {
-    // The person's kept records, outside the occupant gate for the reason
-    // inference is: any app may hold `schema.read`, and the sandbox has checked
-    // it before this frame was written. An instance launched for nobody has no
-    // person whose records to read, and is told so rather than dropped.
-    if let RunnerHostCall::Kept { nsid } = call {
-        // A schema kept from every app is refused here, in the daemon, whatever the sandbox
-        // read of the app's grants: a grant on it is refused when set and refused at every
-        // check, and this is the check for the runner's path.
-        if let Some(kept) = kotton_schemas::CoreSchema::kept_from_apps(&nsid) {
-            return Ok(RunnerHostReply::RecordFailed { message: kept.kept_from_apps_refusal() });
-        }
-        let Some(host) = records else {
-            return Ok(RunnerHostReply::RecordFailed {
-                message: "no person's records are open to this instance".to_string(),
-            });
-        };
-        return Ok(match host.kept_records(&nsid).await {
-            Ok(records) => RunnerHostReply::RecordsKept { records },
-            Err(message) => RunnerHostReply::RecordFailed { message },
-        });
-    }
-    // Inference first, and outside the occupant gate below: any app may declare
-    // `infer.run`, so this frame is not evidence of a confinement bug the way an
-    // `auth` frame from a non-occupant is. A guest whose machine has no runtime
-    // is told so — `no-runtime` is an answer, not a refusal, and RFC-0085's
-    // placement table has a whole column of devices that never will.
-    if let RunnerHostCall::Infer { verb } = call {
-        let Some(host) = infer else {
-            return Ok(RunnerHostReply::InferFailed {
-                error: RunnerInferError::NoRuntime,
-            });
-        };
-        return Ok(service_infer(verb, host).await);
-    }
-    // Both occupant frames are serviced here; everything else is a bug in the
-    // confinement boundary and drops the instance.
-    let occupant_call = match call {
-        RunnerHostCall::Auth { verb } => OccupantCall::Auth(verb),
-        RunnerHostCall::Devices { verb } => OccupantCall::Devices(verb),
-        RunnerHostCall::Messages { verb } => OccupantCall::Messages(verb),
-        RunnerHostCall::Contacts { verb } => OccupantCall::Contacts(verb),
-        RunnerHostCall::Network { verb } => OccupantCall::Network(verb),
-        RunnerHostCall::Joining { verb } => OccupantCall::Joining(verb),
-        RunnerHostCall::Records { verb } => OccupantCall::Records(verb),
-        RunnerHostCall::Landlord { verb } => OccupantCall::Landlord(verb),
-        RunnerHostCall::Operators { verb } => OccupantCall::Operators(verb),
-        RunnerHostCall::Grants { verb } => OccupantCall::Grants(verb),
-        other => {
-            return Err(io::Error::other(format!(
-                "a guest in the app world raised a host call it has no import for: {}",
-                unasked(&other)
-            )))
-        }
-    };
     let Some(host) = occupant else {
         return Err(io::Error::other(
             "a guest that is not the occupant raised an occupant call; its linker has no \
              such interface, so the runner emitted a frame it could not have been asked for",
         ));
     };
-    let verb = match occupant_call {
-        OccupantCall::Grants(verb) => {
-            // What another app holds. Every failure is an answer — an app that
-            // is not installed included — because the frame is one the
-            // occupant's world can make. Only the holding crosses back; the
-            // target it was matched against stays here.
-            return Ok(match verb {
-                RunnerGrantVerb::HeldBy { app_nsid } => match host.app_holdings(&app_nsid).await {
-                    Ok(held) => RunnerHostReply::GrantHoldings {
-                        holdings: held.into_iter().map(|h| h.holding).collect(),
-                    },
-                    Err(message) => RunnerHostReply::GrantFailed { message },
-                },
-                RunnerGrantVerb::Covering { app_nsid, path } => {
-                    match host.app_holdings(&app_nsid).await {
-                        Ok(held) => RunnerHostReply::GrantCovering {
-                            holding: covering(&held, &path),
-                        },
-                        Err(message) => RunnerHostReply::GrantFailed { message },
-                    }
-                }
-                RunnerGrantVerb::OpensFiles => match host.file_openers().await {
-                    Ok(openers) => RunnerHostReply::GrantOpeners { openers },
-                    Err(message) => RunnerHostReply::GrantFailed { message },
-                },
-            });
-        }
-        OccupantCall::Records(verb) => {
-            // A root's records, read or added. Every failure is an answer the
-            // guest receives — a root the person is not in included — and not
-            // a fault that drops the instance: the frame is one its world can
-            // make, and refusing it is the membership check doing its job.
-            //
-            // The occupant is an app, so a schema kept from every app is refused to it as to
-            // any other, before the root is asked of: the person reaches their keychain at
-            // their own terminal, not through the app that draws the screen.
-            let (RunnerRecordVerb::List { nsid, .. } | RunnerRecordVerb::Add { nsid, .. }) = &verb;
-            if let Some(kept) = kotton_schemas::CoreSchema::kept_from_apps(nsid) {
-                return Ok(RunnerHostReply::RecordFailed { message: kept.kept_from_apps_refusal() });
-            }
-            return Ok(match verb {
-                RunnerRecordVerb::List { root, nsid } => {
-                    match host.root_records(&root, &nsid).await {
-                        Ok(records) => RunnerHostReply::RecordList { records },
-                        Err(message) => RunnerHostReply::RecordFailed { message },
-                    }
-                }
-                RunnerRecordVerb::Add { root, nsid, data } => {
-                    match host.root_add_record(&root, &nsid, &data).await {
-                        Ok(id) => RunnerHostReply::RecordAdded { id },
-                        Err(message) => RunnerHostReply::RecordFailed { message },
-                    }
-                }
-            });
-        }
-        OccupantCall::Network(verb) => {
+    let verb = match call {
+        RunnerHostCall::Auth { verb } => verb,
+        RunnerHostCall::Network { verb } => {
             let reply = match verb {
                 RunnerNetworkVerb::PairedRelay => match host.paired_relay().await {
                     Ok(relay) => RunnerHostReply::NetworkRelay { relay },
@@ -908,236 +405,25 @@ async fn service_host_call(
             };
             return Ok(reply);
         }
-        OccupantCall::Joining(verb) => {
-            // Every arm answers `JoinOk` or `JoinFailed` and nothing else: a
-            // joining verb is taken or refused before it starts, and what
-            // happens after it is taken is pushed at `on-message` rather than
-            // returned. One shape for three verbs is what makes that checkable.
-            let taken = match verb {
-                // The invite leaves `SecretText` here, handed to the one
-                // reader that parses it.
-                RunnerJoinVerb::Admit { invite } => host.join_admit(invite.expose().to_owned()).await,
-                RunnerJoinVerb::Confirm { typed } => host.join_confirm(typed).await,
-                RunnerJoinVerb::Cancel => host.join_cancel().await,
-                RunnerJoinVerb::TakeRelay => host.join_take_relay().await,
-            };
-            return Ok(match taken {
-                Ok(()) => RunnerHostReply::JoinOk,
-                Err(message) => RunnerHostReply::JoinFailed { message },
-            });
-        }
-        OccupantCall::Landlord(verb) => {
-            // A refusal — no credential by that name, a service that did not
-            // answer, a name the vault would not take — is an answer the
-            // guest draws, not a fault: the frame is one its world can make.
-            return Ok(match verb {
-                RunnerLandlordVerb::People { vault } => {
-                    match host.landlord_people(vault).await {
-                        Ok(tenants) => RunnerHostReply::LandlordPeople { tenants },
-                        Err(message) => RunnerHostReply::LandlordFailed { message },
-                    }
-                }
-                RunnerLandlordVerb::Invite {
-                    vault,
-                    name,
-                    space_bytes,
-                } => match host.landlord_invite(vault, name, space_bytes).await {
-                    Ok(invite) => RunnerHostReply::LandlordInvite { invite: SecretText::new(invite) },
-                    Err(message) => RunnerHostReply::LandlordFailed { message },
-                },
-                RunnerLandlordVerb::DropPool { vault, name } => {
-                    match host.landlord_drop(vault, name).await {
-                        Ok(()) => RunnerHostReply::LandlordOk,
-                        Err(message) => RunnerHostReply::LandlordFailed { message },
-                    }
-                }
-                RunnerLandlordVerb::Rule { relay } => match host.landlord_rule(relay).await {
-                    Ok(rule) => RunnerHostReply::LandlordRule { rule },
-                    Err(message) => RunnerHostReply::LandlordFailed { message },
-                },
-                RunnerLandlordVerb::SetRule { relay, rule } => {
-                    match host.landlord_set_rule(relay, rule).await {
-                        Ok(rule) => RunnerHostReply::LandlordRule { rule },
-                        Err(message) => RunnerHostReply::LandlordFailed { message },
-                    }
-                }
-                // The code leaves `SecretText` here, handed to the one reader
-                // that parses it, and is never logged on the way.
-                RunnerLandlordVerb::Resolve { code } => match host.landlord_resolve(code.expose().to_owned()).await {
-                    Ok(resolved) => RunnerHostReply::LandlordResolved { resolved },
-                    Err(message) => RunnerHostReply::LandlordFailed { message },
-                },
-                RunnerLandlordVerb::Enrol { code } => match host.landlord_enrol(code.expose().to_owned()).await {
-                    Ok(enrolled) => RunnerHostReply::LandlordEnrolled { enrolled },
-                    Err(message) => RunnerHostReply::LandlordFailed { message },
-                },
-                RunnerLandlordVerb::MoveVault { vault, relay } => {
-                    match host.landlord_move_vault(vault, relay).await {
-                        Ok(()) => RunnerHostReply::LandlordOk,
-                        Err(message) => RunnerHostReply::LandlordFailed { message },
-                    }
-                }
-            });
-        }
-        OccupantCall::Operators(verb) => {
-            // A refusal — not an operator, no kdeviced, the last operator, a
-            // name not typed back — is an answer the guest draws, as the
-            // landlord's are.
-            return Ok(match verb {
-                RunnerOperatorVerb::Read => match host.operators().await {
-                    Ok(operators) => RunnerHostReply::OperatorBox { operators },
-                    Err(message) => RunnerHostReply::OperatorsFailed { message },
-                },
-                RunnerOperatorVerb::Add { person } => match host.operator_add(person).await {
-                    Ok(()) => RunnerHostReply::OperatorsOk,
-                    Err(message) => RunnerHostReply::OperatorsFailed { message },
-                },
-                RunnerOperatorVerb::Remove { person } => match host.operator_remove(person).await {
-                    Ok(()) => RunnerHostReply::OperatorsOk,
-                    Err(message) => RunnerHostReply::OperatorsFailed { message },
-                },
-            });
-        }
-        OccupantCall::Devices(verb) => {
+        RunnerHostCall::Devices { verb } => {
             let reply = match verb {
                 RunnerDeviceVerb::ListDevices => match host.list_devices().await {
                     Ok(devices) => RunnerHostReply::Devices { devices },
-                    Err(message) => RunnerHostReply::DeviceFailed { message },
-                },
-                RunnerDeviceVerb::RevokeDevice { did } => match host.revoke_device(&did).await {
-                    Ok(()) => RunnerHostReply::DeviceOk,
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
                 RunnerDeviceVerb::ListBrowsers => match host.list_browsers().await {
                     Ok(browsers) => RunnerHostReply::Browsers { browsers },
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
-                RunnerDeviceVerb::RevokeBrowser { name } => match host.revoke_browser(&name).await {
-                    Ok(()) => RunnerHostReply::DeviceOk,
-                    Err(message) => RunnerHostReply::DeviceFailed { message },
-                },
             };
             return Ok(reply);
         }
-        OccupantCall::Messages(verb) => {
-            let reply = match verb {
-                RunnerMessageVerb::Send { to_did, body } => {
-                    match host.message_send(&to_did, &body).await {
-                        Ok((id, delivery)) => RunnerHostReply::MessageSent { id, delivery },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::Share { to_did, name, data, origin } => {
-                    match host.message_share(&to_did, &name, &data, origin.as_deref()).await {
-                        Ok((id, delivery)) => RunnerHostReply::MessageSent { id, delivery },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::ChannelSend { channel_did, body } => {
-                    match host.message_channel_send(&channel_did, &body).await {
-                        Ok(id) => RunnerHostReply::MessageSent { id, delivery: None },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::ChannelShare { channel_did, name, data, origin } => {
-                    match host.message_channel_share(&channel_did, &name, &data, origin.as_deref()).await {
-                        Ok(id) => RunnerHostReply::MessageSent { id, delivery: None },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::Groups => match host.message_groups().await {
-                    Ok(groups) => RunnerHostReply::MessageGroups { groups },
-                    Err(message) => RunnerHostReply::MessageFailed { message },
-                },
-                RunnerMessageVerb::ChannelHistory {
-                    channel_did,
-                    before_id,
-                    limit,
-                } => match host
-                    .message_channel_history(&channel_did, before_id, limit)
-                    .await
-                {
-                    Ok(messages) => RunnerHostReply::MessageList { messages },
-                    Err(message) => RunnerHostReply::MessageFailed { message },
-                },
-                RunnerMessageVerb::PollInbox => match host.message_poll_inbox().await {
-                    Ok(messages) => RunnerHostReply::MessageList { messages },
-                    Err(message) => RunnerHostReply::MessageFailed { message },
-                },
-                RunnerMessageVerb::Open { message } => match host.message_open(message).await {
-                    Ok(text) => RunnerHostReply::MessageOpened { text },
-                    Err(message) => RunnerHostReply::MessageFailed { message },
-                },
-                RunnerMessageVerb::UnreadCount => match host.message_unread_count().await {
-                    Ok(count) => RunnerHostReply::MessageUnread { count },
-                    Err(message) => RunnerHostReply::MessageFailed { message },
-                },
-                RunnerMessageVerb::MarkRead {
-                    peer_did,
-                    filed_at,
-                    message_id,
-                } => {
-                    match host
-                        .message_mark_read(&peer_did, filed_at, &message_id)
-                        .await
-                    {
-                        Ok(moved) => RunnerHostReply::MessageRead { moved },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::Conversation { peer_did } => {
-                    match host.message_conversation(&peer_did).await {
-                        Ok(messages) => RunnerHostReply::MessageList { messages },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::Deliveries { peer_did } => {
-                    match host.message_deliveries(&peer_did).await {
-                        Ok(readings) => RunnerHostReply::MessageDeliveries { readings },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-                RunnerMessageVerb::UnreadFrom { peer_did } => {
-                    match host.message_unread_from(&peer_did).await {
-                        Ok(count) => RunnerHostReply::MessageUnread { count },
-                        Err(message) => RunnerHostReply::MessageFailed { message },
-                    }
-                }
-            };
-            return Ok(reply);
+        other @ (RunnerHostCall::Surface { .. } | RunnerHostCall::Files { .. }) => {
+            return Err(io::Error::other(format!(
+                "a call answered where its instance is reached the occupant's host: {}",
+                unasked(&other)
+            )))
         }
-        OccupantCall::Contacts(verb) => {
-            let reply = match verb {
-                RunnerContactVerb::PairStart { label, ttl_seconds } => {
-                    match host.pair_start(label, ttl_seconds).await {
-                        Ok(()) => RunnerHostReply::ContactOk,
-                        Err(message) => RunnerHostReply::ContactFailed { message },
-                    }
-                }
-                RunnerContactVerb::PairJoin { code, label } => {
-                    match host.pair_join(code.expose().to_owned(), label).await {
-                        Ok(()) => RunnerHostReply::ContactOk,
-                        Err(message) => RunnerHostReply::ContactFailed { message },
-                    }
-                }
-                RunnerContactVerb::PairConfirm { matched } => {
-                    match host.pair_confirm(matched).await {
-                        Ok(()) => RunnerHostReply::ContactOk,
-                        Err(message) => RunnerHostReply::ContactFailed { message },
-                    }
-                }
-                RunnerContactVerb::PairCancel => match host.pair_cancel().await {
-                    Ok(()) => RunnerHostReply::ContactOk,
-                    Err(message) => RunnerHostReply::ContactFailed { message },
-                },
-                RunnerContactVerb::List => match host.list_contacts().await {
-                    Ok(contacts) => RunnerHostReply::ContactList { contacts },
-                    Err(message) => RunnerHostReply::ContactFailed { message },
-                },
-            };
-            return Ok(reply);
-        }
-        OccupantCall::Auth(verb) => verb,
     };
     let reply = match verb {
         RunnerAuthVerb::SuggestCredential => RunnerHostReply::AuthCredentialSuggestion {
@@ -1315,9 +601,7 @@ pub(crate) async fn service_files_call(
         ));
     };
     let (path, kinds): (&str, &[CapabilityKind]) = match &verb {
-        RunnerFileVerb::Read { path, .. }
-        | RunnerFileVerb::List { path, .. }
-        | RunnerFileVerb::Logged { path } => (path, &[CapabilityKind::Read]),
+        RunnerFileVerb::Read { path, .. } | RunnerFileVerb::List { path, .. } => (path, &[CapabilityKind::Read]),
         RunnerFileVerb::Write { path, .. }
         | RunnerFileVerb::Delete { path }
         | RunnerFileVerb::CreateDir { path } => (path, &[CapabilityKind::Write]),
@@ -1395,10 +679,6 @@ pub(crate) async fn service_files_call(
         },
         RunnerFileVerb::Kind { .. } => match tree.kind(&path).await {
             Ok(kind) => RunnerHostReply::FileKind { kind },
-            Err(message) => RunnerHostReply::FileFailed { message },
-        },
-        RunnerFileVerb::Logged { .. } => match tree.logged(&path).await {
-            Ok(generation) => RunnerHostReply::FileLogged { generation },
             Err(message) => RunnerHostReply::FileFailed { message },
         },
     })
@@ -1901,7 +1181,7 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
     let input_json = input_frame(&input)?;
 
     // If the daemon task is dropped (e.g. connection closed), the child is killed and reaped.
-    let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp, None).await?;
+    let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp).await?;
     let (stdin, mut stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Write input JSON to stdin, then close to signal EOF.
@@ -2808,259 +2088,6 @@ async fn hand_over_picked_file(
 
 // ── What another app holds, by shape ─────────────────────────────────────────
 
-/// One resource an app holds, as the daemon knows it: the words the occupant is
-/// told, and the target it is not.
-///
-/// The target stays on this side. [`service_host_call`] answers `covering`
-/// with it and sends only [`HeldShape::holding`] — a [`RunnerHolding`], which
-/// has no field a path could travel in (RFC-0021: a guest never learns the
-/// path a person chose, and that includes the path they chose for *another*
-/// app).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldShape {
-    /// What the occupant is told.
-    pub holding: RunnerHolding,
-    /// Where it points, normalized. Never sent.
-    target: String,
-}
-
-/// What `app_id` holds in the person's files, **as the host granted it** —
-/// the answer to `grants.held-by`
-/// (`TASK-a-surface-cannot-ask-the-host-what-another-app-was-granted`).
-///
-/// # The grant, not the manifest
-///
-/// Read from the envelopes the host signed for this app, minus those revoked
-/// or expired, and from the recorded approval only when there are no
-/// envelopes — the precedence the sandbox itself mints handles by
-/// ([`PersonalReach::of`], `granted_vfs_roots` in `kotton-wasm`). So a shape the
-/// person bound somewhere other than the manifest's default is reported, and a
-/// shape the person never approved is not. The manifest is read for its
-/// *words* only — the id and label its author gave each shape — through
-/// [`attribute_shapes`].
-///
-/// # What it leaves out
-///
-/// A while-open grant: a file the occupant itself handed over
-/// ([`hand_over_picked_file`]). It is the asking surface's own act, it ends
-/// with a window, and it is not what a person means by what an app *holds*.
-///
-/// # Named through the registry
-///
-/// The app is looked up in this person's registry before anything else, so a
-/// name that is not an installed app is refused as one — and the only strings
-/// that ever reach [`manifest_path_for`] from here are ids the registry already
-/// holds, never one the asking guest made up.
-pub async fn app_holdings(
-    user_db: &Arc<SqlitePool>,
-    base: &Path,
-    app_id: &str,
-) -> io::Result<Vec<HeldShape>> {
-    if ardb::get_app(user_db, app_id).await?.is_none() {
-        return Err(io::Error::other(format!("{app_id} is not installed")));
-    }
-    let manifest_toml = fs::read_to_string(manifest_path_for(base, app_id))
-        .await
-        .map_err(|e| io::Error::other(format!("reading {app_id}'s manifest: {e}")))?;
-    let manifest = AppManifest::from_toml(&manifest_toml)
-        .map_err(|e| io::Error::other(format!("{app_id}'s manifest: {e}")))?;
-
-    let envelopes = grant_db::get_envelopes_for_app(user_db, app_id).await?;
-    let grants: Vec<CapabilityGrant> = if envelopes.is_empty() {
-        ardb::get_approved(user_db, app_id)
-            .await?
-            .map(|set| set.grants_slice().to_vec())
-            .unwrap_or_default()
-    } else {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let mut standing = Vec::new();
-        for envelope in envelopes {
-            if envelope.app_id.as_deref() != Some(app_id)
-                || envelope.expires_at.is_some_and(|t| t <= now)
-                || grant_db::is_revoked(user_db, &envelope.id).await?
-                || grant_db::lifetime_kind(user_db, &envelope.id).await?.as_deref()
-                    == Some("while_open")
-            {
-                continue;
-            }
-            standing.extend(envelope.grants);
-        }
-        standing
-    };
-    Ok(attribute_shapes(&manifest.vfs_shapes(), &grants))
-}
-
-/// The installed apps a file can be opened in — the answer to
-/// `grants.opens-files`, which the share sheet's *An app* lists (RFC-0090,
-/// *The three targets*: "a grant on the file, as today"; unit 5).
-///
-/// # The rule, and whose it is to state
-///
-/// **An app takes a file when its manifest declares a file shape it both
-/// reads and writes** ([`AppManifest::vfs_shapes`], the declaration the
-/// install prompt and [`app_holdings`] already read — the editor's
-/// `documents` today). Read *and* write because that is what
-/// [`hand_over_picked_file`] mints on the one file the person picked: an app
-/// that declared it only reads files would be handed more than it asked for.
-/// No manifest field says *this app opens a file it is handed*, or *which
-/// kinds*; inventing one here would be a field nothing else reads. So the
-/// rule is the nearest declaration there is, and stating it properly — a
-/// declaration of the kinds an app opens — is the manifest's to do later.
-///
-/// The designated shell is not listed: it is the surface asking, and a file
-/// is not handed from it to itself. An app whose manifest cannot be read
-/// declares nothing the host can read, so it is left out and logged rather
-/// than failing the whole answer.
-///
-/// **Ids and names, never a shape.** What an app holds is `held-by`'s answer,
-/// asked separately; this one says only which apps a file can go to.
-pub async fn app_file_openers(
-    user_db: &Arc<SqlitePool>,
-    base: &Path,
-) -> io::Result<Vec<RunnerOpener>> {
-    let shell = role_db::get_role(user_db, "shell").await?;
-    let mut openers = Vec::new();
-    for app in ardb::list_apps(user_db).await? {
-        if shell.as_deref() == Some(app.app_id.as_str()) {
-            continue;
-        }
-        let manifest = match fs::read_to_string(manifest_path_for(base, &app.app_id))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|toml| AppManifest::from_toml(&toml).map_err(|e| e.to_string()))
-        {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                tracing::warn!(app_id = %app.app_id, "opens-files: its manifest could not be read, so it is not offered: {e}");
-                continue;
-            }
-        };
-        let takes_a_file = manifest.vfs_shapes().iter().any(|shape| {
-            shape.access.contains(&CapabilityKind::Read) && shape.access.contains(&CapabilityKind::Write)
-        });
-        if takes_a_file {
-            openers.push(RunnerOpener { app_nsid: app.app_id, name: app.name });
-        }
-    }
-    openers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.app_nsid.cmp(&b.app_nsid)));
-    Ok(openers)
-}
-
-/// Name each file grant by the shape it answers to.
-///
-/// A grant is `(kind, path)` and carries no shape id, so the name has to be
-/// recovered, and it is recovered two ways:
-///
-/// 1. **By the manifest's default**: a target equal to a shape's suggested
-///    path is that shape. When that names every shape it is the answer, since
-///    it assumes nothing about the order the grants came in — and a flat
-///    approval comes in no particular order.
-/// 2. **By position**, when it does not and the grants are exactly what
-///    [`ApprovedCapabilities::from_bindings`] builds: one target per declared
-///    shape, in declaration order, carrying that shape's access and no more.
-///    That is every install made through RFC-0021's binding, and it is the only
-///    way a rebound shape — `documents` bound to `/work` — can be named at all,
-///    since its target no longer says anything about the manifest.
-///
-/// Anything left is reported with no shape and generic words, rather than
-/// dropped: it is a real grant, and an answer that left it out would say the
-/// app reaches less than it does.
-fn attribute_shapes(
-    shapes: &[kotton_schemas::CapabilityShape],
-    grants: &[CapabilityGrant],
-) -> Vec<HeldShape> {
-    // One entry per target, in the order the grants name them, with every kind
-    // held there.
-    let mut targets: Vec<(String, Vec<CapabilityKind>)> = Vec::new();
-    for grant in grants {
-        let kotton_schemas::CapabilityTarget::Vfs { path } = &grant.target else {
-            continue;
-        };
-        let path = kotton_schemas::normalize_vfs_path(path);
-        match targets.iter_mut().find(|(t, _)| *t == path) {
-            Some((_, kinds)) if !kinds.contains(&grant.kind) => kinds.push(grant.kind.clone()),
-            Some(_) => {}
-            None => targets.push((path, vec![grant.kind.clone()])),
-        }
-    }
-
-    let same_kinds = |a: &[CapabilityKind], b: &[CapabilityKind]| {
-        a.len() == b.len() && a.iter().all(|k| b.contains(k))
-    };
-    let bound_in_order = targets.len() >= shapes.len()
-        && shapes
-            .iter()
-            .zip(&targets)
-            .all(|(shape, (_, kinds))| same_kinds(&shape.access, kinds));
-
-    // By default target first: it is the reading that needs no assumption
-    // about order, and when it names every shape it is the whole answer — a
-    // flat approval arrives in no particular order, and a position would
-    // misname it.
-    let mut by_default: Vec<Option<usize>> = vec![None; targets.len()];
-    let mut taken = vec![false; shapes.len()];
-    for (slot, (target, _)) in by_default.iter_mut().zip(&targets) {
-        if let Some(i) = shapes.iter().enumerate().position(|(i, s)| {
-            !taken[i] && kotton_schemas::normalize_vfs_path(&s.default_target) == *target
-        }) {
-            taken[i] = true;
-            *slot = Some(i);
-        }
-    }
-    let named: Vec<Option<usize>> = if taken.iter().all(|t| *t) || !bound_in_order {
-        by_default
-    } else {
-        (0..targets.len()).map(|i| (i < shapes.len()).then_some(i)).collect()
-    };
-
-    // In the manifest's order, then whatever answers to no shape.
-    let mut held: Vec<(usize, HeldShape)> = targets
-        .into_iter()
-        .zip(named)
-        .map(|((target, kinds), shape)| {
-            let writable = kinds.contains(&CapabilityKind::Write);
-            let holding = match shape.map(|i| &shapes[i]) {
-                Some(s) => RunnerHolding {
-                    shape: Some(s.id.clone()),
-                    label: s.label.clone().unwrap_or_else(|| s.id.clone()),
-                    writable,
-                },
-                None => RunnerHolding {
-                    shape: None,
-                    label: OTHER_FILES.to_owned(),
-                    writable,
-                },
-            };
-            (shape.unwrap_or(usize::MAX), HeldShape { holding, target })
-        })
-        .collect();
-    held.sort_by_key(|(order, _)| *order);
-    held.into_iter().map(|(_, h)| h).collect()
-}
-
-/// The words for a file grant no declared shape answers to.
-const OTHER_FILES: &str = "Other files you gave it";
-
-/// Which holding reaches `path`, if any — the answer to `grants.covering`.
-///
-/// The predicate is [`CapabilitySet::allows`](kotton_schemas::CapabilitySet::allows)'s,
-/// applied to one target at a time: a path covers itself and its descendants,
-/// `/` covers everything, and `/documents` does not cover `/documentsother`.
-/// Where two holdings nest, the nearer one answers, because that is the name
-/// the person would give the place the file is in.
-fn covering(held: &[HeldShape], path: &str) -> Option<RunnerHolding> {
-    let path = kotton_schemas::normalize_vfs_path(path);
-    held.iter()
-        .filter(|h| {
-            h.target == "/" || h.target == path || path.starts_with(&format!("{}/", h.target))
-        })
-        .max_by_key(|h| h.target.len())
-        .map(|h| h.holding.clone())
-}
-
 /// Replace any grant envelope for `app_id` that predates the signed `app_id`
 /// binding with one minted from `approved` (`DEC-0052`, Article IV).
 ///
@@ -3293,13 +2320,11 @@ pub async fn app_launch(
     // Passing `Some` is what makes an auth call serviceable at all — see
     // `OccupantHost`.
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<UserResponse> {
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
     let prepared = prepare_launch(host, user_db, base, app_id.clone(), launch_args, user_id);
-    launch_instance(host, live_instances, app_id, prepared, occupant, infer, records).await
+    launch_instance(host, live_instances, app_id, prepared, occupant).await
 }
 
 /// **Every launch's one path**: end the instance of `app_id` that is live, then
@@ -3335,15 +2360,12 @@ pub async fn app_launch(
 /// The cost is the one `replace_the_screen` already names: a launch that then
 /// fails leaves nothing of `app_id` running, and between the two instances
 /// there is a moment with neither on screen.
-#[allow(clippy::too_many_arguments)]
 async fn launch_instance(
     host: &dyn AppHost,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
     app_id: String,
     prepare: impl std::future::Future<Output = io::Result<PreparedLaunch>>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<UserResponse> {
     if teardown_live_instance(host, &live_instances, &app_id).await {
         tracing::info!(%app_id, "ended the live instance before launching it again");
@@ -3366,8 +2388,6 @@ async fn launch_instance(
                 *input,
                 user_id,
                 occupant,
-                infer,
-                records,
                 launch_args,
             )
             .await
@@ -3588,8 +2608,8 @@ async fn prepare_launch(
             .into_owned()
     });
 
-    // Inject identity args — DID and display_name — so apps don't need to
-    // call back into the daemon just to know who they're running as.
+    // **Who the person is, for their desk and for no other app.** The desk draws
+    // their name; an ordinary app is told neither the name nor the identifier.
     //
     // `display_name` is the name the person goes by on this device, read from
     // the registry the host holds, and it is **absent when they have not said**:
@@ -3597,7 +2617,7 @@ async fn prepare_launch(
     // desktop called the person `owner` after asking their name. The id is
     // never drawn; a shell handed no name draws its own fallback
     // (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    if let Some(uid) = &user_id {
+    if let Some(uid) = user_id.as_ref().filter(|_| designated) {
         if !launch_args.iter().any(|(k, _)| k == "display_name") {
             let name = host
                 .registered_users()
@@ -3609,7 +2629,7 @@ async fn prepare_launch(
             }
         }
         if !launch_args.iter().any(|(k, _)| k == "did") {
-            // The app learns its identity as the user's root did:kel AID (RFC-0038 8c).
+            // The person's root did:kel AID (RFC-0038 8c).
             if let Some(did) = user_root_did(base, uid) {
                 launch_args.push(("did".to_owned(), did.to_string()));
             }
@@ -3827,8 +2847,6 @@ pub async fn app_launch_system_shell(
     base: &Path,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
     // Whoever is resident, as the caller understands it. `Some` is a refusal:
     // a machine with a user has a designation to consult, and consulting it is
     // `app_launch`'s job.
@@ -3965,8 +2983,6 @@ pub async fn app_launch_system_shell(
         app_id,
         std::future::ready(Ok(prepared)),
         occupant,
-        infer,
-        records,
     )
     .await
 }
@@ -3998,8 +3014,6 @@ async fn spawn_and_present(
     input: RunnerInput,
     user_id: Option<String>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
     launch_args: Vec<(String, String)>,
 ) -> io::Result<UserResponse> {
     // ── The surface this instance draws on ────────────────────────────────────
@@ -4094,8 +3108,6 @@ async fn spawn_and_present(
             input,
             user_id.as_deref(),
             occupant,
-            infer,
-            records,
         )
         .await
         .inspect_err(|e| {
@@ -4302,8 +3314,8 @@ pub async fn teardown_live_instance(
 /// it opens on. Those keys are the host's, written
 /// in [`app_launch`] from the daemon's own knowledge of the session.
 ///
-/// It matters because [`app_launch`] writes `did`, `display_name` and `notice`,
-/// and into the designated shell's launch `mode`, only when they are *absent*
+/// It matters because [`app_launch`] writes `notice`, and into the designated
+/// shell's launch `did`, `display_name` and `mode`, only when they are *absent*
 /// (`if !launch_args.iter().any(|(k, _)| k == "mode")`), and the shell's `users`
 /// and `names` beside whatever is there, which is right for the
 /// operator typing `kotton app launch` and wrong for a confined caller: a guest
@@ -4404,8 +3416,6 @@ async fn process_pending_launches(
     // choosing is a trusted-path question, not an authority one, and it is
     // `IDEA-replaceable-system-ui-needs-two-integrities`'s to answer.
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) {
     let from_occupant = is_occupant(user_db, caller_app_id).await;
     for launch in launches {
@@ -4421,8 +3431,6 @@ async fn process_pending_launches(
             launch_args,
             user_id.clone(),
             occupant,
-            infer,
-            records,
         )
         .await
         {
@@ -4456,8 +3464,6 @@ pub async fn app_message(
     // Passing `Some` is what makes an auth call serviceable at all — see
     // `OccupantHost`.
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<UserResponse> {
     let wasm_path = ardb::get_wasm_path(user_db, &app_id)
         .await?
@@ -4560,8 +3566,6 @@ pub async fn app_message(
                 init_input,
                 user_id.as_deref(),
                 occupant,
-                infer,
-                records,
             )
             .await?;
             instances.insert(app_id.clone(), instance);
@@ -4588,8 +3592,6 @@ pub async fn app_message(
                         &app_id,
                         user_id,
                         occupant,
-                        infer,
-                        records,
                     )
                     .await;
                 }
@@ -4611,8 +3613,6 @@ pub async fn app_message(
             op,
             host,
             occupant,
-            infer,
-            records,
         )
         .await?;
 
@@ -4640,8 +3640,6 @@ pub async fn app_message(
                         &app_id,
                         user_id,
                         occupant,
-                        infer,
-                        records,
                     )
                     .await;
                 }
@@ -4741,8 +3739,6 @@ pub async fn app_message(
                     &app_id,
                     user_id,
                     occupant,
-                    infer,
-                    records,
                 )
                 .await;
             }
@@ -4802,8 +3798,6 @@ pub async fn app_input_event(
     // Passing `Some` is what makes an auth call serviceable at all — see
     // `OccupantHost`.
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<UserResponse> {
     let mut instances = live_instances.lock().await;
 
@@ -4825,8 +3819,6 @@ pub async fn app_input_event(
         op,
         host,
         occupant,
-        infer,
-        records,
     )
     .await?;
 
@@ -4859,8 +3851,6 @@ pub async fn app_input_event(
                             &app_id,
                             user_id,
                             occupant,
-                            infer,
-                            records,
                         )
                         .await;
                     }
@@ -4913,8 +3903,6 @@ pub async fn app_windows_changed(
     host: &dyn AppHost,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<()> {
     let mut instances = live_instances.lock().await;
     let app_id = match nudged(instances.iter().map(|(id, i)| (id.as_str(), i.designated))) {
@@ -4939,8 +3927,6 @@ pub async fn app_windows_changed(
         op,
         host,
         occupant,
-        infer,
-        records,
     )
     .await?;
     match runner_out {
@@ -5029,7 +4015,6 @@ pub async fn app_surface_error(
 ///
 /// Returns the live instance together with the parsed [`RunnerOutput`] of the
 /// initial op so callers can collect launch/message patches.
-#[allow(clippy::too_many_arguments)]
 async fn spawn_long_lived_runner(
     host: &dyn AppHost,
     app_id: &str,
@@ -5039,10 +4024,8 @@ async fn spawn_long_lived_runner(
     init_input: RunnerInput,
     user_id: Option<&str>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<(LongLivedInstance, RunnerOutput)> {
-    match open_long_lived_runner(host, app_id, title, init_input, user_id, occupant, infer, records).await {
+    match open_long_lived_runner(host, app_id, title, init_input, user_id, occupant).await {
         Ok(ok) => Ok(ok),
         Err((error, surfaces)) => {
             // **The one place a failed launch's surfaces are closed.**
@@ -5073,7 +4056,6 @@ async fn spawn_long_lived_runner(
 ///
 /// On `Ok` the surfaces belong to the returned instance, and closing them is
 /// teardown's job rather than this path's.
-#[allow(clippy::too_many_arguments)]
 async fn open_long_lived_runner(
     host: &dyn AppHost,
     app_id: &str,
@@ -5081,8 +4063,6 @@ async fn open_long_lived_runner(
     init_input: RunnerInput,
     user_id: Option<&str>,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> Result<(LongLivedInstance, RunnerOutput), (io::Error, Vec<SurfaceHandle>)> {
     // The surface this instance was launched with, read off the init frame
     // rather than passed a second time: the op is where the handle already is,
@@ -5107,14 +4087,11 @@ async fn open_long_lived_runner(
     };
 
     let runner = host.runner();
-    // The user is named to the runner so its `files`/`schema` host functions
-    // resolve against the right user's VFS without an explicit --user flag.
-    //
     // A runner that cannot be confined is a failed spawn: the launch surface
     // goes back to the caller exactly as it would for a runner binary that is
     // not there.
     let mut child =
-        match RunnerChild::start(runner, &init_input, Lifetime::UntilClosed, user_id).await {
+        match RunnerChild::start(runner, &init_input, Lifetime::UntilClosed).await {
             Ok(child) => child,
             Err(e) => return Err((e, vec![surface])),
         };
@@ -5151,7 +4128,7 @@ async fn open_long_lived_runner(
     // From here on the instance owns the list, and `service_surface_call`
     // appends to it as the guest asks. Every failure below therefore reports
     // `instance.surfaces` rather than the one handle this started with.
-    match init_long_lived_runner(&mut instance, init_input, host, occupant, infer, records).await {
+    match init_long_lived_runner(&mut instance, init_input, host, occupant).await {
         Ok(init_output) => Ok((instance, init_output)),
         Err(e) => Err((e, std::mem::take(&mut instance.surfaces))),
     }
@@ -5168,8 +4145,6 @@ async fn init_long_lived_runner(
     init_input: RunnerInput,
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
     // Send the initialization frame.
     instance.write(&input_frame(&init_input)?).await?;
@@ -5180,7 +4155,7 @@ async fn init_long_lived_runner(
     //
     // A runner that exits without writing anything (e.g. MOCK_RUNNER_MODE=exit)
     // surfaces as EOF, so the caller never stores a dead instance.
-    let init_output = drain_until_result(instance, host, occupant, infer, records).await?;
+    let init_output = drain_until_result(instance, host, occupant).await?;
     if let RunnerOutput::Error { message } = &init_output {
         return Err(runner_failed("runner init", message));
     }
@@ -5242,8 +4217,6 @@ async fn drain_until_result(
     instance: &mut LongLivedInstance,
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
     loop {
         let frame = instance.next_frame().await?;
@@ -5268,7 +4241,7 @@ async fn drain_until_result(
                 service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
                     .await?
             }
-            call => service_host_call(call, occupant, infer, records).await?,
+            call => service_host_call(call, occupant).await?,
         };
         let what = reply.name();
         let reply = match runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } })? {
@@ -5287,22 +4260,10 @@ async fn drain_until_result(
 fn failure_of(call: &RunnerHostCall) -> fn(String) -> RunnerHostReply {
     use RunnerHostReply as Reply;
     match call {
-        RunnerHostCall::NetRequest { .. } => |message| Reply::NetError { message },
-        RunnerHostCall::QuarantineWrite { .. }
-        | RunnerHostCall::QuarantineReadOwn { .. }
-        | RunnerHostCall::QuarantineListOwn { .. } => |message| Reply::QuarantineError { message },
         RunnerHostCall::Auth { .. } => |message| Reply::AuthFailed { error: RunnerAuthError::Daemon { message } },
         RunnerHostCall::Devices { .. } => |message| Reply::DeviceFailed { message },
-        RunnerHostCall::Infer { .. } => |message| Reply::InferFailed { error: RunnerInferError::Runtime(message) },
         RunnerHostCall::Surface { .. } => |message| Reply::SurfaceFailed { message },
-        RunnerHostCall::Messages { .. } => |message| Reply::MessageFailed { message },
-        RunnerHostCall::Contacts { .. } => |message| Reply::ContactFailed { message },
         RunnerHostCall::Network { .. } => |message| Reply::NetworkFailed { message },
-        RunnerHostCall::Joining { .. } => |message| Reply::JoinFailed { message },
-        RunnerHostCall::Records { .. } | RunnerHostCall::Kept { .. } => |message| Reply::RecordFailed { message },
-        RunnerHostCall::Landlord { .. } => |message| Reply::LandlordFailed { message },
-        RunnerHostCall::Operators { .. } => |message| Reply::OperatorsFailed { message },
-        RunnerHostCall::Grants { .. } => |message| Reply::GrantFailed { message },
         RunnerHostCall::Files { .. } => |message| Reply::FileFailed { message },
     }
 }
@@ -5600,11 +4561,9 @@ async fn exchange(
     op: Vec<u8>,
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
-    infer: Option<&dyn InferHost>,
-    records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
     instance.write(&op).await?;
-    drain_until_result(instance, host, occupant, infer, records).await
+    drain_until_result(instance, host, occupant).await
 }
 
 /// Exhaust an app's `while_open` grants because its instance has exited.
@@ -5983,22 +4942,6 @@ mod host_call_tests {
         }
     }
 
-    fn sealed(id: &str) -> RunnerSealedMessage {
-        RunnerSealedMessage {
-            id: id.to_string(),
-            thread_id: "t".into(),
-            from_did: "did:key:zFrom".into(),
-            to_did: Some("did:key:zTo".into()),
-            channel_did: None,
-            body: "Y2lwaGVy".into(),
-            nonce: "bm9uY2U=".into(),
-            ephemeral_pub: Some("ZXBo".into()),
-            sent_at: 1,
-            filed_at: 1_000,
-            message_type: "text".into(),
-        }
-    }
-
     #[async_trait::async_trait]
     impl OccupantHost for Spy {
         async fn create_identity(&self, _p: &str, _n: &str) -> Result<String, RunnerAuthError> {
@@ -6019,22 +4962,7 @@ mod host_call_tests {
         async fn unlock_with_pin(&self, _u: &str, _p: &str) -> Result<String, RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn pair_start(&self, _l: Option<String>, _t: u64) -> Result<(), String> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn pair_join(&self, _c: String, _l: Option<String>) -> Result<(), String> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn pair_confirm(&self, _m: bool) -> Result<(), String> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn pair_cancel(&self) -> Result<(), String> {
-            unreachable!("not exercised by these tests")
-        }
         async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn revoke_device(&self, _did: &str) -> Result<(), String> {
             unreachable!("not exercised by these tests")
         }
         async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
@@ -6044,14 +4972,6 @@ mod host_call_tests {
                 admitted_at: 1_790_337_600,
                 last_visit: None,
             }])
-        }
-        async fn revoke_browser(&self, name: &str) -> Result<(), String> {
-            self.note(&format!("revoke-browser {name}"));
-            if name == "Austin's phone" {
-                Ok(())
-            } else {
-                Err(format!("no browser named '{name}' is admitted"))
-            }
         }
 
         async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
@@ -6091,113 +5011,6 @@ mod host_call_tests {
                 no_key: None,
             }])
         }
-        async fn join_admit(&self, invite: String) -> Result<(), String> {
-            self.note(&format!("admit:{invite}"));
-            // An empty invite is what the daemon refuses before anything
-            // starts, and the spy refuses it here so the door's *taken or
-            // refused* shape is exercised in both directions.
-            if invite.trim().is_empty() {
-                return Err("That is empty. An invite is one line, and it begins `kotton-invite:`.".into());
-            }
-            Ok(())
-        }
-        async fn join_confirm(&self, typed: String) -> Result<(), String> {
-            self.note(&format!("confirm:{typed}"));
-            Ok(())
-        }
-        async fn join_cancel(&self) -> Result<(), String> {
-            self.note("cancel");
-            Ok(())
-        }
-        async fn join_take_relay(&self) -> Result<(), String> {
-            self.note("take-relay");
-            Ok(())
-        }
-        async fn landlord_people(&self, vault: String) -> Result<Vec<RunnerTenant>, String> {
-            self.note(&format!("people:{vault}"));
-            if vault != "droplet" {
-                return Err(format!("this desktop holds no operator credential for '{vault}'"));
-            }
-            Ok(vec![RunnerTenant {
-                name: "sam".into(),
-                held_bytes: 12_000_000_000,
-                space_bytes: Some(50_000_000_000),
-                devices: 2,
-            }])
-        }
-        async fn landlord_invite(
-            &self,
-            vault: String,
-            name: String,
-            space_bytes: u64,
-        ) -> Result<String, String> {
-            self.note(&format!("invite:{vault}:{name}:{space_bytes}"));
-            Ok("droplet.austin.dev:7700#fame-cheap-unfold".into())
-        }
-        async fn landlord_drop(&self, vault: String, name: String) -> Result<(), String> {
-            self.note(&format!("drop:{vault}:{name}"));
-            Ok(())
-        }
-        async fn landlord_rule(&self, relay: String) -> Result<kotton_wire::rendezvous::AdmissionRule, String> {
-            self.note(&format!("rule:{relay}"));
-            Ok(kotton_wire::rendezvous::AdmissionRule::OnlyMyDevices)
-        }
-        async fn landlord_set_rule(
-            &self,
-            relay: String,
-            rule: kotton_wire::rendezvous::AdmissionRule,
-        ) -> Result<kotton_wire::rendezvous::AdmissionRule, String> {
-            self.note(&format!("set-rule:{relay}:{rule:?}"));
-            Ok(rule)
-        }
-        async fn landlord_resolve(&self, code: String) -> Result<kotton_wire::runner::RunnerResolved, String> {
-            // What the spy notes is that a resolve came, never the code.
-            self.note(&format!("resolve:{}", code.len()));
-            Ok(kotton_wire::runner::RunnerResolved {
-                kind: kotton_wire::runner::RunnerCodeKind::VaultInvite,
-                key: None,
-                hint: "relay.example:7700".into(),
-                reached: false,
-                completes: None,
-            })
-        }
-        async fn landlord_enrol(&self, code: String) -> Result<kotton_wire::runner::RunnerEnrolled, String> {
-            self.note(&format!("enrol:{}", code.len()));
-            Ok(kotton_wire::runner::RunnerEnrolled {
-                relay: true,
-                name: "droplet".into(),
-                not_standing: None,
-                acts: Vec::new(),
-                choose: Vec::new(),
-            })
-        }
-        async fn landlord_move_vault(&self, vault: String, relay: String) -> Result<(), String> {
-            self.note(&format!("move:{vault}:{relay}"));
-            Ok(())
-        }
-        async fn operators(&self) -> Result<RunnerOperatorBox, String> {
-            self.note("operators");
-            Ok(RunnerOperatorBox {
-                operates: true,
-                operators: vec![kotton_wire::runner::RunnerOperator {
-                    person: "u-austin".into(),
-                    name: "Austin".into(),
-                    you: true,
-                }],
-                others: vec![kotton_wire::runner::RunnerPerson { person: "u-ana".into(), name: "Ana".into() }],
-            })
-        }
-        async fn operator_add(&self, person: String) -> Result<(), String> {
-            self.note(&format!("operator-add:{person}"));
-            Ok(())
-        }
-        async fn operator_remove(&self, person: String) -> Result<(), String> {
-            self.note(&format!("operator-remove:{person}"));
-            if person == "u-austin" {
-                return Err("Austin is this device's last operator".into());
-            }
-            Ok(())
-        }
 
         async fn this_device(&self) -> Result<RunnerThisDevice, String> {
             self.note("this-device");
@@ -6207,318 +5020,19 @@ mod host_call_tests {
             })
         }
 
-        async fn message_send(
-            &self,
-            to_did: &str,
-            body: &str,
-        ) -> Result<(String, Option<String>), String> {
-            self.note(&format!("send {to_did} {body}"));
-            Ok(("m1".into(), Some("delivered".into())))
-        }
-        async fn message_share(
-            &self,
-            to_did: &str,
-            name: &str,
-            data: &[u8],
-            origin: Option<&str>,
-        ) -> Result<(String, Option<String>), String> {
-            self.note(&format!("share {to_did} {name} {} {origin:?}", data.len()));
-            Ok(("m3".into(), Some("sent".into())))
-        }
-        async fn message_channel_send(
-            &self,
-            channel_did: &str,
-            _b: &str,
-        ) -> Result<String, String> {
-            self.note(&format!("channel-send {channel_did}"));
-            Ok("m2".into())
-        }
-        async fn message_channel_share(
-            &self,
-            channel_did: &str,
-            name: &str,
-            data: &[u8],
-            origin: Option<&str>,
-        ) -> Result<String, String> {
-            self.note(&format!("channel-share {channel_did} {name} {} {origin:?}", data.len()));
-            Ok("m4".into())
-        }
-        async fn message_groups(&self) -> Result<Vec<RunnerGroup>, String> {
-            self.note("groups");
-            Ok(vec![RunnerGroup { channel_did: "did:key:zCh".into(), members: 3 }])
-        }
-        async fn message_channel_history(
-            &self,
-            channel_did: &str,
-            _before: Option<String>,
-            limit: u32,
-        ) -> Result<Vec<RunnerSealedMessage>, String> {
-            self.note(&format!("channel-history {channel_did} {limit}"));
-            Ok(vec![sealed("h1")])
-        }
-        async fn message_poll_inbox(&self) -> Result<Vec<RunnerSealedMessage>, String> {
-            self.note("poll-inbox");
-            Ok(vec![sealed("i1")])
-        }
-        async fn list_contacts(&self) -> Result<Vec<RunnerContact>, String> {
-            self.note("list-contacts");
-            Ok(vec![RunnerContact {
-                did: "did:key:zBob".into(),
-                label: Some("Bob from the bakery".into()),
-            }])
-        }
-        async fn message_open(&self, message: RunnerSealedMessage) -> Result<String, String> {
-            self.note(&format!("open {}", message.id));
-            Ok("the ferry leaves at 6:40".into())
-        }
-        async fn message_unread_count(&self) -> Result<u64, String> {
-            self.note("unread-count");
-            Ok(3)
-        }
-        async fn message_mark_read(
-            &self,
-            peer_did: &str,
-            filed_at: u64,
-            message_id: &str,
-        ) -> Result<bool, String> {
-            self.note(&format!("mark-read {peer_did} {filed_at} {message_id}"));
-            Ok(true)
-        }
-        async fn message_conversation(
-            &self,
-            peer_did: &str,
-        ) -> Result<Vec<RunnerSealedMessage>, String> {
-            self.note(&format!("conversation {peer_did}"));
-            Ok(vec![sealed("c2"), sealed("c1")])
-        }
-        async fn message_deliveries(
-            &self,
-            peer_did: &str,
-        ) -> Result<Vec<kotton_wire::ipc::DeliveryReading>, String> {
-            self.note(&format!("deliveries {peer_did}"));
-            Ok(vec![kotton_wire::ipc::DeliveryReading {
-                message_id: "c2".into(),
-                word: "waiting at home".into(),
-                retry_at: Some(1_757_000_720),
-            }])
-        }
-        async fn message_unread_from(&self, peer_did: &str) -> Result<u64, String> {
-            self.note(&format!("unread-from {peer_did}"));
-            Ok(2)
-        }
-        async fn root_records(&self, root: &str, nsid: &str) -> Result<Vec<RunnerRecord>, String> {
-            self.note(&format!("root-records {root} {nsid}"));
-            if root == "not-a-member" {
-                return Err("no root this person is a member of has that id".into());
-            }
-            Ok(vec![RunnerRecord { id: "r1".into(), data: "{}".into() }])
-        }
-        async fn root_add_record(&self, root: &str, nsid: &str, data: &str) -> Result<String, String> {
-            self.note(&format!("root-add {root} {nsid} {data}"));
-            Ok("r2".into())
-        }
-        async fn app_holdings(&self, app_id: &str) -> Result<Vec<HeldShape>, String> {
-            self.note(&format!("app-holdings {app_id}"));
-            if app_id != "sh.kotton.editor" {
-                return Err(format!("{app_id} is not installed"));
-            }
-            // The editor's `documents`, bound by the person to `/work` rather
-            // than the manifest's `/documents`.
-            Ok(vec![HeldShape {
-                holding: RunnerHolding {
-                    shape: Some("documents".into()),
-                    label: "Your documents".into(),
-                    writable: true,
-                },
-                target: "/work".into(),
-            }])
-        }
-        async fn file_openers(&self) -> Result<Vec<RunnerOpener>, String> {
-            self.note("file-openers");
-            Ok(vec![RunnerOpener { app_nsid: "sh.kotton.editor".into(), name: "Editor".into() }])
-        }
     }
 
-    /// **The occupant asks what another app holds, and is told the shape and
-    /// never the place.** `held-by` lands on the host with the app named;
-    /// `covering` answers *yes, through Your documents* for a file under the
-    /// bound folder and for the folder itself, and *no* for a file beside it,
-    /// for a name that merely starts the same, and for the manifest's own
-    /// default, which the person moved it away from. No reply carries the
-    /// folder the person chose, and an app that is not installed is an answer
-    /// rather than a dropped instance.
-    #[tokio::test]
-    async fn the_occupant_is_told_what_another_app_holds_by_shape_and_never_by_path() {
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Grants { verb }, Some(&spy), None, None);
-
-        let documents = RunnerHolding {
-            shape: Some("documents".into()),
-            label: "Your documents".into(),
-            writable: true,
-        };
-        let held = ask(RunnerGrantVerb::HeldBy { app_nsid: "sh.kotton.editor".into() })
-            .await
-            .expect("serviced");
-        assert!(
-            matches!(&held, RunnerHostReply::GrantHoldings { holdings } if holdings == &vec![documents.clone()]),
-            "{held:?}"
-        );
-        let wire = serde_json::to_string(&held).expect("the reply serializes");
-        assert!(!wire.contains("/work"), "the folder the person chose crossed to the guest: {wire}");
-
-        for (path, expected) in [
-            ("/work/trip.md", Some(documents.clone())),
-            ("/work", Some(documents.clone())),
-            ("/work/../work/deep/notes.md", Some(documents.clone())),
-            ("/workshop/trip.md", None),
-            ("/photos/trip.md", None),
-            ("/documents/trip.md", None),
-            ("/work/../photos/trip.md", None),
-        ] {
-            let reply = ask(RunnerGrantVerb::Covering {
-                app_nsid: "sh.kotton.editor".into(),
-                path: path.into(),
-            })
-            .await
-            .expect("serviced");
-            assert!(
-                matches!(&reply, RunnerHostReply::GrantCovering { holding } if *holding == expected),
-                "{path}: {reply:?}"
-            );
-            let wire = serde_json::to_string(&reply).expect("the reply serializes");
-            assert!(!wire.contains("/work"), "{path}: the bound folder crossed: {wire}");
-        }
-
-        let unknown = ask(RunnerGrantVerb::HeldBy { app_nsid: "sh.kotton.nothing".into() })
-            .await
-            .expect("an unknown app is an answer, not a fault");
-        assert!(
-            matches!(&unknown, RunnerHostReply::GrantFailed { message } if message.contains("not installed")),
-            "{unknown:?}"
-        );
-    }
-
-    /// **The occupant asks which apps a file can be opened in, and is told
-    /// ids and names.** `opens-files` lands on the host's one rule
-    /// ([`app_file_openers`] in the daemon) and the reply carries nothing a
-    /// shape, a label or a folder could ride in.
-    #[tokio::test]
-    async fn the_occupant_is_told_which_apps_open_a_file_by_id_and_name() {
-        let spy = Spy::new();
-        let reply = service_host_call(
-            RunnerHostCall::Grants { verb: RunnerGrantVerb::OpensFiles },
-            Some(&spy),
-            None,
-            None,
-        )
-        .await
-        .expect("serviced");
-        assert_eq!(
-            reply,
-            RunnerHostReply::GrantOpeners {
-                openers: vec![RunnerOpener { app_nsid: "sh.kotton.editor".into(), name: "Editor".into() }],
-            }
-        );
-        assert_eq!(spy.asked(), vec!["file-openers".to_owned()]);
-    }
-
-    /// **An app that is not the occupant cannot ask what another app holds.**
-    /// The contract has no interface for it, in either world, so no app can ask and
-    /// `kotton-runner` sends no such frame. The wire still names the call, and
-    /// this is the daemon's answer to it: a grants frame from a runner not
-    /// spawned as the occupant is a bug in the boundary, so it drops the
-    /// instance and reaches no host at all.
-    #[tokio::test]
-    async fn a_grants_frame_from_a_non_occupant_drops_the_instance() {
-        for verb in [
-            RunnerGrantVerb::HeldBy { app_nsid: "sh.kotton.editor".into() },
-            RunnerGrantVerb::Covering {
-                app_nsid: "sh.kotton.editor".into(),
-                path: "/work/trip.md".into(),
-            },
-            RunnerGrantVerb::OpensFiles,
-        ] {
-            let err = service_host_call(RunnerHostCall::Grants { verb: verb.clone() }, None, None, None)
-                .await
-                .expect_err("a non-occupant grants frame must not be serviced");
-            assert!(err.to_string().contains("not the occupant"), "{verb:?}: {err}");
-        }
-    }
-
-    /// **A root's records reach the occupant host, and a refusal is an answer.**
-    /// Both records verbs land on their own methods with the root and schema
-    /// the guest named; a root the person is not in comes back as
-    /// `RecordFailed` rather than dropping the instance, because the frame is
-    /// one the occupant's world can make; and the same frame from a guest that
-    /// is not the occupant is the confinement bug every occupant frame is.
-    #[tokio::test]
-    async fn a_roots_records_reach_the_occupant_host_and_nothing_else() {
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Records { verb }, Some(&spy), None, None);
-
-        let calendar = kotton_common::namespace::NSID_CALENDAR;
-        match ask(RunnerRecordVerb::List { root: "fam".into(), nsid: calendar.into() })
-            .await
-            .unwrap()
-        {
-            RunnerHostReply::RecordList { records } => assert_eq!(records[0].id, "r1"),
-            other => panic!("unexpected: {other:?}"),
-        }
-        match ask(RunnerRecordVerb::Add {
-            root: "fam".into(),
-            nsid: calendar.into(),
-            data: "{\"title\":\"x\"}".into(),
-        })
-        .await
-        .unwrap()
-        {
-            RunnerHostReply::RecordAdded { id } => assert_eq!(id, "r2"),
-            other => panic!("unexpected: {other:?}"),
-        }
-        match ask(RunnerRecordVerb::List {
-            root: "not-a-member".into(),
-            nsid: calendar.into(),
-        })
-        .await
-        .unwrap()
-        {
-            RunnerHostReply::RecordFailed { .. } => {}
-            other => panic!("a non-member root was answered: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec![
-                format!("root-records fam {calendar}"),
-                format!("root-add fam {calendar} {{\"title\":\"x\"}}"),
-                format!("root-records not-a-member {calendar}"),
-            ]
-        );
-
-        let err = service_host_call(
-            RunnerHostCall::Records {
-                verb: RunnerRecordVerb::List { root: "fam".into(), nsid: calendar.into() },
-            },
-            None,
-            None,
-            None,
-        )
-        .await;
-        assert!(err.is_err(), "a records frame from a non-occupant was serviced");
-    }
-
-    /// **The Devices screen's browser verbs reach the occupant host and nothing
+    /// **The Devices screen's browser list reaches the occupant host and nothing
     /// else** (`TASK-the-devices-screen-does-not-list-admitted-browsers`).
     ///
-    /// Both frames are answered by the host the designated shell is handed —
-    /// the list as a name and two dates, a revoke as done or refused with the
-    /// daemon's reason — and the same frame from an instance handed no occupant
-    /// host is not serviced at all: an ordinary app cannot read the list or
-    /// revoke from it, whatever frame it writes.
+    /// The frame is answered by the host the designated shell is handed, the
+    /// list as a name and two dates, and the same frame from an instance handed
+    /// no occupant host is not serviced at all: an ordinary app cannot read the
+    /// list, whatever frame it writes.
     #[tokio::test]
-    async fn the_browser_verbs_reach_the_occupant_host_and_nothing_else() {
+    async fn the_browser_list_reaches_the_occupant_host_and_nothing_else() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some(&spy), None, None);
+        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some(&spy));
 
         match ask(RunnerDeviceVerb::ListBrowsers).await.unwrap() {
             RunnerHostReply::Browsers { browsers } => {
@@ -6527,353 +5041,11 @@ mod host_call_tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        match ask(RunnerDeviceVerb::RevokeBrowser { name: "Austin's phone".into() }).await.unwrap() {
-            RunnerHostReply::DeviceOk => {}
-            other => panic!("unexpected: {other:?}"),
-        }
-        match ask(RunnerDeviceVerb::RevokeBrowser { name: "a stranger".into() }).await.unwrap() {
-            RunnerHostReply::DeviceFailed { message } => assert!(message.contains("a stranger"), "{message}"),
-            other => panic!("a refused revoke was answered as done: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec!["list-browsers", "revoke-browser Austin's phone", "revoke-browser a stranger"]
-        );
+        assert_eq!(spy.asked(), vec!["list-browsers"]);
 
-        for verb in [
-            RunnerDeviceVerb::ListBrowsers,
-            RunnerDeviceVerb::RevokeBrowser { name: "Austin's phone".into() },
-        ] {
-            let err = service_host_call(RunnerHostCall::Devices { verb }, None, None, None).await;
-            assert!(err.is_err(), "a browser frame from a non-occupant was serviced: {err:?}");
-        }
-    }
-
-    /// **A person's kept records reach any instance through the records host,
-    /// and the occupant is not asked** (`schema.kept`, RFC-0071 R17; RFC-0088
-    /// phase two).
-    ///
-    /// The frame is answered with no occupant at all — the records app is an
-    /// ordinary app — and never reaches the occupant host even where there is
-    /// one, because it is not a root verb. A refusal from the store is an
-    /// answer the guest draws, not a dropped instance; and an instance
-    /// launched for nobody, which has no records host, is told so rather than
-    /// dropped.
-    #[tokio::test]
-    async fn kept_records_are_answered_for_any_instance_and_never_by_the_occupant() {
-        struct Kept(std::sync::Mutex<Vec<String>>);
-        #[async_trait::async_trait]
-        impl RecordsHost for Kept {
-            async fn kept_records(&self, nsid: &str) -> Result<Vec<RunnerKeptRecord>, String> {
-                self.0.lock().unwrap().push(nsid.to_owned());
-                if nsid == "did:key:z6MkeXBLjYiSvqnhFb6D7sHm8yKm4jV45wwBFRaatf1cfZ76/refused" {
-                    return Err("the store would not open".into());
-                }
-                Ok(vec![RunnerKeptRecord {
-                    id: "RFC-0088".into(),
-                    data: "{}".into(),
-                    root: "Kotton".into(),
-                }])
-            }
-        }
-        let kept = Kept(std::sync::Mutex::new(Vec::new()));
-        let spy = Spy::new();
-        let nsid = kotton_common::namespace::NSID_GOVERNANCE_RECORD;
-
-        // No occupant: an ordinary app.
-        match service_host_call(RunnerHostCall::Kept { nsid: nsid.into() }, None, None, Some(&kept))
-            .await
-            .expect("a kept-records frame from an ordinary app is serviced")
-        {
-            RunnerHostReply::RecordsKept { records } => {
-                assert_eq!(records[0].root, "Kotton");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        // With an occupant present, it is still the records host that answers.
-        service_host_call(RunnerHostCall::Kept { nsid: nsid.into() }, Some(&spy), None, Some(&kept))
-            .await
-            .expect("serviced");
-        assert!(spy.asked().is_empty(), "the occupant host was asked for kept records");
-        match service_host_call(
-            RunnerHostCall::Kept { nsid: "did:key:z6MkeXBLjYiSvqnhFb6D7sHm8yKm4jV45wwBFRaatf1cfZ76/refused".into() },
-            None,
-            None,
-            Some(&kept),
-        )
-        .await
-        .expect("a refusal is an answer")
-        {
-            RunnerHostReply::RecordFailed { message } => assert!(message.contains("would not open")),
-            other => panic!("unexpected: {other:?}"),
-        }
-        assert_eq!(*kept.0.lock().unwrap(), vec![nsid, nsid, "did:key:z6MkeXBLjYiSvqnhFb6D7sHm8yKm4jV45wwBFRaatf1cfZ76/refused"]);
-
-        // Nobody's instance: no host, and an answer rather than a dropped instance.
-        match service_host_call(RunnerHostCall::Kept { nsid: nsid.into() }, None, None, None)
-            .await
-            .expect("an instance with no person is answered, not dropped")
-        {
-            RunnerHostReply::RecordFailed { .. } => {}
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    /// **A schema kept from apps reaches no guest by the runner's path**, whatever the
-    /// sandbox read of its grants: `schema.kept` on `secret` or `access-log` is refused before
-    /// the records host is asked, and so is the occupant's own root verb, read or write,
-    /// before the occupant host is asked. Each refusal is an answer, naming the schema.
-    #[tokio::test]
-    async fn a_schema_kept_from_apps_reaches_no_guest_by_the_runner() {
-        struct Kept(std::sync::Mutex<Vec<String>>);
-        #[async_trait::async_trait]
-        impl RecordsHost for Kept {
-            async fn kept_records(&self, nsid: &str) -> Result<Vec<RunnerKeptRecord>, String> {
-                self.0.lock().unwrap().push(nsid.to_owned());
-                Ok(vec![])
-            }
-        }
-        let kept = Kept(std::sync::Mutex::new(Vec::new()));
-        let spy = Spy::new();
-        for nsid in [
-            kotton_common::namespace::NSID_SECRET,
-            kotton_common::namespace::NSID_ACCESS_LOG,
-            kotton_common::namespace::NSID_PETNAME,
-        ] {
-            for call in [
-                RunnerHostCall::Kept { nsid: nsid.into() },
-                RunnerHostCall::Records { verb: RunnerRecordVerb::List { root: "fam".into(), nsid: nsid.into() } },
-                RunnerHostCall::Records {
-                    verb: RunnerRecordVerb::Add { root: "fam".into(), nsid: nsid.into(), data: "{}".into() },
-                },
-            ] {
-                match service_host_call(call, Some(&spy), None, Some(&kept)).await.expect("an answer") {
-                    RunnerHostReply::RecordFailed { message } => assert!(message.contains(nsid), "{message}"),
-                    other => panic!("a kept schema was answered: {other:?}"),
-                }
-            }
-        }
-        assert!(kept.0.lock().unwrap().is_empty(), "the records host was asked");
-        assert!(spy.asked().is_empty(), "the occupant host was asked");
-    }
-
-    async fn call(spy: &Spy, verb: RunnerMessageVerb) -> RunnerHostReply {
-        service_host_call(RunnerHostCall::Messages { verb }, Some(spy), None, None)
-            .await
-            .expect("an occupant's messaging frame is serviced")
-    }
-
-    /// Each verb reaches its own method, and each answer becomes its own reply.
-    #[tokio::test]
-    async fn every_messaging_verb_lands_on_its_own_method() {
-        let spy = Spy::new();
-
-        match call(
-            &spy,
-            RunnerMessageVerb::Send {
-                to_did: "did:key:zTo".into(),
-                body: "hello".into(),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageSent { id, delivery } => {
-                assert_eq!(id, "m1");
-                assert_eq!(delivery.as_deref(), Some("delivered"));
-            }
-            other => panic!("send: {other:?}"),
-        }
-
-        match call(
-            &spy,
-            RunnerMessageVerb::Share {
-                to_did: "did:key:zTo".into(),
-                name: "beach.jpg".into(),
-                data: vec![1, 2, 3],
-                origin: Some("Photos/beach.jpg".into()),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageSent { id, delivery } => {
-                assert_eq!(id, "m3");
-                assert_eq!(delivery.as_deref(), Some("sent"));
-            }
-            other => panic!("share: {other:?}"),
-        }
-
-        match call(
-            &spy,
-            RunnerMessageVerb::ChannelSend {
-                channel_did: "did:key:zCh".into(),
-                body: "hi".into(),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageSent { id, delivery } => {
-                assert_eq!(id, "m2");
-                assert_eq!(
-                    delivery, None,
-                    "a channel message is not delivered to one person, so there is no \
-                     word to give the sender"
-                );
-            }
-            other => panic!("channel-send: {other:?}"),
-        }
-
-        match call(
-            &spy,
-            RunnerMessageVerb::ChannelShare {
-                channel_did: "did:key:zCh".into(),
-                name: "beach.jpg".into(),
-                data: vec![1, 2, 3],
-                origin: Some("Photos/beach.jpg".into()),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageSent { id, delivery } => {
-                assert_eq!(id, "m4");
-                assert_eq!(delivery, None, "a share to a group has no one word, as a channel message has none");
-            }
-            other => panic!("channel-share: {other:?}"),
-        }
-        assert!(
-            spy.asked().iter().any(|c| c == "channel-share did:key:zCh beach.jpg 3 Some(\"Photos/beach.jpg\")"),
-            "{:?}",
-            spy.asked()
-        );
-
-        match call(&spy, RunnerMessageVerb::Groups).await {
-            RunnerHostReply::MessageGroups { groups } => {
-                assert_eq!(groups, vec![RunnerGroup { channel_did: "did:key:zCh".into(), members: 3 }]);
-            }
-            other => panic!("groups: {other:?}"),
-        }
-
-        match call(
-            &spy,
-            RunnerMessageVerb::ChannelHistory {
-                channel_did: "did:key:zCh".into(),
-                before_id: None,
-                limit: 20,
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageList { messages } => assert_eq!(messages[0].id, "h1"),
-            other => panic!("channel-history: {other:?}"),
-        }
-
-        match call(&spy, RunnerMessageVerb::PollInbox).await {
-            RunnerHostReply::MessageList { messages } => assert_eq!(messages[0].id, "i1"),
-            other => panic!("poll-inbox: {other:?}"),
-        }
-
-        match call(
-            &spy,
-            RunnerMessageVerb::Open {
-                message: sealed("i1"),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageOpened { text } => {
-                assert_eq!(text, "the ferry leaves at 6:40")
-            }
-            other => panic!("open: {other:?}"),
-        }
-
-        match call(&spy, RunnerMessageVerb::UnreadCount).await {
-            RunnerHostReply::MessageUnread { count } => assert_eq!(count, 3),
-            other => panic!("unread-count: {other:?}"),
-        }
-
-        // The whole position crosses — both halves: the filing stamp that
-        // orders, and the id that names which message the mark is at.
-        match call(
-            &spy,
-            RunnerMessageVerb::MarkRead {
-                peer_did: "did:key:zFrom".into(),
-                filed_at: 1_757_000_000_123,
-                message_id: "i1".into(),
-            },
-        )
-        .await
-        {
-            RunnerHostReply::MessageRead { moved } => assert!(moved),
-            other => panic!("mark-read: {other:?}"),
-        }
-
-        // The conversation window's three reads cross whole: both directions of
-        // one conversation, the one word per sent message with its retry, and
-        // that conversation's own unread count (`TASK-messages-is-the-drawn-one`).
-        match call(&spy, RunnerMessageVerb::Conversation { peer_did: "did:key:zSam".into() }).await {
-            RunnerHostReply::MessageList { messages } => {
-                assert_eq!(messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["c2", "c1"])
-            }
-            other => panic!("conversation: {other:?}"),
-        }
-        match call(&spy, RunnerMessageVerb::Deliveries { peer_did: "did:key:zSam".into() }).await {
-            RunnerHostReply::MessageDeliveries { readings } => {
-                assert_eq!(readings.len(), 1);
-                assert_eq!(readings[0].message_id, "c2");
-                assert_eq!(readings[0].word, "waiting at home");
-                assert_eq!(readings[0].retry_at, Some(1_757_000_720));
-            }
-            other => panic!("deliveries: {other:?}"),
-        }
-        match call(&spy, RunnerMessageVerb::UnreadFrom { peer_did: "did:key:zSam".into() }).await {
-            RunnerHostReply::MessageUnread { count } => assert_eq!(count, 2),
-            other => panic!("unread-from: {other:?}"),
-        }
-
-        assert_eq!(
-            spy.asked(),
-            vec![
-                "send did:key:zTo hello",
-                "share did:key:zTo beach.jpg 3 Some(\"Photos/beach.jpg\")",
-                "channel-send did:key:zCh",
-                "channel-share did:key:zCh beach.jpg 3 Some(\"Photos/beach.jpg\")",
-                "groups",
-                "channel-history did:key:zCh 20",
-                "poll-inbox",
-                "open i1",
-                "unread-count",
-                "mark-read did:key:zFrom 1757000000123 i1",
-                "conversation did:key:zSam",
-                "deliveries did:key:zSam",
-                "unread-from did:key:zSam",
-            ],
-            "each verb reached its own method, in order, with its own arguments"
-        );
-    }
-
-    /// Contacts is read-only across the boundary, and this pins that there is
-    /// nothing else to reach: one verb, one method, and no write.
-    #[tokio::test]
-    async fn contacts_is_one_read_and_nothing_else() {
-        let spy = Spy::new();
-        match service_host_call(
-            RunnerHostCall::Contacts {
-                verb: RunnerContactVerb::List,
-            },
-            Some(&spy),
-            None,
-            None,
-        )
-        .await
-        .expect("an occupant's contacts frame is serviced")
-        {
-            RunnerHostReply::ContactList { contacts } => {
-                assert_eq!(contacts.len(), 1);
-                assert_eq!(contacts[0].did, "did:key:zBob");
-                assert_eq!(contacts[0].label.as_deref(), Some("Bob from the bakery"));
-            }
-            other => panic!("list-contacts: {other:?}"),
-        }
-        assert_eq!(spy.asked(), vec!["list-contacts"]);
+        let verb = RunnerDeviceVerb::ListBrowsers;
+        let err = service_host_call(RunnerHostCall::Devices { verb }, None).await;
+        assert!(err.is_err(), "a browser frame from a non-occupant was serviced: {err:?}");
     }
 
     /// **The occupant reads its relay, its vaults and this device, each on its
@@ -6887,7 +5059,7 @@ mod host_call_tests {
     #[tokio::test]
     async fn the_occupant_reads_its_relay_its_vaults_and_this_device() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some(&spy), None, None);
+        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some(&spy));
 
         match ask(RunnerNetworkVerb::PairedRelay).await.expect("serviced") {
             RunnerHostReply::NetworkRelay { relay } => {
@@ -6930,307 +5102,6 @@ mod host_call_tests {
         );
     }
 
-    /// **The occupant joins a network, pairs a relay and enrols a vault.**
-    ///
-    /// The three doors of Settings › Networking, driven through the same
-    /// function every occupant frame is serviced through — so what this proves
-    /// is that each one is reachable from `world occupant` and that the thing
-    /// the person typed arrives at the host unchanged.
-    ///
-    /// **One verb behind one door.** An invite pasted at *Paste a code* sends
-    /// `Admit`; the six digits and a cancel follow it.
-    #[tokio::test]
-    async fn the_occupant_joins_a_network_pairs_a_relay_and_enrols_a_vault() {
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Joining { verb }, Some(&spy), None, None);
-        let invite = "kotton-invite:vault:<key>:fame-cheap-unfold:<relay key>@http://droplet.austin.dev:7700";
-
-        // An invite pasted at the door — a vault, met at its relay.
-        match ask(RunnerJoinVerb::Admit { invite: SecretText::new(invite) })
-            .await
-            .expect("serviced")
-        {
-            RunnerHostReply::JoinOk => {}
-            other => panic!("admit: {other:?}"),
-        }
-        // The six digits, typed — and carried to the host as typed, since the
-        // host is what compares them.
-        match ask(RunnerJoinVerb::Confirm { typed: "042 137".to_owned() })
-            .await
-            .expect("serviced")
-        {
-            RunnerHostReply::JoinOk => {}
-            other => panic!("confirm: {other:?}"),
-        }
-        // The yes to the relay the admit offered, which names nothing.
-        match ask(RunnerJoinVerb::TakeRelay).await.expect("serviced") {
-            RunnerHostReply::JoinOk => {}
-            other => panic!("take-relay: {other:?}"),
-        }
-        match ask(RunnerJoinVerb::Cancel).await.expect("serviced") {
-            RunnerHostReply::JoinOk => {}
-            other => panic!("cancel: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec![
-                format!("admit:{invite}"),
-                "confirm:042 137".to_owned(),
-                "take-relay".to_owned(),
-                "cancel".to_owned(),
-            ]
-        );
-    }
-
-    /// **A verb refused before it starts comes back as a refusal, not a fault.**
-    ///
-    /// The distinction the whole family is shaped around: `JoinFailed` is data
-    /// the guest receives and draws as a Notice, and an `Err` out of
-    /// `service_host_call` drops the instance. A wrong name is the person's,
-    /// not the boundary's, so it must be the first of the two.
-    #[tokio::test]
-    async fn an_invite_that_is_not_one_is_refused_rather_than_dropping_the_instance() {
-        let spy = Spy::new();
-        match service_host_call(
-            RunnerHostCall::Joining {
-                verb: RunnerJoinVerb::Admit { invite: SecretText::new("   ") },
-            },
-            Some(&spy),
-            None,
-            None,
-        )
-        .await
-        .expect("a refused verb is still serviced")
-        {
-            RunnerHostReply::JoinFailed { message } => {
-                assert!(message.contains("empty"), "{message}");
-            }
-            other => panic!("admit with nothing in it: {other:?}"),
-        }
-    }
-
-    /// **A joining frame from a guest that is not the occupant drops it.**
-    ///
-    /// The second half of *possession of the world is the enforcement*, held to
-    /// the same rule as a network frame and for a sharper reason: these three
-    /// verbs act. A frame arriving from a runner that was not spawned as the
-    /// occupant is a bug in the confinement boundary, and a reply that let it
-    /// continue would be the boundary's failure servicing its own consequence.
-    #[tokio::test]
-    async fn a_joining_frame_from_a_non_occupant_drops_the_instance() {
-        for verb in [
-            RunnerJoinVerb::Admit {
-                invite: SecretText::new("droplet.austin.dev:7700#fame-cheap-unfold"),
-            },
-            RunnerJoinVerb::Confirm { typed: "042137".to_owned() },
-            RunnerJoinVerb::Cancel,
-            RunnerJoinVerb::TakeRelay,
-        ] {
-            let err = service_host_call(RunnerHostCall::Joining { verb: verb.clone() }, None, None, None)
-                .await
-                .expect_err("an occupant frame from a non-occupant is a boundary bug");
-            assert!(
-                err.to_string().contains("not the occupant"),
-                "the refusal should name what went wrong, got: {err}"
-            );
-        }
-    }
-
-    /// **The landlord's three verbs reach the host as the person asked them.**
-    ///
-    /// *People on this network*, *Invite…* and a drop, driven through the one
-    /// function every occupant frame is serviced through: each arrives with
-    /// the vault, the name and the number the pane sent, unchanged, and each
-    /// answer comes back in its own reply. A vault this person holds no
-    /// credential for is a refusal the guest draws, not a dropped instance.
-    #[tokio::test]
-    async fn the_occupant_asks_its_box_who_it_keeps_for_invites_one_and_drops_one() {
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Landlord { verb }, Some(&spy), None, None);
-
-        match ask(RunnerLandlordVerb::People { vault: "droplet".into() })
-            .await
-            .expect("serviced")
-        {
-            RunnerHostReply::LandlordPeople { tenants } => {
-                assert_eq!(tenants.len(), 1);
-                assert_eq!(tenants[0].name, "sam");
-                assert_eq!(tenants[0].space_bytes, Some(50_000_000_000));
-            }
-            other => panic!("people: {other:?}"),
-        }
-        match ask(RunnerLandlordVerb::Invite {
-            vault: "droplet".into(),
-            name: "priya".into(),
-            space_bytes: 25_000_000_000,
-        })
-        .await
-        .expect("serviced")
-        {
-            RunnerHostReply::LandlordInvite { invite } => {
-                assert_eq!(invite.expose(), "droplet.austin.dev:7700#fame-cheap-unfold");
-            }
-            other => panic!("invite: {other:?}"),
-        }
-        match ask(RunnerLandlordVerb::DropPool {
-            vault: "droplet".into(),
-            name: "sam".into(),
-        })
-        .await
-        .expect("serviced")
-        {
-            RunnerHostReply::LandlordOk => {}
-            other => panic!("drop: {other:?}"),
-        }
-        match ask(RunnerLandlordVerb::People { vault: "attic".into() })
-            .await
-            .expect("a refused verb is still serviced")
-        {
-            RunnerHostReply::LandlordFailed { message } => {
-                assert!(message.contains("no operator credential"), "{message}");
-            }
-            other => panic!("people at a host with no credential: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec![
-                "people:droplet".to_owned(),
-                "invite:droplet:priya:25000000000".to_owned(),
-                "drop:droplet:sam".to_owned(),
-                "people:attic".to_owned(),
-            ]
-        );
-    }
-
-    /// **A landlord's frame from a guest that is not the occupant drops it.**
-    ///
-    /// The same rule as a joining frame, for the sharpest reason on this
-    /// channel: these change who a vault keeps for. A runner that was not spawned
-    /// as the occupant has no `kotton:app/landlord` in its linker, so a frame
-    /// from it is a boundary bug and is not serviced.
-    #[tokio::test]
-    async fn a_landlord_frame_from_a_non_occupant_drops_the_instance() {
-        for verb in [
-            RunnerLandlordVerb::People { vault: "droplet".into() },
-            RunnerLandlordVerb::Invite {
-                vault: "droplet".into(),
-                name: "priya".into(),
-                space_bytes: 1,
-            },
-            RunnerLandlordVerb::DropPool {
-                vault: "droplet".into(),
-                name: "sam".into(),
-            },
-        ] {
-            let err = service_host_call(RunnerHostCall::Landlord { verb }, None, None, None)
-                .await
-                .expect_err("an occupant frame from a non-occupant is a boundary bug");
-            assert!(err.to_string().contains("not the occupant"), "{err}");
-        }
-    }
-
-    /// **The door's verbs reach the occupant's host and no one else's, and the
-    /// pasted code is never printed** (`TASK-settings-has-one-door-and-it-takes-a-code`).
-    /// A resolve, an enrol and a move from the occupant are serviced, each in its
-    /// own reply; from a runner that was not spawned as the occupant they drop
-    /// the instance, as every landlord frame does — there is no door to guard
-    /// there, because there is no function. And the frame that carries a code,
-    /// printed as a log or an error would print it, shows `<redacted>`.
-    #[tokio::test]
-    async fn the_door_is_the_occupants_alone_and_never_prints_the_code() {
-        const CODE: &str = "relay.example:7700#fame-cheap-unfold";
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Landlord { verb }, Some(&spy), None, None);
-        let secret = || kotton_wire::ipc::SecretText::new(CODE);
-        match ask(RunnerLandlordVerb::Resolve { code: secret() }).await.expect("serviced") {
-            RunnerHostReply::LandlordResolved { resolved } => {
-                assert_eq!(resolved.kind, kotton_wire::runner::RunnerCodeKind::VaultInvite)
-            }
-            other => panic!("resolve: {other:?}"),
-        }
-        match ask(RunnerLandlordVerb::Enrol { code: secret() }).await.expect("serviced") {
-            RunnerHostReply::LandlordEnrolled { enrolled } => assert_eq!(enrolled.name, "droplet"),
-            other => panic!("enrol: {other:?}"),
-        }
-        match ask(RunnerLandlordVerb::MoveVault { vault: "droplet".into(), relay: "attic".into() }).await.expect("serviced") {
-            RunnerHostReply::LandlordOk => {}
-            other => panic!("move: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec![format!("resolve:{}", CODE.len()), format!("enrol:{}", CODE.len()), "move:droplet:attic".to_owned()]
-        );
-        for verb in [
-            RunnerLandlordVerb::Resolve { code: secret() },
-            RunnerLandlordVerb::Enrol { code: secret() },
-            RunnerLandlordVerb::MoveVault { vault: "droplet".into(), relay: "attic".into() },
-        ] {
-            let printed = format!("{:?}", RunnerHostCall::Landlord { verb: verb.clone() });
-            assert!(!printed.contains("fame-cheap-unfold"), "{printed}");
-            let err = service_host_call(RunnerHostCall::Landlord { verb }, None, None, None)
-                .await
-                .expect_err("an occupant frame from a non-occupant is a boundary bug");
-            assert!(err.to_string().contains("not the occupant"), "{err}");
-        }
-    }
-
-    /// **This machine's operators reach the host as the person asked them**
-    /// (`TASK-this-devices-operators-box-speaks-to-kdeviced-under-the-persons-own-key`):
-    /// read, add and remove each reach the occupant host with the person the
-    /// guest named and nothing else, and a refusal — the last operator — is an
-    /// answer the guest draws, not a dropped instance.
-    #[tokio::test]
-    async fn the_occupant_reads_adds_and_removes_this_machines_operators() {
-        let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Operators { verb }, Some(&spy), None, None);
-        match ask(RunnerOperatorVerb::Read).await.expect("serviced") {
-            RunnerHostReply::OperatorBox { operators } => {
-                assert!(operators.operates);
-                assert_eq!(operators.others[0].name, "Ana");
-            }
-            other => panic!("read: {other:?}"),
-        }
-        assert!(matches!(
-            ask(RunnerOperatorVerb::Add { person: "u-ana".into() }).await.expect("serviced"),
-            RunnerHostReply::OperatorsOk
-        ));
-        assert!(matches!(
-            ask(RunnerOperatorVerb::Remove { person: "u-ana".into() }).await.expect("serviced"),
-            RunnerHostReply::OperatorsOk
-        ));
-        match ask(RunnerOperatorVerb::Remove { person: "u-austin".into() }).await.expect("a refusal is serviced") {
-            RunnerHostReply::OperatorsFailed { message } => assert!(message.contains("last"), "{message}"),
-            other => panic!("the last: {other:?}"),
-        }
-        assert_eq!(
-            spy.asked(),
-            vec![
-                "operators".to_owned(),
-                "operator-add:u-ana".to_owned(),
-                "operator-remove:u-ana".to_owned(),
-                "operator-remove:u-austin".to_owned(),
-            ]
-        );
-    }
-
-    /// **An operators frame from a guest that is not the occupant drops it** —
-    /// the landlord's rule, for the same reason: these change who may run this
-    /// machine, and a runner that was not spawned as the occupant has no
-    /// `kotton:app/operators` in its linker to have asked with.
-    #[tokio::test]
-    async fn an_operators_frame_from_a_non_occupant_drops_the_instance() {
-        for verb in [
-            RunnerOperatorVerb::Read,
-            RunnerOperatorVerb::Add { person: "u-ana".into() },
-            RunnerOperatorVerb::Remove { person: "u-ana".into() },
-        ] {
-            let err = service_host_call(RunnerHostCall::Operators { verb }, None, None, None)
-                .await
-                .expect_err("an occupant frame from a non-occupant is a boundary bug");
-            assert!(err.to_string().contains("not the occupant"), "{err}");
-        }
-    }
-
     /// **A guest that is not the occupant cannot reach the readout.**
     ///
     /// The enforcement is possession of the world — an ordinary app's linker
@@ -7246,7 +5117,7 @@ mod host_call_tests {
             RunnerNetworkVerb::EnrolledVaults,
             RunnerNetworkVerb::ThisDevice,
         ] {
-            let err = service_host_call(RunnerHostCall::Network { verb: verb.clone() }, None, None, None)
+            let err = service_host_call(RunnerHostCall::Network { verb: verb.clone() }, None)
                 .await
                 .expect_err("a non-occupant network frame must not be serviced");
             assert!(
@@ -7254,22 +5125,6 @@ mod host_call_tests {
                 "{verb:?}: {err}"
             );
         }
-    }
-
-    /// A contacts frame is held to the same rule as a messaging one.
-    #[tokio::test]
-    async fn a_contacts_frame_from_a_non_occupant_drops_the_instance() {
-        let err = service_host_call(
-            RunnerHostCall::Contacts {
-                verb: RunnerContactVerb::List,
-            },
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect_err("a non-occupant contacts frame must not be serviced");
-        assert!(err.to_string().contains("not the occupant"), "{err}");
     }
 
     /// A guest may say what to open, and may not say who the app is.
@@ -7346,36 +5201,6 @@ mod host_call_tests {
             ],
             "a non-occupant guest handed another app a file: {args:?}"
         );
-    }
-
-    /// **The confinement rule, and the reason this test exists.**
-    ///
-    /// A messaging frame from a guest that is not the occupant is not answered
-    /// with a refusal — it is an `Err`, which drops the instance. A runner that
-    /// emits a call its guest's world cannot make is a bug in the boundary, and
-    /// a bug in a confinement boundary must fail loudly rather than be
-    /// serviced. Same rule `Auth` and `Devices` are held to.
-    #[tokio::test]
-    async fn a_messaging_frame_from_a_non_occupant_drops_the_instance() {
-        // The conversation window's three reads are held to the same rule by
-        // the same line — no verb of their own is checked, because none needs
-        // to be (`TASK-messages-is-the-drawn-one`): no guest reads a list of
-        // who this person talks to.
-        let peer = || "did:key:zSam".to_string();
-        for verb in [
-            RunnerMessageVerb::PollInbox,
-            RunnerMessageVerb::Conversation { peer_did: peer() },
-            RunnerMessageVerb::Deliveries { peer_did: peer() },
-            RunnerMessageVerb::UnreadFrom { peer_did: peer() },
-        ] {
-            let err = service_host_call(RunnerHostCall::Messages { verb: verb.clone() }, None, None, None)
-                .await
-                .expect_err("a non-occupant messaging frame must not be serviced");
-            assert!(
-                err.to_string().contains("not the occupant"),
-                "the error must say what happened for {verb:?}: {err}"
-            );
-        }
     }
 
     /// **The window list is the host's view, and the id is this instance's name for it.**
@@ -7931,28 +5756,6 @@ mod host_call_tests {
         );
     }
 
-    /// **A host call the app world has no import for is said by its name, and
-    /// no field of it**: what the guest wrote in the frame stays out of the
-    /// error that drops the instance.
-    #[tokio::test]
-    async fn a_call_the_host_has_no_import_for_is_said_by_its_name_alone() {
-        let call = RunnerHostCall::NetRequest {
-            request: kotton_wire::runner::HostRequest {
-                method: "GET".into(),
-                url: "https://FIELD.example/`\nFORGED".into(),
-                headers: vec![],
-                body: b"FIELD".to_vec(),
-            },
-        };
-        let err = service_host_call(call, None, None, None)
-            .await
-            .expect_err("a call with no import drops the instance");
-        assert_eq!(
-            err.to_string(),
-            "a guest in the app world raised a host call it has no import for: `NetRequest`"
-        );
-    }
-
     /// **An app runner's `Error` is printed as data, to the stated length,
     /// after the daemon's own word**: the words are written by the app's code,
     /// so a backtick and a line break in them are printed by their escapes, and
@@ -8168,6 +5971,8 @@ mod one_shell_tests {
         runner: PathBuf,
         tree: Option<Arc<dyn PersonalTree>>,
         keys_loaded: bool,
+        /// What the person is called on this device.
+        name: Option<&'static str>,
         surfaces: std::sync::Mutex<Vec<SurfaceCall>>,
     }
 
@@ -8195,7 +6000,7 @@ mod one_shell_tests {
         fn registered_users(&self) -> Vec<RegisteredUser> {
             vec![RegisteredUser {
                 user_id: "owner".to_owned(),
-                display_name: None,
+                display_name: self.name.map(str::to_owned),
             }]
         }
         fn secrets(&self) -> &dyn SecretsStore {
@@ -8309,6 +6114,7 @@ mod one_shell_tests {
             runner: base.join("no-runner-is-spawned"),
             tree: None,
             keys_loaded: true,
+            name: None,
             surfaces: Default::default(),
         };
 
@@ -8389,12 +6195,25 @@ mod one_shell_tests {
         user_id: Option<&str>,
         keys_loaded: bool,
     ) -> Vec<(String, String)> {
+        told_on_launch_as(base, db, app_id, user_id, keys_loaded, None).await
+    }
+
+    /// [`told_on_launch`], with what the person is called.
+    async fn told_on_launch_as(
+        base: &Path,
+        db: &Arc<SqlitePool>,
+        app_id: &str,
+        user_id: Option<&str>,
+        keys_loaded: bool,
+        name: Option<&'static str>,
+    ) -> Vec<(String, String)> {
         let host = LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
             runner: base.join("no-runner-is-spawned"),
             tree: None,
             keys_loaded,
+            name,
             surfaces: Default::default(),
         };
         let prepared = prepare_launch(
@@ -8459,6 +6278,29 @@ mod one_shell_tests {
         assert_eq!(value(&editor, "mode"), None, "{editor:?}");
     }
 
+    /// **An app that is not the desk is not told who the person is.** Launched for the same
+    /// person, with their keys loaded and a name and an identifier on this device, the desk is
+    /// handed both and the editor neither: no key, and no argument that holds one.
+    #[tokio::test]
+    async fn only_the_desk_is_handed_the_persons_name_and_identifier() {
+        const NAME: &str = "Quillon Ybarra";
+        let (tmp, db) = the_shell_and_the_editor_installed().await;
+        let did = a_chain_for_the_person(tmp.path());
+        let told = |app: &'static str| told_on_launch_as(tmp.path(), &db, app, Some(OWNER), true, Some(NAME));
+
+        let desk = told(SHELL).await;
+        assert_eq!(value(&desk, "display_name"), Some(NAME), "{desk:?}");
+        assert_eq!(value(&desk, "did"), Some(did.as_str()), "{desk:?}");
+
+        let editor = told(EDITOR).await;
+        for word in ["display_name", "did", NAME, did.as_str(), OWNER] {
+            assert!(
+                !editor.iter().any(|(k, v)| k == word || v.contains(word)),
+                "an app that is not the desk was handed `{word}`: {editor:?}"
+            );
+        }
+    }
+
     /// **The `notice` is written as it was, into any launch for a person whose
     /// keys are not loaded.** The launch is demoted to the lock screen: the
     /// shell is told `locked`, the roster and the sentence; the editor is told
@@ -8518,8 +6360,6 @@ mod one_shell_tests {
     /// A base directory with this person's VFS in it, holding `at` and a
     /// neighbour beside it, and a KEL the mint can read a DID out of.
     fn a_person_with_files(at: &str) -> tempfile::TempDir {
-        use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState};
-
         let tmp = tempfile::tempdir().expect("tempdir");
         let data = tmp.path().join("users").join(OWNER).join("data");
         let folder = data.join("photos");
@@ -8527,11 +6367,20 @@ mod one_shell_tests {
         std::fs::write(folder.join(at), b"the file they picked").expect("the file");
         std::fs::write(folder.join("receipts.md"), b"not this one").expect("its neighbour");
 
+        a_chain_for_the_person(tmp.path());
+        tmp
+    }
+
+    /// The person's key log on this device, and the identifier it stands for.
+    fn a_chain_for_the_person(base: &Path) -> String {
+        use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState};
+
+        const AID: &str = "did:kel:EOwnerInception";
         kotton_identity::kel_store::save_chain(
-            tmp.path(),
+            base,
             OWNER,
             &[KelEvent {
-                aid: Aid("did:kel:EOwnerInception".to_owned()),
+                aid: Aid(AID.to_owned()),
                 seq: 0,
                 prev_event_digest: None,
                 kind: EventKind::Inception,
@@ -8547,7 +6396,7 @@ mod one_shell_tests {
             }],
         )
         .expect("the person has an identity");
-        tmp
+        AID.to_owned()
     }
 
     /// The person's tree as the hand-off asks it: what a path names, answered
@@ -8571,9 +6420,6 @@ mod one_shell_tests {
             unreachable!("the hand-off only asks what a path names")
         }
         async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
-            unreachable!("the hand-off only asks what a path names")
-        }
-        async fn logged(&self, _: &str) -> Result<Option<u64>, String> {
             unreachable!("the hand-off only asks what a path names")
         }
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
@@ -8667,261 +6513,6 @@ desc    = "The folder this editor reads and saves files in."
         std::fs::create_dir_all(&dir).expect("the app's directory");
         std::fs::write(dir.join("manifest.toml"), EDITOR_MANIFEST).expect("its manifest");
         (tmp, db)
-    }
-
-    /// Store an install envelope for the editor, the way `app_install` does:
-    /// the approved grants, signed, until revoked. Its id.
-    async fn install_envelope(tmp: &Path, db: &Arc<SqlitePool>, grants: Vec<CapabilityGrant>) -> String {
-        let envelope =
-            build_signed_envelope(tmp, OWNER, EDITOR, grants, &OneKey, GrantLifetime::UntilRevoked)
-                .expect("signed");
-        grant_db::store_envelope(db, EDITOR, &envelope).await.expect("stored");
-        envelope.id
-    }
-
-    fn read_write(at: &str) -> Vec<CapabilityGrant> {
-        vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, at),
-            CapabilityGrant::vfs(CapabilityKind::Write, at),
-        ]
-    }
-
-    /// **The host's grant, not the manifest's default.** The person bound the
-    /// editor's `documents` to `/work` at install (RFC-0021). Asked what the
-    /// editor holds, the daemon names `documents` — *Your documents* — and
-    /// answers `covering` against `/work`, where the grant is: a file there is
-    /// reached, and a file in `/documents`, the manifest's suggestion, is not.
-    /// The file the occupant handed over while its window is open is the
-    /// occupant's own act and is not listed as a holding.
-    #[tokio::test]
-    async fn a_shape_bound_elsewhere_is_named_by_its_shape_and_answered_where_it_was_bound() {
-        let (tmp, db) = the_editor_installed().await;
-        install_envelope(tmp.path(), &db, read_write("/work")).await;
-        // And a hand-off, while open, of a file outside it.
-        let mut args = vec![("path".to_owned(), "/photos/trip-notes.md".to_owned())];
-        hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, Some(&SeededTree(tmp.path().to_path_buf())))
-            .await
-            .expect("handed over");
-
-        let held = app_holdings(&db, tmp.path(), EDITOR).await.expect("read");
-        assert_eq!(
-            held.iter().map(|h| h.holding.clone()).collect::<Vec<_>>(),
-            vec![RunnerHolding {
-                shape: Some("documents".into()),
-                label: "Your documents".into(),
-                writable: true,
-            }],
-            "{held:?}"
-        );
-        assert_eq!(held[0].target, "/work", "matched against the bound folder");
-
-        assert!(covering(&held, "/work/plan.md").is_some());
-        assert!(covering(&held, "/documents/plan.md").is_none(), "the manifest's default is not the grant");
-        assert!(
-            covering(&held, "/photos/trip-notes.md").is_none(),
-            "a file handed over while open is not something the editor holds"
-        );
-    }
-
-    /// **A revoked grant is not held, whatever the manifest declares.** The
-    /// manifest still says `documents` at `/documents`; the person revoked the
-    /// grant; the editor holds nothing, and nothing is reached.
-    #[tokio::test]
-    async fn a_revoked_grant_is_not_held_though_the_manifest_still_declares_it() {
-        let (tmp, db) = the_editor_installed().await;
-        let id = install_envelope(tmp.path(), &db, read_write("/documents")).await;
-        assert_eq!(app_holdings(&db, tmp.path(), EDITOR).await.expect("read").len(), 1);
-
-        grant_db::revoke_envelope(&db, &id).await.expect("revoked");
-        let held = app_holdings(&db, tmp.path(), EDITOR).await.expect("read");
-        assert!(held.is_empty(), "a revoked grant was reported: {held:?}");
-        assert!(covering(&held, "/documents/plan.md").is_none());
-    }
-
-    /// **A name that is not an installed app is refused as one**, before any
-    /// file is read — including a name shaped to climb out of the apps folder,
-    /// which never becomes a path because only registry ids do.
-    #[tokio::test]
-    async fn an_app_not_in_the_registry_is_not_installed_and_names_no_file() {
-        let (tmp, db) = the_editor_installed().await;
-        for name in ["sh.kotton.nothing", "../apps/sh.kotton.editor", "sh.kotton.editor/../sh.kotton.editor"] {
-            let err = app_holdings(&db, tmp.path(), name).await.expect_err(name);
-            assert!(err.to_string().contains("not installed"), "{name}: {err}");
-        }
-    }
-
-    /// Install `app_id` under `name` with `manifest` on disk where the daemon
-    /// keeps it, beside the editor [`the_editor_installed`] put there.
-    async fn install(tmp: &Path, db: &Arc<SqlitePool>, app_id: &str, name: &str, at: &str, manifest: &str) {
-        ardb::insert_app(db, app_id, name, "0.1.0", "[]", "/x.wasm", at, "", "[]", None)
-            .await
-            .expect("installed");
-        let dir = tmp.join("apps").join(app_id);
-        std::fs::create_dir_all(&dir).expect("the app's directory");
-        std::fs::write(dir.join("manifest.toml"), manifest).expect("its manifest");
-    }
-
-    /// **The apps a file can be opened in are the installed apps that declare
-    /// a file shape they read and write — and nothing the asker says.**
-    ///
-    /// Six apps installed: the editor (`documents`, read and write); a notes
-    /// app declaring the same in the flat form; a viewer whose one shape only
-    /// reads; the records app, which declares no file at all; the shell,
-    /// which declares `/` read and write but is the designated occupant — the
-    /// one asking; and `sh.example.broken`, whose manifest is not on disk. The answer is the editor and the notes app, by name, and
-    /// no other: the viewer would be handed write it never declared, the
-    /// records app takes no file, and a file is not handed from the shell to
-    /// itself. An app whose manifest cannot be read declares nothing.
-    #[tokio::test]
-    async fn the_apps_a_file_opens_in_are_those_declaring_a_file_they_read_and_write() {
-        let (tmp, db) = the_editor_installed().await;
-        sqlx::query("CREATE TABLE app_roles (role TEXT PRIMARY KEY, app_id TEXT NOT NULL)")
-            .execute(db.as_ref())
-            .await
-            .expect("create app_roles");
-        install(
-            tmp.path(),
-            &db,
-            "sh.example.notes",
-            "Notes",
-            "2026-10-01T00:00:00Z",
-            "[app]\nid = \"sh.example.notes\"\nname = \"Notes\"\nversion = \"0.1.0\"\n\n\
-             [capabilities]\n\"files.read\" = [\"/notes\"]\n\"files.write\" = [\"/notes\"]\n",
-        )
-        .await;
-        install(
-            tmp.path(),
-            &db,
-            "sh.example.viewer",
-            "Viewer",
-            "2026-10-02T00:00:00Z",
-            "[app]\nid = \"sh.example.viewer\"\nname = \"Viewer\"\nversion = \"0.1.0\"\n\n\
-             [[capabilities]]\nid = \"photos\"\ntype = \"vfs-tree\"\naccess = [\"read\"]\ndefault = \"/photos\"\n",
-        )
-        .await;
-        install(
-            tmp.path(),
-            &db,
-            "sh.kotton.records",
-            "Records",
-            "2026-10-03T00:00:00Z",
-            "[app]\nid = \"sh.kotton.records\"\nname = \"Records\"\nversion = \"0.1.0\"\n\n\
-             [capabilities]\n\"schema.read\" = [\"did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/governance.record\"]\n",
-        )
-        .await;
-        install(
-            tmp.path(),
-            &db,
-            "sh.kotton.shell",
-            "Kotton",
-            "2026-10-04T00:00:00Z",
-            "[app]\nid = \"sh.kotton.shell\"\nname = \"Kotton\"\nversion = \"0.1.0\"\nrole = \"shell\"\n\n\
-             [capabilities]\n\"files.read\" = [\"/\"]\n\"files.write\" = [\"/\"]\n",
-        )
-        .await;
-        ardb::insert_app(&db, "sh.example.broken", "Broken", "0.1.0", "[]", "/x.wasm", "2026-10-05T00:00:00Z", "", "[]", None)
-            .await
-            .expect("installed with no manifest on disk");
-        role_db::set_role(&db, "shell", "sh.kotton.shell").await.expect("the shell is designated");
-
-        let openers = app_file_openers(&db, tmp.path()).await.expect("read");
-        assert_eq!(
-            openers,
-            vec![
-                RunnerOpener { app_nsid: EDITOR.into(), name: "Editor".into() },
-                RunnerOpener { app_nsid: "sh.example.notes".into(), name: "Notes".into() },
-            ],
-        );
-
-        // With no shell designated, the shell is an app like any other that
-        // declares `/` read and write — the exclusion is the designation, not
-        // its id.
-        sqlx::query("DELETE FROM app_roles").execute(db.as_ref()).await.expect("undesignated");
-        let names: Vec<String> =
-            app_file_openers(&db, tmp.path()).await.expect("read").into_iter().map(|o| o.name).collect();
-        assert_eq!(names, vec!["Editor", "Kotton", "Notes"]);
-    }
-
-    fn shape(id: &str, default: &str, access: &[CapabilityKind], label: Option<&str>) -> kotton_schemas::CapabilityShape {
-        kotton_schemas::CapabilityShape {
-            id: id.into(),
-            access: access.to_vec(),
-            default_target: default.into(),
-            label: label.map(Into::into),
-            desc: None,
-        }
-    }
-
-    /// **Naming a grant by its shape, both ways, and leaving nothing out.**
-    ///
-    /// Positional when the grants are what a binding builds — so two shapes,
-    /// both rebound, keep their own names; by default target when they are
-    /// not; and a grant no shape answers to is reported under generic words
-    /// rather than dropped, because it is still something the app can reach.
-    #[test]
-    fn grants_are_named_by_the_shape_they_answer_to() {
-        use CapabilityKind::{Read, Write};
-        let shapes = vec![
-            shape("notes", "/notes", &[Read, Write], Some("Your notes")),
-            shape("photos", "/photos", &[Read], None),
-        ];
-
-        // Both rebound, in binding order.
-        let mut bound = read_write("/journal");
-        bound.push(CapabilityGrant::vfs(Read, "/pictures"));
-        let held = attribute_shapes(&shapes, &bound);
-        let words: Vec<_> = held.iter().map(|h| (h.holding.shape.clone(), h.holding.label.clone(), h.holding.writable, h.target.clone())).collect();
-        assert_eq!(
-            words,
-            vec![
-                (Some("notes".into()), "Your notes".into(), true, "/journal".into()),
-                (Some("photos".into()), "photos".into(), false, "/pictures".into()),
-            ]
-        );
-
-        // Not in binding order — a flat approval — so by default target, and
-        // reported in the manifest's order whatever order the grants came in.
-        let mut flat = vec![CapabilityGrant::vfs(Read, "/photos")];
-        flat.extend(read_write("/notes"));
-        let held = attribute_shapes(&shapes, &flat);
-        assert_eq!(
-            held.iter().map(|h| h.holding.shape.clone()).collect::<Vec<_>>(),
-            vec![Some("notes".into()), Some("photos".into())]
-        );
-
-        // A grant nothing declared: still held, under no shape.
-        let mut extra = read_write("/notes");
-        extra.push(CapabilityGrant::vfs(Read, "/photos"));
-        extra.push(CapabilityGrant::vfs(Read, "/imported"));
-        let held = attribute_shapes(&shapes, &extra);
-        let last = held.last().expect("three");
-        assert_eq!(held.len(), 3);
-        assert_eq!(last.holding.shape, None);
-        assert_eq!(last.holding.label, OTHER_FILES);
-        assert!(!last.holding.writable);
-    }
-
-    /// **`covering` is the grant predicate, one target at a time.** A folder
-    /// covers itself and what is under it, not a name that starts the same;
-    /// `/` covers everything; a `..` cannot walk out of a folder and back into
-    /// the answer; and where two holdings nest, the nearer one names the place.
-    #[test]
-    fn covering_is_the_grant_predicate_and_the_nearer_holding_answers() {
-        let held = |shape: &str, target: &str| HeldShape {
-            holding: RunnerHolding { shape: Some(shape.into()), label: shape.into(), writable: false },
-            target: target.into(),
-        };
-        let two = vec![held("all", "/"), held("work", "/work")];
-        let name = |p: &str| covering(&two, p).and_then(|h| h.shape);
-        assert_eq!(name("/work/a.md").as_deref(), Some("work"));
-        assert_eq!(name("/workshop/a.md").as_deref(), Some("all"));
-        assert_eq!(name("/photos").as_deref(), Some("all"));
-
-        let one = vec![held("work", "/work")];
-        assert!(covering(&one, "/work").is_some());
-        assert!(covering(&one, "/workshop/a.md").is_none());
-        assert!(covering(&one, "/work/../photos/a.md").is_none());
-        assert!(covering(&[], "/work/a.md").is_none());
     }
 
     /// **The file the person picked, and nothing beside it.**
@@ -9111,6 +6702,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.join("no-runner-is-spawned"),
             tree: Some(Arc::new(SeededTree(tmp.to_path_buf()))),
             keys_loaded: true,
+            name: None,
             surfaces: Default::default(),
         };
         prepare_launch(&host, db, tmp, app_id.to_owned(), args, Some(OWNER.to_owned()))
@@ -9307,6 +6899,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.path().join("no-runner-is-spawned"),
             tree: None,
             keys_loaded: true,
+            name: None,
             surfaces: Default::default(),
         };
 
@@ -9318,8 +6911,6 @@ desc    = "The folder this editor reads and saves files in."
             EDITOR.to_owned(),
             vec![],
             Some(OWNER.to_owned()),
-            None,
-            None,
             None,
         )
         .await;
@@ -9488,8 +7079,6 @@ desc    = "The folder this editor reads and saves files in."
             kotton_wire::ipc::types::InputEventPayload::Key { key: long, pressed: true, shift: false, ctrl: false, alt: false },
             None,
             None,
-            None,
-            None,
         )
         .await;
         names_the_frame_cap(&typed.expect_err("over the cap").to_string());
@@ -9522,9 +7111,6 @@ desc    = "The folder this editor reads and saves files in."
         async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
             unreachable!("it is read")
         }
-        async fn logged(&self, _: &str) -> Result<Option<u64>, String> {
-            unreachable!("it is read")
-        }
         async fn kind(&self, _: &str) -> Result<Option<RunnerPathKind>, String> {
             unreachable!("it is read")
         }
@@ -9550,7 +7136,7 @@ desc    = "The folder this editor reads and saves files in."
             granted: kotton_schemas::CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")]),
         });
         let host = a_host_with(Some(Arc::new(TooMuch(MAX_RUNNER_STDIN))));
-        let ended = drain_until_result(&mut instance, &host, None, None, None).await.expect("the op goes on");
+        let ended = drain_until_result(&mut instance, &host, None).await.expect("the op goes on");
         assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
         let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
         let RunnerOp::HostReply { reply: RunnerHostReply::FileFailed { message } } = heard.op else {
@@ -9568,6 +7154,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: PathBuf::from("no-runner-is-spawned"),
             tree,
             keys_loaded: true,
+            name: None,
             surfaces: Default::default(),
         }
     }
@@ -10092,10 +7679,6 @@ mod files_call_tests {
             self.asked.lock().unwrap().push(format!("kind {path}"));
             Ok(Some(RunnerPathKind::Dir))
         }
-        async fn logged(&self, path: &str) -> Result<Option<u64>, String> {
-            self.asked.lock().unwrap().push(format!("logged {path}"));
-            Ok(Some(7))
-        }
     }
 
     fn input(approved: Vec<CapabilityGrant>, envelopes: Vec<GrantEnvelope>) -> RunnerInput {
@@ -10193,8 +7776,7 @@ mod files_call_tests {
                     RunnerFileVerb::Delete { path: path.clone() },
                     RunnerFileVerb::CreateDir { path: path.clone() },
                     RunnerFileVerb::List { path: path.clone(), after: None, limit: 1 },
-                    RunnerFileVerb::Kind { path: path.clone() },
-                    RunnerFileVerb::Logged { path },
+                    RunnerFileVerb::Kind { path },
                 ]
             };
             for verb in verbs(MAX_FILE_PATH + 1) {
@@ -10350,64 +7932,6 @@ mod files_call_tests {
         assert_eq!(
             spy.asked.lock().unwrap().clone(),
             vec!["write /documents/a.md".to_string(), "read /documents/a.md".to_string()],
-            "the tree was asked for something the grant does not cover"
-        );
-    }
-
-    /// **The log readout reaches no further than a read** (RFC-0090, *A device
-    /// of your own*): a read grant on `/Inbox` is asked at the canonical path
-    /// and answered with the tree's generation, a path outside it is refused
-    /// before the tree hears of it, and a write grant alone — which may not
-    /// read the file — may not ask whether it is in the log either.
-    #[tokio::test]
-    async fn the_log_readout_is_answered_only_inside_the_instances_read_grant() {
-        let reach = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/Inbox")], vec![]),
-        )
-        .unwrap();
-        let spy = Arc::new(Spy::default());
-        let answer = ask(
-            RunnerFileVerb::Logged { path: "/Inbox/./photo.jpg".into() },
-            Some(&reach),
-            &spy,
-        )
-        .await
-        .unwrap();
-        assert_eq!(answer, RunnerHostReply::FileLogged { generation: Some(7) });
-        let outside = ask(
-            RunnerFileVerb::Logged { path: "/Inbox/../photos/a.jpg".into() },
-            Some(&reach),
-            &spy,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(&outside, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
-            "a path outside the grant was answered: {outside:?}"
-        );
-
-        let write_only = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Write, "/Inbox")], vec![]),
-        )
-        .unwrap();
-        let refused = ask(
-            RunnerFileVerb::Logged { path: "/Inbox/photo.jpg".into() },
-            Some(&write_only),
-            &spy,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(&refused, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
-            "a write grant alone was answered a read: {refused:?}"
-        );
-        assert_eq!(
-            spy.asked.lock().unwrap().clone(),
-            vec!["logged /Inbox/photo.jpg".to_string()],
             "the tree was asked for something the grant does not cover"
         );
     }

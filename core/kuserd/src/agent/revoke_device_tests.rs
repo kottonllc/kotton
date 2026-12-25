@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The shell's revoke reads the answer: `DaemonOccupantHost::revoke_device`
-//! is an error when the revoke is — a device nobody paired, and a revoke a
-//! drive did not take — and never success.
+//! What a revoke of a device answers: an error when the revoke is one — a
+//! device nobody paired, and a revoke a drive did not take — and never success.
 //!
-//! Through a booted daemon and the host built over its own context, as
-//! `message_open_tests` builds it.
+//! Through a booted daemon and the function its `NodeRevoke` arm calls
+//! (`drive_devices::revoke`), over the daemon's own context.
 
 use super::*;
 use kotton_app::daemon::apps::OccupantHost as _;
@@ -58,38 +57,32 @@ async fn paired(db: &Arc<SqlitePool>, id: &str, seed: u8, posture: kotton_schema
     }
 }
 
-/// **A revoke the daemon answered with an error is an error at the shell's
-/// door**: a device nobody paired, and a device revoked here that a drive
-/// still admits. Discarding the answer, as the door did, turns both green.
+/// Revoke `node` as an asker who is not at this device does: rows only
+/// (`Asked::Remotely`).
+async fn revoke(ctx: &AgentContext, node: &str) -> Result<(), String> {
+    let store = ctx.users.get("alice").expect("alice is loaded");
+    let asked = kotton_peer::daemon::nodes::Asked::Remotely;
+    match kotton_device::users::drive_devices::revoke(&ctx.runtime, store.as_ref(), &ctx.db, "alice".into(), node.into(), asked).await {
+        Ok(UserResponse::NodeRevoked) => Ok(()),
+        Ok(UserResponse::Error { message }) => Err(message),
+        other => panic!("a revoke answered {other:?}"),
+    }
+}
+
+/// **A revoke that did not finish is an error**: a device nobody paired, and a
+/// device revoked here that a drive still admits.
 #[tokio::test]
-async fn the_shells_revoke_is_an_error_for_a_device_not_paired_and_for_a_revoke_a_drive_did_not_take() {
+async fn a_revoke_is_an_error_for_a_device_not_paired_and_for_a_revoke_a_drive_did_not_take() {
     use kotton_schemas::membership::Posture;
     let temp = tempfile::tempdir().unwrap();
     let daemon = alice_at(temp.path()).await;
     let ctx = daemon.agent_context();
-    let host = occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
-    );
-
-    let missing = host.revoke_device("nobody-paired-this").await.expect_err("a missing device was revoked");
+    let missing = revoke(&ctx, "nobody-paired-this").await.expect_err("a missing device was revoked");
     assert!(missing.contains("not found"), "{missing}");
 
     paired(&ctx.db, "laptop", 6, Posture::Full).await;
     paired(&ctx.db, "vault", 9, Posture::BlindStorage).await;
-    let partial = host.revoke_device("laptop").await.expect_err("a revoke no drive took was success");
+    let partial = revoke(&ctx, "laptop").await.expect_err("a revoke no drive took was success");
     assert!(partial.contains("still admits it: vault ("), "{partial}");
     assert!(partial.contains("told again at every sync pass"), "{partial}");
 }
@@ -107,22 +100,6 @@ async fn a_revoke_a_drive_did_not_take_names_a_second_row_under_the_key_as_still
     let temp = tempfile::tempdir().unwrap();
     let daemon = alice_at(temp.path()).await;
     let ctx = daemon.agent_context();
-    let host = occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
-    );
     paired(&ctx.db, "laptop", 6, Posture::Full).await;
     paired(&ctx.db, "vault", 9, Posture::BlindStorage).await;
     let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes();
@@ -131,25 +108,24 @@ async fn a_revoke_a_drive_did_not_take_names_a_second_row_under_the_key_as_still
         .await
         .unwrap();
 
-    let partial = host.revoke_device("laptop").await.expect_err("a revoke no drive took was success");
+    let partial = revoke(&ctx, "laptop").await.expect_err("a revoke no drive took was success");
     assert!(partial.contains("still admits it: vault ("), "{partial}");
     assert!(partial.contains("as `old-laptop`, and that row is still listed"), "{partial}");
     assert!(partial.contains("tells your drives of the key again"), "{partial}");
     assert!(!partial.contains("no longer listed") && !partial.contains("will not reach"), "{partial}");
 
-    let again = host.revoke_device("old-laptop").await.expect_err("the second revoke no drive took was success");
+    let again = revoke(&ctx, "old-laptop").await.expect_err("the second revoke no drive took was success");
     assert!(again.contains("still admits it: vault ("), "the drive was not told again: {again}");
     assert!(again.contains("It is told again at every sync pass"), "{again}");
     assert!(kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice").await.unwrap().iter().all(|n| n.public_key != key));
 }
 
-/// **The occupant reaches rows only** (kottonllc/kotton#597, 33A): an own-device
+/// **An asker who is not at this device reaches rows only**: an own-device
 /// member of alice's set with no row, under each key vector the Ed25519 rule
-/// refuses, is not found by `DaemonOccupantHost::revoke_device` given its DID as
-/// stored, and stays in the set; the occupant's roster lists the rows and nothing
-/// for it.
+/// refuses, is not found by a revoke given its DID as stored, and stays in the
+/// set; the occupant's roster lists the rows and nothing for it.
 #[tokio::test]
-async fn the_occupants_revoke_does_not_reach_a_member_with_no_row() {
+async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
     use kotton_peer::membership::{MemberStore as _, Membership as _};
     use kotton_schemas::membership::Posture;
     let temp = tempfile::tempdir().unwrap();
@@ -168,8 +144,6 @@ async fn the_occupants_revoke_does_not_reach_a_member_with_no_row() {
         &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
     );
     paired(&ctx.db, "laptop", 6, Posture::Full).await;
     let rows: Vec<String> = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, "alice")
@@ -195,9 +169,9 @@ async fn the_occupants_revoke_does_not_reach_a_member_with_no_row() {
         // As an earlier build wrote it: `write_member` refuses such bytes.
         set.member_write(&member.vfs_path(), &serde_json::to_vec(&member).unwrap()).await.unwrap();
 
-        let refused = host.revoke_device(&did).await.expect_err("the occupant revoked a member with no row");
+        let refused = revoke(&ctx, &did).await.expect_err("a member with no row was revoked");
         assert!(refused.contains("not found"), "{name}: {refused}");
-        assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "{name}: the occupant removed the member");
+        assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "{name}: the member was removed");
         let listed: Vec<String> = host.list_devices().await.unwrap().into_iter().map(|d| d.did).collect();
         assert_eq!(listed, rows, "{name}: the occupant's roster is not the rows");
 

@@ -173,7 +173,17 @@ and the trust of the daemon's own executable, and from nowhere else.
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
   its own, have tests on Unix only.
 - No archive packs the runner, so an installed Kotton has none.
-- The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
-  wire are not yet cut to this page: the wire still names calls no world here has, and the
-  runner makes none of them. Both are cut before the switch is turned on.
-- The compositor, the app kit, the desk and Files are in no repository but the reference tree.
+- The daemon's verb that starts an app, which `kotton app launch` calls, tells an app that is
+  not the desk neither the person's name nor their identifier, and adds nothing to the
+  environment its runner inherits. A test at each holds it, the second on Unix only.
+  [`windows.md`](windows.md) says what that environment is.
+- The runner's wire carries the calls the two worlds have, and no other but the pre-unlock
+  shell's: making an identity, unlocking one and suggesting a passphrase are still named on it,
+  and the daemon still answers them to the desk's app and to the shell it starts before unlock.
+  No runner here makes them. They go, with that shell, in the change that lands the screens
+  above, before the switch is turned on. A frame naming anything else is refused where it is
+  read.
+- The daemon runs the `kotton-runner` beside its own executable, and nothing in its environment
+  names another.
+- The compositor is in `kotton-compositor` and the app kit in `kotton-sdk`. The desk and Files
+  are in no repository but the reference tree.

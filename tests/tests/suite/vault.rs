@@ -3961,28 +3961,17 @@ fn rule_carried(env: &crate::common::TestEnv, user: &str, name: &str) -> Option<
         .expect("a relay's credential by that name")
 }
 
-/// **Settings › Networking's landlord verbs reach the vault from the shell's
-/// world** (`TASK-networking-is-the-drawn-one`).
-///
-/// Driven through the occupant host the designated shell calls — the same
-/// three verbs *People on this network*, *Invite…* and *Drop…* send — against
-/// a real vault at a real relay, with the landlord's desktop holding the vault's
-/// operator credential and nothing else. The readout names the vault on the row
-/// that is yours, which is what the pane speaks to; an invite sets the space
-/// aside and answers with the string to send; the people list reads it back
-/// as bytes of bytes; a drop takes the pool away; and a vault this desktop
-/// holds no credential for is refused in words, before anything is dialled.
-/// Serial, with a base of its own, for `OwnBaseDir`'s reason.
+/// **A vault this person runs is on the readout as theirs, by the name its
+/// verbs are spoken to**, once the desktop keeps its operator credential and
+/// before anything of theirs is kept there. Serial, with a base of its own, for
+/// `OwnBaseDir`'s reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn the_shell_invites_lists_and_drops_at_a_box_the_person_runs() {
-    use kotton_app::daemon::apps::OccupantHost;
-    const PRIYA: u64 = 25_000_000_000;
+async fn a_vault_the_person_runs_is_theirs_on_the_readout() {
 
     init_crypto();
     let _base = OwnBaseDir::take();
     let (_relay, relay_addr) = within("starting the relay", crate::common::relay::spawn()).await;
-    let relay_url = format!("http://{relay_addr}");
     let vault = within(
         "starting the vault at the relay",
         spawn_vault_at(&relay_addr, "vault"),
@@ -4011,92 +4000,6 @@ async fn the_shell_invites_lists_and_drops_at_a_box_the_person_runs() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].yours);
     assert_eq!(rows[0].vault_name.as_deref(), Some("kotton"), "{rows:?}");
-
-    // *Invite…*: who, and how much — the invite, then the number.
-    let host = env.daemon.occupant_host();
-    let invite = within_for(
-        WHOLE,
-        "inviting priya from the shell",
-        OccupantHost::landlord_invite(&host, "kotton".into(), "priya".into(), PRIYA),
-    )
-    .await
-    .expect("the vault minted an invite");
-    assert!(
-        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{}", kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap().to_hex())),
-        "the invite meets at the host's relay: {invite}"
-    );
-
-    // *People on this network*: priya, with the space set aside and no device
-    // yet — bytes of bytes, and a count, never a name of anyone's device.
-    let people = within_for(WHOLE, "the people, from the shell", OccupantHost::landlord_people(&host, "kotton".into()))
-        .await
-        .expect("the vault says who it keeps for");
-    let priya = people.iter().find(|t| t.name == "priya").unwrap_or_else(|| panic!("{people:?}"));
-    assert_eq!(priya.space_bytes, Some(PRIYA), "the invite set priya's space: {people:?}");
-    assert_eq!(priya.devices, 0, "nobody has met the invite yet: {people:?}");
-    assert_eq!(vault.vault.meter().quota("priya"), Some(PRIYA));
-
-    // *Drop…*: the verb's door asks the person on the platform's own prompt
-    // (`DEC-0081`). With no desk to ask on, nothing is dropped — the prompt is
-    // the verb's guard, not a courtesy.
-    let refused = within_for(WHOLE, "dropping with no desk", OccupantHost::landlord_drop(&host, "kotton".into(), "priya".into()))
-        .await
-        .expect_err("a drop no one was asked about is refused");
-    assert_eq!(refused, kuserd::surface_proxy::NO_DESK);
-    assert!(
-        tenants_at_the_door(&vault.ipc).await.iter().any(|t| t.user_id == "priya"),
-        "priya was dropped with no one asked"
-    );
-    // A desk where the person types the name back, standing where `kuid` would:
-    // on the daemon's end of the pair. It answers every frame as the compositor
-    // does and a prompt with the name — read as JSON, never as a `KuidRequest`,
-    // for `channel-check`'s one-acceptor rule.
-    let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
-    let (daemon_read, mut kuid_write) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        use tokio::io::AsyncReadExt as _;
-        let mut kuid_read = kuid_read;
-        loop {
-            let mut len = [0u8; 4];
-            if kuid_read.read_exact(&mut len).await.is_err() {
-                break;
-            }
-            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
-            if kuid_read.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let reply = kotton_wire::FromCompositor::Response(kotton_wire::KuidResponse::SurfaceOk);
-            if kotton_ipc::write_frame(&mut kuid_write, &reply).await.is_err() {
-                break;
-            }
-            let frame: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            if let Some(id) = frame["PromptRaise"]["id"].as_u64() {
-                assert_eq!(frame["PromptRaise"]["prompt"]["DropTenant"]["pool"], "priya", "{frame}");
-                let answer = kotton_wire::CompositorEvent::PromptAnswered { id, typed: Some("priya".into()) };
-                if kotton_ipc::write_frame(&mut kuid_write, &kotton_wire::FromCompositor::Event(answer)).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    env.daemon.desk().attach(daemon_write, daemon_read).await;
-    within_for(WHOLE, "dropping priya from the shell", OccupantHost::landlord_drop(&host, "kotton".into(), "priya".into()))
-        .await
-        .expect("the vault dropped priya");
-    let after = within_for(WHOLE, "the people, after", OccupantHost::landlord_people(&host, "kotton".into()))
-        .await
-        .expect("the vault answers");
-    assert!(after.iter().all(|t| t.name != "priya"), "priya is still kept: {after:?}");
-    assert!(
-        tenants_at_the_door(&vault.ipc).await.iter().all(|t| t.user_id != "priya"),
-        "the door still lists priya"
-    );
-
-    // A vault this desktop holds no credential for: refused, in words.
-    let refused = within("asking a vault it does not run", OccupantHost::landlord_people(&host, "attic".into()))
-        .await
-        .expect_err("a vault with no credential here is refused");
-    assert!(refused.contains("holds no operator credential"), "{refused}");
 }
 
 /// Drive `vault invite <v> --me`'s ceremony to its end on the operator's
@@ -5379,15 +5282,14 @@ async fn a_code_whose_relay_key_is_not_the_relays_is_refused_before_the_dial() {
 /// Done-when (1) and (4)). `relay invite` prints the relay's key, its address,
 /// the *invited* key the operator keeps and with it the key that opens, the one
 /// the operator's reach note hands on, in the one grammar; under *only my
-/// devices* it is refused, since it would let nobody stand. Pasted at the
-/// friend's door it is `joining.admit`, which holds the relay to the code's key
+/// devices* it is refused, since it would let nobody stand. The
+/// friend's device stands there by it (`RelayStand`), which holds the relay to the code's key
 /// — a forged key is refused and nothing changes — and then stands the device
 /// there with the invited key kept and presented, which the relay's rule reads,
 /// and the key that opens held to hand on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
-    use kotton_app::daemon::apps::OccupantHost;
     use kotton_wire::ipc::OperatorVerb;
     use kotton_wire::rendezvous::AdmissionRule;
     init_crypto();
@@ -5431,7 +5333,7 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
     };
     assert!(refused_by_the_rule(&a_stand_at(&bx.relay_url, None).await), "the relay reads a key now");
 
-    // The friend, on no network, pastes it at the door.
+    // The friend, on no network, is handed it.
     let mut friend = within("the friend's desktop", crate::common::relay::env_without()).await;
     within("the friend's things", a_person_with_things(&mut friend.client, "sam", NOTE)).await;
 
@@ -5448,10 +5350,9 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
     assert!(refused.to_string().contains("did not prove the key its code names"), "{refused}");
     assert_eq!(friend.runtime.reachability().nat().relay_url, "", "a refused code changed the device's relay");
 
-    let host = friend.daemon.occupant_host();
-    within("the friend's door taking the relay's invite", OccupantHost::join_admit(&host, invite.clone()))
+    within("the friend standing at the invite's relay", friend.client.relay_stand("sam", &invite))
         .await
-        .expect("the door takes a relay's invite");
+        .expect("the friend's device takes a relay's invite");
     let paired = within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&friend.daemon))
         .await
         .expect("the relay's invite must leave the network in the list");
@@ -5473,7 +5374,6 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
         "the friend does not hold the key that opens to hand on"
     );
     assert!(a_stand_at(&bx.relay_url, Some(presented.clone())).await.is_ok(), "the relay's rule reads the key the friend holds");
-    within("letting go of the join", OccupantHost::join_cancel(&host)).await.expect("cancel is idempotent");
 
     // `relay rotate` rotates the invited key too: the friend's is read until the next
     // rotation, and not after.
@@ -6706,8 +6606,8 @@ impl Drop for OwnBaseDir {
 /// asks on its next render, which is exactly the clause under measurement —
 /// *the new network is in the list by name*.
 ///
-/// Each read is inside `within`, for the reason `confirm_when_the_digits_arrive`
-/// gives: the iteration cap does not bound one read that never returns.
+/// Each read is inside `within`: the iteration cap does not bound one read that
+/// never returns.
 pub(crate) async fn relay_in_the_readout(daemon: &Arc<kuserd::DeviceDaemon>) -> Option<String> {
     use kotton_app::daemon::apps::OccupantHost;
     for _ in 0..100 {
@@ -6771,58 +6671,13 @@ fn assert_the_vault_is_listed(vaults: &[kotton_wire::runner::RunnerVault], relay
     );
 }
 
-/// Type the six digits the vault printed, as soon as there are six digits to
-/// answer.
-///
-/// `join_confirm` refuses while nothing is waiting on a comparison, so this
-/// **is** the assertion that the ceremony reached the compare step: the first
-/// call is expected to be refused in those words, and the loop succeeds only
-/// once a `PairShowCode` frame has arrived and the daemon has taken its token.
-/// Nothing else in this process can make it succeed.
-///
-/// **What is typed is the vault's SAS, read off the vault's side** — its
-/// `sas=` line, which is what a person reads — grouped the way a person types
-/// it. The desktop is the issuer and is never shown the digits (RFC-0076), so
-/// there is nowhere else they could come from: a join that completes here is
-/// one whose typed digits the daemon compared and found equal
-/// (`TASK-the-desktop-asks-whether-the-six-digits-match-where-the-person-must-type-them`).
-///
-/// Two bounds, because a loop's iteration cap bounds how many times it asks
-/// and not how long one ask takes: each call is inside `within` as well.
-async fn confirm_when_the_digits_arrive(
-    daemon: &Arc<kuserd::DeviceDaemon>,
-    printed: &tokio::sync::watch::Receiver<Option<u32>>,
-) -> bool {
-    use kotton_app::daemon::apps::OccupantHost;
-    for _ in 0..600 {
-        // Copied out before any await: a `watch` borrow is a read lock.
-        let seen = *printed.borrow();
-        let Some(sas) = seen else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        let typed = format!("{:03} {:03}", sas / 1000, sas % 1000);
-        let host = daemon.occupant_host();
-        match within("typing the digits", OccupantHost::join_confirm(&host, typed)).await {
-            Ok(()) => return true,
-            Err(why) => assert!(
-                why.contains("no digits to compare"),
-                "the only reason to refuse a comparison before the digits is that there are \
-                 none, got: {why}"
-            ),
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
-}
-
-/// How long any one step of these three tests may take before it counts as
+/// How long any one step of these tests may take before it counts as
 /// wedged.
 ///
 /// **Every await in them is bounded, and that is a rule rather than a
 /// precaution.** A test that hangs reports *nothing at all* — no panic, no
 /// name, no line — and a suite with one in it is a gate nobody can read. These
-/// three drive two daemons, a vault, a relay process and a ceremony from one
+/// drive two daemons, a vault, a relay process and a ceremony from one
 /// test, so a step that stops is the failure mode to expect; what matters is
 /// that it says which step. A bound here fires only while the runtime's timer
 /// is being driven, which is the other half of why the tests are
@@ -6831,7 +6686,7 @@ const STEP: Duration = Duration::from_secs(45);
 
 /// Await `what`, or fail naming it.
 ///
-/// Used on every await in the three joining tests. `STEP` is generous for work
+/// Used on every await in the joining tests. `STEP` is generous for work
 /// that takes milliseconds when it works, so a red here is a wedge and never a
 /// slow machine.
 async fn within<F: std::future::Future>(what: &str, f: F) -> F::Output {
@@ -6872,9 +6727,7 @@ const INVITE_TTL_SECONDS: u64 = 60;
 /// Run the vault's half of an invite: mint it, and confirm on sight.
 ///
 /// What `kvaultd invite` does, and what `DEC-0069` step 10 prints. Returns the
-/// invite string, the task holding the vault's side of the ceremony, and the
-/// six digits the vault prints on its `sas=` line once both ends meet — what
-/// a person reads off the host and types at the desktop.
+/// invite string and the task holding the vault's side of the ceremony.
 ///
 /// **The task's own recv is bounded too.** It is spawned, so a deadline placed
 /// on the `JoinHandle` alone would leave the task itself parked on a channel
@@ -6884,11 +6737,7 @@ async fn vault_mints_an_invite(
     ipc: &IpcEndpoint,
     user: &str,
     label: &str,
-) -> (
-    String,
-    tokio::task::JoinHandle<()>,
-    tokio::sync::watch::Receiver<Option<u32>>,
-) {
+) -> (String, tokio::task::JoinHandle<()>) {
     let door = within("connecting to the vault's door", connect_when_ready(ipc, "vault door")).await;
     let mut rx = within(
         "asking the vault for an invite",
@@ -6902,7 +6751,6 @@ async fn vault_mints_an_invite(
     };
     let ipc = ipc.clone();
     let user = user.to_owned();
-    let (print_sas, printed) = tokio::sync::watch::channel(None);
     let task = tokio::spawn(async move {
         loop {
             let frame = match tokio::time::timeout(STEP, rx.recv()).await {
@@ -6916,9 +6764,7 @@ async fn vault_mints_an_invite(
                 ),
             };
             match frame {
-                UserResponse::PairShowCode { token, sas, .. } => {
-                    // The `sas=` line: what the person at the desktop reads.
-                    print_sas.send_replace(Some(sas));
+                UserResponse::PairShowCode { token, .. } => {
                     let confirm = within(
                         "the vault opening a connection to confirm on",
                         connect_when_ready(&ipc, "vault confirm"),
@@ -6939,182 +6785,15 @@ async fn vault_mints_an_invite(
             }
         }
     });
-    (invite, task, printed)
+    (invite, task)
 }
 
-/// **Join… from the shell's world** — one invite, end to end, read back
-/// through the readout.
+/// **A vault enrolled by a device already on a relay leaves the relay where it
+/// is**: a person enrolling a vault is adding to the network they are on, not
+/// leaving it. Through the terminal's door, `kotton drive enrol <invite> --blind`.
 ///
-/// A person on no network at all pastes one invite into *Join…*. That is
-/// `joining.admit`, which is `UserRequest::DeviceAdmit` under the blind
-/// posture — the request `kotton drive enrol <invite> --blind` already sends.
-/// It admits the vault through the relay the invite names, held to that
-/// relay's key; and because this device had none, the relay is offered, and
-/// taken on the door's yes (`joining.take-relay`) — never by the admit.
-///
-/// **The six digits are load-bearing here.** `join_confirm` refuses until a
-/// `PairShowCode` frame has arrived and the daemon has taken its token, so a
-/// ceremony that never showed the digits cannot be confirmed and this test
-/// cannot pass.
-///
-/// **Multi-threaded on purpose**, for the reason `cli_identity.rs`'s recovery
-/// test is. These three call `OccupantHost` **directly**, so every task the
-/// daemon spawns to serve them — the ceremony, the relay dial, the push at
-/// `on-message` — lands on *this* runtime rather than the daemon's own. Then
-/// `TestEnv::drop` blocks this thread waiting for `daemon.shutdown()`. On the
-/// default current-thread runtime the thread it blocks is the only one that
-/// could finish what `shutdown()` is waiting on, so the suite stops with the
-/// test already passed and nothing to report. Measured 2026-09-22 with `gdb`:
-/// the test body at its closing brace, `TestEnv::drop` in `JoinHandle::join`,
-/// and the daemon's worker parked with nothing to poll — and 4 hangs in 6
-/// alone on the current-thread runtime, against 0 in 8 on this one. A bounded
-/// await cannot catch it, because the runtime's timer is not being driven.
-/// The harness half is `TASK-a-test-env-teardown-waits-forever-on-work-parked-on-the-tests-own-runtime`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn the_desktop_joins_a_network_with_one_invite_from_the_shells_world() {
-    use kotton_app::daemon::apps::OccupantHost;
-    init_crypto();
-    let _base = OwnBaseDir::take();
-    let (_relay, relay_addr) = within("starting the relay", crate::common::relay::spawn()).await;
-    let relay_url = format!("http://{relay_addr}");
-    let vault = within(
-        "starting the vault",
-        spawn_vault_at(&relay_addr, "vault"),
-    )
-    .await;
-
-    // A desktop on **no** network: this is what makes the door *Join…*.
-    let mut env = within("starting the desktop daemon", crate::common::relay::env_without()).await;
-    within(
-        "making the person and their things",
-        a_person_with_things(&mut env.client, "alice", NOTE),
-    )
-    .await;
-    {
-        let host = env.daemon.occupant_host();
-        assert!(
-            within("reading the relay before anything is paired", OccupantHost::paired_relay(&host))
-                .await
-                .expect("the readout answers")
-                .is_none(),
-            "this desktop is supposed to start on no network"
-        );
-    }
-
-    let (invite, vault_side, printed) = within_for(
-        WHOLE,
-        "the vault minting an invite",
-        vault_mints_an_invite(&vault.ipc, "alice", "vault"),
-    )
-    .await;
-    assert!(
-        invite.starts_with("kotton-invite:vault:") && invite.ends_with(&format!("@{}", kotton_wire::address::AddressList::of_relay_url(&relay_url).unwrap().to_hex())),
-        "the invite names the relay and the words: {invite}"
-    );
-    {
-        let host = env.daemon.occupant_host();
-        within("the shell's world taking the invite", OccupantHost::join_admit(&host, invite))
-            .await
-            .expect("the shell's world takes the invite");
-    }
-    assert!(
-        within_for(WHOLE, "waiting for the digits", confirm_when_the_digits_arrive(&env.daemon, &printed))
-            .await,
-        "the join never showed six digits to compare"
-    );
-    finished(vault_side, "the vault's side").await;
-
-    // The join does not stand this device at the relay the invite named: it is
-    // offered, in the joined frame, and taken only on the door's yes
-    // (`TASK-an-invite-is-the-codes-other-clause-and-its-relay-is-offered`).
-    {
-        let host = env.daemon.occupant_host();
-        assert!(
-            within("reading the relay after the join", OccupantHost::paired_relay(&host))
-                .await
-                .expect("the readout answers")
-                .is_none(),
-            "admitting the invite stood this device at its relay without a yes"
-        );
-        // The offer is kept when the joined frame is, a moment after the
-        // vault's side ends; the yes waits for it, as a person reads it.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            match within("the door's yes to the offered relay", OccupantHost::join_take_relay(&host)).await {
-                Ok(()) => break,
-                Err(why) if std::time::Instant::now() < deadline && why.contains("nothing this window admitted") => {
-                    tokio::time::sleep(Duration::from_millis(200)).await
-                }
-                Err(why) => panic!("the relay the join offered was not taken on the yes: {why}"),
-            }
-        }
-        assert!(
-            within("a second yes", OccupantHost::join_take_relay(&host)).await.is_err(),
-            "the offer is spent by the yes"
-        );
-    }
-
-    // The relay the invite named is now this device's, by the name the pane
-    // draws it under — the readout's own `relay_name`, address without scheme.
-    let paired = within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&env.daemon))
-        .await
-        .expect("the yes must leave the network in the list");
-    assert_eq!(paired, relay_addr, "the row is named after the relay: {paired}");
-
-    // And the vault the invite named is this person's now, in the list the pane
-    // draws, recorded against the relay it was met at (RFC-0083 R5). This read
-    // came back empty until 2026-09-23 — the readout listed the remote set,
-    // which admission never wrote
-    // (`TASK-an-admitted-vault-is-not-in-the-remote-set-so-the-readout-shows-no-vault`).
-    let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon))
-        .await;
-    assert_the_vault_is_listed(&vaults, &relay_addr);
-    let nodes = within("reading the node roster", env.client.list_nodes("alice"))
-        .await
-        .expect("node list");
-    let vault_row = nodes
-        .iter()
-        .find(|n| n.id == "vault")
-        .expect("the vault the invite named is paired now");
-    assert_eq!(
-        vault_row.relay_url.as_deref().map(|u| u.trim_start_matches("http://")),
-        Some(relay_addr.as_str()),
-        "the vault records the relay it reserves at: {vault_row:?}"
-    );
-    let host = env.daemon.occupant_host();
-
-    // Let go of the join before the daemon is torn down — what closing the
-    // sheet does, and what leaves nothing of this flow still holding a pool
-    // connection when `TestEnv::drop` waits for them all to come back.
-    within("letting go of the join", OccupantHost::join_cancel(&host))
-        .await
-        .expect("cancel is idempotent");
-}
-
-/// **Enrol… from the shell's world** — an invite admitted through the relay
-/// this device already has.
-///
-/// The other of the two invite doors, and what separates it from *Join…* is a
-/// precondition rather than a verb: this device is already on a network, so the
-/// pane's *Enrol…* is open (`NetworkCard::can_enrol`) and the same
-/// `joining.admit` runs. The relay does not move — a person enrolling a vault
-/// is adding to the network they are on, not leaving it — which is the half of
-/// `DEC-0068` that a single-request door has to be shown not to break.
-///
-/// **Multi-threaded on purpose**, for the reason `cli_identity.rs`'s recovery
-/// test is. These three call `OccupantHost` **directly**, so every task the
-/// daemon spawns to serve them — the ceremony, the relay dial, the push at
-/// `on-message` — lands on *this* runtime rather than the daemon's own. Then
-/// `TestEnv::drop` blocks this thread waiting for `daemon.shutdown()`. On the
-/// default current-thread runtime the thread it blocks is the only one that
-/// could finish what `shutdown()` is waiting on, so the suite stops with the
-/// test already passed and nothing to report. Measured 2026-09-22 with `gdb`:
-/// the test body at its closing brace, `TestEnv::drop` in `JoinHandle::join`,
-/// and the daemon's worker parked with nothing to poll — and 4 hangs in 6
-/// alone on the current-thread runtime, against 0 in 8 on this one. A bounded
-/// await cannot catch it, because the runtime's timer is not being driven.
-/// The harness half is `TASK-a-test-env-teardown-waits-forever-on-work-parked-on-the-tests-own-runtime`.
+/// Multi-threaded, `#[serial]` and every await bounded, for the reasons the next
+/// test gives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
@@ -7136,9 +6815,7 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
     .await;
 
     // The relay this device already has, before any vault — set at the
-    // terminal (`config relay set`, `RendezvousSet`). *Pair…* is deleted
-    // (`TASK-settings-has-one-door-and-it-takes-a-code`), and so is the
-    // shell's `pair-relay`, with the claim's sheet.
+    // terminal (`config relay set`, `RendezvousSet`).
     within(
         "the terminal setting the relay",
         env.client.node_rendezvous_set(Some(&format!("http://{relay_addr}"))),
@@ -7150,27 +6827,17 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
             .await
             .as_deref(),
         Some(relay_addr.as_str()),
-        "Enrol… is shut until a relay is paired, so this is its precondition"
+        "the device is on a relay before it enrols the vault"
     );
 
-    // *Enrol…* — the same verb, with a relay in hand.
-    let (invite, vault_side, printed) = within_for(
+    // The enrolment, with a relay in hand.
+    let (invite, vault_side) = within_for(
         WHOLE,
         "the vault minting an invite",
         vault_mints_an_invite(&vault.ipc, "alice", "vault"),
     )
     .await;
-    {
-        let host = env.daemon.occupant_host();
-        within("the shell's world taking the invite", OccupantHost::join_admit(&host, invite))
-            .await
-            .expect("the shell's world takes the invite");
-    }
-    assert!(
-        within_for(WHOLE, "waiting for the digits", confirm_when_the_digits_arrive(&env.daemon, &printed))
-            .await,
-        "the enrolment never showed six digits to compare"
-    );
+    admit_at_the_terminal(&mut env.client, &invite).await;
     finished(vault_side, "the vault's side").await;
 
     let host = env.daemon.occupant_host();
@@ -7182,30 +6849,46 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
         relay.name, relay_addr,
         "enrolling through the relay you already have must not move you to another"
     );
-    // The vault's side finishing is not the admit finishing: this device
-    // records the vault only once the vault has said it keeps for it (#157),
-    // a dial after the ceremony. So the roster is read until the admit has
-    // written it, bounded like every step here: a vault never recorded is
-    // this step wedged.
-    within_for(WHOLE, "waiting for the vault among this device's paired nodes", async {
-        loop {
-            let nodes = within("reading the node roster", env.client.list_nodes("alice"))
-                .await
-                .expect("node list");
-            if nodes.iter().any(|n| n.id == "vault") {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
+    let nodes = within("reading the node roster", env.client.list_nodes("alice")).await.expect("node list");
+    assert!(nodes.iter().any(|n| n.id == "vault"), "the vault is not among this device's paired nodes: {nodes:?}");
     // And in the list the pane draws, with nothing typed after the digits.
     let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon))
         .await;
     assert_the_vault_is_listed(&vaults, &relay_addr);
-    within("letting go of the join", OccupantHost::join_cancel(&host))
-        .await
-        .expect("cancel is idempotent");
+}
+
+/// What `kotton drive enrol <invite> --blind` sends for alice, and what it does
+/// with the frames: confirm the digits, stop at the end. The vault it admits is
+/// the one minted under the label `vault`.
+async fn admit_at_the_terminal(client: &mut kotton::KottonClient, invite: &str) {
+    let mut rx = within(
+        "sending the terminal's admit",
+        client
+            .device_admit_stream("alice", invite, INVITE_TTL_SECONDS, Posture::BlindStorage),
+    )
+    .await
+    .expect("device_admit_stream");
+    let mut admitted = None;
+    while let Some(frame) = within("the next frame of the admit", rx.recv()).await {
+        match frame {
+            UserResponse::PairShowCode { token, .. } => {
+                within(
+                    "confirming the digits at the terminal",
+                    client.pair_confirm_code("alice", token.expose(), true),
+                )
+                .await
+                .expect("device confirm");
+            }
+            UserResponse::PairingComplete { node, .. } => {
+                admitted = Some(node);
+                break;
+            }
+            UserResponse::PairFailed { reason } => panic!("the terminal's admit failed: {reason}"),
+            _ => {}
+        }
+    }
+    let admitted = admitted.expect("the terminal's admit completed");
+    assert_eq!(admitted.id, "vault");
 }
 
 /// **`kotton drive enrol <invite> --blind`** — the terminal's door, read back
@@ -7213,7 +6896,7 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
 ///
 /// The request is the CLI's own: `device_admit_stream` under the blind posture
 /// is what `client/shell`'s `drive enrol` sends, through the same client
-/// library, to the same handler Settings' *Join…* and *Enrol…* call. The
+/// library, to the one handler that admits. The
 /// assertion is on `network::enrolled_vaults` — the verb the Networking pane
 /// calls — and there is no `remote add`, no `sync` and no other command between
 /// the digits and the read. Both were once needed for the vault to appear,
@@ -7225,8 +6908,12 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
 /// vault is paired, on the roster, and in no list — which is this test going
 /// red, measured 2026-09-23.
 ///
-/// Multi-threaded and `#[serial]`, and every await bounded, for the reasons the
-/// *Join…* test above gives: it reads through `OccupantHost` directly.
+/// **Multi-threaded on purpose.** The test calls `OccupantHost` directly, so what
+/// the daemon spawns to serve it lands on *this* runtime rather than the daemon's
+/// own, and `TestEnv::drop` blocks this thread waiting for `daemon.shutdown()`.
+/// On a current-thread runtime the thread it blocks is the only one that could
+/// finish what `shutdown()` waits on. `#[serial]`, with a base of its own, and
+/// every await bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_vault_admitted_at_the_terminal_is_in_the_readout_with_nothing_more_typed() {
@@ -7258,44 +6945,15 @@ async fn a_vault_admitted_at_the_terminal_is_in_the_readout_with_nothing_more_ty
     }
 
     // The terminal answers from the frame it is sent, as `kotton drive enrol`
-    // does; the vault's printed digits are not needed here.
-    let (invite, vault_side, _printed) = within_for(
+    // does.
+    let (invite, vault_side) = within_for(
         WHOLE,
         "the vault minting an invite",
         vault_mints_an_invite(&vault.ipc, "alice", "vault"),
     )
     .await;
 
-    // What `kotton drive enrol <invite> --blind` sends, and what it does with
-    // the frames: confirm the digits, stop at the end.
-    let mut rx = within(
-        "sending the terminal's admit",
-        env.client
-            .device_admit_stream("alice", &invite, INVITE_TTL_SECONDS, Posture::BlindStorage),
-    )
-    .await
-    .expect("device_admit_stream");
-    let mut admitted = None;
-    while let Some(frame) = within("the next frame of the admit", rx.recv()).await {
-        match frame {
-            UserResponse::PairShowCode { token, .. } => {
-                within(
-                    "confirming the digits at the terminal",
-                    env.client.pair_confirm_code("alice", token.expose(), true),
-                )
-                .await
-                .expect("device confirm");
-            }
-            UserResponse::PairingComplete { node, .. } => {
-                admitted = Some(node);
-                break;
-            }
-            UserResponse::PairFailed { reason } => panic!("the terminal's admit failed: {reason}"),
-            _ => {}
-        }
-    }
-    let admitted = admitted.expect("the terminal's admit completed");
-    assert_eq!(admitted.id, "vault");
+    admit_at_the_terminal(&mut env.client, &invite).await;
     finished(vault_side, "the vault's side").await;
 
     // Nothing else typed. The pane's read, and the vault is in it.

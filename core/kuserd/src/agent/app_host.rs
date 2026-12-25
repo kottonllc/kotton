@@ -338,10 +338,6 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
             .collect())
     }
 
-    async fn logged(&self, path: &str) -> Result<Option<u64>, String> {
-        self.store.file_logged(path).await.map_err(|e| format!("{e:#}"))
-    }
-
     async fn kind(&self, path: &str) -> Result<Option<kotton_wire::runner::RunnerPathKind>, String> {
         use kotton_store::runtime::user::files::PathKind;
         use kotton_wire::runner::RunnerPathKind;
@@ -1109,9 +1105,8 @@ mod tests {
     /// within seconds, on a daemon whose sync engine runs**, not at the next
     /// packing pass.
     ///
-    /// The write is the one a hand-over makes: `files.write` reaches this tree
-    /// from the sheet's `DirListing::hand_over_through`, and the sheet's *sent*
-    /// reads `UserStore::file_logged`, asked here as `logged`. Remove the signal
+    /// The write is the one a hand-over makes: `files.write` reaches this tree,
+    /// and `UserStore::file_logged` says when the log holds it. Remove the signal
     /// from `DaemonPersonalTree::write` and the hand-over waits for a tick five
     /// minutes off, and this fails at its deadline.
     ///
@@ -1139,7 +1134,7 @@ mod tests {
 
         tree.write("/Inbox/beach.jpg", b"a photo of the beach").await.expect("write");
         let deadline = Instant::now() + Duration::from_secs(30);
-        while tree.logged("/Inbox/beach.jpg").await.expect("logged").is_none() {
+        while tree.store.file_logged("/Inbox/beach.jpg").await.expect("logged").is_none() {
             assert!(
                 Instant::now() < deadline,
                 "a hand-over was not in the log within thirty seconds of its write"

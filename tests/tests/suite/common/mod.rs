@@ -427,11 +427,8 @@ impl TestEnv {
 
     /// Spin up an isolated daemon that runs apps with the binary at `runner`.
     ///
-    /// Handed to the daemon at construction rather than through `KOTTON_RUNNER`,
-    /// which this harness set process-wide until 2026-09-05. That was safe only
-    /// while every test wanted the same binary: the variable was read at each
-    /// spawn, so the first test to want a different runner would have changed
-    /// which sandbox every concurrently running test got.
+    /// Handed to the daemon at construction, so each daemon in this process says
+    /// which runner it spawns.
     async fn spawn_with_runner(runner: PathBuf) -> Self {
         Self::spawn_placed(runner, Placement::Isolated, RelayChoice::Configured).await
     }
@@ -1089,12 +1086,8 @@ pub struct NullAppHost {
     /// which is what a launch-path test wants: it answers the protocol without
     /// compiling or running a guest.
     ///
-    /// A test that means to run a **real** component has to set this. Setting
-    /// `KOTTON_RUNNER` does not do it: `spawn_and_present` reads `host.runner()`,
-    /// and has since the runner moved onto this trait on 2026-09-05 —
-    /// *"stated once by the host rather than read from the environment at each
-    /// spawn"*. A test still pointing at the environment gets the mock, a launch
-    /// that succeeds, and nothing painted.
+    /// A test that means to run a **real** component has to set this: a launch
+    /// spawns `host.runner()` and looks nowhere else.
     pub runner: Option<std::path::PathBuf>,
 }
 

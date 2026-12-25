@@ -234,8 +234,6 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
                 raises: vec![],
             }
         }
-        // An op of the wire that no world of the contract has an export for.
-        RunnerOp::Fetch { .. } => error(format!("{name}: this runner does not serve this op")),
         // A reply is read where its call waits, so one that arrives here answers no call.
         RunnerOp::HostReply { reply } => error(format!(
             "{name}: {} answers no call this runner made",

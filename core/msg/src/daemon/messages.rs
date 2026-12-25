@@ -1720,7 +1720,7 @@ pub async fn message_channel_send(
 /// `origin` is theirs; a channel copy is sealed under the epoch's key, which
 /// every member holds, so a path in the sender's tree under it would be a path
 /// every member could open — that it never travels would be the sender's
-/// restraint, not the seal's. So `origin` is taken, as `messages.share` takes
+/// restraint, not the seal's. So `origin` is taken, as [`message_share`] takes
 /// it, and not kept: the sender files the very ciphertext the members are
 /// handed, the manifest less `origin` ([`Manifest::for_recipient`](crate::share::Manifest::for_recipient)),
 /// as a line of text is one ciphertext for everybody. Nothing reads a channel
@@ -2398,8 +2398,7 @@ pub async fn message_decrypt_channel(
 /// the two is asked first is the whole of the opener's decision. Handed over as
 /// two positional arguments they could be swapped at a call site and still
 /// compile, which reintroduces the defect this opener ended with nothing
-/// failing to build. So they travel named, and a guest's message record becomes
-/// one in exactly one place (the `From` below).
+/// failing to build. So they travel named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenableMessage {
     /// The channel the record names, if any: it decides which key opens it.
@@ -2413,17 +2412,10 @@ pub struct OpenableMessage {
     pub nonce: String,
 }
 
-impl From<kotton_wire::runner::RunnerSealedMessage> for OpenableMessage {
-    fn from(m: kotton_wire::runner::RunnerSealedMessage) -> Self {
-        Self { channel_did: m.channel_did, ephemeral_pub: m.ephemeral_pub, body: m.body, nonce: m.nonce }
-    }
-}
-
 /// Open a message this person's store filed, to what it shows: its text, or a
 /// share's file name. The one opener for every shape [`filed_record`] and the
 /// two send paths file — a direct message, the sender's own channel copy, and
-/// a channel copy that arrived over a member's door. The guest's
-/// `messages.open` reaches it through the occupant host.
+/// a channel copy that arrived over a member's door.
 ///
 /// **Which key opens it is the record's `channel_did`, asked first.** A record
 /// naming a channel holds the channel's own ciphertext, whichever way it came,
@@ -2435,11 +2427,7 @@ impl From<kotton_wire::runner::RunnerSealedMessage> for OpenableMessage {
 /// `ephemeral_pub` does not say which. On a direct message it is the key the
 /// body is sealed against. On a channel copy that came over a door it is the
 /// key of the **envelope** it came in, kept only to deduplicate a retried
-/// delivery ([`filed_record`]) — the body is not sealed to it. Until
-/// 2026-10-08 the occupant host asked `ephemeral_pub` first, so every channel
-/// copy from another member was opened as a direct message and failed; only the
-/// sender's own copy, filed without one, opened
-/// (`TASK-an-app-cannot-open-a-channel-message-that-arrived-from-another-member`).
+/// delivery ([`filed_record`]) — the body is not sealed to it.
 ///
 /// Every record that names a channel holds channel ciphertext: the door has
 /// filed the channel's `body` and `nonce` since channel copies first crossed one
@@ -4918,9 +4906,8 @@ mod tests_channel_share {
         assert_eq!(message_groups(&household.node(PAT), "u").await.unwrap(), vec![Group { channel_did: CHANNEL.into(), members: 4 }]);
     }
 
-    /// What `record`, as this person's store filed it, opens to through the
-    /// opener the guest's `messages.open` reaches — handed exactly the fields
-    /// the occupant host reads off the record (`sealed_from_record`).
+    /// What `record`, as this person's store filed it, opens to through
+    /// [`message_open`], handed exactly the fields it reads off the record.
     async fn opens_to(node: &Node, record: &serde_json::Value) -> Result<String, String> {
         let field = |k: &str| record[k].as_str().map(str::to_owned);
         let message = OpenableMessage {
@@ -4936,12 +4923,11 @@ mod tests_channel_share {
         }
     }
 
-    /// **An app opens a channel message that arrived from another member**
-    /// (`TASK-an-app-cannot-open-a-channel-message-that-arrived-from-another-member`).
+    /// **A channel message that arrived from another member opens.**
     /// Sam posts to the household and shares a photo with it; each copy is
     /// handed to Avery's door and filed there by the door's own filing, which
     /// keeps the envelope's `ephemeral_pub` beside the channel's ciphertext.
-    /// Opened as the guest's `messages.open` opens it, the post reads as its
+    /// Opened by [`message_open`], the post reads as its
     /// text and the share as its file's name. Sam's own copies, filed with no
     /// `ephemeral_pub`, open the same way, and a direct message from Sam still
     /// opens as one. Asking `ephemeral_pub` before `channel_did` turns this red

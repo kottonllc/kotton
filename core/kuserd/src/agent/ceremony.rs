@@ -454,18 +454,7 @@ impl Ceremonies {
             &self.gates,
             &self.device_db,
             &self.connected_peers,
-            &self.surface,
-            self.browsers.clone(),
         );
-        let infer = super::infer_host::infer_host(
-            &self.runtime,
-            &self.record_stores,
-            Some(user_id.to_string()),
-            &self.infer_proxy,
-        );
-        // The person's kept records (`schema.kept`), for the same person infer
-        // answers for: any app may hold `schema.read`, so this is not occupant-gated.
-        let records = super::record_access::records_host(&self.runtime, &self.users, &self.base, &self.record_stores, Some(user_id.to_string()));
         if let Err(e) = kotton_app::daemon::apps::app_message(
             &host,
             &user_db,
@@ -475,8 +464,6 @@ impl Ceremonies {
             msg,
             Some(user_id.to_string()),
             Some(&occupant),
-            Some(&infer),
-            Some(&records),
         )
         .await
         {

@@ -3370,8 +3370,6 @@ mod tests {
                             &ctx.gates,
                             &ctx.device_db,
                             &ctx.connected_peers,
-                            &ctx.surface_proxy,
-                            ctx.browser_admissions(),
                         );
                         host.unlock_with_pin("alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
                     }

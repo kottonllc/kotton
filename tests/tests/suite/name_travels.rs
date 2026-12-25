@@ -6,9 +6,9 @@
 //! that carries the rest of it, and each device's `display_name` is a copy of
 //! that record. So a device admitted to the identity after the name was set
 //! greets the person by it without asking, and a rename in Settings on one
-//! device is followed by the other. The assertion is the launch argument,
-//! because that is the whole of what the host tells an app who it is running
-//! for — the menubar draws it.
+//! device is followed by the other. The assertion is the launch argument of the
+//! app the person designated `shell`: the desk is told who it is running for,
+//! and no other app is.
 //!
 //! Two in-process daemons on loopback and the person's drive: E holds the
 //! identity and enrols a vault as the drive, N joins it through the real
@@ -48,7 +48,7 @@ version = "0.1.0"
 kind    = "long-lived"
 "#;
 
-/// The `display_name` a launch on `client` is handed, read off the mock
+/// The `display_name` a launch of the desk on `client` is handed, read off the mock
 /// runner's `report-input` frame.
 async fn launched_display_name(client: &mut kotton::KottonClient, app_id: &str) -> Option<String> {
     let launched = client.app_launch(app_id, vec![]).await.expect("app_launch on N");
@@ -193,6 +193,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
         .app_install_approving_all("", PROBE_MANIFEST.to_string(), STUB_WASM.to_vec())
         .await
         .expect("install the launch probe on N");
+    client_n.app_set_role("shell", &app_id).await.expect("the probe is N's desk");
     assert_eq!(
         launched_display_name(&mut client_n, &app_id).await,
         None,

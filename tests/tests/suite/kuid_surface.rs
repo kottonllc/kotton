@@ -276,7 +276,7 @@ async fn the_pre_identity_shell_refuses_once_a_user_exists() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let err = app_launch_system_shell(&host, base.path(), live, None, None, None, Some("alice"))
+    let err = app_launch_system_shell(&host, base.path(), live, None, Some("alice"))
         .await
         .expect_err("a resident user must close this path");
 
@@ -301,7 +301,7 @@ async fn with_nobody_resident_the_shell_is_looked_for_on_disk() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let err = app_launch_system_shell(&host, base.path(), live, None, None, None, None)
+    let err = app_launch_system_shell(&host, base.path(), live, None, None)
         .await
         .expect_err("an empty base dir has no shell staged");
 
@@ -394,7 +394,7 @@ async fn two_surfaces_of_one_instance_each_get_their_own_patch() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest asking for a second surface must still launch");
 
@@ -456,7 +456,7 @@ async fn an_instance_cannot_hold_more_surfaces_than_the_cap() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest that asks past the cap is answered, not killed");
 
@@ -498,7 +498,7 @@ async fn a_launch_that_fails_closes_every_surface_it_opened() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect_err("the mock failed its init, so the launch must fail");
 
@@ -561,7 +561,7 @@ async fn the_desktop_opens_a_strip_on_each_edge_and_can_give_a_window_back() {
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "panels") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app opening its panels must launch");
 
@@ -665,7 +665,7 @@ async fn the_designated_app_is_told_the_windows_in_the_hosts_words() {
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-list") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app asking about windows must launch");
 
@@ -744,7 +744,7 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None, None, None).await;
+        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
     // The runner read the mode when it was spawned, so it is cleared here — before any
     // `expect` below can panic and leave it set for the next serial test.
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
@@ -760,7 +760,7 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
         >,
     ) -> serde_json::Value {
         host.committed.lock().unwrap().clear();
-        app_windows_changed(host, std::sync::Arc::clone(live), None, None, None)
+        app_windows_changed(host, std::sync::Arc::clone(live), None)
             .await
             .expect("the nudge is delivered to a live designated instance");
         let committed = host.committed.lock().unwrap().clone();
@@ -817,14 +817,14 @@ async fn a_launch_or_raise_asked_for_in_answer_to_the_nudge_is_not_served() {
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge-reaches") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None, None, None).await;
+        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     launched.expect("the designated app must launch");
 
     let opened_before = host.opened.lock().unwrap().len();
     host.committed.lock().unwrap().clear();
     host.raised.lock().unwrap().clear();
-    app_windows_changed(&host, std::sync::Arc::clone(&live), None, None, None)
+    app_windows_changed(&host, std::sync::Arc::clone(&live), None)
         .await
         .expect("the nudge is delivered");
 
@@ -965,7 +965,7 @@ async fn a_windows_report_from_the_compositor_repaints_the_designated_app_throug
 async fn the_window_nudge_starts_nothing_when_no_designated_app_is_live() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    kotton_app::daemon::apps::app_windows_changed(&host, std::sync::Arc::clone(&live), None, None, None)
+    kotton_app::daemon::apps::app_windows_changed(&host, std::sync::Arc::clone(&live), None)
         .await
         .expect("nothing to nudge is not an error");
     assert!(live.lock().await.is_empty(), "nothing was launched for the nudge");

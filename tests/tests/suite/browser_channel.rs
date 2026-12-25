@@ -898,17 +898,16 @@ async fn a_browser_can_neither_list_nor_revoke_browsers_through_its_channel() {
 
 // ── the Devices screen (TASK-the-devices-screen-does-not-list-admitted-browsers)
 
-/// The Devices screen's two verbs, asked of the occupant host the designated
-/// shell is handed: the admitted browser is listed by the name it was admitted
-/// under, and revoking it there ends its live channel exactly as
-/// `BrowserDeviceRevoke` does — the session its admission minted is gone, the
-/// next call on the channel the browser still holds is refused in the clear,
-/// and the terminal's verb, asked afterwards, finds nothing left to revoke.
+/// The Devices screen's list, asked of the occupant host the designated shell is
+/// handed: the admitted browser is listed by the name it was admitted under. Once
+/// `BrowserDeviceRevoke` revokes it the row is off the screen, the session its
+/// admission minted is gone, and the next call on the channel the browser still
+/// holds is refused in the clear.
 ///
 /// The host asks for no user and is given none: it resolves the one person on
 /// this machine, as its `list-devices` does.
 #[tokio::test]
-async fn the_devices_screen_lists_an_admitted_browser_and_its_revoke_ends_the_live_channel() {
+async fn the_devices_screen_lists_an_admitted_browser_until_it_is_revoked() {
     use kotton_app::daemon::apps::OccupantHost;
 
     let mut env = TestEnv::spawn().await;
@@ -935,12 +934,12 @@ async fn the_devices_screen_lists_an_admitted_browser_and_its_revoke_ends_the_li
     assert_eq!(on_screen[0].last_visit, at_terminal[0].last_used_at);
     assert_eq!(env.daemon.live_browser_sessions(USER), 1, "its admission minted one session");
 
-    // Revoked from the screen. The browser is asked nothing.
-    host.revoke_browser("test phone").await.expect("revoke from the screen");
+    // Revoked at the terminal. The browser is asked nothing.
+    env.client.revoke_browser(USER, "test phone").await.expect("revoke at the terminal");
     assert_eq!(
         env.daemon.live_browser_sessions(USER),
         0,
-        "the session its admission minted is gone, as the IPC verb ends it"
+        "the session its admission minted is gone"
     );
     assert!(host.list_browsers().await.expect("list").is_empty(), "off the screen's list");
     assert!(
@@ -954,10 +953,9 @@ async fn the_devices_screen_lists_an_admitted_browser_and_its_revoke_ends_the_li
     let reply = relay(&mut gw, sealed).await;
     let err = j
         .open(&reply)
-        .expect_err("a browser revoked from the screen must not be answered on its channel");
+        .expect_err("a revoked browser must not be answered on its channel");
     assert!(err.to_string().contains("refused"), "the node's refusal, in the clear: {err}");
 
-    // Both doors now agree there is nothing by that name.
-    assert!(host.revoke_browser("test phone").await.is_err());
+    // There is nothing left by that name.
     assert!(env.client.revoke_browser(USER, "test phone").await.is_err());
 }

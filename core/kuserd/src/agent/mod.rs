@@ -38,7 +38,6 @@ mod dispatch;
 mod file_host;
 mod peer_reach;
 mod handlers;
-mod infer_host;
 mod liveness;
 mod mailbox;
 mod message_host;
@@ -51,7 +50,6 @@ pub(crate) mod network_readout;
 /// borrows of a `DeviceDaemon`'s own state, and only a caller with that state
 /// can build one.
 pub mod occupant_host;
-mod door;
 mod operator;
 pub use operator::commands_the_copy_tells_a_person_to_type;
 mod protocol;
@@ -450,103 +448,22 @@ pub struct DeviceDaemon {
     window_registry: Arc<dyn kotton_surface::WindowRegistry>,
     /// The binary that runs an app — `kotton-runner`, the sandbox as a process.
     ///
-    /// Resolved once, here, at construction, to an absolute path:
-    /// `KOTTON_RUNNER` if set (a dev checkout points it at its own build), else
-    /// the one beside the daemon's own executable (an installed Kotton), else
-    /// the first `kotton-runner` on `PATH` ([`resolve_runner`]). The app
-    /// handlers used to read the variable themselves at every spawn, which
-    /// made *which process is the sandbox* an ambient fact rather than one the
-    /// daemon holds; the test harness sets it explicitly with
-    /// [`Self::with_runner`], and nothing else can change it once the daemon
-    /// is built.
+    /// Resolved once, at construction, beside the daemon's own executable
+    /// ([`beside_the_daemon`]) and nowhere else: *which process is the sandbox*
+    /// is a fact the install holds, and nothing in the daemon's environment
+    /// says otherwise. The suite names another to a daemon it builds with
+    /// `with_runner`, which is compiled for tests alone.
     runner: PathBuf,
 }
 
-/// Where the daemon looks for its runner when nothing told it otherwise.
-fn runner_from_environment() -> PathBuf {
-    resolve_runner(
-        std::env::var_os("KOTTON_RUNNER"),
-        std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)),
-        std::env::var_os("PATH"),
-        std::env::current_dir().ok(),
-    )
-}
-
-/// The runner as an absolute path: `KOTTON_RUNNER` if set, else the
-/// `kotton-runner` beside this daemon's own executable, else the first one on
-/// `PATH` — resolved once, here.
-///
-/// **Beside the daemon before `PATH`**, so a friend can install Kotton without a
-/// toolchain. An installed Kotton is one directory, and its daemon finds every
-/// other process it starts beside itself (`sidecar_bin`), the runner included;
-/// looked for by `PATH` first, an install would work only once someone added its
-/// `bin/` to `PATH`, and then run whichever `kotton-runner` came first there.
-/// Which process is the sandbox
-/// is the last thing that should be decided by the order of a person's `PATH`:
-/// the runner that shipped with this daemon is the one built against it. `PATH`
-/// stays as the fallback for a daemon installed without one beside it.
-///
-/// Absolute because the sandbox grants the runner its own program by opening
-/// it (`runner_profile` in `kotton-app`), and an open resolves a bare name
-/// against the working directory, not `PATH`. Before the sandbox the bare name
-/// went straight to `Command::new`, which searches `PATH` itself; handing the
-/// same name to a grant turned every launch on a machine without
-/// `KOTTON_RUNNER` into a refused grant. Doing the search the spawn used to do
-/// keeps the binary that runs the one that was found, and keeps the daemon the
-/// only place that decides it.
-///
-/// A relative `KOTTON_RUNNER` is anchored to the working directory at start,
-/// for the same reason and so that a later `chdir` cannot change which
-/// process is the sandbox. A name found nowhere is returned as it was given,
-/// and the launch fails on it the way it did before.
-fn resolve_runner(
-    var: Option<std::ffi::OsString>,
-    beside: Option<PathBuf>,
-    path: Option<std::ffi::OsString>,
-    cwd: Option<PathBuf>,
-) -> PathBuf {
-    let anchor = |p: PathBuf| match &cwd {
-        Some(dir) if p.is_relative() => dir.join(p),
-        _ => p,
-    };
-    if let Some(named) = var {
-        return anchor(PathBuf::from(named));
-    }
-    let name = format!("kotton-runner{}", std::env::consts::EXE_SUFFIX);
-    if let Some(shipped) = beside.map(|dir| anchor(dir.join(&name))) {
-        if is_executable_file(&shipped) {
-            return shipped;
-        }
-    }
-    path.iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| anchor(dir.join(&name)))
-        .find(|candidate| is_executable_file(candidate))
-        .unwrap_or_else(|| PathBuf::from(name))
-}
-
-/// What `execvp` would accept at `path`: a regular file with an execute bit.
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
-}
-
 impl DeviceDaemon {
-    /// Run apps with this binary instead of the one the environment named.
+    /// Run apps with this binary instead of the one beside the daemon.
     ///
-    /// For a harness that holds several daemons in one process and wants each
-    /// to say which runner it spawns, rather than all of them reading one
-    /// process-wide variable that any of them might set.
+    /// For a harness that builds a daemon in its own process, whose executable
+    /// has no runner beside it. Compiled for tests alone: no binary an archive
+    /// packs turns `test-support` on (`cargo xtask ship-check`), so in a build
+    /// a person runs there is no way to name another runner.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_runner(mut self, runner: PathBuf) -> Self {
         self.runner = runner;
         self
@@ -785,7 +702,7 @@ impl DeviceDaemon {
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
-        let runner = runner_from_environment();
+        let runner = beside_the_daemon("kotton-runner")?;
         // One per daemon, made here rather than in the struct literal below
         // because `Ceremonies` now carries it too and both must be the same
         // channel — two `InferProxy`s would mean a guest's answer depending on
@@ -893,7 +810,7 @@ impl DeviceDaemon {
             surface_proxy: Arc::new(SurfaceProxy::new()),
             infer_proxy: Arc::clone(&infer_proxy),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
-            runner: runner_from_environment(),
+            runner,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -1098,7 +1015,7 @@ impl DeviceDaemon {
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
-        let runner = runner_from_environment();
+        let runner = beside_the_daemon("kotton-runner")?;
         // One per daemon, made here rather than in the struct literal below
         // because `Ceremonies` now carries it too and both must be the same
         // channel — two `InferProxy`s would mean a guest's answer depending on
@@ -1209,7 +1126,7 @@ impl DeviceDaemon {
             surface_proxy: Arc::new(SurfaceProxy::new()),
             infer_proxy: Arc::clone(&infer_proxy),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
-            runner: runner_from_environment(),
+            runner,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -1593,11 +1510,13 @@ impl DeviceDaemon {
                 .unwrap_or(false);
 
             if inference_enabled {
-                tokio::spawn(supervise_kinferd(
-                    sidecar_bin("kinferd"),
-                    Arc::clone(&this.sidecar_states),
-                    Arc::clone(&this.infer_proxy),
-                ));
+                if let Some(kinferd_bin) = sidecar_bin("kinferd", &this.sidecar_states) {
+                    tokio::spawn(supervise_kinferd(
+                        kinferd_bin,
+                        Arc::clone(&this.sidecar_states),
+                        Arc::clone(&this.infer_proxy),
+                    ));
+                }
             } else {
                 // A row that says "off" rather than no row at all. `kotton
                 // sidecars` lists what it finds in this map, so a sidecar that
@@ -1654,11 +1573,14 @@ impl DeviceDaemon {
             let display_available = true;
 
             if display_enabled && display_available {
-                tokio::spawn(supervise_kuid(
-                    Arc::clone(&this.sidecar_states),
-                    Arc::clone(&this.surface_proxy),
-                    this.quit.subscribe(),
-                ));
+                if let Some(kuid_bin) = sidecar_bin("kuid", &this.sidecar_states) {
+                    tokio::spawn(supervise_kuid(
+                        kuid_bin,
+                        Arc::clone(&this.sidecar_states),
+                        Arc::clone(&this.surface_proxy),
+                        this.quit.subscribe(),
+                    ));
+                }
 
                 // Draw something. Nothing else will: `kuid` used to resolve the
                 // `shell` role and launch it, and that work moved here when its
@@ -3061,20 +2983,37 @@ async fn the_display_server_is_off_until_it_is_switched_on() {
     }
 }
 
-/// Locate a sidecar binary sitting next to the running `kuserd` executable.
+/// Where a binary the daemon starts is: beside the daemon's own executable, and
+/// nowhere else. An installed Kotton is one directory, and the binaries in it are
+/// the ones built against each other.
 ///
-/// Appends `.exe` on Windows so that `CreateProcess` can find the binary when
-/// a full path is supplied (Windows does not auto-append extensions for fully
-/// qualified paths the way PATH lookup does).
-fn sidecar_bin(name: &str) -> std::path::PathBuf {
-    let with_ext = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    match std::env::current_exe() {
-        Ok(p) => p
-            .parent()
-            .map(|d| d.join(&with_ext))
-            .unwrap_or_else(|| std::path::PathBuf::from(&with_ext)),
-        Err(_) => std::path::PathBuf::from(&with_ext),
+/// Absolute, because the sandbox grants the runner its own program by opening it
+/// (`runner_profile` in `kotton-app`). A process that cannot say where its own
+/// executable is has nothing to look beside, and that is an error rather than a
+/// bare name for a search to resolve.
+///
+/// The platform's executable suffix is appended: `CreateProcess` adds none to a
+/// full path.
+fn beside_the_daemon(name: &str) -> io::Result<PathBuf> {
+    beside(std::env::current_exe(), name)
+}
+
+/// [`beside_the_daemon`], for the executable `exe` names.
+fn beside(exe: io::Result<PathBuf>, name: &str) -> io::Result<PathBuf> {
+    let unknown = |why: String| io::Error::other(format!("cannot look for {name} beside this daemon: {why}"));
+    let exe = exe.map_err(|e| unknown(format!("where its executable is cannot be read: {e}")))?;
+    match exe.parent() {
+        Some(dir) if dir.is_absolute() => Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))),
+        _ => Err(unknown(format!("{} is not an absolute path to a file", exe.display()))),
     }
+}
+
+/// [`beside_the_daemon`] for a supervised sidecar: `None`, with the reason said and
+/// kept as its state ([`give_up`]), when there is nowhere to look.
+fn sidecar_bin(name: &str, sidecar_states: &Arc<RwLock<HashMap<String, SidecarState>>>) -> Option<PathBuf> {
+    beside_the_daemon(name)
+        .map_err(|e| give_up(name, sidecar_states, format!("was not started: {e}")))
+        .ok()
 }
 
 /// Give `user_id` their own event log, chained under their key when it is
@@ -3244,7 +3183,9 @@ async fn supervise_ksyncd(
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
 ) {
     // Locate the `ksyncd` binary next to the current process.
-    let ksyncd_bin = sidecar_bin("ksyncd");
+    let Some(ksyncd_bin) = sidecar_bin("ksyncd", &sidecar_states) else {
+        return;
+    };
 
     // A socket is passed as a socket and a name as a name: the sidecar resolves
     // `KUSERD_IPC_SOCKET` as a path and `KUSERD_IPC_NAME` through the guard that
@@ -3357,7 +3298,9 @@ async fn supervise_kquicd(
     device_db: Arc<SqlitePool>,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
 ) {
-    let kquicd_bin = sidecar_bin("kquicd");
+    let Some(kquicd_bin) = sidecar_bin("kquicd", &sidecar_states) else {
+        return;
+    };
 
     // A socket is passed as a socket and a name as a name: the sidecar resolves
     // `KUSERD_IPC_SOCKET` as a path and `KUSERD_IPC_NAME` through the guard that
@@ -3653,7 +3596,10 @@ async fn supervise_khttpd(
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
     device_db: Arc<SqlitePool>,
 ) {
-    let khttpd_bin = sidecar_bin("khttpd");
+    let Some(khttpd_bin) = sidecar_bin("khttpd", &sidecar_states) else {
+        release_khttpd(&sidecar_states);
+        return;
+    };
 
     // A socket is passed as a socket and a name as a name: the sidecar resolves
     // `KUSERD_IPC_SOCKET` as a path and `KUSERD_IPC_NAME` through the guard that
@@ -3813,8 +3759,12 @@ async fn ensure_kuid_running(
     {
         return;
     }
+    let Some(kuid_bin) = sidecar_bin("kuid", sidecar_states) else {
+        return;
+    };
     tracing::info!("kuid was not running — starting supervision");
     tokio::spawn(supervise_kuid(
+        kuid_bin,
         Arc::clone(sidecar_states),
         Arc::clone(surface_proxy),
         quitting.clone(),
@@ -3843,6 +3793,8 @@ fn kuid_left_the_window_up(exited_cleanly: bool, the_person_quit: bool) -> bool 
 }
 
 async fn supervise_kuid(
+    // A parameter for the reason `supervise_kinferd`'s is one: a test hands it a path.
+    kuid_bin: PathBuf,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: Arc<SurfaceProxy>,
     // Whether the daemon is stopping because the person quit. Read, never
@@ -3851,8 +3803,6 @@ async fn supervise_kuid(
     // apart — see `kuid_left_the_window_up`.
     quitting: tokio::sync::watch::Receiver<bool>,
 ) {
-    let kuid_bin = sidecar_bin("kuid");
-
     // kuid is told nothing about how to reach kuserd, because it has no reason
     // to reach it: the pair handed in below is the whole conversation, both
     // directions.
@@ -3931,7 +3881,9 @@ async fn supervise_kuid(
         let mut child = match result {
             Ok(c) => c,
             Err(e) => {
-                tracing::error!(error = %e, "kuid: could not spawn");
+                // Said as down, so the next install or launch may start it again
+                // (`ensure_kuid_running`).
+                give_up("kuid", &sidecar_states, format!("could not spawn: {e}"));
                 return;
             }
         };
@@ -3941,7 +3893,7 @@ async fn supervise_kuid(
         match (child.stdin.take(), child.stdout.take()) {
             (Some(w), Some(r)) => surface_proxy.attach(w, r).await,
             _ => {
-                tracing::error!("kuid: spawn returned no pipes");
+                give_up("kuid", &sidecar_states, "was spawned with no pipes".to_string());
                 return;
             }
         }
@@ -4040,7 +3992,7 @@ async fn supervise_kuid(
 /// resolves a name beside the *current* executable. That is right for a daemon
 /// and unusable from a test, whose current executable is a hashed binary under
 /// `target/debug/deps`. Resolving once at the call site and handing the path
-/// down is the move `runner_from_environment` already made for the sandbox —
+/// down is the move the daemon's constructor makes for the sandbox —
 /// *which process is this* becomes a thing the caller holds rather than an
 /// ambient fact re-derived at every spawn.
 ///
@@ -4342,110 +4294,45 @@ mod leaving {
 }
 
 #[cfg(test)]
-mod runner_resolution {
-    use super::resolve_runner;
-    use std::path::{Path, PathBuf};
+mod what_the_daemon_starts {
+    use super::*;
 
-    fn runner_in(dir: &Path) -> PathBuf {
-        let bin = dir.join(format!("kotton-runner{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&bin, b"").expect("write a stand-in runner");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-                .expect("make it executable");
-        }
-        bin
+    /// The one place a binary is looked for is the daemon's own directory, by its
+    /// name with the platform's suffix, whether or not a file is there: a search
+    /// elsewhere would have to be asked for, and nothing here asks.
+    #[test]
+    fn a_binary_is_looked_for_beside_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("kotton-runner{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(beside(Ok(dir.path().join("kuserd")), "kotton-runner").unwrap(), dir.path().join(&file));
+
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(beside_the_daemon("kotton-runner").unwrap(), here.parent().unwrap().join(file));
     }
 
-    /// The case that broke: no `KOTTON_RUNNER`, the runner installed on
-    /// `PATH`. The sandbox grants the runner by opening it, and an open of a
-    /// bare name looks in the working directory — so the daemon has to hand it
-    /// the path the spawn's own `PATH` search used to find.
+    /// A daemon that cannot say where it is gets an error naming what it looked
+    /// for, and no name a search could resolve.
     #[test]
-    fn a_runner_named_by_path_alone_resolves_to_where_it_is() {
-        let empty = tempfile::tempdir().expect("tempdir");
-        let installed = tempfile::tempdir().expect("tempdir");
-        let bin = runner_in(installed.path());
-        let path = std::env::join_paths([empty.path(), installed.path()]).expect("join");
-        let cwd = tempfile::tempdir().expect("tempdir");
-
-        let got = resolve_runner(None, None, Some(path), Some(cwd.path().to_path_buf()));
-        assert_eq!(got, bin);
-        assert!(got.is_absolute());
+    fn a_daemon_that_cannot_say_where_it_is_starts_nothing() {
+        let unread = beside(Err(io::Error::other("no /proc")), "kotton-runner").unwrap_err().to_string();
+        assert!(unread.contains("kotton-runner") && unread.contains("no /proc"), "{unread}");
+        assert!(beside(Ok("kuserd".into()), "kotton-runner").is_err(), "a bare name was looked beside");
+        assert!(beside(Ok("bin/kuserd".into()), "kotton-runner").is_err(), "a relative path was looked beside");
     }
 
-    /// A file of the right name that cannot be executed is not what `execvp`
-    /// would have run, so it is not what the daemon picks either.
-    #[cfg(unix)]
-    #[test]
-    fn a_runner_without_an_execute_bit_is_passed_over() {
-        let shadow = tempfile::tempdir().expect("tempdir");
-        std::fs::write(shadow.path().join("kotton-runner"), b"").expect("write");
-        let installed = tempfile::tempdir().expect("tempdir");
-        let bin = runner_in(installed.path());
-        let path = std::env::join_paths([shadow.path(), installed.path()]).expect("join");
+    /// A compositor that could not be spawned is not running, and its state says
+    /// why, so the next launch may start it.
+    #[tokio::test]
+    async fn a_kuid_that_did_not_spawn_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let (_quit, quitting) = tokio::sync::watch::channel(false);
+        supervise_kuid(dir.path().join("kuid"), Arc::clone(&states), Arc::new(SurfaceProxy::new()), quitting).await;
 
-        assert_eq!(resolve_runner(None, None, Some(path), None), bin);
-    }
-
-    /// A relative `KOTTON_RUNNER` is anchored where the daemon started, so a
-    /// grant opened later reads the same file the variable meant.
-    #[test]
-    fn a_relative_kotton_runner_is_anchored_to_the_working_directory() {
-        let cwd = PathBuf::from("/srv/kotton");
-        let got = resolve_runner(
-            Some("target/debug/kotton-runner".into()),
-            None,
-            None,
-            Some(cwd.clone()),
-        );
-        assert_eq!(got, cwd.join("target/debug/kotton-runner"));
-    }
-
-    /// An installed Kotton: the runner beside the daemon is the one it runs,
-    /// even with another `kotton-runner` earlier on `PATH` — the sandbox is the
-    /// one that shipped with this daemon, not the one a `PATH` happened to name.
-    #[test]
-    fn the_runner_beside_the_daemon_wins_over_path() {
-        let bin_dir = tempfile::tempdir().expect("tempdir");
-        let shipped = runner_in(bin_dir.path());
-        let elsewhere = tempfile::tempdir().expect("tempdir");
-        runner_in(elsewhere.path());
-        let path = std::env::join_paths([elsewhere.path()]).expect("join");
-
-        let got = resolve_runner(None, Some(bin_dir.path().to_path_buf()), Some(path), None);
-        assert_eq!(got, shipped);
-    }
-
-    /// Nothing beside the daemon — a daemon installed on its own — and `PATH`
-    /// still finds one, as it did before.
-    #[test]
-    fn with_nothing_beside_the_daemon_path_still_resolves() {
-        let bin_dir = tempfile::tempdir().expect("tempdir");
-        let installed = tempfile::tempdir().expect("tempdir");
-        let bin = runner_in(installed.path());
-        let path = std::env::join_paths([installed.path()]).expect("join");
-
-        let got = resolve_runner(None, Some(bin_dir.path().to_path_buf()), Some(path), None);
-        assert_eq!(got, bin);
-    }
-
-    /// `KOTTON_RUNNER` still names the runner outright: a checkout that points
-    /// it at its own build is not overridden by what sits beside the daemon.
-    #[test]
-    fn kotton_runner_still_wins_over_what_is_beside_the_daemon() {
-        let bin_dir = tempfile::tempdir().expect("tempdir");
-        runner_in(bin_dir.path());
-        let named = PathBuf::from("/opt/elsewhere/kotton-runner");
-
-        let got = resolve_runner(
-            Some(named.clone().into()),
-            Some(bin_dir.path().to_path_buf()),
-            None,
-            None,
-        );
-        assert_eq!(got, named);
+        let states = states.read().unwrap();
+        let kuid = states.get("kuid").expect("its state is kept");
+        assert!(!kuid.running, "a kuid that never ran is said to run");
+        assert!(kuid.failed.as_deref().is_some_and(|why| why.contains("could not spawn")), "{:?}", kuid.failed);
     }
 }
 

@@ -1173,7 +1173,7 @@ async fn answer_request(
     // `AgentContext`); it is not meant to change how the body reads.
     let super::AgentContext {
         runtime,
-        infer_proxy,
+        infer_proxy: _,
         endpoint: _,
         users,
         sync_resources,
@@ -2667,14 +2667,7 @@ async fn answer_request(
                 gates,
                 device_db,
                 connected_peers,
-                surface_proxy,
-                ctx.browser_admissions(),
             );
-            let infer =
-                super::infer_host::infer_host(runtime, record_stores, user_id.clone(), infer_proxy);
-            // The person's kept records (`schema.kept`), for the same person infer
-            // answers for: any app may hold `schema.read`, so this is not occupant-gated.
-            let records = super::record_access::records_host(runtime, users, base, record_stores, user_id.clone());
             kotton_app::daemon::apps::app_launch(
                 &app_host(
                     runtime.event_bus(),
@@ -2692,8 +2685,6 @@ async fn answer_request(
                 launch_args,
                 user_id,
                 Some(&occupant),
-                Some(&infer),
-                Some(&records),
             )
             .await
         }
@@ -2719,14 +2710,7 @@ async fn answer_request(
                 gates,
                 device_db,
                 connected_peers,
-                surface_proxy,
-                ctx.browser_admissions(),
             );
-            let infer =
-                super::infer_host::infer_host(runtime, record_stores, user_id.clone(), infer_proxy);
-            // The person's kept records (`schema.kept`), for the same person infer
-            // answers for: any app may hold `schema.read`, so this is not occupant-gated.
-            let records = super::record_access::records_host(runtime, users, base, record_stores, user_id.clone());
             kotton_app::daemon::apps::app_message(
                 &app_host(
                     runtime.event_bus(),
@@ -2744,8 +2728,6 @@ async fn answer_request(
                 msg,
                 user_id,
                 Some(&occupant),
-                Some(&infer),
-                Some(&records),
             )
             .await
         }

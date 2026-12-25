@@ -105,8 +105,6 @@ async fn unlocked_at_the_lock_screen(ctx: &AgentContext, user_id: &str) {
         &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
     );
     host.unlock_with_pin(user_id, PASSPHRASE).await.expect("the lock screen opens");
 }

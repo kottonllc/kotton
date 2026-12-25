@@ -233,8 +233,6 @@ async fn a_passphrase_sealed_but_not_recorded_opens_no_session_once_the_keys_are
         &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
     );
     let err = host
         .unlock_with_pin("alice", OLD)
