@@ -11,9 +11,9 @@ use std::sync::Mutex;
 use ed25519_dalek::SigningKey;
 use kotton_schemas::{CallDirection, CapabilityGrant, MediaDevice, MessageDirection, SchemaId};
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerDirEntry, RunnerIdentity, RunnerKeeping,
-    RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerRelay, RunnerResidency,
-    RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
+    RootsUnread, RunnerAdmittedBrowser, RunnerDirEntry, RunnerHostReply, RunnerIdentity,
+    RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerRelay,
+    RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{PanelEdge, SurfaceRole, WindowView};
 use wasmtime::component::Resource;
@@ -24,7 +24,10 @@ use super::kotton::app::files::{Host as _, HostDirectory};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
+use crate::file_port::StdioFilePort;
 use crate::grant_check::tests::envelope;
+use crate::host_channel::test_daemon::answering;
+use crate::limits::{HANDLES_MAX, LAUNCHES, OVER_FRAME, PATCHES, RAISES};
 
 // ── What the tests load ──────────────────────────────────────────────────────
 
@@ -449,7 +452,7 @@ fn lent(dir: &Resource<DirHandle>) -> Resource<DirHandle> {
 }
 
 async fn the_one(state: &mut AppState) -> Resource<DirHandle> {
-    let mut handles = state.preopens().await;
+    let mut handles = state.preopens().await.unwrap();
     assert_eq!(handles.len(), 1, "one path was granted");
     handles.remove(0)
 }
@@ -572,10 +575,11 @@ async fn without_a_grant_that_holds_there_is_no_handle() {
     assert!(over(&tree, asks, Grants::default())
         .preopens()
         .await
+        .unwrap()
         .is_empty());
 
     let mut for_nobody = AppState::new(&manifest(asks), approved(both("/notes")), Ports::default());
-    assert!(for_nobody.preopens().await.is_empty());
+    assert!(for_nobody.preopens().await.unwrap().is_empty());
 
     let signed = envelope(&SigningKey::from_bytes(&[7; 32]), "e", APP, both("/notes"));
     let revoked_ids = ["e".to_string()].into();
@@ -584,7 +588,11 @@ async fn without_a_grant_that_holds_there_is_no_handle() {
         revoked_ids,
         ..approved(both("/notes"))
     };
-    assert!(over(&tree, asks, revoked).preopens().await.is_empty());
+    assert!(over(&tree, asks, revoked)
+        .preopens()
+        .await
+        .unwrap()
+        .is_empty());
     assert!(
         tree.asked.lock().unwrap().is_empty(),
         "the store was asked about a path nobody granted"
@@ -678,7 +686,7 @@ async fn the_file_an_app_was_opened_on_is_its_first_handle() {
     let asks =
         "[capabilities]\n\"files.read\" = [\"/documents\"]\n\"files.write\" = [\"/documents\"]\n";
     let mut state = over(&tree, asks, approved(grants));
-    let handles = state.preopens().await;
+    let handles = state.preopens().await.unwrap();
     let at: Vec<_> = handles.iter().map(|h| rooted(&state, h)).collect();
     assert_eq!(
         at,
@@ -943,7 +951,7 @@ async fn a_surface_verb_is_asked_for_the_surface_it_was_called_on() {
         format!("close {handle}"),
     ];
     assert_eq!(*glass.asked.lock().unwrap(), asked);
-    assert_eq!(state.pending_raises, [handle]);
+    assert_eq!(*state.pending_raises, [handle]);
     let [patch] = &state.pending_patches[..] else {
         panic!("an empty patch is no patch")
     };
@@ -1092,4 +1100,144 @@ async fn a_root_says_what_the_daemon_read_of_it() {
     );
     assert!(matches!(state.held(held()).await, Residency::Full));
     assert!(matches!(state.kept(held()).await, Keeping::Replicated));
+}
+
+// ── What one app may cost the host ───────────────────────────────────────────
+
+/// What an app commits, raises and launches in a call is held up to a cap, and the call
+/// past it is answered with an error that names it. Once the daemon has been given what is
+/// held, the app may ask again.
+#[tokio::test]
+async fn a_call_past_a_queues_cap_is_told_so() {
+    let grants = approved(vec![launch_grant()]);
+    let mut state = AppState::new(&manifest(""), grants, Ports::default());
+    let rep = state.hold(SurfaceHandle::mint()).unwrap().rep();
+    let held = || Resource::new_borrow(rep);
+    let named = |why: String, cap: usize, what: &str| {
+        assert!(why.starts_with("over the limit: "), "{why}");
+        assert!(
+            why.contains(&cap.to_string()) && why.contains(what),
+            "{why}"
+        );
+    };
+
+    state.commit(held(), vec![1; PATCHES.bytes]).await.unwrap();
+    let why = state.commit(held(), vec![1]).await.unwrap_err();
+    named(why, PATCHES.bytes, "patches");
+    // An empty patch is nothing to hold, so it is refused nothing.
+    state.commit(held(), Vec::new()).await.unwrap();
+    assert_eq!(state.pending_patches.take().len(), 1);
+    for _ in 0..PATCHES.count {
+        state.commit(held(), vec![1]).await.unwrap();
+    }
+    let why = state.commit(held(), vec![1]).await.unwrap_err();
+    named(why, PATCHES.count, "patches");
+
+    for _ in 0..RAISES.count {
+        state.raise(held()).await.unwrap();
+    }
+    let why = state.raise(held()).await.unwrap_err();
+    named(why, RAISES.count, "raises");
+
+    for _ in 0..LAUNCHES.count {
+        state.launch("a".into(), None).await.unwrap();
+    }
+    let why = state.launch("a".into(), None).await.unwrap_err();
+    named(why, LAUNCHES.count, "launches");
+    state.pending_launches.take();
+    let (nsid, name) = ("a".repeat(LAUNCHES.bytes - 1), Some("n".to_string()));
+    state.launch(nsid.clone(), name.clone()).await.unwrap();
+    state.pending_launches.take();
+    // An argument takes room though it is empty.
+    let args = vec![(String::new(), String::new())];
+    let why = state.launch_with_args(nsid, name, args).await.unwrap_err();
+    named(why, LAUNCHES.bytes, "launches");
+}
+
+/// An app holds so many handles and no more, whatever they are of. A call refused for that
+/// leaves it holding what it held, and dropping one makes room for one.
+#[tokio::test]
+async fn an_app_holds_up_to_its_cap_of_handles() {
+    let root = |id: &str| RunnerRoot {
+        id: id.into(),
+        name: "Family".into(),
+        members: vec![],
+        targets: vec![],
+        residency: RunnerResidency::Full,
+        kept: RunnerKeeping::Replicated,
+        tree_path: "/where/it/rests".into(),
+        granted: false,
+        writable: false,
+    };
+    let glass = Arc::new(Glass::default());
+    let ports = Ports {
+        surfaces: Some(Arc::clone(&glass) as _),
+        ..desk(RunnerRoots::Read(vec![root("a"), root("b")]))
+    };
+    let mut state = AppState::new(&manifest(""), Grants::default(), ports);
+    let mut last = None;
+    for _ in 0..HANDLES_MAX / 2 {
+        last = state.list_roots().await.unwrap().pop();
+    }
+    let full = limits::handles_full();
+    assert!(full.contains(&HANDLES_MAX.to_string()));
+    assert_eq!(state.list_roots().await.unwrap_err(), full);
+
+    // Room for one is not room for two, and the one is not taken by the refusal.
+    HostRoot::drop(&mut state, last.unwrap()).await.unwrap();
+    assert_eq!(state.list_roots().await.unwrap_err(), full);
+    let window = super::kotton::app::surface::SurfaceRole::Window;
+    let size = Size {
+        width: 1,
+        height: 1,
+    };
+    state.create_surface(window, size).await.unwrap();
+
+    // A surface there is no handle for goes back to the daemon.
+    glass.asked.lock().unwrap().clear();
+    let why = state.create_surface(window, size).await.unwrap_err();
+    assert_eq!(why, full);
+    let asked = glass.asked.lock().unwrap();
+    assert!(
+        asked.len() == 2 && asked[1].starts_with("close "),
+        "{asked:?}"
+    );
+}
+
+/// `preopens` has no error to answer, so an app that asks for more handles than it may hold
+/// is stopped there, and the call's error names the cap.
+#[tokio::test]
+async fn an_app_that_never_drops_a_directory_is_stopped_at_the_cap() {
+    let app = guest::app(
+        r#"(import "kotton:app/files" "preopens" (func $preopens (param i32)))"#,
+        "(loop $again (call $preopens (global.get $ret)) (br $again))",
+    );
+    let ports = Ports {
+        files: Some(notes_and_secrets() as _),
+        ..Ports::default()
+    };
+    let mut sandbox = load(&app, approved(both("/notes")), ports).await.unwrap();
+    sandbox
+        .on_launch(SurfaceHandle::mint(), vec![])
+        .await
+        .unwrap();
+    let why = sandbox.on_message("!").await.unwrap_err().to_string();
+    assert_eq!(why, limits::handles_full());
+}
+
+/// A file too large to be one frame is not asked of the daemon, and the app is told why.
+#[tokio::test]
+async fn a_write_over_one_frame_is_refused_by_name() {
+    let port = StdioFilePort::new(answering(RunnerHostReply::FileKind { kind: None }));
+    let ports = Ports {
+        files: Some(Arc::new(port)),
+        ..Ports::default()
+    };
+    let mut state = AppState::new(&manifest(""), approved(both("/notes")), ports);
+    let dir = the_one(&mut state).await;
+    let why = state
+        .write(lent(&dir), "a.bin".into(), vec![0; 48 * 1024 * 1024])
+        .await
+        .unwrap_err();
+    assert_eq!(why, OVER_FRAME);
 }

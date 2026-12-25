@@ -58,6 +58,28 @@ world names.
 What an app may read or change is shown, granted and taken back in Kotton's own screens,
 never in the app's.
 
+## What an app may cost
+
+An app's cost is bounded by what it was given, on the host's side of the contract as inside
+the engine. Beside the engine's limits on its memory, tables and time, each thing held or
+written for an app has a cap. The numbers and the reason for each are constants in
+`core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
+`core/app/src/daemon/apps.rs`.
+
+| What is bounded | Cap | Past it |
+|---|---|---|
+| Patches one call commits | 4096, and 12 MiB | `commit` answers an error |
+| Raises one call asks for | 1024, and the bytes of as many handles | `raise` answers an error |
+| Launches one call asks for | 64, and 1 MiB | `launch` answers an error |
+| Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
+| One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
+| An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
+| One frame the daemon reads from a runner | 64 MiB | the runner is killed and its instance ends |
+| A long-lived runner's standard error, as the daemon logs it | 8 KiB a line, 1 MiB in all | a longer line is logged in pieces; past the total one line says so, and the rest is dropped |
+
+Each error names the cap it met. A file crosses to the daemon in base64, so the largest an app
+can write in one call is just under 48 MiB.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
@@ -110,6 +132,8 @@ and the trust of the daemon's own executable, and from nowhere else.
   reads a file it was granted and is refused one it was not, with the files answered by the test
   and not by a store. A launch on a person's own PC, as an ordinary user, has not been run;
   [`windows.md`](windows.md) lists what that run is to hold.
+- Of what is owed before the switch is turned on, the bounds on what an app may cost (above) are
+  done, each held by a test at its boundary.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
   wire are not yet cut to this page: the wire still names calls no world here has, and the

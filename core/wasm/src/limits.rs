@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What bounds an app inside the engine: time and memory.
+//! What bounds an app: its time and memory inside the engine, and what the host holds and
+//! writes for it outside.
 //!
 //! - **Time.** An [`EpochTicker`] thread advances the engine's epoch on a fixed tick, and
 //!   every call into the app sets a deadline ([`call_deadline_ticks`]). An app still
@@ -7,14 +8,20 @@
 //! - **Memory.** [`store_limits`] caps the app's linear memory and tables. Growth past the
 //!   cap is refused, as it is when an operating system has no more to give.
 //!
+//! - **The host's side.** What a call queues ([`Queue`]), the handles an app holds
+//!   ([`HANDLES_MAX`]), one frame to the daemon ([`FRAME_MAX`]) and the app's standard error
+//!   ([`APP_STDERR_MAX`]) are each capped by a constant here. Together they keep an app's
+//!   cost to what it was given: nothing it does is held by the host without a bound.
+//!
 //! `KOTTON_GUEST_CALL_DEADLINE_MS` (30 000 unset) and `KOTTON_GUEST_MEMORY_MAX_MB` (256
-//! unset) set the two.
+//! unset) set the first two. The rest are constants and not settings.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use kotton_wire::SurfaceHandle;
 use wasmtime::{Engine, StoreLimits, StoreLimitsBuilder};
 
 /// How often the epoch advances, which is the resolution of every deadline.
@@ -25,6 +32,125 @@ const DEFAULT_CALL_DEADLINE_MS: u64 = 30_000;
 
 /// The linear memory an app may hold, in MiB.
 const DEFAULT_MEMORY_MAX_MB: u64 = 256;
+
+/// The bytes of one frame the runner writes to the daemon, its newline included: an op's
+/// answer, or a host call.
+///
+/// The daemon reads no longer a frame than this (`MAX_RUNNER_STDOUT` in
+/// `core/app/src/daemon/apps.rs`, which is at least as large), so a frame written is a frame
+/// read. An answer to a call that stayed inside the queues below always fits. A file an app
+/// writes crosses in base64, so the largest it can write in one call is just under 48 MiB.
+pub(crate) const FRAME_MAX: usize = 64 * 1024 * 1024;
+
+/// What an app is told of a host call that would pass [`FRAME_MAX`]. Nothing was asked of
+/// the daemon.
+pub(crate) const OVER_FRAME: &str =
+    "over the limit: this call is larger than one frame to the daemon may be";
+
+/// The patches one call may commit.
+///
+/// A call renders once, or once for each of its surfaces, so thousands is far past any use.
+/// The 12 MiB is the patches' own bytes: a list of 10,000 rows at a kibibyte of elements each
+/// fits, and a byte is at most four on the wire, so they take at most 48 of a frame's 64 MiB.
+pub(crate) const PATCHES: QueueLimit = QueueLimit {
+    what: "patches",
+    count: 4096,
+    bytes: 12 * 1024 * 1024,
+};
+
+/// The raises one call may ask for. Each is one handle, so the count sets the bytes. An app
+/// raises a surface in answer to a person, and holds few.
+pub(crate) const RAISES: QueueLimit = QueueLimit {
+    what: "raises",
+    count: 1024,
+    bytes: 1024 * std::mem::size_of::<SurfaceHandle>(),
+};
+
+/// The launches one call may ask for. A person opens one thing at a time, or a handful. The
+/// mebibyte covers names and arguments, which are paths and short words.
+pub(crate) const LAUNCHES: QueueLimit = QueueLimit {
+    what: "launches",
+    count: 64,
+    bytes: 1024 * 1024,
+};
+
+/// The handles an app may hold at once: its surfaces, directories, roots, and WASI's streams
+/// and pollables. A handle it drops makes room for another. An app holds one for each thing
+/// it was given and asks for them afresh at will, so this is reached by one that never drops.
+pub(crate) const HANDLES_MAX: usize = 4096;
+
+/// The bytes of an app's standard error the runner passes on, over the instance's life. It
+/// is for a panic and a few lines, not a log. It stays under what the daemon keeps of the
+/// runner's (`MAX_RUNNER_STDERR`), so the runner's own lines have room beside the app's.
+pub(crate) const APP_STDERR_MAX: usize = 256 * 1024;
+
+/// What an app is told when it holds [`HANDLES_MAX`] and asks for more.
+pub(crate) fn handles_full() -> String {
+    format!("over the limit: an app may hold {HANDLES_MAX} handles at once")
+}
+
+/// What a [`Queue`] may hold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueueLimit {
+    /// What it holds, as the refusal names it.
+    what: &'static str,
+    pub(crate) count: usize,
+    pub(crate) bytes: usize,
+}
+
+/// What an app asked for during a call, held until the call is answered.
+pub(crate) struct Queue<T> {
+    held: Vec<T>,
+    bytes: usize,
+    limit: QueueLimit,
+}
+
+impl<T> Queue<T> {
+    pub(crate) fn new(limit: QueueLimit) -> Self {
+        Self {
+            held: Vec::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    /// Hold `item`, which is `bytes` long. Past either cap it is not held, and the app is
+    /// told which.
+    pub(crate) fn push(&mut self, item: T, bytes: usize) -> Result<(), String> {
+        let QueueLimit {
+            what,
+            count,
+            bytes: most,
+        } = self.limit;
+        if self.held.len() >= count {
+            return Err(format!(
+                "over the limit: one call may ask for {count} {what}"
+            ));
+        }
+        if bytes > most - self.bytes {
+            return Err(format!(
+                "over the limit: the {what} of one call may be {most} bytes"
+            ));
+        }
+        self.bytes += bytes;
+        self.held.push(item);
+        Ok(())
+    }
+
+    /// Hand over what is held, leaving room for as much again.
+    pub(crate) fn take(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.held)
+    }
+}
+
+impl<T> std::ops::Deref for Queue<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.held
+    }
+}
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -105,6 +231,34 @@ mod tests {
     use super::*;
     use wasmtime::component::{Component, ComponentNamedList, Lift, Linker, Lower};
     use wasmtime::Store;
+
+    /// Each queue holds exactly its count and exactly its bytes, and refuses one more of
+    /// either by name. A refused item is not held, and taking what is held makes room again.
+    #[test]
+    fn a_queue_is_full_at_each_of_its_caps() {
+        for limit in [PATCHES, RAISES, LAUNCHES] {
+            let mut queue = Queue::new(limit);
+            for _ in 0..limit.count {
+                queue.push((), 0).unwrap();
+            }
+            let why = queue.push((), 0).unwrap_err();
+            let named = format!("{} {}", limit.count, limit.what);
+            assert!(
+                why.starts_with("over the limit: ") && why.contains(&named),
+                "{why}"
+            );
+            assert_eq!(queue.take().len(), limit.count);
+
+            queue.push((), limit.bytes - 1).unwrap();
+            let why = queue.push((), 2).unwrap_err();
+            let named = format!("{} bytes", limit.bytes);
+            assert!(why.contains(limit.what) && why.contains(&named), "{why}");
+            queue.push((), 1).unwrap();
+            queue.push((), 1).unwrap_err();
+            assert_eq!(queue.take().len(), 2);
+            queue.push((), limit.bytes).unwrap();
+        }
+    }
 
     const TRAPS_AT_ONCE: &str = r#"
         (component

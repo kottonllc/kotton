@@ -18,6 +18,8 @@ use kotton_wire::runner::{RunnerHostCall, RunnerHostReply, RunnerMessage, Runner
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+use crate::limits::{FRAME_MAX, OVER_FRAME};
+
 /// The runner's stdin and stdout, owned once. Generic, so a test drives it in memory.
 pub struct RunnerChannel<R, W> {
     io: Mutex<Streams<R, W>>,
@@ -47,6 +49,58 @@ pub enum ChannelError {
     /// A line arrived that is not the frame it was read as. It says where in the line
     /// the decoder stopped, and not the decoder's words, which can quote the line.
     Undecodable { column: usize },
+    /// The frame would be longer than the 64 MiB a frame may be. None of it was written.
+    OverLimit,
+}
+
+/// `output` as one line of at most `most` bytes, its newline included. It is measured as it
+/// is encoded, so a frame that is refused is never held whole.
+fn encode(output: &RunnerOutput, most: usize) -> Result<Vec<u8>, ChannelError> {
+    struct UpTo {
+        line: Vec<u8>,
+        most: usize,
+        over: bool,
+    }
+    impl std::io::Write for UpTo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.most - self.line.len() {
+                self.over = true;
+                return Err(std::io::Error::other(OVER_FRAME));
+            }
+            self.line.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut to = UpTo {
+        line: Vec::new(),
+        most: most.saturating_sub(1),
+        over: false,
+    };
+    match serde_json::to_writer(&mut to, output) {
+        Ok(()) => {
+            to.line.push(b'\n');
+            Ok(to.line)
+        }
+        Err(_) if to.over => Err(ChannelError::OverLimit),
+        Err(e) => Err(ChannelError::Fault(format!("encode: {e}"))),
+    }
+}
+
+/// The frame that answers an op. An answer over the cap (`FRAME_MAX`) is not sent, and an
+/// error that names the cap is sent in its place, so an op always has its one answer.
+pub fn answer_frame(output: &RunnerOutput) -> Result<Vec<u8>, ChannelError> {
+    match encode(output, FRAME_MAX) {
+        Err(ChannelError::OverLimit) => encode(
+            &RunnerOutput::Error {
+                message: format!("over the limit: an answer may be {FRAME_MAX} bytes"),
+            },
+            FRAME_MAX,
+        ),
+        encoded => encoded,
+    }
 }
 
 impl std::fmt::Display for ChannelError {
@@ -57,6 +111,7 @@ impl std::fmt::Display for ChannelError {
             Self::Undecodable { column } => {
                 write!(f, "a frame that could not be decoded, at column {column}")
             }
+            Self::OverLimit => write!(f, "{OVER_FRAME}"),
         }
     }
 }
@@ -101,17 +156,15 @@ where
         }
     }
 
-    /// Write one frame to the daemon.
+    /// Answer an op: write [`answer_frame`] to the daemon.
     pub async fn emit(&self, output: &RunnerOutput) -> Result<(), ChannelError> {
-        Self::write(&mut *self.io.lock().await, output).await
+        let frame = answer_frame(output)?;
+        Self::write(&mut *self.io.lock().await, &frame).await
     }
 
-    async fn write(io: &mut Streams<R, W>, output: &RunnerOutput) -> Result<(), ChannelError> {
+    async fn write(io: &mut Streams<R, W>, frame: &[u8]) -> Result<(), ChannelError> {
         let fault = |e: std::io::Error| ChannelError::Fault(format!("write: {e}"));
-        let mut json =
-            serde_json::to_vec(output).map_err(|e| ChannelError::Fault(format!("encode: {e}")))?;
-        json.push(b'\n');
-        io.writer.write_all(&json).await.map_err(fault)?;
+        io.writer.write_all(frame).await.map_err(fault)?;
         io.writer.flush().await.map_err(fault)
     }
 
@@ -120,10 +173,12 @@ where
     /// The lock is held over both halves, so the reply read is the answer to the call
     /// written. The error is a sentence a port hands its app, and so it holds nothing a
     /// frame held: an op out of turn is named, and a line that would not decode is said
-    /// not to have.
+    /// not to have. A call over the frame cap is refused with nothing written.
     pub async fn round_trip(&self, call: RunnerHostCall) -> Result<RunnerHostReply, String> {
+        let frame =
+            encode(&RunnerOutput::HostCall { call }, FRAME_MAX).map_err(|e| e.to_string())?;
         let mut io = self.io.lock().await;
-        Self::write(&mut io, &RunnerOutput::HostCall { call })
+        Self::write(&mut io, &frame)
             .await
             .map_err(|e| format!("write host call: {e}"))?;
         match Self::read::<RunnerMessage>(&mut io).await {
@@ -241,7 +296,11 @@ pub(crate) mod test_daemon {
 mod tests {
     use super::test_daemon::{line, opened, writing, OPENED};
     use super::*;
-    use kotton_wire::runner::{RunnerInput, RunnerNetworkVerb};
+    use crate::limits::{LAUNCHES, PATCHES, RAISES};
+    use kotton_wire::runner::{
+        LaunchRequest, RunnerFileVerb, RunnerInput, RunnerNetworkVerb, SurfacePatch,
+    };
+    use kotton_wire::SurfaceHandle;
     use tokio::io::duplex;
 
     fn call() -> RunnerHostCall {
@@ -271,6 +330,70 @@ mod tests {
             !err.contains("4417"),
             "the app was shown the message: {err}"
         );
+    }
+
+    /// A frame is encoded up to its cap, newline included, and not a byte past it.
+    #[test]
+    fn a_frame_is_encoded_up_to_its_cap() {
+        let output = RunnerOutput::HostCall { call: call() };
+        let whole = encode(&output, FRAME_MAX).unwrap();
+        assert_eq!(whole.last(), Some(&b'\n'));
+        assert_eq!(encode(&output, whole.len()).unwrap(), whole);
+        assert!(matches!(
+            encode(&output, whole.len() - 1),
+            Err(ChannelError::OverLimit)
+        ));
+    }
+
+    /// The answer to a call that filled every queue, in the bytes JSON makes the longest,
+    /// is sent as it is. An answer that is over a frame goes as an error naming the cap.
+    #[test]
+    fn full_queues_fit_in_an_answer_and_a_larger_answer_is_an_error() {
+        let surface = SurfaceHandle::mint();
+        let (each, rest) = (PATCHES.bytes / PATCHES.count, PATCHES.bytes % PATCHES.count);
+        assert_eq!(rest, 0);
+        let patch = SurfacePatch {
+            surface,
+            patch: vec![0xff; each],
+        };
+        let launch = LaunchRequest {
+            app_nsid: "\u{1}".repeat(LAUNCHES.bytes / LAUNCHES.count),
+            name: Some(String::new()),
+            args: vec![],
+        };
+        let full = answer_frame(&RunnerOutput::MessageHandled {
+            patches: vec![patch; PATCHES.count],
+            launches: vec![launch; LAUNCHES.count],
+            raises: vec![surface; RAISES.count],
+        })
+        .unwrap();
+        assert!(full.starts_with(br#"{"result":"message_handled""#));
+        assert!(full.len() <= FRAME_MAX);
+
+        let message = "a".repeat(FRAME_MAX);
+        let frame = answer_frame(&RunnerOutput::Error { message }).unwrap();
+        let RunnerOutput::Error { message } = serde_json::from_slice(&frame).unwrap() else {
+            panic!("it is not an error")
+        };
+        assert!(
+            message.starts_with("over the limit: ") && message.contains(&FRAME_MAX.to_string()),
+            "{message}"
+        );
+    }
+
+    /// A call over a frame is refused with nothing written, so the next call has its own
+    /// answer.
+    #[tokio::test]
+    async fn a_call_over_a_frame_is_not_sent() {
+        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: opened() }));
+        let verb = RunnerFileVerb::Write {
+            path: "/notes/a".into(),
+            data: vec![0; FRAME_MAX / 4 * 3],
+        };
+        let err = channel.round_trip(RunnerHostCall::Files { verb }).await;
+        assert_eq!(err.unwrap_err(), OVER_FRAME);
+        channel.round_trip(call()).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), vec![call()]);
     }
 
     #[tokio::test]

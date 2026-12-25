@@ -71,12 +71,13 @@ fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
     (input, dir)
 }
 
-fn spawn(args: &[&str], env: &[(&str, &str)]) -> Child {
+fn spawn(args: &[&str], env: &[(&str, &str)], stderr: Stdio) -> Child {
     Command::new(env!("CARGO_BIN_EXE_kotton-runner"))
         .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(stderr)
         .spawn()
         .unwrap()
 }
@@ -88,9 +89,19 @@ impl Runner {
         env: &[(&str, &str)],
         change: impl FnOnce(&mut RunnerInput),
     ) -> Self {
+        Self::start_writing_to(Stdio::inherit(), component, env, change)
+    }
+
+    /// [`Self::start`], with the runner's standard error sent to `stderr`.
+    fn start_writing_to(
+        stderr: Stdio,
+        component: &[u8],
+        env: &[(&str, &str)],
+        change: impl FnOnce(&mut RunnerInput),
+    ) -> Self {
         let (mut input, files) = init(component);
         change(&mut input);
-        let mut child = spawn(&["--long-lived"], env);
+        let mut child = spawn(&["--long-lived"], env, stderr);
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut runner = Self {
@@ -276,6 +287,58 @@ fn an_app_that_grows_without_end_is_refused_at_the_cap() {
     assert_eq!(pages, 4 * 1024 * 1024 / 65_536);
 }
 
+/// The limit on an app's standard error, through the process: what it writes there is the
+/// runner's up to the cap, then one line that says so, and the app goes on.
+#[test]
+fn an_apps_standard_error_is_passed_on_up_to_its_cap() {
+    // 257 KiB of `!`, a kibibyte at a time; the cap is 256.
+    let app = guest::app_with_stderr(
+        r#"(local $left i32)
+           (call $open)
+           (memory.fill (i32.const 65536) (i32.const 33) (i32.const 1024))
+           (local.set $left (i32.const 257))
+           (loop $again
+             (call $complain (i32.const 65536) (i32.const 1024) (global.get $ret))
+             (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+             (br_if $again (local.get $left)))
+           (call $say (local.get $ptr) (local.get $len))"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stderr");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut runner = Runner::start_writing_to(file.into(), &app, &[], |_| {});
+    assert!(matches!(runner.answer(), RunnerOutput::Launched { .. }));
+    runner.message("!done");
+    assert_eq!(runner.said(), b"!done");
+    assert!(runner.ended());
+    let passed = std::fs::read_to_string(&path).unwrap();
+    let (app, marker) = passed.split_once('\n').unwrap();
+    assert_eq!(app, "!".repeat(256 * 1024));
+    assert!(
+        marker.starts_with("[over the limit: ") && marker.lines().count() == 1,
+        "{marker}"
+    );
+}
+
+/// The limit on one frame, through the process: a call larger than that is not sent, and the
+/// app is told which limit it was. The channel is whole after it.
+#[test]
+fn a_call_over_one_frame_is_refused_to_the_app_and_not_sent() {
+    // Twelve MiB of zero bytes, which JSON writes in six bytes each.
+    let app = guest::app(
+        r#"(import "kotton:app/surface" "[method]surface.set-title" (func $title (param i32 i32 i32 i32)))"#,
+        r#"(drop (memory.grow (i32.const 192)))
+           (call $title (global.get $first) (i32.const 131072) (i32.const 12582912) (global.get $ret))
+           (call $say (i32.load offset=4 (global.get $ret)) (i32.load offset=8 (global.get $ret)))"#,
+    );
+    let mut runner = Runner::launched(&app, &[], |_| {});
+    runner.message("!");
+    let said = String::from_utf8(runner.said()).unwrap();
+    assert!(said.starts_with("over the limit: "), "{said}");
+    runner.message("still here");
+    assert_eq!(runner.said(), b"still here");
+}
+
 /// A file is read by asking the daemon, at the path beneath the handle, and by nothing
 /// else: the person's directory is a path the runner was sent and does not open.
 #[test]
@@ -355,7 +418,7 @@ fn only_the_designated_app_is_given_the_desks_interfaces() {
 
 /// Run `input` in a runner that answers one op and ends.
 fn once(input: &[u8]) -> RunnerOutput {
-    let mut child = spawn(&[], &[]);
+    let mut child = spawn(&[], &[], Stdio::inherit());
     child.stdin.take().unwrap().write_all(input).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
