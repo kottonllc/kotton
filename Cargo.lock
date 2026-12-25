@@ -3716,6 +3716,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "kotton-crypto",
+ "kotton-proc",
  "kotton-schemas",
  "kotton-wire",
  "serde",

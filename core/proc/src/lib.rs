@@ -7,7 +7,7 @@
 
 pub mod provider;
 
-/// What a confined child is granted, and the one call that applies it.
+/// What a confined child is granted, and the call that applies it.
 ///
 /// `DEC-0074` — *an inference engine is a guest, and is confined like one* —
 /// names this crate as where process confinement lives. Two callers use it:
@@ -18,3 +18,5 @@ pub mod sandbox;
 
 pub use provider::*;
 pub use sandbox::{confine, Grant, Profile, Reach, SandboxError};
+#[cfg(windows)]
+pub use sandbox::{spawn_confined, ConfinedChild, ConfinedWaiter};

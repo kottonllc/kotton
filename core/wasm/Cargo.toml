@@ -51,5 +51,9 @@ wit-component = { version = "0.252", features = ["dummy-module"] }
 wit-parser = "0.252"
 tempfile = "3.8"
 
+# The confined spawn `tests/runner_confined.rs` starts the runner through.
+[target.'cfg(windows)'.dev-dependencies]
+kotton-proc = { path = "../proc" }
+
 [lints]
 workspace = true

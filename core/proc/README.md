@@ -47,10 +47,17 @@ stranger's weights.* The runner's caller refuses too on Linux (an architecture t
 not compiled for); on every other platform it does spawn, with wasmtime as the only layer, which is what every
 platform had before this crate had a sandbox: whether §1 reaches every guest app — and so
 the desktop itself, since the shell is a guest — is escalated to the owner on the Windows
-record below, and that is its default. The gaps are
-macOS
-and
-Windows.
+record below, and that is its default.
+
+**On Windows the sandbox comes with the spawn.** An AppContainer is attached as a process is
+created, which a `Command` cannot carry on stable Rust, so `confine` refuses there and
+`spawn_confined`, which exists on Windows alone, creates the child confined and returns it
+with its three pipes. The program starts whether or not the profile grants its image, since
+the image is opened by the caller at creation; the running child can open only what the
+profile grants. The child's three pipe ends are inheritable for the length of one process
+creation, so a caller that starts other processes at the same time by other means must
+serialise them with this call. The gaps are macOS, which has no provider, and the daemon's own launch
+on Windows, which does not call `spawn_confined` yet (kottonllc/kotton#1128).
 
 What it does **not** do: isolate GPU memory (`DEC-0074` §3 says so, and says it is a second
 mechanism), or close a descriptor the parent leaked.
