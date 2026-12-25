@@ -217,7 +217,8 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
                 }
             })
         }
-        // The answer has no place for a patch, so one committed here goes with the next op's.
+        // The answer has no place for a patch, so one committed here goes with the next op's,
+        // and counts toward that op's caps.
         RunnerOp::SurfaceError { reason } => match sandbox.on_surface_error(&reason).await {
             Ok(()) => RunnerOutput::SurfaceErrorHandled,
             Err(why) => error(format!("{name}: {why}")),

@@ -14,7 +14,9 @@
 //! it, and tells the app which kind came and nothing it held ([`unrelated_reply`]): the
 //! app is owed the answer to its own call and to no other.
 
-use kotton_wire::runner::{RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerOp, RunnerOutput};
+use kotton_wire::runner::{
+    RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerOp, RunnerOutput,
+};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -53,8 +55,46 @@ pub enum ChannelError {
     OverLimit,
 }
 
+/// The frame that asks the daemon for `call`, of at most `most` bytes. One that is over is
+/// refused before a file's bytes are encoded for it.
+fn call_frame(call: RunnerHostCall, most: usize) -> Result<Vec<u8>, ChannelError> {
+    let mut output = RunnerOutput::HostCall { call };
+    measure_write(&mut output, most)?;
+    encode(&output, most)
+}
+
+/// Refuse a file write whose frame would be over `most` bytes, without encoding the file.
+///
+/// A file's bytes cross as one base64 string, which is built whole before a byte of it is
+/// written. Its length follows from the file's, so the frame is measured as that length and
+/// the frame of the same write with no bytes in it. No other call has such a field.
+fn measure_write(output: &mut RunnerOutput, most: usize) -> Result<(), ChannelError> {
+    fn file(output: &mut RunnerOutput) -> Option<&mut Vec<u8>> {
+        match output {
+            RunnerOutput::HostCall {
+                call:
+                    RunnerHostCall::Files {
+                        verb: RunnerFileVerb::Write { data, .. },
+                    },
+            } => Some(data),
+            _ => None,
+        }
+    }
+    let Some(data) = file(output).map(std::mem::take) else {
+        return Ok(());
+    };
+    let string = data.len().div_ceil(3).saturating_mul(4);
+    encode(output, most.saturating_sub(string))?;
+    if let Some(field) = file(output) {
+        *field = data;
+    }
+    Ok(())
+}
+
 /// `output` as one line of at most `most` bytes, its newline included. It is measured as it
-/// is encoded, so a frame that is refused is never held whole.
+/// is encoded, and given up at the write that would pass `most`, so no more than that is held
+/// of the line. A file's base64 string is held whole beside it while it is written, and
+/// [`measure_write`] is what keeps one that will not fit from being made.
 fn encode(output: &RunnerOutput, most: usize) -> Result<Vec<u8>, ChannelError> {
     struct UpTo {
         line: Vec<u8>,
@@ -175,8 +215,7 @@ where
     /// frame held: an op out of turn is named, and a line that would not decode is said
     /// not to have. A call over the frame cap is refused with nothing written.
     pub async fn round_trip(&self, call: RunnerHostCall) -> Result<RunnerHostReply, String> {
-        let frame =
-            encode(&RunnerOutput::HostCall { call }, FRAME_MAX).map_err(|e| e.to_string())?;
+        let frame = call_frame(call, FRAME_MAX).map_err(|e| e.to_string())?;
         let mut io = self.io.lock().await;
         Self::write(&mut io, &frame)
             .await
@@ -297,9 +336,7 @@ mod tests {
     use super::test_daemon::{line, opened, writing, OPENED};
     use super::*;
     use crate::limits::{LAUNCHES, PATCHES, RAISES};
-    use kotton_wire::runner::{
-        LaunchRequest, RunnerFileVerb, RunnerInput, RunnerNetworkVerb, SurfacePatch,
-    };
+    use kotton_wire::runner::{LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch};
     use kotton_wire::SurfaceHandle;
     use tokio::io::duplex;
 
@@ -343,6 +380,30 @@ mod tests {
             encode(&output, whole.len() - 1),
             Err(ChannelError::OverLimit)
         ));
+    }
+
+    /// A write is measured to the byte without its file being encoded, whatever the base64
+    /// pads: a frame of exactly the cap passes, as it was, and a byte over is refused.
+    #[test]
+    fn a_write_is_measured_before_its_file_is_encoded() {
+        for len in [0, 1, 2, 3, 4, 3000] {
+            let call = RunnerHostCall::Files {
+                verb: RunnerFileVerb::Write {
+                    path: "/notes/\u{1}\"a\"".into(),
+                    data: vec![0xff; len],
+                },
+            };
+            let whole = encode(&RunnerOutput::HostCall { call: call.clone() }, FRAME_MAX).unwrap();
+            let mut output = RunnerOutput::HostCall { call: call.clone() };
+            measure_write(&mut output, whole.len()).unwrap();
+            assert_eq!(encode(&output, FRAME_MAX).unwrap(), whole);
+            let over = measure_write(&mut output, whole.len() - 1);
+            assert!(matches!(over, Err(ChannelError::OverLimit)));
+
+            assert_eq!(call_frame(call.clone(), whole.len()).unwrap(), whole);
+            let over = call_frame(call, whole.len() - 1);
+            assert!(matches!(over, Err(ChannelError::OverLimit)));
+        }
     }
 
     /// The answer to a call that filled every queue, in the bytes JSON makes the longest,
@@ -392,6 +453,7 @@ mod tests {
         };
         let err = channel.round_trip(RunnerHostCall::Files { verb }).await;
         assert_eq!(err.unwrap_err(), OVER_FRAME);
+        assert!(OVER_FRAME.contains(&FRAME_MAX.to_string()));
         channel.round_trip(call()).await.unwrap();
         assert_eq!(*asked.lock().unwrap(), vec![call()]);
     }

@@ -37,7 +37,8 @@ pub fn whole_world(name: &str) -> Vec<u8> {
 
 /// An app that tells the test what it was handed, by committing patches.
 ///
-/// - Launched, it commits `launched`. With launch arguments it answers `err("no")`.
+/// - Launched, it commits `launched`. With launch arguments it runs `extra` on that word and
+///   then answers `err("no")`.
 /// - On an input event it commits two bytes on the event's surface: which of its surfaces
 ///   that is, and which case of `input-event` it was.
 /// - A message is committed as it came, unless it is one of these. `loop` never returns.
@@ -118,6 +119,7 @@ fn app_of(resolve: &Resolve, world: WorldId, imports: &str, extra: &str) -> Vec<
     (call $say (i32.const 64) (i32.const 8))
     (if (result i32) (local.get $count)
       (then
+        (call $extra (i32.const 64) (i32.const 8))
         (i32.store8 (global.get $answer) (i32.const 1))
         (i32.store offset=4 (global.get $answer) (i32.const 80))
         (i32.store offset=8 (global.get $answer) (i32.const 2))

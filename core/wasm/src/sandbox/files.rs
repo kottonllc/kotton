@@ -82,8 +82,9 @@ impl DirHandle {
 /// What the app is told when the daemon could not do `verb` on `name`.
 ///
 /// `promised` is what the contract says the verb answers, and passes as it came. So does
-/// [`OVER_FRAME`], which the host says of a call it did not make. Any other words are the store's and can hold the path the handle does not tell, so they
-/// go to the log and the app is told which of its own names failed.
+/// [`OVER_FRAME`], which the host says of a call it did not make. Any other words are the
+/// store's and can hold the path the handle does not tell, so they go to the log and the app
+/// is told which of its own names failed.
 fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
     if words == OVER_FRAME || promised.contains(&words.as_str()) {
         return words;

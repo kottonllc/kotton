@@ -373,6 +373,18 @@ impl WasmSandbox {
         self.store.set_epoch_deadline(limits::call_deadline_ticks());
     }
 
+    /// How a call went, once nothing it asked for is left behind it. A call that failed is
+    /// answered with an error and no more, so what is held is dropped: none of it goes out
+    /// with the next call or counts toward that call's caps.
+    fn settled<T>(&mut self, ran: Result<T, SandboxError>) -> Result<T, SandboxError> {
+        if ran.is_err() {
+            self.take_patches();
+            self.take_launches();
+            self.take_raises();
+        }
+        ran
+    }
+
     /// Start the app on `surface`, the first it draws on.
     ///
     /// An `err` from the app is a launch that failed, in its own words
@@ -385,10 +397,13 @@ impl WasmSandbox {
         let held = self.store.data_mut().hold(surface);
         let first = held.map_err(wasmtime::Error::from)?;
         self.arm();
-        self.exports
+        let ran = self
+            .exports
             .call_on_launch(&mut self.store, first, &args)
-            .await?
-            .map_err(SandboxError::LaunchFailed)
+            .await
+            .map_err(SandboxError::from)
+            .and_then(|answered| answered.map_err(SandboxError::LaunchFailed));
+        self.settled(ran)
     }
 
     /// Give the app an input event on the surface it happened on.
@@ -406,16 +421,18 @@ impl WasmSandbox {
         };
         self.arm();
         let event = surface::input_event(event);
-        Ok(self
+        let ran = self
             .exports
             .call_on_input(&mut self.store, lent, &event)
-            .await?)
+            .await;
+        self.settled(ran.map_err(SandboxError::from))
     }
 
     /// Give the app a string. An `err` from the app is logged, and its sender not told.
     pub async fn on_message(&mut self, msg: &str) -> Result<(), SandboxError> {
         self.arm();
-        if let Err(said) = self.exports.call_on_message(&mut self.store, msg).await? {
+        let ran = self.exports.call_on_message(&mut self.store, msg).await;
+        if let Err(said) = self.settled(ran.map_err(SandboxError::from))? {
             let said = quoted_cut(&said);
             tracing::warn!(app_id = %self.store.data().app_id, %said, "on-message answered an error");
         }
@@ -423,18 +440,23 @@ impl WasmSandbox {
     }
 
     /// Tell the app the compositor rejected a patch.
+    ///
+    /// The daemon is not answered with what the app asks for here, so that stays held, counts
+    /// toward the next call's caps, and goes with that call's answer.
     pub async fn on_surface_error(&mut self, reason: &str) -> Result<(), SandboxError> {
         self.arm();
-        Ok(self
+        let ran = self
             .exports
             .call_on_surface_error(&mut self.store, reason)
-            .await?)
+            .await;
+        self.settled(ran.map_err(SandboxError::from))
     }
 
     /// Tell the app it is about to end. An `err` from the app is logged.
     pub async fn on_terminate(&mut self) -> Result<(), SandboxError> {
         self.arm();
-        if let Err(said) = self.exports.call_on_terminate(&mut self.store).await? {
+        let ran = self.exports.call_on_terminate(&mut self.store).await;
+        if let Err(said) = self.settled(ran.map_err(SandboxError::from))? {
             let said = quoted_cut(&said);
             tracing::warn!(app_id = %self.store.data().app_id, %said, "on-terminate answered an error");
         }

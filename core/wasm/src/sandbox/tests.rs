@@ -1154,6 +1154,78 @@ async fn a_call_past_a_queues_cap_is_told_so() {
     named(why, LAUNCHES.bytes, "launches");
 }
 
+/// A call that fails leaves nothing it asked for: none of it goes out with the next call, and
+/// the next call has the whole of each cap.
+#[tokio::test]
+async fn a_failed_call_leaves_nothing_held_or_counted() {
+    // It commits what it was given until it is refused, and traps on `!trap`.
+    let app = guest::app(
+        "",
+        r#"(loop $again
+             (call $say (local.get $ptr) (local.get $len))
+             (br_if $again (i32.eqz (i32.load8_u (i32.const 48)))))
+           (if (i32.eq (local.get $len) (i32.const 5)) (then (unreachable)))"#,
+    );
+    let mut sandbox = load(&app, Grants::default(), Ports::default())
+        .await
+        .unwrap();
+    // The app answers its launch with an error, and can be called again.
+    let args = vec![("path".to_string(), "a.md".to_string())];
+    let surface = SurfaceHandle::mint();
+    let failed = sandbox.on_launch(surface, args).await.unwrap_err();
+    assert!(matches!(failed, SandboxError::LaunchFailed(_)));
+    sandbox.on_message("!").await.unwrap();
+    let patches = sandbox.take_patches();
+    assert_eq!(patches.len(), PATCHES.count);
+    assert!(patches.iter().all(|p| p.patch == b"!"));
+
+    // A call that traps, with each queue holding something and the patches full.
+    let state = sandbox.store.data_mut();
+    state.pending_raises.push(surface, 1).unwrap();
+    let launch = LaunchRequest {
+        app_nsid: "a".into(),
+        name: None,
+        args: vec![],
+    };
+    state.pending_launches.push(launch, 1).unwrap();
+    sandbox.on_message("!trap").await.unwrap_err();
+    let state = sandbox.store.data_mut();
+    assert!(state.pending_patches.is_empty());
+    assert!(state.pending_raises.is_empty());
+    assert!(state.pending_launches.is_empty());
+}
+
+/// What an app commits when it is told of a rejected patch has no answer of its own to go
+/// with. It is held for the next call's, and counts toward that call's caps.
+#[tokio::test]
+async fn a_patch_committed_on_a_surface_error_goes_with_the_next_call() {
+    let mut sandbox = load(&guest::app("", ""), Grants::default(), Ports::default())
+        .await
+        .unwrap();
+    sandbox
+        .on_launch(SurfaceHandle::mint(), vec![])
+        .await
+        .unwrap();
+    sandbox.take_patches();
+    let half = "a".repeat(40_000);
+    sandbox.on_surface_error(&half).await.unwrap();
+    let state = sandbox.store.data_mut();
+    let rest = PATCHES.bytes - half.len();
+    let surface = SurfaceHandle::mint();
+    let patch = |len| SurfacePatch {
+        surface,
+        patch: vec![0; len],
+    };
+    let queue = &mut state.pending_patches;
+    queue.push(patch(rest + 1), rest + 1).unwrap_err();
+    queue.push(patch(rest - 4), rest - 4).unwrap();
+    sandbox.on_message("next").await.unwrap();
+    let went = sandbox.take_patches();
+    assert_eq!(went.len(), 3);
+    assert_eq!(went[0].patch, half.as_bytes());
+    assert_eq!(went[2].patch, b"next");
+}
+
 /// An app holds so many handles and no more, whatever they are of. A call refused for that
 /// leaves it holding what it held, and dropping one makes room for one.
 #[tokio::test]

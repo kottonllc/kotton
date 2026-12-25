@@ -1,17 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What bounds an app: its time and memory inside the engine, and what the host holds and
-//! writes for it outside.
+//! What bounds an app: its time and memory inside the engine, and what the host keeps and
+//! writes for it within one call.
 //!
 //! - **Time.** An [`EpochTicker`] thread advances the engine's epoch on a fixed tick, and
 //!   every call into the app sets a deadline ([`call_deadline_ticks`]). An app still
 //!   running at the deadline traps: the call answers an error and the host goes on.
 //! - **Memory.** [`store_limits`] caps the app's linear memory and tables. Growth past the
 //!   cap is refused, as it is when an operating system has no more to give.
-//!
 //! - **The host's side.** What a call queues ([`Queue`]), the handles an app holds
 //!   ([`HANDLES_MAX`]), one frame to the daemon ([`FRAME_MAX`]) and the app's standard error
-//!   ([`APP_STDERR_MAX`]) are each capped by a constant here. Together they keep an app's
-//!   cost to what it was given: nothing it does is held by the host without a bound.
+//!   ([`APP_STDERR_MAX`]) are each capped by a constant here.
+//!
+//! A queue is emptied into the answer to its call, or dropped when the call fails, so its caps
+//! are one call's. The exception is what an app asks for in `on-surface-error`: that has no
+//! answer to go in, so it stays held, counts toward the next call's caps and goes with that
+//! call's answer.
+//!
+//! # With every cap at its most
+//!
+//! For one app, beside its own memory in the engine, this process holds at most:
+//!
+//! - **205 MiB while the app calls the host:** 13 of queues (12 of patches, 1 of launches,
+//!   16 KiB of raises), 128 of the call's arguments, which is the engine's own default for one
+//!   call, and 64 of the frame. A file write that is sent holds 189: the queues, 48 of the
+//!   file, 64 of its base64 string and 64 of the frame.
+//! - **77 MiB while it answers:** the queues and the frame.
+//!
+//! The daemon, reading the frames this runner writes, holds at most:
+//!
+//! - **176 MiB for a file write:** 64 of the frame, 64 of the base64 string and 48 of the file.
+//! - **587 MiB for an answer with every queue full:** 55 of the frame, and 532 while it is
+//!   decoded, because each byte of a patch is a number in the JSON and is held as 32 bytes
+//!   until the whole answer is read.
+//!
+//! These count the bytes in a buffer; one that grew may have as much again reserved. The
+//! daemon's cap is on a frame's bytes and not on what they decode to.
+//!
+//! # Not bounded here
+//!
+//! What the daemon sends in answer to a call, a file read or a listing, has no cap of its own,
+//! and neither has what is made of it in either process. A call carries a whole file until the
+//! contract has ranged reads and writes. A file's name is bounded only as an argument, and is
+//! copied while it is resolved; those copies are not in the sums.
 //!
 //! `KOTTON_GUEST_CALL_DEADLINE_MS` (30 000 unset) and `KOTTON_GUEST_MEMORY_MAX_MB` (256
 //! unset) set the first two. The rest are constants and not settings.
@@ -45,9 +75,10 @@ pub(crate) const FRAME_MAX: usize = 64 * 1024 * 1024;
 /// What an app is told of a host call that would pass [`FRAME_MAX`]. Nothing was asked of
 /// the daemon.
 pub(crate) const OVER_FRAME: &str =
-    "over the limit: this call is larger than one frame to the daemon may be";
+    "over the limit: this call is larger than the 67108864 bytes one frame to the daemon may be";
 
-/// The patches one call may commit.
+/// The patches one call may commit, with any that `on-surface-error` left for it. So it is for
+/// [`RAISES`] and [`LAUNCHES`].
 ///
 /// A call renders once, or once for each of its surfaces, so thousands is far past any use.
 /// The 12 MiB is the patches' own bytes: a list of 10,000 rows at a kibibyte of elements each
