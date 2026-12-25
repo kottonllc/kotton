@@ -2023,10 +2023,10 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
 ///    warn if absent
 /// 4. If the id is installed, refuse unless the installed app and this one are signed by the
 ///    same publisher
-/// 5. Write `.wasm` bytes to `{base}/apps/{app_id}/app.wasm`
-/// 6. Insert row in `app_registry`, then write `{base}/apps/{app_id}/manifest.toml`
-/// 7. Remove the grants stored for the id, and register each `handler_for` NSID in
-///    `handler_registry`
+/// 5. Remove the grants and the approval recorded for the id, then write
+///    `{base}/apps/{app_id}/app.wasm` and `manifest.toml` beside it
+/// 6. Insert row in `app_registry`, with the approval
+/// 7. Register each `handler_for` NSID in `handler_registry`
 /// 8. Build + sign a `GrantEnvelope` over **`approved`** — never over what the
 ///    manifest declared
 /// 9. Persist the envelope in `app_grant_envelopes`
@@ -2123,6 +2123,11 @@ pub async fn app_install(
         }
     }
 
+    // An app reaches what a person approved for it. The grants and the approval recorded under
+    // this id go before anything is written, so an update that stops before its own approval is
+    // recorded leaves an app that reaches nothing.
+    ardb::clear_reach(user_db, &app_id).await?;
+
     // Create per-app directory and write files
     let wasm_path = wasm_path_for(base, &app_id);
     let manifest_path = manifest_path_for(base, &app_id);
@@ -2135,6 +2140,9 @@ pub async fn app_install(
         }
     }
     fs::write(&wasm_path, &wasm_bytes).await?;
+    // The manifest before the row: the approval and the bindings the row records are read
+    // against the manifest beside it, so they are recorded once it is there.
+    fs::write(&manifest_path, manifest_toml.as_bytes()).await?;
 
     // Capability strings for display. These describe what the app **holds** —
     // the approved set — not what it asked for. `manifest.toml` is written to
@@ -2177,15 +2185,6 @@ pub async fn app_install(
         bindings_json.as_deref(),
     )
     .await?;
-    // The manifest only once the row that goes with it is written: the bindings recorded
-    // with an approval are read against the manifest beside it, so an insert that fails
-    // leaves the old row beside the old manifest rather than beside this one. The insert
-    // needs nothing of the file but its path, which the row does not hold.
-    fs::write(&manifest_path, manifest_toml.as_bytes()).await?;
-
-    // An app reaches what a person approved for it: the grants stored under this id go
-    // before this approval's is stored, so its reach is this approval's alone.
-    grant_db::delete_envelopes_for_app(user_db, &app_id).await?;
 
     // Register handler_for entries in the handler registry
     for nsid in &manifest.app.handler_for {
@@ -2998,7 +2997,7 @@ pub async fn app_uninstall(
     hrdb::delete_all_for_app(user_db, &app_id).await?;
 
     // Remove all grant envelopes for this app (best-effort).
-    let _ = grant_db::delete_envelopes_for_app(user_db, &app_id).await;
+    let _ = grant_db::delete_envelopes_for_app(user_db.as_ref(), &app_id).await;
 
     tracing::info!(%app_id, "app uninstalled");
     Ok(UserResponse::AppUninstalled)
@@ -5491,6 +5490,9 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
 ///
 /// This is the handler for `AppRegisterBundle`. The bundle directory must
 /// exist on disk — the daemon stores the path, not the files.
+///
+/// Over an installed id it is refused, unless what is installed is a bundle of the same kind
+/// (dev or production), which it replaces: the grants stored for the id go first.
 pub async fn app_register_bundle(
     user_db: &Arc<SqlitePool>,
     app_id: String,
@@ -5508,6 +5510,17 @@ pub async fn app_register_bundle(
         )));
     }
 
+    let kind = if dev { "dev" } else { "production" };
+    if let Some(installed) = ardb::get_app(user_db, &app_id).await? {
+        if installed.bundle_path.is_none() || installed.dev != dev {
+            return Err(io::Error::other(format!(
+                "bundle refused: {app_id} is already installed, and not as a {kind} bundle — \
+                 uninstall it first with `app rm {app_id}`, which removes its data too"
+            )));
+        }
+    }
+    ardb::clear_reach(user_db, &app_id).await?;
+
     let installed_at = now_rfc3339();
     ardb::insert_bundle_app(
         user_db,
@@ -5521,7 +5534,6 @@ pub async fn app_register_bundle(
     )
     .await?;
 
-    let kind = if dev { "dev" } else { "production" };
     tracing::info!(%app_id, %version, %kind, "bundle app registered");
     Ok(UserResponse::AppBundleRegistered { app_id })
 }
@@ -9262,6 +9274,26 @@ desc    = "The folder this editor reads and saves files in."
         (rows, grants)
     }
 
+    /// What the ledger reaches when it is launched for the person, from what is recorded.
+    async fn reach_of_the_ledger(db: &Arc<SqlitePool>) -> PersonalReach {
+        let envelopes = grant_db::get_envelopes_for_app(db, LEDGER).await.unwrap();
+        let run = RunnerInput {
+            manifest_toml: String::new(),
+            wasm_path: String::new(),
+            app_data_path: String::new(),
+            envelopes,
+            approved: approved_for(db, LEDGER).await,
+            revoked_ids: vec![],
+            trusted_issuers: vec![],
+            kel_keys: vec![],
+            user_vfs_path: Some("/base/users/owner/data".into()),
+            occupant: false,
+            roots: None,
+            op: RunnerOp::Message { msg: String::new() },
+        };
+        PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap()
+    }
+
     /// Install the ledger signed by `first`, then hold that one signed by `second` is refused
     /// over it, and that nothing on disk or in the database changed.
     async fn refused_over(first: Option<u8>, second: Option<u8>) {
@@ -9319,28 +9351,82 @@ desc    = "The folder this editor reads and saves files in."
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
         install_at(tmp.path(), &db, ledger("2.0.0", b"two", Some(1)), b"two", "/journal").await.expect("updated");
 
-        let rows = recorded(&db).await.0;
-        let envelopes = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap();
+        let (rows, grants) = recorded(&db).await;
         assert_eq!((rows.len(), rows[0].1.as_str()), (1, "2.0.0"));
         assert_eq!(std::fs::read(wasm_path_for(tmp.path(), LEDGER)).unwrap(), b"two");
-        assert_eq!(envelopes.len(), 1, "the update's grant and no other: {envelopes:?}");
-        let run = RunnerInput {
-            manifest_toml: String::new(),
-            wasm_path: String::new(),
-            app_data_path: String::new(),
-            envelopes,
-            approved: approved_for(&db, LEDGER).await,
-            revoked_ids: vec![],
-            trusted_issuers: vec![],
-            kel_keys: vec![],
-            user_vfs_path: Some("/base/users/owner/data".into()),
-            occupant: false,
-            roots: None,
-            op: RunnerOp::Message { msg: String::new() },
-        };
-        let reach = PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap();
+        assert_eq!(grants.len(), 1, "the update's grant and no other: {grants:?}");
+        let reach = reach_of_the_ledger(&db).await;
         assert!(reach.allows(&CapabilityKind::Read, "/journal/a.md"));
         assert!(!reach.allows(&CapabilityKind::Read, "/notes/a.md"), "the update reaches what it was not approved for");
+    }
+
+    /// **An update that stops part-way leaves an app that reaches nothing**: its row is not
+    /// written, and no grant and no approval is recorded for the id. The same update, asked for
+    /// again, goes ahead with its own approval.
+    #[tokio::test]
+    async fn an_update_whose_insert_fails_leaves_the_app_with_no_approval() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        sqlx::query("CREATE TRIGGER full BEFORE INSERT ON app_registry BEGIN SELECT RAISE(ABORT, 'no room'); END")
+            .execute(db.as_ref())
+            .await
+            .unwrap();
+        let update = || install_at(tmp.path(), &db, ledger("2.0.0", b"two", Some(1)), b"two", "/journal");
+        let err = update().await.expect_err("the row is not written");
+        assert!(err.to_string().contains("no room"), "{err}");
+
+        let (rows, grants) = recorded(&db).await;
+        assert_eq!((rows.len(), rows[0].1.as_str(), rows[0].4.as_str()), (1, "1.0.0", ""), "no approval is recorded");
+        assert_eq!(grants, vec![]);
+        assert_eq!(ardb::get_bindings(&db, LEDGER).await.unwrap(), None);
+        let reach = reach_of_the_ledger(&db).await;
+        for path in ["/notes/a.md", "/journal/a.md"] {
+            assert!(!reach.allows(&CapabilityKind::Read, path), "{path} is reached");
+        }
+
+        sqlx::query("DROP TRIGGER full").execute(db.as_ref()).await.unwrap();
+        update().await.expect("the update asked for again");
+        assert!(reach_of_the_ledger(&db).await.allows(&CapabilityKind::Read, "/journal/a.md"));
+    }
+
+    /// Register `at` as the ledger's bundle.
+    async fn bundle(db: &Arc<SqlitePool>, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
+        let at = at.to_str().unwrap().to_owned();
+        app_register_bundle(db, LEDGER.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+    }
+
+    /// **A bundle over an installed id is refused**, over an app and over a bundle of the other
+    /// kind, and nothing recorded changes.
+    #[tokio::test]
+    async fn a_bundle_over_an_installed_id_of_another_kind_is_refused() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        for over_a_bundle in [false, true] {
+            if over_a_bundle {
+                app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+                bundle(&db, tmp.path(), "1.0.0", false).await.expect("a bundle over no app");
+            }
+            let before = recorded(&db).await;
+            let err = bundle(&db, tmp.path(), "2.0.0", true).await.expect_err("a dev bundle over an installed id");
+            assert!(err.to_string().contains(&format!("uninstall it first with `app rm {LEDGER}`")), "{err}");
+            assert_eq!(recorded(&db).await, before, "a refused bundle changed something");
+        }
+    }
+
+    /// **A bundle over its own row replaces it**, and the grants stored for the id go.
+    #[tokio::test]
+    async fn a_bundle_over_its_own_row_replaces_it_and_holds_no_grant() {
+        for dev in [false, true] {
+            let (tmp, db) = a_person_and_their_database().await;
+            bundle(&db, tmp.path(), "1.0.0", dev).await.expect("registered");
+            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+            let envelope =
+                build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked).unwrap();
+            grant_db::store_envelope(&db, LEDGER, &envelope).await.unwrap();
+            bundle(&db, tmp.path(), "2.0.0", dev).await.expect("registered again");
+            let (rows, grants) = recorded(&db).await;
+            assert_eq!((rows.len(), rows[0].1.as_str(), grants), (1, "2.0.0", vec![]));
+        }
     }
 
     /// **Uninstalling an app removes its data**, SQLite's files beside it with it and another
@@ -9372,7 +9458,7 @@ desc    = "The folder this editor reads and saves files in."
 #[cfg(test)]
 mod bound_from_record_tests {
     use super::{ardb, bound_from_record};
-    use kotton_schemas::{AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityShape};
+    use kotton_schemas::{ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityShape};
     use std::sync::Arc;
 
     fn shape(id: &str, access: &[CapabilityKind], default: &str) -> CapabilityShape {
@@ -9466,50 +9552,6 @@ mod bound_from_record_tests {
             .await
             .unwrap();
         assert_eq!(ardb::get_bindings(&pool, "com.example.torn").await.unwrap(), None);
-    }
-
-    /// **The manifest is written only once its row is**: an install whose insert fails
-    /// leaves the manifest already beside the old row as it was.
-    #[tokio::test]
-    async fn an_install_whose_insert_fails_leaves_the_old_manifest() {
-        let base = tempfile::tempdir().unwrap();
-        // An `app_registry` that says what is installed and has no column to insert a name in.
-        let pool = Arc::new(sqlx::SqlitePool::connect(":memory:").await.expect("in-memory db"));
-        sqlx::query("CREATE TABLE app_registry (app_id TEXT PRIMARY KEY, wasm_hash TEXT)")
-            .execute(pool.as_ref())
-            .await
-            .expect("create app_registry");
-        let manifest = |default: &str| {
-            format!(
-                "[app]\nid = \"com.example.order\"\nname = \"Order\"\nversion = \"1.0.0\"\n\n\
-                 [[capabilities]]\nid = \"home\"\ntype = \"vfs-tree\"\naccess = [\"read\"]\ndefault = \"{default}\"\n"
-            )
-        };
-        let on_disk = super::manifest_path_for(base.path(), "com.example.order");
-        std::fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
-        std::fs::write(&on_disk, manifest("/notes")).unwrap();
-        let moved = manifest("/moved");
-        let shapes = AppManifest::from_toml(&moved).unwrap().vfs_shapes();
-        let approved = ApprovedCapabilities::from_bindings(&shapes, &[], Vec::new()).unwrap();
-        let err = super::app_install(&pool, base.path(), "", moved, b"code".to_vec(), None, &NoSecrets, approved)
-            .await
-            .expect_err("an insert the table does not take");
-        assert!(err.to_string().contains("app_registry has no column"), "{err}");
-        assert_eq!(std::fs::read_to_string(&on_disk).unwrap(), manifest("/notes"));
-    }
-
-    struct NoSecrets;
-
-    impl kotton_sys::secret::SecretsStore for NoSecrets {
-        fn get_secret(&self, _k: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-            Ok(None)
-        }
-        fn set_secret(&self, _k: &str, _v: &str) -> kotton_sys::secret::SecretsResult<()> {
-            Ok(())
-        }
-        fn delete_secret(&self, _k: &str) -> kotton_sys::secret::SecretsResult<()> {
-            Ok(())
-        }
     }
 }
 

@@ -72,11 +72,12 @@ pub async fn delete_envelope(pool: &SqlitePool, envelope_id: &str) -> io::Result
     Ok(())
 }
 
-/// Delete all grant envelopes for `app_id` (called on uninstall).
-pub async fn delete_envelopes_for_app(pool: &SqlitePool, app_id: &str) -> io::Result<()> {
+/// Delete all grant envelopes for `app_id`, on a pool or within a transaction (an uninstall,
+/// and an install or an update before it writes anything).
+pub async fn delete_envelopes_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id: &str) -> io::Result<()> {
     sqlx::query("DELETE FROM app_grant_envelopes WHERE app_id = ?")
         .bind(app_id)
-        .execute(pool)
+        .execute(db)
         .await
         .map_err(|e| io::Error::other(format!("delete_envelopes_for_app: {e}")))?;
     Ok(())

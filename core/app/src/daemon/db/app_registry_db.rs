@@ -4,6 +4,7 @@
 //! The table is created by `migrations/0006_v0_6_app_registry.sql`.
 
 use super::db_err;
+use kotton_grant::daemon::db::grant_db;
 use kotton_wire::ipc::InstalledApp;
 use sqlx::{Row, SqlitePool};
 use std::io;
@@ -70,8 +71,22 @@ pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<bool> 
     Ok(result.rows_affected() > 0)
 }
 
+/// Remove what `app_id` may reach: the grants stored for it and the approval its row records,
+/// both or neither. An app whose row stays has no reach until an approval is recorded again.
+pub async fn clear_reach(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
+    let mut tx = db.begin().await.map_err(db_err)?;
+    grant_db::delete_envelopes_for_app(&mut *tx, app_id).await?;
+    sqlx::query(
+        "UPDATE app_registry SET approved_json = '', bindings_json = NULL, capabilities = '[]' WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)
+}
+
 /// Retrieve a single app. Returns `None` if not found.
-#[allow(dead_code)]
 pub async fn get_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Option<InstalledApp>> {
     let row = sqlx::query(
         "SELECT app_id, name, version, capabilities, installed_at, bundle_path, dev \
