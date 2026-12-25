@@ -12,11 +12,6 @@
 //! at seven call sites — moved into the trait's return type where it is stated
 //! once.
 //!
-//! A fourth blocker was smaller and stranger: `extension_registry_db` imported
-//! `db_err` from `app_registry_db`, which read as a domain coupling and would
-//! have become a cross-crate dependency for a two-line error mapper. It turned
-//! out **seven** modules each defined their own copy.
-//!
 //! ## Tables, and the one that stayed
 //!
 //! `app_registry_db`, `role_db` and `handler_registry_db` come along, per the

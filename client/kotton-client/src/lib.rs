@@ -5,7 +5,6 @@ mod app;
 mod connect;
 mod crypto;
 mod diag;
-mod extensions;
 mod filesystem;
 mod frost_orgs;
 mod grant;

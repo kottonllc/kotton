@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 200
+# variants: 197
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -148,15 +148,6 @@ DriveShow
     name: String
 DropTenant
     user_id: String
-ExtensionInstall
-    user_id: String
-    manifest_toml: String
-    wasm_bytes: Vec<u8>
-ExtensionList
-    user_id: String
-ExtensionRemove
-    user_id: String
-    extension_id: String
 GatewayBytes
     link: String
     #[serde(with = "crate::base64_bytes")]

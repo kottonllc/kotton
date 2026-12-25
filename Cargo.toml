@@ -58,7 +58,6 @@ members = [
     "core/grant",
     "core/msg",
     "core/app",
-    "core/outbound",
     "core/surface",
     "core/secret",
     "core/device",

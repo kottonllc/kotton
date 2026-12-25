@@ -4,7 +4,6 @@ use clap::Subcommand;
 mod config;
 mod contact;
 pub mod device;
-mod extension;
 mod frost_org;
 mod grant;
 mod handler;
@@ -24,7 +23,6 @@ mod vfs;
 pub mod whoami;
 pub use config::ConfigCommand;
 pub use contact::ContactCommand;
-pub use extension::ExtensionCommand;
 pub use frost_org::FrostOrgCommand;
 pub use grant::GrantCommand;
 pub use handler::HandlerCommand;
@@ -328,9 +326,6 @@ pub enum Commands {
     /// Grant management (revoke, import)
     #[command(subcommand)]
     Grant(GrantCommand),
-    /// Confined extensions (install, list, remove)
-    #[command(subcommand)]
-    Extension(ExtensionCommand),
     /// The people you can message — pair, join, list
     #[command(subcommand)]
     Contact(ContactCommand),

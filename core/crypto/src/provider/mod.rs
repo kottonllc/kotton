@@ -58,7 +58,7 @@ pub use pair_handle::{
     EPOCH_SECS, PAIR_HANDLE_INFO,
 };
 pub use pair_handshake::{
-    commit as pair_commit, derive_pair_keys, derive_session, hmac_sha256, hmac_sha256_var,
+    commit as pair_commit, derive_pair_keys, derive_session, hmac_sha256,
     verify_commitment,
     PairEphemeral, PairSession, EnrollmentSide, Transcript as PairTranscript,
 };

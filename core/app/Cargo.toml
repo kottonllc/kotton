@@ -12,10 +12,6 @@ kotton-diag = { path = "../diag" }
 kotton-grant = { path = "../grant" }
 kotton-identity = { path = "../identity" }
 kotton-wire = { path = "../wire" }
-# `extension_host` composes the network half of an extension's confinement
-# from `outbound`'s per-extension policy. The direction is safe: `outbound`
-# depends on `sys` and `crypto` only.
-kotton-outbound = { path = "../outbound" }
 thiserror = "2.0"
 kotton-schemas = { path = "../schemas" }
 kotton-sys = { path = "../sys" }
@@ -42,11 +38,6 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 # Test-only: the signatures a strict check refuses, for the tests that hold each check.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-# Test-only: `MemoryObjectStorage` backs the quarantine and extension-host
-# tests. Dev-only on purpose — this domain must not reach the object store in
-# production, which is what the `Host` trait each of those files takes exists
-# to prevent.
-kotton-store = { path = "../store" }
 # Test-only: `kel_store::save_chain`, which plants a key log for a case and is compiled for
 # cases alone.
 kotton-identity = { path = "../identity", features = ["test-support"] }

@@ -33,8 +33,8 @@ pub const REVISION: u32 = 1;
 /// install asks whether a grant already names the id being installed, so a grant to an
 /// app-shaped id passes to whatever app later installs under it
 /// (`TASK-a-schema-grant-to-an-id-no-app-holds-passes-to-the-next-install-under-it`). This one
-/// has a colon and no dot: an app's id is reverse-domain (`AppId::new` refuses the colon) and
-/// an extension's must contain a dot, so no manifest can take it, and the grant `records
+/// has a colon and no dot: an app's id is reverse-domain (`AppId::new` refuses the colon),
+/// so no manifest can take it, and the grant `records
 /// init` issues can only ever be the converter's.
 pub const PRINCIPAL: &str = "record-file:converter";
 
@@ -99,19 +99,14 @@ mod tests {
     use super::*;
     use kotton_schemas::{FieldType, SchemaDefinition};
 
-    /// **No app and no extension can be installed under the converter's principal**, so the
+    /// **No app can be installed under the converter's principal**, so the
     /// grant a person issues it cannot be inherited by an install.
     #[test]
     fn no_manifest_can_take_the_converters_principal() {
         let app = |id: &str| format!("[app]\nid = \"{id}\"\nname = \"X\"\nversion = \"0.1.0\"\n");
-        let ext = |id: &str| {
-            format!("[extension]\nid = \"{id}\"\nname = \"X\"\nversion = \"0.1.0\"\nclass = \"fetcher\"\n")
-        };
-        // The same manifests with an app-shaped id install, so the refusal below is the id's.
+        // The same manifest with an app-shaped id installs, so the refusal below is the id's.
         assert!(kotton_schemas::AppManifest::from_toml(&app("sh.kotton.record-file")).is_ok());
-        assert!(kotton_schemas::ExtensionManifest::from_toml(&ext("sh.kotton.record-file")).is_ok());
         assert!(kotton_schemas::AppManifest::from_toml(&app(PRINCIPAL)).is_err(), "an app took {PRINCIPAL}");
-        assert!(kotton_schemas::ExtensionManifest::from_toml(&ext(PRINCIPAL)).is_err(), "an extension took {PRINCIPAL}");
     }
 
     /// The JSON is the core set's `governance.record`, field for field, and every field a

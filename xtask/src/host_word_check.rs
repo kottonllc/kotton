@@ -85,7 +85,6 @@ pub const RUST_TREES: &[&str] = &[
     "core/msg/src",
     "core/net/src",
     "core/org/src",
-    "core/outbound/src",
     "core/pair/src",
     "core/peer/src",
     "core/proc/src",

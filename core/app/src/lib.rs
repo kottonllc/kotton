@@ -15,8 +15,4 @@
 //! decide.
 pub mod app_signature;
 pub mod daemon;
-pub mod extension_host;
-pub mod extension_install;
-pub mod fetch_session;
 pub mod provision;
-pub mod quarantine;

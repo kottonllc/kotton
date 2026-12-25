@@ -7,13 +7,12 @@
 //! `{base}/apps/{app_id}/app.wasm`.
 
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
 use ed25519_dalek::Signer as _;
 use hex;
 use kotton_common::crypto::kdf_labels;
-use kotton_crypto::DidKeyMethod;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
 use kotton_grant::daemon::db::grant_db;
 use kotton_schemas::{AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget};
@@ -192,7 +191,7 @@ pub trait AppHost: Send + Sync {
     /// This person's roots, as the occupant may read them (RFC-0071 R11–R16).
     ///
     /// **On the host because this domain may not reach the object store.**
-    /// `kotton-store` is a dev-dependency of `core/app` on purpose, and roots
+    /// `core/app` does not depend on `kotton-store` on purpose, and roots
     /// are the store's — so the daemon that holds a user's store answers, and
     /// this file asks. `base` and `own_aid` are passed in rather than looked
     /// up: the AID is identity's (RFC-0038) and this file already replays the
@@ -2185,48 +2184,6 @@ pub async fn app_install(
         capabilities: caps,
         bound,
     })
-}
-
-/// Verify that `sig_b64` is a valid Ed25519 signature over `BLAKE3(wasm_bytes)` by
-/// the DID key embedded in `publisher_did`.
-///
-/// **An extension's check, not an app's.** An app's publisher signs its manifest and its
-/// code together, checked by [`crate::app_signature::verify`]; what an extension's publisher
-/// signs is kottonllc/kotton#502's to settle, and until then an extension's message is this,
-/// the code's digest alone. `kuserd`'s extension install calls it through
-/// [`crate::extension_install::verify_package`].
-///
-/// The signature bytes are standard base64-encoded (not URL-safe). The BLAKE3 hash
-/// is represented as the 32-byte raw digest, not a hex string.
-pub fn verify_publisher_signature(
-    publisher_did: &str,
-    sig_b64: &str,
-    wasm_hash_hex: &str,
-) -> Result<(), String> {
-    // Decode the 32-byte BLAKE3 digest back from hex.
-    let hash_bytes: [u8; 32] = hex::decode(wasm_hash_hex)
-        .map_err(|e| format!("wasm_hash hex decode: {e}"))?
-        .try_into()
-        .map_err(|_| "wasm_hash is not 32 bytes".to_owned())?;
-
-    // Decode the base64-encoded signature.
-    let sig_bytes = BASE64_STD
-        .decode(sig_b64)
-        .map_err(|e| format!("signature base64 decode: {e}"))?;
-    let sig_array: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "signature is not 64 bytes".to_owned())?;
-    let signature = ed25519_dalek::Signature::from_bytes(&sig_array);
-
-    // Parse the DID and extract the Ed25519 public key.
-    let did = kotton_wire::did::Did::parse(publisher_did)
-        .map_err(|e| format!("invalid publisher DID: {e}"))?;
-    let verifying_key = DidKeyMethod::to_public_key(&did)
-        .map_err(|e| format!("could not extract public key from DID: {e}"))?;
-
-    verifying_key
-        .verify(&hash_bytes, &signature)
-        .map_err(|e| format!("signature verification failed: {e}"))
 }
 
 /// Re-hash the on-disk WASM binary for `app_id` and compare against the stored hash.
@@ -9732,50 +9689,5 @@ mod files_call_tests {
             .await
             .unwrap();
         assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
-    }
-}
-
-#[cfg(test)]
-mod publisher_signature_tests {
-    use super::verify_publisher_signature;
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
-    use ed25519_dalek::{Signer as _, SigningKey};
-    use kotton_crypto::ed25519::refused;
-    use kotton_crypto::DidKeyMethod;
-
-    const HASH: [u8; 32] = [0x5a; 32];
-
-    fn did_of(key: &SigningKey) -> String {
-        DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(key)).to_string()
-    }
-
-    #[test]
-    fn a_signature_over_the_digest_by_the_publisher_is_believed() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let sig = STANDARD.encode(key.sign(&HASH).to_bytes());
-        assert_eq!(verify_publisher_signature(&did_of(&key), &sig, &hex::encode(HASH)), Ok(()));
-    }
-
-    /// A publisher whose DID names no key is refused, for every key vector the rule refuses.
-    #[test]
-    fn a_publisher_did_that_names_no_key_is_refused() {
-        let sig = STANDARD.encode(refused::under_small_order_key_bytes());
-        for (name, bytes) in kotton_crypto::ed25519::refused_keys() {
-            let did = DidKeyMethod::spelled_over(&bytes).to_string();
-            let why = verify_publisher_signature(&did, &sig, &hex::encode(HASH)).unwrap_err();
-            assert!(why.starts_with("could not extract public key from DID"), "{name}: {why}");
-        }
-    }
-
-    /// A non-canonical signature by the publisher's own key is refused.
-    #[test]
-    fn a_non_canonical_signature_is_refused() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let did = did_of(&key);
-        for sig in refused::non_canonical(&key, &HASH) {
-            let sig = STANDARD.encode(sig.to_bytes());
-            assert!(verify_publisher_signature(&did, &sig, &hex::encode(HASH)).is_err());
-        }
     }
 }

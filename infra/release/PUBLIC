@@ -26,7 +26,7 @@ client/cli
 infra/relay
 
 # What they link: every workspace crate `cargo tree --edges normal,build` reaches from the
-# seven. `app`, `surface`, `msg`, `org`, `outbound`, `infer` and `grant` are here because
+# seven. `app`, `surface`, `msg`, `org`, `infer` and `grant` are here because
 # `kuserd` or `kvaultd` still links them, not because the release needs what they do.
 core/app
 core/common
@@ -42,7 +42,6 @@ core/ipc
 core/msg
 core/net
 core/org
-core/outbound
 core/pair
 core/peer
 core/proc

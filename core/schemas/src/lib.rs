@@ -29,7 +29,6 @@ pub mod canonical;
 pub mod capability;
 pub mod core;
 pub mod definition;
-pub mod extension_manifest;
 pub mod field;
 pub mod membership;
 pub mod model_manifest;
@@ -51,10 +50,6 @@ pub use capability::{
 };
 pub use core::CoreSchema;
 pub use definition::{DigestError, SchemaDefinition};
-pub use extension_manifest::{
-    CredentialSlot, ExtensionClass, ExtensionManifest, ExtensionManifestError,
-    ExtensionPublisher, NetworkDeclaration,
-};
 pub use field::{FieldType, SchemaField};
 pub use membership::{Ceremony, Member, Posture, Role};
 pub use model_manifest::{Licence, ModelFormat, ModelKind, ModelManifest};

@@ -73,16 +73,6 @@ const SAS_MODULUS: u64 = 1_000_000;
 /// without depending on `ring` directly. Used for the pairing confirmation MACs;
 /// generic enough to reuse elsewhere.
 pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    hmac_sha256_var(key, msg)
-}
-
-/// HMAC-SHA256 with a variable-length key.
-///
-/// The general primitive; [`hmac_sha256`] is the fixed-32-byte-key form used
-/// by the pairing MACs. Needed by derived-signature schemes whose keys are not
-/// 32 bytes — the extension credential oracle (RFC-0049) keys chained HMACs
-/// with secret material of arbitrary length, the way AWS SigV4 does.
-pub fn hmac_sha256_var(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let k = hmac::Key::new(hmac::HMAC_SHA256, key);
     let tag = hmac::sign(&k, msg);
     let mut out = [0u8; 32];

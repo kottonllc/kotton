@@ -225,40 +225,6 @@ pub struct InstalledApp {
     pub running: bool,
 }
 
-/// A confined extension installed on this device (RFC-0049 / RFC-0050).
-///
-/// Separate from [`InstalledApp`] because the two answer different questions: an
-/// app lists which of the user's data it may touch, an extension lists which
-/// *class* it is and where it may connect. Sharing a type would force one
-/// listing to render both consent stories.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstalledExtension {
-    /// Reverse-domain identifier; also names the extension's quarantine
-    /// namespace, which is why it is validated at install.
-    pub extension_id: String,
-    pub name: String,
-    pub version: String,
-    /// `"fetcher"` | `"storage-backend"` — selects the WIT world, and therefore
-    /// what the extension can reach at all.
-    pub class: String,
-    pub description: String,
-    /// BLAKE3 hex of the component, re-checked on load.
-    pub content_hash: String,
-    /// `None` when the package was unsigned.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub publisher_did: Option<String>,
-    /// The hosts this extension may reach, as consented. Empty means none —
-    /// absence is refusal, never permission.
-    #[serde(default)]
-    pub endpoints: Vec<String>,
-    /// Names of the credential slots the host holds for it. The secrets live in
-    /// the OS keychain and never appear here.
-    #[serde(default)]
-    pub credential_slots: Vec<String>,
-    /// Unix seconds.
-    pub installed_at: i64,
-}
-
 /// The largest object a `WriteFile` may declare.
 ///
 /// **This bounds disk, not memory.** A large file is streamed into the store as

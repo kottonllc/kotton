@@ -13,8 +13,8 @@
 //! (`kotton model add`), stores as a record and syncs to every device they own.
 //! That is the protocol's vocabulary — what crosses between processes and what
 //! is kept — so it lives beside the record schema it is the body of
-//! ([`crate::core`]'s `model`, under Kotton's publisher), as [`crate::AppManifest`] and
-//! [`crate::ExtensionManifest`] do. A test below holds the two field for field.
+//! ([`crate::core`]'s `model`, under Kotton's publisher), as [`crate::AppManifest`] does.
+//! A test below holds the two field for field.
 //!
 //! The inference runtime (`kotton-infer`) keeps a manifest type of its own,
 //! because its crate is held by `infer-check` to an allow-list of serde and

@@ -121,25 +121,15 @@ pub enum CapabilityTarget {
     AppLaunch,
     /// Render custom UI surfaces — `ui.custom`.
     Ui,
-    /// An extension's own quarantine namespace — `quarantine:<extension-id>`
-    /// (RFC-0049).
+    /// An extension's own quarantine namespace — `quarantine:<extension-id>`.
     ///
-    /// The landing zone a **fetcher** writes external content into. Deliberately
-    /// *not* a [`CapabilityTarget::Vfs`] grant, because its semantics are the
-    /// opposite of a path grant's: a fetcher may write here and read back **only
-    /// what it itself wrote**, and may reach nothing else in the store. Modelling
-    /// it as its own target keeps that asymmetry structural rather than a
-    /// convention some future call site could forget.
+    /// **Kept for the grant format alone.** A [`CapabilityTarget`] is inside a signed
+    /// `GrantEnvelope`, so a grant that names this target must still decode, verify and be
+    /// shown for what it is. Nothing here mints one, no request asks for one, and there is
+    /// no manifest key for it: `AppManifest::from_toml` rejects unknown capability keys.
     ///
-    /// The `extension_id` scopes the namespace, so one extension can never name
-    /// another's quarantine — the id is bound at grant issue time by the daemon,
-    /// never taken from the guest.
-    ///
-    /// There is deliberately **no manifest key** for this target: an author
-    /// declares the *fetcher class*, and the daemon mints the quarantine grant
-    /// against the id it verified at install. `AppManifest::from_toml` rejects
-    /// unknown capability keys, so an author cannot hand-write one naming
-    /// somebody else's namespace.
+    /// Its own target rather than a [`CapabilityTarget::Vfs`] grant: holding it reaches
+    /// nothing else in the store, and one extension's covers no other's.
     Quarantine { extension_id: String },
     /// Authority to admit a member to one root — `org.invite:<root>`, kind
     /// [`CapabilityKind::Use`] (RFC-0088 rule 5).
@@ -867,7 +857,7 @@ mod tests {
         ));
     }
 
-    // ── Quarantine (RFC-0049 fetcher class) ───────────────────────────────────
+    // ── Quarantine: kept for the grant format ─────────────────────────────────
 
     #[test]
     fn a_quarantine_grant_covers_only_its_own_extension() {
@@ -895,10 +885,9 @@ mod tests {
         );
     }
 
-    /// The asymmetry that makes a fetcher safe: holding quarantine grants gives
-    /// it no reach into the user's actual store, and a VFS grant does not
-    /// silently confer quarantine either. These are separate namespaces on
-    /// purpose (RFC-0049).
+    /// Holding quarantine grants gives no reach into the user's actual store, and
+    /// a VFS grant does not silently confer quarantine either. These are separate
+    /// namespaces on purpose.
     #[test]
     fn quarantine_and_vfs_grants_never_substitute_for_each_other() {
         let quarantine = CapabilityTarget::Quarantine {
@@ -941,8 +930,7 @@ mod tests {
     }
 
     /// An author cannot mint themselves a quarantine grant: there is no manifest
-    /// key for it, and unknown keys are rejected rather than ignored. The daemon
-    /// binds the namespace to the id it verified at install.
+    /// key for it, and unknown keys are rejected rather than ignored.
     #[test]
     fn quarantine_cannot_be_declared_in_a_manifest() {
         let err = crate::AppManifest::from_toml(
