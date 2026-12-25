@@ -189,7 +189,7 @@ async fn setup_machine(client: &mut KottonClient) -> anyhow::Result<Option<Strin
 /// that identity, acting as it.
 ///
 /// The ceremony issues this device a session (it authenticated by completing the
-/// FROST join), which the join keeps in the session cache — so we drop straight
+/// join), which the join keeps in the session cache — so we drop straight
 /// into the runtime as the joined identity.
 async fn join_identity(client: &mut KottonClient) -> anyhow::Result<Option<String>> {
     let name = prompt_line(&ui::ask("name this identity on this machine"))?;

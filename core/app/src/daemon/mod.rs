@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `app` domain's **daemon tier** — the IPC verbs, and the tables behind them.
 //!
-//! Moved here from `kuserd` 2026-08-21, following `org`, `grant` and `msg`.
+//! Moved here from `kuserd` 2026-08-21, following `grant` and `msg`.
 //!
 //! ## What had to happen first
 //!
@@ -15,7 +15,7 @@
 //! ## Tables, and the one that stayed
 //!
 //! `app_registry_db`, `role_db` and `handler_registry_db` come along, per the
-//! rule `org` established: a domain's daemon tier owns its own tables. The
+//! rule `grant` states: a domain's daemon tier owns its own tables. The
 //! **migrations stay** with the daemon — one numbered sequence against one
 //! database, and splitting a sequence across crates would make its ordering a
 //! function of the dependency graph.

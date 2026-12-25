@@ -41,8 +41,6 @@ curve25519-dalek = { workspace = true }
 # vectors and to `slh-dsa` (below) in its tests. Only the one parameter set; randomness is
 # handed in, so not its own generator.
 fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
-# FROST threshold signatures (Zcash Foundation, audited).
-frost-ed25519 = { workspace = true }
 thiserror = { workspace = true }
 zxcvbn = "3"
 

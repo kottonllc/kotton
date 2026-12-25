@@ -45,7 +45,6 @@ kotton-common = { path = "../common" }
 kotton-version = { path = "../version" }
 kotton-crypto = { path = "../crypto" }
 kotton-identity = { path = "../identity" }
-kotton-org = { path = "../org" }
 kotton-grant = { path = "../grant" }
 kotton-msg = { path = "../msg" }
 kotton-app = { path = "../app" }

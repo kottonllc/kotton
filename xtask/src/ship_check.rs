@@ -146,11 +146,6 @@ pub(crate) const NOT_THE_SYSTEMS: &[NotTheSystems] = &[
         cut: "kuserd links kotton-msg: place messaging in a repository, then cut it from the user daemon",
     },
     NotTheSystems {
-        name: "kotton-org",
-        belongs: "kotton-protocol's repository plan names no repository for orgs",
-        cut: "kuserd and kotton-peer link kotton-org: place orgs in a repository, then cut them from the system",
-    },
-    NotTheSystems {
         name: "kotton-infer",
         belongs: "the inference runtime is kotton-infer's",
         cut: "kuserd alone links kotton-infer, directly, for the inference channel's frames: it leaves when the daemon reaches inference over the protocol, through a sandbox host that spawns it (kottonllc/kotton#16, kottonllc/kotton#27); the wire, the device crate and the client name a model by kotton-schemas' manifest, so no other binary links it, the vault and the relay among them",

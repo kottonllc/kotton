@@ -260,46 +260,6 @@ pub struct InstalledModel {
     pub installed_at: String,
 }
 
-/// An org identity owned by this user.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrgEntry {
-    /// Fully-qualified `did:key:Ã¢â‚¬Â¦` of the org.
-    pub org_did: String,
-    /// Human-readable org name.
-    pub name: String,
-    /// Unix seconds when the org was created.
-    pub created_at: i64,
-}
-
-/// A grant issued by an org to a member.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrgGrantEntry {
-    /// The `did:key:Ã¢â‚¬Â¦` of the member who received this grant.
-    pub member_did: String,
-    /// The `GrantEnvelope.id` Ã¢â‚¬â€ used to revoke or track the grant.
-    pub envelope_id: String,
-    /// Unix seconds when the grant was issued.
-    pub issued_at: i64,
-}
-
-/// How `org.invite` on a new org-owned root reached the person who created it.
-///
-/// A plain org signs at once, and the envelope is held; a FROST org signs by quorum, so the
-/// person is handed the ceremony to run (`kotton org frost sign-contribute` on a co-signer,
-/// `sign-finalize` here) and holds the result with `kotton grant import`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum OrgRootDelegation {
-    /// Signed by the org and held by the person. The envelope's id.
-    Held { envelope_id: String },
-    /// A FROST signing session the person completes with a co-signer.
-    Ceremony {
-        session_id: String,
-        message_hex: String,
-        coordinator_id_hex: String,
-        coordinator_commitment_hex: String,
-    },
-}
-
 /// The status of a single recovery layer for a user's cryptographic identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryLayerStatus {

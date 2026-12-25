@@ -139,8 +139,7 @@
 //!
 //! **One form per side, keyed on what a span names.** The tree also stated the claim as
 //! "Returns `UserResponse::AppGrants`" (as a link), "always returned as `ChannelKeyGrantCreated {
-//! grant }`" and "Streaming: opens with" on verbs, and "Response to `OrgFrostNew`",
-//! "Returned by `SyncAwait`", "the reply to `DeviceName`" and "Result of `AppVerify`" on
+//! grant }`" and "Streaming: opens with" on verbs, and "Returned by `SyncAwait`", "the reply to `DeviceName`" and "Result of `AppVerify`" on
 //! answers. A reader of one form passes every other form unread, so a drifted doc could
 //! hide behind a synonym (kotton #369), and a list of words cannot close that: the next
 //! doc finds the next word. What made a check necessary was a second way of stating the
@@ -164,7 +163,7 @@
 //!
 //! **What it does not hold.** A bare answer name without a struct literal in a verb's doc
 //! ("Answers `ChannelSent`", a stream drawn as "`PairAdvertising` → `PairShowCode`"),
-//! since `Ok`, `Status` and `OrgList` are words, verbs and answers at once; docs that are
+//! since `Ok`, `Status` and `AppList` are words, verbs and answers at once; docs that are
 //! on neither a verb nor a `UserResponse` variant (a struct's, a pairing payload's, like
 //! `PairingPayload::BlindRelay`'s "returns `UserResponse::Error { message }`"); and the
 //! other response enums (below). The bare-name residue is kotton #385.
@@ -187,7 +186,7 @@
 //! code that answers, so a change that edits both wrongly passes. A handler-derived map was
 //! weighed and not built (kotton #369). The arms are not where a reader would want them:
 //! `UserRequest` is dispatched in `core/kuserd/src/agent/dispatch.rs`, and most arms call a
-//! function in a domain crate (`kotton_org::daemon::frost_orgs::org_frost_new`,
+//! function in a domain crate (`kotton_msg::daemon::messages::message_channel_create`,
 //! `kotton_app::daemon::apps::app_get_role`) returning `io::Result<UserResponse>`, often
 //! more than one variant (`AppRole` or `AppNotFound`, and `Error` everywhere). Deriving the
 //! map by text means following calls across a dozen crates; deriving it from types means a
@@ -2172,7 +2171,7 @@ F,
 /// A local act. Answered
 /// `OperatorForgotten`.
 G,
-//! Answered with `OrgRootCreated`.
+//! Answered with `RemoteAdded`.
 ";
         assert_eq!(
             claims(src),
@@ -2184,7 +2183,7 @@ G,
                 (11, "VaultCapacityResult"),
                 (13, "UserResponse::Status"),
                 (16, "OperatorForgotten"),
-                (18, "OrgRootCreated"),
+                (18, "RemoteAdded"),
             ])
         );
     }
@@ -2601,8 +2600,8 @@ pub enum Other {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let report = answer_report(&root);
         assert_eq!(report.findings, Vec::new());
-        assert!(report.claims >= 96, "read {} claims", report.claims);
-        assert!(report.answered_verbs >= 90, "read {} listed verbs", report.answered_verbs);
+        assert!(report.claims >= 90, "read {} claims", report.claims);
+        assert!(report.answered_verbs >= 83, "read {} listed verbs", report.answered_verbs);
     }
 
     /// The real recordings in this tree agree, so the gate starts green.

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The project's records in a root an org owns (RFC-0088, phase one).
+//! The project's records in a root the person is in (RFC-0088, phase one).
 //!
 //! ```no_run
-//! # async fn example(client: &mut kotton::KottonClient) -> std::io::Result<()> {
-//! let org = client.org_new("alice", "kotton").await?;
-//! let made = client.org_root_create("alice", &org, "kotton").await?;
-//! let report = kotton::records_import(client, "alice", &made.root, "records".as_ref()).await?;
-//! kotton::records_export(client, "alice", &made.root, "/tmp/records".as_ref()).await?;
+//! # async fn example(client: &mut kotton::KottonClient, root: &str) -> std::io::Result<()> {
+//! // `root` is the id of a root alice is in.
+//! let report = kotton::records_import(client, "alice", root, "records".as_ref()).await?;
+//! kotton::records_export(client, "alice", root, "/tmp/records".as_ref()).await?;
 //! # let _ = report;
 //! # Ok(())
 //! # }
@@ -33,18 +32,6 @@ use kotton_record_file::schema::PRINCIPAL;
 use serde_json::Value;
 
 use super::{KottonClient, UserRequest, UserResponse};
-pub use kotton_wire::ipc::OrgRootDelegation;
-
-/// What `OrgRootCreate` made.
-#[derive(Debug, Clone)]
-pub struct OrgRoot {
-    /// The root's id.
-    pub root: String,
-    /// Its owner — the org.
-    pub owner: String,
-    /// How `org.invite` on it reached the person.
-    pub delegation: OrgRootDelegation,
-}
 
 /// What an import did, row by row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,42 +48,6 @@ pub struct ImportReport {
 const PAGE: usize = 200;
 
 impl KottonClient {
-    /// Create a root owned by `org_did`, with this person as its first member, and have the
-    /// org delegate `org.invite` on it to them.
-    pub async fn org_root_create(&mut self, user_id: &str, org_did: &str, name: &str) -> io::Result<OrgRoot> {
-        match self
-            .client
-            .send(&UserRequest::OrgRootCreate {
-                user_id: user_id.to_owned(),
-                org_did: org_did.to_owned(),
-                name: name.to_owned(),
-            })
-            .await?
-        {
-            UserResponse::OrgRootCreated { root, owner, delegation } => Ok(OrgRoot { root, owner, delegation }),
-            UserResponse::Error { message } => Err(io::Error::other(message)),
-            got => Err(crate::protocol::unexpected(got)),
-        }
-    }
-
-    /// Admit `member` to `root` under this person's `org.invite` on it. Returns whether they
-    /// were newly added, and the membership grant's JSON.
-    pub async fn org_root_invite(&mut self, user_id: &str, root: &str, member: &str) -> io::Result<(bool, String)> {
-        match self
-            .client
-            .send(&UserRequest::OrgRootInvite {
-                user_id: user_id.to_owned(),
-                root: root.to_owned(),
-                member: member.to_owned(),
-            })
-            .await?
-        {
-            UserResponse::OrgRootInvited { added, grant_json, .. } => Ok((added, grant_json)),
-            UserResponse::Error { message } => Err(io::Error::other(message)),
-            got => Err(crate::protocol::unexpected(got)),
-        }
-    }
-
     /// Insert (or replace, by `record["id"]`) a record in `root`, as `app_id` where one is
     /// named — so under that app's schema grant.
     pub async fn record_insert_in(

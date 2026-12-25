@@ -689,9 +689,8 @@ mod packing_tests {
         assert_eq!(out.segments_subsumed, 1, "the pack pass appended a segment");
     }
 
-    /// A node holding the CEK but no `master_secret` — a blind storage node, a
-    /// FROST-joined device — packs and reads but appends no history. It could
-    /// not open a segment it wrote.
+    /// A node holding the CEK but no `master_secret` — a blind storage node — packs and reads
+    /// but appends no history. It could not open a segment it wrote.
     #[tokio::test]
     async fn a_runtime_without_master_secret_appends_no_history() {
         let temp = tempfile::tempdir().unwrap();

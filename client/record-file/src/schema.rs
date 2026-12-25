@@ -34,8 +34,8 @@ pub const REVISION: u32 = 1;
 /// app-shaped id passes to whatever app later installs under it
 /// (`TASK-a-schema-grant-to-an-id-no-app-holds-passes-to-the-next-install-under-it`). This one
 /// has a colon and no dot: an app's id is reverse-domain (`AppId::new` refuses the colon),
-/// so no manifest can take it, and the grant `records
-/// init` issues can only ever be the converter's.
+/// so no manifest can take it, and a grant to it can
+/// only ever be the converter's.
 pub const PRINCIPAL: &str = "record-file:converter";
 
 fn text(name: &str) -> Value {

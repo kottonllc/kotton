@@ -327,8 +327,8 @@ async fn a_record_put_on_one_device_is_read_on_another_by_way_of_personal_wherev
 }
 
 /// **The `record` verbs keep to Personal** (kotton #38, decision (b): records live in
-/// `personal` only). Alice is a member of her org's project root, made as `kotton records
-/// init` makes it, and a record of the schema is kept there. At her REPL, `record list` names
+/// `personal` only). Alice is a member of a project's root, which another identity owns,
+/// and a record of the schema is kept there. At her REPL, `record list` names
 /// only the record she put; `record get` and `record rm` of the project's record exit 1 as a
 /// missing id does; and the project's record is still there, in its root, untombstoned.
 #[tokio::test]
@@ -337,8 +337,7 @@ async fn the_record_verbs_reach_personal_and_no_other_root_the_person_is_in() {
     env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
     let recovery = env.client.add_recovery_phrase(USER).await.expect("add_recovery_phrase");
     env.client.login_with_recovery_key(&recovery, Some(USER.to_string()), None).await.expect("login");
-    let org = env.client.org_new(USER, "kotton").await.expect("org create");
-    let root = env.client.org_root_create(USER, &org, "kotton").await.expect("records init").root;
+    let root = crate::common::a_root_another_identity_owns(&env, USER);
     knows_the_schema(&mut env.client).await;
 
     let theirs = env

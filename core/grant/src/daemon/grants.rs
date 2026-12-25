@@ -57,10 +57,10 @@ pub async fn grant_revoke(pool: &SqlitePool, envelope_id: String) -> io::Result<
 /// 3. Verify that `issuer_did` is in the trusted-issuer registry.
 /// 4. Verify the Ed25519 signature.
 /// 5. Reject envelopes whose ID is in a revocation list — the caller's own
-///    (`pool`, per-user since RFC-0063 stage 3b-iii) **or** the org-side one
-///    (`org_revocations`, machine-wide with the rest of the org state until
-///    stage 3b-iv): an org's revocation of a member's envelope is the org's
-///    statement, recorded with org authority, and an import must honor it.
+///    (`pool`, per-user since RFC-0063 stage 3b-iii) **or** the machine-wide one
+///    (`org_revocations`), where an earlier build recorded an org's revocation of a
+///    member's envelope. Nothing here writes that list now; it is kept and read because
+///    a revocation recorded there is the org's statement, and an import must honor it.
 /// 6. Store in `imported_grant_envelopes`.
 pub async fn grant_import(
     pool: &SqlitePool,
@@ -203,6 +203,49 @@ mod signature_tests {
         for sig in refused::non_canonical(&issuer, canonical.as_bytes()) {
             e.issuer_signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
             assert!(!verify_envelope_signature(&e));
+        }
+    }
+
+    /// The tables an import reads and writes.
+    async fn lists() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        for table in [
+            "CREATE TABLE trusted_issuers (did TEXT PRIMARY KEY, added_at INTEGER NOT NULL)",
+            "CREATE TABLE revocation_list (envelope_id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)",
+            "CREATE TABLE imported_grant_envelopes (id TEXT PRIMARY KEY, issuer_did TEXT NOT NULL, \
+             subject_did TEXT NOT NULL, envelope_json TEXT NOT NULL, imported_at INTEGER NOT NULL)",
+        ] {
+            sqlx::query(table).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    /// An import honours a recorded revocation, in the person's own list and in the
+    /// machine-wide one alike; the same envelope, in neither, is imported.
+    #[tokio::test]
+    async fn an_envelope_revoked_in_either_list_is_not_imported() {
+        let issuer = SigningKey::from_bytes(&[1; 32]);
+        let mut e = envelope(DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(&issuer)));
+        e.issuer_signature = URL_SAFE_NO_PAD.encode(issuer.sign(e.canonical_json().unwrap().as_bytes()).to_bytes());
+        let json = serde_json::to_string(&e).unwrap();
+        for (own, machine_wide) in [(false, false), (true, false), (false, true)] {
+            let (pool, machine) = (lists().await, lists().await);
+            trust_add(&pool, e.issuer_did.to_string()).await.unwrap();
+            if own {
+                grant_db::revoke_envelope(&pool, &e.id).await.unwrap();
+            }
+            if machine_wide {
+                grant_db::revoke_envelope(&machine, &e.id).await.unwrap();
+            }
+            let answer = grant_import(&pool, &machine, json.clone()).await.unwrap();
+            if own || machine_wide {
+                assert!(
+                    matches!(&answer, UserResponse::Error { message } if message.contains("has been revoked")),
+                    "own {own}, machine-wide {machine_wide}: {answer:?}"
+                );
+            } else {
+                assert!(matches!(&answer, UserResponse::GrantImported { envelope_id } if *envelope_id == e.id), "{answer:?}");
+            }
         }
     }
 }

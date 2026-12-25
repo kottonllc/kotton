@@ -23,7 +23,6 @@ kotton = { path = "../kotton-client" }
 kotton-operator = { path = "../kotton-operator" }
 kotton-shell = { path = "../shell" }
 kotton-schemas = { path = "../../core/schemas" }
-kotton-record-file = { path = "../record-file" }
 kotton-crypto = { path = "../../core/crypto" }
 kotton-sys = { path = "../../core/sys" }
 kotton-common = { path = "../../core/common" }

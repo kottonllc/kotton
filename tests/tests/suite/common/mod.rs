@@ -890,7 +890,7 @@ pub async fn enroll_streamed_as(
         })
         .await;
         // The join issues this device a session (it authenticated by completing
-        // the FROST ceremony). Bind it to the client so downstream calls act as
+        // the ceremony). Bind it to the client so downstream calls act as
         // the joined identity — mirrors what the retired `node_join` SDK method
         // did on completion.
         if let Some(token) = session {
@@ -1609,6 +1609,25 @@ mod ceremony_reader_tests {
         ])
         .await;
     }
+}
+
+/// A second root in `user_id`'s set, which they are in and another identity owns, by its id:
+/// recorded in the set itself, as the daemon reads it on every request, since no verb makes a
+/// root. The person's session must be live, or their store is not open.
+pub fn a_root_another_identity_owns(env: &TestEnv, user_id: &str) -> String {
+    use kotton_store::runtime::roots::{Owner, Residency};
+    let aid = kotton_identity::kel_store::load_chain(&env.base_dir, user_id)
+        .expect("the person's chain")
+        .into_iter()
+        .next()
+        .expect("an inception event")
+        .aid
+        .to_string();
+    let store = env.users.get(user_id).expect("the person's store is open");
+    let binding = kotton_identity::provisioning::routing_binding(store.base_dir());
+    let mut set = store.roots(&aid, binding.as_deref()).expect("the person's roots");
+    let owner = Owner::Identity("did:key:z6MkTheProjectsOwnIdentity".into());
+    set.add("kotton", owner, vec![aid], Vec::new(), Residency::Full).expect("a second root")
 }
 
 // ── The schemas the suite publishes ──────────────────────────────────────────

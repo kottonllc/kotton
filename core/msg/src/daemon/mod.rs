@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `msg` domain's **daemon tier** — the IPC verbs.
 //!
-//! Moved here from `kuserd` 2026-08-21, following `core/org` and `core/grant`.
+//! Moved here from `kuserd` 2026-08-21, following `core/grant`.
 //!
 //! ## Why this one needed a trait first
 //!
-//! `org` and `grant` moved as they were: their handlers named nothing from the
+//! `grant` moved as it was: its handlers named nothing from the
 //! runtime crate. This file did — it took `&DeviceRuntime` *and* the daemon's
 //! residency map through fifteen signatures — so the move had to be preceded by
 //! naming what it actually used. Counted rather than assumed, that was six
@@ -18,7 +18,7 @@
 //!
 //! ## No tables
 //!
-//! Unlike `org` and `grant`, nothing here owns a table. Messages *are* records,
+//! Unlike `grant`, nothing here owns a table. Messages *are* records,
 //! so storage is the `record` domain's and reaches this crate through the host.
 //! A domain with no tables of its own is not an incomplete one — it means this
 //! domain's authority is over the *shape* of a message, not over a store.

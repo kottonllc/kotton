@@ -6,14 +6,12 @@ mod connect;
 mod crypto;
 mod diag;
 mod filesystem;
-mod frost_orgs;
 mod grant;
 mod identity;
 mod model;
 mod msg;
 mod net;
 mod peer;
-mod org;
 mod protocol;
 mod record;
 mod records;
@@ -35,17 +33,15 @@ pub use peer::Peer;
 pub use model::{hash_file, Model};
 pub use msg::Msg;
 pub use record::{ImportFormat, Record};
-pub use records::{records_export, records_import, ImportReport, OrgRoot, OrgRootDelegation};
+pub use records::{records_export, records_import, ImportReport};
 pub use surface::Surface;
 pub use store::Store;
 pub use sync::{DriveMoved, Sync};
 pub use net::{ForgottenCredential, InvitedMe, KeptCredential, LocalDoor, Net, NetworkStatusSummary};
-pub use org::Org;
-pub use frost_orgs::{org_grant_issue_full, OrgGrantIssueResult};
 pub use kotton_wire::ipc::{
     ConfigItem, CustodyState, EventEntry, HandlerEntry, InstalledApp,
-    InstalledModel, KeyHealth, LockMode, OrgEntry, OrgGrantEntry,
-    RecoveryLayerStatus, SchemaGrantEntry, SyncDirection, WindowStateDto,
+    InstalledModel, KeyHealth, LockMode, RecoveryLayerStatus, SchemaGrantEntry,
+    SyncDirection, WindowStateDto,
 };
 /// The manifest a model is installed with, carried unchanged from the person's
 /// file to the record in their store (RFC-0085).

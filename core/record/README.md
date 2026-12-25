@@ -56,8 +56,8 @@ to have read the drive. Nowhere does it find a record's fields, its id (as writt
 bytes) or its schema's identity.
 
 The log that rides in `personal` carries every root's rows this device holds, each with its
-root (`replication::log_records` exports the whole changeset): a record of an organisation's
-project written on this device rides there too, sealed under the person's `K_log`, readable by
+root (`replication::log_records` exports the whole changeset): a record of another
+root written on this device rides there too, sealed under the person's `K_log`, readable by
 the person's own devices and never by the root's other members. Of those rows, Personal's are
 the `record` verbs' to reach. A write that names no root is Personal's
 (`roots::RootAccess::write`). A request may also name Personal by the word
@@ -166,8 +166,8 @@ a root the person shares holds no key to that log and writes no segment a pass a
 (`client/shell/src/commands/record.rs`), one parser for the REPL and `kotton record`. Each
 verb is one request this crate's daemon handlers already answer: `RecordQuery` (for `list`,
 and for `get` by the record's id), `RecordInsert` and `RecordDelete`. **Each names Personal**
-(`PERSONAL_ROOT`), so a record in another root the person is a member of, such as an
-organisation's project, is not listed, read, written or removed by them. A schema is cited by
+(`PERSONAL_ROOT`), so a record in another root the person is a member of is not
+listed, read, written or removed by them. A schema is cited by
 its identity, `did:key:…/<name>`, or as `<petname>/<name>`, the person's own name for the key,
 resolved on the device (`kotton_shell::petnames`, the one parser and the one reader of
 petnames): `kotton/notes` on every device. Petnames are compared case and spacing aside: a

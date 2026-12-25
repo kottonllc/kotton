@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::{
     AppGrantEnvelope, ConfigItem, EventEntry, HandlerEntry, InstalledApp,
-    KeyHealth, LockMode,
-    OrgEntry,
-    OrgGrantEntry, OrgRootDelegation, SchemaGrantEntry, SyncDirection, SyncOutcome,
+    KeyHealth, LockMode, SchemaGrantEntry, SyncDirection, SyncOutcome,
     WindowStateDto,
 };
 use crate::peer::{EphemeralSession, MountConfig, PairedNode, SyncRule};
@@ -783,7 +781,7 @@ pub enum UserResponse {
     PairingComplete {
         node: PairedNode,
         /// A session token for the newly-joined device (the joiner side of
-        /// `DeviceJoin`): completing the FROST join cryptographically authenticates
+        /// `DeviceJoin`): completing the join cryptographically authenticates
         /// the device, so it is issued a session immediately (the device holds no
         /// mnemonic to log in with afterward). `None` for the issuer side, which
         /// keeps its existing session. (TERMINAL-RUNTIME-PIVOT.)
@@ -1222,114 +1220,6 @@ pub enum UserResponse {
         envelope_id: String,
     },
 
-    // -- Org identity Ã¢â‚¬â€ single-key (Step 9) ---------------------------------
-    /// A new org identity was created.
-    OrgCreated {
-        /// The `did:key:Ã¢â‚¬Â¦` of the new org.
-        org_did: String,
-    },
-    /// Metadata for a single org identity.
-    OrgInfo {
-        org_did: String,
-        name: String,
-        owner_did: String,
-        created_at: i64,
-    },
-    /// The list of org identities owned by this user.
-    OrgList {
-        orgs: Vec<OrgEntry>,
-    },
-    /// A `GrantEnvelope` was issued by the org. The full JSON is returned so
-    /// the caller can deliver it to the member out-of-band.
-    OrgGrantIssued {
-        envelope_id: String,
-        /// Full JSON serialisation of the signed `GrantEnvelope`.
-        envelope_json: String,
-    },
-    /// The list of grants issued by an org.
-    OrgGrantList {
-        grants: Vec<OrgGrantEntry>,
-    },
-    /// All outstanding envelopes for the member were revoked.
-    OrgMemberRemoved {
-        /// Number of envelopes that were revoked.
-        revoked_count: u32,
-    },
-    /// A root owned by an org was created. Answer to `OrgRootCreate`.
-    OrgRootCreated {
-        /// The new root's id — what `OrgRootInvite` and the record verbs' `root` name.
-        root: String,
-        /// The identity that owns it: the org, and never the person who asked.
-        owner: String,
-        /// How `org.invite` on the root reached the person.
-        delegation: OrgRootDelegation,
-    },
-    /// A member was admitted to a root an org owns. Answer to `OrgRootInvite`.
-    OrgRootInvited {
-        /// The identity admitted.
-        member: String,
-        /// `true` when they were not already a member.
-        added: bool,
-        /// The membership grant, as JSON: a `MembershipGrant` — the envelope that admits
-        /// them, and the `org.invite` it was issued under.
-        grant_json: String,
-    },
-
-    // -- Org identity Ã¢â‚¬â€ FROST multi-sig (Step 10) ----------------------------
-    /// A FROST org was created. Answer to `OrgFrostNew`.
-    ///
-    /// The initiator must securely deliver `shares[i].1` to participant `i+2`
-    /// (1-based index). Share at index 0 is for participant 2, etc.
-    OrgFrostCreated {
-        /// The `did:key:Ã¢â‚¬Â¦` of the new org.
-        org_did: String,
-        /// Key share blobs for non-initiator participants.
-        /// Each entry is `(participant_idx, key_package_hex)`.  Index starts at 2.
-        /// The initiator's share (index 1) is already stored in the daemon.
-        shares: Vec<(u16, crate::ipc::vault_request::SecretText)>,
-    },
-    /// A participant successfully joined a FROST org. Answer to `OrgFrostJoin`.
-    OrgFrostJoined {
-        /// The `did:key:Ã¢â‚¬Â¦` of the joined org.
-        org_did: String,
-    },
-    /// A FROST signing session was initiated. Answer to `OrgFrostSignBegin`.
-    ///
-    /// The coordinator prints `session_id`, `message_hex`, `my_id_hex`, and
-    /// `my_commitment_hex` and shares them with a co-signer so they can
-    /// contribute (see `OrgFrostSignContribute`).
-    OrgFrostSignSession {
-        /// Opaque session identifier.
-        session_id: String,
-        /// Raw bytes to be signed (hex-encoded).  Needed by the co-signer.
-        message_hex: String,
-        /// Coordinator's FROST `Identifier` (hex).  Needed by the co-signer.
-        coordinator_id_hex: String,
-        /// Coordinator's round-1 commitment (hex).  Needed by the co-signer.
-        coordinator_commitment_hex: String,
-    },
-    /// A co-signer completed their contribution. Answer to `OrgFrostSignContribute`.
-    ///
-    /// Return `cosigner_id_hex`, `cosigner_commitment_hex`, and
-    /// `cosigner_share_hex` to the coordinator so they can finalise (see
-    /// `OrgFrostSignFinalize`).
-    OrgFrostContributed {
-        /// Co-signer's FROST `Identifier` (hex).
-        cosigner_id_hex: String,
-        /// Co-signer's round-1 commitment (hex).
-        cosigner_commitment_hex: String,
-        /// Co-signer's round-2 signature share (hex).
-        cosigner_share_hex: crate::ipc::vault_request::SecretText,
-    },
-    /// The FROST signing ceremony completed and the grant was issued.
-    /// Answer to `OrgFrostSignFinalize`.
-    OrgFrostSigned {
-        /// The `GrantEnvelope.id` of the newly issued grant.
-        envelope_id: String,
-        /// Full JSON serialisation of the signed `GrantEnvelope`.
-        envelope_json: String,
-    },
-
     AppList {
         apps: Vec<InstalledApp>,
     },
@@ -1623,9 +1513,7 @@ variant_names!(UserResponse {
     SchemaQuotaUpdated, HandlerRegistered, HandlerUnregistered, HandlerInfo, HandlerNotFound,
     HandlerList, DefaultHandlerSet, AppInstalled, AppInstallPreview, AppGrants, AppUninstalled,
     ChannelCreated, AppVerifyResult,
-    TrustAdded, TrustRemoved, TrustedIssuers, GrantRevoked, GrantImported, OrgCreated, OrgInfo,
-    OrgList, OrgGrantIssued, OrgGrantList, OrgMemberRemoved, OrgRootCreated, OrgRootInvited,
-    OrgFrostCreated, OrgFrostJoined, OrgFrostSignSession, OrgFrostContributed, OrgFrostSigned,
+    TrustAdded, TrustRemoved, TrustedIssuers, GrantRevoked, GrantImported,
     AppList, AppRole, AppRoleSet, AppLaunched, AppNotFound, AppBundlePath, AppBundleRegistered,
     AppMessageDelivered, EventList, EventStream, EventStreamEnd, EventLogIntegrity,
     DaemonStatusInfo, SyncAck, VfsWatchReady, VfsWatchFailed, VfsChanged,
@@ -1825,10 +1713,8 @@ mod pair_advertising_tests {
 #[cfg(test)]
 mod secret_debug_tests {
     //! **No secret an answer hands back prints through `Debug`**: the
-    //! recovery phrase `AddRecoveryPhrase` returns, the FROST key shares and
-    //! signature share the org ceremony returns, every session token and the
-    //! ceremony token are `SecretText` — what it was on the wire, `<redacted>` in
-    //! a `{:?}`.
+    //! recovery phrase `AddRecoveryPhrase` returns, every session token and the ceremony
+    //! token are `SecretText` — what it was on the wire, `<redacted>` in a `{:?}`.
 
     use super::UserResponse;
     use crate::ipc::SecretText;
@@ -1854,23 +1740,6 @@ mod secret_debug_tests {
         hides(
             &UserResponse::RecoveryPhraseAdded { recovery_key: SecretText::new(phrase), copies_delivered_to: vec![] },
             &[phrase],
-        );
-        let (two, three) = ("5ec2e75a".repeat(8), "7a3e5ec2".repeat(8));
-        hides(
-            &UserResponse::OrgFrostCreated {
-                org_did: "did:key:z6Mk".into(),
-                shares: vec![(2, SecretText::new(two.clone())), (3, SecretText::new(three.clone()))],
-            },
-            &[&two, &three],
-        );
-        let signature_share = "c05e1a7e".repeat(8);
-        hides(
-            &UserResponse::OrgFrostContributed {
-                cosigner_id_hex: "02".into(),
-                cosigner_commitment_hex: "ab".into(),
-                cosigner_share_hex: SecretText::new(signature_share.clone()),
-            },
-            &[&signature_share],
         );
     }
 

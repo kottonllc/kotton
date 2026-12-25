@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 190
+# variants: 177
 ActiveSession
     user_id: String
 AppBundlePath
@@ -269,47 +269,6 @@ OperatorMinted
     key: String
 OperatorMints
     mints: Vec<crate::ipc::vault_request::MintWaiting>
-OrgCreated
-    org_did: String
-OrgFrostContributed
-    cosigner_id_hex: String
-    cosigner_commitment_hex: String
-    cosigner_share_hex: crate::ipc::vault_request::SecretText
-OrgFrostCreated
-    org_did: String
-    shares: Vec<(u16, crate::ipc::vault_request::SecretText)>
-OrgFrostJoined
-    org_did: String
-OrgFrostSignSession
-    session_id: String
-    message_hex: String
-    coordinator_id_hex: String
-    coordinator_commitment_hex: String
-OrgFrostSigned
-    envelope_id: String
-    envelope_json: String
-OrgGrantIssued
-    envelope_id: String
-    envelope_json: String
-OrgGrantList
-    grants: Vec<OrgGrantEntry>
-OrgInfo
-    org_did: String
-    name: String
-    owner_did: String
-    created_at: i64
-OrgList
-    orgs: Vec<OrgEntry>
-OrgMemberRemoved
-    revoked_count: u32
-OrgRootCreated
-    root: String
-    owner: String
-    delegation: OrgRootDelegation
-OrgRootInvited
-    member: String
-    added: bool
-    grant_json: String
 PairAdvertising
     code: crate::ipc::vault_request::SecretText
     expires_at: u64

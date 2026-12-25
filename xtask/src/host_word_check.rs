@@ -84,7 +84,6 @@ pub const RUST_TREES: &[&str] = &[
     "core/kvaultd/tests",
     "core/msg/src",
     "core/net/src",
-    "core/org/src",
     "core/pair/src",
     "core/peer/src",
     "core/proc/src",

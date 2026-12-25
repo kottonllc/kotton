@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `grant` domain's **daemon tier** — the IPC verbs, and the tables behind them.
 //!
-//! Moved here from `kuserd` 2026-08-20, following the pattern `core/org`
-//! established as the first domain of RFC-0080 step 8.
+//! Moved here from `kuserd` 2026-08-20 (RFC-0080 step 8).
 //!
 //! ## Why the tables came too
 //!
@@ -17,11 +16,10 @@
 //!
 //! The **migrations** did. They are one numbered sequence against a single
 //! per-user database, and splitting a sequence across crates would make its
-//! ordering a function of the dependency graph. `core/org` left `0013` and
-//! `0014` behind for the same reason. The split that matters is the one the org
-//! module states: *which* database is the daemon's decision (RFC-0063 scopes it
-//! per user), and *what is in it* is the domain's. So these functions take a
-//! `SqlitePool` rather than a path.
+//! ordering a function of the dependency graph. The split that matters is
+//! that *which* database is the daemon's decision (RFC-0063 scopes it per user),
+//! and *what is in it* is the domain's. So these functions take a `SqlitePool`
+//! rather than a path.
 //!
 //! ## Why this domain was ready
 //!
@@ -32,5 +30,4 @@
 //! `grant_db` and could not follow its own domain until this existed.
 pub mod db;
 pub mod grants;
-pub mod membership;
 pub mod schema_grants;

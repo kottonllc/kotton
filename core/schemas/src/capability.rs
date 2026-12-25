@@ -143,6 +143,9 @@ pub enum CapabilityTarget {
     /// it, so an app cannot ask for it and `AppManifest::from_toml` refuses the attempt.
     ///
     /// `root` is the root's id as its members' sets hold it.
+    ///
+    /// **Kept for the grant format alone**: a signed envelope that names it must still decode,
+    /// verify and be shown for what it is. Nothing here issues one or acts on one.
     OrgInvite { root: String },
     /// Membership of one root — `root.member:<root>`, kind [`CapabilityKind::Read`] — the
     /// grant that says an identity is in the root (R12: membership is who may read).
@@ -150,6 +153,8 @@ pub enum CapabilityTarget {
     /// Issued by the root's owner, or by a holder of [`CapabilityTarget::OrgInvite`] on the
     /// same root with the owner's envelope beside it. Like `OrgInvite`, it has no manifest
     /// key: membership is a person's, and a grant to software is not membership (Article IV).
+    ///
+    /// **Kept for the grant format alone**, as `OrgInvite` is: nothing here issues one.
     RootMember { root: String },
 }
 
