@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Unix-only, and not merely because the probes use Unix sockets: on a platform
-// where `confine` refuses there is nothing to measure through it. On Windows
-// the provider exists and `confine` cannot yet reach it, because a `Command`
-// cannot carry the attribute list an AppContainer is attached by
-// (`TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there`,
-// escalated). Until that is answered the same probes, including the Windows
-// arm of the one assertion here that is Unix-shaped, are unit tests beside the
-// provider in `src/provider/sandbox/windows.rs`, where the crate-private spawn
-// is reachable; this file gains a Windows arm when `confine` does.
+// where `confine` refuses there is nothing to measure through it. On Windows a
+// `Command` cannot carry the attribute list an AppContainer is attached by, so
+// the provider owns the spawn, and the same probes, including the Windows arm
+// of the one assertion here that is Unix-shaped, are unit tests beside it in
+// `src/provider/sandbox/windows.rs`.
 #![cfg(unix)]
 
 //! The sandbox, measured against the kernel rather than against its own

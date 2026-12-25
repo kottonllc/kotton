@@ -3,12 +3,6 @@
 // here because `windows-check` reads a file's first lines and cannot see a
 // parent's `mod` line.
 #![cfg(windows)]
-// Everything below but `confine` is reached only by this file's own probes until
-// the question escalated on
-// `TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there` is
-// answered — how the provider reaches a child that `confine` never sees. Scoped
-// to non-test builds so the probes still prove every item is used.
-#![cfg_attr(not(test), allow(dead_code))]
 // Allowed for the whole module rather than per function as `linux.rs` does it,
 // because here there is no function without a Win32 call in it; each `unsafe`
 // block still carries its own SAFETY line.
@@ -38,12 +32,15 @@
 //!    `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`: the container's SID and a
 //!    capability count of zero. The child's first token is the container's; it
 //!    was never anything else. `CREATE_SUSPENDED`, so its first thread has not
-//!    run an instruction; `bInheritHandles` false, so it inherits no handle
-//!    the parent marked inheritable; and `DETACHED_PROCESS`, so it does not
-//!    join the daemon's console, which would otherwise hand it working console
-//!    handles without any inheritance. What `bInheritHandles` does not reach
-//!    is not claimed: the probe `a_confined_process_has_no_console` measures
-//!    the console half, and nothing here measures more.
+//!    run an instruction; `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` naming the
+//!    child's ends of three pipes, its standard input, output and error, so it
+//!    inherits those and no other handle the parent marked inheritable; and
+//!    `DETACHED_PROCESS`, so it does not join the daemon's console, which would
+//!    otherwise hand it working console handles without any inheritance. What
+//!    the list does not reach is not claimed: the probe
+//!    `a_handle_the_parent_did_not_name_does_not_reach_the_child` measures the
+//!    inherited half, `a_confined_process_has_no_console` the console half, and
+//!    nothing here measures more.
 //! 3. **The suspended child is assigned to the job, then resumed.** A failure
 //!    at either step terminates it before it has run.
 //! 4. **When it is gone**, its ACEs are revoked and the container deleted
@@ -79,10 +76,12 @@
 //! list (`CommandExt::raw_attribute` is unstable, rust-lang/rust#114854), and
 //! Tokio's own documentation shows the same attachment only behind
 //! `tokio_unstable` and nightly. No attribute list means no AppContainer, and
-//! an ACE for a SID the child does not carry confines nothing — so `confine`
-//! returns [`SandboxError::Unsupported`] as it did before this file, and the
-//! question of how the provider reaches the child is escalated on the record
-//! above rather than answered here.
+//! an ACE for a SID the child does not carry confines nothing. So `confine`
+//! returns [`SandboxError::Unsupported`], and on Windows this provider owns the
+//! spawn instead: [`spawn_confined`](crate::sandbox::spawn_confined) takes the
+//! profile and the program, and returns the running child with the parent's
+//! ends of its three pipes. Nothing in the daemon calls it yet; that is
+//! kottonllc/kotton#1128.
 //!
 //! # What this does not do
 //!
@@ -97,11 +96,18 @@
 //! - **Propagating an entry beneath a large directory is a walk of that tree.**
 //!   `SetNamedSecurityInfoW` applies an inheritable entry to every existing
 //!   child, which is what makes a grant reach files already beneath it, and
-//!   costs one DACL write per file at spawn and again at revocation.
+//!   costs one DACL write per file at spawn and again at revocation. The test
+//!   `measure_granting_and_revoking_a_large_folder` prints what that costs.
+//! - **It names the handles its own child inherits, not another child's.** The
+//!   child's three pipe ends are inheritable for the length of one
+//!   `CreateProcessW` and closed in the parent straight after. A process this
+//!   one starts in that moment by a call that names no handle list, as
+//!   `std::process::Command` is, inherits them too.
 
 use super::appcontainer::{self, Plan, Target};
 use crate::sandbox::{Profile, SandboxError};
 use std::ffi::{c_void, OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -110,7 +116,10 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    LocalFree, SetHandleInformation, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
@@ -122,15 +131,16 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 // The pure half spells the SDK's constants itself so it can compile on Linux.
@@ -183,9 +193,10 @@ const _: () = {
     assert!(appcontainer::JOB_OBJECT_UILIMIT_EXITWINDOWS == job::JOB_OBJECT_UILIMIT_EXITWINDOWS);
 };
 
-/// `confine` refuses on Windows until the escalation is answered; see the
-/// module documentation. [`crate::sandbox::available`] says so.
-pub(crate) const AVAILABLE: bool = false;
+/// There is a sandbox here. It is reached by
+/// [`spawn_confined`](crate::sandbox::spawn_confined) and not by [`confine`],
+/// which refuses; see the module documentation.
+pub(crate) const AVAILABLE: bool = true;
 
 pub(crate) fn confine(
     _cmd: &mut tokio::process::Command,
@@ -246,17 +257,45 @@ impl Prepared {
         })
     }
 
-    /// Create `program` confined, run `args`, with `envs` added to this
-    /// process's environment.
-    ///
-    /// A failure here is a failed spawn, as `Command::spawn` returns one — an
-    /// image the container cannot open is `PermissionDenied`, as an image
-    /// Landlock denies is on Linux.
-    pub(crate) fn spawn(
+    /// [`Self::spawn`] with the child's standard input, output and error on
+    /// three pipes, whose other ends are returned.
+    pub(crate) fn spawn_piped(
         self,
         program: &Path,
         args: &[&str],
         envs: &[(&str, &str)],
+    ) -> io::Result<(Confined, ParentEnds)> {
+        let (ours, theirs) = pipes()?;
+        let confined = self.create(program, args, envs, Some(theirs))?;
+        Ok((confined, ours))
+    }
+
+    /// [`Self::create`] with no standard handle, for the probes, which answer
+    /// by exit code.
+    #[cfg(test)]
+    fn spawn(
+        self,
+        program: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> io::Result<Confined> {
+        self.create(program, args, envs, None)
+    }
+
+    /// Create `program` confined, run `args`, with `envs` added to this
+    /// process's environment. The child inherits `stdio` and no other handle,
+    /// and none at all without it; this process's copies are closed on every
+    /// path out.
+    ///
+    /// A failure here is a failed spawn, as `Command::spawn` returns one — an
+    /// image the container cannot open is `PermissionDenied`, as an image
+    /// Landlock denies is on Linux.
+    fn create(
+        self,
+        program: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdio: Option<ChildEnds>,
     ) -> io::Result<Confined> {
         let program_str = program.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "the program path is not UTF-16 clean")
@@ -274,25 +313,37 @@ impl Prepared {
         )))?;
         let environment = environment_block(envs)?;
 
-        let attributes = AttributeList::with_container(self.container.sid)?;
+        let attributes = AttributeList::new(
+            self.container.sid,
+            stdio.as_ref().map(ChildEnds::handles),
+        )?;
         // SAFETY: zeroed is the documented initial state of both structs.
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attributes.as_ptr();
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        if let Some(ends) = &stdio {
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = raw(&ends.stdin);
+            startup.StartupInfo.hStdOutput = raw(&ends.stdout);
+            startup.StartupInfo.hStdError = raw(&ends.stderr);
+            // Last before the creation: see "What this does not do".
+            ends.make_inheritable()?;
+        }
 
         // SAFETY: every pointer is to a buffer this frame owns and that
         // outlives the call — the two wide strings, the environment block, the
-        // attribute list and the SID it points at (held by `self`), and the
-        // two structs. `lpcommandline` is mutable because `CreateProcessW` may
-        // write to it, and it is.
+        // attribute list and what it points at (the SID held by `self`, the
+        // handles held by `stdio`), and the two structs. `lpcommandline` is
+        // mutable because `CreateProcessW` may write to it, and it is.
         let created = unsafe {
             CreateProcessW(
                 application.as_ptr(),
                 command_line.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                // With the list, exactly the handles it names; without, none.
+                i32::from(stdio.is_some()),
                 CREATE_SUSPENDED
                     | EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT
@@ -306,6 +357,9 @@ impl Prepared {
         if created == 0 {
             return Err(io::Error::last_os_error());
         }
+        // The child has its own now, and while this process holds one too the
+        // parent's end never reads an end of file.
+        drop(stdio);
         // SAFETY: `CreateProcessW` returned two fresh handles and nothing else
         // owns them.
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -322,30 +376,100 @@ impl Prepared {
 
         Ok(Confined {
             process,
+            id: info.dwProcessId,
             prepared: self,
         })
     }
 }
 
+/// This process's ends of the child's three pipes. None is inheritable.
+pub(crate) struct ParentEnds {
+    pub(crate) stdin: File,
+    pub(crate) stdout: File,
+    pub(crate) stderr: File,
+}
+
+/// The child's ends, held here only until it is created.
+struct ChildEnds {
+    stdin: OwnedHandle,
+    stdout: OwnedHandle,
+    stderr: OwnedHandle,
+}
+
+impl ChildEnds {
+    fn handles(&self) -> [HANDLE; 3] {
+        [raw(&self.stdin), raw(&self.stdout), raw(&self.stderr)]
+    }
+
+    /// Which a handle must be to be named in the attribute list.
+    fn make_inheritable(&self) -> io::Result<()> {
+        for handle in self.handles() {
+            // SAFETY: the handle is valid for as long as `self` is.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Three anonymous pipes. `std::io::pipe` is `CreatePipe` with no security
+/// attributes, so every end begins as one no child inherits.
+fn pipes() -> io::Result<(ParentEnds, ChildEnds)> {
+    let (child_in, our_in) = io::pipe()?;
+    let (our_out, child_out) = io::pipe()?;
+    let (our_err, child_err) = io::pipe()?;
+    Ok((
+        ParentEnds {
+            stdin: File::from(OwnedHandle::from(our_in)),
+            stdout: File::from(OwnedHandle::from(our_out)),
+            stderr: File::from(OwnedHandle::from(our_err)),
+        },
+        ChildEnds {
+            stdin: child_in.into(),
+            stdout: child_out.into(),
+            stderr: child_err.into(),
+        },
+    ))
+}
+
 /// A confined child and everything confining it.
 pub(crate) struct Confined {
     process: OwnedHandle,
+    id: u32,
     prepared: Prepared,
 }
 
 impl Confined {
     /// Block until the child exits, and return its exit code.
     pub(crate) fn wait(&self) -> io::Result<u32> {
-        // SAFETY: the handle is valid for as long as `self` is.
-        if unsafe { WaitForSingleObject(raw(&self.process), INFINITE) } != WAIT_OBJECT_0 {
+        wait_for(&self.process)
+    }
+
+    /// The child's exit code if it has exited, without waiting for it.
+    pub(crate) fn try_wait(&self) -> io::Result<Option<u32>> {
+        exit_within(&self.process, 0)
+    }
+
+    /// End everything in the job. The process may take a moment more to be
+    /// gone, which [`Self::wait`] waits out.
+    pub(crate) fn kill(&self) -> io::Result<()> {
+        // SAFETY: the job handle is valid for as long as `self` is.
+        if unsafe { TerminateJobObject(raw(&self.prepared.job), 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut code = 0u32;
-        // SAFETY: as above, and `code` is a valid out-pointer.
-        if unsafe { GetExitCodeProcess(raw(&self.process), &mut code) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(code)
+        Ok(())
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// A second handle on the process and on nothing that confines it, so
+    /// holding one keeps neither the job nor an entry alive.
+    pub(crate) fn process(&self) -> io::Result<OwnedHandle> {
+        self.process.try_clone()
     }
 
     /// The container's SID, for a test to look for its entries after the
@@ -354,6 +478,28 @@ impl Confined {
     fn sid_string(&self) -> String {
         self.prepared.container.sid_string()
     }
+}
+
+/// Block until `process` exits, and return its exit code.
+pub(crate) fn wait_for(process: &OwnedHandle) -> io::Result<u32> {
+    // `INFINITE` does not time out, so there is always a code.
+    exit_within(process, INFINITE)?.ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+}
+
+/// `process`'s exit code, or `None` if it is still running after `millis`.
+fn exit_within(process: &OwnedHandle, millis: u32) -> io::Result<Option<u32>> {
+    // SAFETY: the handle is valid for as long as the borrow is.
+    match unsafe { WaitForSingleObject(raw(process), millis) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut code = 0u32;
+    // SAFETY: as above, and `code` is a valid out-pointer.
+    if unsafe { GetExitCodeProcess(raw(process), &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(code))
 }
 
 /// Kill a child that was created but could not be confined, and return why.
@@ -435,6 +581,11 @@ struct Container {
     sid: PSID,
 }
 
+// SAFETY: `sid` points at memory `CreateAppContainerProfile` allocated for this
+// value alone. It is tied to no thread, is written by nothing after creation,
+// and is freed once, by the `Drop` of whichever thread holds the value.
+unsafe impl Send for Container {}
+
 impl Container {
     fn create(name: &str) -> io::Result<Self> {
         let name = wide(OsStr::new(name))?;
@@ -500,6 +651,10 @@ struct Grants {
     sid: PSID,
     paths: Vec<PathBuf>,
 }
+
+// SAFETY: `sid` is the [`Container`]'s, which [`Prepared`] holds beside this and
+// drops after it, so it moves with its owner and is read only while that lives.
+unsafe impl Send for Grants {}
 
 impl Grants {
     /// Add every entry in `plan`, or none: a failure part-way revokes the ones
@@ -656,21 +811,23 @@ fn create_job(limits: &appcontainer::JobLimits) -> io::Result<OwnedHandle> {
 
 // ── The attribute list ───────────────────────────────────────────────────────
 
-/// A `PROC_THREAD_ATTRIBUTE_LIST` holding one attribute: the container's SID
-/// with no capabilities.
+/// A `PROC_THREAD_ATTRIBUTE_LIST` holding the container's SID with no
+/// capabilities and, for a child given pipes, the handles it inherits.
 ///
-/// The list stores a pointer to the `SECURITY_CAPABILITIES` rather than a copy,
-/// so that struct is boxed here and lives exactly as long as the list.
+/// The list stores pointers to both values rather than copies, so they are
+/// boxed here and live exactly as long as the list.
 struct AttributeList {
     /// Points into `_buffer`, taken from it mutably once; the heap block does
     /// not move when this struct does.
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
     _buffer: Vec<usize>,
     _capabilities: Box<SECURITY_CAPABILITIES>,
+    _inherited: Option<Box<[HANDLE; 3]>>,
 }
 
 impl AttributeList {
-    fn with_container(sid: PSID) -> io::Result<Self> {
+    /// `inherited` must stay open until the process is created.
+    fn new(sid: PSID, inherited: Option<[HANDLE; 3]>) -> io::Result<Self> {
         let capabilities = Box::new(SECURITY_CAPABILITIES {
             AppContainerSid: sid,
             // No capability, so no network: the whole of this sandbox's
@@ -679,32 +836,47 @@ impl AttributeList {
             CapabilityCount: 0,
             Reserved: 0,
         });
+        let count = 1 + u32::from(inherited.is_some());
 
         let mut size = 0usize;
         // SAFETY: a null list with a size out-pointer is the documented size
         // query; it fails with ERROR_INSUFFICIENT_BUFFER and sets `size`.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
         // `usize`-sized elements so the buffer is pointer-aligned.
         let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
         // SAFETY: `buffer` is at least `size` bytes.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let this = Self {
             list,
             _buffer: buffer,
             _capabilities: capabilities,
+            _inherited: inherited.map(Box::new),
         };
-        // SAFETY: the list was initialised for one attribute; the value is the
-        // boxed struct, which `this` keeps alive as long as the list.
+        this.set(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            &*this._capabilities,
+        )?;
+        if let Some(handles) = &this._inherited {
+            this.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &**handles)?;
+        }
+        Ok(this)
+    }
+
+    /// Point `attribute` at `value`, which must be one of this struct's boxes.
+    fn set<T>(&self, attribute: u32, value: &T) -> io::Result<()> {
+        // SAFETY: the list was initialised for as many attributes as `new`
+        // sets; `value` is boxed in `self`, which keeps it alive and in place
+        // as long as the list.
         let ok = unsafe {
             UpdateProcThreadAttribute(
-                this.as_ptr(),
+                self.as_ptr(),
                 0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                (&*this._capabilities as *const SECURITY_CAPABILITIES).cast(),
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                attribute as usize,
+                (value as *const T).cast(),
+                std::mem::size_of::<T>(),
                 null_mut(),
                 null(),
             )
@@ -712,7 +884,7 @@ impl AttributeList {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(this)
+        Ok(())
     }
 
     fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
@@ -722,7 +894,7 @@ impl AttributeList {
 
 impl Drop for AttributeList {
     fn drop(&mut self) {
-        // SAFETY: initialised in `with_container`, deleted once.
+        // SAFETY: initialised in `new`, deleted once.
         unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
     }
 }
@@ -731,21 +903,20 @@ impl Drop for AttributeList {
 /// each test spawns this test binary confined and asks the operating system
 /// what it may do.
 ///
-/// Here rather than in `tests/sandbox.rs` because the spawn they need is
-/// crate-private until the escalation on
-/// `TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there` is
-/// answered, and an integration test can reach only the public surface. The
-/// ops mirror that file's; where a Windows probe measures something other
+/// Here rather than in `tests/sandbox.rs` because most of them need what an
+/// integration test cannot reach: a child with no standard handle at all, and
+/// the container's SID to look for its entries by. The ops mirror that file's; where a Windows probe measures something other
 /// than its Linux namesake, its comment says what and why.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::{spawn_confined, ConfinedChild};
     use std::io::ErrorKind;
 
     const EXIT_ALLOWED: u32 = 0;
     const EXIT_REFUSED: u32 = 3;
     /// A failure that was not a refusal, with the OS error in the low bits so
-    /// the parent can print it — the child is given no stderr.
+    /// the parent can print it — most probes are given no stderr.
     const EXIT_UNCLEAR: u32 = 0x1000_0000;
 
     const PROBE_VAR: &str = "KOTTON_SANDBOX_PROBE";
@@ -815,7 +986,27 @@ mod tests {
                 drop(unsafe { OwnedHandle::from_raw_handle(h) });
                 Ok(())
             }
+            // Whether this process holds, at that handle value, the file with that
+            // identity. Compared by identity because a value means something only
+            // in the process that holds it: here it may name another object.
+            Some(("holds", what)) => {
+                let (value, identity) = what.split_once('=').unwrap();
+                match file_identity(value.parse::<usize>().unwrap() as HANDLE) {
+                    Ok(found) if found == identity => Ok(()),
+                    _ => Err(io::Error::from(ErrorKind::PermissionDenied)),
+                }
+            }
             None => match op {
+                // Everything on standard input, back on standard output, and a word
+                // about it on standard error.
+                "echo" => {
+                    use std::io::{Read, Write};
+                    let mut heard = Vec::new();
+                    io::stdin().read_to_end(&mut heard)?;
+                    io::stdout().write_all(&heard)?;
+                    io::stdout().flush()?;
+                    writeln!(io::stderr(), "heard {} bytes", heard.len())
+                }
                 // Windows' private pair: an anonymous pipe, joined to itself
                 // and nameable by nothing. Allowed on purpose, as `socketpair`
                 // is on Linux.
@@ -866,13 +1057,35 @@ mod tests {
         Profile::nothing("sandbox-test").executing(test_binary())
     }
 
+    const PROBE_ARGS: [&str; 4] = ["--exact", PROBE_TEST, "--nocapture", "--test-threads=1"];
+
     fn spawn(profile: &Profile, op: &str) -> io::Result<Confined> {
         let prepared = Prepared::for_profile(profile).expect("the profile is enforceable here");
-        prepared.spawn(
-            &test_binary(),
-            &["--exact", PROBE_TEST, "--nocapture", "--test-threads=1"],
-            &[(PROBE_VAR, op)],
-        )
+        prepared.spawn(&test_binary(), &PROBE_ARGS, &[(PROBE_VAR, op)])
+    }
+
+    /// The probe through the public call, with its three pipes.
+    fn spawn_piped(profile: &Profile, op: &str) -> ConfinedChild {
+        spawn_confined(profile, &test_binary(), &PROBE_ARGS, &[(PROBE_VAR, op)])
+            .expect("the confined child started")
+    }
+
+    /// Which file `handle` is open on, if it is a file's: the volume's serial
+    /// number and the file's index on it.
+    fn file_identity(handle: HANDLE) -> io::Result<String> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        // SAFETY: a plain query. A value that is no handle here is an error,
+        // and the struct is a valid out-pointer.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(format!(
+            "{:x}-{:x}-{:x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        ))
     }
 
     /// The probe's exit code, whatever it is.
@@ -953,6 +1166,109 @@ mod tests {
     #[test]
     fn a_confined_process_has_no_console() {
         assert_eq!(probe(bare(), "console"), EXIT_REFUSED);
+    }
+
+    // ── The three pipes ──────────────────────────────────────────────────────
+
+    #[test]
+    fn what_the_child_is_sent_comes_back_on_its_pipes() {
+        use std::io::{Read, Write};
+        let mut child = spawn_piped(&bare(), "echo");
+        assert_eq!(child.id(), child_pid(&child), "id() is not the child's");
+
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"over the pipe and back").unwrap();
+        drop(stdin);
+
+        // The test harness writes to both streams around the probe. What each
+        // holds is short of a pipe's buffer, so one is read after the other.
+        let (mut out, mut err) = (String::new(), String::new());
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        let code = child.wait().unwrap();
+        assert_eq!(code, EXIT_ALLOWED, "stdout: {out}\nstderr: {err}");
+        assert!(out.contains("over the pipe and back"), "stdout: {out}\nstderr: {err}");
+        assert!(err.contains("heard 22 bytes"), "stdout: {out}\nstderr: {err}");
+        assert_eq!(child.try_wait().unwrap(), Some(EXIT_ALLOWED));
+    }
+
+    /// A caller may move the child to another thread to wait on it or drop it.
+    #[test]
+    fn a_confined_child_can_be_sent_to_another_thread() {
+        fn sent<T: Send>() {}
+        sent::<ConfinedChild>();
+    }
+
+    fn child_pid(child: &ConfinedChild) -> u32 {
+        use windows_sys::Win32::System::Threading::GetProcessId;
+        // SAFETY: a plain query on a handle the child holds open.
+        unsafe { GetProcessId(raw(&child.confined.process)) }
+    }
+
+    /// The child inherits the three handles the list names. Another the parent
+    /// holds inheritable is not at its value in the child, and the same probe
+    /// started by `Command`, which names no list, finds it there: so the
+    /// refusal is the list's and not the probe's.
+    #[test]
+    fn a_handle_the_parent_did_not_name_does_not_reach_the_child() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        let file = File::open(scratch("unnamed-handle").join("file")).unwrap();
+        let handle = file.as_raw_handle();
+        // SAFETY: the handle is `file`'s, open to the end of the test.
+        assert!(
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } != 0
+        );
+        let op = format!("holds:{}={}", handle as usize, file_identity(handle).unwrap());
+
+        let inherited = std::process::Command::new(test_binary())
+            .args(PROBE_ARGS)
+            .env(PROBE_VAR, &op)
+            .status()
+            .unwrap();
+        assert_eq!(
+            inherited.code(),
+            Some(EXIT_ALLOWED as i32),
+            "a child that does inherit the handle did not find it, so this probe shows nothing"
+        );
+
+        let mut child = spawn_piped(&bare(), &op);
+        for ours in [&child.stdin, &child.stdout, &child.stderr] {
+            let mut flags = 0u32;
+            // SAFETY: the handle is the child's to lend, and `flags` is a valid
+            // out-pointer.
+            let ok = unsafe {
+                GetHandleInformation(ours.as_ref().unwrap().as_raw_handle(), &mut flags)
+            };
+            assert!(ok != 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "the parent's end is inheritable");
+        }
+        assert_eq!(child.wait().unwrap(), EXIT_REFUSED);
+    }
+
+    /// A child ended while it runs, by [`ConfinedChild::kill`] and by dropping
+    /// it, leaves no entry; and a waiter held through either is answered.
+    #[test]
+    fn a_killed_childs_entries_are_gone() {
+        for killed in [true, false] {
+            let dir = scratch(if killed { "killed" } else { "dropped" });
+            // Its standard input is held open, so it is waiting there.
+            let child = spawn_piped(&bare().reading(&dir), "echo");
+            let sid = child.confined.sid_string();
+            assert!(dacl_names(&dir, &sid), "the grant was never written");
+            assert_eq!(child.try_wait().unwrap(), None, "the child ended by itself");
+
+            let waiter = child.waiter().unwrap();
+            let waiting = std::thread::spawn(move || waiter.wait());
+            if killed {
+                child.kill().unwrap();
+                assert_eq!(waiting.join().unwrap().unwrap(), 1);
+                drop(child);
+            } else {
+                drop(child);
+                waiting.join().unwrap().unwrap();
+            }
+            assert!(!dacl_names(&dir, &sid), "{sid} still has an entry on {}", dir.display());
+        }
     }
 
     // ── Other processes ──────────────────────────────────────────────────────
@@ -1085,6 +1401,85 @@ mod tests {
         assert_eq!(child.wait().unwrap(), EXIT_ALLOWED);
         drop(child);
         assert!(!dacl_names(&dir, &sid), "{sid} still has an entry on {}", dir.display());
+    }
+
+    // ── What a large folder costs ────────────────────────────────────────────
+
+    /// How long a grant on a folder of 10,000 files takes to write and to
+    /// revoke, flat and nested, beside a spawn that is granted no folder.
+    ///
+    /// A measurement: it asserts that the grant reached a file at the bottom
+    /// and nothing about time. The numbers go past the harness's capture, so a
+    /// green run's log has them, and into the job's summary where there is one.
+    /// Every grant this process makes takes one lock, so a row can include
+    /// another test's; each is measured three times.
+    #[test]
+    fn measure_granting_and_revoking_a_large_folder() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let flat = scratch("measure-flat");
+        for i in 0..10_000 {
+            File::create(flat.join(i.to_string())).unwrap();
+        }
+        let nested = scratch("measure-nested");
+        for i in 0..100 {
+            let dir = nested.join((i / 10).to_string()).join((i % 10).to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            for j in 0..100 {
+                File::create(dir.join(j.to_string())).unwrap();
+            }
+        }
+
+        let read = |path: PathBuf| format!("read:{}", path.display());
+        let cases = [
+            ("no folder", bare(), "pair".to_string()),
+            ("10,000 files in one folder", bare().reading(&flat), read(flat.join("9999"))),
+            (
+                "10,000 files in 100 folders, two levels down",
+                bare().reading(&nested),
+                read(nested.join("9").join("9").join("99")),
+            ),
+        ];
+        let mut table = String::from(
+            "### What a folder grant costs a confined spawn on Windows\n\n\
+             | Granted | Run | Prepare (the grant) | Create the process | Drop (the revoke) |\n\
+             |---|---|---|---|---|\n",
+        );
+        for (what, profile, op) in &cases {
+            for run in 1..=3 {
+                let start = Instant::now();
+                let prepared = Prepared::for_profile(profile).expect("the profile is enforceable");
+                let prepare = start.elapsed();
+
+                let start = Instant::now();
+                let child = prepared
+                    .spawn(&test_binary(), &PROBE_ARGS, &[(PROBE_VAR, op)])
+                    .expect("spawned");
+                let create = start.elapsed();
+                assert_eq!(child.wait().unwrap(), EXIT_ALLOWED, "{what}: {op}");
+
+                let start = Instant::now();
+                drop(child);
+                let revoke = start.elapsed();
+                table.push_str(&format!(
+                    "| {what} | {run} | {prepare:.1?} | {create:.1?} | {revoke:.1?} |\n"
+                ));
+            }
+        }
+
+        writeln!(io::stdout(), "\n{table}").unwrap();
+        if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(summary)
+                .unwrap()
+                .write_all(table.as_bytes())
+                .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&flat);
+        let _ = std::fs::remove_dir_all(&nested);
     }
 
     /// Whether `path`'s DACL, in SDDL, names `sid`.

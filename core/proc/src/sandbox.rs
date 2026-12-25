@@ -29,8 +29,8 @@
 //!
 //! # A sandbox is per-platform, and where there is none the answer is no
 //!
-//! [`confine`] returns [`SandboxError::Unsupported`] on an operating system
-//! `core/proc` has no profile for, and `kinferd`'s caller refuses to spawn.
+//! [`confine`] returns [`SandboxError::Unsupported`] on an operating system it
+//! has no sandbox to apply on, and `kinferd`'s caller refuses to spawn.
 //! `DEC-0074` §1 accepts that cost in as many words: *where Kotton cannot
 //! confine, it does not run a stranger's weights*. The alternative — spawning
 //! unconfined and logging about it — is the shape that makes a sandbox
@@ -44,7 +44,23 @@
 //! until it is made those platforms keep the one layer they always had. This
 //! module answers the same way either way; what a caller does with the answer
 //! is at the call site, where a reader can see it.
+//!
+//! # On Windows the sandbox comes with the spawn
+//!
+//! There a sandbox is attached as the process is created, which a `Command`
+//! cannot carry on stable Rust. So [`confine`] refuses on Windows, and
+//! `spawn_confined`, which exists on Windows alone, creates the child confined
+//! and returns it with its three pipes. Nothing in the daemon calls it yet
+//! (kottonllc/kotton#1128).
 
+#[cfg(windows)]
+use std::fs::File;
+#[cfg(windows)]
+use std::io;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// What a confined process may do with one path.
@@ -161,7 +177,7 @@ impl Profile {
 /// records exist to end.
 #[derive(Debug)]
 pub enum SandboxError {
-    /// This operating system has no profile in `core/proc`.
+    /// [`confine`] has no sandbox to apply on this operating system.
     ///
     /// `DEC-0074` §1: where Kotton cannot confine, it does not run a stranger's
     /// file. The remedy is a provider for the platform, not a flag.
@@ -211,8 +227,8 @@ impl std::fmt::Display for SandboxError {
         match self {
             Self::Unsupported { purpose, os } => write!(
                 f,
-                "{purpose} cannot be confined on {os}: core/proc has no sandbox for this platform, \
-                 and DEC-0074 §1 rules that where Kotton cannot confine it does not run a \
+                "{purpose} cannot be confined on {os}: core/proc has no sandbox to apply to a command \
+                 on this platform, and DEC-0074 §1 rules that where Kotton cannot confine it does not run a \
                  stranger's code"
             ),
             Self::Unavailable { purpose, reason } => write!(
@@ -261,11 +277,112 @@ pub fn confine(
     crate::provider::sandbox::confine(cmd, profile)
 }
 
+/// Start `program` confined to `profile`, with `args`, and with `envs` added to
+/// this process's environment.
+///
+/// The child inherits its ends of three pipes, its standard input, output and
+/// error, and no other handle of this process. It is confined before it runs an
+/// instruction, as [`confine`]'s child is on Linux.
+///
+/// The call blocks: a grant on a folder writes an entry on every file beneath
+/// it. Returns [`Err`] rather than starting a child that is not confined.
+#[cfg(windows)]
+pub fn spawn_confined(
+    profile: &Profile,
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<ConfinedChild, SandboxError> {
+    let prepared = crate::provider::sandbox::Prepared::for_profile(profile)?;
+    let (confined, ours) =
+        prepared
+            .spawn_piped(program, args, envs)
+            .map_err(|source| SandboxError::Refused {
+                purpose: profile.purpose().to_string(),
+                step: "creating the confined process",
+                source,
+            })?;
+    Ok(ConfinedChild {
+        confined,
+        stdin: Some(ours.stdin),
+        stdout: Some(ours.stdout),
+        stderr: Some(ours.stderr),
+    })
+}
+
+/// A child [`spawn_confined`] started, and what confines it.
+///
+/// Dropping it ends the child if it is still running, then removes what the
+/// profile granted. Like the spawn, that blocks for as long as a granted folder
+/// is large.
+#[cfg(windows)]
+pub struct ConfinedChild {
+    // First, so that a drop ends the child before its pipes close.
+    pub(crate) confined: crate::provider::sandbox::Confined,
+    /// This process's end of the child's standard input, until it is taken.
+    pub stdin: Option<File>,
+    /// This process's end of the child's standard output, until it is taken.
+    pub stdout: Option<File>,
+    /// This process's end of the child's standard error, until it is taken.
+    pub stderr: Option<File>,
+}
+
+#[cfg(windows)]
+impl ConfinedChild {
+    /// The child's process id.
+    pub fn id(&self) -> u32 {
+        self.confined.id()
+    }
+
+    /// The child's exit code if it has exited, without waiting for it.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        self.confined.try_wait()
+    }
+
+    /// Block until the child exits, and return its exit code.
+    ///
+    /// Closes [`stdin`](Self::stdin) first if it was not taken, as
+    /// `std::process::Child::wait` does, so that a child reading to the end of
+    /// it is not waited on for ever. An async caller uses [`Self::waiter`].
+    pub fn wait(&mut self) -> io::Result<u32> {
+        self.stdin = None;
+        self.confined.wait()
+    }
+
+    /// Something to wait on in another thread, `spawn_blocking`'s for one, while
+    /// this value stays where it can be killed or dropped.
+    pub fn waiter(&self) -> io::Result<ConfinedWaiter> {
+        self.confined.process().map(ConfinedWaiter)
+    }
+
+    /// End the child and everything in its job. It exits with code 1.
+    ///
+    /// Returns once the end is asked for; [`Self::wait`] returns once it is
+    /// done. Killing a child that has exited is not an error.
+    pub fn kill(&self) -> io::Result<()> {
+        self.confined.kill()
+    }
+}
+
+/// Waits for a [`ConfinedChild`] to exit, and does not keep it running:
+/// dropping the child ends it, and this is then answered.
+#[cfg(windows)]
+pub struct ConfinedWaiter(OwnedHandle);
+
+#[cfg(windows)]
+impl ConfinedWaiter {
+    /// Block until the child exits, and return its exit code.
+    pub fn wait(&self) -> io::Result<u32> {
+        crate::provider::sandbox::wait_for(&self.0)
+    }
+}
+
 /// Whether this build has a sandbox for the platform it is running on.
 ///
 /// For a test or a diagnostic to say *why* it is not running, rather than a
-/// caller to decide whether to bother — [`confine`] is the only thing that
-/// decides, and it decides by refusing.
+/// caller to decide whether to bother. What decides is the call that confines,
+/// and it decides by refusing: [`confine`], or on Windows `spawn_confined`,
+/// where this is true and [`confine`] refuses all the same.
 pub fn available() -> bool {
     crate::provider::sandbox::AVAILABLE
 }
