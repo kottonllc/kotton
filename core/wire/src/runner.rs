@@ -523,8 +523,10 @@ variant_names!(RunnerHostCall {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum RunnerFileVerb {
-    /// A file's whole contents.
-    Read { path: String },
+    /// At most `length` bytes of a file, from `offset`. Fewer only at the end of
+    /// the file, and none at or past it. The daemon holds a cap on `length` of
+    /// its own and refuses more.
+    Read { path: String, offset: u64, length: u32 },
     /// Create or overwrite a file. Sealed, blinded and packable exactly as a
     /// `kotton fs write` of the same path would be.
     Write {
@@ -538,8 +540,14 @@ pub enum RunnerFileVerb {
     /// `already exists` when anything is at the path. Write authority, as
     /// `Write` and `Delete` are.
     CreateDir { path: String },
-    /// The immediate children of a directory.
-    List { path: String },
+    /// At most `limit` immediate children of a directory, in the order of the
+    /// bytes of their names: those after the name `after`, or from the first.
+    /// The daemon holds a cap on `limit` of its own and refuses more.
+    List {
+        path: String,
+        after: Option<String>,
+        limit: u32,
+    },
     /// Whether a path names a file, a directory, or nothing — what the sandbox
     /// asks once per grant target, to shape the handle it mints (one file
     /// handed over, or a tree).
@@ -2025,15 +2033,22 @@ pub enum RunnerHostReply {
     OperatorsOk,
     /// An operator verb was refused, or `kdeviced` did not answer, in words.
     OperatorsFailed { message: String },
-    /// A file's contents, answering [`RunnerFileVerb::Read`].
+    /// The bytes of a file in the range asked for, answering
+    /// [`RunnerFileVerb::Read`].
     FileContent {
         #[serde(with = "crate::base64_bytes")]
         data: Vec<u8>,
     },
     /// A write or a delete was done.
     FileDone,
-    /// A directory's immediate children, answering [`RunnerFileVerb::List`].
-    FileEntries { entries: Vec<RunnerDirEntry> },
+    /// A page of a directory's children, answering [`RunnerFileVerb::List`].
+    /// `more` says that others come after the last of `entries`: a page can
+    /// stop short of its `limit`, before the reply would be over the daemon's
+    /// cap on its length.
+    FileEntries {
+        entries: Vec<RunnerDirEntry>,
+        more: bool,
+    },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
     /// The generation at which a file's current version entered the log,
@@ -2222,7 +2237,9 @@ pub struct SurfacePatch {
     /// Which of the instance's surfaces this patch paints.
     pub surface: crate::surface::SurfaceHandle,
     /// Format: first byte is version (`0x01` = full HTML string, `0x02` =
-    /// Dioxus mutation batch).
+    /// Dioxus mutation batch). Base64 on the wire, as a file's bytes are, so
+    /// that a frame decodes to no more patch than it is long.
+    #[serde(with = "crate::base64_bytes")]
     pub patch: Vec<u8>,
 }
 
@@ -2538,5 +2555,25 @@ mod operated_relay_tests {
         let json = serde_json::to_string(&said).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["no_key"], "a sentence", "{json}");
         assert_eq!(serde_json::from_str::<RunnerOperatedRelay>(&json).unwrap(), said);
+    }
+}
+
+#[cfg(test)]
+mod surface_patch_tests {
+    use super::*;
+
+    /// **A patch crosses as base64 and comes back as it was**, and a list of numbers is not a
+    /// patch, so a frame decodes to no more patch than it is long.
+    #[test]
+    fn a_patch_crosses_as_base64_and_as_nothing_else() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let patch = SurfacePatch { surface: crate::surface::SurfaceHandle::mint(), patch: bytes.clone() };
+        let mut json = serde_json::to_value(&patch).unwrap();
+        assert!(json["patch"].is_string(), "{json}");
+        let back: SurfacePatch = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((back.surface, back.patch), (patch.surface, bytes));
+
+        json["patch"] = serde_json::json!([1, 2, 3]);
+        assert!(serde_json::from_value::<SurfacePatch>(json).is_err());
     }
 }

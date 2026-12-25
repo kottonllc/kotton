@@ -62,9 +62,10 @@ never in the app's.
 
 An app's cost is to be bounded by what it was given, on the host's side of the contract as
 inside the engine. Beside the engine's limits on its memory, tables and time, there is a cap on
-what the host keeps and what the runner writes for an app within one call, and on what the
-daemon reads of a long-lived runner's frames and standard error. The numbers and the reason for
-each are constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
+what the host keeps and what the runner writes for an app within one call, on what one files
+call asks for, on what the daemon writes to a runner, and on what the daemon reads of a
+long-lived runner's frames and standard error. The numbers and the reason for each are
+constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
 `core/app/src/daemon/apps.rs`.
 
 | What is bounded | Cap | Past it |
@@ -73,13 +74,36 @@ each are constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RU
 | Raises one call asks for | 1024, and the bytes of as many handles | `raise` answers an error |
 | Launches one call asks for | 64, and 1 MiB | `launch` answers an error |
 | Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
+| Bytes one file read asks for | 4 MiB | `read` answers an error |
+| Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error |
+| A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
 | One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
 | An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
+| One frame the daemon writes to a runner | 16 MiB | an answer to a call is sent as a failure; an op is not sent, its call fails, and the instance goes on; an app whose first frame is over does not start |
+| One frame a long-lived runner reads from the daemon | 16 MiB | the runner says so on its standard error and ends |
 | One frame the daemon reads from a runner | 64 MiB | the runner is killed and its instance ends |
 | A long-lived runner's standard error, as the daemon logs it | 8 KiB a line, 1 MiB in all | a longer line is logged in pieces; past the total one line says so, and the rest is dropped |
 
-Each error names the cap it met. A file crosses to the daemon in base64, so the largest an app
-can write in one call is just under 48 MiB; a larger one is refused before it is encoded.
+Each error names the cap it met. The daemon holds the caps on a files call itself, whatever the
+runner sent, because the runner is where an app's code runs. This holds the clause *never weaken
+capability confinement*.
+
+**A file is read a range at a time and a folder listed a page at a time.** `read` answers the
+bytes asked for from an offset, fewer only at the end of the file. `list-entries` answers the
+children after a name, in the order of the bytes of their names, and a list shorter than was
+asked for is the last. The daemon ends a page where the frame that carries it would be over
+4 MiB, and the sandbox host asks on until it has what the app asked for.
+
+**A path is measured beneath the folder granted.** The sandbox host measures the name an app
+passes, before the folder's own path is put in front of it. The daemon measures the whole path
+the runner sent, against the cap added to the length of the longest path the app was granted, so
+with several grants it measures beneath the longest. Both measure the name a list starts after
+by itself, without the folder it is in. A child whose own name is over the cap is listed and
+cannot be named back, as a path or as `after`.
+
+**A write is still one call that carries the whole file.** It crosses to the daemon in base64,
+so the largest an app can write is just under 48 MiB; a larger one is refused before it is
+encoded.
 
 A call that fails leaves nothing in a queue. What an app asks for in `on-surface-error` has no
 answer to go in, so it goes with the next call's and counts toward that call's caps.
@@ -90,13 +114,15 @@ With every cap at its most, for one app and beside its own memory in the engine:
 |---|---|---|
 | The runner | the app calls the host | 205 MiB: 13 of queues, 128 of the call's arguments (the engine's own limit on one call), 64 of the frame |
 | The runner | a file write is sent | 189 MiB: 13 of queues, 48 of the file, 64 of its base64, 64 of the frame |
+| The runner | it takes a file read | 29 MiB: 13 of queues, 6 of the frame, 6 of the base64, 4 of the file |
 | The runner | it answers | 77 MiB: 13 of queues, 64 of the frame |
 | The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
-| The daemon | it reads an answer with every queue full | 587 MiB: 55 of the frame, 532 while it is decoded |
+| The daemon | it answers a read of a file already packed | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
+| The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
 
-The daemon's are for the frames the runner writes: its cap is on a frame's bytes, and not on
-what they decode to. A file's name is bounded only as an argument, and the copies made while it
-is resolved are not counted.
+The daemon's caps are on a frame's bytes, and not on what they decode to. What the store opens
+to answer a call is not counted: a file not yet packed is opened whole for each range of it, and
+a folder is listed whole for each page of it.
 
 ## Before unlock
 
@@ -151,10 +177,13 @@ and the trust of the daemon's own executable, and from nowhere else.
   and not by a store. A launch on a person's own PC, as an ordinary user, has not been run;
   [`windows.md`](windows.md) lists what that run is to hold.
 - The caps on what an app may cost (above) are each held by a test at its boundary, except that
-  the ending of a runner over its frame cap has a test on Unix only.
-- Owed before the switch is turned on: what the daemon sends a runner in answer to a call, a file
-  read or a listing, has no cap of its own, and one call carries a whole file until the contract
-  has ranged reads and writes.
+  the ending of a runner over its frame cap, and what the daemon does in place of a frame over
+  its own, have tests on Unix only. That an app whose first frame is over the cap does not start
+  has no launch test.
+- Owed before the switch is turned on: the store reads a file that is not yet packed whole for
+  each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
+  bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
+  it decodes it by kind.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
   wire are not yet cut to this page: the wire still names calls no world here has, and the

@@ -276,8 +276,9 @@ fn is_a_hand_over(path: &str) -> bool {
 
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
-    async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.store.read_file(path).await.map_err(|e| format!("{e:#}"))
+    async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        let read = self.store.read_file_range(path, offset, length.into()).await;
+        read.map(|(bytes, _total)| bytes).map_err(|e| format!("{e:#}"))
     }
 
     /// A write, and — when it lands in Inbox — the signal that a hand-over is
@@ -309,14 +310,25 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         self.store.create_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
-    async fn list(&self, path: &str) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
-        let children = self
+    /// The store lists a folder whole, so each page costs the whole listing.
+    async fn list(
+        &self,
+        path: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
+        let mut children = self
             .store
             .list_children(path)
             .await
             .map_err(|e| format!("{e:#}"))?;
+        // `str` is ordered by its bytes.
+        children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let from = after.map_or(0, |after| children.partition_point(|c| c.name.as_str() <= after));
         Ok(children
             .into_iter()
+            .skip(from)
+            .take(limit)
             .map(|c| kotton_wire::runner::RunnerDirEntry {
                 name: c.name,
                 is_dir: c.is_dir,
@@ -959,12 +971,54 @@ mod tests {
         .unwrap();
         let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
         tree.create_dir("/notes/trip").await.expect("made");
-        let listed = tree.list("/notes").await.unwrap();
+        let listed = tree.list("/notes", None, 9).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].is_dir && listed[0].name == "trip", "{listed:?}");
-        assert!(tree.list("/notes/trip").await.unwrap().is_empty());
+        assert!(tree.list("/notes/trip", None, 9).await.unwrap().is_empty());
         assert_eq!(tree.kind("/notes/trip").await.unwrap(), Some(RunnerPathKind::Dir));
         assert_eq!(tree.create_dir("/notes/trip").await, Err("already exists".to_string()));
+    }
+
+    /// **A file and a folder larger than one call are read whole from the person's store**, a
+    /// range and a page at a time. The file is over the 4 MiB one read may ask for.
+    #[tokio::test]
+    async fn a_file_is_read_in_ranges_and_a_folder_in_pages() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        const READ: u32 = 4 * 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
+
+        let film: Vec<u8> = (0..READ + 5).map(|i| (i % 251) as u8).collect();
+        tree.write("/film", &film).await.expect("write");
+        let first = tree.read("/film", 0, READ).await.unwrap();
+        let rest = tree.read("/film", READ.into(), READ).await.unwrap();
+        assert_eq!((first.len(), rest.len()), (READ as usize, 5));
+        assert!([first, rest].concat() == film, "the ranges are not the file");
+        for past in [film.len() as u64, film.len() as u64 + 1, u64::MAX] {
+            assert_eq!(tree.read("/film", past, READ).await, Ok(vec![]));
+        }
+
+        // `a-b` is before `a/`, and after `a` as a name.
+        for name in ["é", "b", "a/inside", "a-b", "B"] {
+            tree.write(&format!("/folder/{name}"), b"x").await.expect("write");
+        }
+        let mut listed: Vec<String> = Vec::new();
+        loop {
+            let page = tree.list("/folder", listed.last().map(String::as_str), 2).await.unwrap();
+            listed.extend(page.iter().map(|c| c.name.clone()));
+            if page.len() < 2 {
+                break;
+            }
+        }
+        assert_eq!(listed, ["B", "a", "a-b", "b", "é"]);
     }
 
     /// A person's tree as the daemon builds one, over `store`, and the real sync

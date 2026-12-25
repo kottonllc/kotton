@@ -258,16 +258,18 @@ pub trait AppHost: Send + Sync {
 /// [`service_files_call`] check the grant and nothing more.
 #[async_trait::async_trait]
 pub trait PersonalTree: Send + Sync {
-    /// A file's whole contents.
-    async fn read(&self, path: &str) -> Result<Vec<u8>, String>;
+    /// At most `length` bytes of a file from `offset`: fewer only at its end, and none
+    /// at or past it.
+    async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     /// Create or overwrite a file.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String>;
     /// Delete a file; `Err("not found")` when there was none.
     async fn delete(&self, path: &str) -> Result<(), String>;
     /// Make an empty folder; `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: &str) -> Result<(), String>;
-    /// A directory's immediate children.
-    async fn list(&self, path: &str) -> Result<Vec<RunnerDirEntry>, String>;
+    /// At most `limit` of a directory's immediate children, in the order of the bytes of
+    /// their names: those after the name `after`, or from the first.
+    async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
     /// The generation at which `path`'s current version entered the tree's
@@ -1237,6 +1239,46 @@ impl PersonalReach {
             },
         )
     }
+
+    /// The most bytes a path on a frame of this instance's may be: [`MAX_FILE_PATH`], the
+    /// app's, beneath the longest path it was granted. The root is not the app's to count,
+    /// so a path is refused at one length whatever folder the person chose.
+    fn longest_path(&self) -> usize {
+        let root = |grant: &CapabilityGrant| match &grant.target {
+            CapabilityTarget::Vfs { path } => match kotton_schemas::to_object_key(path).len() {
+                0 => "/".len(),
+                key => "/".len() + key + "/".len(),
+            },
+            _ => 0,
+        };
+        self.granted.grants_slice().iter().map(root).max().unwrap_or(0) + MAX_FILE_PATH
+    }
+}
+
+/// As many of `entries` as one listing may carry, and whether any are left: `limit` of them,
+/// and no more than keep the frame that carries them within [`MAX_FILE_READ`].
+fn listing(mut entries: Vec<RunnerDirEntry>, limit: usize) -> io::Result<RunnerHostReply> {
+    let encoded = |e: serde_json::Error| io::Error::other(format!("serialize a listing: {e}"));
+    let reply = |entries, more| RunnerHostReply::FileEntries { entries, more };
+    let found = entries.len();
+    let empty = RunnerMessage { op: RunnerOp::HostReply { reply: reply(vec![], false) } };
+    // Its newline, and a comma before every entry but the first.
+    let mut bytes = serde_json::to_vec(&empty).map_err(encoded)?.len() + 1;
+    let mut fit = 0;
+    for entry in entries.iter().take(limit) {
+        bytes += serde_json::to_vec(entry).map_err(encoded)?.len() + usize::from(fit > 0);
+        if bytes > MAX_FILE_READ {
+            break;
+        }
+        fit += 1;
+    }
+    if fit == 0 && found > 0 {
+        return Ok(RunnerHostReply::FileFailed {
+            message: format!("over the limit: one name here is longer than the {MAX_FILE_READ} bytes a listing may be"),
+        });
+    }
+    entries.truncate(fit);
+    Ok(reply(entries, fit < found))
 }
 
 /// Answer one `files` verb for a running instance, from its person's sealed
@@ -1273,8 +1315,8 @@ pub(crate) async fn service_files_call(
         ));
     };
     let (path, kinds): (&str, &[CapabilityKind]) = match &verb {
-        RunnerFileVerb::Read { path }
-        | RunnerFileVerb::List { path }
+        RunnerFileVerb::Read { path, .. }
+        | RunnerFileVerb::List { path, .. }
         | RunnerFileVerb::Logged { path } => (path, &[CapabilityKind::Read]),
         RunnerFileVerb::Write { path, .. }
         | RunnerFileVerb::Delete { path }
@@ -1283,6 +1325,26 @@ pub(crate) async fn service_files_call(
         // write alone is still a handle.
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
     };
+    let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
+    // The sandbox host refuses each of these to the app first. The runner is where the app's
+    // code runs, so what it sent is measured here whatever it says of itself, and before
+    // anything is made of it.
+    let over = match &verb {
+        RunnerFileVerb::Read { length, .. } if *length as usize > MAX_FILE_READ => {
+            Some(format!("one read may ask for {MAX_FILE_READ} bytes"))
+        }
+        RunnerFileVerb::List { limit, .. } if !(1..=MAX_FILE_LISTING).contains(&(*limit as usize)) => {
+            Some(format!("one listing may ask for 1 to {MAX_FILE_LISTING} entries"))
+        }
+        RunnerFileVerb::List { after: Some(name), .. } if name.len() > MAX_FILE_PATH => {
+            Some(format!("a path may be {MAX_FILE_PATH} bytes"))
+        }
+        _ if path.len() > reach.longest_path() => Some(format!("a path may be {MAX_FILE_PATH} bytes")),
+        _ => None,
+    };
+    if let Some(over) = over {
+        return refused(format!("over the limit: {over}"));
+    }
     // **The path checked is the path the store will resolve.** The store
     // canonicalises with `to_object_key`, which reads `\` as a separator
     // before it resolves `..`; the grant predicate normalises on `/` alone. So
@@ -1299,7 +1361,6 @@ pub(crate) async fn service_files_call(
     // (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`,
     // the assessor's forged member).
     let path = format!("/{}", kotton_schemas::to_object_key(path));
-    let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
     if !kinds.iter().any(|k| reach.allows(k, &path)) {
         tracing::warn!(
             %path,
@@ -1311,7 +1372,7 @@ pub(crate) async fn service_files_call(
         return refused("this person's files are not open on this device".to_string());
     };
     Ok(match verb {
-        RunnerFileVerb::Read { .. } => match tree.read(&path).await {
+        RunnerFileVerb::Read { offset, length, .. } => match tree.read(&path, offset, length).await {
             Ok(data) => RunnerHostReply::FileContent { data },
             Err(message) => RunnerHostReply::FileFailed { message },
         },
@@ -1327,8 +1388,9 @@ pub(crate) async fn service_files_call(
             Ok(()) => RunnerHostReply::FileDone,
             Err(message) => RunnerHostReply::FileFailed { message },
         },
-        RunnerFileVerb::List { .. } => match tree.list(&path).await {
-            Ok(entries) => RunnerHostReply::FileEntries { entries },
+        // One more than is asked for, which says whether the page is the last.
+        RunnerFileVerb::List { after, limit, .. } => match tree.list(&path, after.as_deref(), limit as usize + 1).await {
+            Ok(entries) => listing(entries, limit as usize)?,
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::Kind { .. } => match tree.kind(&path).await {
@@ -1409,7 +1471,8 @@ fn now_rfc3339() -> String {
 /// The process is started with `--long-lived`; initialization is sent as a
 /// newline-terminated JSON line, then subsequent messages use `RunnerMessage`.
 pub struct LongLivedInstance {
-    pub stdin: tokio::io::BufWriter<RunnerStdin>,
+    /// Written by [`Self::write`] alone, so that every frame is one [`runner_frame`] capped.
+    stdin: tokio::io::BufWriter<RunnerStdin>,
     pub stdout: BufReader<RunnerStdout>,
     child: RunnerChild,
     /// Every surface this instance holds, launch surface first (RFC-0087).
@@ -1563,6 +1626,18 @@ fn runner_deadline() -> Duration {
 /// runner writes as one frame, so no frame a runner may write is refused here.
 /// Only a process that is not keeping to that writes a longer one.
 const MAX_RUNNER_STDOUT: u64 = 64 * 1024 * 1024;
+/// Cap on one frame this process writes to a runner's stdin, its newline included: the
+/// input it starts with, an op, or the answer to a call.
+///
+/// It is no larger than `DAEMON_FRAME_MAX` in `core/wasm/src/limits.rs`, the most a
+/// runner reads as one frame, so a frame written is a frame read.
+const MAX_RUNNER_STDIN: usize = 16 * 1024 * 1024;
+/// Cap on the bytes of a file one read asks for, and on the frame that answers a listing.
+const MAX_FILE_READ: usize = 4 * 1024 * 1024;
+/// Cap on the entries one listing asks for.
+const MAX_FILE_LISTING: usize = 1024;
+/// Cap on the bytes of a path an app passes ([`PersonalReach::longest_path`]).
+const MAX_FILE_PATH: usize = 4096;
 /// Cap on the bytes kept of a runner's stderr: all a one-op runner writes, and all
 /// a long-lived one writes over its life. The runner passes on at most a quarter
 /// of this from its app (`APP_STDERR_MAX`), which leaves room for its own lines.
@@ -1578,6 +1653,31 @@ async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin), most: u64) -> io::
     let mut line = Vec::new();
     let read = stdout.take(most + 1).read_until(b'\n', &mut line).await?;
     Ok((read as u64 <= most).then_some(line))
+}
+
+/// One frame for a runner's stdin, its newline included, or `None` where it would be over
+/// [`MAX_RUNNER_STDIN`].
+fn runner_frame(value: &impl serde::Serialize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = serde_json::to_vec(value).map_err(|e| io::Error::other(format!("serialize a frame for the runner: {e}")))?;
+    line.push(b'\n');
+    Ok((line.len() <= MAX_RUNNER_STDIN).then_some(line))
+}
+
+/// What is said of `what` where its frame is over [`MAX_RUNNER_STDIN`].
+fn over_stdin(what: &str) -> String {
+    format!("over the limit: {what} is larger than the {MAX_RUNNER_STDIN} bytes one frame to the runner may be")
+}
+
+/// [`runner_frame`] for the input a runner starts with.
+fn input_frame(input: &RunnerInput) -> io::Result<Vec<u8>> {
+    runner_frame(input)?.ok_or_else(|| io::Error::other(over_stdin("what this app starts with")))
+}
+
+/// [`runner_frame`] for an op. It is made before the instance is taken from where it is kept, so an
+/// op that cannot be sent leaves the instance as it was.
+fn op_frame(op: RunnerOp) -> io::Result<Vec<u8>> {
+    let name = op.name();
+    runner_frame(&RunnerMessage { op })?.ok_or_else(|| io::Error::other(over_stdin(&format!("this {name} op"))))
 }
 
 /// Hand each line of a long-lived runner's stderr to `log`, up to
@@ -1799,8 +1899,7 @@ fn on_unsupported(os: &str, refusal: &kotton_proc::SandboxError) -> io::Result<(
 /// Together these stop a malicious or buggy guest from DoS-ing the daemon by
 /// spinning, hanging, or emitting an unbounded response (audit H7).
 async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOutput> {
-    let input_json = serde_json::to_vec(&input)
-        .map_err(|e| io::Error::other(format!("serialize runner input: {e}")))?;
+    let input_json = input_frame(&input)?;
 
     // If the daemon task is dropped (e.g. connection closed), the child is killed and reaped.
     let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp, None).await?;
@@ -4502,6 +4601,7 @@ pub async fn app_message(
             return Ok(UserResponse::AppMessageDelivered { patches: vec![] });
         }
 
+        let op = op_frame(RunnerOp::Message { msg: msg.clone() })?;
         // Take ownership of the instance.  On any I/O error it is dropped
         // without being re-inserted, so the next call triggers a fresh spawn
         // (crash recovery).  On success we re-insert after reading the response.
@@ -4509,7 +4609,7 @@ pub async fn app_message(
 
         let runner_out = exchange(
             &mut instance,
-            RunnerOp::Message { msg: msg.clone() },
+            op,
             host,
             occupant,
             infer,
@@ -4713,6 +4813,7 @@ pub async fn app_input_event(
         return Ok(UserResponse::AppMessageDelivered { patches: vec![] });
     }
 
+    let op = op_frame(RunnerOp::Input { surface, event })?;
     // Take ownership; on any I/O error the instance is dropped (not re-inserted)
     // so a future launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();
@@ -4722,7 +4823,7 @@ pub async fn app_input_event(
     // inside this exchange.
     let runner_out = exchange(
         &mut instance,
-        RunnerOp::Input { surface, event },
+        op,
         host,
         occupant,
         infer,
@@ -4828,14 +4929,15 @@ pub async fn app_windows_changed(
             return Ok(());
         }
     };
+    let op = op_frame(RunnerOp::Message {
+        msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string(),
+    })?;
     // Take ownership, as every exchange does: on an I/O error the instance is not
     // put back, so the next launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();
     let runner_out = exchange(
         &mut instance,
-        RunnerOp::Message {
-            msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string(),
-        },
+        op,
         host,
         occupant,
         infer,
@@ -4905,15 +5007,9 @@ pub async fn app_surface_error(
         return Ok(UserResponse::SurfaceOk);
     }
 
+    let op = op_frame(RunnerOp::SurfaceError { reason })?;
     let mut instance = instances.remove(&app_id).unwrap();
-
-    let frame = serde_json::to_string(&RunnerMessage {
-        op: RunnerOp::SurfaceError { reason },
-    })
-    .map_err(|e| io::Error::other(format!("serialize runner surface_error: {e}")))?;
-    instance.stdin.write_all(frame.as_bytes()).await?;
-    instance.stdin.write_all(b"\n").await?;
-    instance.stdin.flush().await?;
+    instance.write(&op).await?;
 
     match instance.next_frame().await? {
         RunnerOutput::SurfaceErrorHandled => {
@@ -5077,11 +5173,7 @@ async fn init_long_lived_runner(
     records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
     // Send the initialization frame.
-    let init_json = serde_json::to_string(&init_input)
-        .map_err(|e| io::Error::other(format!("serialize runner init: {e}")))?;
-    instance.stdin.write_all(init_json.as_bytes()).await?;
-    instance.stdin.write_all(b"\n").await?;
-    instance.stdin.flush().await?;
+    instance.write(&input_frame(&init_input)?).await?;
 
     // Read the response to the init op. `on-launch` may itself raise a host
     // call — the occupant's welcome screen asks nothing on launch today, but a
@@ -5105,6 +5197,12 @@ fn runner_failed(word: &str, message: &str) -> io::Error {
 }
 
 impl LongLivedInstance {
+    /// Write one frame, which [`runner_frame`] made, to the runner.
+    async fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.stdin.write_all(frame).await?;
+        self.stdin.flush().await
+    }
+
     /// The next frame the runner writes.
     ///
     /// A frame over [`MAX_RUNNER_STDOUT`] ends the instance: the rest of it is still
@@ -5159,6 +5257,7 @@ async fn drain_until_result(
         // designation that says whether a `Background` frame is legitimate is
         // the instance's. `service_host_call` is handed verbs and no instance,
         // by design — every other frame it answers is about the *user*.
+        let failed = failure_of(&call);
         let reply = match call {
             RunnerHostCall::Surface { verb } => {
                 service_surface_call(verb, &mut instance.surface_view(), host).await?
@@ -5172,7 +5271,40 @@ async fn drain_until_result(
             }
             call => service_host_call(call, occupant, infer, records).await?,
         };
-        send_op(instance, RunnerOp::HostReply { reply }).await?;
+        let what = reply.name();
+        let reply = match runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } })? {
+            Some(reply) => reply,
+            None => {
+                tracing::warn!(app_id = %instance.app_id, reply = what, "a reply over the frame limit was not sent");
+                op_frame(RunnerOp::HostReply { reply: failed(over_stdin("the answer to this call")) })?
+            }
+        };
+        instance.write(&reply).await?;
+    }
+}
+
+/// How `call` is answered when it fails: the reply its port in the runner reads as an error,
+/// with the words the app is told.
+fn failure_of(call: &RunnerHostCall) -> fn(String) -> RunnerHostReply {
+    use RunnerHostReply as Reply;
+    match call {
+        RunnerHostCall::NetRequest { .. } => |message| Reply::NetError { message },
+        RunnerHostCall::QuarantineWrite { .. }
+        | RunnerHostCall::QuarantineReadOwn { .. }
+        | RunnerHostCall::QuarantineListOwn { .. } => |message| Reply::QuarantineError { message },
+        RunnerHostCall::Auth { .. } => |message| Reply::AuthFailed { error: RunnerAuthError::Daemon { message } },
+        RunnerHostCall::Devices { .. } => |message| Reply::DeviceFailed { message },
+        RunnerHostCall::Infer { .. } => |message| Reply::InferFailed { error: RunnerInferError::Runtime(message) },
+        RunnerHostCall::Surface { .. } => |message| Reply::SurfaceFailed { message },
+        RunnerHostCall::Messages { .. } => |message| Reply::MessageFailed { message },
+        RunnerHostCall::Contacts { .. } => |message| Reply::ContactFailed { message },
+        RunnerHostCall::Network { .. } => |message| Reply::NetworkFailed { message },
+        RunnerHostCall::Joining { .. } => |message| Reply::JoinFailed { message },
+        RunnerHostCall::Records { .. } | RunnerHostCall::Kept { .. } => |message| Reply::RecordFailed { message },
+        RunnerHostCall::Landlord { .. } => |message| Reply::LandlordFailed { message },
+        RunnerHostCall::Operators { .. } => |message| Reply::OperatorsFailed { message },
+        RunnerHostCall::Grants { .. } => |message| Reply::GrantFailed { message },
+        RunnerHostCall::Files { .. } => |message| Reply::FileFailed { message },
     }
 }
 
@@ -5463,25 +5595,16 @@ fn bare_patches(patches: &[kotton_wire::runner::SurfacePatch]) -> Vec<Vec<u8>> {
     patches.iter().map(|p| p.patch.clone()).collect()
 }
 
-/// Write one op frame to a running instance.
-async fn send_op(instance: &mut LongLivedInstance, op: RunnerOp) -> io::Result<()> {
-    let frame = serde_json::to_string(&RunnerMessage { op })
-        .map_err(|e| io::Error::other(format!("serialize runner message: {e}")))?;
-    instance.stdin.write_all(frame.as_bytes()).await?;
-    instance.stdin.write_all(b"\n").await?;
-    instance.stdin.flush().await
-}
-
-/// Send one op and read the result it produces.
+/// Send one op, as [`op_frame`] made it, and read the result it produces.
 async fn exchange(
     instance: &mut LongLivedInstance,
-    op: RunnerOp,
+    op: Vec<u8>,
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
     infer: Option<&dyn InferHost>,
     records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
-    send_op(instance, op).await?;
+    instance.write(&op).await?;
     drain_until_result(instance, host, occupant, infer, records).await
 }
 
@@ -5503,15 +5626,10 @@ pub async fn app_closed(user_db: &SqlitePool, app_id: &str) {
 /// Best-effort: if the runner is already dead or the send fails, we still
 /// drop the instance so the process is cleaned up via its `child` field.
 pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
-    let frame = match serde_json::to_string(&RunnerMessage {
-        op: RunnerOp::Terminate,
-    }) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Ok(op) = op_frame(RunnerOp::Terminate) else {
+        return;
     };
-    let _ = instance.stdin.write_all(frame.as_bytes()).await;
-    let _ = instance.stdin.write_all(b"\n").await;
-    let _ = instance.stdin.flush().await;
+    let _ = instance.write(&op).await;
 
     // Read one response line (the `on-terminate` result). We give it a short
     // window; if the runner hangs it will be killed when `child` is dropped.
@@ -8441,7 +8559,7 @@ mod one_shell_tests {
 
     #[async_trait::async_trait]
     impl PersonalTree for SeededTree {
-        async fn read(&self, _: &str) -> Result<Vec<u8>, String> {
+        async fn read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
             unreachable!("the hand-off only asks what a path names")
         }
         async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
@@ -8453,7 +8571,7 @@ mod one_shell_tests {
         async fn create_dir(&self, _: &str) -> Result<(), String> {
             unreachable!("the hand-off only asks what a path names")
         }
-        async fn list(&self, _: &str) -> Result<Vec<RunnerDirEntry>, String> {
+        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
             unreachable!("the hand-off only asks what a path names")
         }
         async fn logged(&self, _: &str) -> Result<Option<u64>, String> {
@@ -9257,18 +9375,25 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(read_frame(&mut &b""[..], 8).await.unwrap().unwrap(), b"", "the end of the stream");
     }
 
-    /// **The daemon reads every frame the runner may write.** The runner's cap is in a
-    /// crate this one does not build with, so it is read from its source.
+    /// **The daemon reads every frame the runner may write, and writes none it may not read.**
+    /// The runner's caps are in a crate this one does not build with, so they are read from
+    /// its source.
     #[test]
-    fn the_daemon_reads_as_long_a_frame_as_the_runner_writes() {
+    fn the_daemon_and_the_runner_hold_the_same_caps() {
         let limits = include_str!("../../../wasm/src/limits.rs");
         let of = |name: &str| -> u64 {
-            let (_, rest) = limits.split_once(&format!("const {name}: usize = ")).expect(name);
+            let (_, rest) = limits.split_once(&format!("const {name}: u")).expect(name);
+            let (_, rest) = rest.split_once(" = ").expect(name);
             let (product, _) = rest.split_once(';').expect(name);
             product.split('*').map(|n| n.trim().parse::<u64>().expect(name)).product()
         };
         assert!(MAX_RUNNER_STDOUT >= of("FRAME_MAX"));
         assert!(MAX_RUNNER_STDERR > of("APP_STDERR_MAX"));
+        assert!(MAX_RUNNER_STDIN as u64 <= of("DAEMON_FRAME_MAX"), "a frame written is a frame read");
+        // What the sandbox host lets through the daemon answers, and it asks for no more.
+        assert_eq!(MAX_FILE_READ as u64, of("READ_MAX"));
+        assert_eq!(MAX_FILE_LISTING as u64, of("LISTING_MAX"));
+        assert_eq!(MAX_FILE_PATH as u64, of("PATH_MAX"));
     }
 
     /// An instance whose process runs `script` under `/bin/sh`.
@@ -9319,6 +9444,133 @@ desc    = "The folder this editor reads and saves files in."
         );
         let status = ended.child.wait().await.expect("it has ended");
         assert_eq!(status.signal(), Some(9), "the runner was killed: {status}");
+    }
+
+    /// A frame for a runner is at most the cap, its newline included.
+    #[test]
+    fn a_frame_for_a_runner_is_made_up_to_the_cap() {
+        let message = |bytes: usize| RunnerMessage { op: RunnerOp::Message { msg: "a".repeat(bytes) } };
+        let around = runner_frame(&message(0)).unwrap().unwrap().len();
+        let most = runner_frame(&message(MAX_RUNNER_STDIN - around)).unwrap().expect("a frame of exactly the cap");
+        assert_eq!((most.len(), most.last()), (MAX_RUNNER_STDIN, Some(&b'\n')));
+        assert!(runner_frame(&message(MAX_RUNNER_STDIN - around + 1)).unwrap().is_none());
+    }
+
+    /// `why` is a refusal that names the cap on a frame for a runner.
+    #[cfg(unix)]
+    fn names_the_frame_cap(why: &str) {
+        assert!(why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDIN.to_string()), "{why}");
+    }
+
+    /// **An op over the cap is not sent, and leaves the instance as it was**: the call fails
+    /// by name, and the next op is the first the runner reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_op_over_the_cap_is_not_sent_and_the_instance_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let heard = tmp.path().join("heard");
+        let instance = an_instance_running(&format!(
+            "head -n 1 > '{}'; echo '{{\"result\":\"surface_error_handled\"}}'; exec sleep 600",
+            heard.display()
+        ));
+        let live = Arc::new(tokio::sync::Mutex::new(HashMap::from([(EDITOR.to_owned(), instance)])));
+        let host = a_host_with(None);
+        let long = "a".repeat(MAX_RUNNER_STDIN);
+
+        let told = app_surface_error(live.clone(), EDITOR.to_owned(), long.clone()).await;
+        names_the_frame_cap(&told.expect_err("over the cap").to_string());
+        let typed = app_input_event(
+            &host,
+            None,
+            tmp.path(),
+            live.clone(),
+            EDITOR.to_owned(),
+            SurfaceHandle::mint(),
+            kotton_wire::ipc::types::InputEventPayload::Key { key: long, pressed: true, shift: false, ctrl: false, alt: false },
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        names_the_frame_cap(&typed.expect_err("over the cap").to_string());
+
+        assert!(live.lock().await.contains_key(EDITOR), "the instance was not kept");
+        app_surface_error(live.clone(), EDITOR.to_owned(), "short".to_owned()).await.expect("it goes on");
+        let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
+        assert!(matches!(heard.op, RunnerOp::SurfaceError { reason } if reason == "short"));
+    }
+
+    /// A tree whose every read answers this many bytes, whatever was asked for.
+    #[cfg(unix)]
+    struct TooMuch(usize);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl PersonalTree for TooMuch {
+        async fn read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+            Ok(vec![0; self.0])
+        }
+        async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!("it is read")
+        }
+        async fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!("it is read")
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!("it is read")
+        }
+        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
+            unreachable!("it is read")
+        }
+        async fn logged(&self, _: &str) -> Result<Option<u64>, String> {
+            unreachable!("it is read")
+        }
+        async fn kind(&self, _: &str) -> Result<Option<RunnerPathKind>, String> {
+            unreachable!("it is read")
+        }
+    }
+
+    /// **A reply over the cap is not sent, and the call it answers fails by name.** The op goes
+    /// on to its end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_over_the_cap_is_a_failure_that_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let heard = tmp.path().join("heard");
+        let line = |output: &RunnerOutput| serde_json::to_string(output).unwrap();
+        let verb = RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 1 };
+        let asks = line(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } });
+        let mut instance = an_instance_running(&format!(
+            "echo '{asks}'; head -n 1 > '{}'; echo '{}'; exec sleep 600",
+            heard.display(),
+            line(&RunnerOutput::SurfaceErrorHandled)
+        ));
+        instance.personal = Some(PersonalReach {
+            user_id: OWNER.to_owned(),
+            granted: kotton_schemas::CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")]),
+        });
+        let host = a_host_with(Some(Arc::new(TooMuch(MAX_RUNNER_STDIN))));
+        let ended = drain_until_result(&mut instance, &host, None, None, None).await.expect("the op goes on");
+        assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
+        let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
+        let RunnerOp::HostReply { reply: RunnerHostReply::FileFailed { message } } = heard.op else {
+            panic!("the call was not failed: {}", heard.op.name())
+        };
+        names_the_frame_cap(&message);
+    }
+
+    /// A host with `tree` for the person's files, that starts no runner.
+    #[cfg(unix)]
+    fn a_host_with(tree: Option<Arc<dyn PersonalTree>>) -> LaunchHost {
+        LaunchHost {
+            events: Arc::new(EventBus::with_default_capacity()),
+            secrets: Box::new(NoSecrets),
+            runner: PathBuf::from("no-runner-is-spawned"),
+            tree,
+            keys_loaded: true,
+            surfaces: Default::default(),
+        }
     }
 
     /// A runner's stderr is logged up to its total and then said to be cut, and it is
@@ -9788,27 +10040,37 @@ mod files_call_tests {
     //! a frame is answered from the person's tree only for a path the
     //! instance's own grant covers, and the grant is the daemon's record of it.
 
-    use super::{service_files_call, PersonalReach, PersonalTree};
+    use super::{
+        runner_frame, service_files_call, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_PATH, MAX_FILE_READ,
+    };
     use kotton_schemas::{CapabilityGrant, CapabilityKind};
     use kotton_wire::runner::{
-        RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerOp, RunnerPathKind,
+        RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
     };
     use kotton_wire::GrantEnvelope;
     use std::sync::{Arc, Mutex};
 
     const APP: &str = "sh.kotton.editor";
 
-    /// A tree that records what it was asked, and holds files in memory.
-    #[derive(Default)]
+    /// A tree that records what it was asked. Every file in it is `file`, and every folder
+    /// holds `folder`, which is in order.
     struct Spy {
         asked: Mutex<Vec<String>>,
+        file: Vec<u8>,
+        folder: Vec<RunnerDirEntry>,
+    }
+
+    impl Default for Spy {
+        fn default() -> Self {
+            Self { asked: Mutex::default(), file: b"sealed bytes".to_vec(), folder: vec![] }
+        }
     }
 
     #[async_trait::async_trait]
     impl PersonalTree for Spy {
-        async fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
             self.asked.lock().unwrap().push(format!("read {path}"));
-            Ok(b"sealed bytes".to_vec())
+            Ok(self.file.iter().skip(offset as usize).take(length as usize).copied().collect())
         }
         async fn write(&self, path: &str, _: &[u8]) -> Result<(), String> {
             self.asked.lock().unwrap().push(format!("write {path}"));
@@ -9822,9 +10084,10 @@ mod files_call_tests {
             self.asked.lock().unwrap().push(format!("create-dir {path}"));
             Ok(())
         }
-        async fn list(&self, path: &str) -> Result<Vec<RunnerDirEntry>, String> {
+        async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String> {
             self.asked.lock().unwrap().push(format!("list {path}"));
-            Ok(vec![])
+            let children = self.folder.iter().filter(|c| after.is_none_or(|after| c.name.as_str() > after));
+            Ok(children.take(limit).cloned().collect())
         }
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
             self.asked.lock().unwrap().push(format!("kind {path}"));
@@ -9876,6 +10139,162 @@ mod files_call_tests {
         service_files_call(verb, reach, &move |_| Some(Arc::clone(&tree))).await
     }
 
+    /// What an app granted reading and writing on `path` reaches.
+    fn both(path: &str) -> PersonalReach {
+        let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, path));
+        PersonalReach::of(APP, Some("owner"), &input(grants.into(), vec![])).unwrap()
+    }
+
+    /// `answer` is a refusal that names `cap`.
+    fn names_the_cap(answer: RunnerHostReply, cap: usize) {
+        assert!(
+            matches!(&answer, RunnerHostReply::FileFailed { message }
+                if message.starts_with("over the limit: ") && message.contains(&cap.to_string())),
+            "it was not refused for {cap}: {answer:?}"
+        );
+    }
+
+    /// **The daemon holds each cap on a files call itself**, whatever the runner's frame asks
+    /// for: past the cap the tree is not asked, and at it the tree is.
+    #[tokio::test]
+    async fn a_files_call_over_a_cap_is_refused_by_name_and_the_tree_not_asked() {
+        let reach = both("/documents");
+        let spy = Arc::new(Spy::default());
+        let read = |length: usize| RunnerFileVerb::Read { path: "/documents/a".into(), offset: 0, length: length as u32 };
+        let list = |limit: usize, after: usize| RunnerFileVerb::List {
+            path: "/documents".into(),
+            after: Some("a".repeat(after)),
+            limit: limit as u32,
+        };
+        names_the_cap(ask(read(MAX_FILE_READ + 1), Some(&reach), &spy).await.unwrap(), MAX_FILE_READ);
+        for limit in [0, MAX_FILE_LISTING + 1] {
+            names_the_cap(ask(list(limit, 1), Some(&reach), &spy).await.unwrap(), MAX_FILE_LISTING);
+        }
+        names_the_cap(ask(list(1, MAX_FILE_PATH + 1), Some(&reach), &spy).await.unwrap(), MAX_FILE_PATH);
+        assert!(spy.asked.lock().unwrap().is_empty());
+        for verb in [read(MAX_FILE_READ), list(MAX_FILE_LISTING, MAX_FILE_PATH)] {
+            let answer = ask(verb, Some(&reach), &spy).await.unwrap();
+            assert!(!matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
+        }
+        assert_eq!(spy.asked.lock().unwrap().len(), 2);
+    }
+
+    /// **A path is bounded beneath the folder it was granted**, for every verb and whatever
+    /// folder that is, so the refusal says nothing of how long the folder's own path is.
+    #[tokio::test]
+    async fn a_path_is_as_long_as_its_cap_beneath_any_grant() {
+        for (granted, beneath) in [("/", "/"), ("/documents", "/documents/"), ("/clinic/2f9c/", "/clinic/2f9c/")] {
+            let reach = both(granted);
+            let spy = Arc::new(Spy::default());
+            let verbs = |bytes: usize| {
+                let path = format!("{beneath}{}", "a".repeat(bytes));
+                [
+                    RunnerFileVerb::Read { path: path.clone(), offset: 0, length: 1 },
+                    RunnerFileVerb::Write { path: path.clone(), data: vec![] },
+                    RunnerFileVerb::Delete { path: path.clone() },
+                    RunnerFileVerb::CreateDir { path: path.clone() },
+                    RunnerFileVerb::List { path: path.clone(), after: None, limit: 1 },
+                    RunnerFileVerb::Kind { path: path.clone() },
+                    RunnerFileVerb::Logged { path },
+                ]
+            };
+            for verb in verbs(MAX_FILE_PATH + 1) {
+                names_the_cap(ask(verb, Some(&reach), &spy).await.unwrap(), MAX_FILE_PATH);
+            }
+            assert!(spy.asked.lock().unwrap().is_empty());
+            for verb in verbs(MAX_FILE_PATH) {
+                let answer = ask(verb, Some(&reach), &spy).await.unwrap();
+                assert!(!matches!(answer, RunnerHostReply::FileFailed { .. }), "{granted}: {answer:?}");
+            }
+        }
+    }
+
+    /// **A file larger than one read is read whole in ranges**, and nothing is read at its end
+    /// or past it. The largest answer is a frame the runner reads.
+    #[tokio::test]
+    async fn a_file_larger_than_a_read_is_read_whole_in_ranges() {
+        let reach = both("/");
+        let file: Vec<u8> = (0..MAX_FILE_READ * 2 + 5).map(|i| (i % 251) as u8).collect();
+        let size = file.len() as u64;
+        let spy = Arc::new(Spy { file: file.clone(), ..Spy::default() });
+        let read = |offset| ask(
+            RunnerFileVerb::Read { path: "/film".into(), offset, length: MAX_FILE_READ as u32 },
+            Some(&reach),
+            &spy,
+        );
+        let mut whole = Vec::new();
+        let mut lengths = Vec::new();
+        while lengths.last().is_none_or(|last| *last == MAX_FILE_READ) {
+            let reply = read(whole.len() as u64).await.unwrap();
+            assert!(runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply: reply.clone() } }).unwrap().is_some());
+            let RunnerHostReply::FileContent { data } = reply else { panic!("it was not read") };
+            lengths.push(data.len());
+            whole.extend(data);
+        }
+        assert_eq!(lengths, [MAX_FILE_READ, MAX_FILE_READ, 5]);
+        assert!(whole == file, "the ranges are not the file");
+        for offset in [size, size + 1, u64::MAX] {
+            assert_eq!(read(offset).await.unwrap(), RunnerHostReply::FileContent { data: vec![] });
+        }
+    }
+
+    /// Every page of the folder `reach` may read, asked for `limit` at a time.
+    async fn pages(reach: &PersonalReach, spy: &Arc<Spy>, limit: usize) -> Vec<Vec<RunnerDirEntry>> {
+        let mut pages: Vec<Vec<RunnerDirEntry>> = Vec::new();
+        loop {
+            let after = pages.last().and_then(|p| p.last()).map(|c| c.name.clone());
+            let list = RunnerFileVerb::List { path: "/".into(), after, limit: limit as u32 };
+            let reply = ask(list, Some(reach), spy).await.unwrap();
+            let line = runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply: reply.clone() } }).unwrap();
+            assert!(line.unwrap().len() <= MAX_FILE_READ, "a page is over its cap on the wire");
+            let RunnerHostReply::FileEntries { entries, more } = reply else { panic!("not a listing: {reply:?}") };
+            assert!(!more || !entries.is_empty(), "a page of nothing that is not the last");
+            pages.push(entries);
+            if !more {
+                return pages;
+            }
+        }
+    }
+
+    fn child(name: String) -> RunnerDirEntry {
+        RunnerDirEntry { name, is_dir: false, size: 1, modified: None }
+    }
+
+    /// **A folder of more than one page lists whole, in order, each entry once.** A page holds
+    /// what was asked for, and `more` is said of every page but the last.
+    #[tokio::test]
+    async fn a_folder_larger_than_a_page_is_listed_whole_in_pages() {
+        let reach = both("/");
+        for (count, lengths) in [
+            (MAX_FILE_LISTING, vec![MAX_FILE_LISTING]),
+            (MAX_FILE_LISTING * 2 + 1, vec![MAX_FILE_LISTING, MAX_FILE_LISTING, 1]),
+        ] {
+            let folder: Vec<_> = (0..count).map(|n| child(format!("{n:05}"))).collect();
+            let spy = Arc::new(Spy { folder: folder.clone(), ..Spy::default() });
+            let pages = pages(&reach, &spy, MAX_FILE_LISTING).await;
+            assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), lengths);
+            assert!(pages.concat() == folder, "the pages are not the folder");
+        }
+    }
+
+    /// **A page stops before its frame would be over its cap**, and says that more come. The
+    /// names are of characters JSON writes in six bytes. A name that no page can carry is
+    /// said to be one.
+    #[tokio::test]
+    async fn a_page_stops_before_its_frame_is_over_the_cap() {
+        let reach = both("/");
+        let folder: Vec<_> = (0..MAX_FILE_LISTING).map(|n| child(format!("{n:05}{}", "\u{1}".repeat(4000)))).collect();
+        let each = serde_json::to_vec(&folder[0]).unwrap().len() + 1;
+        let spy = Arc::new(Spy { folder: folder.clone(), ..Spy::default() });
+        let pages = pages(&reach, &spy, MAX_FILE_LISTING).await;
+        assert_eq!(pages[0].len(), MAX_FILE_READ / each, "a page is as many as fit");
+        assert!(pages.concat() == folder, "the pages are not the folder");
+
+        let spy = Arc::new(Spy { folder: vec![child("a".repeat(MAX_FILE_READ))], ..Spy::default() });
+        let list = RunnerFileVerb::List { path: "/".into(), after: None, limit: 1 };
+        names_the_cap(ask(list, Some(&reach), &spy).await.unwrap(), MAX_FILE_READ);
+    }
+
     /// **Inside the grant, the tree is asked at the normalised path; outside
     /// it, the tree is never asked.** An editor approved `/documents` writes
     /// and reads there, and a path that climbs out — which no handle the
@@ -9908,7 +10327,7 @@ mod files_call_tests {
         .await
         .unwrap();
         assert_eq!(wrote, RunnerHostReply::FileDone);
-        let read = ask(RunnerFileVerb::Read { path: "/documents/a.md".into() }, Some(&reach), &spy)
+        let read = ask(RunnerFileVerb::Read { path: "/documents/a.md".into(), offset: 0, length: 99 }, Some(&reach), &spy)
             .await
             .unwrap();
         assert_eq!(read, RunnerHostReply::FileContent { data: b"sealed bytes".to_vec() });
@@ -9921,7 +10340,7 @@ mod files_call_tests {
             "/documents-private/x",
             "/",
         ] {
-            let answer = ask(RunnerFileVerb::Read { path: outside.into() }, Some(&reach), &spy)
+            let answer = ask(RunnerFileVerb::Read { path: outside.into(), offset: 0, length: 99 }, Some(&reach), &spy)
                 .await
                 .unwrap();
             assert!(
@@ -10050,8 +10469,8 @@ mod files_call_tests {
         )
         .unwrap();
         let spy = Arc::new(Spy::default());
-        let listed = ask(RunnerFileVerb::List { path: "/".into() }, Some(&reach), &spy).await.unwrap();
-        assert_eq!(listed, RunnerHostReply::FileEntries { entries: vec![] });
+        let listed = ask(RunnerFileVerb::List { path: "/".into(), after: None, limit: 9 }, Some(&reach), &spy).await.unwrap();
+        assert_eq!(listed, RunnerHostReply::FileEntries { entries: vec![], more: false });
         for verb in [
             RunnerFileVerb::Write { path: "/mine.md".into(), data: b"x".to_vec() },
             RunnerFileVerb::Delete { path: "/mine.md".into() },
@@ -10120,9 +10539,9 @@ mod files_call_tests {
         .expect("an instance launched for a person has a reach");
         let spy = Arc::new(Spy::default());
         for verb in [
-            RunnerFileVerb::List { path: "/".into() },
+            RunnerFileVerb::List { path: "/".into(), after: None, limit: 9 },
             RunnerFileVerb::Kind { path: "/".into() },
-            RunnerFileVerb::Read { path: "/records/RFC-0088.md".into() },
+            RunnerFileVerb::Read { path: "/records/RFC-0088.md".into(), offset: 0, length: 99 },
             RunnerFileVerb::Write { path: "/a.md".into(), data: b"x".to_vec() },
             RunnerFileVerb::Delete { path: "/a.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
@@ -10145,7 +10564,7 @@ mod files_call_tests {
         nobody.user_vfs_path = None;
         assert!(PersonalReach::of(APP, None, &nobody).is_none());
         let spy = Arc::new(Spy::default());
-        assert!(ask(RunnerFileVerb::Read { path: "/a".into() }, None, &spy).await.is_err());
+        assert!(ask(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, None, &spy).await.is_err());
         assert!(spy.asked.lock().unwrap().is_empty());
     }
 
@@ -10158,7 +10577,7 @@ mod files_call_tests {
             &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]),
         )
         .unwrap();
-        let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into() }, Some(&reach), &|_| None)
+        let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, Some(&reach), &|_| None)
             .await
             .unwrap();
         assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");

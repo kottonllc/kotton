@@ -25,8 +25,7 @@ use kotton_wire::RunnerInput;
 pub(crate) enum Lifetime {
     /// One input, one answer, and it ends. Dropping it ends it.
     OneOp,
-    /// An op a line until its standard input closes, which dropping its instance does. On
-    /// Windows dropping it also ends the process: its container cannot outlive this value.
+    /// An op a line until its standard input closes. Dropping it ends it.
     UntilClosed,
 }
 
@@ -58,6 +57,22 @@ mod platform {
     /// A started runner. See the module documentation.
     pub(crate) struct RunnerChild(tokio::process::Child);
 
+    /// The command that starts `runner`, before it is confined. Whichever [`Lifetime`] it has,
+    /// it is killed when its [`RunnerChild`] is dropped, so that none outlives what the daemon
+    /// keeps of it.
+    pub(super) fn command(runner: &Path, lifetime: Lifetime, user_id: Option<&str>) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(runner);
+        cmd.args(lifetime.args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(uid) = user_id {
+            cmd.env(USER_VAR, uid);
+        }
+        cmd
+    }
+
     impl RunnerChild {
         /// Start `runner` to run `input`, confined to what `input` may reach, or refuse.
         pub(crate) async fn start(
@@ -66,15 +81,7 @@ mod platform {
             lifetime: Lifetime,
             user_id: Option<&str>,
         ) -> io::Result<Self> {
-            let mut cmd = tokio::process::Command::new(runner);
-            cmd.args(lifetime.args())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(lifetime == Lifetime::OneOp);
-            if let Some(uid) = user_id {
-                cmd.env(USER_VAR, uid);
-            }
+            let mut cmd = command(runner, lifetime, user_id);
             crate::daemon::apps::confine_runner(&mut cmd, runner, input).await?;
             kotton_proc::spawn_serialised(&mut cmd)
                 .map(Self)
@@ -200,3 +207,36 @@ mod platform {
 
 pub(crate) use platform::RunnerChild;
 pub use platform::{RunnerStderr, RunnerStdin, RunnerStdout};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::platform::{command, RunnerChild};
+    use super::*;
+
+    /// **A runner ends when it is dropped, whichever lifetime it has**, though nothing told it
+    /// to and its standard input is still open. The command is the one a runner is confined
+    /// and started from, with a shell script for the runner.
+    #[tokio::test]
+    async fn a_dropped_runner_is_killed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("runner");
+        std::fs::write(&script, "#!/bin/sh\necho started\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for lifetime in [Lifetime::OneOp, Lifetime::UntilClosed] {
+            let child = kotton_proc::spawn_serialised(&mut command(&script, lifetime, None)).expect("it starts");
+            let mut child = RunnerChild::standing_in(child);
+            let (_stdin, stdout, _stderr) = child.take_pipes().expect("its pipes");
+            let mut stdout = BufReader::new(stdout);
+            let mut said = String::new();
+            stdout.read_line(&mut said).await.unwrap();
+            assert_eq!(said, "started\n");
+
+            drop(child);
+            // The process holds the only other end of the pipe, so the pipe ends with it.
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(30), stdout.read_to_string(&mut said));
+            ended.await.unwrap_or_else(|_| panic!("{lifetime:?} outlived its handle")).unwrap();
+        }
+    }
+}

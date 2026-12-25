@@ -24,10 +24,12 @@ use super::kotton::app::files::{Host as _, HostDirectory};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
-use crate::file_port::StdioFilePort;
+use crate::file_port::{Page, StdioFilePort};
 use crate::grant_check::tests::envelope;
 use crate::host_channel::test_daemon::answering;
-use crate::limits::{HANDLES_MAX, LAUNCHES, OVER_FRAME, PATCHES, RAISES};
+use crate::limits::{
+    HANDLES_MAX, LAUNCHES, LISTING_MAX, OVER_FRAME, PATCHES, PATH_MAX, RAISES, READ_MAX,
+};
 
 // ── What the tests load ──────────────────────────────────────────────────────
 
@@ -325,6 +327,8 @@ struct Tree {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     folders: Mutex<BTreeSet<String>>,
     asked: Mutex<Vec<String>>,
+    /// The entries of a page, where the daemon stops short of what was asked for.
+    page: Option<usize>,
 }
 
 impl Tree {
@@ -353,15 +357,14 @@ impl Tree {
 
 #[async_trait::async_trait]
 impl FilePort for Tree {
-    async fn read(&self, path: String) -> Result<Vec<u8>, String> {
+    async fn read(&self, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String> {
         let path = self.at("read", &path);
         // The path is in the store's words for a file it does not have.
-        self.files
-            .lock()
-            .unwrap()
-            .get(&path)
-            .cloned()
-            .ok_or(format!("no object at {path}"))
+        let files = self.files.lock().unwrap();
+        let file = files.get(&path).ok_or(format!("no object at {path}"))?;
+        let from = (offset as usize).min(file.len());
+        let to = (from + length as usize).min(file.len());
+        Ok(file[from..to].to_vec())
     }
     async fn write(&self, path: String, data: Vec<u8>) -> Result<(), String> {
         let path = self.at("write", &path);
@@ -385,7 +388,7 @@ impl FilePort for Tree {
         }
         Ok(())
     }
-    async fn list(&self, path: String) -> Result<Vec<RunnerDirEntry>, String> {
+    async fn list(&self, path: String, after: Option<String>, limit: u32) -> Result<Page, String> {
         let path = self.at("list", &path);
         let beneath = if path == "/" {
             path
@@ -411,7 +414,12 @@ impl FilePort for Tree {
                 });
             }
         }
-        Ok(entries)
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.retain(|e| after.as_ref().is_none_or(|after| e.name > *after));
+        let found = entries.len();
+        entries.truncate(self.page.unwrap_or(usize::MAX).min(limit as usize));
+        let more = entries.len() < found;
+        Ok(Page { entries, more })
     }
     async fn kind(&self, path: String) -> Result<Option<RunnerPathKind>, String> {
         let path = self.at("kind", &path);
@@ -479,7 +487,10 @@ async fn an_app_is_handed_the_directory_it_was_granted() {
     assert_eq!(rooted(&state, &dir), ("/notes".into(), None));
     assert!(state.writable(lent(&dir)).await);
     assert_eq!(
-        state.read(lent(&dir), "ok.txt".into()).await.unwrap(),
+        state
+            .read(lent(&dir), "ok.txt".into(), 0, 99)
+            .await
+            .unwrap(),
         b"in the grant"
     );
     state
@@ -521,13 +532,13 @@ async fn a_name_resolves_beneath_its_handle_and_nowhere_else() {
         let dir = the_one(&mut state).await;
         tree.asked.lock().unwrap().clear();
 
-        let read = state.read(lent(&dir), name.into()).await;
+        let read = state.read(lent(&dir), name.into(), 0, 99).await;
         assert_ne!(
             read.as_deref(),
             Ok(b"TOP SECRET".as_slice()),
             "{name} left its handle"
         );
-        let _ = state.list_entries(lent(&dir), name.into()).await;
+        let _ = state.list_entries(lent(&dir), name.into(), None, 9).await;
         let _ = state.create_dir(lent(&dir), name.into()).await;
         let _ = state
             .write(lent(&dir), name.into(), b"overwritten".to_vec())
@@ -554,12 +565,15 @@ async fn a_handle_on_the_whole_tree_resolves_from_its_root() {
     let dir = the_one(&mut state).await;
     assert_eq!(
         state
-            .read(lent(&dir), "../../notes/ok.txt".into())
+            .read(lent(&dir), "../../notes/ok.txt".into(), 0, 99)
             .await
             .unwrap(),
         b"in the grant"
     );
-    let top = state.list_entries(lent(&dir), "".into()).await.unwrap();
+    let top = state
+        .list_entries(lent(&dir), "".into(), None, 9)
+        .await
+        .unwrap();
     assert_eq!(
         top.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         ["notes", "secrets"]
@@ -639,7 +653,10 @@ async fn a_handle_on_one_file_reaches_that_file_alone() {
         ("/photos".into(), Some("trip.md".into()))
     );
     assert_eq!(
-        state.read(lent(&dir), "./trip.md".into()).await.unwrap(),
+        state
+            .read(lent(&dir), "./trip.md".into(), 0, 99)
+            .await
+            .unwrap(),
         b"the one picked"
     );
     state
@@ -648,7 +665,7 @@ async fn a_handle_on_one_file_reaches_that_file_alone() {
         .unwrap();
     for beside in ["receipts.md", "", ".", "trip.md/x", "../photos/receipts.md"] {
         assert!(
-            state.read(lent(&dir), beside.into()).await.is_err(),
+            state.read(lent(&dir), beside.into(), 0, 99).await.is_err(),
             "{beside}"
         );
         assert!(
@@ -666,7 +683,10 @@ async fn a_handle_on_one_file_reaches_that_file_alone() {
     );
     for name in ["", "trip.md"] {
         assert!(
-            state.list_entries(lent(&dir), name.into()).await.is_err(),
+            state
+                .list_entries(lent(&dir), name.into(), None, 9)
+                .await
+                .is_err(),
             "{name}"
         );
     }
@@ -710,17 +730,202 @@ async fn a_listing_names_each_child_by_its_path_under_the_handle() {
             .map(|e| (e.name, e.is_dir, e.size, e.modified))
             .collect::<Vec<_>>()
     };
-    let top = entries(state.list_entries(lent(&dir), "/".into()).await.unwrap());
+    let top = entries(
+        state
+            .list_entries(lent(&dir), "/".into(), None, 9)
+            .await
+            .unwrap(),
+    );
     let file = ("ok.txt".to_string(), false, 8, Some(1_700_000_000));
     assert_eq!(top, [file, ("trip".into(), true, 0, None)]);
-    let trip = entries(state.list_entries(lent(&dir), "trip".into()).await.unwrap());
+    let trip = entries(
+        state
+            .list_entries(lent(&dir), "trip".into(), None, 9)
+            .await
+            .unwrap(),
+    );
     assert_eq!(trip, [("trip/day".into(), true, 0, None)]);
     assert_eq!(
         state
-            .read(lent(&dir), "trip/day/1.md".into())
+            .read(lent(&dir), "trip/day/1.md".into(), 0, 99)
             .await
             .unwrap(),
         b"x"
+    );
+}
+
+/// **What an app asks of one call is refused past its cap, by name, and the daemon is not
+/// asked.** At the cap it is asked.
+#[tokio::test]
+async fn a_files_call_over_a_cap_is_refused_by_name_and_not_asked() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    tree.asked.lock().unwrap().clear();
+
+    let named = |refusal: String, cap: usize| {
+        assert!(
+            refusal.starts_with("over the limit: ") && refusal.contains(&cap.to_string()),
+            "{refusal}"
+        );
+    };
+    let most = READ_MAX as u32;
+    let ok = || "ok.txt".to_string();
+    let read = state.read(lent(&dir), ok(), 0, most + 1).await;
+    named(read.unwrap_err(), READ_MAX);
+    for limit in [0, LISTING_MAX + 1] {
+        let listed = state.list_entries(lent(&dir), "".into(), None, limit).await;
+        named(listed.err().unwrap(), LISTING_MAX as usize);
+    }
+    let long = || "a".repeat(PATH_MAX + 1);
+    let on = || lent(&dir);
+    named(state.read(on(), long(), 0, 1).await.unwrap_err(), PATH_MAX);
+    named(
+        state.write(on(), long(), vec![]).await.unwrap_err(),
+        PATH_MAX,
+    );
+    named(state.delete_file(on(), long()).await.unwrap_err(), PATH_MAX);
+    named(state.create_dir(on(), long()).await.unwrap_err(), PATH_MAX);
+    for (path, after) in [(long(), None), (String::new(), Some(long()))] {
+        let listed = state.list_entries(on(), path, after, 1).await;
+        named(listed.err().unwrap(), PATH_MAX);
+    }
+    assert!(tree.asked.lock().unwrap().is_empty());
+
+    state.read(on(), ok(), 0, most).await.unwrap();
+    state
+        .list_entries(on(), "".into(), None, LISTING_MAX)
+        .await
+        .unwrap();
+    let longest = "a".repeat(PATH_MAX);
+    state.write(on(), longest, vec![]).await.unwrap();
+    assert_eq!(tree.asked.lock().unwrap().len(), 3);
+}
+
+/// A range is the bytes asked for: fewer at the end of the file, and none past it.
+#[tokio::test]
+async fn a_file_is_read_a_range_at_a_time() {
+    let tree = Tree::holding(&[("/notes/ok.txt", "0123456789")]);
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    for (offset, length, bytes) in [
+        (0, 4, "0123"),
+        (4, 4, "4567"),
+        (8, 4, "89"),
+        (10, 4, ""),
+        (11, 4, ""),
+        (4, 0, ""),
+    ] {
+        let read = state
+            .read(lent(&dir), "ok.txt".into(), offset, length)
+            .await;
+        assert_eq!(read.unwrap(), bytes.as_bytes(), "{length} from {offset}");
+    }
+}
+
+/// **A folder of more than one page lists whole, in order, each entry once, and a short list
+/// is the last**, though the daemon stops a page short of what it was asked for.
+#[tokio::test]
+async fn a_folder_is_listed_a_page_at_a_time() {
+    // `trip-1` is before `trip/`, and after `trip` as a name.
+    let files = ["a", "b", "c", "trip-1", "trip/x", "z"].map(|f| format!("/notes/in/{f}"));
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "x")).collect();
+    for page in [None, Some(1), Some(2)] {
+        let mut tree = Tree::holding(&files);
+        Arc::get_mut(&mut tree).unwrap().page = page;
+        let mut state = over(&tree, "", approved(both("/notes")));
+        let dir = the_one(&mut state).await;
+        let mut whole = Vec::new();
+        let mut pages = Vec::new();
+        loop {
+            let after = whole.last().cloned();
+            let listed = state.list_entries(lent(&dir), "in".into(), after, 4).await;
+            let listed = listed.unwrap();
+            pages.push(listed.len());
+            whole.extend(listed.into_iter().map(|e| e.name));
+            if pages.last() < Some(&4) {
+                break;
+            }
+        }
+        let expected = ["in/a", "in/b", "in/c", "in/trip", "in/trip-1", "in/z"];
+        assert_eq!(whole, expected, "{page:?}");
+        assert_eq!(pages, [4, 2], "{page:?}");
+
+        // A name is one this folder's listing gave.
+        let elsewhere = Some("out/a".to_string());
+        let listed = state
+            .list_entries(lent(&dir), "in".into(), elsewhere, 4)
+            .await;
+        assert!(listed.is_err());
+    }
+}
+
+/// **A name of the longest a path may be is paged past in any folder**: `after` is measured
+/// as the daemon measures it, by the child's own name, and one byte more is refused.
+#[tokio::test]
+async fn the_longest_name_is_paged_past_in_a_nested_folder() {
+    let longest = "a".repeat(PATH_MAX);
+    let files = [format!("/notes/in/{longest}"), "/notes/in/b".into()];
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "x")).collect();
+    let mut state = over(&Tree::holding(&files), "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let mut after = None;
+    for name in [format!("in/{longest}"), "in/b".into()] {
+        let page = state.list_entries(lent(&dir), "in".into(), after, 1).await;
+        let page: Vec<_> = page.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(page, [name]);
+        after = page.into_iter().next();
+    }
+    let longer = Some(format!("in/{longest}a"));
+    let listed = state.list_entries(lent(&dir), "in".into(), longer, 1).await;
+    assert_eq!(listed.err().unwrap(), limits::over_path());
+}
+
+/// **The daemon's refusal past a bound reaches the app as it came**, and only words that
+/// start as the contract says one does, up to a length.
+#[tokio::test]
+async fn a_refusal_of_the_daemons_past_a_bound_is_told_to_the_app() {
+    let bound = "over the limit: a path may be 4096 bytes".to_string();
+    let filled = |bytes: usize| format!("{bound:a<bytes$}");
+    for (message, told) in [
+        (bound.clone(), true),
+        (filled(256), true),
+        (filled(257), false),
+        (format!("/clinic/2f9c: {bound}"), false),
+        ("over the limit".into(), false),
+    ] {
+        let port = StdioFilePort::new(answering(RunnerHostReply::FileFailed {
+            message: message.clone(),
+        }));
+        let ports = Ports {
+            files: Some(Arc::new(port)),
+            ..Ports::default()
+        };
+        let mut state = AppState::new(&manifest(""), approved(both("/notes")), ports);
+        let dir = the_one(&mut state).await;
+        let why = state.read(lent(&dir), "a".into(), 0, 1).await.unwrap_err();
+        let hidden = "files.read 'a': the host could not do this";
+        assert_eq!(why, if told { message.as_str() } else { hidden });
+    }
+}
+
+/// The names of one listing are held up to their cap, however many pages they came in.
+#[tokio::test]
+async fn the_names_of_one_listing_are_bounded() {
+    let long = "a".repeat(READ_MAX / 2 - 1);
+    let files = [1, 2, 3].map(|n| format!("/notes/{n}{long}"));
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "x")).collect();
+    let mut tree = Tree::holding(&files);
+    Arc::get_mut(&mut tree).unwrap().page = Some(1);
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let two = state.list_entries(lent(&dir), "".into(), None, 2).await;
+    assert_eq!(two.unwrap().len(), 2);
+    let three = state.list_entries(lent(&dir), "".into(), None, 3).await;
+    let why = three.err().unwrap();
+    assert!(
+        why.starts_with("over the limit: ") && why.contains(&READ_MAX.to_string()),
+        "{why}"
     );
 }
 
@@ -746,7 +951,7 @@ async fn no_answer_tells_an_app_the_path_its_handle_is_at() {
         let dir = the_one(&mut state).await;
         assert_eq!(state.label(lent(&dir)).await, label);
         let missing = state
-            .read(lent(&dir), "missing.md".into())
+            .read(lent(&dir), "missing.md".into(), 0, 99)
             .await
             .unwrap_err();
         let read_only = state

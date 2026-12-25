@@ -2,11 +2,12 @@
 //! An app that reads what it is told to and says what each read answered.
 //!
 //! Each launch argument named `read` is a name to read, asked of every directory the app was
-//! handed. The report is one JSON object, committed to the first surface as a patch of format
+//! handed. A file is read [`RANGE`] bytes at a time until a range comes back short, and
+//! `ranges` is how many that took. The report is one JSON object, committed to the first surface as a patch of format
 //! `0x00`, so whoever launched the app reads it from the launch's answer:
 //!
 //! ```json
-//! { "directories": 1, "reads": [ { "name": "a.txt", "bytes": [104, 105] },
+//! { "directories": 1, "reads": [ { "name": "a.txt", "bytes": [104, 105], "ranges": 1 },
 //!                                { "name": "b.txt", "error": "…" } ] }
 //! ```
 
@@ -19,11 +20,28 @@ use kotton::app::files::{preopens, Directory};
 
 struct FilesProbe;
 
-/// What one read answered. `{:?}` writes a list of bytes as JSON does, and a string too where
+/// The bytes of one read, so that a small file takes more than one.
+const RANGE: u32 = 100;
+
+/// The whole of a file, and the ranges it was read in.
+fn whole(directory: &Directory, name: &str) -> Result<(Vec<u8>, u32), String> {
+    let mut bytes = Vec::new();
+    let mut ranges = 0;
+    loop {
+        let range = directory.read(name, bytes.len() as u64, RANGE)?;
+        ranges += 1;
+        bytes.extend_from_slice(&range);
+        if range.len() < RANGE as usize {
+            return Ok((bytes, ranges));
+        }
+    }
+}
+
+/// What reading one file answered. `{:?}` writes a list of bytes as JSON does, and a string too where
 /// it is plain ASCII, which the names and the host's sentences are.
 fn read(directory: &Directory, name: &str) -> String {
-    match directory.read(name) {
-        Ok(bytes) => format!(r#"{{"name":{name:?},"bytes":{bytes:?}}}"#),
+    match whole(directory, name) {
+        Ok((bytes, ranges)) => format!(r#"{{"name":{name:?},"bytes":{bytes:?},"ranges":{ranges}}}"#),
         Err(error) => format!(r#"{{"name":{name:?},"error":{error:?}}}"#),
     }
 }
