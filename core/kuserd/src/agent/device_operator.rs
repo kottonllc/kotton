@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! This machine's operators, spoken to from a person's own daemon, under a key
-//! that is theirs alone.
+//! A person's own operator key, minted in their store and made known to this
+//! machine's `kdeviced` from their own daemon.
 //!
 //! **The key.** Each person's operator key is a private sealed object in their
 //! own store ([`kotton_store::runtime::private`], as a vault's operator
@@ -17,11 +17,11 @@
 //! (`Authenticate { person }`); that `Authenticate` spends the challenge, so each
 //! dial asks for its own. What happens is `kdeviced`'s:
 //!
-//! | the key is… | `kdeviced` answers | here |
-//! |---|---|---|
-//! | an operator's | `Authenticated` | [`Standing::Operator`] — every act on the connection is kept under it |
-//! | the first on an empty machine | `Authenticated`, bound to the person | [`Standing::Operator`] |
-//! | neither | `OperatorKeyKept` — kept as the person's, standing for nothing | [`Standing::Kept`] |
+//! | the key is… | `kdeviced` answers |
+//! |---|---|
+//! | an operator's | `Authenticated` |
+//! | the first on an empty machine | `Authenticated`, bound to the person |
+//! | neither | `OperatorKeyKept` — kept as the person's, standing for nothing |
 //!
 //! **An operator makes someone else an operator by naming the person**
 //! (`OperatorAdd`), and the key that person then holds is the one *their own*
@@ -40,7 +40,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use kotton_ipc::IpcClient;
 use kotton_store::runtime::user::UserStore;
 use kotton_sys::ipc::IpcEndpoint;
-use kotton_wire::{DeviceOperator, DeviceRequest, DeviceResponse};
+use kotton_wire::{DeviceRequest, DeviceResponse};
 use std::time::Duration;
 
 /// The private object's name.
@@ -54,8 +54,8 @@ const WITHIN: Duration = Duration::from_secs(10);
 /// This person's own operator key: read from their sealed store, or minted and
 /// kept there the first time it is wanted. Refused when the store holds no
 /// keys — a person who has not unlocked has no key to speak with.
-pub(crate) fn own_key(store: &UserStore) -> anyhow::Result<SigningKey> {
-    // Read and mint under one lock: the unlock's `keep` and a pane's first read
+fn own_key(store: &UserStore) -> anyhow::Result<SigningKey> {
+    // Read and mint under one lock: two unlocks at once
     // can both find no key, and two mints would leave the person holding one
     // key while `kdeviced` kept the other. One process serves a person,
     // so a process-wide lock is the whole of the race.
@@ -75,7 +75,7 @@ pub(crate) fn own_key(store: &UserStore) -> anyhow::Result<SigningKey> {
 }
 
 /// The key's `did:key`.
-pub(crate) fn did_of(key: &SigningKey) -> String {
+fn did_of(key: &SigningKey) -> String {
     kotton_crypto::DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(key)).to_string()
 }
 
@@ -97,31 +97,14 @@ pub(crate) fn endpoint(configured: Option<&IpcEndpoint>) -> Result<IpcEndpoint, 
     }
 }
 
-/// What the person's key is to this machine.
-pub(crate) enum Standing {
-    /// One of its operators, on a connection whose every act is kept under the
-    /// key.
-    Operator {
-        client: IpcClient<DeviceRequest, DeviceResponse>,
-        /// The key's `did:key`, as it appears in `SudoersList`.
-        own: String,
-    },
-    /// Kept as the person's own key, standing for nothing yet.
-    Kept,
-}
-
 /// Dial `kdeviced` and authenticate with `key` as `person`'s own.
-pub(crate) async fn speak_as(
-    at: &IpcEndpoint,
-    key: &SigningKey,
-    person: &str,
-) -> Result<Standing, String> {
+async fn speak_as(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<(), String> {
     tokio::time::timeout(WITHIN, dial(at, key, person))
         .await
         .map_err(|_| format!("this machine's kdeviced did not answer within {}s", WITHIN.as_secs()))?
 }
 
-async fn dial(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<Standing, String> {
+async fn dial(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<(), String> {
     // kdeviced spawned this daemon as its own user: on Unix nothing is sent, and so
     // nothing signed, unless the socket's server is this uid
     // (`IpcClient::connect_to_own_user`, `kotton_wire::sys_ipc`).
@@ -137,12 +120,11 @@ async fn dial(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<Standi
         .map_err(|e| format!("kdeviced sent a nonce that does not decode: {e}"))?;
     let message = kotton_wire::sys_ipc::login_message(&raw)
         .map_err(|e| format!("kdeviced sent a challenge this does not sign: {e}"))?;
-    let own = did_of(key);
     let signature = URL_SAFE_NO_PAD.encode(key.sign(&message).to_bytes());
     let answer = send(
         &mut client,
         DeviceRequest::Authenticate {
-            did: own.clone(),
+            did: did_of(key),
             nonce,
             signature,
             person: Some(person.to_owned()),
@@ -150,8 +132,7 @@ async fn dial(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<Standi
     )
     .await?;
     match answer {
-        DeviceResponse::Authenticated { .. } => Ok(Standing::Operator { client, own }),
-        DeviceResponse::OperatorKeyKept { .. } => Ok(Standing::Kept),
+        DeviceResponse::Authenticated { .. } | DeviceResponse::OperatorKeyKept { .. } => Ok(()),
         DeviceResponse::AuthFailed { reason } => Err(reason),
         other => Err(unread("Authenticate", other)),
     }
@@ -187,69 +168,7 @@ fn unread(verb: &str, answer: DeviceResponse) -> String {
 /// operator can make them one; it grants nothing.
 pub(crate) async fn keep(at: &IpcEndpoint, store: &UserStore, person: &str) -> Result<(), String> {
     let key = own_key(store).map_err(|e| format!("{e:#}"))?;
-    speak_as(at, &key, person).await.map(|_| ())
-}
-
-/// The machine's operators, as an operator reads them — or `None` when this
-/// person is not one, and so may not read them.
-pub(crate) async fn read(
-    at: &IpcEndpoint,
-    store: &UserStore,
-    person: &str,
-) -> Result<Option<(String, Vec<DeviceOperator>)>, String> {
-    let key = own_key(store).map_err(|e| format!("{e:#}"))?;
-    match speak_as(at, &key, person).await? {
-        Standing::Kept => Ok(None),
-        Standing::Operator { mut client, own } => {
-            match tokio::time::timeout(WITHIN, send(&mut client, DeviceRequest::SudoersList)).await {
-                // The occupant names people, never keys, and lists none: a note
-                // on a key's row is `kctl sudoers list`'s to print.
-                Ok(Ok(DeviceResponse::SudoersList { operators, .. })) => Ok(Some((own, operators))),
-                Ok(Ok(other)) => Err(unread("SudoersList", other)),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err("this machine's kdeviced did not answer".to_owned()),
-            }
-        }
-    }
-}
-
-/// Make `other` — an account on this machine, by DID — an operator, under this
-/// person's own key: by the person, never a key (`OperatorAdd`).
-pub(crate) async fn make_operator(at: &IpcEndpoint, store: &UserStore, person: &str, other: &str) -> Result<(), String> {
-    act(at, store, person, DeviceRequest::OperatorAdd { person: other.to_owned() }).await
-}
-
-/// Step `other` down — every key of theirs — under this person's own key
-/// (`SudoersRemove` naming the person). `kdeviced` refuses the last.
-pub(crate) async fn step_down(at: &IpcEndpoint, store: &UserStore, person: &str, other: &str) -> Result<(), String> {
-    act(at, store, person, DeviceRequest::SudoersRemove { did: other.to_owned() }).await
-}
-
-/// Say one operator act under this person's own key: `request` is sent on a
-/// connection that key authenticated, and is kept by `kdeviced` under it.
-/// Refused before anything is said when the person is not an operator. Two
-/// callers above, and no way to reach this with any other request.
-async fn act(
-    at: &IpcEndpoint,
-    store: &UserStore,
-    person: &str,
-    request: DeviceRequest,
-) -> Result<(), String> {
-    let key = own_key(store).map_err(|e| format!("{e:#}"))?;
-    let Standing::Operator { mut client, .. } = speak_as(at, &key, person).await? else {
-        return Err("you are not one of this PC's operators".to_owned());
-    };
-    let verb = match &request {
-        DeviceRequest::OperatorAdd { .. } => "OperatorAdd",
-        DeviceRequest::SudoersRemove { .. } => "SudoersRemove",
-        _ => "an operator's act",
-    };
-    match tokio::time::timeout(WITHIN, send(&mut client, request)).await {
-        Ok(Ok(DeviceResponse::SudoersModified)) => Ok(()),
-        Ok(Ok(other)) => Err(unread(verb, other)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("this machine's kdeviced did not answer".to_owned()),
-    }
+    speak_as(at, &key, person).await
 }
 
 #[cfg(test)]

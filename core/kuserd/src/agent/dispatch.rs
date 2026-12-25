@@ -1173,7 +1173,6 @@ async fn answer_request(
     // `AgentContext`); it is not meant to change how the body reads.
     let super::AgentContext {
         runtime,
-        infer_proxy: _,
         endpoint: _,
         users,
         sync_resources,

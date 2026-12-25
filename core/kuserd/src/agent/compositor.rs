@@ -277,16 +277,6 @@ impl DeviceDaemon {
         )
     }
 
-    /// The revoke-only handle on this daemon's browser admissions — built from
-    /// the maps the daemon holds, so a revoke through it ends what is live.
-    pub(super) fn browser_admissions(&self) -> super::browser_channel::BrowserAdmissions {
-        super::browser_channel::BrowserAdmissions::new(
-            Arc::clone(&self.sessions),
-            Arc::clone(&self.principal_sessions),
-            Arc::clone(&self.browser_channels),
-        )
-    }
-
     /// Tell the designated app its window list moved, so the dock asks again.
     ///
     /// The frame is a constant and the recipient is chosen by the daemon; both halves are

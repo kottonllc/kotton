@@ -153,11 +153,11 @@ fn every_command_the_daemons_operator_copy_tells_a_person_to_type_is_one_the_she
         let name = "attic";
         let sentences = kuserd::agent::commands_the_copy_tells_a_person_to_type(name, &kept, &line);
         let names: Vec<&str> = std::iter::once(name).chain(kept.iter().map(|c| c.name.as_str())).collect();
-        // Sixteen for a vault, twenty-nine for a relay: a sentence that stopped
+        // Fifteen for a vault, twenty-eight for a relay: a sentence that stopped
         // being rendered is a sentence no longer held to the shell.
         let rendered = match service {
-            OperatedService::Vault => 16,
-            OperatedService::Relay => 29,
+            OperatedService::Vault => 15,
+            OperatedService::Relay => 28,
         };
         assert_eq!(sentences.len(), rendered, "the copy rendered for the {} changed in number", service.word());
         for (which, said) in &sentences {

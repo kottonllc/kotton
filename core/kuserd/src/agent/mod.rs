@@ -261,12 +261,6 @@ pub(super) struct AgentContext {
     pub(super) ipc_sessions: Arc<RwLock<HashMap<String, IpcSessionRecord>>>,
     pub(super) connected_peers: Arc<RwLock<HashSet<String>>>,
     pub(super) surface_proxy: Arc<SurfaceProxy>,
-    /// The inference channel, for the verbs that reach it.
-    ///
-    /// A handle nothing reads would be a claim the channel is wired to a verb,
-    /// and this one is read: `interface infer` reaches the daemon through
-    /// `RunnerHostCall::Infer`, and `DaemonInferHost` is what answers it.
-    pub(super) infer_proxy: Arc<InferProxy>,
     /// Which app windows are open, per owner. The daemon's, not the device
     /// runtime's: a window is a thing the surface domain has, and a runtime
     /// carrying one would make a vault link `surface`, which a vault does not.
@@ -703,24 +697,12 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
-        // One per daemon, made here rather than in the struct literal below
-        // because `Ceremonies` now carries it too and both must be the same
-        // channel — two `InferProxy`s would mean a guest's answer depending on
-        // which frame it asked from.
-        let infer_proxy = Arc::new(InferProxy::new());
-        // Made here rather than in the struct literal below for the reason
-        // `infer_proxy` is: `Ceremonies` carries both too, and two
+        // Made here rather than in the struct literal below because
+        // `Ceremonies` carries both too, and two
         // connected-peer sets would mean a readout's answer depending on which
         // frame asked.
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
-        // Hoisted for the same reason `sessions` is: the ceremony registry
-        // builds occupant hosts, and a host's browser revoke must end the
-        // sessions and channels this daemon actually holds.
-        let principal_sessions: Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let browser_channels: browser_channel::BrowserChannels =
-            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         // Each person's lock, one set for this daemon: the ceremony registry's
         // occupant hosts take the same locks every other door does.
         let gates = custody_window::PersonGates::default();
@@ -734,7 +716,6 @@ impl DeviceDaemon {
             base.clone(),
             Arc::clone(&db),
             record_stores.clone(),
-            Arc::clone(&infer_proxy),
             stands.clone(),
             Arc::clone(&pending_confirms),
             Arc::clone(&live_instances),
@@ -747,11 +728,6 @@ impl DeviceDaemon {
             gates.clone(),
             Arc::clone(&device_db),
             Arc::clone(&connected_peers),
-            browser_channel::BrowserAdmissions::new(
-                Arc::clone(&sessions),
-                Arc::clone(&principal_sessions),
-                Arc::clone(&browser_channels),
-            ),
             sync_engine.hand_over_signal(),
         );
         let daemon = Self {
@@ -770,12 +746,12 @@ impl DeviceDaemon {
             started_at: Instant::now(),
             sessions,
             gateway_tokens: Arc::new(RwLock::new(HashSet::new())),
-            principal_sessions,
+            principal_sessions: Arc::new(RwLock::new(HashMap::new())),
             stands,
             standing_context: std::sync::OnceLock::new(),
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            browser_channels,
+            browser_channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
@@ -808,7 +784,7 @@ impl DeviceDaemon {
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
             surface_proxy: Arc::new(SurfaceProxy::new()),
-            infer_proxy: Arc::clone(&infer_proxy),
+            infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
@@ -1016,24 +992,12 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
-        // One per daemon, made here rather than in the struct literal below
-        // because `Ceremonies` now carries it too and both must be the same
-        // channel — two `InferProxy`s would mean a guest's answer depending on
-        // which frame it asked from.
-        let infer_proxy = Arc::new(InferProxy::new());
-        // Made here rather than in the struct literal below for the reason
-        // `infer_proxy` is: `Ceremonies` carries both too, and two
+        // Made here rather than in the struct literal below because
+        // `Ceremonies` carries both too, and two
         // connected-peer sets would mean a readout's answer depending on which
         // frame asked.
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
-        // Hoisted for the same reason `sessions` is: the ceremony registry
-        // builds occupant hosts, and a host's browser revoke must end the
-        // sessions and channels this daemon actually holds.
-        let principal_sessions: Arc<RwLock<HashMap<String, kotton_wire::ipc::Principal>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let browser_channels: browser_channel::BrowserChannels =
-            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         // Each person's lock, one set for this daemon: the ceremony registry's
         // occupant hosts take the same locks every other door does.
         let gates = custody_window::PersonGates::default();
@@ -1047,7 +1011,6 @@ impl DeviceDaemon {
             base.clone(),
             Arc::clone(&db),
             record_stores.clone(),
-            Arc::clone(&infer_proxy),
             stands.clone(),
             Arc::clone(&pending_confirms),
             Arc::clone(&live_instances),
@@ -1060,11 +1023,6 @@ impl DeviceDaemon {
             gates.clone(),
             Arc::clone(&device_db),
             Arc::clone(&connected_peers),
-            browser_channel::BrowserAdmissions::new(
-                Arc::clone(&sessions),
-                Arc::clone(&principal_sessions),
-                Arc::clone(&browser_channels),
-            ),
             sync_engine.hand_over_signal(),
         );
         let daemon = Self {
@@ -1086,12 +1044,12 @@ impl DeviceDaemon {
             // session map from the daemon's would open sessions nobody resolves.
             sessions,
             gateway_tokens: Arc::new(RwLock::new(HashSet::new())),
-            principal_sessions,
+            principal_sessions: Arc::new(RwLock::new(HashMap::new())),
             stands,
             standing_context: std::sync::OnceLock::new(),
             pending_confirms,
             browser_desks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            browser_channels,
+            browser_channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             carrier_links: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sync_engine,
@@ -1124,7 +1082,7 @@ impl DeviceDaemon {
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
             surface_proxy: Arc::new(SurfaceProxy::new()),
-            infer_proxy: Arc::clone(&infer_proxy),
+            infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
@@ -1787,7 +1745,6 @@ impl DeviceDaemon {
             ipc_sessions: Arc::clone(&this.ipc_sessions),
             connected_peers: Arc::clone(&this.connected_peers),
             surface_proxy: Arc::clone(&this.surface_proxy),
-            infer_proxy: Arc::clone(&this.infer_proxy),
             window_registry: Arc::clone(&this.window_registry),
             file_reassembly: Arc::clone(&this.file_reassembly),
             runner: this.runner.clone(),
