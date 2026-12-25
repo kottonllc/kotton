@@ -13,7 +13,8 @@ use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
 use kotton_wire::{CompositorEvent, FromCompositor, KuidResponse, PromptAnswer};
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 
-use super::{DeviceDaemon, RelayChoice};
+use super::{front_door, DeviceDaemon, RelayChoice};
+use crate::device_users;
 
 const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
@@ -59,6 +60,8 @@ impl Log {
 struct Window {
     read: DuplexStream,
     write: DuplexStream,
+    /// How many questions it answers, before any other, that it cannot raise.
+    cannot_raise: usize,
 }
 
 impl Window {
@@ -81,7 +84,7 @@ impl Window {
         let (read, daemon_write) = tokio::io::duplex(1 << 16);
         let (daemon_read, write) = tokio::io::duplex(1 << 16);
         daemon.desk().attach(daemon_write, daemon_read).await;
-        (daemon, Self { read, write })
+        (daemon, Self { read, write, cannot_raise: 0 })
     }
 
     /// The next question asked, read as JSON: the daemon's request type has one reader.
@@ -92,8 +95,14 @@ impl Window {
                 self.read.read_exact(&mut len).await.unwrap();
                 let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
                 self.read.read_exact(&mut body).await.unwrap();
-                self.write(&FromCompositor::Response(KuidResponse::SurfaceOk)).await;
                 let mut frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if self.cannot_raise > 0 && frame.get("PromptRaise").is_some() {
+                    self.cannot_raise -= 1;
+                    let message = "no layer to raise it on".to_owned();
+                    self.write(&FromCompositor::Response(KuidResponse::Error { message })).await;
+                    continue;
+                }
+                self.write(&FromCompositor::Response(KuidResponse::SurfaceOk)).await;
                 if let Some(raised) = frame.get_mut("PromptRaise") {
                     return (raised["id"].as_u64().unwrap(), raised["prompt"].take());
                 }
@@ -151,7 +160,7 @@ async fn no_line_of_the_log_holds_a_passphrase_or_a_recovery_word_list() {
 }
 
 /// **Words that could not be made are one line in the log, and the desk is started all the
-/// same.** Her session ends while the offer stands, so none can be made for her; the daemon
+/// same.** Her key log is gone while the offer stands, so none can be made for her; the daemon
 /// goes on to the desk, which is not there here and is said to be missing.
 #[tokio::test]
 async fn words_that_cannot_be_made_are_one_line_and_the_desk_is_started_all_the_same() {
@@ -161,7 +170,8 @@ async fn words_that_cannot_be_made_are_one_line_and_the_desk_is_started_all_the_
     let (daemon, mut window) = Window::on(dir.path()).await;
 
     let offer = window.welcomed().await;
-    daemon.agent_context().sessions.write().unwrap().clear();
+    let ana = daemon.users().ids().remove(0);
+    std::fs::remove_file(dir.path().join("users").join(ana).join("identity").join("kel.json")).expect("she has a key log");
     window.answer(offer, PromptAnswer::Now).await;
     assert_eq!(window.asked().await.1, "NoDesk", "the words were not shown, and the desk was tried");
 
@@ -187,4 +197,165 @@ async fn a_daemon_started_again_asks_the_person_it_holds_for_their_passphrase() 
     assert_eq!(asked, serde_json::json!({ "Unlock": { "name": "Ana", "refused": null } }));
     window.answer(id, PromptAnswer::Typed(SecretText::new(PASSPHRASE))).await;
     assert_eq!(window.asked().await.1, "NoDesk");
+}
+
+/// Let Ana in at a window with no desk beside the daemon, and return her id.
+async fn ana_in(daemon: &DeviceDaemon, window: &mut Window) -> String {
+    let offer = window.welcomed().await;
+    window.answer(offer, PromptAnswer::Later).await;
+    assert_eq!(window.asked().await.1, "NoDesk");
+    daemon.users().ids().remove(0)
+}
+
+fn unlock_ana(refused: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "Unlock": { "name": "Ana", "refused": refused } })
+}
+
+/// **A person who is locked, or whose session ends, is asked for their passphrase again**, by
+/// the window that let them in, and nothing the desk could ask is answered until they give it.
+/// A person locked and unlocked elsewhere before the window looks has been locked all the same.
+#[tokio::test]
+async fn a_person_who_is_in_no_longer_is_asked_for_their_passphrase_again() {
+    use kotton_app::daemon::apps::OccupantHost as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut window) = Window::on(dir.path()).await;
+    let ana = ana_in(&daemon, &mut window).await;
+    assert!(daemon.occupant_host().person_is_in(&ana));
+
+    assert!(daemon.lock_custody(&ana).await);
+    assert!(!daemon.occupant_host().person_is_in(&ana), "a locked person's desk is answered");
+    front_door::unlock(&daemon.agent_context(), &ana, PASSPHRASE).await.expect("another door unlocks her");
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, unlock_ana(serde_json::Value::Null));
+    window.answer(id, PromptAnswer::Typed(SecretText::new(PASSPHRASE))).await;
+    assert_eq!(window.asked().await.1, "NoDesk", "she is in again");
+
+    daemon.agent_context().sessions.write().unwrap().clear();
+    assert!(!daemon.occupant_host().person_is_in(&ana), "a desk is answered with no session");
+    assert_eq!(window.asked().await.1, unlock_ana(serde_json::Value::Null));
+}
+
+/// **A person locked while a question of theirs is up is asked to unlock in its place**, and
+/// the question is asked again once they are in.
+#[tokio::test]
+async fn a_person_locked_at_the_offer_of_words_is_asked_to_unlock_in_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut window) = Window::on(dir.path()).await;
+    window.welcomed().await;
+    let ana = daemon.users().ids().remove(0);
+    assert!(daemon.lock_custody(&ana).await);
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, unlock_ana(serde_json::Value::Null));
+    window.answer(id, PromptAnswer::Typed(SecretText::new(PASSPHRASE))).await;
+    assert_eq!(window.asked().await.1, "RecoveryOffer", "the offer has not been answered");
+}
+
+/// **A window that could not raise a question is asked it again while it stays attached.** The
+/// log says the compositor could not, and not that it went.
+#[tokio::test]
+async fn a_window_that_could_not_ask_is_asked_again_while_it_is_attached() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let _logging = log.subscribe();
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    window.cannot_raise = 1;
+    assert!(window.asked().await.1.get("Welcome").is_some());
+    assert_eq!(window.cannot_raise, 0, "the first was refused");
+    let said = log.read();
+    assert!(said.contains("no layer to raise it on"), "{said}");
+    assert!(!said.contains("the window went"), "{said}");
+}
+
+/// **A device whose list of people cannot be read asks nothing until it can**, and then asks
+/// the same window. The log names the list.
+#[tokio::test]
+async fn a_list_of_people_that_cannot_be_read_is_read_again_for_the_same_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("device").join("users.json");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    std::fs::write(&list, "not a list").unwrap();
+    let log = Log::default();
+    let _logging = log.subscribe();
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    let unread = "who is on this device cannot be read";
+    while !log.read().contains(unread) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(&list).unwrap();
+    assert!(window.asked().await.1.get("Welcome").is_some());
+    assert!(!log.read().contains("the window went"), "{}", log.read());
+}
+
+/// **Of several people the window asks for the first who was made, and for one this daemon has
+/// loaded before any it has not.**
+#[tokio::test]
+async fn of_several_people_the_window_asks_for_one_who_is_loaded_and_then_for_the_first_made() {
+    let made = |base: &std::path::Path, id: &str, name: &str| {
+        device_users::register(base, id, &format!("did:key:{id}"), Some(name)).unwrap();
+        // The list keeps when each was made, and the next is made later.
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let dir = tempfile::tempdir().unwrap();
+    made(dir.path(), "zoe", "Zoe");
+    made(dir.path(), "bo", "Bo");
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    assert_eq!(window.asked().await.1["Unlock"]["name"], "Zoe", "neither is loaded, and she was made first");
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+    made(dir.path(), "zoe", "Zoe");
+    use kotton_device::users::DeviceUsers as _;
+    let runtime = kotton_device::DeviceRuntime::new_with_secrets(
+        dir.path().to_owned(),
+        kotton_device::config::RuntimeConfig::default(),
+        secrets.clone(),
+    )
+    .await
+    .unwrap();
+    runtime.create_user("bo", PASSPHRASE).await.unwrap();
+    drop(runtime);
+    made(dir.path(), "bo", "Bo");
+    let (daemon, mut window) = Window::on_with(dir.path(), secrets).await;
+    assert_eq!(daemon.users().ids(), ["bo"]);
+    assert_eq!(window.asked().await.1["Unlock"]["name"], "Bo", "he is loaded, and she is not");
+}
+
+/// **An identity the daemon could not make is said to have failed, and is made at the next
+/// answer.** What is in its way is a file where the people's directories go.
+#[tokio::test]
+async fn an_identity_that_could_not_be_made_is_said_to_have_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    let people = dir.path().join("users");
+    let _ = std::fs::remove_dir_all(&people);
+    std::fs::write(&people, "").unwrap();
+    let ana = || PromptAnswer::NewIdentity { name: "Ana".into(), passphrase: SecretText::new(PASSPHRASE) };
+    let (id, _) = window.asked().await;
+    window.answer(id, ana()).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, serde_json::json!({ "Welcome": { "refused": "Failed" } }));
+    std::fs::remove_file(&people).unwrap();
+    window.answer(id, ana()).await;
+    assert_eq!(window.asked().await.1, "RecoveryOffer");
+}
+
+/// **A person who has tried too often is told how long to wait, and one with nothing to check
+/// a passphrase against is told it failed.**
+#[tokio::test]
+async fn an_unlock_that_must_wait_and_one_that_failed_are_each_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut window) = Window::on(dir.path()).await;
+    let ana = ana_in(&daemon, &mut window).await;
+    assert!(daemon.lock_custody(&ana).await);
+    let mut refused = serde_json::Value::Null;
+    for _ in 0..=kotton_common::crypto::pin::MAX_ATTEMPTS {
+        let (id, asked) = window.asked().await;
+        refused = asked["Unlock"]["refused"].clone();
+        if refused.get("Wait").is_some() {
+            std::fs::remove_file(dir.path().join("device").join("users").join(&ana).join("auth.json")).unwrap();
+        }
+        window.answer(id, PromptAnswer::Typed(SecretText::new("not her passphrase"))).await;
+    }
+    assert!(refused["Wait"]["seconds"].as_u64().is_some_and(|s| s > 0), "{refused}");
+    assert_eq!(window.asked().await.1, unlock_ana("Failed".into()));
 }

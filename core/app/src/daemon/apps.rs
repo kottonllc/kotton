@@ -248,21 +248,24 @@ pub trait PersonalTree: Send + Sync {
 /// app they reach, and the daemon answers a desk call from it only for the instance
 /// it started as the desk ([`drain_until_result`]).
 ///
+/// Every read is of `person`, whom the desk was started for
+/// ([`LongLivedInstance::launched_for`]). A desk's call names nobody, and nobody is
+/// guessed for it.
+///
 /// Errors are [`RunnerAuthError`] rather than `io::Error` because the guest
-/// branches on them: several identities is a case of the contract's and the rest are
-/// words. Classification is the daemon's job — it is the only side that knows — and
-/// this is where it happens.
+/// branches on them. Classification is the daemon's job — it is the only side that
+/// knows — and this is where it happens.
 #[async_trait::async_trait]
 pub trait OccupantHost: Send + Sync {
-    /// Change what this device calls the one identity it holds. Empty clears
-    /// it. The daemon refuses it unless that person is unlocked.
-    async fn set_display_name(&self, name: &str) -> Result<(), RunnerAuthError>;
+    /// Whether `person` is in: unlocked, with a session that is live. Asked before every
+    /// call a desk makes, and a desk whose person is not in is answered nothing.
+    fn person_is_in(&self, person: &str) -> bool;
 
-    /// Which identity this device holds.
-    ///
-    /// Fallible, because there is something to refuse: a device with no identity, and
-    /// one with several, where answering would mean picking one for the person.
-    async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError>;
+    /// Change what this device calls the person. Empty clears it.
+    async fn set_display_name(&self, person: &str, name: &str) -> Result<(), RunnerAuthError>;
+
+    /// Who the person is on this device.
+    async fn read_identity(&self, person: &str) -> Result<RunnerIdentity, RunnerAuthError>;
 
     /// Every device paired to this account.
     ///
@@ -270,14 +273,14 @@ pub trait OccupantHost: Send + Sync {
     /// of the account — who may act as you — and "who can read that" should be
     /// answered by which host was handed over, not by which call site
     /// remembered to check.
-    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String>;
+    async fn list_devices(&self, person: &str) -> Result<Vec<RunnerPairedDevice>, String>;
 
     /// Every browser admitted for this person, oldest first.
     ///
     /// On this trait for the reason `list_devices` is: a browser is paired
     /// *like a device* (DEC-0053), so it is part of who may act as you, and
     /// who may read that is answered by which host was handed over.
-    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String>;
+    async fn list_browsers(&self, person: &str) -> Result<Vec<RunnerAdmittedBrowser>, String>;
 
     /// The relay this device is paired with, if one is named (`interface network`).
     ///
@@ -286,10 +289,10 @@ pub trait OccupantHost: Send + Sync {
     /// *who may read it* should be answered by which host was handed over. The
     /// three verbs below are reads and can express nothing else — see
     /// [`RunnerNetworkVerb`](kotton_wire::runner::RunnerNetworkVerb).
-    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String>;
+    async fn paired_relay(&self, person: &str) -> Result<Option<RunnerRelay>, String>;
 
     /// Every vault this device has enrolled (`DEC-0068`).
-    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String>;
+    async fn enrolled_vaults(&self, person: &str) -> Result<Vec<RunnerVault>, String>;
 
     /// This device's own name and local reachability.
     async fn this_device(&self) -> Result<RunnerThisDevice, String>;
@@ -297,7 +300,7 @@ pub trait OccupantHost: Send + Sync {
     /// Every relay this person runs, as each card reads it — its key, its
     /// address, and who this desktop told to stand there. A read of the
     /// person's own sealed credentials and record; nothing is dialled.
-    async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String>;
+    async fn operated_relays(&self, person: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String>;
 
 }
 
@@ -308,12 +311,12 @@ pub trait OccupantHost: Send + Sync {
 /// is, their devices and their network. `occupant` is `None` for an instance the daemon did
 /// not start as the desk. One of those calls from it is a frame its guest's world cannot
 /// produce, so it returns `Err`, which drops the instance, rather than a reply that lets it
-/// continue.
+/// continue. With it is the person the instance was launched for, whom every answer is about.
 async fn service_host_call(
     call: RunnerHostCall,
-    occupant: Option<&dyn OccupantHost>,
+    occupant: Option<(&dyn OccupantHost, &str)>,
 ) -> io::Result<RunnerHostReply> {
-    let Some(host) = occupant else {
+    let Some((host, person)) = occupant else {
         return Err(io::Error::other(
             "a guest that is not the occupant raised an occupant call; its linker has no \
              such interface, so the runner emitted a frame it could not have been asked for",
@@ -323,15 +326,15 @@ async fn service_host_call(
         RunnerHostCall::Auth { verb } => verb,
         RunnerHostCall::Network { verb } => {
             let reply = match verb {
-                RunnerNetworkVerb::PairedRelay => match host.paired_relay().await {
+                RunnerNetworkVerb::PairedRelay => match host.paired_relay(person).await {
                     Ok(relay) => RunnerHostReply::NetworkRelay { relay },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
-                RunnerNetworkVerb::OperatedRelays => match host.operated_relays().await {
+                RunnerNetworkVerb::OperatedRelays => match host.operated_relays(person).await {
                     Ok(relays) => RunnerHostReply::NetworkOperatedRelays { relays },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
-                RunnerNetworkVerb::EnrolledVaults => match host.enrolled_vaults().await {
+                RunnerNetworkVerb::EnrolledVaults => match host.enrolled_vaults(person).await {
                     Ok(vaults) => RunnerHostReply::NetworkVaults { vaults },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
@@ -344,11 +347,11 @@ async fn service_host_call(
         }
         RunnerHostCall::Devices { verb } => {
             let reply = match verb {
-                RunnerDeviceVerb::ListDevices => match host.list_devices().await {
+                RunnerDeviceVerb::ListDevices => match host.list_devices(person).await {
                     Ok(devices) => RunnerHostReply::Devices { devices },
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
-                RunnerDeviceVerb::ListBrowsers => match host.list_browsers().await {
+                RunnerDeviceVerb::ListBrowsers => match host.list_browsers(person).await {
                     Ok(browsers) => RunnerHostReply::Browsers { browsers },
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
@@ -363,11 +366,11 @@ async fn service_host_call(
         }
     };
     let reply = match verb {
-        RunnerAuthVerb::ReadIdentity => match host.read_identity().await {
+        RunnerAuthVerb::ReadIdentity => match host.read_identity(person).await {
             Ok(identity) => RunnerHostReply::AuthIdentityRead { identity },
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
-        RunnerAuthVerb::SetDisplayName { name } => match host.set_display_name(&name).await {
+        RunnerAuthVerb::SetDisplayName { name } => match host.set_display_name(person, &name).await {
             Ok(()) => RunnerHostReply::AuthDisplayNameSet,
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
@@ -2720,15 +2723,44 @@ pub async fn teardown_live_instance(
     app_id: &str,
 ) -> bool {
     let prior = live_instances.lock().await.remove(app_id);
-    let Some(mut instance) = prior else {
+    let Some(instance) = prior else {
         return false;
     };
+    end_instance(host, instance).await;
+    true
+}
+
+/// End `instance`, which is out of the map: its process, and every surface it held.
+async fn end_instance(host: &dyn AppHost, mut instance: LongLivedInstance) {
     let surfaces = std::mem::take(&mut instance.surfaces);
     terminate_long_lived_instance(&mut instance).await;
     for handle in surfaces {
         host.surface_close(handle).await;
     }
-    true
+}
+
+/// End every live instance launched for a person `is_over` names, the desk among them, and
+/// answer each one's app id and person. An instance launched for nobody is left.
+///
+/// They leave the map together, before the first is waited on, so an instance started for
+/// the person after this is not one of them.
+pub async fn end_instances_of(
+    host: &dyn AppHost,
+    live_instances: &tokio::sync::Mutex<HashMap<String, LongLivedInstance>>,
+    is_over: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let ending: Vec<_> = live_instances
+        .lock()
+        .await
+        .extract_if(|_, instance| instance.launched_for().is_some_and(&is_over))
+        .collect();
+    let mut ended = Vec::new();
+    for (app_id, instance) in ending {
+        let person = instance.launched_for().unwrap_or_default().to_owned();
+        end_instance(host, instance).await;
+        ended.push((app_id, person));
+    }
+    ended
 }
 
 /// The launch arguments a *guest-requested* launch may carry.
@@ -3601,7 +3633,15 @@ async fn drain_until_result(
         // the instance's. `service_host_call` is handed verbs and no instance,
         // by design — every other frame it answers is about the *user*.
         let failed = failure_of(&call);
+        // Whom the desk's calls are answered about, for the instance the daemon started as
+        // the desk and for no other.
+        let person = instance.launched_for().map(str::to_owned);
+        let desk = occupant.zip(person.as_deref()).filter(|_| instance.designated);
         let reply = match call {
+            // The one check of every call a desk makes, whichever port it comes by.
+            _ if desk.is_some_and(|(host, person)| !host.person_is_in(person)) => {
+                failed(PERSON_NOT_IN.to_string())
+            }
             RunnerHostCall::Surface { verb } => {
                 service_surface_call(verb, &mut instance.surface_view(), host).await?
             }
@@ -3612,8 +3652,7 @@ async fn drain_until_result(
                 service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
                     .await?
             }
-            // The daemon answers a desk call only for the instance it started as the desk.
-            call => service_host_call(call, occupant.filter(|_| instance.designated)).await?,
+            call => service_host_call(call, desk).await?,
         };
         let what = reply.name();
         let reply = match runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } })? {
@@ -3626,6 +3665,9 @@ async fn drain_until_result(
         instance.write(&reply).await?;
     }
 }
+
+/// What a desk is told of any call it makes while the person it was started for is not in.
+const PERSON_NOT_IN: &str = "unlock first: the person this desk was started for is not in";
 
 /// How `call` is answered when it fails: the reply its port in the runner reads as an error,
 /// with the words the app is told.
@@ -4213,12 +4255,14 @@ mod host_call_tests {
     /// is new here, and therefore what is tested here, is that each verb lands
     /// on its own method and that each answer becomes the right reply.
     pub(super) struct Spy {
+        pub(super) person_is_in: bool,
         asked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Spy {
         pub(super) fn new() -> Self {
             Self {
+                person_is_in: true,
                 asked: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -4232,16 +4276,19 @@ mod host_call_tests {
 
     #[async_trait::async_trait]
     impl OccupantHost for Spy {
-        async fn set_display_name(&self, _n: &str) -> Result<(), RunnerAuthError> {
+        fn person_is_in(&self, _: &str) -> bool {
+            self.person_is_in
+        }
+        async fn set_display_name(&self, _: &str, _n: &str) -> Result<(), RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
+        async fn read_identity(&self, _: &str) -> Result<RunnerIdentity, RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
+        async fn list_devices(&self, _: &str) -> Result<Vec<RunnerPairedDevice>, String> {
             unreachable!("not exercised by these tests")
         }
-        async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        async fn list_browsers(&self, _: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
             self.note("list-browsers");
             Ok(vec![RunnerAdmittedBrowser {
                 name: "Austin's phone".into(),
@@ -4250,7 +4297,7 @@ mod host_call_tests {
             }])
         }
 
-        async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+        async fn paired_relay(&self, _: &str) -> Result<Option<RunnerRelay>, String> {
             self.note("paired-relay");
             Ok(Some(RunnerRelay {
                 name: "droplet.austin.dev:7700".into(),
@@ -4258,7 +4305,7 @@ mod host_call_tests {
                 relays_for: 2,
             }))
         }
-        async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
+        async fn enrolled_vaults(&self, _: &str) -> Result<Vec<RunnerVault>, String> {
             self.note("enrolled-vaults");
             Ok(vec![RunnerVault {
                 label: Some("Vault \u{00b7} droplet".into()),
@@ -4276,7 +4323,7 @@ mod host_call_tests {
                 told_at: Some(1_790_000_000),
             }])
         }
-        async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
+        async fn operated_relays(&self, _: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
             self.note("operated-relays");
             Ok(vec![kotton_wire::runner::RunnerOperatedRelay {
                 name: "droplet".into(),
@@ -4308,7 +4355,7 @@ mod host_call_tests {
     #[tokio::test]
     async fn the_browser_list_reaches_the_occupant_host_and_nothing_else() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some(&spy));
+        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some((&spy, "ana")));
 
         match ask(RunnerDeviceVerb::ListBrowsers).await.unwrap() {
             RunnerHostReply::Browsers { browsers } => {
@@ -4335,7 +4382,7 @@ mod host_call_tests {
     #[tokio::test]
     async fn the_occupant_reads_its_relay_its_vaults_and_this_device() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some(&spy));
+        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some((&spy, "ana")));
 
         match ask(RunnerNetworkVerb::PairedRelay).await.expect("serviced") {
             RunnerHostReply::NetworkRelay { relay } => {
@@ -6254,13 +6301,75 @@ desc    = "The folder this editor reads and saves files in."
         }
         assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
 
-        let mut desk = raising(browsers());
+        let mut desk = launched_for_ana(raising(browsers()));
         desk.designated = true;
         let ended = drain_until_result(&mut desk, &host, Some(&spy)).await.expect("the desk is answered");
         assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
         assert_eq!(spy.asked(), ["list-browsers"]);
         let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
         assert!(matches!(heard.op, RunnerOp::HostReply { reply: RunnerHostReply::Browsers { .. } }));
+    }
+
+    /// `instance`, as one launched for a person.
+    #[cfg(unix)]
+    fn launched_for_ana(mut instance: LongLivedInstance) -> LongLivedInstance {
+        let granted = kotton_schemas::CapabilitySet::default();
+        instance.personal = Some(PersonalReach { user_id: "ana".to_owned(), granted });
+        instance
+    }
+
+    /// **A desk is answered nothing while the person it was started for is not in.** One call
+    /// by each port it has is answered that they are to unlock first, the desk's host and the
+    /// daemon's own list of windows are asked nothing, and the desk goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desk_whose_person_is_not_in_is_answered_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let heard = tmp.path().join("heard");
+        let host = a_host_with(None);
+        let mut spy = super::host_call_tests::Spy::new();
+        spy.person_is_in = false;
+        for call in [
+            RunnerHostCall::Auth { verb: RunnerAuthVerb::ReadIdentity },
+            RunnerHostCall::Devices { verb: RunnerDeviceVerb::ListDevices },
+            RunnerHostCall::Network { verb: RunnerNetworkVerb::ThisDevice },
+            RunnerHostCall::Surface { verb: RunnerSurfaceVerb::ListWindows },
+        ] {
+            let mut desk = launched_for_ana(an_instance_running(&format!(
+                "echo '{}'; head -n 1 > '{}'; echo '{}'; exec sleep 600",
+                serde_json::to_string(&RunnerOutput::HostCall { call: call.clone() }).unwrap(),
+                heard.display(),
+                serde_json::to_string(&RunnerOutput::SurfaceErrorHandled).unwrap()
+            )));
+            desk.designated = true;
+            drain_until_result(&mut desk, &host, Some(&spy)).await.expect("the desk goes on");
+            let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
+            let expected = RunnerOp::HostReply { reply: failure_of(&call)(PERSON_NOT_IN.to_string()) };
+            assert_eq!(serde_json::to_value(&heard.op).unwrap(), serde_json::to_value(&expected).unwrap());
+        }
+        assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
+    }
+
+    /// **What was launched for a person ends with them, and nothing else does.** Ana's leaves
+    /// the map, its runner is told, and each surface it held is closed. An app launched for
+    /// nobody stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_launched_for_a_person_ends_and_what_was_not_stays() {
+        let host = a_host_with(None);
+        let mut anas = launched_for_ana(an_instance_running("head -n 1; exec sleep 600"));
+        let held = SurfaceHandle::mint();
+        anas.surfaces.push(held);
+        let live = tokio::sync::Mutex::new(HashMap::from([
+            ("anas".to_owned(), anas),
+            ("nobodys".to_owned(), an_instance_running("exec sleep 600")),
+        ]));
+
+        assert!(end_instances_of(&host, &live, |person| person == "bo").await.is_empty());
+        let ended = end_instances_of(&host, &live, |person| person == "ana").await;
+        assert_eq!(ended, [("anas".to_owned(), "ana".to_owned())]);
+        assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), ["nobodys"]);
+        assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held)]);
     }
 
     /// A host with `tree` for the person's files, that starts no runner.

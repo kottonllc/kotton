@@ -185,6 +185,70 @@ async fn the_next_window_is_asked_what_the_last_one_left_and_nothing_once_a_pers
     assert_eq!(people(&env).len(), 1);
 }
 
+/// **A locked person's desk has ended, and so has every app started for them, and the window
+/// asks for their passphrase.** The surfaces of both are closed. She unlocks at the terminal:
+/// no app of hers is live, and the window goes on asking, since a session opened anywhere else
+/// does not open the desk. Her passphrase at the window starts a new one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lock_ends_the_desk_and_the_apps_and_the_window_asks_again() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    let desk = window.the_desk().await;
+
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    let manifest = std::fs::read_to_string(env.desk.join("manifest.toml")).expect("the desk's manifest");
+    let (app, _, _) = env
+        .client
+        .app_install_approving_all(&ana, manifest, b"not a component".to_vec())
+        .await
+        .expect("it installs");
+    env.client.app_launch(&app, vec![]).await.expect("it launches");
+    let opened = window.next("SurfaceOpen").await;
+    let is_live = |apps: Vec<kotton_wire::ipc::types::InstalledApp>| apps.iter().any(|a| a.app_id == app && a.running);
+    assert!(is_live(env.client.app_list().await.expect("her apps")), "the premise: it is running");
+
+    env.client.lock_custody(&ana).await.expect("she locks");
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Unlock": { "name": "Ana", "refused": null } }));
+    let mut open = vec![json!(desk), opened["handle"].clone()];
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !open.is_empty() {
+        assert!(std::time::Instant::now() < until, "still on the glass of a locked person: {open:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for frame in window.every_frame() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            open.retain(|held| frame["SurfaceClose"]["handle"] != *held);
+        }
+    }
+
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks again");
+    assert!(!is_live(env.client.app_list().await.expect("her apps")), "an app of hers outlived the lock");
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "the terminal's session opened a desk");
+    window.answer(id, typed(TEST_PASSPHRASE)).await;
+    assert_ne!(window.the_desk().await, desk);
+}
+
+/// **A session opened outside the window does not open the desk.** She is made and unlocked at
+/// the terminal before any window is there, and the first one asks for her passphrase.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_session_opened_at_the_terminal_does_not_open_the_desk() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    env.client.create_user("ana", TEST_PASSPHRASE).await.expect("her own terminal makes her");
+    let mut window = Window::open(&env.daemon).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Unlock": { "name": "", "refused": null } }), "she gave no name");
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "a desk was started for a session not opened here");
+    window.answer(id, typed(TEST_PASSPHRASE)).await;
+    window.the_desk().await;
+}
+
 /// **With no desk beside the daemon, the window says so, and no program in the daemon's own
 /// directory is run in its place.** A desk put beside it is started for the next window.
 #[tokio::test]

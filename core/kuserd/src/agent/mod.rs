@@ -1279,6 +1279,7 @@ impl DeviceDaemon {
         this.start_compositor_events();
         // Waits for a compositor, at boot or whenever the display server is switched on.
         this.start_front_door();
+        this.start_ending_what_was_started_for_a_person();
 
         // Start the runtime. The accept loops do not read this: each ends when
         // its listener closes or its handle is aborted, which shutdown does.

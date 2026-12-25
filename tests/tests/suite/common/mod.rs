@@ -1111,28 +1111,31 @@ pub struct NullOccupant;
 
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::OccupantHost for NullOccupant {
-    async fn set_display_name(&self, _: &str) -> Result<(), RunnerAuthError> {
+    fn person_is_in(&self, _: &str) -> bool {
+        true
+    }
+    async fn set_display_name(&self, _: &str, _: &str) -> Result<(), RunnerAuthError> {
         unreachable!("no guest here asks")
     }
-    async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
+    async fn read_identity(&self, _: &str) -> Result<RunnerIdentity, RunnerAuthError> {
         unreachable!("no guest here asks")
     }
-    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
+    async fn list_devices(&self, _: &str) -> Result<Vec<RunnerPairedDevice>, String> {
         unreachable!("no guest here asks")
     }
-    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+    async fn list_browsers(&self, _: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
         unreachable!("no guest here asks")
     }
-    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+    async fn paired_relay(&self, _: &str) -> Result<Option<RunnerRelay>, String> {
         unreachable!("no guest here asks")
     }
-    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
+    async fn enrolled_vaults(&self, _: &str) -> Result<Vec<RunnerVault>, String> {
         unreachable!("no guest here asks")
     }
     async fn this_device(&self) -> Result<RunnerThisDevice, String> {
         unreachable!("no guest here asks")
     }
-    async fn operated_relays(&self) -> Result<Vec<RunnerOperatedRelay>, String> {
+    async fn operated_relays(&self, _: &str) -> Result<Vec<RunnerOperatedRelay>, String> {
         unreachable!("no guest here asks")
     }
 }

@@ -178,6 +178,8 @@ pub struct PersonGates {
     gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Person>>>>>,
     /// A shutdown has begun: no door is given a lock from now on.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times each person has been closed ([`Self::closes`]).
+    closes: Arc<tokio::sync::watch::Sender<HashMap<String, u64>>>,
     /// Where a case holds a call at a named point ([`holds`]).
     #[cfg(test)]
     pub(crate) holds: Arc<holds::Holds>,
@@ -439,6 +441,13 @@ impl PersonGates {
     pub(crate) fn close(&self) -> Vec<String> {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.gates.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// How many times each person has been closed in this daemon's life, and word of the
+    /// next: a count, so that a person closed and open again by the time it is read is still
+    /// one who was closed.
+    pub(crate) fn closes(&self) -> tokio::sync::watch::Receiver<HashMap<String, u64>> {
+        self.closes.subscribe()
     }
 
     /// Whether a lock has been made for `user_id` and not gone with them.
@@ -727,13 +736,16 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
 /// person's lock: the person leaves their standing (`DeviceRuntime::person_leaves`),
 /// the store resident for them is rebuilt with no key and read to hold none, or
 /// taken out of the registry ([`rebuild_cold`]), and their open databases are
-/// forgotten ([`forget_open_databases`]).
+/// forgotten ([`forget_open_databases`]). Then the close is counted
+/// ([`PersonGates::closes`]), which is what ends the desk and the apps started for
+/// them and has the window ask again.
 async fn leave_and_close_stores(held: &mut PersonHeld, residence: Residence<'_>) {
     let user_id = held.user_id.clone();
     let user_id = user_id.as_str();
     residence.runtime.person_leaves(user_id);
     rebuild_cold(held, residence.runtime, residence.users).await;
     forget_open_databases(residence.user_dbs, residence.record_stores, residence.event_log_tasks, user_id).await;
+    residence.gates.closes.send_modify(|closes| *closes.entry(user_id.to_owned()).or_default() += 1);
 }
 
 /// Close custody for one identity now, on request rather than on the clock

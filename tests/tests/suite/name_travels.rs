@@ -40,7 +40,7 @@ fn init_crypto() {
 /// until then the answer is that it holds no identity.
 async fn the_desk_reads(daemon: &DeviceDaemon) -> Option<String> {
     use kotton_app::daemon::apps::OccupantHost as _;
-    match daemon.occupant_host().read_identity().await {
+    match daemon.occupant_host().read_identity("alice").await {
         Ok(identity) => identity.display_name,
         Err(kotton_wire::runner::RunnerAuthError::NoIdentity) => None,
         Err(e) => panic!("the desk was refused: {e:?}"),
@@ -137,7 +137,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
         .expect("create_user E");
     daemon_e
         .occupant_host()
-        .set_display_name("Quillon")
+        .set_display_name("alice", "Quillon")
         .await
         .expect("the person sets their name on E");
     assert_eq!(
@@ -194,7 +194,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
     // A rename on E is followed by N.
     daemon_e
         .occupant_host()
-        .set_display_name("Quillon Ybarra")
+        .set_display_name("alice", "Quillon Ybarra")
         .await
         .expect("the person renames themselves on E");
     client_e

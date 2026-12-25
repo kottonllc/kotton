@@ -2,8 +2,10 @@
 //! The daemon's implementation of [`OccupantHost`]: what the desk may ask.
 //!
 //! It answers only for the instance the daemon started as the desk. It reads who the person
-//! is, their devices and their network, and it changes one thing, what they are called. It
-//! makes no identity and opens none: the daemon asks for those at its window, in
+//! is, their devices and their network, and it changes one thing, what they are called. Each
+//! answer is about the person the desk was started for, whom the caller names from the
+//! instance, and is given only while that person is in ([`is_in`]). It makes no identity and
+//! opens none: the daemon asks for those at its window, in
 //! [`front_door`](super::front_door), before a desk is started.
 //!
 //! [`OccupantHost`]: kotton_app::daemon::apps::OccupantHost
@@ -55,41 +57,24 @@ pub struct DaemonOccupantHost<'a> {
     machine: super::network_readout::MachineReadout,
 }
 
-impl DaemonOccupantHost<'_> {
-    /// The single identity on this device, if there is exactly one.
-    ///
-    /// A desk's calls name no user, so one has to be resolved. With one
-    /// identity that is unambiguous. With several it is not, and guessing
-    /// would answer for *an* identity rather than the one the person meant, so
-    /// it refuses.
-    fn the_only_user(&self) -> Result<String, RunnerAuthError> {
-        let mut ids: Vec<String> = device_users::load(self.base)
-            .unwrap_or_default()
-            .keys()
-            .cloned()
-            .collect();
-        match ids.len() {
-            0 => Err(RunnerAuthError::NoIdentity),
-            1 => Ok(ids.remove(0)),
-            // Typed rather than a `Daemon` message. A surface that wants to
-            // offer a picker was matching on the prose this used to carry,
-            // which is what a spelled-out error enum exists to make
-            // unnecessary. The count is not on the variant because no caller
-            // has a use for it: the answer is "ask which one" whether it is
-            // two or five.
-            _ => Err(RunnerAuthError::SeveralIdentities),
-        }
-    }
-
+/// Whether `user_id` is in: some live session acts as them, and the store resident for them
+/// holds their keys. A lock takes the keys and leaves the sessions; a session that ends
+/// leaves the keys.
+pub(super) fn is_in(sessions: &SessionMap, users: &UserRegistry, user_id: &str) -> bool {
+    kotton_session::service::tokens::has_live_session_for(sessions, user_id)
+        && users.get(user_id).is_some_and(|store| store.sealing_keys().is_some())
 }
 
 #[async_trait::async_trait]
 impl OccupantHost for DaemonOccupantHost<'_> {
-    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
-        let user_id = self.the_only_user().map_err(|e| format!("{e:?}"))?;
+    fn person_is_in(&self, person: &str) -> bool {
+        is_in(self.sessions, self.users, person)
+    }
+
+    async fn list_devices(&self, user_id: &str) -> Result<Vec<RunnerPairedDevice>, String> {
         // The same call the `NodeList` IPC arm makes, so the surface and the CLI
         // cannot disagree about what is paired.
-        let nodes = match kotton_peer::daemon::nodes::node_list(self.db, user_id.clone(), None)
+        let nodes = match kotton_peer::daemon::nodes::node_list(self.db, user_id.to_owned(), None)
             .await
             .map_err(|e| format!("reading the device roster: {e}"))?
         {
@@ -104,7 +89,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // The DID of the person's device key here: it is what the ceremony
         // recorded on the other device, so it is the string a row in `nodes`
         // can equal. Where no key of theirs reads, no row is this device's.
-        let this_did = self.runtime.device_did_of(&user_id);
+        let this_did = self.runtime.device_did_of(user_id);
 
         // The name comes from the membership record, which is the only store
         // holding one a person chose. Not from `paired_nodes.id`, which four
@@ -115,7 +100,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // dressing an internal identifier up as a name.
         let user_rt = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
 
         let mut devices = Vec::with_capacity(nodes.len());
@@ -153,14 +138,13 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// runtime `relay set` is already in it, and `relay_readout()` is what the
     /// reservation listener knows — a live control socket on the relay, which
     /// is the only thing that can honestly answer *did it answer*.
-    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+    async fn paired_relay(&self, user_id: &str) -> Result<Option<RunnerRelay>, String> {
         let relay_url = self.runtime.reachability().nat().relay_url;
         if relay_url.trim().is_empty() {
             return Ok(None);
         }
-        let user_id = self.user()?;
-        let nodes = self.paired_nodes(&user_id).await?;
-        let handles = self.enrolled_handles(&user_id).await?;
+        let nodes = self.paired_nodes(user_id).await?;
+        let handles = self.enrolled_handles(user_id).await?;
         Ok(super::network_readout::relay_row(
             &relay_url,
             self.runtime.reachability().relay_readout(),
@@ -181,19 +165,18 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     ///
     /// Not the person's `RemoteBackend::Kotton` remotes, which nothing in
     /// admission writes: a vault admitted a second ago would not be there.
-    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
-        let user_id = self.user()?;
+    async fn enrolled_vaults(&self, user_id: &str) -> Result<Vec<RunnerVault>, String> {
         let store = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
         let enrolled = admitted_vaults(&store).await?;
-        let nodes = self.paired_nodes(&user_id).await?;
+        let nodes = self.paired_nodes(user_id).await?;
         // A roots index that will not open costs the rows their *holds*, never
         // the rows: a vault the person enrolled is a fact about their network
         // whether or not this device can name what is kept there today.
         let roots =
-            super::app_host::user_runner_roots(self.users, self.base, &user_id).unwrap_or_default();
+            super::app_host::user_runner_roots(self.users, self.base, user_id).unwrap_or_default();
         // The vaults and relays this person operates. A credential that will
         // not open costs the rows their *yours*, never the rows.
         let held = super::operator::held(&store)
@@ -235,11 +218,10 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// from their sealed credentials and this desktop's dated *stands-at*
     /// record, and this device's own relay by the key it recorded. Nothing is
     /// dialled.
-    async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
-        let user_id = self.user()?;
+    async fn operated_relays(&self, user_id: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
         let store = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
         let held = super::operator::held(&store).map_err(|e| format!("your operator keys here do not open: {e:#}"))?;
         let stands = super::operator::stands(&store).unwrap_or_default();
@@ -288,13 +270,9 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// The browsers admitted for this person — the read `BrowserDeviceList`
     /// makes, from the same person's own database, projected to a name and two
     /// dates.
-    ///
-    /// Whose is the host's answer, not the guest's: the verb names nobody, and
-    /// the person is resolved the way `list_devices` resolves them.
-    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
-        let user_id = self.user()?;
-        let db = self.user_db(&user_id).await?;
-        let browsers = kotton_device::config::ops::list_browser_devices(&db, &user_id)
+    async fn list_browsers(&self, user_id: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        let db = self.user_db(user_id).await?;
+        let browsers = kotton_device::config::ops::list_browser_devices(&db, user_id)
             .await
             .map_err(|e| format!("reading the admitted browsers: {e}"))?;
         Ok(browsers
@@ -307,23 +285,20 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             .collect())
     }
 
-    /// Read the identity out of `device/users.json` — the same file
-    /// [`Self::the_only_user`] resolves against, and the reason this verb needed
-    /// no authority the host did not already hold.
+    /// Read the identity out of `device/users.json`, the device's list of its people.
     ///
     /// `registered_at` is stored as an ISO 8601 string and crosses the wire as
     /// unix seconds, because a surface should not be parsing timestamps to
     /// render a date. An unparseable one yields `0`, which the surface renders
     /// as no date at all — the same best-effort rule the device roster uses for
     /// a name: a field that will not load costs its field, never the reading.
-    async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
-        let user_id = self.the_only_user()?;
+    async fn read_identity(&self, user_id: &str) -> Result<RunnerIdentity, RunnerAuthError> {
         let users = device_users::load(self.base).map_err(|e| RunnerAuthError::Daemon {
             message: format!("cannot read the device's identity registry: {e}"),
         })?;
-        let record = users.get(&user_id).ok_or(RunnerAuthError::NoIdentity)?;
+        let record = users.get(user_id).ok_or(RunnerAuthError::NoIdentity)?;
         Ok(RunnerIdentity {
-            user_id: user_id.clone(),
+            user_id: user_id.to_owned(),
             display_name: record.display_name.clone(),
             did: record.did.clone(),
             registered_at: chrono::DateTime::parse_from_rfc3339(&record.registered_at)
@@ -335,17 +310,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// Change what the person is called: the name record in their own store,
     /// which every device of theirs follows, and then this device's copy in the
     /// registry `read_identity` reads.
-    ///
-    /// **Refused unless they are unlocked.** A desk is still up when its person
-    /// locks, so a live session for the one identity is what says the person the
-    /// name is of is the one asking.
-    async fn set_display_name(&self, name: &str) -> Result<(), RunnerAuthError> {
-        let user_id = self.the_only_user()?;
-        if !kotton_session::service::tokens::has_live_session_for(self.sessions, &user_id) {
-            return Err(RunnerAuthError::Daemon {
-                message: "unlock first: a name is changed by the person it names".to_string(),
-            });
-        }
+    async fn set_display_name(&self, user_id: &str, name: &str) -> Result<(), RunnerAuthError> {
         // **The record first, the copy second**: a person's name travels with
         // their identity. The name is kept
         // in the person's own store, sealed, and their other devices follow it
@@ -353,7 +318,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // Both writes normalise, so a name that does not fit is refused at the
         // first with nothing written, and a record that cannot be written leaves
         // the copy as it was rather than ahead of the source.
-        let store = self.users.get(&user_id).ok_or_else(|| RunnerAuthError::Daemon {
+        let store = self.users.get(user_id).ok_or_else(|| RunnerAuthError::Daemon {
             message: "unlock first: a name is changed by the person it names".to_string(),
         })?;
         let kept = crate::own_name::write(&store, name)
@@ -361,7 +326,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             .map_err(|e| RunnerAuthError::Daemon {
                 message: e.to_string(),
             })?;
-        device_users::set_display_name(self.base, &user_id, kept.as_deref().unwrap_or(""))
+        device_users::set_display_name(self.base, user_id, kept.as_deref().unwrap_or(""))
             .map(|_| ())
             .map_err(|e| RunnerAuthError::Daemon {
                 message: e.to_string(),
@@ -385,15 +350,6 @@ impl DaemonOccupantHost<'_> {
         super::dispatch::user_db_named(self.runtime, self.user_dbs, self.base, user_id)
             .await
             .map_err(|e| format!("opening {user_id}'s database: {e}"))
-    }
-
-    /// Whose messages these are.
-    ///
-    /// The occupant surface names no user — it is the one person at this
-    /// machine — so it resolves the same way `read-identity` does, and refuses for the
-    /// same reason where there are several.
-    fn user(&self) -> Result<String, String> {
-        self.the_only_user().map_err(|e| format!("{e:?}"))
     }
 
     /// This person's paired-node roster, the same read `list_devices` makes.
@@ -474,14 +430,10 @@ pub(crate) async fn admitted_vaults(
         .map_err(|e| format!("{e:#}"))
 }
 
-// The readers below each say an answer of this device's own daemon that they
-// did not ask for by its name and no field (an answer not asked for is said by
-// its name and no field), and its `Error` as written, each in its own words.
-// They stand apart from the calls that make the answer so a test can hold the
-// words each one says.
-
 /// What a reader of the paired-node roster says of an answer other than
-/// `NodeList`: `node_list` answers nothing else, so this is named.
+/// `NodeList`: `node_list` answers nothing else, so this is said by its name and
+/// no field. Apart from the calls that make the answer so a test can hold the
+/// words.
 fn roster_unasked(said: &str, other: &UserResponse) -> String {
     format!("{said}: {}", unasked(other))
 }

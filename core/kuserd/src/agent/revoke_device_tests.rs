@@ -169,7 +169,7 @@ async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
         let refused = revoke(&ctx, &did).await.expect_err("a member with no row was revoked");
         assert!(refused.contains("not found"), "{name}: {refused}");
         assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "{name}: the member was removed");
-        let listed: Vec<String> = host.list_devices().await.unwrap().into_iter().map(|d| d.did).collect();
+        let listed: Vec<String> = host.list_devices("alice").await.unwrap().into_iter().map(|d| d.did).collect();
         assert_eq!(listed, rows, "{name}: the occupant's roster is not the rows");
 
         // The next vector's member is written at the same path; this one goes first.

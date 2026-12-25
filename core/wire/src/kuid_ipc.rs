@@ -80,6 +80,18 @@
 //! `SurfaceInputEvent` delivers a keystroke into a running app). Removing the
 //! reachability instead means the question is not answered, it stops being
 //! asked: there is no session to mint for a user who does not exist.
+//!
+//! ## How the compositor ends
+//!
+//! The status `kuid` exits with is part of this contract:
+//!
+//! - **Status 0 is the person closing Kotton's window**, and it stops the daemon, whether or
+//!   not [`CompositorEvent::QuitRequested`] came first. That event stops it by itself.
+//! - **Any other exit is the compositor failing.** The daemon starts it again after a wait,
+//!   and raises the front door again on the one that attaches.
+//!
+//! So a `kuid` that ends for any reason but the person closing the window, the end of this
+//! channel among them, exits with a status that is not 0.
 
 
 use serde::{Deserialize, Serialize};

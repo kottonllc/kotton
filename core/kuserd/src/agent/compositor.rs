@@ -229,6 +229,42 @@ impl DeviceDaemon {
         }
     }
 
+    /// **What was started for a person ends with them**, for the daemon's life: the desk and
+    /// every app launched for somebody whose keys closed, by a lock or by their window's end,
+    /// or who has no live session left.
+    ///
+    /// Woken by each close, and every
+    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out. A close
+    /// does not wait for it, since an app may be slow to end; what the app asks meanwhile is
+    /// refused, the desk's calls by [`is_in`](super::occupant_host::is_in) and a file's by a
+    /// store with no key. Somebody who unlocks again at once has ended all the same.
+    pub(super) fn start_ending_what_was_started_for_a_person(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut closes = this.gates.closes();
+            let mut seen = closes.borrow_and_update().clone();
+            let mut tick = tokio::time::interval(super::streamed::LIVENESS_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = closes.changed() => {}
+                    _ = tick.tick() => {}
+                }
+                let now = closes.borrow_and_update().clone();
+                let is_over = |user: &str| {
+                    now.get(user) != seen.get(user) || !super::occupant_host::is_in(&this.sessions, &this.users, user)
+                };
+                let host = this.app_host();
+                let ended = kotton_app::daemon::apps::end_instances_of(&host, &this.live_instances, is_over).await;
+                for (app_id, user) in ended {
+                    tracing::info!(%app_id, user_id = %user, "kuserd: the person it was started for is no longer in, so it ended");
+                    this.sweep_while_open(&app_id, Some(&user)).await;
+                }
+                seen = now;
+            }
+        });
+    }
+
     /// **The daemon's end of the compositor's pair** — where the platform's prompts are asked.
     /// Public for the in-process harness, which stands a fake desk on it where
     /// `supervise_kuid` would attach the real one; nothing a guest holds reaches it.
@@ -236,7 +272,8 @@ impl DeviceDaemon {
         &self.surface_proxy
     }
 
-    /// The pre-auth host a guest in `world occupant` calls into.
+    /// The host that answers what the desk asks, about the person it was started for and
+    /// while they are in.
     ///
     /// One builder for every call that lends it.
     pub fn occupant_host(&self) -> super::occupant_host::DaemonOccupantHost<'_> {
@@ -295,15 +332,20 @@ impl DeviceDaemon {
         surface: kotton_wire::SurfaceHandle,
         event: kotton_wire::ipc::types::InputEventPayload,
     ) {
-        // Only a launch the guest raises reads this. With no one person's database open there
-        // is nothing to launch out of, and `app_input_event` says so where it ignores them.
-        let user_db = super::dispatch::user_db_for_compositor(
-            &self.runtime,
-            &self.users,
-            &self.user_dbs,
-            &self.base,
-        )
-        .await
+        // Only a launch the guest raises reads these: what the desk or an app starts, it
+        // starts for the person it was itself launched for, out of their database, and so it
+        // ends with them. With no person's database open there is nothing to launch out of,
+        // and `app_input_event` says so where it ignores them.
+        let launched_for = {
+            let live = self.live_instances.lock().await;
+            live.get(&app_id).and_then(|i| i.launched_for().map(str::to_owned))
+        };
+        let user_db = match &launched_for {
+            Some(user) => super::dispatch::user_db_named(&self.runtime, &self.user_dbs, &self.base, user).await,
+            None => {
+                super::dispatch::user_db_for_compositor(&self.runtime, &self.users, &self.user_dbs, &self.base).await
+            }
+        }
         .ok();
 
         // Lent for every input event, whichever app it reaches, and answered only for the
@@ -318,7 +360,7 @@ impl DeviceDaemon {
             app_id.clone(),
             surface,
             event,
-            None,
+            launched_for,
             Some(&occupant),
         )
         .await

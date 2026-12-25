@@ -2917,7 +2917,7 @@ async fn the_landlords_own_box_is_listed_as_theirs_once_the_desktop_keeps_its_cr
         .expect("create_user");
     let before = within(
         "the readout before",
-        OccupantHost::enrolled_vaults(&env.daemon.occupant_host()),
+        OccupantHost::enrolled_vaults(&env.daemon.occupant_host(), "lee"),
     )
     .await
     .expect("the readout answers");
@@ -2926,7 +2926,7 @@ async fn the_landlords_own_box_is_listed_as_theirs_once_the_desktop_keeps_its_cr
     within("keeping the credential", env.client.operator_enrol("lee", &credential))
         .await
         .expect("the desktop keeps the credential");
-    let rows = vaults_in_the_readout(&env.daemon).await;
+    let rows = vaults_in_the_readout(&env.daemon, "lee").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].label.as_deref(), Some("kotton"), "the vault by the name it was given");
     assert!(rows[0].yours, "listed as yours: {rows:?}");
@@ -3996,7 +3996,7 @@ async fn a_vault_the_person_runs_is_theirs_on_the_readout() {
         .expect("the desktop keeps the credential");
 
     // The row that is yours names the vault the pane speaks to.
-    let rows = vaults_in_the_readout(&env.daemon).await;
+    let rows = vaults_in_the_readout(&env.daemon, "lee").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].yours);
     assert_eq!(rows[0].vault_name.as_deref(), Some("kotton"), "{rows:?}");
@@ -5353,7 +5353,7 @@ async fn a_relays_invite_stands_a_friend_there_holding_the_invited_key() {
     within("the friend standing at the invite's relay", friend.client.relay_stand("sam", &invite))
         .await
         .expect("the friend's device takes a relay's invite");
-    let paired = within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&friend.daemon))
+    let paired = within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&friend.daemon, "sam"))
         .await
         .expect("the relay's invite must leave the network in the list");
     assert_eq!(paired, bx.relay_addr, "{paired}");
@@ -6564,17 +6564,9 @@ async fn an_instance_still_running_under_its_key_is_not_forgotten() {
 
 /// A `KOTTON_BASE_DIR` of this test's own, restored on drop.
 ///
-/// The occupant host resolves *which person this device is for* through
-/// `device_users::load(self.base)`, which now reads `device/users.json`
-/// relative to the daemon's own base rather than the process-global
-/// `kotton_common::base_dir()`
-/// (`TASK-the-device-user-registry-is-read-from-a-process-global-base`, closed).
-/// This isolation predates that fix — a suite where every daemon shared one
-/// process-global file accumulated every user every test ever created, so
-/// `the_only_user()` answered `SeveralIdentities` and no occupant verb worked
-/// at all — and is kept because `DeviceDaemon::new()` and anything a test
-/// spawns as a subprocess still resolve `KOTTON_BASE_DIR` the old way; `#[serial]`
-/// is what the mock-runner tests isolate theirs with too.
+/// `DeviceDaemon::new()` and anything a test spawns as a subprocess resolve
+/// `KOTTON_BASE_DIR`, so a case that starts either is given one of its own;
+/// `#[serial]` is what the mock-runner tests isolate theirs with too.
 struct OwnBaseDir {
     _dir: tempfile::TempDir,
     previous: Option<std::ffi::OsString>,
@@ -6608,12 +6600,12 @@ impl Drop for OwnBaseDir {
 ///
 /// Each read is inside `within`: the iteration cap does not bound one read that
 /// never returns.
-pub(crate) async fn relay_in_the_readout(daemon: &Arc<kuserd::DeviceDaemon>) -> Option<String> {
+pub(crate) async fn relay_in_the_readout(daemon: &Arc<kuserd::DeviceDaemon>, user_id: &str) -> Option<String> {
     use kotton_app::daemon::apps::OccupantHost;
     for _ in 0..100 {
         let host = daemon.occupant_host();
         if let Ok(Some(relay)) =
-            within("reading the relay while waiting for it", OccupantHost::paired_relay(&host)).await
+            within("reading the relay while waiting for it", OccupantHost::paired_relay(&host, user_id)).await
         {
             return Some(relay.name);
         }
@@ -6635,12 +6627,13 @@ pub(crate) async fn relay_in_the_readout(daemon: &Arc<kuserd::DeviceDaemon>) -> 
 /// was filed for, and this is where it would show.
 async fn vaults_in_the_readout(
     daemon: &Arc<kuserd::DeviceDaemon>,
+    user_id: &str,
 ) -> Vec<kotton_wire::runner::RunnerVault> {
     use kotton_app::daemon::apps::OccupantHost;
     let mut last = Vec::new();
     for _ in 0..100 {
         let host = daemon.occupant_host();
-        last = within("reading the enrolled vaults", OccupantHost::enrolled_vaults(&host))
+        last = within("reading the enrolled vaults", OccupantHost::enrolled_vaults(&host, user_id))
             .await
             .expect("the readout answers");
         if !last.is_empty() {
@@ -6823,7 +6816,7 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
     .await
     .expect("the relay is set");
     assert_eq!(
-        within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&env.daemon))
+        within_for(WHOLE, "waiting for the relay in the readout", relay_in_the_readout(&env.daemon, "alice"))
             .await
             .as_deref(),
         Some(relay_addr.as_str()),
@@ -6841,7 +6834,7 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
     finished(vault_side, "the vault's side").await;
 
     let host = env.daemon.occupant_host();
-    let relay = within("reading the relay after enrolling", OccupantHost::paired_relay(&host))
+    let relay = within("reading the relay after enrolling", OccupantHost::paired_relay(&host, "alice"))
         .await
         .expect("the readout answers")
         .expect("still on a relay");
@@ -6852,7 +6845,7 @@ async fn enrolling_a_vault_goes_through_the_relay_already_paired() {
     let nodes = within("reading the node roster", env.client.list_nodes("alice")).await.expect("node list");
     assert!(nodes.iter().any(|n| n.id == "vault"), "the vault is not among this device's paired nodes: {nodes:?}");
     // And in the list the pane draws, with nothing typed after the digits.
-    let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon))
+    let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon, "alice"))
         .await;
     assert_the_vault_is_listed(&vaults, &relay_addr);
 }
@@ -6936,7 +6929,7 @@ async fn a_vault_admitted_at_the_terminal_is_in_the_readout_with_nothing_more_ty
         use kotton_app::daemon::apps::OccupantHost;
         let host = env.daemon.occupant_host();
         assert!(
-            within("reading the vaults before any is admitted", OccupantHost::enrolled_vaults(&host))
+            within("reading the vaults before any is admitted", OccupantHost::enrolled_vaults(&host, "alice"))
                 .await
                 .expect("the readout answers")
                 .is_empty(),
@@ -6957,7 +6950,7 @@ async fn a_vault_admitted_at_the_terminal_is_in_the_readout_with_nothing_more_ty
     finished(vault_side, "the vault's side").await;
 
     // Nothing else typed. The pane's read, and the vault is in it.
-    let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon))
+    let vaults = within_for(WHOLE, "waiting for the vault in the readout", vaults_in_the_readout(&env.daemon, "alice"))
         .await;
     assert_the_vault_is_listed(&vaults, &relay_addr);
 }

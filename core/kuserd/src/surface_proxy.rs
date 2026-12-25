@@ -417,26 +417,11 @@ impl SurfaceProxy {
 
     /// Take ownership of kuserd's end of a freshly created pair.
     ///
-    /// Called before the child is spawned, so a surface event racing the spawn
+    /// Called as soon as the child is spawned, so a surface event racing its start
     /// finds a channel rather than a hole.
     ///
-    /// # Unix only, and deliberately absent rather than emulated
-    ///
-    /// A `socketpair` handed to a child at spawn is what makes this channel
-    /// unforgeable: there is no path, so there is no admission check to write.
-    /// Windows has the analogue — an inheritable handle passed as a standard
-    /// stream — and nobody has written it: a handed surface channel for
-    /// Windows is not built.
-    ///
-    /// The gap is stated here, at the one method that cannot exist without it,
-    /// rather than papered over with a connect-by-name fallback. A fallback
-    /// would give kuid a socket to connect to, on one platform, silently — which is how a platform quietly
-    /// becomes the one where the thesis does not hold.
-    ///
-    /// Not `#[cfg]`-guarded. It carried `#[cfg(unix)]` from when it took a
-    /// `UnixStream`; the attribute outlived the signature by a few hours and
-    /// broke the Windows build a third time. `ChildStdin` and `ChildStdout`
-    /// exist on every platform tokio supports.
+    /// The ends are the pipes the child was given as its standard streams, on every
+    /// platform. There is no path to them, so there is no admission check to write.
     pub async fn attach<W, R>(&self, write_half: W, read_half: R)
     where
         W: AsyncWrite + Unpin + Send + 'static,
@@ -454,8 +439,9 @@ impl SurfaceProxy {
             waiting,
         });
         // The reader's end is this channel's end. Our half of it goes too, so a
-        // compositor still running reads that its daemon has gone from this channel,
-        // exits, and is started again.
+        // compositor still running reads that its daemon has gone from this channel. It is
+        // to exit then with a status that is not 0, which is what has it started again
+        // (`kotton_wire::kuid_ipc`, *How the compositor ends*).
         tokio::spawn(async move {
             read_from_compositor(Box::new(read_half), Arc::clone(&theirs), events).await;
             let mut channel = conn.lock().await;
@@ -499,6 +485,12 @@ impl SurfaceProxy {
     /// so the question is asked again of the one that follows.
     pub fn attachments(&self) -> watch::Receiver<u64> {
         self.attached.subscribe()
+    }
+
+    /// Whether a compositor is attached and still being read.
+    pub async fn is_attached(&self) -> bool {
+        let guard = self.conn.lock().await;
+        guard.writer.as_ref().is_some_and(|w| !w.waiting.lock().unwrap().closed)
     }
 
     /// Tell the app that `req`, about one of its surfaces, was too large to send.
@@ -707,8 +699,9 @@ impl SurfaceProxy {
     /// person, by another prompt taking its place, by an answer of a kind it does not
     /// take, or by `within` running out, in which case the prompt is withdrawn so the
     /// desk does not go on asking a question nobody is waiting on. `Err` is
-    /// [`NO_DESK`]: no compositor is attached, or the one asking went away before it
-    /// was answered. Nothing is held for the next one.
+    /// [`NO_DESK`]: no compositor is attached, the one attached could not raise it, or it
+    /// went away before it was answered; [`Self::is_attached`] tells the second from the
+    /// others. Nothing is held for the next one.
     ///
     /// **Whether the answer is right is the caller's.** This decides nothing about it;
     /// the door that raised the prompt is the one that knows what was asked.

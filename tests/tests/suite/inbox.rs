@@ -91,7 +91,7 @@ async fn a_file_handed_to_a_device_of_yours_lands_in_its_inbox_through_a_vault_e
 
     // The roster the sheet reads: the vault is on it, as a row that does not
     // open the person's files, so the sheet never offers it.
-    let roster = pc.daemon.occupant_host().list_devices().await.expect("the roster");
+    let roster = pc.daemon.occupant_host().list_devices("alice").await.expect("the roster");
     let row = roster
         .iter()
         .find(|d| d.did == identity.did)
@@ -169,7 +169,7 @@ async fn a_file_handed_to_a_joined_device_lands_in_its_inbox_by_way_of_the_drive
     let (mut pc_client, mut phone, phone_node) =
         enroll_streamed(pc_client, phone_client, "alice", "the phone", Posture::Full).await;
 
-    let roster = pc.daemon.occupant_host().list_devices().await.expect("the roster");
+    let roster = pc.daemon.occupant_host().list_devices("alice").await.expect("the roster");
     let row = roster
         .iter()
         .find(|d| d.did == phone_node.device_did.to_string())

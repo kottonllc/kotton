@@ -9,9 +9,12 @@
 //! the desk.
 //!
 //! The front door is walked each time a compositor attaches. A person let in stays let in
-//! while their session lasts, so a compositor that starts again is drawn the desk again and
-//! asks nothing. A question whose compositor went before it was answered is asked again of
-//! the next one.
+//! until their keys close or their session ends, so a compositor that starts again is drawn
+//! the desk again and asks nothing. When either ends, the desk and what was started for them
+//! end ([`compositor`](super::compositor)) and the window asks again. A session opened
+//! anywhere else, at the terminal, lets nobody in here. A question whose compositor went
+//! before it was answered is asked again of the next one, and a question that could not be
+//! asked is asked again of the same one after a short wait.
 //!
 //! The passphrase and the words cross between the daemon and the compositor and go nowhere
 //! else. Neither is logged or written, and each is a
@@ -33,36 +36,67 @@ use crate::device_users;
 /// declines every question is not asked without pause.
 const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(500);
 
+/// How long after a question could not be asked the front door is walked again, while the
+/// compositor that was to ask it is still attached.
+const WALKED_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 /// The person the window let in.
+#[derive(Clone)]
 struct Seat {
     user_id: String,
     /// The session they were let in on. Once it ends, the window asks again.
     token: String,
+    /// How many times they had been closed when they were let in. Once they are closed again
+    /// the window asks again, whoever has unlocked them since.
+    closes: u64,
     /// Whether the words are still to be offered: their identity was made here, and the
     /// offer has not been answered.
     offer_words: bool,
 }
 
-/// The compositor that was being asked has gone, and the next one is asked instead.
-struct WindowGone;
+/// Why a walk of the front door stopped short of the desk.
+enum Stopped {
+    /// A question could not be asked: no compositor is attached, the one attached could not
+    /// raise it, or who to ask for could not be read.
+    CannotAsk,
+    /// The person let in is in no longer.
+    SeatOver,
+}
 
 impl DeviceDaemon {
-    /// Walk the front door at every attach of a compositor, for the daemon's life.
+    /// Keep the front door for the daemon's life: walk it at every attach of a compositor,
+    /// and again when the person it let in is in no longer.
     ///
     /// Waits for as long as none attaches, which on a headless device is always.
     pub(super) fn start_front_door(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let ctx = this.agent_context();
             let mut attachments = this.surface_proxy.attachments();
             let mut seat = None;
             let mut walked = 0;
             loop {
-                match attachments.wait_for(|attached| *attached > walked).await {
-                    Ok(attached) => walked = *attached,
-                    Err(_) => return,
+                if attachments.wait_for(|attached| *attached > 0).await.is_err() {
+                    return;
                 }
-                if this.walk_the_front_door(&mut seat).await.is_err() {
-                    tracing::info!("kuserd: the window went before the front door was done; the next one is asked");
+                walked = walked.max(*attachments.borrow_and_update());
+                let next = attachments.wait_for(|attached| *attached > walked);
+                match this.walk_the_front_door(&ctx, &mut seat).await {
+                    Ok(over) => tokio::select! {
+                        _ = next => {}
+                        () = this.in_no_longer(&ctx, &over) => {}
+                    },
+                    Err(Stopped::SeatOver) => {}
+                    Err(Stopped::CannotAsk) if this.surface_proxy.is_attached().await => {
+                        tokio::select! {
+                            _ = next => {}
+                            () = tokio::time::sleep(WALKED_AGAIN_AFTER) => {}
+                        }
+                    }
+                    Err(Stopped::CannotAsk) => {
+                        tracing::info!("kuserd: the window went before the front door was done; the next one is asked");
+                        drop(next.await);
+                    }
                 }
             }
         });
@@ -74,27 +108,65 @@ impl DeviceDaemon {
         unlock(&self.agent_context(), user_id, passphrase).await.map_err(|(_, why)| why)
     }
 
-    async fn walk_the_front_door(&self, seat: &mut Option<Seat>) -> Result<(), WindowGone> {
-        let ctx = self.agent_context();
-        if !seat.as_ref().is_some_and(|s| is_open(&ctx, s)) {
-            *seat = Some(self.let_somebody_in(&ctx).await?);
-        }
-        let Some(seat) = seat else { return Ok(()) };
+    /// Let somebody in, unless the person let in before still is, and start their desk.
+    /// Answers whom it was started for.
+    async fn walk_the_front_door(&self, ctx: &AgentContext, seat: &mut Option<Seat>) -> Result<Seat, Stopped> {
+        let before = seat.take();
+        let seat = seat.insert(match before {
+            Some(before) if is_open(ctx, &before) => before,
+            before => {
+                let mut next = match self.let_somebody_in(ctx).await {
+                    Ok(next) => next,
+                    Err(stopped) => {
+                        *seat = before;
+                        return Err(stopped);
+                    }
+                };
+                // An offer nobody answered is still to be made to the person it was for.
+                next.offer_words |= before.is_some_and(|b| b.offer_words && b.user_id == next.user_id);
+                next
+            }
+        });
         if seat.offer_words {
-            self.offer_the_words(&ctx, seat).await?;
+            self.offer_the_words(ctx, seat).await?;
             seat.offer_words = false;
         }
-        self.start_the_desk(&seat.user_id).await
+        self.start_the_desk(ctx, seat).await?;
+        Ok(seat.clone())
     }
 
-    async fn ask(&self, prompt: PlatformPrompt) -> Result<Option<PromptAnswer>, WindowGone> {
-        self.surface_proxy.ask(prompt, None).await.map_err(|_| WindowGone)
+    async fn ask(&self, prompt: PlatformPrompt) -> Result<Option<PromptAnswer>, Stopped> {
+        self.surface_proxy.ask(prompt, None).await.map_err(|_| Stopped::CannotAsk)
+    }
+
+    /// Ask the person let in, for as long as they are in. What is asked next takes the place
+    /// of a question they left up.
+    async fn ask_them(
+        &self,
+        ctx: &AgentContext,
+        seat: &Seat,
+        prompt: PlatformPrompt,
+    ) -> Result<Option<PromptAnswer>, Stopped> {
+        tokio::select! {
+            biased;
+            () = self.in_no_longer(ctx, seat) => Err(Stopped::SeatOver),
+            answer = self.ask(prompt) => answer,
+        }
+    }
+
+    /// Wait until the person let in is in no longer: read at each close of anybody, and every
+    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out.
+    async fn in_no_longer(&self, ctx: &AgentContext, seat: &Seat) {
+        let mut closes = ctx.gates.closes();
+        while is_open(ctx, seat) {
+            let _ = tokio::time::timeout(super::streamed::LIVENESS_TICK, closes.changed()).await;
+        }
     }
 
     /// Ask until somebody is in. Who is on the device is read before every question and
     /// again before anyone is made, so an identity made at another door is asked for its
     /// passphrase and a second is not made beside it.
-    async fn let_somebody_in(&self, ctx: &AgentContext) -> Result<Seat, WindowGone> {
+    async fn let_somebody_in(&self, ctx: &AgentContext) -> Result<Seat, Stopped> {
         let mut unwelcome = None;
         let mut shut = None;
         loop {
@@ -103,8 +175,8 @@ impl DeviceDaemon {
                 // Not read as nobody: a welcome here would make a second person on a
                 // device that holds one.
                 Err(e) => {
-                    tracing::error!(error = %e, "kuserd: who is on this device cannot be read, so the window asks nothing");
-                    return Err(WindowGone);
+                    tracing::error!(error = %e, "kuserd: who is on this device cannot be read, so the window asks nothing yet");
+                    return Err(Stopped::CannotAsk);
                 }
             };
             let let_in = match who {
@@ -124,8 +196,9 @@ impl DeviceDaemon {
                 Some((user_id, name)) => {
                     match self.ask(PlatformPrompt::Unlock { name, refused: shut.take() }).await? {
                         Some(PromptAnswer::Typed(passphrase)) => {
+                            let closes = closes_of(ctx, &user_id);
                             match unlock(ctx, &user_id, passphrase.expose()).await {
-                                Ok(token) => Some(Seat { user_id, token, offer_words: false }),
+                                Ok(token) => Some(Seat { user_id, token, closes, offer_words: false }),
                                 Err((refusal, why)) => {
                                     tracing::warn!(%user_id, "kuserd: the window's unlock was refused: {why}");
                                     shut = Some(refusal);
@@ -146,12 +219,12 @@ impl DeviceDaemon {
 
     /// Offer the words that recover the new identity, and show them only if the person asks
     /// to see them now. Until then none exist.
-    async fn offer_the_words(&self, ctx: &AgentContext, seat: &Seat) -> Result<(), WindowGone> {
-        if self.ask(PlatformPrompt::RecoveryOffer).await? != Some(PromptAnswer::Now) {
+    async fn offer_the_words(&self, ctx: &AgentContext, seat: &Seat) -> Result<(), Stopped> {
+        if self.ask_them(ctx, seat, PlatformPrompt::RecoveryOffer).await? != Some(PromptAnswer::Now) {
             return Ok(());
         }
         match make_words(ctx, seat).await {
-            Ok(words) => self.ask(PlatformPrompt::RecoveryWords { words }).await.map(drop),
+            Ok(words) => self.ask_them(ctx, seat, PlatformPrompt::RecoveryWords { words }).await.map(drop),
             Err(why) => {
                 tracing::error!(
                     user_id = %seat.user_id,
@@ -163,7 +236,11 @@ impl DeviceDaemon {
     }
 
     /// Start the desk from beside the daemon, or say in the window that there is none.
-    async fn start_the_desk(&self, user_id: &str) -> Result<(), WindowGone> {
+    async fn start_the_desk(&self, ctx: &AgentContext, seat: &Seat) -> Result<(), Stopped> {
+        if !is_open(ctx, seat) {
+            return Err(Stopped::SeatOver);
+        }
+        let user_id = seat.user_id.as_str();
         let (host, occupant) = (self.app_host(), self.occupant_host());
         let started = kotton_app::daemon::apps::launch_desk(
             &host,
@@ -184,14 +261,21 @@ impl DeviceDaemon {
             }
             Err(e) => tracing::error!(error = %e, "kuserd: the desk did not start, and the window says there is none"),
         }
-        self.ask(PlatformPrompt::NoDesk).await.map(drop)
+        self.ask_them(ctx, seat, PlatformPrompt::NoDesk).await.map(drop)
     }
 }
 
-/// Whether the person is still in: their session lives and their store holds their keys.
+/// Whether the person let in still is: the session they were let in on lives, their store
+/// holds their keys, and they have not been closed since.
 fn is_open(ctx: &AgentContext, seat: &Seat) -> bool {
-    tokens::live_user(&ctx.sessions, &seat.token).as_deref() == Some(seat.user_id.as_str())
+    closes_of(ctx, &seat.user_id) == seat.closes
+        && tokens::live_user(&ctx.sessions, &seat.token).as_deref() == Some(seat.user_id.as_str())
         && ctx.users.get(&seat.user_id).is_some_and(|store| store.sealing_keys().is_some())
+}
+
+/// How many times `user_id` has been closed in this daemon's life.
+fn closes_of(ctx: &AgentContext, user_id: &str) -> u64 {
+    ctx.gates.closes().borrow().get(user_id).copied().unwrap_or_default()
 }
 
 /// The person the window asks for, and what this device calls them: empty where they gave no
@@ -246,13 +330,28 @@ async fn welcome(
     )
     .await
     .map_err(|e| failed(e.to_string()))?;
-    match created {
-        UserResponse::UserCreated { session_token, .. } => {
-            Ok(Seat { user_id, token: session_token.expose().to_owned(), offer_words: true })
-        }
+    let token = session_made(created)?;
+    let closes = closes_of(ctx, &user_id);
+    Ok(Seat { user_id, token: token.expose().to_owned(), closes, offer_words: true })
+}
+
+/// The session a made identity is let in on. The daemon's `Error` is said as written, and an
+/// answer not asked for by its name and no field.
+fn session_made(answer: UserResponse) -> Result<SecretText, (WelcomeRefusal, String)> {
+    match answer {
+        UserResponse::UserCreated { session_token, .. } => Ok(session_token),
         UserResponse::WeakCredential { message } => Err((WelcomeRefusal::WeakPassphrase, message)),
-        UserResponse::Error { message } => Err(failed(message)),
-        other => Err(failed(format!("making an identity answered {}", unasked(&other)))),
+        UserResponse::Error { message } => Err((WelcomeRefusal::Failed, message)),
+        other => Err((WelcomeRefusal::Failed, format!("making an identity answered {}", unasked(&other)))),
+    }
+}
+
+/// The recovery words made, or why there are none, said as [`session_made`] says it.
+fn words_made(answer: UserResponse) -> Result<SecretText, String> {
+    match answer {
+        UserResponse::RecoveryPhraseAdded { recovery_key, .. } => Ok(recovery_key),
+        UserResponse::Error { message } => Err(message),
+        other => Err(format!("making them answered {}", unasked(&other))),
     }
 }
 
@@ -328,10 +427,28 @@ async fn make_words(ctx: &AgentContext, seat: &Seat) -> Result<SecretText, Strin
     let session = super::dispatch::SessionUser::live_on(&ctx.sessions, &seat.token)
         .ok_or("the session the person was let in on has ended")?;
     let asking = Asking::of(Some(&session), &ctx.sessions);
-    match handlers::user::add_recovery_phrase(&ctx.runtime, &ctx.gates, &asking, &ctx.db, seat.user_id.clone()).await {
-        Ok(UserResponse::RecoveryPhraseAdded { recovery_key, .. }) => Ok(recovery_key),
-        Ok(UserResponse::Error { message }) => Err(message),
-        Ok(other) => Err(format!("making them answered {}", unasked(&other))),
-        Err(e) => Err(e.to_string()),
+    handlers::user::add_recovery_phrase(&ctx.runtime, &ctx.gates, &asking, &ctx.db, seat.user_id.clone())
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(words_made)
+}
+
+#[cfg(test)]
+mod an_answer_not_asked_for {
+    use super::*;
+
+    #[test]
+    fn every_reader_names_an_answer_not_asked_for_and_says_an_error_as_written() {
+        type Reader = fn(UserResponse) -> Result<SecretText, String>;
+        let readers: [(Reader, &str); 2] = [
+            (|r| session_made(r).map_err(|(_, why)| why), "making an identity answered"),
+            (words_made, "making them answered"),
+        ];
+        for (read, words) in readers {
+            let said = |answer| read(answer).expect_err("an answer that is not the one asked for was taken");
+            let unasked = UserResponse::VaultKeepsAlready { user_id: "FIELD-91c4".into() };
+            assert_eq!(said(unasked), format!("{words} `VaultKeepsAlready`"));
+            assert_eq!(said(UserResponse::Error { message: "the disk is full".into() }), "the disk is full");
+        }
     }
 }
