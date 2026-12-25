@@ -101,7 +101,9 @@ pub use peer::{
 pub use remote::{RemoteBackend, RemoteConfig, SyncResult};
 pub use rendezvous::RendezvousStatusInfo;
 pub use runner::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-pub use kuid_ipc::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse, PlatformPrompt};
+pub use kuid_ipc::{
+    CompositorEvent, FromCompositor, KuidRequest, KuidResponse, PlatformPrompt, PromptAnswer, UnlockRefusal, WelcomeRefusal,
+};
 pub use surface::{
     HostWindow, PanelEdge, SurfaceHandle, SurfaceRole, SurfaceSpec, WindowView,
     MAX_SURFACES_PER_INSTANCE, MAX_TITLE_CHARS,

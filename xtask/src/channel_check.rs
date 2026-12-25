@@ -16,7 +16,8 @@
 //! Three forms count as accepting. `ChannelAcceptor::<Req, Resp>::listen` binds a
 //! path and waits. `serve_inherited::<Req, Resp, ..>` serves a channel handed
 //! over at spawn — no path, no listener, and nobody to turn away.
-//! `read_frame::<Req, _>` is the same handed channel read directly, by an
+//! `read_frame::<Req, _>`, or `read_frame_within::<Req, _>` where the channel names its
+//! own cap, is the same handed channel read directly, by an
 //! acceptor that cannot use `serve_inherited` because it also *speaks*: that
 //! helper owns both halves of the transport, which is right for a channel that
 //! only ever answers and wrong for one where replies share a descriptor with
@@ -735,7 +736,8 @@ fn parse_inherited(line: &str) -> Option<(String, String)> {
     Some((req, resp))
 }
 
-/// `read_frame::<Req, _>` → `(Req, "()")`.
+/// `read_frame::<Req, _>`, or `read_frame_within::<Req, _>` where the channel names its own
+/// cap → `(Req, "()")`.
 ///
 /// The split form: an acceptor that reads the request type off a handed channel
 /// itself, because it also writes messages of its own onto the same descriptor
@@ -746,8 +748,9 @@ fn parse_inherited(line: &str) -> Option<(String, String)> {
 /// enforces is *who accepts which request type*, and a split acceptor answers
 /// that question exactly as well as a bound one.
 fn parse_split(line: &str) -> Option<(String, String)> {
-    let i = line.find("read_frame::<")?;
-    let rest = &line[i + "read_frame::<".len()..];
+    let rest = ["read_frame::<", "read_frame_within::<"]
+        .iter()
+        .find_map(|form| line.find(form).map(|i| &line[i + form.len()..]))?;
     let close = rest.find('>')?;
     let req = rest[..close].split(',').next()?.trim().to_string();
     if req.is_empty() {
@@ -915,8 +918,8 @@ mod tests {
             (
                 "core/kuserd/src/surface_proxy.rs",
                 format!(
-                    "{}::<FromCompositor, _>(&mut r)\n",
-                    concat!("read_", "frame")
+                    "{}::<FromCompositor, _>(&mut r, MOST)\n",
+                    concat!("read_", "frame_within")
                 ),
             ),
             (

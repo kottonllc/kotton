@@ -12,6 +12,7 @@ use crate::common::TestEnv;
 use kotton_sys::ipc::IpcEndpoint;
 use kotton_wire::KuidRequest;
 use kotton_wire::{UserRequest, UserResponse};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use kotton_ipc::IpcClient;
 
 const USER: &str = "kuid_surface_test";
@@ -924,10 +925,10 @@ async fn a_windows_report_from_the_compositor_repaints_the_designated_app_throug
         tokio::time::timeout(within, async {
             loop {
                 let frame = seen.recv().await?;
-                let Some(patch) = frame.get("SurfaceCommit").and_then(|c| c["patch"].as_array()) else {
+                let Some(patch) = frame.get("SurfaceCommit").and_then(|c| c["patch"].as_str()) else {
                     continue;
                 };
-                let bytes: Vec<u8> = patch.iter().filter_map(|b| b.as_u64()).map(|b| b as u8).collect();
+                let bytes = BASE64_STANDARD.decode(patch).expect("a patch crosses as base64");
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes.get(1..).unwrap_or_default()) else {
                     continue;
                 };

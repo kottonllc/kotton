@@ -174,37 +174,20 @@ impl DeviceDaemon {
                     self.nudge_the_window_list().await;
                 }
             }
-            CompositorEvent::ShellReopenRequested => {
-                // No session travelled with the gesture — a tray click says
-                // *show me the desktop*, not *I am So-and-so*. See
-                // `launch_designated_shell`'s `authenticated` parameter.
-                let _ = self.launch_designated_shell("tray", None).await;
-            }
-            // **The person quit, so the daemon stops too**; closing the window does
-            // not stop it.
+            // **The person closed Kotton's window, so the daemon stops too.** The
+            // compositor said what happened at the glass and this daemon decides what it
+            // means.
             //
-            // The same framing as every other arm here: the compositor said
-            // what happened at the glass and this daemon decides what it means.
-            // What it means is the whole of the rule — closing the window is
-            // closing a window, and *Quit Kotton* is the one gesture that ends
-            // the long-running process behind it.
-            //
-            // No session, for the reason the tray's *Open* has none: a menu
-            // click says *I am done*, not *I am So-and-so*. That is worth
-            // stating plainly because this verb ends a daemon rather than
-            // starting an app, and the obvious next thought is that it should
-            // therefore be authenticated. It should not, and the reason is
-            // structural rather than a judgement call: possession of the
-            // handed descriptor is the authorisation on this channel (see the
-            // module doc), and the only holder is the compositor this daemon
-            // forked itself. There is no third party who could send this, so
-            // there is no caller for a check to distinguish.
+            // It carries no session, and no check would have anybody to tell apart:
+            // possession of the handed descriptor is the authorisation on this channel
+            // (see the module doc), and its only holder is the compositor this daemon
+            // forked itself.
             //
             // [`DeviceDaemon::quit`] does not tear anything down — it ends
             // `serve`, and `run` performs the one ordered shutdown this daemon
             // has.
             CompositorEvent::QuitRequested => {
-                tracing::info!("kuserd: the person quit Kotton at the tray");
+                tracing::info!("kuserd: the person closed Kotton's window");
                 self.quit();
             }
             // **Never routed here.** `SurfaceProxy`'s reader hands a prompt's answer

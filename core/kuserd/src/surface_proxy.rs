@@ -90,13 +90,15 @@
 //! shell — is not taken: it couples the shell's launch to a process a headless
 //! machine never spawns, and a headless machine is a real one.
 
-use kotton_ipc::{read_frame, write_frame};
-use kotton_wire::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse};
+use kotton_ipc::{frame_within, read_frame_within};
+use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
+use kotton_wire::{CompositorEvent, FromCompositor, KuidRequest, KuidResponse, PromptAnswer};
 use kotton_wire::SurfaceHandle;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::warn;
 
 /// How many *surfaces* the backlog holds while no compositor is attached.
@@ -116,7 +118,7 @@ const BACKLOG_SURFACES: usize = 64;
 /// How many bytes of held commit payload the backlog holds, across all surfaces.
 ///
 /// Commits are the only variable-size thing here and one frame may be up to
-/// `kotton_ipc::MAX_FRAME_LEN` (32 MiB), so a count would not be a bound on
+/// [`MAX_KUID_FRAME_LEN`], so a count would not be a bound on
 /// memory. **Structure is never dropped for this**: exceeding it evicts held
 /// *frames*, starting with the run of whichever surface is holding the most —
 /// the app that filled it loses its own frames rather than a quiet window losing
@@ -156,9 +158,43 @@ fn handle_of(req: &KuidRequest) -> Option<SurfaceHandle> {
     }
 }
 
-/// The prompts the platform has asked and not yet heard back on, by id — each
-/// a slot the reader fulfils when [`CompositorEvent::PromptAnswered`] arrives.
-type Prompts = std::sync::Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Option<String>>>>>;
+/// What is waiting to be read off one attached channel.
+///
+/// One per attachment, shared by the writer and that attachment's reader, so a
+/// reader that ends wakes the askers of its own channel and of no later one.
+#[derive(Default)]
+struct Waiting {
+    /// The reader has ended, so nothing more is ever answered here. Checked under
+    /// the lock a slot is registered under, which is what makes a request sent after
+    /// the last read fail rather than wait.
+    closed: bool,
+    /// The one outstanding request's slot. At most one at a time — the mutex around
+    /// the whole [`Channel`] is what makes that true.
+    reply: Option<oneshot::Sender<KuidResponse>>,
+    /// **The platform's prompts, asked and not yet answered**, by id.
+    ///
+    /// The reader fulfils a slot the moment the answer arrives — **not** through the
+    /// event sink. The sink is drained one event at a time by
+    /// `handle_compositor_event`, and an asker waiting on this answer may be serviced
+    /// *inside* one of those events. An answer queued behind the event that is waiting
+    /// for it would never be read.
+    prompts: HashMap<u64, oneshot::Sender<Option<PromptAnswer>>>,
+}
+
+type Shared = Arc<std::sync::Mutex<Waiting>>;
+
+/// What became of one request.
+enum Wrote {
+    /// The compositor did it.
+    Done,
+    /// The compositor answered that it could not.
+    Declined,
+    /// It is over [`MAX_KUID_FRAME_LEN`], so nothing was written and the channel is as
+    /// it was. The words name the cap.
+    OverCap(String),
+    /// The channel is gone.
+    Gone,
+}
 
 /// Why a prompt could not be asked: there is no desk to ask it on.
 ///
@@ -253,10 +289,8 @@ struct Writer {
     /// exists on every platform this builds for where `tokio::net::unix` does
     /// not.
     half: Box<dyn AsyncWrite + Unpin + Send>,
-    /// Set by [`SurfaceProxy::send`] before it writes, taken by the reader when
-    /// a [`FromCompositor::Response`] arrives. At most one at a time — the
-    /// mutex around the whole [`Channel`] is what makes that true.
-    pending: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<KuidResponse>>>>,
+    /// Registered in before a frame is written, and fulfilled by the reader.
+    waiting: Shared,
 }
 
 /// The writer, if one is attached, and what is waiting for one.
@@ -292,7 +326,7 @@ struct Channel {
 
 /// kuserd's handle on the surface channel.
 pub struct SurfaceProxy {
-    conn: Mutex<Channel>,
+    conn: Arc<Mutex<Channel>>,
     /// Where [`CompositorEvent`]s go. Set once at startup by
     /// [`SurfaceProxy::on_event`]; the reader task clones it per attach.
     events: std::sync::Mutex<Option<mpsc::UnboundedSender<CompositorEvent>>>,
@@ -322,17 +356,11 @@ pub struct SurfaceProxy {
     /// compositor, so there are no windows, and the list says so rather than inventing the
     /// surfaces this daemon opened into nothing.
     windows: std::sync::Mutex<Vec<kotton_wire::kuid_ipc::CompositorWindow>>,
-    /// **The platform's prompts, asked and not yet answered.**
-    ///
-    /// Shared with the reader task, which fulfils a slot the moment the answer
-    /// arrives — **not** through the event sink. The sink is drained one event at
-    /// a time by `handle_compositor_event`, and a verb waiting on this answer may
-    /// be serviced *inside* one of those events. An answer queued behind the event
-    /// that is waiting for it would never be read.
-    prompts: Prompts,
     /// The last prompt id handed out. Ids are this daemon's, per process, and
     /// mean nothing but *which question*.
     next_prompt: std::sync::atomic::AtomicU64,
+    /// How many times a compositor has attached: see [`SurfaceProxy::attachments`].
+    attached: watch::Sender<u64>,
 }
 
 /// What this daemon privately knows about a surface it opened.
@@ -368,12 +396,12 @@ impl Default for SurfaceProxy {
 impl SurfaceProxy {
     pub fn new() -> Self {
         Self {
-            conn: Mutex::new(Channel::default()),
+            conn: Arc::new(Mutex::new(Channel::default())),
             events: std::sync::Mutex::new(None),
             owners: std::sync::Mutex::new(HashMap::new()),
             windows: std::sync::Mutex::new(Vec::new()),
-            prompts: Prompts::default(),
             next_prompt: std::sync::atomic::AtomicU64::new(0),
+            attached: watch::Sender::new(0),
         }
     }
 
@@ -417,21 +445,24 @@ impl SurfaceProxy {
     {
         // Already two independent handles -- a pipe pair arrives split, where a
         // socket had to be halved.
-        let pending: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<KuidResponse>>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
-
+        let waiting = Shared::default();
         let events = self.events.lock().unwrap().clone();
-        tokio::spawn(read_from_compositor(
-            Box::new(read_half),
-            std::sync::Arc::clone(&pending),
-            events,
-            std::sync::Arc::clone(&self.prompts),
-        ));
+        let (conn, theirs) = (Arc::clone(&self.conn), Arc::clone(&waiting));
 
         let mut guard = self.conn.lock().await;
         guard.writer = Some(Writer {
             half: Box::new(write_half),
-            pending,
+            waiting,
+        });
+        // The reader's end is this channel's end. Our half of it goes too, so a
+        // compositor still running reads that its daemon has gone from this channel,
+        // exits, and is started again.
+        tokio::spawn(async move {
+            read_from_compositor(Box::new(read_half), Arc::clone(&theirs), events).await;
+            let mut channel = conn.lock().await;
+            if channel.writer.as_ref().is_some_and(|w| Arc::ptr_eq(&w.waiting, &theirs)) {
+                channel.writer = None;
+            }
         });
 
         // Everything sent before there was anywhere to send it, in the order it
@@ -450,12 +481,36 @@ impl SurfaceProxy {
             // The pair broke mid-flush. What is left goes back on the backlog
             // for the next attach rather than into a dead pipe one frame at a
             // time.
-            if !guard.write_one(req).await {
-                break;
+            match guard.write_one(&req).await {
+                Wrote::Gone => break,
+                Wrote::OverCap(why) => self.say_over_cap(&req, why),
+                Wrote::Done | Wrote::Declined => {}
             }
         }
         for req in rest {
             guard.hold(req);
+        }
+        drop(guard);
+        self.attached.send_modify(|n| *n += 1);
+    }
+
+    /// How many times a compositor has attached, and word of the next time.
+    ///
+    /// What the front door waits on: a prompt goes with the compositor that drew it,
+    /// so the question is asked again of the one that follows.
+    pub fn attachments(&self) -> watch::Receiver<u64> {
+        self.attached.subscribe()
+    }
+
+    /// Tell the app that `req`, about one of its surfaces, was too large to send.
+    ///
+    /// By the road a surface error the compositor reports takes, so the app is told in
+    /// its own export and never waits on this channel. The channel stays up.
+    fn say_over_cap(&self, req: &KuidRequest, reason: String) {
+        warn!(variant = req.variant_name(), "SurfaceProxy: {reason} (request dropped)");
+        let Some(handle) = handle_of(req) else { return };
+        if let Some(sink) = &*self.events.lock().unwrap() {
+            let _ = sink.send(CompositorEvent::SurfaceError { handle, reason });
         }
     }
 
@@ -647,47 +702,60 @@ impl SurfaceProxy {
     }
 
     /// **Ask the person the platform's question, on the compositor's prompt
-    /// layer, and wait at most `within` for what they type.**
+    /// layer, and wait for their answer: at most `within`, or as long as they take.**
     ///
-    /// `Ok(Some(typed))` is what was typed; `Ok(None)` is no answer — declined,
-    /// replaced by another prompt, the desk gone mid-question, or `within`
-    /// running out, in which case the prompt is withdrawn so the desk does not
-    /// go on asking a question nobody is waiting on. `Err` is [`NO_DESK`]: there
-    /// is no compositor attached, so nothing is asked and nothing is held.
+    /// `Ok(Some(answer))` is of a kind `prompt` takes. `Ok(None)` is declined: by the
+    /// person, by another prompt taking its place, by an answer of a kind it does not
+    /// take, or by `within` running out, in which case the prompt is withdrawn so the
+    /// desk does not go on asking a question nobody is waiting on. `Err` is
+    /// [`NO_DESK`]: no compositor is attached, or the one asking went away before it
+    /// was answered. Nothing is held for the next one.
     ///
-    /// **Whether the answer is right is the caller's.** This carries the typed
-    /// words back and decides nothing about them; the door that raised the
-    /// prompt is the one that knows what was asked.
+    /// **Whether the answer is right is the caller's.** This decides nothing about it;
+    /// the door that raised the prompt is the one that knows what was asked.
     pub async fn ask(
         &self,
         prompt: kotton_wire::PlatformPrompt,
-        within: std::time::Duration,
-    ) -> Result<Option<String>, String> {
+        within: Option<std::time::Duration>,
+    ) -> Result<Option<PromptAnswer>, String> {
         let id = self
             .next_prompt
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
+        let raise = KuidRequest::PromptRaise { id, prompt };
         let (tx, rx) = oneshot::channel();
-        // Registered before the frame is written, as `write_one` registers its
-        // reply slot: a person quicker than this task must not find no slot.
-        self.prompts.lock().unwrap().insert(id, tx);
-        {
+        let waiting = {
             let mut guard = self.conn.lock().await;
-            if guard.writer.is_none() || !guard.write_one(KuidRequest::PromptRaise { id, prompt }).await {
-                self.prompts.lock().unwrap().remove(&id);
+            let Some(writer) = &guard.writer else {
+                return Err(NO_DESK.to_string());
+            };
+            let waiting = Arc::clone(&writer.waiting);
+            // Registered before the frame is written, as `write_one` registers its
+            // reply slot: a person quicker than this task must not find no slot.
+            waiting.lock().unwrap().prompts.insert(id, tx);
+            if !matches!(guard.write_one(&raise).await, Wrote::Done) {
+                waiting.lock().unwrap().prompts.remove(&id);
                 return Err(NO_DESK.to_string());
             }
-        }
-        match tokio::time::timeout(within, rx).await {
-            Ok(Ok(typed)) => Ok(typed),
-            // The reader dropped the slot: the pair closed with the question up.
-            Ok(Err(_)) => Ok(None),
-            Err(_) => {
-                self.prompts.lock().unwrap().remove(&id);
-                let _ = self.send(KuidRequest::PromptWithdraw { id }).await;
-                Ok(None)
-            }
-        }
+            waiting
+        };
+        let answered = match within {
+            None => rx.await,
+            Some(within) => match tokio::time::timeout(within, rx).await {
+                Ok(answered) => answered,
+                Err(_) => {
+                    waiting.lock().unwrap().prompts.remove(&id);
+                    let _ = self.send(KuidRequest::PromptWithdraw { id }).await;
+                    return Ok(None);
+                }
+            },
+        };
+        // The reader dropped the slot: the channel closed with the question up.
+        let answer = answered.map_err(|_| NO_DESK.to_string())?;
+        let KuidRequest::PromptRaise { prompt, .. } = &raise else {
+            unreachable!("raised above")
+        };
+        Ok(answer.filter(|a| prompt.takes(a)))
     }
 
     /// Send one request, or hold it until a compositor attaches.
@@ -712,7 +780,9 @@ impl SurfaceProxy {
         // under this same lock before releasing it, and the only thing that
         // clears the writer also stops the drain. So writing straight through
         // here cannot overtake anything.
-        guard.write_one(req).await;
+        if let Wrote::OverCap(why) = guard.write_one(&req).await {
+            self.say_over_cap(&req, why);
+        }
         Ok(())
     }
 }
@@ -855,29 +925,44 @@ impl Channel {
 
     /// Write one request on the attached writer and await its reply.
     ///
-    /// Returns `false` when the pair broke, having dropped the writer: nothing
+    /// [`Wrote::Gone`] when the pair broke, having dropped the writer: nothing
     /// further will succeed on it, so the next caller gets the clear "no
     /// channel" path — now a hold — rather than another write into a dead pipe.
-    async fn write_one(&mut self, req: KuidRequest) -> bool {
+    async fn write_one(&mut self, req: &KuidRequest) -> Wrote {
         let Some(writer) = self.writer.as_mut() else {
-            return false;
+            return Wrote::Gone;
+        };
+        // Refused before anything is written, so the compositor reads no frame it
+        // would have to refuse and end the channel over.
+        let frame = match frame_within(req, MAX_KUID_FRAME_LEN) {
+            Ok(frame) => frame,
+            Err(e) => return Wrote::OverCap(e.to_string()),
         };
 
         // Register the reply slot *before* writing. The reader task is already
         // running, so a compositor that answers instantly would otherwise find
         // no slot and log a stray reply.
         let (tx, rx) = oneshot::channel();
-        *writer.pending.lock().unwrap() = Some(tx);
+        {
+            let mut waiting = writer.waiting.lock().unwrap();
+            if !waiting.closed {
+                waiting.reply = Some(tx);
+            }
+        }
 
-        if let Err(e) = write_frame(&mut writer.half, &req).await {
+        let sent = async {
+            writer.half.write_all(&frame).await?;
+            writer.half.flush().await
+        };
+        if let Err(e) = sent.await {
             warn!(error = %e, variant = req.variant_name(), "SurfaceProxy: send to kuid failed (request dropped)");
-            writer.pending.lock().unwrap().take();
+            writer.waiting.lock().unwrap().reply.take();
             self.writer = None;
-            return false;
+            return Wrote::Gone;
         }
 
         match rx.await {
-            Ok(KuidResponse::SurfaceOk) => true,
+            Ok(KuidResponse::SurfaceOk) => Wrote::Done,
             // The answer has two variants, so this is kuid's `Error`, in answer
             // to the request. kuid is this device's own daemon, and its `Error`
             // is said (a reader of this device's own daemon says the daemon's
@@ -889,14 +974,14 @@ impl Channel {
                     "SurfaceProxy: kuid could not act on the request: {}",
                     kotton_wire::note::quoted_cut(&message)
                 );
-                true
+                Wrote::Declined
             }
-            // The reader dropped the sender, which it does only when the pair
-            // closed. Same terminal state as a failed write.
+            // The slot was dropped: the reader has ended, or ended before this was
+            // written. Same terminal state as a failed write.
             Err(_) => {
                 warn!("SurfaceProxy: surface channel closed awaiting reply (request dropped)");
                 self.writer = None;
-                false
+                Wrote::Gone
             }
         }
     }
@@ -909,12 +994,11 @@ impl Channel {
 /// runner has exactly one owner of its stdio.
 async fn read_from_compositor(
     mut half: Box<dyn AsyncRead + Unpin + Send>,
-    pending: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<KuidResponse>>>>,
+    waiting: Shared,
     events: Option<mpsc::UnboundedSender<CompositorEvent>>,
-    prompts: Prompts,
 ) {
     loop {
-        let frame = match read_frame::<FromCompositor, _>(&mut half).await {
+        let frame = match read_frame_within::<FromCompositor, _>(&mut half, MAX_KUID_FRAME_LEN).await {
             kotton_ipc::FrameRead::Frame(frame) => frame,
             // The pair closed. For a channel handed over at spawn that is how
             // the conversation ends, and `supervise_kuid` is already watching
@@ -933,7 +1017,7 @@ async fn read_from_compositor(
             }
         };
         match frame {
-            FromCompositor::Response(resp) => match pending.lock().unwrap().take() {
+            FromCompositor::Response(resp) => match waiting.lock().unwrap().reply.take() {
                 Some(tx) => {
                     // The receiver is gone only if `send` was cancelled. Nothing
                     // to do about a reply nobody is waiting for.
@@ -944,12 +1028,12 @@ async fn read_from_compositor(
                 None => warn!(answer = %resp.name(), "SurfaceProxy: reply with no outstanding request"),
             },
             // **Straight to the one waiting, never through the sink** — see
-            // [`SurfaceProxy::prompts`] for the deadlock that routing it through
+            // [`Waiting::prompts`] for the deadlock that routing it through
             // the drain would be.
-            FromCompositor::Event(CompositorEvent::PromptAnswered { id, typed }) => {
-                match prompts.lock().unwrap().remove(&id) {
+            FromCompositor::Event(CompositorEvent::PromptAnswered { id, answer }) => {
+                match waiting.lock().unwrap().prompts.remove(&id) {
                     Some(slot) => {
-                        let _ = slot.send(typed);
+                        let _ = slot.send(answer);
                     }
                     None => tracing::debug!(id, "SurfaceProxy: an answer to a prompt nobody is waiting on"),
                 }
@@ -967,17 +1051,19 @@ async fn read_from_compositor(
             },
         }
     }
-    // The pair closed. Wake anyone waiting rather than leaving them hung: the
-    // oneshot sender dropping here is what `send`'s `Err(_)` arm reads.
-    pending.lock().unwrap().take();
-    // And every question the desk was asking: the desk is gone, so none of them
-    // is answered, and each asker reads the dropped slot as *no answer*.
-    prompts.lock().unwrap().clear();
+    // Nothing more is read here. Every slot is dropped, which is what `write_one`
+    // reads as gone and `ask` as no desk, and none is taken after this.
+    let mut waiting = waiting.lock().unwrap();
+    waiting.closed = true;
+    waiting.reply = None;
+    waiting.prompts.clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotton_ipc::write_frame;
+    use kotton_wire::ipc::SecretText;
     use kotton_wire::SurfaceRole;
     use tokio::io::{AsyncReadExt, DuplexStream};
 
@@ -1043,8 +1129,7 @@ mod tests {
                 let stray = FromCompositor::Response(KuidResponse::Error { message: "FIELD-d1e5".into() });
                 write_frame(&mut write, &stray).await.unwrap();
                 drop(write);
-                let pending = std::sync::Arc::new(std::sync::Mutex::new(None));
-                read_from_compositor(Box::new(read), pending, None, Prompts::default()).await;
+                read_from_compositor(Box::new(read), Shared::default(), None).await;
             })
         });
         assert!(!said.contains("FIELD-d1e5"), "a field of the reply was logged: {said}");
@@ -1354,14 +1439,14 @@ mod tests {
         let second = seen.recv().await.expect("the css document crossed");
         let third = seen.recv().await.expect("the mutation batch crossed");
         assert!(first.contains("SurfaceOpen"), "{first}");
-        // The patch is a byte array on the wire, so the format byte is the
-        // first element: `0x01` is the document, `0x02` the batch against it.
+        // The patch is base64 on the wire: `ATxo` is the document (`0x01`, `<h`) and
+        // `Ansi` the batch against it (`0x02`, `{"`).
         assert!(
-            second.contains(r#""patch":[1,"#),
+            second.contains(r#""patch":"ATxo"#),
             "the 0x01 document is not dropped for the newer batch: {second}"
         );
         assert!(
-            third.contains(r#""patch":[2,"#),
+            third.contains(r#""patch":"Ansi"#),
             "the 0x02 batch follows it: {third}"
         );
     }
@@ -1479,14 +1564,14 @@ mod tests {
     }
 
     /// **A desk that asks the person**: a fake compositor that answers each frame
-    /// `SurfaceOk` and, when the frame is a prompt, answers it with `typed` — read
+    /// `SurfaceOk` and, when the frame is a prompt, answers it with `answer` — read
     /// as JSON rather than as a `KuidRequest`, for `fake_compositor`'s reason.
-    /// `typed: None` stands for a person who declines; `hang` for one who never
+    /// `answer: None` stands for a person who declines; `hang` for one who never
     /// answers.
     fn asking_desk(
         mut read: DuplexStream,
         mut write: DuplexStream,
-        typed: Option<&'static str>,
+        answer: Option<PromptAnswer>,
         hang: bool,
     ) -> mpsc::UnboundedReceiver<String> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1512,7 +1597,7 @@ mod tests {
                 if let (Some(id), false) = (value["PromptRaise"]["id"].as_u64(), hang) {
                     let answer = CompositorEvent::PromptAnswered {
                         id,
-                        typed: typed.map(str::to_owned),
+                        answer: answer.clone(),
                     };
                     if write_frame(&mut write, &FromCompositor::Event(answer)).await.is_err() {
                         break;
@@ -1539,12 +1624,11 @@ mod tests {
     async fn a_prompt_with_no_desk_is_refused_and_not_held() {
         let proxy = SurfaceProxy::new();
         let refused = proxy
-            .ask(drop_sam(), std::time::Duration::from_secs(5))
+            .ask(drop_sam(), Some(std::time::Duration::from_secs(5)))
             .await
             .expect_err("no desk is no answer");
         assert_eq!(refused, NO_DESK);
         assert!(proxy.conn.lock().await.backlog.is_empty(), "a prompt was held");
-        assert!(proxy.prompts.lock().unwrap().is_empty(), "a slot was left waiting");
     }
 
     /// **The answer reaches the one asking, and never through the event drain.**
@@ -1559,50 +1643,135 @@ mod tests {
         proxy.on_event(sink);
         let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
         let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
-        let mut seen = asking_desk(kuid_read, kuid_write, Some("sam"), false);
+        let sam = PromptAnswer::Typed(SecretText::new("sam"));
+        let mut seen = asking_desk(kuid_read, kuid_write, Some(sam.clone()), false);
         proxy.attach(daemon_write, daemon_read).await;
 
-        let typed = tokio::time::timeout(
+        let answer = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            proxy.ask(drop_sam(), std::time::Duration::from_secs(5)),
+            proxy.ask(drop_sam(), None),
         )
         .await
         .expect("the answer went through the drain and was never read")
         .expect("a desk is attached");
-        assert_eq!(typed.as_deref(), Some("sam"));
+        assert_eq!(answer, Some(sam));
         let raised = tokio::time::timeout(std::time::Duration::from_secs(5), seen.recv())
             .await
             .expect("no prompt was raised")
             .unwrap();
         assert!(raised.contains("PromptRaise") && raised.contains("\"sam\""), "{raised}");
         assert!(!raised.contains("handle"), "a prompt addressed a surface: {raised}");
-        assert!(proxy.prompts.lock().unwrap().is_empty());
+        assert!(still_asked(&proxy).await.is_empty());
 
         // A person who declines is `None`, not an error: the question was asked.
         let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
         let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
         let _seen = asking_desk(kuid_read, kuid_write, None, false);
         proxy.attach(daemon_write, daemon_read).await;
-        let declined = proxy
-            .ask(drop_sam(), std::time::Duration::from_secs(5))
-            .await
-            .expect("a desk is attached");
+        let declined = proxy.ask(drop_sam(), None).await.expect("a desk is attached");
         assert_eq!(declined, None);
     }
 
-    /// **A question nobody answers is taken down, and one whose desk goes is
-    /// answered *no*.** Waiting past `within` withdraws the prompt so the desk
-    /// stops asking it; a compositor that exits with the question up leaves the
-    /// asker with no answer rather than hung.
+    /// The prompts the attached channel still waits on.
+    async fn still_asked(proxy: &SurfaceProxy) -> Vec<u64> {
+        let guard = proxy.conn.lock().await;
+        let waiting = guard.writer.as_ref().expect("attached").waiting.lock().unwrap();
+        waiting.prompts.keys().copied().collect()
+    }
+
+    /// **An answer of a kind its prompt does not take is read as declined.**
     #[tokio::test]
-    async fn an_unanswered_prompt_is_withdrawn_and_a_vanished_desk_answers_nothing() {
+    async fn an_answer_of_another_kind_is_declined() {
+        for answer in [PromptAnswer::Now, PromptAnswer::Later, PromptAnswer::Seen] {
+            let proxy = SurfaceProxy::new();
+            let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+            let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+            let _seen = asking_desk(kuid_read, kuid_write, Some(answer), false);
+            proxy.attach(daemon_write, daemon_read).await;
+            assert_eq!(proxy.ask(drop_sam(), None).await.expect("a desk is attached"), None);
+        }
+    }
+
+    /// **A commit over the cap is told to the app and the channel stays up**: nothing
+    /// of it crosses, the reason names the cap, and the next commit crosses.
+    #[tokio::test]
+    async fn a_commit_over_the_cap_is_a_surface_error_and_the_next_one_crosses() {
+        let proxy = SurfaceProxy::new();
+        let (sink, mut events) = mpsc::unbounded_channel();
+        proxy.on_event(sink);
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        let mut seen = fake_compositor(kuid_read, kuid_write);
+        proxy.attach(daemon_write, daemon_read).await;
+        let (_, h) = handle();
+
+        proxy.commit(h, vec![0; MAX_KUID_FRAME_LEN]).await.unwrap();
+        proxy.commit(h, vec![1, 2, 3]).await.unwrap();
+
+        let crossed = seen.recv().await.expect("the channel stayed up");
+        assert!(crossed.contains(r#""patch":"AQID""#), "{}", &crossed[..crossed.len().min(200)]);
+        let told = events.try_recv().expect("the app was not told");
+        let CompositorEvent::SurfaceError { handle, reason } = told else {
+            panic!("{told:?}")
+        };
+        assert_eq!(handle, h);
+        assert!(reason.contains(&MAX_KUID_FRAME_LEN.to_string()), "{reason}");
+    }
+
+    /// **A frame from the compositor over the cap ends its channel and nothing else.**
+    /// Whoever was waiting is told, what is sent afterwards is held and not waited on,
+    /// and our half is closed so the compositor reads that too.
+    #[tokio::test]
+    async fn a_frame_over_the_cap_from_the_compositor_ends_only_its_channel() {
+        let proxy = SurfaceProxy::new();
+        let mut attachments = proxy.attachments();
+        let (mut kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, mut kuid_write) = tokio::io::duplex(64 * 1024);
+        proxy.attach(daemon_write, daemon_read).await;
+        assert_eq!(*attachments.borrow_and_update(), 1);
+        let within = std::time::Duration::from_secs(5);
+
+        let over = u32::try_from(MAX_KUID_FRAME_LEN + 1).unwrap().to_le_bytes();
+        let (asked, ()) = tokio::time::timeout(within, async {
+            tokio::join!(proxy.ask(drop_sam(), None), async {
+                kuid_write.write_all(&over).await.unwrap();
+            })
+        })
+        .await
+        .expect("an asker was left waiting");
+        assert_eq!(asked.expect_err("the channel ended"), NO_DESK);
+        let mut rest = Vec::new();
+        tokio::time::timeout(within, kuid_read.read_to_end(&mut rest))
+            .await
+            .expect("our half was left open")
+            .unwrap();
+
+        let (_, h) = handle();
+        tokio::time::timeout(within, proxy.commit(h, vec![1]))
+            .await
+            .expect("a commit waited on a channel nothing reads")
+            .unwrap();
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        let mut seen = fake_compositor(kuid_read, kuid_write);
+        proxy.attach(daemon_write, daemon_read).await;
+        assert!(seen.recv().await.expect("held for the next one").contains("SurfaceCommit"));
+        assert!(attachments.has_changed().unwrap(), "the next attach was not said");
+    }
+
+    /// **A question nobody answers is taken down, and one whose desk goes is
+    /// *no desk*.** Waiting past `within` withdraws the prompt so the desk
+    /// stops asking it; a compositor that exits with the question up leaves the
+    /// asker told so rather than hung.
+    #[tokio::test]
+    async fn an_unanswered_prompt_is_withdrawn_and_a_vanished_desk_is_no_desk() {
         let proxy = SurfaceProxy::new();
         let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
         let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
         let mut seen = asking_desk(kuid_read, kuid_write, None, true);
         proxy.attach(daemon_write, daemon_read).await;
         let answer = proxy
-            .ask(drop_sam(), std::time::Duration::from_millis(50))
+            .ask(drop_sam(), Some(std::time::Duration::from_millis(50)))
             .await
             .expect("a desk is attached");
         assert_eq!(answer, None);
@@ -1620,13 +1789,13 @@ mod tests {
             id,
             "{withdrawn}"
         );
-        assert!(proxy.prompts.lock().unwrap().is_empty());
+        assert!(still_asked(&proxy).await.is_empty());
 
         // The desk goes with the question up.
         let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
         let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
         proxy.attach(daemon_write, daemon_read).await;
-        let asking = proxy.ask(drop_sam(), std::time::Duration::from_secs(30));
+        let asking = proxy.ask(drop_sam(), None);
         let closing = async move {
             // Answer the raise's reply, then leave: the pair closes.
             let mut kuid_read = kuid_read;
@@ -1647,7 +1816,7 @@ mod tests {
         )
         .await
         .expect("an asker was left hung by a desk that went away");
-        assert_eq!(answer.expect("the question was asked"), None);
+        assert_eq!(answer.expect_err("the desk went"), NO_DESK);
     }
 }
 

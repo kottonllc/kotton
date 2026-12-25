@@ -502,10 +502,16 @@ impl OperatorVerb {
 /// session token or a ceremony's token, either of which is the authority. On the
 /// wire it is the plain string (`serde(transparent)`, so the bytes are what they
 /// were); in a `{:?}` log or error it is `<redacted>`, as `DataKeys` and
-/// `PairingPayload` print (`crate::peer`).
+/// `PairingPayload` print (`crate::peer`). Its bytes are zeroed when it is dropped.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SecretText(String);
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
 
 impl SecretText {
     pub fn new(text: impl Into<String>) -> Self {

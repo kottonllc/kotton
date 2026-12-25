@@ -137,7 +137,7 @@ use crate::tier_check::{file_at, git, merge_base, short, MAIN_REF};
 pub(crate) const OWED_FILE: &str = "xtask/debug-owed.toml";
 
 /// The answers, by the name of their type: kuserd's, the device daemon's, kuid's and the
-/// inference daemon's answers; the app runner's output and its calls to the host, and the
+/// inference daemon's answers; a person's answer to a prompt kuid draws; the app runner's output and its calls to the host, and the
 /// host's ops and replies to the runner; a pairing payload another device sent, and the
 /// joiner's answer at the end of pairing (`Answer`, the name the handshake responder's answer
 /// also bears); the handshake initiator's reply to an ask for events; a contact's answer to a
@@ -152,6 +152,7 @@ pub(crate) const ANSWERS: &[&str] = &[
     "UserResponse",
     "DeviceResponse",
     "KuidResponse",
+    "PromptAnswer",
     "RunnerOutput",
     "RunnerHostCall",
     "PairingPayload",
