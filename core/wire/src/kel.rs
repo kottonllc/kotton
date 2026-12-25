@@ -184,7 +184,7 @@ impl EventKind {
 /// event's `recovery_commitment` in tier-03 validation (pre-rotation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Authorization {
-    /// Signed by the prior event's `key_state.group_key` (FROST aggregate ≡ Ed25519).
+    /// Signed by the prior event's `key_state.group_key`.
     Quorum { sig: Vec<u8> },
     /// Reveals the guardian group key (must be a member of the prior
     /// `recovery_commitment` set) and signs with it.
