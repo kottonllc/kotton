@@ -52,9 +52,17 @@ no setting that starts it otherwise. This holds the clause *never weaken capabil
 confinement*. `core/proc/src/provider/sandbox/windows.rs`'s module doc says what the container
 holds and what it does not.
 
-- **What a profile names:** the app's body to read, the app data folder to write, and for the
-  desk each root tree it is handed. A person's own files are on no profile: an app asks the
+- **What a profile names:** the app's body to read, the folder its database is in to write,
+  and for the desk each root tree it is handed. For an app that folder is `app_data\` under
+  Kotton's data folder, one folder shared by every app, where each app's database sits beside
+  the others; for the shell before an identity exists it is `system\shell\`, which also holds
+  the shell's own body and manifest. A person's own files are on no profile: an app asks the
   daemon for each one, and the daemon checks the grant and answers from the store.
+- **What a profile does not narrow.** On every system the runner's environment is the daemon's
+  plus what the launch adds, and its working directory is the daemon's.
+- **What a hard-stopped daemon leaves.** Its sandbox's container profiles and access entries
+  are not yet cleared at the next start
+  ([kotton#1130](https://github.com/kottonllc/kotton/issues/1130)).
 - **The runner's own image is not on it.** The daemon opens the image as it creates the process
   and the runner loads only the system's libraries after, so a launch writes nothing on an
   installed program and does not need to be able to.
@@ -95,6 +103,10 @@ which GitHub's runner is:
   (kotton #59). A Windows build of the tree has been run by hand and is not a release.
 - **The window.** This repository ships no window: the desktop is built elsewhere, nothing
   here builds it on any platform, and no gate here exercises it.
+- **That a daemon-started runner is in the container, seen from inside.** No test on the job
+  shows it; today it rests on the single start path and the refusal case.
+- **The output caps, the draining of standard error, and dropping a one-shot launch midway.**
+  On Windows none has a test of its own.
 
 A thing not held here is a thing a pull request can break without a check going red. When
 one of these moves into the gate, this page and the workflow's header move with it.

@@ -1616,6 +1616,9 @@ const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
 /// `Article VIII` says no app reaches the network directly, and
 /// `kotton_proc::Profile` cannot express it.
 ///
+/// **What a profile does not narrow.** On every system the runner's environment is the
+/// daemon's plus what the launch adds, and its working directory is the daemon's.
+///
 /// # Why this is public
 ///
 /// So a test can prove the confinement by running **this** function, not a copy

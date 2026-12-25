@@ -83,9 +83,9 @@ mod residency_check;
 mod scope_check;
 mod suite_check;
 mod wire_check;
+mod spawn_check;
 /// The files `wire_check` and `release_server` compile by `#[path]` from other crates, and the
 /// test that holds each to naming nothing but `std` (kotton #306). A test and nothing else.
-mod spawn_check;
 #[cfg(test)]
 mod std_only;
 mod actions_check;
@@ -272,11 +272,11 @@ fn main() {
         Some("caller-check") => {
             caller_check::caller_check();
         }
+        Some("spawn-check") => spawn_check::run(workspace_root),
         // A relay's address is compared by `same_relay_address` and nowhere else
         // (TASK-a-relay-address-is-compared-in-one-place).
         Some("relay-address-check") => relay_address_check::run(workspace_root),
         // No code under core/ spells `device add --`.
-        Some("spawn-check") => spawn_check::run(workspace_root),
         Some("device-add-check") => device_add_check::run(workspace_root),
         // An event's carried recovery set is read through `kel_verify::committed_set` alone.
         Some("recovery-set-check") => recovery_set_check::run(workspace_root),
