@@ -18,8 +18,7 @@
 //! - **(b)** There is no exemption: a commit carrying an `Assisted-by:` trailer is held to (c)
 //!   like any other, whoever authored it, the owner included. An agent cannot certify, so the
 //!   person it was made for does, with their own `Signed-off-by:` (CONTRIBUTING.md, "Every
-//!   commit is signed off"). [`PEOPLE`] no longer excuses anyone; it names the owner for the
-//!   commits `cargo xtask merge` makes.
+//!   commit is signed off"). [`PEOPLE`] names the owner and excuses no commit.
 //! - **(c)** Every other commit carries a `Signed-off-by:` whose name and address are exactly
 //!   its author's, and, when the committer differs, a second that is exactly the committer's.
 //! - **(d)** No `Signed-off-by:` names an agent identity, on any commit: *"AI agents MUST NOT
@@ -82,9 +81,9 @@ pub(crate) const AGENT_ADDRESSES: &[&str] = &["noreply@anthropic.com"];
 pub(crate) const BOT_SUFFIX: &str = "[bot]";
 pub(crate) const BOT_DOMAIN: &str = "@users.noreply.github.com";
 
-/// The people `cargo xtask merge` commits as: the owner, at their GitHub no-reply address.
-/// No `Assisted-by:` commit is excused from a sign-off for being theirs. Matched exactly, name and
-/// address. A change of address, or a second person, is an edit to this list and nothing else.
+/// The owner, name and address, at their GitHub no-reply address. No commit is excused from a
+/// sign-off for being theirs, so the check reads nothing here: the tests hold the list.
+#[cfg(test)]
 pub(crate) const PEOPLE: &[(&str, &str)] =
     &[("Austin Herman", "13291882+austinjherman@users.noreply.github.com")];
 

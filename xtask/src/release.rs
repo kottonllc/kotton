@@ -245,8 +245,8 @@ pub(crate) fn workspace_target() -> PathBuf {
 }
 
 /// The build caches the release builds leave under the checkout at `root`, one per target it
-/// hands cargo — the workspace's and the relay's: what `reclaim` prunes alongside the merge
-/// gate's.
+/// hands cargo — the workspace's and the relay's: what `reclaim` prunes alongside `out/target`
+/// and `out/xtask`.
 pub(crate) fn caches(root: &Path) -> Vec<PathBuf> {
     vec![
         crate::out::private_target_in(root, WORKSPACE),
@@ -975,7 +975,7 @@ mod tests {
 
     /// What `reclaim` prunes for the release is exactly where the release's builds go, read
     /// from the commands they run: the system's `--target-dir` and the relay's (the vault
-    /// shares the system's) — as `merge::caches` is held to the gate's targets.
+    /// shares the system's).
     #[test]
     fn the_release_caches_are_the_targets_the_release_builds_in() {
         use crate::release_server::{build_command as server_build, RELAY, SERVERS, TARGET};

@@ -3,8 +3,7 @@
 //!
 //! **One directory, `out/`, at the repository root, holds every build output** — the
 //! workspace's target (`out/target`), xtask's own (`out/xtask`), the relay's (`out/relay`),
-//! the merge gate's (`out/merge`), the release builds' (`out/release`) and the release
-//! archives (`out/dist`). `.cargo/config.toml` sets the first with `build.target-dir` and
+//! the release builds' (`out/release`) and the release archives (`out/dist`). `.cargo/config.toml` sets the first with `build.target-dir` and
 //! the second with the `xtask` alias; this module hands cargo the rest. `just clean`
 //! deletes `out/` and nothing else
 //! (`TASK-build-outputs-live-under-out-and-the-tooling-reads-where-cargo-put-them`).
@@ -28,8 +27,8 @@
 //! share one freshness record per crate, and a build there can be another tree's. A
 //! developer's convenience build — `build-relay` — asks
 //! [`own_target`], which follows the variable, because a warm shared cache is the point of
-//! exporting it. A build whose output ships or gates — what `release` and `release-server`
-//! pack and test, and what `merge` checks — asks [`private_target`], which is `out/<what>`
+//! exporting it. A build whose output ships — what `release` and `release-server`
+//! pack and test — asks [`private_target`], which is `out/<what>`
 //! in this checkout whatever the environment says.
 //!
 //! The repository root is asked of git ([`root`]), never baked in by `env!`: a baked root
@@ -101,7 +100,7 @@ pub fn workspace_target() -> PathBuf {
 /// the relay for `build-relay` — named `sub`
 /// under `out/`, **or `CARGO_TARGET_DIR` when that is exported**: such a build follows the
 /// variable, so a fleet that shares a warm cache shares it here too. Never for an output that
-/// ships or gates; that is [`private_target`] (decision 0014).
+/// ships; that is [`private_target`] (decision 0014).
 ///
 /// Callers pass this to cargo as `--target-dir`, which is what makes it true: cargo
 /// discovers configuration from the directory it is *run* in, not the manifest it is
@@ -110,9 +109,9 @@ pub fn own_target(sub: &str) -> PathBuf {
     exported_target().unwrap_or_else(|| private_target(sub))
 }
 
-/// The target directory for a **build whose output ships or gates**, named `sub` under this
+/// The target directory for a **build whose output ships**, named `sub` under this
 /// checkout's `out/`, **whatever `CARGO_TARGET_DIR` says**: what `release` and
-/// `release-server` build, test and pack, and what `merge` checks.
+/// `release-server` build, test and pack.
 ///
 /// Only this checkout writes here, so every source newer than its last build was written
 /// after that build and cargo rebuilds it; in a target other checkouts build into, cargo's
@@ -195,7 +194,7 @@ pub fn named<'a>(built: &'a [PathBuf], name: &str) -> Option<&'a Path> {
 }
 
 /// What `cargo xtask out` answers, for its usage line and its refusal.
-const OUT_USAGE: &str = "cargo xtask out [target|xtask|dist|root|relay|merge|release\
+const OUT_USAGE: &str = "cargo xtask out [target|xtask|dist|root|relay|release\
      |release/workspace|release/relay]";
 
 /// `cargo xtask out [what]` — print where that output lives, so a script or a recipe asks
@@ -209,8 +208,7 @@ pub fn run(args: &[String]) {
         "root" => root().join(OUT),
         // A developer's convenience build: `CARGO_TARGET_DIR` when it is exported.
         "relay" => own_target("relay"),
-        // The gate's and the release's: this checkout's own, whatever the environment says.
-        "merge" => crate::merge::own_target(&root()),
+        // The release's: this checkout's own, whatever the environment says.
         "release" => crate::release::target(),
         "release/workspace" => crate::release::workspace_target(),
         "release/relay" => crate::release_server::target_of(&crate::release_server::RELAY),
@@ -223,7 +221,7 @@ pub fn run(args: &[String]) {
 }
 
 /// Running a test under an exported `CARGO_TARGET_DIR`, for the tests that hold a build that
-/// ships or gates to a target of its own whatever the variable says.
+/// ships to a target of its own whatever the variable says.
 #[cfg(test)]
 pub(crate) mod exported {
     use std::path::Path;
@@ -313,7 +311,7 @@ mod tests {
     }
 
     /// **The two kinds of target, under an exported `CARGO_TARGET_DIR`:** a convenience
-    /// build's is the exported directory, and a build that ships or gates has
+    /// build's is the exported directory, and a build that ships has
     /// `out/<what>` in this checkout, whatever the variable says.
     #[test]
     fn a_private_target_is_the_checkouts_own_where_a_convenience_target_follows_the_variable() {

@@ -262,8 +262,8 @@ impl Cli {
     /// and that fails loudly rather than passing quietly.
     pub fn run_on_a_terminal(&self, args: &[&str], answers: &[&str]) -> Session {
         // The mechanism lives in `kotton-pty-drive` so this suite and
-        // `cargo xtask seed` share one definition — the seeder needs exactly this
-        // and cannot reach a test target. What stays here is the part that is
+        // xtask's `story` and `release-test` share one definition: they need exactly
+        // this and cannot reach a test target. What stays here is the part that is
         // this suite's: which environment the child gets, and turning an unasked
         // answer into a failed assertion.
         let base = ("KOTTON_BASE_DIR", self.base.to_str().unwrap_or_default());

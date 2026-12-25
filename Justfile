@@ -400,7 +400,7 @@ worktrees *ARGS:
     cargo xtask worktrees {{ARGS}}
 
 # Delete every build output this checkout holds, which is `out/` and nothing else — the
-# workspace target, xtask's, the relay's, the merge gate's, the release builds'
+# workspace target, xtask's, the relay's, the release builds'
 # and the release archives (`.cargo/config.toml`, `xtask/src/out.rs`). The next build is cold.
 # A `CARGO_TARGET_DIR` exported to somewhere else is a cache somebody shares and is not this
 # checkout's to delete; `cargo clean` there, knowingly.
@@ -412,7 +412,7 @@ clean:
 clean:
     if (Test-Path out) { Remove-Item -Recurse -Force out }
 
-# Reclaim disk from this checkout's build caches (`out/target`, `out/xtask`, `out/merge`,
+# Reclaim disk from this checkout's build caches (`out/target`, `out/xtask`,
 # `out/release`'s workspace and relay targets). It is safe while a build may
 # be live because it takes cargo's own `.cargo-lock` on each profile directory first, so it
 # waits for the build rather than racing it; the ten-minute age floor is a second guard, not
