@@ -22,7 +22,7 @@ fn launch_input() -> RunnerInput {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        user_vfs_path: None,
+        for_a_person: false,
         // No roots: `kotton:app/roots` is the occupant's alone (RFC-0071 R11).
         roots: None,
         occupant: false,
@@ -49,7 +49,7 @@ fn message_input(msg: impl Into<String>) -> RunnerInput {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        user_vfs_path: None,
+        for_a_person: false,
         // No roots: `kotton:app/roots` is the occupant's alone (RFC-0071 R11).
         roots: None,
         occupant: false,

@@ -60,7 +60,7 @@ fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        user_vfs_path: None,
+        for_a_person: false,
         occupant: false,
         roots: None,
         op: RunnerOp::Launch {
@@ -195,7 +195,7 @@ impl Drop for Runner {
 /// Read on `/notes`, for a person.
 fn may_read_notes(input: &mut RunnerInput) {
     input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
-    input.user_vfs_path = Some("/not/opened/by/the/runner".into());
+    input.for_a_person = true;
 }
 
 #[test]
@@ -225,19 +225,11 @@ fn an_app_is_launched_spoken_to_and_ended() {
     assert!(runner.ended());
 }
 
-/// An op this runner does not serve, and a reply to no call, are answered by name and with
-/// nothing they held. The app is still there after.
+/// A reply to no call is answered by name and with nothing it held, and the app is still
+/// there after. A frame that is no op of the wire is refused with nothing it held.
 #[test]
 fn what_the_runner_has_no_use_for_is_named_and_not_shown() {
     let mut runner = Runner::launched(&guest::app("", ""), &[], |_| {});
-    runner.send(RunnerOp::Fetch {
-        config: vec![("token".into(), "hunter2".into())],
-    });
-    let said = runner.error();
-    assert!(
-        said.contains("Fetch") && !said.contains("hunter2") && !said.contains("token"),
-        "{said}"
-    );
     runner.reply(RunnerHostReply::AuthSession {
         token: SecretText::new("hunter2"),
     });
@@ -252,6 +244,13 @@ fn what_the_runner_has_no_use_for_is_named_and_not_shown() {
     let said = runner.error();
     assert!(
         said.contains("could not be decoded") && !said.contains("7700417"),
+        "{said}"
+    );
+    let mut runner = Runner::launched(&guest::app("", ""), &[], |_| {});
+    runner.write(r#"{"op":"fetch","config":[["token","hunter2"]]}"#);
+    let said = runner.error();
+    assert!(
+        said.contains("could not be decoded") && !said.contains("hunter2") && !said.contains("token"),
         "{said}"
     );
 }
@@ -402,8 +401,8 @@ fn an_app_is_not_shown_a_reply_to_another_call() {
     runner.call();
     runner.reply(RunnerHostReply::FileKind { kind: None });
     runner.call();
-    runner.reply(RunnerHostReply::MessageOpened {
-        text: "the harbour gate code is 4417".into(),
+    runner.reply(RunnerHostReply::AuthIdentity {
+        did: "did:kel:EHarbourGateCodeIs4417".into(),
     });
     let said = String::from_utf8(runner.said()).unwrap();
     assert!(

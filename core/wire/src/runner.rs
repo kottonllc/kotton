@@ -21,30 +21,22 @@
 //! `RunnerInput`; subsequent frames are [`RunnerMessage`] (op only, no manifest
 //! payload). The runner writes a single [`RunnerOutput`] JSON line to stdout.
 //!
-//! ## Host calls (RFC-0049, extended by DEC-0045)
+//! ## Host calls (DEC-0045)
 //!
-//! An ordinary app only ever *answers* the daemon: one op in, one result out.
-//! Two guests can invert that mid-op, for the same underlying reason — they need a
-//! capability the runner process deliberately does not hold, because a sandbox
-//! escape must land somewhere with nothing worth stealing:
-//!
-//! - a **fetcher**, calling the network and writing quarantine while its
-//!   `fetch` export runs (credentials and the object store are the daemon's) —
-//!   kept in this protocol, and no daemon here runs one or answers its calls;
-//! - the **occupant**, creating or unlocking an identity while `on-input` runs
-//!   (key material is the daemon's, and more so).
+//! An app answers the daemon: one op in, one result out. While it runs an op it may
+//! also need what the runner process deliberately does not hold, because a sandbox
+//! escape must land somewhere with nothing worth stealing: a person's files, a
+//! surface to draw on, and, for the **occupant**, who the person is, their devices
+//! and their network.
 //!
 //! So the runner asks the daemon and waits. During any op, the stdout stream
 //! may carry zero or more [`RunnerOutput::HostCall`] frames, each answered by a
 //! [`RunnerOp::HostReply`] frame on stdin, before the single terminating
-//! result. All of these are additive variants on the existing tagged enums, so
-//! every pre-existing app frame is unchanged on the wire.
+//! result.
 //!
-//! **The interleave is no longer scoped to `Fetch`.** It was, until an app-world
-//! op needed it: the occupant's `create-identity` is called from `on-input`, and
-//! it returns a recovery phrase, so it cannot be queued as an effect and drained
-//! the way `surface::commit` is. Which *calls* a guest may make is still decided
-//! by its world, not by which op is in flight.
+//! **This wire names only what a world has.** Which calls a guest may make is decided
+//! by its world, and a call no world has is not a frame here: it does not decode, and
+//! the daemon ends the instance that sent it.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,12 +75,20 @@ pub struct RunnerInput {
     /// signature verification (RFC-0038 8c). The daemon replays the local KEL to
     /// populate own-identity; a `did:kel` issuer absent from this map fails closed.
     /// Empty for a legacy `did:key` user (whose key is carried in the DID itself).
+    ///
+    /// The runner verifies the app's grants with these, so its process holds the
+    /// person's identifier here, and in each grant they signed (`envelopes`),
+    /// whichever app it runs. The app is not told it. That the daemon alone verifies
+    /// them, and sends neither, is not built.
     #[serde(default)]
     pub kel_keys: Vec<(String, [u8; 32])>,
-    /// Root directory of the user's local VFS mount. `None` only if the user
-    /// context is unavailable (should not occur in normal operation).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_vfs_path: Option<String>,
+    /// Whether this instance was started for a person, so that the daemon has files
+    /// of theirs to answer its `files` calls from. It does not say which person: the
+    /// daemon keeps that beside the instance. `false` for the shell shown before
+    /// anybody is unlocked, and where the field is absent, and then the app has no
+    /// file port.
+    #[serde(default)]
+    pub for_a_person: bool,
     /// Instantiate into `world occupant` rather than `world app` — i.e. add the
     /// pre-auth `auth` interface to this guest's linker (DEC-0045).
     ///
@@ -268,103 +268,26 @@ pub enum RunnerOp {
         /// Human-readable rejection reason from the compositor.
         reason: String,
     },
-    /// Run one fetch cycle of a **fetcher** guest. Kept in the runner protocol; no
-    /// daemon here sends it.
-    ///
-    /// `config` is the user-supplied configuration for this instance (a feed
-    /// URL, a calendar id) — user-authored values, so they may legitimately
-    /// flow to the network side. Nothing derived from the user's *stored data*
-    /// ever appears here. The daemon owns the schedule; a fetcher cannot invoke
-    /// itself.
-    Fetch { config: Vec<(String, String)> },
     /// The daemon's answer to a [`RunnerOutput::HostCall`] the runner is
-    /// blocked on. Only valid while a `Fetch` op is in flight.
+    /// blocked on.
     HostReply { reply: RunnerHostReply },
 }
 
-variant_names!(RunnerOp { Launch, Message, Input, Terminate, SurfaceError, Fetch, HostReply });
+variant_names!(RunnerOp { Launch, Message, Input, Terminate, SurfaceError, HostReply });
 
-/// A credential the host holds on a confined extension's behalf.
+/// Something the runner needs the daemon to do for a confined app, mid-op.
 ///
-/// The extension names a slot and the header shape it needs; only the daemon
-/// can resolve it, and only toward a destination the author declared. This is
-/// the type that makes "the runner cannot leak what it was never given" true on
-/// the wire: what crosses the process boundary is this reference, never the
-/// material.
+/// A wire frame rather than an in-process call because the capabilities behind it, the
+/// object store and the keys among them, stay on the daemon's side of the process
+/// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostCredentialRef {
-    pub slot: String,
-    pub template: String,
-}
-
-/// A header value in a mediated request: literal bytes, or a credential
-/// reference for the daemon to resolve.
-///
-/// A literal is [`SecretText`](crate::ipc::SecretText) because nothing on this
-/// side can tell which literal is a credential. A slot the host holds is the
-/// way a fetcher is meant to authenticate, but a literal is whatever the guest
-/// wrote, and an `authorization` or `cookie` value it obtained itself (a token
-/// from its own exchange, a key the person typed into its configuration) is as
-/// much a bearer's words as a slot's material. So every literal prints
-/// `<redacted>` in a `{:?}` and crosses the wire as the plain string it was.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HostHeaderValue {
-    Literal { value: crate::ipc::SecretText },
-    Credential { credential: HostCredentialRef },
-}
-
-/// A mediated outbound request as it crosses the runner↔daemon boundary.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostRequest {
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, HostHeaderValue)>,
-    pub body: Vec<u8>,
-}
-
-/// The daemon's response to a [`HostRequest`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HostResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-/// Something the runner needs the daemon to do on a confined extension's
-/// behalf, mid-op (RFC-0049).
-///
-/// The network and quarantine calls are a fetcher's, kept in the runner protocol: no
-/// daemon here services one, and a runner that raises one is dropped. They exist as wire
-/// frames rather than in-process calls because the capabilities behind them —
-/// endpoint policy, host-held credentials, the object store — must stay on the
-/// daemon side of the process boundary.
-// `Eq` is absent because `RunnerInferVerb::Generate` carries `Options`, whose
-// `temperature` is an `f32`, and a float has no total equality. `PartialEq` is
-// what the tests and the dispatch actually use.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum RunnerHostCall {
-    /// Perform a mediated outbound request. The daemon applies the extension's
-    /// destination policy, injects any host-held credential, meters, and logs.
-    /// Header values may carry credential *references*; the runner never sees
-    /// resolved material.
-    NetRequest { request: HostRequest },
-    /// Write external content into this extension's quarantine namespace.
-    QuarantineWrite { key: String, content: Vec<u8> },
-    /// Read back something this extension itself wrote.
-    QuarantineReadOwn { key: String },
-    /// List this extension's own keys, relative to its namespace.
-    QuarantineListOwn { prefix: String },
     /// A pre-auth verb from the **occupant** — create an identity, unlock one
     /// (DEC-0045).
     ///
-    /// This rides the same blocked-call mechanism as the fetcher's calls above
-    /// for the same reason: the answer is a value the guest needs, not an
-    /// effect it can queue. It is not a fetcher capability and does not widen
-    /// one — the two never appear in the same world, because a guest holds
-    /// either `world occupant` or `world fetcher` and neither imports the
-    /// other's interfaces.
+    /// The runner is blocked until it is answered, because the answer is a value
+    /// the guest needs and not an effect it can queue.
     ///
     /// **The frame is not the authority.** A runner emits this only for a guest
     /// that resolved the `auth` import, which only an occupant can do, because
@@ -383,17 +306,6 @@ pub enum RunnerHostCall {
     /// did not spawn as the occupant, and a runner emitting a call its world
     /// cannot make is a bug that must fail loudly.
     Devices { verb: RunnerDeviceVerb },
-    /// An inference verb from a guest that resolved the `infer` import
-    /// (RFC-0085, `DEC-0073`).
-    ///
-    /// Rides the same blocked-call mechanism as `Devices` and for the same
-    /// reason: a token is a value the guest needs, not an effect it can queue.
-    ///
-    /// **Unlike `Auth` and `Devices` this is not occupant-only.** Any app may
-    /// declare `infer.run`; what it may *not* do is name a model `models()` did
-    /// not show it, and that rule is enforced where the models are known rather
-    /// than by which world the caller holds.
-    Infer { verb: RunnerInferVerb },
     /// A guest asking the host for another surface (RFC-0087 stage 2).
     ///
     /// Rides the blocked-call mechanism rather than the effect queue that
@@ -409,86 +321,13 @@ pub enum RunnerHostCall {
     /// undesignated instance is a bug in the confinement boundary and the daemon
     /// fails loudly rather than servicing it, exactly as it does for `Auth`.
     Surface { verb: RunnerSurfaceVerb },
-    /// A messaging verb from the **occupant** (`DEC-0055`, `DEC-0056`).
-    ///
-    /// The third frame that rides the blocked-call mechanism, and the one that
-    /// carries plaintext in both directions: a body on the way out, an opened
-    /// message on the way back. That is the point of routing it through the
-    /// daemon rather than handing the guest a key — see [`RunnerMessageVerb::Open`].
-    ///
-    /// Everything said about `Auth` applies verbatim: the frame is not the
-    /// authority, the daemon refuses it from a runner it did not spawn as the
-    /// occupant, and a runner emitting a call its world cannot make is a bug
-    /// that must fail loudly.
-    Messages { verb: RunnerMessageVerb },
-    /// A contacts verb from the **occupant**.
-    ///
-    /// The fourth blocked call, on the same terms as the three above: the list
-    /// lives in the node's membership records and a process running untrusted
-    /// WASM holds no store to read it from.
-    Contacts { verb: RunnerContactVerb },
     /// A network readout from the **occupant** — the relay this device is
     /// paired with, the vaults enrolled through it, and this device's own name
     /// and local reach.
     ///
-    /// The fifth blocked call, on the same terms as the four above, and the
-    /// only one of them that can express nothing but a read: see
-    /// [`RunnerNetworkVerb`].
+    /// On the same terms as `Auth` and `Devices`, and it can express nothing but
+    /// a read: see [`RunnerNetworkVerb`].
     Network { verb: RunnerNetworkVerb },
-    /// A joining verb from the **occupant** — pairing a relay, admitting an
-    /// invite, and the six-digit ceremony that admitting one runs.
-    ///
-    /// The sixth blocked call, on the same terms as the five above, and the
-    /// counterpart of [`RunnerHostCall::Network`]: that one can express
-    /// nothing but a read, and this one is where the writes of the same pane
-    /// live. See [`RunnerJoinVerb`].
-    Joining { verb: RunnerJoinVerb },
-    /// A records verb from the **occupant**, on one of the person's roots
-    /// (RFC-0071 R17).
-    ///
-    /// The seventh blocked call, on the same terms as the six above: the
-    /// records live in the person's own `records.db`, sealed under their key,
-    /// and a process running untrusted WASM does not open it. The root is named
-    /// by the id the daemon handed the occupant in its `RunnerRoot` list, and
-    /// the daemon asks the person's membership again before it touches a row —
-    /// the id is a name the guest holds, not the authority (R12).
-    Records { verb: RunnerRecordVerb },
-    /// A landlord's verb from the **occupant**, to a vault or a relay whose operator
-    /// credential this person keeps (`interface landlord`).
-    ///
-    /// The eighth blocked call, on the same terms as the seven above: the
-    /// credential is a key the daemon keeps sealed in the person's store, and
-    /// a process running untrusted WASM holds none. See [`RunnerLandlordVerb`].
-    Landlord { verb: RunnerLandlordVerb },
-    /// This machine's operators, from the **occupant** — *This device ›
-    /// Operators* (`interface operators`).
-    ///
-    /// The ninth blocked call, on the same terms as the eight above: each verb
-    /// is spoken to `kdeviced` under the person's own operator key, which the
-    /// daemon keeps sealed in their store, and a process running untrusted WASM
-    /// holds none. See [`RunnerOperatorVerb`].
-    Operators { verb: RunnerOperatorVerb },
-    /// What **another app** was granted, asked by the **occupant**
-    /// (`interface grants`).
-    ///
-    /// The tenth blocked call, on the same terms as the nine above: the grant
-    /// envelopes are in the person's database, which a process running
-    /// untrusted WASM does not open — and the answer is about a principal other
-    /// than the one asking, which is why no other world can raise it. See
-    /// [`RunnerGrantVerb`].
-    Grants { verb: RunnerGrantVerb },
-    /// One schema's records **kept in the person's roots**, from a guest that
-    /// called `schema.kept` (RFC-0071 R17, RFC-0088 phase two).
-    ///
-    /// **Not occupant-only, and not a root verb.** R17's rule is that *an app
-    /// holding `schema.read` on a schema sees that schema's records in every
-    /// root the person is a member of, and no record from a root they are
-    /// not*; this is that rule for an app that holds no root. The sandbox
-    /// checks the schema grant before the frame is sent, exactly as it does for
-    /// `schema.query` and `root.records`, and the daemon reads the person's
-    /// membership before it reads a row. There is no root on this frame: the
-    /// app names none, so it cannot name one it is not in.
-    Kept { nsid: String },
     /// A `files` verb from any guest holding a file handle, on the person's own
     /// tree (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
     ///
@@ -507,11 +346,7 @@ pub enum RunnerHostCall {
 
 // A call the host has no import for is named, never printed: the daemon says
 // which variant the guest raised and nothing of what it held.
-variant_names!(RunnerHostCall {
-    NetRequest, QuarantineWrite, QuarantineReadOwn, QuarantineListOwn, Auth, Devices, Infer,
-    Surface, Messages, Contacts, Network, Joining, Records, Landlord, Operators, Grants, Kept,
-    Files,
-});
+variant_names!(RunnerHostCall { Auth, Devices, Surface, Network, Files });
 
 /// The `files` verbs, mirroring `resource directory` in `interface files`.
 ///
@@ -552,11 +387,6 @@ pub enum RunnerFileVerb {
     /// asks once per grant target, to shape the handle it mints (one file
     /// handed over, or a tree).
     Kind { path: String },
-    /// Whether the current version of a file is in the history log of the
-    /// tree that carries it, and at which generation — what the share sheet
-    /// says *sent* on (RFC-0090, *A device of your own*). A readout: read
-    /// authority, as `Read` is, and nothing is written.
-    Logged { path: String },
 }
 
 /// One immediate child of a listed directory — `files.dir-entry` on the wire.
@@ -585,127 +415,11 @@ pub enum RunnerPathKind {
     Dir,
 }
 
-/// The landlord's verbs, mirroring `interface landlord` in `world occupant`.
-///
-/// A separate enum from [`RunnerJoinVerb`] for the reason the interfaces are
-/// separate: those act on this device, these on a vault or a relay the person
-/// runs, under a different credential. **Three of the vault's four, and each
-/// narrower than its `vault` command** — a guest names a vault, a person's name
-/// on it and a number of bytes. No key, no invite window, no posture: the
-/// daemon fixes the window at a day, as `vault invite` does, and the vault
-/// admits only blind. The relay's rule is named by the relay's own name
-/// (DEC-0087), not a vault's.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerLandlordVerb {
-    /// Who the vault keeps for. `OperatorVerb::Pools`.
-    People { vault: String },
-    /// Mint `name`'s invite, then set space aside for them; a refused mint sets
-    /// no number. `OperatorVerb::Invite`.
-    Invite {
-        vault: String,
-        name: String,
-        space_bytes: u64,
-    },
-    /// Drop one person's pool. `OperatorVerb::Drop`.
-    DropPool { vault: String, name: String },
-    /// Who may use the relay, as the relay reports it. `OperatorVerb::ReadRule`.
-    Rule { relay: String },
-    /// Set who may use the relay. `OperatorVerb::SetRule`. The guest names
-    /// one of the three rules and nothing else: the keys are minted, kept and
-    /// handed on by the daemon, and never reach this wire.
-    SetRule {
-        relay: String,
-        rule: crate::rendezvous::AdmissionRule,
-    },
-    /// Settings' one door: read a pasted code and say what it names —
-    /// writing nothing (`TASK-settings-has-one-door-and-it-takes-a-code`). An
-    /// invite's words are a bearer's, so the code crosses as
-    /// [`crate::ipc::SecretText`] and prints `<redacted>`.
-    Resolve { code: crate::ipc::SecretText },
-    /// The door's second half for a vault's or a relay's line: the terminal's
-    /// `enrol` of one line, completing the key this desktop minted for the instance
-    /// (RFC-0084 V21). The guest names the pasted code and nothing else; the
-    /// code crosses as [`crate::ipc::SecretText`], since what was pasted may be
-    /// an invite.
-    Enrol { code: crate::ipc::SecretText },
-    /// Stand the vault `vault` at the relay this person runs as `relay`, and
-    /// nowhere else. `OperatorVerb::Move` — the vault's *Move…*.
-    MoveVault { vault: String, relay: String },
-}
-
-/// What a pasted code names, as the door shows it before anything is done.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerResolved {
-    /// What it is.
-    pub kind: RunnerCodeKind,
-    /// The service's public key, 64 hex, where the code carries one.
-    pub key: Option<String>,
-    /// Where it is reached, as the code says.
-    pub hint: String,
-    /// Whether it answered from here — a relay proving the code's key, a
-    /// vault's address taking a connection. Always false for an invite,
-    /// which is not dialled here: its relay is dialled by `joining.admit`.
-    pub reached: bool,
-    /// For a vault's or a relay's line, the name of the key minted here that
-    /// it completes. `None` for an invite.
-    #[serde(default)]
-    pub completes: Option<String>,
-}
-
-/// The kinds of code the door reads.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RunnerCodeKind {
-    /// An invite to keep your things at someone's vault
-    /// (`kotton-invite:vault:…`).
-    VaultInvite,
-    /// A vault's line: pasting it completes the key minted here for it.
-    VaultLine,
-    /// A relay's line.
-    RelayLine,
-    /// An invite to stand at someone's relay (`kotton-invite:relay:…`).
-    RelayInvite,
-}
-
-/// A line completed at the door: the credential is kept, and — for a vault
-/// this desktop could not tell where to stand — why, and the acts that stand
-/// it, each as `Unstood::acts` words it for the terminal.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerEnrolled {
-    /// `true` for a relay, `false` for a vault.
-    pub relay: bool,
-    /// The name the credential is kept under.
-    pub name: String,
-    /// Why the vault stands at no relay yet, in words; `None` when it was told.
-    pub not_standing: Option<String>,
-    /// The acts, each with the address it is about where there is one.
-    pub acts: Vec<RunnerAct>,
-    /// The relays to choose among when the desktop asks where the vault
-    /// stands: each by its address and the name a move takes.
-    pub choose: Vec<RunnerRelayChoice>,
-}
-
-/// One act that stands a vault, as `Unstood::acts` says it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerAct {
-    pub at: Option<String>,
-    pub act: String,
-}
-
-/// One relay this person runs, offered as where a vault stands.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerRelayChoice {
-    pub name: String,
-    pub address: String,
-}
-
 /// One relay this person runs, as its card reads it
 /// (`TASK-settings-has-one-door-and-it-takes-a-code`, clause (3)).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerOperatedRelay {
-    /// The name its credential is kept under — what the landlord's relay
-    /// verbs are spoken to.
+    /// The name its credential is kept under, which `kotton relay` speaks to.
     pub name: String,
     /// Its key, 64 hex: what it is (RFC-0084 V9). `None` for a relay that
     /// showed none when it was enrolled.
@@ -725,99 +439,6 @@ pub struct RunnerOperatedRelay {
     pub no_key: Option<String>,
 }
 
-/// This machine's operators, mirroring `interface operators` in `world occupant`
-/// (`TASK-this-devices-operators-box-speaks-to-kdeviced-under-the-persons-own-key`).
-///
-/// A guest names a **person** — the handle [`RunnerPerson::person`] gave it —
-/// and nothing else: no key, no DID. Who is acting is the daemon's to know (the
-/// person it serves), the key is the one it keeps sealed for them, and adding
-/// binds the key the added person's own daemon proved.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerOperatorVerb {
-    /// Who operates this machine, and who else has an account here.
-    Read,
-    /// Make `person` an operator.
-    Add { person: String },
-    /// Step `person` down — asked on the platform's own prompt first, by
-    /// their name typed back (`DEC-0081`).
-    Remove { person: String },
-}
-
-/// One of this machine's operators, as the occupant reads them.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerOperator {
-    /// The handle a verb names them by — their account's id on this machine,
-    /// never drawn.
-    pub person: String,
-    /// What they are called.
-    pub name: String,
-    /// Whether this is the person asking.
-    pub you: bool,
-}
-
-/// Someone with an account on this machine who is not one of its operators.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerPerson {
-    /// The handle a verb names them by, never drawn.
-    pub person: String,
-    /// What they are called.
-    pub name: String,
-}
-
-/// *Operators*, as the occupant reads it: whether the person asking is one,
-/// and — only when they are — who is, and who else could be.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerOperatorBox {
-    /// Whether the person asking operates this machine. When not, the two
-    /// lists are empty: only an operator reads who operates it.
-    pub operates: bool,
-    /// The operators, oldest first, one row per person.
-    pub operators: Vec<RunnerOperator>,
-    /// Everyone else with an account here — who *Add an operator…* offers.
-    pub others: Vec<RunnerPerson>,
-}
-
-/// The records verbs on a root, mirroring `records` and `add-record` on
-/// `resource root` in `interface roots` (RFC-0071 R17).
-///
-/// **Read and add, and nothing else.** A record belongs to exactly one root,
-/// so there is no verb here that could move one; and the schema grant is what
-/// the app may see — checked by the sandbox against the approved capability set
-/// before a frame is sent, as it is for `schema.query`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerRecordVerb {
-    /// The live records of one schema in one root.
-    List { root: String, nsid: String },
-    /// Write one record into one root. `data` is the JSON body.
-    Add { root: String, nsid: String, data: String },
-}
-
-/// One record, as a guest reads it: its id and its JSON body.
-///
-/// The shape of `schema.record-entry`, so a root's records and the app's own
-/// read back through one type on the guest side.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerRecord {
-    pub id: String,
-    pub data: String,
-}
-
-/// One record kept in one of the person's roots, as an app reads it through
-/// `schema.kept`: its id, its JSON body, and the root it is kept in.
-///
-/// **The root travels as the person's word for it, never its id.** An app holds
-/// no root (`interface roots` is the occupant's), so an id would be a handle it
-/// could do nothing with but join on. The name is what a surface draws — *which
-/// root is this record in* — and it is the answer R17 makes the question have.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerKeptRecord {
-    pub id: String,
-    pub data: String,
-    pub root: String,
-}
-
 /// The device-roster verbs, mirroring `interface devices` in `world occupant`.
 ///
 /// Separate from [`RunnerAuthVerb`] on the same grounds that one is separate
@@ -829,15 +450,9 @@ pub struct RunnerKeptRecord {
 pub enum RunnerDeviceVerb {
     /// Every device paired to this account.
     ListDevices,
-    /// Revoke one device's pairing, by DID. Article IV's second half.
-    RevokeDevice { did: String },
     /// Every browser admitted for this person (DEC-0053: a browser is paired
     /// *like a device*, so it is listed where devices are).
     ListBrowsers,
-    /// Revoke one admitted browser, by the name it was admitted under. The
-    /// daemon revokes it exactly as `BrowserDeviceRevoke` does: its row, the
-    /// sessions its admission minted, and every channel it holds open.
-    RevokeBrowser { name: String },
 }
 
 /// The network readouts, mirroring `interface network` in `world occupant`.
@@ -861,386 +476,6 @@ pub enum RunnerNetworkVerb {
     EnrolledVaults,
     /// This device's own name and local reachability.
     ThisDevice,
-}
-
-/// The joining verbs, mirroring `interface joining` in `world occupant`.
-///
-/// A separate enum from [`RunnerNetworkVerb`] for the reason the two
-/// interfaces are separate: **every variant there is a read, and every variant
-/// here is an act.** Keeping them in one list would make *read-only* a claim
-/// about a subset of a list rather than a property of a type, and the point of
-/// `RunnerNetworkVerb` is that it can be checked by reading three lines.
-///
-/// **One request behind three verbs, and it is the CLI's.** [`Self::Admit`] is
-/// `UserRequest::DeviceAdmit` under the blind posture, which
-/// `kotton drive enrol <invite> --blind` sends; [`Self::Confirm`] delivers the
-/// ceremony's verdict the way `UserRequest::PairConfirmCode` does, and
-/// [`Self::Cancel`] drops the stream. Nothing new crosses the IPC wire, which
-/// is why `wire-surface.txt` is unchanged by this interface existing.
-///
-/// **What a guest may name is what a person typed.** No DID, no key, no
-/// address, no user id, no posture — the posture is fixed blind on the daemon
-/// side because a vault holds no key (`DEC-0068`). A verb list that could not
-/// express those is a narrower surface than the terminal's, which is the rule
-/// this interface was asked to hold.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerJoinVerb {
-    /// Admit a vault's invite (`kotton-invite:vault:…`) under the blind
-    /// posture, or stand at a relay by its invite (`kotton-invite:relay:…`).
-    /// An invite's words are a bearer's, so it crosses as
-    /// [`crate::ipc::SecretText`] and prints `<redacted>`.
-    Admit { invite: crate::ipc::SecretText },
-    /// The six digits the person typed off the other end's `sas=` line. No
-    /// token: the host holds it, as for [`RunnerContactVerb::PairConfirm`].
-    ///
-    /// **The typed text, not a verdict.** This device is the issuer of a vault
-    /// admit, and RFC-0076's asymmetric confirm has the issuer *type* the
-    /// digits rather than say whether two screens agree — a yes/no is blindly
-    /// approvable. The daemon compares them with the SAS it holds, so the
-    /// guest never holds the digits and cannot answer *yes* without them
-    /// (`TASK-the-desktop-asks-whether-the-six-digits-match-where-the-person-must-type-them`).
-    Confirm { typed: String },
-    /// Abandon whatever is in flight. Idempotent.
-    Cancel,
-    /// Stand this device at the relay the last admit offered, on the person's
-    /// yes. Names nothing: the daemon kept the offer, by the relay's key
-    /// (`TASK-an-invite-is-the-codes-other-clause-and-its-relay-is-offered`).
-    TakeRelay,
-}
-
-/// The inference verbs, mirroring `interface infer` in `world app` (RFC-0085).
-///
-/// A separate enum for the same reason `RunnerDeviceVerb` is one: the whole of
-/// what a guest may ask of a model should be a list a reader can finish.
-///
-/// **There is no template here, and that is the point.** `interface infer`'s
-/// `context` record has no `template` field because the host fills it from the
-/// manifest of the model the person installed; a guest that could supply the
-/// prompt shape could put anything in front of the question. The daemon builds
-/// `kotton_infer::Context` on the far side of this wire, and this is where that
-/// invariant is enforced rather than merely intended.
-///
-/// **Generation is pulled, one round trip per token.** `interface infer`'s
-/// `generation` resource is pulled — `next()` returns one token or `none` — and
-/// this mirrors it rather than streaming, because the guest decides the pace and
-/// dropping the resource is how a generation stops. [`Drop`] is what a dropped
-/// resource sends, so a guest that stops reading stops the work.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum RunnerInferVerb {
-    /// The models that answer on this machine — the active one of each kind.
-    Models,
-    /// Embed one text with a model the guest was shown.
-    Embed { model: String, text: String },
-    /// Begin one generation. Answered by [`RunnerHostReply::InferGeneration`]
-    /// with a handle to pull.
-    Generate {
-        model: String,
-        question: String,
-        passages: Vec<RunnerPassage>,
-        options: RunnerInferOptions,
-    },
-    /// Pull the next token of a generation this runner began.
-    Next { generation: u64 },
-    /// The guest dropped the resource. Everything for this generation goes.
-    Drop { generation: u64 },
-}
-
-/// The shapes the inference verbs carry.
-///
-/// **Wire-local mirrors rather than `kotton_infer`'s own types, and that is the
-/// boundary rather than a convenience.** `core/wasm` does not link
-/// `kotton-infer` — the crate that owns a `Backend` is mechanism-tier — so the
-/// translation between the guest's shapes and the backend's belongs to whoever
-/// implements the port. Putting `kotton_infer` types on this wire would have forced
-/// that crate into every process holding a frame, including the one that runs
-/// untrusted WASM. `RunnerPairedDevice` is here for the same reason.
-///
-/// The daemon, which links both, is where these become `kotton_infer`'s.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RunnerModelKind {
-    Chat,
-    Embed,
-    Vision,
-}
-
-/// Where a passage came from, as the *caller* knows it — never as its text
-/// claims.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RunnerPassageOrigin {
-    Import,
-    Message,
-    Calendar,
-    File,
-}
-
-/// Who and when, beside the citation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerProvenance {
-    pub origin: RunnerPassageOrigin,
-    /// A `did:` the host resolves, never a display name.
-    pub from: Option<String>,
-    /// RFC-3339, as the record carries it.
-    pub at: String,
-}
-
-/// One labelled span of the person's own data.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerPassage {
-    /// `kotton://records/<nsid>/<id>` (RFC-0003 addressing).
-    pub reference: String,
-    pub provenance: RunnerProvenance,
-    pub text: String,
-}
-
-/// The knobs a caller sets per question.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RunnerInferOptions {
-    pub max_tokens: u32,
-    pub temperature: f32,
-    /// Fixed for a reproducible answer; `None` lets the backend choose.
-    pub seed: Option<u64>,
-}
-
-/// Numbers about a generation, and only numbers (RFC-0085 IN9).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerMetering {
-    pub tokens: u32,
-    pub first_token_ms: u64,
-    pub total_ms: u64,
-}
-
-/// A model as a guest may see it, mirroring `interface infer`'s `model-info`.
-///
-/// Deliberately not the whole manifest: a guest has no use for the weights'
-/// format, its quantisation or its publisher's signature.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerModelInfo {
-    /// The hex hash of the sealed weights — what RFC-0085 says a model *is*.
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub kind: RunnerModelKind,
-    pub context_window: u32,
-}
-
-/// What can go wrong, in the guest's taxonomy rather than the backend's.
-///
-/// `kotton_infer::InferError` is the *backend's* — unknown handle, unsupported
-/// format, weights rejected. None of that is a guest's business or its
-/// vocabulary. This mirrors `interface infer`'s `infer-error`, which is the
-/// shape the port must produce, and the daemon is what translates one into the
-/// other.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RunnerInferError {
-    /// This machine runs no model — inference is off, or nothing is installed.
-    /// Not a refusal: a device that cannot answer says so.
-    NoRuntime,
-    /// The id names no model the person has installed, or none this guest was
-    /// shown.
-    NoSuchModel(String),
-    /// The context exceeds the model's window, which is carried so a caller can
-    /// trim and ask again.
-    ContextTooLarge(u32),
-    /// The runtime failed. The reason names the stage, never the bytes and
-    /// never the question.
-    Runtime(String),
-}
-
-/// The messaging verbs, mirroring `interface messages` in `world occupant`.
-///
-/// A separate enum for the same reason `RunnerDeviceVerb` is one: the whole of
-/// what the occupant may ask about messages should be a list a reader can
-/// finish.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerMessageVerb {
-    /// Seal `body` to `to_did` and hand it over. Answers with the record id and
-    /// the one word the sender is owed (`DEC-0056`).
-    Send { to_did: String, body: String },
-    /// Share a file with `to_did`: a direct message whose `type` is `share`
-    /// and whose body is the file's manifest (RFC-0090, *Delivery › To one
-    /// person*). Answers as [`Self::Send`] does, with the record id and the
-    /// one word. `origin` names the file on the sender's side and is kept on
-    /// their own copy only; nothing of it is sealed to the recipient (SH5).
-    Share {
-        to_did: String,
-        name: String,
-        #[serde(with = "crate::base64_bytes")]
-        data: Vec<u8>,
-        origin: Option<String>,
-    },
-    /// Seal `body` to a channel's key and file it.
-    ChannelSend { channel_did: String, body: String },
-    /// Share a file with the group that holds `channel_did`'s key: a channel
-    /// message whose `type` is `share` and whose body is the file's manifest,
-    /// sealed under the newest epoch the person holds and handed once to each
-    /// current member (RFC-0090, *Delivery › To a group*). Answers as
-    /// [`Self::ChannelSend`] does, with the record id and no word: where each
-    /// member's copy went is not a confined app's to hold. `origin` names the
-    /// file on the sender's side and is not kept: every copy of a share to a
-    /// group, the sender's own included, is sealed under the group's key, so
-    /// none carries it (SH5).
-    ChannelShare {
-        channel_did: String,
-        name: String,
-        #[serde(with = "crate::base64_bytes")]
-        data: Vec<u8>,
-        origin: Option<String>,
-    },
-    /// The channels this person holds a key for, each with how many people
-    /// hold its current epoch — read from their own grants and nothing else
-    /// (RFC-0090 SH4, *The surface*).
-    Groups,
-    /// A channel's messages, newest first, still sealed.
-    ChannelHistory {
-        channel_did: String,
-        before_id: Option<String>,
-        limit: u32,
-    },
-    /// The messages addressed to this person, still sealed.
-    PollInbox,
-    /// **Open a sealed message, on the node.**
-    ///
-    /// This verb exists because the interface it serves said, until 2026-09-08,
-    /// that the guest should decrypt *"using their own identity key"* — which a
-    /// confined guest must never hold, and does not. The key stays on the node
-    /// and the plaintext crosses, exactly as it does for a browser
-    /// (`MessageDecryptDm`). Without this the other verbs hand a guest
-    /// ciphertext it has no way to read.
-    Open { message: RunnerSealedMessage },
-    /// How many messages this person has not read (`DEC-0061`).
-    UnreadCount,
-    /// Advance one conversation's read mark to `(filed_at, message_id)`.
-    ///
-    /// The position comes from the messages that were drawn: `filed_at` is
-    /// where this person's store filed the message, never the sender's claim
-    /// (`TASK-a-conversation-is-ordered-by-a-clock-it-does-not-hold`).
-    MarkRead {
-        peer_did: String,
-        filed_at: u64,
-        message_id: String,
-    },
-    /// Both directions of one conversation, from this person's own store,
-    /// newest-filed first and still sealed: what `peer_did` sent them and what
-    /// they sent `peer_did` (`TASK-messages-is-the-drawn-one`). What they sent
-    /// opens on their own key since
-    /// `TASK-a-sender-cannot-reopen-what-they-sent`, through [`Self::Open`].
-    Conversation { peer_did: String },
-    /// The one word each message this person sent `peer_did` reads as
-    /// (`DEC-0056`): the same readings `MessageDeliveries` gives a browser.
-    Deliveries { peer_did: String },
-    /// How many of `peer_did`'s messages this person has not read — the
-    /// conversation's own count, where [`Self::UnreadCount`] is every
-    /// conversation's (`DEC-0061`).
-    UnreadFrom { peer_did: String },
-}
-
-/// One message, as the occupant sees it: what came out of the store, unopened.
-///
-/// `RunnerSealedMessage` rather than `RunnerMessage`, which is already the name
-/// of a frame the daemon sends a long-lived runner. Two things called a message
-/// on one wire is how a reader loses the thread of which one a function takes.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerSealedMessage {
-    pub id: String,
-    pub thread_id: String,
-    pub from_did: String,
-    pub to_did: Option<String>,
-    pub channel_did: Option<String>,
-    /// Base64 ciphertext.
-    pub body: String,
-    /// Base64 nonce.
-    pub nonce: String,
-    /// Base64 ephemeral X25519 public key. On a direct message, the key the
-    /// body is sealed against. On a channel copy that came over a member's
-    /// door, the key of the envelope it came in, kept to deduplicate a retried
-    /// delivery — the body is sealed to the channel key, and this does not
-    /// open it. `None` on the sender's own copy of a channel message. Which key
-    /// opens a record is its `channel_did`, asked first
-    /// (`kotton_msg::daemon::messages::message_open`).
-    pub ephemeral_pub: Option<String>,
-    /// When the sender says it was written: whole seconds on *their* clock. A
-    /// claim, shown as one, and never what a conversation is ordered by.
-    pub sent_at: u64,
-    /// Where this person's own store filed it — milliseconds on the holder's
-    /// clock, strictly increasing in the order one device files things; a row
-    /// synced from another of the person's devices keeps its stamp from
-    /// there, so it can sit below one filed here earlier. The key a conversation is
-    /// ordered by and a read mark is written with
-    /// (`TASK-a-conversation-is-ordered-by-a-clock-it-does-not-hold`).
-    #[serde(default)]
-    pub filed_at: u64,
-    /// `"text"` or `"attachment_ref"`.
-    pub message_type: String,
-}
-
-/// The contacts verbs, mirroring `interface contacts` in `world occupant`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerContactVerb {
-    /// Everyone this person has paired with. Reads; there is no write here,
-    /// because a contact is made by a ceremony and not by an insert.
-    List,
-    /// Begin the RFC-0022 ceremony as the person who speaks the words.
-    PairStart { label: Option<String>, ttl_seconds: u64 },
-    /// Begin it as the person who heard them. The words are the PAKE's
-    /// password, so they cross as [`crate::ipc::SecretText`].
-    PairJoin {
-        code: crate::ipc::SecretText,
-        label: Option<String>,
-    },
-    /// Answer the six digits. No token: the host holds it (`DEC-0057`).
-    PairConfirm { matched: bool },
-    /// Abandon a ceremony in progress.
-    PairCancel,
-}
-
-/// The grants verbs, mirroring `interface grants` in `world occupant`.
-///
-/// **Both carry the app they ask about, and neither can carry an answer.** The
-/// frame names an app and, for `Covering`, a path the occupant is already
-/// looking at; everything that comes back is a [`RunnerHolding`], which has no
-/// field a path could travel in.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "verb", rename_all = "snake_case")]
-pub enum RunnerGrantVerb {
-    /// Every resource `app_nsid` holds.
-    HeldBy { app_nsid: String },
-    /// Which of `app_nsid`'s holdings reaches `path` in the person's own tree.
-    Covering { app_nsid: String, path: String },
-    /// The installed apps a file can be opened in — the share sheet's *An
-    /// app* (RFC-0090, unit 5). Carries nothing: the answer is the host's
-    /// reading of what is installed and declared, never the asker's.
-    OpensFiles,
-}
-
-/// An installed app a file can be handed to, as the occupant is told it: its
-/// id and its name, and nothing about what it holds or where.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerOpener {
-    /// What `apps.launch-with-args` is called with.
-    pub app_nsid: String,
-    /// The name the app was installed under.
-    pub name: String,
-}
-
-/// One resource another app holds, as the occupant is told it: **a shape and
-/// its words, never where it points** (RFC-0021).
-///
-/// There is deliberately no `target`. The folder a person chose for an app is
-/// a durable identifier two apps could join on, and this record is the whole of
-/// what crosses to the runner — so the absence of the field is the rule, not a
-/// convention a serializer has to remember.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerHolding {
-    /// The author's id for the shape, or `None` for a grant no declared shape
-    /// answers to.
-    pub shape: Option<String>,
-    /// The words a person reads.
-    pub label: String,
-    /// Whether it carries write as well as read.
-    pub writable: bool,
 }
 
 /// Where a pairing ceremony has got to, as the surface sees it.
@@ -1320,8 +555,8 @@ pub enum RunnerJoiningState {
         /// `None` for a relay alone, which joins no vault.
         vault: Option<String>,
         /// This device stands at no relay, and is offered `relay` as its own:
-        /// said in words, and taken only on the person's yes
-        /// (`RunnerJoinVerb::TakeRelay`). Admitting never takes it.
+        /// said in words, and taken only on the person's yes. Admitting never
+        /// takes it.
         #[serde(default)]
         offered: bool,
     },
@@ -1490,16 +725,6 @@ impl<T> HostFrame<T> {
 pub struct RunnerContact {
     pub did: String,
     pub label: Option<String>,
-}
-
-/// One channel this person holds a key for, as the share sheet offers it: its
-/// DID and how many people hold its current epoch. A channel has no name yet
-/// (`IDEA-a-channel-has-no-name-and-nothing-lists-the-channels-a-person-is-in`),
-/// and who the members are is not here: a count is what the sheet draws.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerGroup {
-    pub channel_did: String,
-    pub members: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,7 +920,7 @@ pub struct RunnerVault {
     pub yours: bool,
     /// The vault's name when [`Self::yours`] — the name its operator
     /// credential was minted under, which the landlord's vault verbs are
-    /// spoken to (`interface landlord`). `Some` exactly when `yours` is true.
+    /// spoken to. `Some` exactly when `yours` is true.
     #[serde(default)]
     pub vault_name: Option<String>,
     /// The name of the relay this person operates that their desktop told this
@@ -1714,23 +939,6 @@ pub struct RunnerVault {
     pub told_at: Option<u64>,
 }
 
-/// One person a vault of the landlord's keeps for, as the occupant reads them
-/// (`interface landlord`'s `tenant`).
-///
-/// The shape of [`crate::ipc::VaultTenant`] with the names a surface reads: a
-/// name, two numbers and a count. Nothing here names a device or a key.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunnerTenant {
-    /// The name the landlord gave their pool at the invite.
-    pub name: String,
-    /// Sealed bytes held in their pool.
-    pub held_bytes: u64,
-    /// The space set aside for them, `None` when the vault's default holds them.
-    pub space_bytes: Option<u64>,
-    /// How many of their devices are paired with the vault.
-    pub devices: u32,
-}
-
 /// What this device says about its own name and reach.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerThisDevice {
@@ -1743,9 +951,8 @@ pub struct RunnerThisDevice {
 
 /// The pre-auth verbs, mirroring `interface auth` in `world occupant`.
 ///
-/// A separate enum from [`RunnerHostCall`] so that adding a fetcher capability
-/// cannot accidentally read as adding an auth one, and so the whole of what the
-/// occupant may ask is one list a reader can finish.
+/// A separate enum from [`RunnerHostCall`] so that the whole of what the occupant
+/// may ask about identity is one list a reader can finish.
 ///
 /// **A passphrase and a PIN cross as [`crate::ipc::SecretText`]**, as they do
 /// on the user channel: the plain string on the wire, `<redacted>` in a `{:?}`.
@@ -1814,7 +1021,7 @@ pub struct RunnerIdentity {
 /// Why an auth verb failed, as the daemon classified it.
 ///
 /// Mirrors the WIT `auth-error` variant. It is spelled out on the wire rather
-/// than flattened to a string — unlike the fetcher's errors above — because the
+/// than flattened to a string because the
 /// *guest* branches on it: "wrong passphrase" asks the person to retype,
 /// "no identity" routes to the welcome screen. A string would make the shell
 /// parse prose to decide which screen to show.
@@ -1953,24 +1160,9 @@ pub enum RunnerSurfaceVerb {
 /// Errors are carried as strings rather than typed variants: the runner's only
 /// job is to hand them back to the guest as its world's error type, and keeping
 /// the wire shape flat avoids duplicating the error taxonomy in a third place.
-// `Eq` is absent because `RunnerInferVerb::Generate` carries `Options`, whose
-// `temperature` is an `f32`, and a float has no total equality. `PartialEq` is
-// what the tests and the dispatch actually use.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum RunnerHostReply {
-    /// A mediated response.
-    NetResponse { response: HostResponse },
-    /// The request was refused or failed; the message is shown to the guest.
-    NetError { message: String },
-    /// A quarantine write succeeded.
-    QuarantineWritten,
-    /// A quarantine read succeeded.
-    QuarantineContent { content: Vec<u8> },
-    /// A quarantine listing succeeded.
-    QuarantineKeys { keys: Vec<String> },
-    /// A quarantine operation failed; the message is shown to the guest.
-    QuarantineError { message: String },
     /// A new identity was minted.
     ///
     /// No mnemonic: creation does not produce one any more — an identity starts
@@ -2004,35 +1196,6 @@ pub enum RunnerHostReply {
     NetworkOperatedRelays { relays: Vec<RunnerOperatedRelay> },
     /// A network readout failed; the message is shown to the guest.
     NetworkFailed { message: String },
-    /// A joining verb was taken. It says nothing about how the attempt ends —
-    /// that arrives at `on-message`, because pairing a relay is a dial and
-    /// admitting an invite is a ceremony, and neither is a value a call can
-    /// return.
-    JoinOk,
-    /// A joining verb was refused before anything started, in the words the
-    /// surface shows.
-    JoinFailed { message: String },
-    /// Who a vault of the landlord's keeps for.
-    LandlordPeople { tenants: Vec<RunnerTenant> },
-    /// The invite a vault minted, to send to the person it names. A bearer's
-    /// words, as `UserResponse::RelayInvite`'s are, so it prints `<redacted>`.
-    LandlordInvite { invite: crate::ipc::SecretText },
-    /// A landlord's verb was done — a pool dropped.
-    LandlordOk,
-    /// The rule the relay holds now.
-    LandlordRule { rule: crate::rendezvous::AdmissionRule },
-    /// What a pasted code names.
-    LandlordResolved { resolved: RunnerResolved },
-    /// A line completed at the door.
-    LandlordEnrolled { enrolled: RunnerEnrolled },
-    /// A landlord's verb was refused, or the service did not answer, in words.
-    LandlordFailed { message: String },
-    /// This machine's operators, as the occupant reads them.
-    OperatorBox { operators: RunnerOperatorBox },
-    /// An operator verb was done.
-    OperatorsOk,
-    /// An operator verb was refused, or `kdeviced` did not answer, in words.
-    OperatorsFailed { message: String },
     /// The bytes of a file in the range asked for, answering
     /// [`RunnerFileVerb::Read`].
     FileContent {
@@ -2051,25 +1214,8 @@ pub enum RunnerHostReply {
     },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
-    /// The generation at which a file's current version entered the log,
-    /// answering [`RunnerFileVerb::Logged`]; `None` is *not yet*.
-    FileLogged { generation: Option<u64> },
     /// A `files` verb was refused or failed; the message is shown to the guest.
     FileFailed { message: String },
-    /// The models that answer on this machine.
-    InferModels { models: Vec<RunnerModelInfo> },
-    /// The answer to an embed.
-    InferEmbedding { vector: Vec<f32> },
-    /// A generation started; the handle is what [`RunnerInferVerb::Next`] pulls.
-    InferGeneration { generation: u64 },
-    /// One token, or `None` at the end of the answer. `metering` is present
-    /// only on the terminating reply — numbers and only numbers (IN9).
-    InferToken {
-        text: Option<String>,
-        metering: Option<RunnerMetering>,
-    },
-    /// An inference verb failed, in the guest's taxonomy.
-    InferFailed { error: RunnerInferError },
     /// The daemon minted and opened a surface; this is its handle.
     ///
     /// The runner turns it into a `resource` in the asking guest's own table and
@@ -2116,80 +1262,21 @@ pub enum RunnerHostReply {
     /// stacking is `kuid`'s and it may answer nothing, which is not an error
     /// (`surface.raise` says the same).
     SurfaceRaised,
-    /// A device verb that returns nothing succeeded — a revoke, a rename.
-    DeviceOk,
     /// A device verb failed; the message is shown to the guest.
     ///
     /// One error type, unlike auth's taxonomy, because the guest has nothing to
     /// branch on: there is no "ask again" arm for a revoke that did not happen.
     DeviceFailed { message: String },
-    /// A message was sealed and filed; `delivery` is the one word the sender is
-    /// owed, or `None` where the question does not arise (a channel message).
-    MessageSent {
-        id: String,
-        delivery: Option<String>,
-    },
-    /// Sealed messages, newest first.
-    MessageList { messages: Vec<RunnerSealedMessage> },
-    /// The channels this person holds a key for ([`RunnerMessageVerb::Groups`]).
-    MessageGroups { groups: Vec<RunnerGroup> },
-    /// One message, opened on the node.
-    MessageOpened { text: String },
-    /// How many messages are unread (`DEC-0061`).
-    MessageUnread { count: u64 },
-    /// What each message the person sent one conversation reads as: the record
-    /// id and the one word, and while it waits, when it is next tried.
-    MessageDeliveries {
-        readings: Vec<crate::ipc::DeliveryReading>,
-    },
-    /// A read mark was recorded. `moved` is false when the mark was already at
-    /// or past the position given, which is the ordinary case for a surface
-    /// re-marking a conversation nothing has arrived in.
-    MessageRead { moved: bool },
-    /// A messaging verb failed; the message is shown to the guest.
-    MessageFailed { message: String },
-    /// The people this person has paired with.
-    ContactList { contacts: Vec<RunnerContact> },
-    /// A contacts verb failed; the message is shown to the guest.
-    /// A contacts verb that answers with nothing but success — the ceremony
-    /// verbs, whose result arrives later at `on-message` rather than here.
-    ContactOk,
-    ContactFailed { message: String },
-    /// What another app holds, in its manifest's order.
-    GrantHoldings { holdings: Vec<RunnerHolding> },
-    /// The holding that reaches the path asked about, or `None`.
-    GrantCovering { holding: Option<RunnerHolding> },
-    /// The installed apps a file can be opened in, by name.
-    GrantOpeners { openers: Vec<RunnerOpener> },
-    /// A grants verb failed; the message is shown to the guest.
-    GrantFailed { message: String },
-    /// A root's records of one schema.
-    RecordList { records: Vec<RunnerRecord> },
-    /// A record was written into a root; its id.
-    RecordAdded { id: String },
-    /// A records verb failed — including a root the person is not a member
-    /// of, which is refused whether it exists or not.
-    RecordFailed { message: String },
-    /// The records of one schema kept in the person's roots, each with the
-    /// person's word for the root it is kept in. See [`RunnerHostCall::Kept`].
-    RecordsKept { records: Vec<RunnerKeptRecord> },
 }
 
 // A reply that answers a call it was not sent for is named to the guest, never
 // printed: the runner's ports say which variant came and nothing of what it held.
 variant_names!(RunnerHostReply {
-    NetResponse, NetError, QuarantineWritten, QuarantineContent, QuarantineKeys, QuarantineError,
     AuthIdentity, AuthSession, AuthCredentialSuggestion, AuthIdentityRead, AuthDisplayNameSet,
-    AuthFailed, Devices, Browsers, NetworkRelay, NetworkVaults, NetworkDevice,
-    NetworkOperatedRelays, NetworkFailed, JoinOk, JoinFailed, LandlordPeople, LandlordInvite,
-    LandlordOk, LandlordRule, LandlordResolved, LandlordEnrolled, LandlordFailed, OperatorBox,
-    OperatorsOk, OperatorsFailed, FileContent, FileDone, FileEntries, FileKind, FileLogged,
-    FileFailed, InferModels, InferEmbedding, InferGeneration, InferToken, InferFailed,
-    SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
-    SurfaceWindows, SurfaceRaised, DeviceOk, DeviceFailed, MessageSent, MessageList,
-    MessageGroups, MessageOpened, MessageUnread, MessageDeliveries, MessageRead, MessageFailed,
-    ContactList, ContactOk, ContactFailed, GrantHoldings, GrantCovering, GrantOpeners,
-    GrantFailed, RecordList, RecordAdded, RecordFailed, RecordsKept,
+    AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
+    NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileKind,
+    FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    SurfaceWindows, SurfaceRaised,
 });
 
 /// One app a running guest asked the host to open, and what it asked for it to
@@ -2291,20 +1378,13 @@ pub enum RunnerOutput {
     },
     /// `on-surface-error` completed (fire-and-forget; no patches expected).
     SurfaceErrorHandled,
-    /// The runner is **blocked** on the daemon: a confined extension called a
-    /// host capability the runner deliberately does not hold (RFC-0049).
+    /// The runner is **blocked** on the daemon: an app called a host capability
+    /// the runner deliberately does not hold.
     ///
     /// Not a terminal frame. The daemon must answer with a
     /// [`RunnerOp::HostReply`] on stdin; the runner then resumes the guest and
     /// eventually emits a terminating result.
     HostCall { call: RunnerHostCall },
-    /// One fetch cycle completed. `wrote` is the quarantine keys the extension
-    /// wrote during it, so the daemon can surface what arrived for promotion
-    /// without reading quarantine content itself.
-    Fetched {
-        #[serde(default)]
-        wrote: Vec<String>,
-    },
     /// The op failed. `message` is a human-readable error string, written by
     /// the app's code the runner ran: another party's text, which the daemon
     /// prints as data and to a bounded length (`crate::note::quoted_cut`).
@@ -2314,8 +1394,55 @@ pub enum RunnerOutput {
 // A frame the daemon did not ask for is named, never printed: which result
 // came and nothing of what it held.
 variant_names!(RunnerOutput {
-    Launched, MessageHandled, InputHandled, SurfaceErrorHandled, HostCall, Fetched, Error,
+    Launched, MessageHandled, InputHandled, SurfaceErrorHandled, HostCall, Error,
 });
+
+#[cfg(test)]
+mod what_a_world_has_tests {
+    use super::*;
+
+    /// **A frame naming a call no world has does not decode**, nor an op or a result that
+    /// no runner serves, whatever the frame carries. Beside each is one of the same shape
+    /// that does, so it is the name that is refused.
+    #[test]
+    fn a_frame_naming_what_no_world_has_is_refused() {
+        let call = |call: serde_json::Value| {
+            serde_json::from_value::<RunnerOutput>(serde_json::json!({ "result": "host_call", "call": call }))
+        };
+        let verb = |name: &str, verb: serde_json::Value| call(serde_json::json!({ "call": name, "verb": verb }));
+        verb("devices", serde_json::json!({ "verb": "list_devices" })).expect("the desk's own call decodes");
+        verb("files", serde_json::json!({ "verb": "kind", "path": "/a" })).expect("a files call decodes");
+
+        for (name, body) in [
+            ("infer", serde_json::json!({ "verb": "models" })),
+            ("messages", serde_json::json!({ "verb": "poll_inbox" })),
+            ("contacts", serde_json::json!({ "verb": "list" })),
+            ("joining", serde_json::json!({ "verb": "cancel" })),
+            ("records", serde_json::json!({ "verb": "list", "root": "r", "nsid": "n" })),
+            ("landlord", serde_json::json!({ "verb": "people", "vault": "v" })),
+            ("operators", serde_json::json!({ "verb": "read" })),
+            ("grants", serde_json::json!({ "verb": "opens_files" })),
+            ("devices", serde_json::json!({ "verb": "revoke_device", "did": "d" })),
+            ("devices", serde_json::json!({ "verb": "revoke_browser", "name": "n" })),
+            ("files", serde_json::json!({ "verb": "logged", "path": "/a" })),
+        ] {
+            assert!(verb(name, body.clone()).is_err(), "`{name}` {body} decodes");
+        }
+        for body in [
+            serde_json::json!({ "call": "net_request", "request": { "method": "GET", "url": "u", "headers": [], "body": [] } }),
+            serde_json::json!({ "call": "quarantine_write", "key": "k", "content": [] }),
+            serde_json::json!({ "call": "quarantine_read_own", "key": "k" }),
+            serde_json::json!({ "call": "quarantine_list_own", "prefix": "p" }),
+            serde_json::json!({ "call": "kept", "nsid": "n" }),
+        ] {
+            assert!(call(body.clone()).is_err(), "{body} decodes");
+        }
+        serde_json::from_str::<RunnerOutput>(r#"{"result":"surface_error_handled"}"#).expect("a result decodes");
+        assert!(serde_json::from_str::<RunnerOutput>(r#"{"result":"fetched","wrote":[]}"#).is_err());
+        serde_json::from_str::<RunnerOp>(r#"{"op":"terminate"}"#).expect("an op decodes");
+        assert!(serde_json::from_str::<RunnerOp>(r#"{"op":"fetch","config":[]}"#).is_err());
+    }
+}
 
 #[cfg(test)]
 mod file_frame_tests {
@@ -2361,8 +1488,8 @@ mod secret_debug_tests {
     //! **No secret the runner wire carries prints through `Debug`.** Every
     //! enum here derives it, and the daemon formats a frame it could not
     //! service into the error that drops the instance, so every field that
-    //! holds a passphrase, a PIN, a session token, a suggested credential, a
-    //! code that admits or a header the guest wrote is [`SecretText`]: the
+    //! holds a passphrase, a PIN, a session token, a suggested credential or a
+    //! code that admits is [`SecretText`]: the
     //! plain string on the wire, `<redacted>` in a `{:?}`. What a guest is
     //! shown of a reply it was not owed is narrower still: its `name()`.
 
@@ -2374,7 +1501,6 @@ mod secret_debug_tests {
     const TOKEN: &str = "session-7c1e9b0d4a62f835";
     const SUGGESTED: &str = "harbour-lantern-trellis-9052";
     const WORDS: &str = "ember-tundra-sapphire";
-    const INVITE: &str = "kotton-invite:vault:ab12:fame-cheap-unfold:cd34@http://relay.example:7700";
 
     fn s(text: &str) -> SecretText {
         SecretText::new(text)
@@ -2418,43 +1544,17 @@ mod secret_debug_tests {
 
     #[test]
     fn no_code_that_admits_prints_on_the_runner_wire() {
-        hides(&RunnerJoinVerb::Admit { invite: s(INVITE) }, INVITE);
-        hides(&RunnerContactVerb::PairJoin { code: s(WORDS), label: None }, WORDS);
         hides(&RunnerPairingState::Advertising { code: s(WORDS) }, WORDS);
-        hides(&RunnerHostReply::LandlordInvite { invite: s(INVITE) }, INVITE);
-        hides(&RunnerLandlordVerb::Resolve { code: s(INVITE) }, INVITE);
-        hides(&RunnerLandlordVerb::Enrol { code: s(INVITE) }, INVITE);
-    }
-
-    /// A literal header is whatever the guest wrote, a bearer token among
-    /// them, so it prints `<redacted>` wherever the request does.
-    #[test]
-    fn no_literal_header_prints_the_value_it_carries() {
-        const BEARER: &str = "Bearer 3f9a1c7e-guest-held";
-        hides(&HostHeaderValue::Literal { value: s(BEARER) }, BEARER);
-        hides(
-            &RunnerOutput::HostCall {
-                call: RunnerHostCall::NetRequest {
-                    request: HostRequest {
-                        method: "GET".into(),
-                        url: "https://api.example.com/".into(),
-                        headers: vec![("authorization".into(), HostHeaderValue::Literal { value: s(BEARER) })],
-                        body: vec![],
-                    },
-                },
-            },
-            BEARER,
-        );
     }
 
     /// A variant's name is its identifier and carries nothing of its fields:
     /// the content, the secret and the handle a reply holds are all absent.
     #[test]
     fn a_reply_is_named_without_anything_it_holds() {
-        let opened = RunnerHostReply::MessageOpened { text: "meet me at the harbour".into() };
-        assert_eq!(opened.name(), "MessageOpened");
+        let read = RunnerHostReply::FileContent { data: b"meet me at the harbour".to_vec() };
+        assert_eq!(read.name(), "FileContent");
         assert_eq!(RunnerHostReply::AuthSession { token: s(TOKEN) }.name(), "AuthSession");
-        assert_eq!(RunnerHostReply::QuarantineWritten.name(), "QuarantineWritten");
+        assert_eq!(RunnerHostReply::FileDone.name(), "FileDone");
         assert_eq!(RunnerOp::Message { msg: "{\"secret\":1}".into() }.name(), "Message");
         assert_eq!(RunnerOp::Terminate.name(), "Terminate");
     }
@@ -2478,20 +1578,14 @@ mod secret_debug_tests {
     /// closes it at the margin), because the runner wire has no recorded
     /// surface.
     ///
-    /// `credential` is exempt in one place, by type: `HostHeaderValue`'s
-    /// [`HostCredentialRef`] is the *reference* the daemon resolves, the type
-    /// that keeps the material off this wire, and holds nothing to redact.
-    ///
-    /// `value` is here for `HostHeaderValue::Literal`, the one field on this
-    /// wire a guest writes a header into, credentials included; a `value`
-    /// added later is asked the same question rather than passed by default.
+    /// `value` is here though no field on this wire has the name: one added later is
+    /// asked the same question rather than passed by default.
     #[test]
     fn every_runner_field_named_for_a_secret_is_secret_text() {
         const SECRET_NAMES: [&str; 10] = [
             "passphrase", "pin", "token", "credential", "code", "invite", "recovery_key", "share_hex", "secret",
             "value",
         ];
-        const REFERENCES: [&str; 1] = ["HostCredentialRef"];
         let mut in_tests = false;
         let wire = include_str!("runner.rs").lines().filter(|line| {
             if *line == "#[cfg(test)]" {
@@ -2512,13 +1606,12 @@ mod secret_debug_tests {
                 }
                 let ty = line[at + 2..].split([',', '}']).next().unwrap_or("").trim();
                 seen += 1;
-                if !ty.contains("SecretText") && !REFERENCES.iter().any(|r| ty.ends_with(r)) {
+                if !ty.contains("SecretText") {
                     plain.push(format!("{name}: {ty}"));
                 }
             }
         }
-        // The literal header value a fetcher writes is the thirteenth.
-        assert_eq!(seen, 13, "the source names {seen} secret-named fields; a field added, renamed or removed changes this count, so change it here on purpose");
+        assert_eq!(seen, 6, "the source names {seen} secret-named fields; a field added, renamed or removed changes this count, so change it here on purpose");
         assert!(plain.is_empty(), "runner fields that print a secret through Debug: {plain:?}");
     }
 }

@@ -41,7 +41,7 @@
 //! (`license_check::notices`), never by hand, and the pack refuses to write one naming a
 //! license `cargo xtask license-check` would refuse.
 //!
-//! The daemon finds everything it starts **beside its own executable** (`sidecar_bin`).
+//! The daemon finds everything it starts **beside its own executable** (`beside_the_daemon`).
 //! So nothing in the installed tree names the machine it was built on, and the process
 //! boundaries are the source tree's: one binary per process, each the one `cargo build`
 //! made, none merged into another.
@@ -95,7 +95,7 @@ pub(crate) const STARTED_BUT_NOT_PACKED_HERE: &[(&str, &str)] = &[
     ("kinferd", "`inference.enabled`; the inference runtime is kotton-infer's"),
     ("khttpd", "the web shell's switch; the gateway is kotton-web's"),
     ("kuid", "`display-server.enabled`, off with nothing recorded and on for any recorded value but `false`; the window is kotton-compositor's"),
-    ("kotton-runner", "an app launch (`resolve_runner`); the runner is built here (`core/wasm`) and no archive packs it yet"),
+    ("kotton-runner", "an app launch; the runner is built here (`core/wasm`) and no archive packs it yet"),
 ];
 
 /// Where every archive — the desktop's and both servers' — carries its own installer: at its
@@ -868,7 +868,7 @@ mod tests {
     }
 
     /// Every name the daemon starts by name from beside itself — through `sidecar_bin("…")`,
-    /// and the runner through `resolve_runner` — is in the archive, or is on
+    /// and the runner through `beside_the_daemon("…")` — is in the archive, or is on
     /// [`STARTED_BUT_NOT_PACKED_HERE`], and not both; and every name on that list is one the
     /// daemon still starts.
     ///
@@ -882,17 +882,14 @@ mod tests {
         let src =
             std::fs::read_to_string(workspace().join("core/kuserd/src/agent/mod.rs")).unwrap();
         let mut named = Vec::new();
-        for part in src.split("sidecar_bin(\"").skip(1) {
-            if let Some(name) = part.split('"').next() {
-                named.push(name.to_string());
+        for call in ["sidecar_bin(\"", "beside_the_daemon(\""] {
+            let before = named.len();
+            for part in src.split(call).skip(1) {
+                if let Some(name) = part.split('"').next() {
+                    named.push(name.to_string());
+                }
             }
-        }
-        assert!(
-            !named.is_empty(),
-            "no sidecar_bin(\"…\") calls found — did the daemon move?"
-        );
-        if src.contains("fn resolve_runner(") {
-            named.push("kotton-runner".to_string());
+            assert!(named.len() > before, "no {call}…\") calls found — did the daemon move?");
         }
         let not_packed: Vec<&str> = STARTED_BUT_NOT_PACKED_HERE.iter().map(|(n, _)| *n).collect();
         for n in &named {

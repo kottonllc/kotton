@@ -35,6 +35,76 @@ pub struct DaemonMessageHost<'a> {
     pub record_stores: &'a crate::residency::RecordStores,
 }
 
+/// Sharing a file, driven at this daemon by the suite. No request and no app says
+/// these yet, and what carries a share to the person it is for is held by the
+/// suite's `share` module, which needs one sent. Compiled for tests alone.
+#[cfg(feature = "test-support")]
+impl super::DeviceDaemon {
+    /// `name`'s bytes to `to`, as [`message_share`](kotton_msg::daemon::messages::message_share)
+    /// sends them: the message's id, and the one word for how it was delivered.
+    pub async fn share_with(
+        &self,
+        user_id: &str,
+        to: &str,
+        name: &str,
+        data: &[u8],
+        origin: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        let host = msg_host(&self.runtime, &self.users, &self.record_stores);
+        let sent = kotton_msg::daemon::messages::message_share(
+            &host,
+            user_id.to_owned(),
+            to.to_owned(),
+            name.to_owned(),
+            data.to_vec(),
+            origin.map(str::to_owned),
+            None,
+        );
+        match sent.await.map_err(|e| e.to_string())? {
+            kotton_wire::UserResponse::MessageSent { message_id, delivery } => {
+                Ok((message_id, delivery.map(|d| d.word().to_owned())))
+            }
+            kotton_wire::UserResponse::Error { message } => Err(message),
+            other => Err(kotton_wire::ipc::unasked(&other)),
+        }
+    }
+
+    /// `name`'s bytes to everyone in `channel`
+    /// ([`message_channel_share`](kotton_msg::daemon::messages::message_channel_share)):
+    /// the message's id.
+    pub async fn share_with_group(
+        &self,
+        user_id: &str,
+        channel: &str,
+        name: &str,
+        data: &[u8],
+        origin: Option<&str>,
+    ) -> Result<String, String> {
+        let host = msg_host(&self.runtime, &self.users, &self.record_stores);
+        let sent = kotton_msg::daemon::messages::message_channel_share(
+            &host,
+            user_id.to_owned(),
+            channel.to_owned(),
+            name.to_owned(),
+            data.to_vec(),
+            origin.map(str::to_owned),
+        );
+        match sent.await.map_err(|e| e.to_string())? {
+            kotton_wire::UserResponse::ChannelSent { message_id, .. } => Ok(message_id),
+            kotton_wire::UserResponse::Error { message } => Err(message),
+            other => Err(kotton_wire::ipc::unasked(&other)),
+        }
+    }
+
+    /// Each group `user_id` holds a key for, and how many are in it
+    /// ([`message_groups`](kotton_msg::daemon::messages::message_groups)).
+    pub async fn groups_of(&self, user_id: &str) -> Result<Vec<(String, usize)>, String> {
+        let host = msg_host(&self.runtime, &self.users, &self.record_stores);
+        let groups = kotton_msg::daemon::messages::message_groups(&host, user_id).await?;
+        Ok(groups.into_iter().map(|g| (g.channel_did, g.members)).collect())
+    }
+}
+
 #[async_trait::async_trait]
 impl MessageHost for DaemonMessageHost<'_> {
     fn secrets(&self) -> &(dyn SecretsStore + Send + Sync) {

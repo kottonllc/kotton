@@ -12,7 +12,8 @@ build = "build.rs"
 [dev-dependencies]
 workspace-hack = { path = "../tools/workspace-hack" }
 kotton-pty-drive = { path = "../tools/pty-drive" }
-# `test-support`: `UserRegistry::install_for_a_case`, a registry `kuid_surface` builds by hand.
+# `test-support`: `UserRegistry::install_for_a_case`, a registry `kuid_surface` builds by hand, and
+# `DeviceDaemon::with_runner`, the runner each daemon here is handed.
 kuserd         = { path = "../core/kuserd", features = ["test-support"] }
 kvaultd        = { path = "../core/kvaultd" }
 kdeviced       = { path = "../core/kdeviced" }
@@ -74,7 +75,7 @@ serde_json = "1.0"
 hex = "0.4"
 rustls = { version = "0.23", features = ["ring"] }
 
-# Serialize tests that mutate process-wide env vars (KOTTON_RUNNER / MOCK_RUNNER_MODE).
+# Serialize tests that mutate process-wide env vars (MOCK_RUNNER_MODE).
 # Note: kotton-mock-runner is NOT listed here — it is a bin-only crate and
 # cannot be a Cargo library dep. It is a workspace member, so `cargo build
 # --workspace` (or `cargo test --workspace`) builds it automatically. The

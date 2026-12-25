@@ -68,16 +68,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_channel::test_daemon::{answering, names_only, opened, session, OPENED, TOKEN};
+    use crate::host_channel::test_daemon::{answering, names_only, created, session, CREATED, TOKEN};
 
     /// A reply this port did not ask for is named, and nothing it holds is said.
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
-        let err = StdioDevicePort::new(answering(opened()))
+        let err = StdioDevicePort::new(answering(created()))
             .list_devices()
             .await
             .unwrap_err();
-        names_only(&err, "devices.list-devices", "MessageOpened", &[OPENED]);
+        names_only(&err, "devices.list-devices", "AuthIdentity", &[CREATED]);
         let err = StdioDevicePort::new(answering(session()))
             .list_browsers()
             .await

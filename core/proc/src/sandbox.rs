@@ -296,6 +296,9 @@ pub fn confine(
 /// creation, so a caller starts its other processes through
 /// [`spawn_serialised`](crate::spawn_serialised), which never overlaps this one.
 ///
+/// The child's environment is this process's, less the names in `without`, with
+/// `envs` laid over it.
+///
 /// The call blocks: a grant on a folder writes an entry on every file beneath
 /// it. Returns [`Err`] rather than starting a child that is not confined.
 #[cfg(windows)]
@@ -304,11 +307,12 @@ pub fn spawn_confined(
     program: &Path,
     args: &[&str],
     envs: &[(&str, &str)],
+    without: &[&str],
 ) -> Result<ConfinedChild, SandboxError> {
     let prepared = crate::provider::sandbox::Prepared::for_profile(profile)?;
     let (confined, ours) =
         prepared
-            .spawn_piped(program, args, envs)
+            .spawn_piped(program, args, envs, without)
             .map_err(|source| SandboxError::Refused {
                 purpose: profile.purpose().to_string(),
                 step: "creating the confined process",

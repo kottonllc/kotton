@@ -72,9 +72,6 @@ pub struct Ceremonies {
     pub base: PathBuf,
     pub db: Arc<SqlitePool>,
     pub record_stores: RecordStores,
-    /// So a guest that calls `infer` while a ceremony is running gets the same
-    /// answer it would from any other frame.
-    pub infer_proxy: Arc<crate::infer_proxy::InferProxy>,
     /// How a person comes to stand, for the lock screen's unlock
     /// (`custody_window::open_person`).
     pub stands: super::standing::Stands,
@@ -101,10 +98,7 @@ pub struct Ceremonies {
     /// Neither is read here.
     pub device_db: Arc<SqlitePool>,
     pub connected_peers: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
-    /// The revoke-only handle on browser admissions, carried for the same one
-    /// reason as the two above: a host built here needs it. Not used here.
-    pub browsers: crate::agent::browser_channel::BrowserAdmissions,
-    /// Carried for the host a push builds, like the three above: a guest the
+    /// Carried for the host a push builds, like the two above: a guest the
     /// push reaches may write a hand-over into Inbox, and that host tells the
     /// sync engine so. Not used here.
     pub hand_overs: kotton_sync::engine::HandOverSignal,
@@ -115,15 +109,13 @@ pub struct Ceremonies {
     /// One *join* per user, in its own map beside the one above.
     ///
     /// Two maps and not one, because a join and a contact pairing are two
-    /// ceremonies with two screens: sharing a slot would make opening
-    /// Settings › Networking cancel the pairing somebody was halfway through,
-    /// and `confirm` would answer whichever of the two wrote the slot last.
-    /// See [`super::joining`].
+    /// ceremonies: sharing a slot would make beginning one cancel the other
+    /// halfway through, and a confirm would answer whichever of the two wrote
+    /// the slot last. No app's call begins either. See [`super::joining`].
     pub(super) joining: Arc<Mutex<HashMap<String, super::joining::RunningJoin>>>,
     /// The relay an admitted invite offered each user's device, by its line,
-    /// awaiting their yes (`joining.take-relay`). Kept here and never handed
-    /// to the guest as anything it could send back: the yes names nothing.
-    /// See [`super::joining`].
+    /// awaiting their yes ([`Ceremonies::take_relay`]). Kept here, so the yes
+    /// names nothing. See [`super::joining`].
     pub(super) offered: Arc<Mutex<HashMap<String, kotton_wire::line::InstanceLine>>>,
 }
 
@@ -136,7 +128,6 @@ impl Ceremonies {
         base: PathBuf,
         db: Arc<SqlitePool>,
         record_stores: RecordStores,
-        infer_proxy: Arc<crate::infer_proxy::InferProxy>,
         stands: super::standing::Stands,
         pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
         live_instances: Arc<Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
@@ -149,7 +140,6 @@ impl Ceremonies {
         gates: crate::agent::custody_window::PersonGates,
         device_db: Arc<SqlitePool>,
         connected_peers: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
-        browsers: crate::agent::browser_channel::BrowserAdmissions,
         hand_overs: kotton_sync::engine::HandOverSignal,
     ) -> Self {
         Self {
@@ -159,7 +149,6 @@ impl Ceremonies {
             base,
             db,
             record_stores,
-            infer_proxy,
             stands,
             pending_confirms,
             live_instances,
@@ -172,7 +161,6 @@ impl Ceremonies {
             gates,
             device_db,
             connected_peers,
-            browsers,
             hand_overs,
             running: Arc::new(Mutex::new(HashMap::new())),
             joining: Arc::new(Mutex::new(HashMap::new())),
@@ -454,18 +442,7 @@ impl Ceremonies {
             &self.gates,
             &self.device_db,
             &self.connected_peers,
-            &self.surface,
-            self.browsers.clone(),
         );
-        let infer = super::infer_host::infer_host(
-            &self.runtime,
-            &self.record_stores,
-            Some(user_id.to_string()),
-            &self.infer_proxy,
-        );
-        // The person's kept records (`schema.kept`), for the same person infer
-        // answers for: any app may hold `schema.read`, so this is not occupant-gated.
-        let records = super::record_access::records_host(&self.runtime, &self.users, &self.base, &self.record_stores, Some(user_id.to_string()));
         if let Err(e) = kotton_app::daemon::apps::app_message(
             &host,
             &user_db,
@@ -475,8 +452,6 @@ impl Ceremonies {
             msg,
             Some(user_id.to_string()),
             Some(&occupant),
-            Some(&infer),
-            Some(&records),
         )
         .await
         {

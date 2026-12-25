@@ -140,9 +140,6 @@ impl PersonalTree for Files {
             None
         })
     }
-    async fn logged(&self, _: &str) -> Result<Option<u64>, String> {
-        Ok(None)
-    }
 }
 
 struct NoKeys;
@@ -309,8 +306,6 @@ impl Desk {
             self.app_id.clone(),
             args,
             Some(USER.to_owned()),
-            None,
-            None,
             None,
         );
         tokio::time::timeout(PATIENCE, launched)

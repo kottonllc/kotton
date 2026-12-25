@@ -125,13 +125,11 @@ fn respond(
                 raises: vec![],
             },
             RunnerOp::SurfaceError { .. } => RunnerOutput::SurfaceErrorHandled,
-            // Extension ops (RFC-0049). The mock stands in for an *app* runner;
-            // a fetch cycle here is a no-op that wrote nothing, and a host
-            // reply arriving with no fetch in flight is a protocol error rather
-            // than something to absorb silently.
-            RunnerOp::Fetch { .. } => RunnerOutput::Fetched { wrote: vec![] },
+            // A reply is read where its call waits, so one that arrives here
+            // answers no call: a protocol error rather than something to absorb
+            // silently.
             RunnerOp::HostReply { .. } => RunnerOutput::Error {
-                message: "host reply with no fetch in flight".to_string(),
+                message: "host reply with no call in flight".to_string(),
             },
         }),
     }
@@ -616,7 +614,7 @@ fn main() {
             };
             let input: Option<RunnerInput> = serde_json::from_str(&init_line).ok();
             let report = serde_json::json!({
-                "user_vfs_path": input.as_ref().and_then(|i| i.user_vfs_path.clone()),
+                "for_a_person": input.as_ref().map(|i| i.for_a_person),
                 "occupant": input.as_ref().map(|i| i.occupant),
                 "approved": input.as_ref().map(|i| i.approved.len()),
                 "launch_args": launch_args,

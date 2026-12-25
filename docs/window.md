@@ -185,7 +185,23 @@ and the trust of the daemon's own executable, and from nowhere else.
   bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
   it decodes it by kind.
 - No archive packs the runner, so an installed Kotton has none.
-- The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
-  wire are not yet cut to this page: the wire still names calls no world here has, and the
-  runner makes none of them. Both are cut before the switch is turned on.
-- The compositor, the app kit, the desk and Files are in no repository but the reference tree.
+- The daemon's verb that starts an app, which `kotton app launch` calls, tells an app that is
+  not the desk neither the person's name nor their identifier. The runner's process is given
+  neither `KOTTON_USER` nor `KOTTON_USER_DID`, on every system, and what it is sent says that
+  it was started for a person and not which. A test at each holds it.
+  [`windows.md`](windows.md) says what the rest of that environment is.
+- The daemon answers a desk call only for the instance it started as the desk. The same call
+  from any other instance ends that instance, and a test holds it.
+- Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
+  it is sent the person's public keys and the grants they signed, and both carry the person's
+  identifier. The app inside it is told none of it.
+- The runner's wire carries the calls the two worlds have, and no other but the pre-unlock
+  shell's: making an identity, unlocking one and suggesting a passphrase are still named on it,
+  and the daemon still answers them to the desk's app and to the shell it starts before unlock.
+  No runner here makes them. They go, with that shell, in the change that lands the screens
+  above, before the switch is turned on. A frame naming anything else is refused where it is
+  read.
+- The daemon runs the `kotton-runner` beside its own executable, and nothing in its environment
+  names another.
+- The compositor is in `kotton-compositor` and the app kit in `kotton-sdk`. The desk and Files
+  are in no repository but the reference tree.

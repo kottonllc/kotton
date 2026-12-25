@@ -718,9 +718,8 @@ pub enum UserResponse {
     /// things, and a vault that keeps them already has (#108). Every other
     /// reader of an invite's answer says it as a refusal, in
     /// [`vault_keeps_already_said`] through [`own_daemon_said`], as each says any
-    /// answer but the invite: `kvaultd invite` at the vault's own door, a
-    /// guest's `landlord.invite`, and on the operator's desktop
-    /// `vault invite <v> <name>`. No reader but `--me` names it, and no reader
+    /// answer but the invite: `kvaultd invite` at the vault's own door, and on
+    /// the operator's desktop `vault invite <v> <name>`. No reader but `--me` names it, and no reader
     /// names it to decide what to send
     /// next: the operator's desktop sends a number after an invite only on
     /// the invite itself (`kuserd::agent::operator::in_order`, #114).
@@ -1468,11 +1467,7 @@ pub fn answer_said(answer: &UserResponse) -> String {
 /// that text quoted twice, and the daemon's own commands escaped.
 ///
 /// The readers that say through this: `kvaultd invite` and `kvaultd join` at
-/// the vault's door; six of a guest's landlord verbs, through `kuserd`'s
-/// `occupant_host::answered!` — `landlord.invite`, `landlord.people`,
-/// `landlord.drop-pool`, `landlord.rule`, `landlord.set-rule` and
-/// `landlord.move-vault` (not `landlord.enrol`, which reads through
-/// `door::enrolled`; `landlord.resolve` reads no answer); the shell's
+/// the vault's door; the shell's
 /// verbs said to an operated vault or relay (`operated::spoken`); and
 /// `vault invite --me` (`kotton-client`'s `net::invite_me_refused`).
 pub fn own_daemon_said(answer: &UserResponse) -> String {

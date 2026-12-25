@@ -276,7 +276,7 @@ async fn the_pre_identity_shell_refuses_once_a_user_exists() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let err = app_launch_system_shell(&host, base.path(), live, None, None, None, Some("alice"))
+    let err = app_launch_system_shell(&host, base.path(), live, None, Some("alice"))
         .await
         .expect_err("a resident user must close this path");
 
@@ -301,7 +301,7 @@ async fn with_nobody_resident_the_shell_is_looked_for_on_disk() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let err = app_launch_system_shell(&host, base.path(), live, None, None, None, None)
+    let err = app_launch_system_shell(&host, base.path(), live, None, None)
         .await
         .expect_err("an empty base dir has no shell staged");
 
@@ -394,7 +394,7 @@ async fn two_surfaces_of_one_instance_each_get_their_own_patch() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest asking for a second surface must still launch");
 
@@ -456,7 +456,7 @@ async fn an_instance_cannot_hold_more_surfaces_than_the_cap() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest that asks past the cap is answered, not killed");
 
@@ -498,7 +498,7 @@ async fn a_launch_that_fails_closes_every_surface_it_opened() {
 
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect_err("the mock failed its init, so the launch must fail");
 
@@ -561,7 +561,7 @@ async fn the_desktop_opens_a_strip_on_each_edge_and_can_give_a_window_back() {
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "panels") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app opening its panels must launch");
 
@@ -665,7 +665,7 @@ async fn the_designated_app_is_told_the_windows_in_the_hosts_words() {
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-list") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None, None, None).await;
+    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app asking about windows must launch");
 
@@ -744,7 +744,7 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None, None, None).await;
+        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
     // The runner read the mode when it was spawned, so it is cleared here — before any
     // `expect` below can panic and leave it set for the next serial test.
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
@@ -760,7 +760,7 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
         >,
     ) -> serde_json::Value {
         host.committed.lock().unwrap().clear();
-        app_windows_changed(host, std::sync::Arc::clone(live), None, None, None)
+        app_windows_changed(host, std::sync::Arc::clone(live), None)
             .await
             .expect("the nudge is delivered to a live designated instance");
         let committed = host.committed.lock().unwrap().clone();
@@ -817,14 +817,14 @@ async fn a_launch_or_raise_asked_for_in_answer_to_the_nudge_is_not_served() {
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge-reaches") };
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None, None, None).await;
+        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     launched.expect("the designated app must launch");
 
     let opened_before = host.opened.lock().unwrap().len();
     host.committed.lock().unwrap().clear();
     host.raised.lock().unwrap().clear();
-    app_windows_changed(&host, std::sync::Arc::clone(&live), None, None, None)
+    app_windows_changed(&host, std::sync::Arc::clone(&live), None)
         .await
         .expect("the nudge is delivered");
 
@@ -965,7 +965,7 @@ async fn a_windows_report_from_the_compositor_repaints_the_designated_app_throug
 async fn the_window_nudge_starts_nothing_when_no_designated_app_is_live() {
     let host = crate::common::NullAppHost::default();
     let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    kotton_app::daemon::apps::app_windows_changed(&host, std::sync::Arc::clone(&live), None, None, None)
+    kotton_app::daemon::apps::app_windows_changed(&host, std::sync::Arc::clone(&live), None)
         .await
         .expect("nothing to nudge is not an error");
     assert!(live.lock().await.is_empty(), "nothing was launched for the nudge");
@@ -1034,17 +1034,9 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
     let report: serde_json::Value = serde_json::from_slice(&patches[0][1..])
         .expect("the mock paints its launch frame as raw JSON (format version 0x00)");
 
-    let expected = env
-        .base_dir
-        .join("users")
-        .join("owner")
-        .join("data")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        report["user_vfs_path"].as_str(),
-        Some(expected.as_str()),
-        "the shell that follows the ceremony must carry the user's data mount: {report}"
+        report["for_a_person"], true,
+        "the shell that follows the ceremony must be launched for the person: {report}"
     );
 
     // And it is the *resident* launch, not the occupant one wearing a mount: the
@@ -1084,7 +1076,7 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
 /// applications I get grant issues: the terminal for example says `ls: no file
 /// capability was granted to this app`. also noticing that my did is not
 /// displayed in the top status bar."* Both are one defect. The instance drawing
-/// the lock screen was launched for nobody, so it holds no `user_vfs_path` — no
+/// the lock screen was launched for nobody, so it is not `for_a_person` — no
 /// app it raises can be granted a file capability — and no `did`, which is why
 /// the menubar draws an empty fingerprint. `handle_lock_input` then set
 /// `AppMode::Authenticated` on that same instance, and neither field can be
@@ -1152,17 +1144,9 @@ async fn the_shell_that_follows_an_unlock_carries_the_users_data_mount_and_did()
         .expect("an accepted credential must be followed by a resident launch");
     let report = launch_report(resp);
 
-    let expected = env
-        .base_dir
-        .join("users")
-        .join("owner")
-        .join("data")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        report["user_vfs_path"].as_str(),
-        Some(expected.as_str()),
-        "the shell that follows an unlock must carry the person's data mount, \
+        report["for_a_person"], true,
+        "the shell that follows an unlock must be launched for the person, \
          or every app it opens says no file capability was granted: {report}"
     );
 
@@ -1618,7 +1602,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         arg(&report, "mode"),
         arg(&report, "users"),
         arg(&report, "notice"),
-        report["user_vfs_path"].clone(),
+        report["for_a_person"].clone(),
     );
 
     // **The cause, fixed.** With the keyed store resident the same launch is
@@ -1629,7 +1613,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         .await
         .expect("a launch for a person with keys launches their desk");
     let report = launch_report(resp);
-    let over_keyed = (arg(&report, "mode"), arg(&report, "notice"), report["user_vfs_path"].clone());
+    let over_keyed = (arg(&report, "mode"), arg(&report, "notice"), report["for_a_person"].clone());
 
     unsafe {
         std::env::remove_var("MOCK_RUNNER_MODE");
@@ -1639,7 +1623,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         }
     }
 
-    let (mode, users, notice, mount) = over_keyless;
+    let (mode, users, notice, for_a_person) = over_keyless;
     assert_eq!(
         mode.as_deref(),
         Some("locked"),
@@ -1654,26 +1638,12 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
     let notice = notice.unwrap_or_default();
     assert_eq!(notice.matches('.').count(), 1, "{notice}");
     assert!(notice.ends_with('.'), "{notice}");
-    assert!(
-        mount.is_null(),
-        "a launch demoted to nobody carries no mount, so the unlock door can replace it: {mount}"
-    );
+    assert_eq!(for_a_person, false, "a launch demoted to nobody says so, so the unlock door can replace it");
 
-    let (mode, notice, mount) = over_keyed;
+    let (mode, notice, for_a_person) = over_keyed;
     assert_eq!(mode.as_deref(), Some("authenticated"), "with keys loaded, the desk");
     assert_eq!(notice, None, "and nothing to explain");
-    assert_eq!(
-        mount.as_str(),
-        Some(
-            base.path()
-                .join("users")
-                .join("owner")
-                .join("data")
-                .to_string_lossy()
-                .as_ref()
-        ),
-        "with their mount"
-    );
+    assert_eq!(for_a_person, true, "and it is launched for them");
 }
 
 /// And the welcome is still what a boot with nobody registered gets.

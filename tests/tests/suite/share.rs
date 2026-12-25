@@ -4,9 +4,9 @@
 //! RFC-0090's unit 2).
 //!
 //! Two people on two daemons, paired on a spoken code through a relay, as
-//! `contact_pairing::` pairs them. Alice shares a photo through the verb the
-//! shell's share sheet reaches — the occupant host's `message_share`, which is
-//! `messages.share` — and nothing else: no transport is driven by hand. It is a
+//! `contact_pairing::` pairs them. Alice shares a photo through the daemon's one
+//! function for it — `message_share`, reached here by `DeviceDaemon::share_with` —
+//! and nothing else: no transport is driven by hand. It is a
 //! direct message whose body is the file, so it travels the message's own path:
 //! handed over Bob's contact door while a device of his is awake, held at his
 //! vault while none is, and filed by his node under
@@ -30,7 +30,6 @@
 
 use crate::common::{self, TestEnv};
 use crate::contact_pairing::{holding_a_vault, mailbox_open, pair, spawn_vault_for_test, two_nodes};
-use kotton_app::daemon::apps::OccupantHost as _;
 use kotton_schemas::membership::Posture;
 
 /// Bytes that are not text, so a transfer that re-encoded them anywhere fails
@@ -66,7 +65,7 @@ async fn shared_with(env: &mut TestEnv, user: &str) -> Vec<String> {
 }
 
 /// **Clause (4), the door.** Alice keeps a photo in her own tree and shares it
-/// with Bob through `messages.share`. A device of Bob's is awake, so it is
+/// with Bob through `message_share`. A device of Bob's is awake, so it is
 /// handed over his contact door and signed for: Alice reads *delivered*. Bob's
 /// node files it under *Shared with you/alice* — the name his card shows for
 /// her — byte-identical, and nothing else lands there; the message stays in
@@ -83,16 +82,15 @@ async fn a_file_shared_with_a_contact_lands_under_shared_with_you_byte_identical
     let photo = a_photo(7, 180_000);
     a.client.write_file("alice", "Photos/beach.jpg", &photo).await.expect("alice's photo");
 
-    // The sheet lists Alice's contacts — Bob, by his card's name, and nobody
+    // Alice's contacts are Bob, by his card's name, and nobody
     // else on her roster.
-    let contacts = a.daemon.occupant_host().list_contacts().await.expect("alice's contacts");
+    let contacts = a.client.contact_list("alice").await.expect("alice's contacts");
     assert_eq!(contacts.len(), 1, "{contacts:?}");
-    assert_eq!((contacts[0].did.as_str(), contacts[0].label.as_deref()), (bob_did.as_str(), Some("Bob from the bakery")));
+    assert_eq!((contacts[0].0.as_str(), contacts[0].1.as_deref()), (bob_did.as_str(), Some("Bob from the bakery")));
 
     let (id, word) = a
         .daemon
-        .occupant_host()
-        .message_share(&bob_did, "beach.jpg", &photo, Some("/Photos/beach.jpg"))
+        .share_with("alice", &bob_did, "beach.jpg", &photo, Some("/Photos/beach.jpg"))
         .await
         .expect("the share");
     assert!(!id.is_empty());
@@ -156,11 +154,11 @@ async fn a_share_waits_at_the_vault_while_every_device_sleeps_and_is_filed_on_th
 
     let (_vault, vault_did) = holding_a_vault(&mut b, "bob", &relay_url).await;
 
-    // Bob's own share sheet would not offer his vault as a person: it is a
-    // device row on his roster, and his contacts are Alice alone.
-    let his = b.daemon.occupant_host().list_contacts().await.expect("bob's contacts");
+    // Bob's vault is not a person he could share with: it is a device row on
+    // his roster, and his contacts are Alice alone.
+    let his = b.client.contact_list("bob").await.expect("bob's contacts");
     assert_eq!(his.len(), 1, "{his:?}");
-    assert_ne!(his[0].did, vault_did, "a vault was listed as a contact");
+    assert_ne!(his[0].0, vault_did, "a vault was listed as a contact");
 
     // Every device of Bob's goes dark.
     b.client.node_rendezvous_set(None).await.expect("bob leaves the relay");
@@ -170,8 +168,7 @@ async fn a_share_waits_at_the_vault_while_every_device_sleeps_and_is_filed_on_th
     for (name, bytes) in [("beach.jpg", &beach), ("beach.jpg", &dunes)] {
         let (_id, word) = a
             .daemon
-            .occupant_host()
-            .message_share(&bob_did, name, bytes, Some("/Photos/beach.jpg"))
+            .share_with("alice", &bob_did, name, bytes, Some("/Photos/beach.jpg"))
             .await
             .expect("the share");
         assert_eq!(word.as_deref(), Some("sent"), "his vault holds it, and a vault cannot sign");
@@ -236,8 +233,7 @@ async fn an_outbox_of_two_shares_at_the_inline_cap_and_a_message_is_carried_by_h
     tokio::time::sleep(std::time::Duration::from_secs(7)).await;
     for (seed, name) in [(3, "beach.jpg"), (5, "dunes.jpg")] {
         a.daemon
-            .occupant_host()
-            .message_share(&bob_did, name, &a_photo(seed, INLINE_MAX), None)
+            .share_with("alice", &bob_did, name, &a_photo(seed, INLINE_MAX), None)
             .await
             .expect("the share");
     }
@@ -332,7 +328,7 @@ async fn the_shelf_empties(env: &TestEnv, user: &str) -> bool {
 }
 
 /// **Clause (4), whole.** Alice shares a twenty MiB film with Bob through
-/// `messages.share`. It is twice the frame cap, so it goes as its manifest and
+/// `message_share`. It is twice the frame cap, so it goes as its manifest and
 /// its bytes follow as sealed ranges over Bob's contact door; his node files
 /// it under *Shared with you/alice* once they are whole and hash to the
 /// digest, and signs for it — Alice reads *delivered*. It reads back
@@ -350,8 +346,7 @@ async fn a_twenty_mib_file_shared_with_a_contact_streams_and_lands_byte_identica
 
     let (id, word) = a
         .daemon
-        .occupant_host()
-        .message_share(&bob_did, "coast.mov", &film, Some("/Films/coast.mov"))
+        .share_with("alice", &bob_did, "coast.mov", &film, Some("/Films/coast.mov"))
         .await
         .expect("the share");
     assert_eq!(word.as_deref(), Some("delivered"), "a device of Bob's signed for it whole");
@@ -398,8 +393,7 @@ async fn a_share_whose_stream_never_completes_files_nothing_and_is_not_signed_fo
     let film = a_photo(13, TWENTY_MIB);
     let (_id, word) = a
         .daemon
-        .occupant_host()
-        .message_share(&bob_did, "coast.mov", &film, Some("/Films/coast.mov"))
+        .share_with("alice", &bob_did, "coast.mov", &film, Some("/Films/coast.mov"))
         .await
         .expect("the share");
     assert_eq!(word.as_deref(), Some("waiting at home"), "nothing of bob's answered");
@@ -529,8 +523,7 @@ async fn a_share_her_vault_carries_while_her_device_is_off_is_filed_whole() {
     let film = a_photo(17, SIX_MIB);
     let (id, word) = a
         .daemon
-        .occupant_host()
-        .message_share(&bob_did, "harbour.mov", &film, None)
+        .share_with("alice", &bob_did, "harbour.mov", &film, None)
         .await
         .expect("the share");
     assert_eq!(word.as_deref(), Some("waiting at home"), "nothing of bob's answered");
@@ -703,7 +696,7 @@ async fn pat_holds_nothing(p: &mut TestEnv, channel: &str) {
 /// The household ([`a_household_without_pat`]). Sam — who wrote none of the
 /// grants — lists the groups they hold a key for through the verb the share
 /// sheet reads (the household, three people), and shares a photo with it
-/// through the verb the sheet calls (`messages.channel-share`). Avery's node
+/// through `message_channel_share`. Avery's node
 /// and Jordan's each file it under *Shared with you/sam* — the name each card
 /// shows for Sam — byte-identical, and keep the message in the channel,
 /// opening to the file's name and naming nothing of where Sam keeps it. Pat's
@@ -718,18 +711,17 @@ async fn a_file_shared_with_a_group_lands_under_shared_with_you_on_each_current_
     const CHANNEL: &str = "did:key:zHouseholdShare";
     let Household { _relay, mut a, mut s, mut j, mut p, sam_did } = a_household_without_pat(CHANNEL).await;
 
-    // The sheet's third target kind, as Sam's node answers it: the household,
-    // by its DID, three people.
-    let groups = s.daemon.occupant_host().message_groups().await.expect("sam's groups");
+    // The groups Sam could share with, as his node answers: the household, by
+    // its DID, three people.
+    let groups = s.daemon.groups_of(SAM).await.expect("sam's groups");
     assert_eq!(groups.len(), 1, "{groups:?}");
-    assert_eq!((groups[0].channel_did.as_str(), groups[0].members), (CHANNEL, 3));
+    assert_eq!((groups[0].0.as_str(), groups[0].1), (CHANNEL, 3));
 
     let photo = a_photo(11, 180_000);
     s.client.write_file(SAM, "Photos/beach.jpg", &photo).await.expect("sam's photo");
     let id = s
         .daemon
-        .occupant_host()
-        .message_channel_share(CHANNEL, "beach.jpg", &photo, Some("/Photos/beach.jpg"))
+        .share_with_group(SAM, CHANNEL, "beach.jpg", &photo, Some("/Photos/beach.jpg"))
         .await
         .expect("the share");
     assert!(!id.is_empty());
@@ -789,8 +781,7 @@ async fn a_file_above_the_inline_cap_shared_with_a_group_streams_under_the_chann
     s.client.write_file(SAM, "Films/ferry.mov", &film).await.expect("sam's film");
     let id = s
         .daemon
-        .occupant_host()
-        .message_channel_share(CHANNEL, "ferry.mov", &film, Some("/Films/ferry.mov"))
+        .share_with_group(SAM, CHANNEL, "ferry.mov", &film, Some("/Films/ferry.mov"))
         .await
         .expect("the share");
     assert!(!id.is_empty());
@@ -854,8 +845,7 @@ async fn a_file_above_the_inline_cap_shared_with_a_group_waits_at_a_sleeping_mem
     let film = a_photo(29, 6 * 1024 * 1024);
     s.client.write_file(SAM, "Films/ferry.mov", &film).await.expect("sam's film");
     s.daemon
-        .occupant_host()
-        .message_channel_share(CHANNEL, "ferry.mov", &film, Some("/Films/ferry.mov"))
+        .share_with_group(SAM, CHANNEL, "ferry.mov", &film, Some("/Films/ferry.mov"))
         .await
         .expect("the share");
 

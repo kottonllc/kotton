@@ -254,20 +254,14 @@ pub(super) async fn close_channel(ctx: &AgentContext, key: &str) {
     ctx.browser_channels.lock().await.remove(key);
 }
 
-/// **What a browser's revoke reaches, and nothing else** — the one handle both
-/// doors that revoke hold (`BrowserDeviceRevoke` at a terminal, and
-/// `revoke-browser` on the Devices screen).
+/// **What a browser's revoke reaches, and nothing else**: the handle
+/// `BrowserDeviceRevoke` revokes through.
 ///
 /// A revoke has to end three things: the row, every session the admission
 /// minted, and every channel admitted as it. The last two live in maps this
-/// daemon keeps — the principal-session map and the channel registry — and the
-/// screen's host held neither. Handing it the maps would hand a guest-facing
-/// host every browser's live token and every open channel to answer one verb;
-/// this is the verb instead. Its fields are private to this module and its only
-/// use is [`revoke`], so *what can the Devices screen do to a browser's
-/// admission* is answered by reading one function, the same one the terminal's
-/// revoke calls — the rule `interface network`'s readout set for the machine's
-/// configuration.
+/// daemon keeps, the principal-session map and the channel registry. Its fields
+/// are private to this module and its only use is [`revoke`], so what can be
+/// done to a browser's admission is answered by reading one function.
 #[derive(Clone)]
 pub struct BrowserAdmissions {
     sessions: super::sessions::SessionMap,
@@ -326,8 +320,8 @@ impl AgentContext {
 /// Returns the number of channels that were open, or `None` when no browser by
 /// that name was admitted.
 ///
-/// `db` is `user_id`'s own database — the one the row is in. Both callers
-/// resolve it for the person they already act for; nothing here chooses whose.
+/// `db` is `user_id`'s own database — the one the row is in. Its caller
+/// resolves it for the person it already acts for; nothing here chooses whose.
 pub(super) async fn revoke(
     admissions: &BrowserAdmissions,
     db: &sqlx::SqlitePool,

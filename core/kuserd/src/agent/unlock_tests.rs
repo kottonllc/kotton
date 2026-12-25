@@ -190,8 +190,6 @@ async fn the_lock_screen_door_over_a_keychain_that_cannot_be_read_opens_from_the
         &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
-        &ctx.surface_proxy,
-        ctx.browser_admissions(),
     );
 
     keychain.locked.store(true, Ordering::SeqCst);

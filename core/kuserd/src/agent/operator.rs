@@ -1679,7 +1679,7 @@ fn waiting(text: &str) -> Option<kotton_wire::ipc::MintWaiting> {
 /// Keep a whole `credential` for `user_id`, replacing one for the same service
 /// and name — and, when it is a relay's carrying a rule nobody has set there,
 /// set that rule at the relay now. A key minted here is not completed here: its
-/// instance's line completes it ([`complete`]), and text that holds no secret
+/// instance's line completes it ([`enrol_lines`]), and text that holds no secret
 /// is refused with the verb that does. The enrol is answered `Ok` whether or
 /// not the relay answered: a rule not yet taken stays on the credential and is
 /// set the next time this desktop speaks to the relay.
@@ -1890,47 +1890,6 @@ pub(crate) async fn enrol_lines(
         came[i] = Some(enrol_one(runtime, users, record_stores, &store, &lines[i].line, lines[i].mint.as_deref()).await);
     }
     UserResponse::OperatorEnrolledLines { lines: came.into_iter().flatten().collect() }
-}
-
-/// The door's *Enrol* (`landlord.enrol`): one line, told no name, completed
-/// as `enrol` completes it ([`enrol_one`]) and answered as the door has always
-/// read it — `OperatorEnrolled`, or a refusal. Several keys waiting for the
-/// line's kind is a refusal here, naming the terminal's `enrol`, which asks
-/// which: the door's sheet does not ask yet.
-pub(crate) async fn complete(
-    runtime: &DeviceRuntime,
-    users: &UserRegistry,
-    record_stores: &RecordStores,
-    user_id: &str,
-    line: &str,
-) -> UserResponse {
-    let Some(store) = users.get(user_id) else {
-        return refused(format!("user runtime '{user_id}' is not loaded"));
-    };
-    if let Some(said) = unread_answer(&store) {
-        return said;
-    }
-    let one = enrol_one(runtime, users, record_stores, &store, line, None).await;
-    match (one.came_to, one.kind) {
-        (kotton_wire::ipc::LineCame::Kept { name, unstood, .. }, Some(service)) => {
-            UserResponse::OperatorEnrolled { name, service, unstood }
-        }
-        (kotton_wire::ipc::LineCame::Which { names }, kind) => refused(which_at_the_door(kind, &names)),
-        (kotton_wire::ipc::LineCame::Refused { why }, _) => refused(why),
-        (kotton_wire::ipc::LineCame::Kept { .. }, None) => refused("a line of no kind was kept — this is a defect"),
-    }
-}
-
-/// What the door says of a line whose kind has several keys waiting: it does
-/// not ask, so it sends the person to the terminal's `enrol`, which does.
-pub(crate) fn which_at_the_door(kind: Option<OperatedService>, names: &[String]) -> String {
-    let word = kind.map_or("instance", OperatedService::word);
-    format!(
-        "This desktop has {} keys minted for a {word} and waiting — {} — and a line does not say which one its {word} \
-         was created for. Paste it at the terminal's `enrol <line>`, which asks which.",
-        names.len(),
-        names.iter().map(|n| kotton_wire::note::quoted(n)).collect::<Vec<_>>().join(", ")
-    )
 }
 
 /// Complete the key this desktop minted from the line its instance printed,
@@ -2939,7 +2898,6 @@ pub fn commands_the_copy_tells_a_person_to_type(
         ("enrol, no key waiting and two kept", completing(kept, None)),
         ("enrol, no key waiting and one kept", completing(one, None)),
         ("enrol, a key chosen that is already kept", completing(one, Some(first.name.as_str()))),
-        ("enrol at the door, several keys waiting", which_at_the_door(Some(service), &["home".to_string(), "cabin".to_string()])),
     ];
     match service {
         OperatedService::Vault => out.push(("an admit as the operator of a vault with no credential", no_vault_key_for_the_admit(name))),
@@ -5814,7 +5772,6 @@ mod tests {
                 ("set_not_answered_within", set_not_answered_within(name)),
                 ("reused", reused(&vault, "203.0.113.9:7710")),
                 ("none_waiting_and_maybe_reused", none_waiting_and_maybe_reused(&relay, "http://203.0.113.9:7700")),
-                ("which_at_the_door", which_at_the_door(Some(OperatedService::Vault), &[name.to_string(), "home".to_string()])),
             ];
             match forget(&runtime, &users, "lee", OperatedService::Relay, name).await {
                 UserResponse::Error { message } => said.push(("forget of a name not held", message)),

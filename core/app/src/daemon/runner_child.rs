@@ -38,8 +38,12 @@ impl Lifetime {
     }
 }
 
-/// The user the runner works for, as it is told in its environment.
-const USER_VAR: &str = "KOTTON_USER";
+/// The variables that say who the person is: the name their own shell may set, and the
+/// identifier a daemon started for one person is told. The daemon starts every runner without
+/// them. An app that is not the desk is told nothing of the person; the runner's process still
+/// holds the public keys and signed grants of theirs that it verifies the app's grants with
+/// ([`RunnerInput::kel_keys`]).
+pub(crate) const NAMES_THE_PERSON: [&str; 2] = ["KOTTON_USER", "KOTTON_USER_DID"];
 
 fn not_started(runner: &Path, why: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("spawn kotton-runner ({}): {why}", runner.display()))
@@ -60,15 +64,15 @@ mod platform {
     /// The command that starts `runner`, before it is confined. Whichever [`Lifetime`] it has,
     /// it is killed when its [`RunnerChild`] is dropped, so that none outlives what the daemon
     /// keeps of it.
-    pub(super) fn command(runner: &Path, lifetime: Lifetime, user_id: Option<&str>) -> tokio::process::Command {
+    pub(super) fn command(runner: &Path, lifetime: Lifetime) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(runner);
         cmd.args(lifetime.args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(uid) = user_id {
-            cmd.env(USER_VAR, uid);
+        for name in NAMES_THE_PERSON {
+            cmd.env_remove(name);
         }
         cmd
     }
@@ -79,9 +83,8 @@ mod platform {
             runner: &Path,
             input: &RunnerInput,
             lifetime: Lifetime,
-            user_id: Option<&str>,
         ) -> io::Result<Self> {
-            let mut cmd = command(runner, lifetime, user_id);
+            let mut cmd = command(runner, lifetime);
             crate::daemon::apps::confine_runner(&mut cmd, runner, input).await?;
             kotton_proc::spawn_serialised(&mut cmd)
                 .map(Self)
@@ -135,17 +138,13 @@ mod platform {
             runner: &Path,
             input: &RunnerInput,
             lifetime: Lifetime,
-            user_id: Option<&str>,
         ) -> io::Result<Self> {
             let profile = crate::daemon::apps::runner_profile(runner, input).await?;
             let program = runner.to_path_buf();
-            let user_id = user_id.map(str::to_owned);
             // The closure returns `Self`, not the bare child, so that a launch abandoned while
             // this runs still removes the grants off the runtime's workers.
             let started = spawn_blocking(move || {
-                let envs: Vec<(&str, &str)> =
-                    user_id.as_deref().map(|uid| (USER_VAR, uid)).into_iter().collect();
-                kotton_proc::spawn_confined(&profile, &program, lifetime.args(), &envs)
+                kotton_proc::spawn_confined(&profile, &program, lifetime.args(), &[], &NAMES_THE_PERSON)
                     .map(|child| Self { child: Some(child) })
             })
             .await
@@ -213,6 +212,19 @@ mod tests {
     use super::platform::{command, RunnerChild};
     use super::*;
 
+    /// **A runner's environment does not name the person.** The command the daemon starts one
+    /// with adds nothing to its environment and takes `KOTTON_USER` and `KOTTON_USER_DID` out
+    /// of what it inherits.
+    #[test]
+    fn a_runners_environment_does_not_name_the_person() {
+        for lifetime in [Lifetime::OneOp, Lifetime::UntilClosed] {
+            let command = command(Path::new("kotton-runner"), lifetime);
+            let changed: Vec<_> = command.as_std().get_envs().collect();
+            let taken_out = [("KOTTON_USER".as_ref(), None), ("KOTTON_USER_DID".as_ref(), None)];
+            assert_eq!(changed, taken_out, "{lifetime:?}");
+        }
+    }
+
     /// **A runner ends when it is dropped, whichever lifetime it has**, though nothing told it
     /// to and its standard input is still open. The command is the one a runner is confined
     /// and started from, with a shell script for the runner.
@@ -225,7 +237,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\necho started\nexec sleep 600\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         for lifetime in [Lifetime::OneOp, Lifetime::UntilClosed] {
-            let child = kotton_proc::spawn_serialised(&mut command(&script, lifetime, None)).expect("it starts");
+            let child = kotton_proc::spawn_serialised(&mut command(&script, lifetime)).expect("it starts");
             let mut child = RunnerChild::standing_in(child);
             let (_stdin, stdout, _stderr) = child.take_pipes().expect("its pipes");
             let mut stdout = BufReader::new(stdout);

@@ -1804,16 +1804,15 @@ pub enum UserRequest {
     ///   pair in the list and drops every other; when the first names no file
     ///   of theirs, or the grant cannot be made, it is dropped too. The app
     ///   never receives the person's path.
-    /// - The daemon adds the keys it authors from the session, each only when
-    ///   the list does not already carry it: `"display_name"` and `"did"` for
-    ///   the person the launch is for, and `"notice"` when that person's keys
-    ///   are not loaded.
-    /// - The screen keys are the shell's. Into the launch of the app the
+    /// - The daemon adds `"notice"` when the keys of the person the launch is
+    ///   for are not loaded and the list does not already carry it.
+    /// - An app is not told who the person is. Into the launch of the app the
     ///   person designated their shell, and into no other app's, the daemon
-    ///   adds `"mode"` for the screen the session is on, when the list does not
-    ///   already carry it, and with it on the lock screen `"users"` and
-    ///   `"names"`, the people registered on this device and what they are
-    ///   called.
+    ///   adds `"display_name"` and `"did"` for the person the launch is for,
+    ///   and `"mode"` for the screen the session is on, each only when the list
+    ///   does not already carry it; and with `"mode"` on the lock screen
+    ///   `"users"` and `"names"`, the people registered on this device and what
+    ///   they are called.
     ///
     /// Every other key, `"record_url"` (a `kotton://records/<publisher>/<name>/<id>` deep
     /// link) among them, reaches the app unchanged. An empty list opens the

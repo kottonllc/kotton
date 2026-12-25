@@ -274,18 +274,6 @@ impl DeviceDaemon {
             &self.gates,
             &self.device_db,
             &self.connected_peers,
-            &self.surface_proxy,
-            self.browser_admissions(),
-        )
-    }
-
-    /// The revoke-only handle on this daemon's browser admissions — built from
-    /// the maps the daemon holds, so a revoke through it ends what is live.
-    pub(super) fn browser_admissions(&self) -> super::browser_channel::BrowserAdmissions {
-        super::browser_channel::BrowserAdmissions::new(
-            Arc::clone(&self.sessions),
-            Arc::clone(&self.principal_sessions),
-            Arc::clone(&self.browser_channels),
         )
     }
 
@@ -294,18 +282,11 @@ impl DeviceDaemon {
     /// The frame is a constant and the recipient is chosen by the daemon; both halves are
     /// [`app_windows_changed`](kotton_app::daemon::apps::app_windows_changed)'s. What is
     /// here is the lending: the repaint this causes is a render like any other, and a
-    /// render may make the occupant's, infer's or records' calls, so it is lent the same
-    /// hosts an input event is. Lending none would turn a repaint into a screen of
+    /// render may make the occupant's calls, so it is lent the same host an input event
+    /// is. Lending none would turn a repaint into a screen of
     /// refusals.
     async fn nudge_the_window_list(self: &Arc<Self>) {
         let occupant = self.occupant_host();
-        let infer = super::infer_host::infer_host(
-            &self.runtime,
-            &self.record_stores,
-            self.users.the_one_loaded(),
-            &self.infer_proxy,
-        );
-        let records = super::record_access::records_host(&self.runtime, &self.users, &self.base, &self.record_stores, self.users.the_one_loaded());
         if let Err(e) = kotton_app::daemon::apps::app_windows_changed(
             &super::app_host::app_host(
                 self.runtime.event_bus(),
@@ -318,8 +299,6 @@ impl DeviceDaemon {
             ),
             Arc::clone(&self.live_instances),
             Some(&occupant),
-            Some(&infer),
-            Some(&records),
         )
         .await
         {
@@ -359,20 +338,6 @@ impl DeviceDaemon {
         // `world occupant`, and an app that is not has no `auth` import to call.
         let occupant = self.occupant_host();
 
-        // The one resident, or nobody with two (#432). A guest calling `infer`
-        // from an input event must get the same answer it would from any other
-        // frame, so this is built here rather than passed as `None`.
-        let infer = super::infer_host::infer_host(
-            &self.runtime,
-            &self.record_stores,
-            self.users.the_one_loaded(),
-            &self.infer_proxy,
-        );
-        // The person's kept records (`schema.kept`): any app may hold
-        // `schema.read`, so this is not occupant-gated. The one loaded, as
-        // infer is above: with two people loaded anything else is a guess over
-        // whose records an app is handed, so this path hands none.
-        let records = super::record_access::records_host(&self.runtime, &self.users, &self.base, &self.record_stores, self.users.the_one_loaded());
 
         // **Who lives here, read before the event is delivered.**
         //
@@ -409,8 +374,6 @@ impl DeviceDaemon {
             event,
             None,
             Some(&occupant),
-            Some(&infer),
-            Some(&records),
         )
         .await
         {
@@ -541,8 +504,8 @@ impl DeviceDaemon {
     /// user threaded from the call that knows.
     ///
     /// **Why the relaunch and not a message to the running shell.** The
-    /// instance drawing the lock screen was launched for nobody: no
-    /// `user_vfs_path`, so no app it raises can be granted a file capability,
+    /// instance drawing the lock screen was launched for nobody: not
+    /// `for_a_person`, so no app it raises can be granted a file capability,
     /// and no `did`/`display_name`, so the menubar has no fingerprint to draw.
     /// Those three are launch arguments, read once at `init` by design — the
     /// shell learns who it runs as from its launch — so the only thing that
@@ -684,20 +647,6 @@ impl DeviceDaemon {
     ) -> Option<kotton_wire::UserResponse> {
         let occupant = self.occupant_host();
 
-        // The one resident, or nobody with two (#432). A guest calling `infer`
-        // must get the same answer whichever frame it asked from, so this is
-        // built beside the occupant host rather than passed as `None`.
-        let infer = super::infer_host::infer_host(
-            &self.runtime,
-            &self.record_stores,
-            self.users.the_one_loaded(),
-            &self.infer_proxy,
-        );
-        // The person's kept records (`schema.kept`): any app may hold
-        // `schema.read`, so this is not occupant-gated. The one loaded, as
-        // infer is above: with two people loaded anything else is a guess over
-        // whose records an app is handed, so this path hands none.
-        let records = super::record_access::records_host(&self.runtime, &self.users, &self.base, &self.record_stores, self.users.the_one_loaded());
 
         // The seam, and it is checked here rather than inside either branch: a
         // resident user's own designation wins, always. The system-shell path
@@ -733,8 +682,6 @@ impl DeviceDaemon {
                 &self.base,
                 Arc::clone(&self.live_instances),
                 Some(&occupant),
-                Some(&infer),
-                Some(&records),
                 // Nobody is resident on this branch.
                 None,
             )
@@ -794,8 +741,6 @@ impl DeviceDaemon {
                         &self.base,
                         Arc::clone(&self.live_instances),
                         Some(&occupant),
-                        Some(&infer),
-                        Some(&records),
                         // **No resident.** Passing the locked user here would have the host
                         // call this an authenticated launch and hand the shell a session it
                         // does not have. The person is loaded and locked, and for the purpose
@@ -856,8 +801,6 @@ impl DeviceDaemon {
             vec![],
             authenticated,
             Some(&occupant),
-            Some(&infer),
-            Some(&records),
         )
         .await
         {

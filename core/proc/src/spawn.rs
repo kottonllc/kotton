@@ -73,7 +73,7 @@ mod tests {
         waits_for_the_lock(|| {
             let shell = std::env::var_os("ComSpec").expect("Windows names its shell");
             let nothing = crate::Profile::nothing("the lock's probe");
-            crate::spawn_confined(&nothing, shell.as_ref(), &["/C", "exit 0"], &[])
+            crate::spawn_confined(&nothing, shell.as_ref(), &["/C", "exit 0"], &[], &[])
                 .expect("a system program starts in the container");
         });
     }

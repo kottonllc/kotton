@@ -97,7 +97,7 @@ fn from_wire(error: RunnerAuthError) -> IdentityError {
 mod tests {
     use super::*;
     use crate::host_channel::test_daemon::{
-        answering, line, names_only, opened, session, writing, OPENED, TOKEN,
+        answering, line, names_only, created, session, writing, CREATED, TOKEN,
     };
     use kotton_wire::runner::RunnerOp;
 
@@ -156,14 +156,14 @@ mod tests {
             "AuthSession",
             &[TOKEN],
         );
-        let err = StdioIdentityPort::new(answering(opened()))
+        let err = StdioIdentityPort::new(answering(created()))
             .read_identity()
             .await;
         names_only(
             &words(err.unwrap_err()),
             "identity.read-identity",
-            "MessageOpened",
-            &[OPENED],
+            "AuthIdentity",
+            &[CREATED],
         );
     }
 }

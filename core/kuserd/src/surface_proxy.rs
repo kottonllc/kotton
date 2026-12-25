@@ -326,11 +326,9 @@ pub struct SurfaceProxy {
     ///
     /// Shared with the reader task, which fulfils a slot the moment the answer
     /// arrives — **not** through the event sink. The sink is drained one event at
-    /// a time by `handle_compositor_event`, and the verb waiting on this answer is
-    /// usually being serviced *inside* one of those events: the shell's click is
-    /// an input event, its handler calls `landlord.drop-pool`, and that call is
-    /// what raised the prompt. An answer queued behind the event that is waiting
-    /// for it would never be read.
+    /// a time by `handle_compositor_event`, and a verb waiting on this answer may
+    /// be serviced *inside* one of those events. An answer queued behind the event
+    /// that is waiting for it would never be read.
     prompts: Prompts,
     /// The last prompt id handed out. Ids are this daemon's, per process, and
     /// mean nothing but *which question*.

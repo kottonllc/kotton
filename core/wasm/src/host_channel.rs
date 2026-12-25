@@ -272,13 +272,13 @@ pub(crate) mod test_daemon {
     /// The channel a port under test is built on.
     pub(crate) type Channel = RunnerChannel<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
-    /// The text of a message, which no call in the contract asks for.
-    pub(crate) const OPENED: &str = "the harbour gate code is 4417, see you at nine";
+    /// The identifier of an identity just made, which no call in the contract asks for.
+    pub(crate) const CREATED: &str = "did:kel:EHarbourGateCodeIs4417";
 
-    /// A reply that holds [`OPENED`].
-    pub(crate) fn opened() -> RunnerHostReply {
-        RunnerHostReply::MessageOpened {
-            text: OPENED.into(),
+    /// A reply that holds [`CREATED`].
+    pub(crate) fn created() -> RunnerHostReply {
+        RunnerHostReply::AuthIdentity {
+            did: CREATED.into(),
         }
     }
 
@@ -355,7 +355,7 @@ pub(crate) mod test_daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::test_daemon::{line, opened, writing, OPENED};
+    use super::test_daemon::{line, created, writing, CREATED};
     use super::*;
     use crate::limits::{LAUNCHES, PATCHES, RAISES};
     use kotton_wire::runner::{LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch};
@@ -370,16 +370,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_is_the_answer_to_the_call_that_asked_for_it() {
-        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: opened() }));
+        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: created() }));
         let reply = channel.round_trip(call()).await.unwrap();
-        assert!(matches!(reply, RunnerHostReply::MessageOpened { text } if text == OPENED));
+        assert!(matches!(reply, RunnerHostReply::AuthIdentity { did } if did == CREATED));
         assert_eq!(*asked.lock().unwrap(), vec![call()]);
     }
 
     /// An op that arrives while a call waits is named, and nothing it carries is said.
     #[tokio::test]
     async fn an_op_out_of_turn_is_named_without_what_it_carries() {
-        let (channel, _) = writing(line(RunnerOp::Message { msg: OPENED.into() }));
+        let (channel, _) = writing(line(RunnerOp::Message { msg: CREATED.into() }));
         let err = channel.round_trip(call()).await.unwrap_err();
         assert!(
             err.contains("expected a host reply") && err.contains("Message"),
@@ -468,7 +468,7 @@ mod tests {
     /// answer.
     #[tokio::test]
     async fn a_call_over_a_frame_is_not_sent() {
-        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: opened() }));
+        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: created() }));
         let verb = RunnerFileVerb::Write {
             path: "/notes/a".into(),
             data: vec![0; FRAME_MAX / 4 * 3],
@@ -486,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_over_the_cap_ends_the_channel() {
         let reply = serde_json::to_string(&RunnerMessage {
-            op: RunnerOp::HostReply { reply: opened() },
+            op: RunnerOp::HostReply { reply: created() },
         })
         .unwrap();
         // Spaces before the newline, to `len` bytes with it.
@@ -562,7 +562,7 @@ mod tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
-            user_vfs_path: None,
+            for_a_person: false,
             occupant: true,
             roots: None,
             op: RunnerOp::Launch {
