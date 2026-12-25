@@ -4,8 +4,9 @@
 #![cfg(windows)]
 
 //! The real `kotton-runner`, started inside the Windows sandbox with the grants the
-//! daemon's `runner_profile` names for an ordinary app (`core/app/src/daemon/apps.rs`):
-//! its own image to execute, the component to read, the app's data folder to write.
+//! daemon's `runner_profile` names for an ordinary app (`core/app/src/daemon/apps.rs`): the
+//! component to read and the app's data folder to write, and nothing on its own image. An
+//! entry on the image is held to change nothing.
 
 #[allow(dead_code)] // `whole_world` is for the tests of what a world imports.
 mod guest;
@@ -21,10 +22,23 @@ use kotton_wire::{RunnerInput, RunnerOp, RunnerOutput, SurfaceHandle};
 /// Longer than a debug runner takes to compile a component on a busy machine.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// An app that commits `launched` loads and launches in the container, and the runner ends
-/// well when its input closes.
+/// With an entry on its own image to execute, the component and the data folder.
 #[test]
 fn a_confined_runner_loads_an_app_and_answers() {
+    loads_an_app_and_answers(|runner| Profile::nothing("kotton-runner").executing(runner));
+}
+
+/// **The runner needs no entry on its own image**, which is what lets it start from a place
+/// where the daemon may not change an access list, an installed one.
+#[test]
+fn a_confined_runner_granted_nothing_on_its_own_image_loads_an_app_and_answers() {
+    loads_an_app_and_answers(|_| Profile::nothing("kotton-runner"));
+}
+
+/// An app that commits `launched` loads and launches in the container, and the runner ends
+/// well when its input closes. `on_the_image` begins the profile with what it says of the
+/// runner's image.
+fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
     let runner = Path::new(env!("CARGO_BIN_EXE_kotton-runner"));
     let dir = tempfile::tempdir().unwrap();
     let wasm = dir.path().join("app.wasm");
@@ -50,10 +64,7 @@ fn a_confined_runner_loads_an_app_and_answers() {
         },
     };
 
-    let profile = Profile::nothing("kotton-runner")
-        .executing(runner)
-        .reading(&wasm)
-        .writing(&app_data);
+    let profile = on_the_image(runner).reading(&wasm).writing(&app_data);
     let mut child = spawn_confined(&profile, runner, &["--long-lived"], &[("RUST_LOG", "info")])
         .unwrap_or_else(|e| panic!("the confined runner did not start: {e}"));
 

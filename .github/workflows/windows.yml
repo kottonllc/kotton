@@ -32,7 +32,11 @@
 # What it holds, by test rather than by crate:
 #   - Every target in the workspace compiles, under `-D warnings` (`--all-targets`): the
 #     integration suite's, xtask's and the daemons' included, run or not.
-#   - Every test of the 34 library crates named in their step below runs.
+#   - Every test of the 34 library crates named in their step below runs. Among them,
+#     `-p kotton-app` includes `core/app/tests/windows_launch.rs`, which builds
+#     `tests/fixtures/files-probe` for `wasm32-wasip2` (fetching its crates) and starts the
+#     real `kotton-runner` through the daemon's launch code, inside the sandbox; and
+#     `-p kotton-wasm` includes `core/wasm/tests/runner_confined.rs`.
 #   - The daemons' own unit tests run (`--lib --bins` on kuserd, kdeviced, kvaultd, kquicd and
 #     ksyncd): in-process, no daemon started.
 # What it does not run, and why each:
@@ -46,8 +50,8 @@
 #   - xtask's tests: the gate's own tooling, written for the Linux it runs on. `lint.yml`
 #     runs them on Linux, in `just lint`; here they compile above and do not run.
 #   - kotton-mock-runner (`tests/fixtures/mock-runner`): a fixture binary with no tests.
-#   - The files probe (`tests/fixtures/files-probe`): an app, a workspace of its own built for
-#     `wasm32-wasip2`. Only the integration suite installs it, so it is not built here.
+#   - The files probe (`tests/fixtures/files-probe`), as a target of the workspace's build: it
+#     is an app, a workspace of its own, which `windows_launch.rs` alone builds here (above).
 #
 # `KOTTON_PAIR_LOCAL_ONLY` declares the run same-machine, as `just test` does on
 # Linux: every inbound socket binds loopback and no mDNS advertise is made, so no test raises

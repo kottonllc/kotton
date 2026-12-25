@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One `kotton-runner`, started confined, whichever operating system confines it.
+//!
+//! [`RunnerChild`] is the only way this crate starts a runner. It owns the process, hands out
+//! its three pipes as async streams, and is waited for and killed the same way everywhere.
+//! What differs is how it is started:
+//!
+//! - **Elsewhere than on Windows** it is a `tokio::process::Child`: a command, confined by
+//!   [`confine_runner`](super::apps::confine_runner), then spawned.
+//! - **On Windows** the sandbox comes with the creation, so it is a
+//!   [`kotton_proc::ConfinedChild`]. Any failure to confine it is a failure to start it: there
+//!   is no unconfined spawn on that path to fall back to. Creating one and removing what it was
+//!   granted both block, for as long as a granted folder is large, so both happen on a blocking
+//!   thread. Its pipes are synchronous, so each is read and written on one too, as
+//!   `tokio::process` does with a child's pipes there.
+
+use std::io;
+use std::path::Path;
+use std::process::ExitStatus;
+
+use kotton_wire::RunnerInput;
+
+/// How long the runner is to live, which decides how it is told to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lifetime {
+    /// One input, one answer, and it ends. Dropping it ends it.
+    OneOp,
+    /// An op a line until its standard input closes, which dropping its instance does. On
+    /// Windows dropping it also ends the process: its container cannot outlive this value.
+    UntilClosed,
+}
+
+impl Lifetime {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::OneOp => &[],
+            Self::UntilClosed => &["--long-lived"],
+        }
+    }
+}
+
+/// The user the runner works for, as it is told in its environment.
+const USER_VAR: &str = "KOTTON_USER";
+
+fn not_started(runner: &Path, why: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("spawn kotton-runner ({}): {why}", runner.display()))
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use super::*;
+    use std::process::Stdio;
+
+    pub type RunnerStdin = tokio::process::ChildStdin;
+    pub type RunnerStdout = tokio::process::ChildStdout;
+    pub type RunnerStderr = tokio::process::ChildStderr;
+
+    /// A started runner. See the module documentation.
+    pub(crate) struct RunnerChild(tokio::process::Child);
+
+    impl RunnerChild {
+        /// Start `runner` to run `input`, confined to what `input` may reach, or refuse.
+        pub(crate) async fn start(
+            runner: &Path,
+            input: &RunnerInput,
+            lifetime: Lifetime,
+            user_id: Option<&str>,
+        ) -> io::Result<Self> {
+            let mut cmd = tokio::process::Command::new(runner);
+            cmd.args(lifetime.args())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(lifetime == Lifetime::OneOp);
+            if let Some(uid) = user_id {
+                cmd.env(USER_VAR, uid);
+            }
+            crate::daemon::apps::confine_runner(&mut cmd, runner, input).await?;
+            kotton_proc::spawn_serialised(&mut cmd)
+                .map(Self)
+                .map_err(|e| not_started(runner, e))
+        }
+
+        /// The three pipes, once.
+        pub(crate) fn take_pipes(&mut self) -> Option<(RunnerStdin, RunnerStdout, RunnerStderr)> {
+            Some((self.0.stdin.take()?, self.0.stdout.take()?, self.0.stderr.take()?))
+        }
+
+        pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.0.wait().await
+        }
+
+        /// End the process and wait until it has ended.
+        pub(crate) async fn kill(&mut self) -> io::Result<()> {
+            self.0.kill().await
+        }
+
+        /// `child` in a runner's place, for a test whose subject is what the daemon writes.
+        #[cfg(all(test, unix))]
+        pub(crate) fn standing_in(child: tokio::process::Child) -> Self {
+            Self(child)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::os::windows::process::ExitStatusExt as _;
+
+    use kotton_proc::ConfinedChild;
+    use tokio::fs::File;
+    use tokio::task::spawn_blocking;
+
+    pub type RunnerStdin = File;
+    pub type RunnerStdout = File;
+    pub type RunnerStderr = File;
+
+    /// A started runner. See the module documentation.
+    pub(crate) struct RunnerChild {
+        /// `None` only once dropped.
+        child: Option<ConfinedChild>,
+    }
+
+    impl RunnerChild {
+        /// Start `runner` to run `input`, confined to what `input` may reach, or refuse.
+        pub(crate) async fn start(
+            runner: &Path,
+            input: &RunnerInput,
+            lifetime: Lifetime,
+            user_id: Option<&str>,
+        ) -> io::Result<Self> {
+            let profile = crate::daemon::apps::runner_profile(runner, input).await?;
+            let program = runner.to_path_buf();
+            let user_id = user_id.map(str::to_owned);
+            // The closure returns `Self`, not the bare child, so that a launch abandoned while
+            // this runs still removes the grants off the runtime's workers.
+            let started = spawn_blocking(move || {
+                let envs: Vec<(&str, &str)> =
+                    user_id.as_deref().map(|uid| (USER_VAR, uid)).into_iter().collect();
+                kotton_proc::spawn_confined(&profile, &program, lifetime.args(), &envs)
+                    .map(|child| Self { child: Some(child) })
+            })
+            .await
+            .map_err(io::Error::other)?;
+            started.map_err(|e| not_started(runner, e))
+        }
+
+        /// The three pipes, once.
+        pub(crate) fn take_pipes(&mut self) -> Option<(RunnerStdin, RunnerStdout, RunnerStderr)> {
+            let child = self.child.as_mut()?;
+            Some((
+                File::from_std(child.stdin.take()?),
+                File::from_std(child.stdout.take()?),
+                File::from_std(child.stderr.take()?),
+            ))
+        }
+
+        pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+            let waiter = self.running()?.waiter()?;
+            let code = spawn_blocking(move || waiter.wait()).await.map_err(io::Error::other)??;
+            Ok(ExitStatus::from_raw(code))
+        }
+
+        /// End the process and wait until it has ended.
+        pub(crate) async fn kill(&mut self) -> io::Result<()> {
+            self.running()?.kill()?;
+            self.wait().await.map(|_| ())
+        }
+
+        fn running(&self) -> io::Result<&ConfinedChild> {
+            self.child.as_ref().ok_or_else(|| io::Error::other("the runner has been dropped"))
+        }
+    }
+
+    impl Drop for RunnerChild {
+        fn drop(&mut self) {
+            let Some(mut child) = self.child.take() else {
+                return;
+            };
+            // Here and not on the other thread, so that a read still waiting on one of its
+            // pipes ends now. It does nothing to a runner that has already ended.
+            let ended = child.kill();
+            let remove = move || {
+                if ended.is_ok() {
+                    // Its own exit code where it ended by itself, and 1 where that ended it.
+                    if let Ok(code) = child.wait() {
+                        tracing::debug!(code = %format_args!("{code:#x}"), "kotton-runner ended");
+                    }
+                }
+                drop(child);
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+                Err(_) => remove(),
+            }
+        }
+    }
+}
+
+pub(crate) use platform::RunnerChild;
+pub use platform::{RunnerStderr, RunnerStdin, RunnerStdout};

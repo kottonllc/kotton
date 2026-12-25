@@ -60,6 +60,7 @@ pub const RUST_TREES: &[&str] = &[
     "infra/relay/src",
     "infra/relay/tests",
     "core/app/src",
+    "core/app/tests",
     "core/common/src",
     "core/context/src",
     "core/crypto/src",

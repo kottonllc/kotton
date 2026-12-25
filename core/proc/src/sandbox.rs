@@ -36,22 +36,19 @@
 //! unconfined and logging about it — is the shape that makes a sandbox
 //! decorative.
 //!
-//! The runner's caller refuses on `Unsupported` on Linux and nowhere else, and
-//! the second half is a stated concession rather than this module's policy:
-//! whether §1 reaches every guest app, and so the desktop itself on a platform
-//! with no provider, is an owner decision escalated on
-//! `TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there`, and
-//! until it is made those platforms keep the one layer they always had. This
-//! module answers the same way either way; what a caller does with the answer
-//! is at the call site, where a reader can see it.
+//! The runner's caller refuses too, on Linux and on Windows. On macOS, which has
+//! no provider, it runs the app with wasmtime as the only layer, and that is a
+//! stated concession rather than this module's policy: whether §1 reaches every
+//! guest app there is undecided. This module answers the same way either way;
+//! what a caller does with the answer is at the call site, where a reader can
+//! see it.
 //!
 //! # On Windows the sandbox comes with the spawn
 //!
 //! There a sandbox is attached as the process is created, which a `Command`
 //! cannot carry on stable Rust. So [`confine`] refuses on Windows, and
 //! `spawn_confined`, which exists on Windows alone, creates the child confined
-//! and returns it with its three pipes. Nothing in the daemon calls it yet
-//! (kottonllc/kotton#1128).
+//! and returns it with its three pipes.
 
 #[cfg(windows)]
 use std::fs::File;
@@ -291,9 +288,13 @@ pub fn confine(
 /// image is opened by the caller at creation; the running child can open only
 /// what the profile grants.
 ///
+/// The child's environment is this process's with `envs` over it, as a
+/// `Command`'s is on Linux: a profile says what the child may open, and nothing
+/// about what it is told.
+///
 /// The child's three pipe ends are inheritable for the length of one process
-/// creation, so a caller that starts other processes at the same time by other
-/// means must serialise them with this call.
+/// creation, so a caller starts its other processes through
+/// [`spawn_serialised`](crate::spawn_serialised), which never overlaps this one.
 ///
 /// The call blocks: a grant on a folder writes an entry on every file beneath
 /// it. Returns [`Err`] rather than starting a child that is not confined.

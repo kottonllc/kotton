@@ -51,10 +51,14 @@ impl Process for OsProcess {
             cmd.stdin(Stdio::null());
         }
 
-        let output = cmd
-            .output()
+        // `Command::output`, with its spawn made through the one door.
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let failed = || format!("Failed to execute: {} {:?}", config.command, config.args);
+        let output = crate::spawn_serialised(&mut cmd)
+            .with_context(failed)?
+            .wait_with_output()
             .await
-            .with_context(|| format!("Failed to execute: {} {:?}", config.command, config.args))?;
+            .with_context(failed)?;
 
         Ok(ProcessOutput {
             status: if output.status.success() {
@@ -82,8 +86,7 @@ impl Process for OsProcess {
             cmd.env(key, value);
         }
 
-        let child = cmd
-            .spawn()
+        let child = crate::spawn_serialised(&mut cmd)
             .with_context(|| format!("Failed to spawn: {} {:?}", config.command, config.args))?;
 
         let pid = child

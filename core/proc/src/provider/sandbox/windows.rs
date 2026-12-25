@@ -80,8 +80,8 @@
 //! returns [`SandboxError::Unsupported`], and on Windows this provider owns the
 //! spawn instead: [`spawn_confined`](crate::sandbox::spawn_confined) takes the
 //! profile and the program, and returns the running child with the parent's
-//! ends of its three pipes. Nothing in the daemon calls it yet; that is
-//! kottonllc/kotton#1128.
+//! ends of its three pipes. The daemon starts every runner through it
+//! (`core/app/src/daemon/runner_child.rs`).
 //!
 //! # What this does not do
 //!
@@ -100,9 +100,11 @@
 //!   `measure_granting_and_revoking_a_large_folder` prints what that costs.
 //! - **It names the handles its own child inherits, not another child's.** The
 //!   child's three pipe ends are inheritable for the length of one
-//!   `CreateProcessW` and closed in the parent straight after. A process this
-//!   one starts in that moment by a call that names no handle list, as
-//!   `std::process::Command` is, inherits them too.
+//!   `CreateProcessW` and closed in the parent straight after. A process
+//!   started in that moment by a call that names no handle list, as
+//!   `std::process::Command` is, would inherit them too, so this holds the lock
+//!   [`spawn_serialised`](crate::spawn_serialised) holds, and every other
+//!   process a daemon starts goes through that.
 
 use super::appcontainer::{self, Plan, Target};
 use crate::sandbox::{Profile, SandboxError};
@@ -322,6 +324,10 @@ impl Prepared {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attributes.as_ptr();
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // No other process is created while the child's ends are inheritable. `stdio` is
+        // bound again after the lock so that every path out closes them before it is let go.
+        let creating = crate::spawn::creating();
+        let stdio = stdio;
         if let Some(ends) = &stdio {
             startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             startup.StartupInfo.hStdInput = raw(&ends.stdin);
@@ -360,6 +366,7 @@ impl Prepared {
         // The child has its own now, and while this process holds one too the
         // parent's end never reads an end of file.
         drop(stdio);
+        drop(creating);
         // SAFETY: `CreateProcessW` returned two fresh handles and nothing else
         // owns them.
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };

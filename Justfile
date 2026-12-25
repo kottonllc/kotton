@@ -355,6 +355,10 @@ lint:
     # No code under core/ spells `device add --`, outside tests and comments: the words come from
     # device_add_word, a total map over Posture. A text check; its doc says what it misses.
     cargo xtask device-add-check
+    # Every process code under core/ starts, outside tests, goes through core/proc, whose one lock
+    # keeps a confined child's pipes from any other process on Windows. A text check; its doc
+    # says what it misses.
+    cargo xtask spawn-check
     # An event's carried recovery set is its authorities only where it makes the event's
     # commitment; kotton_crypto::kel_verify::committed_set is that rule, and outside tests nothing
     # else reads the field. A text check; its doc says what it misses.

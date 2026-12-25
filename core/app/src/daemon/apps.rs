@@ -7,6 +7,7 @@
 //! `{base}/apps/{app_id}/app.wasm`.
 
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
+use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
@@ -37,7 +38,6 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
@@ -1409,9 +1409,9 @@ fn now_rfc3339() -> String {
 /// The process is started with `--long-lived`; initialization is sent as a
 /// newline-terminated JSON line, then subsequent messages use `RunnerMessage`.
 pub struct LongLivedInstance {
-    pub stdin: tokio::io::BufWriter<tokio::process::ChildStdin>,
-    pub stdout: BufReader<tokio::process::ChildStdout>,
-    _child: tokio::process::Child,
+    pub stdin: tokio::io::BufWriter<RunnerStdin>,
+    pub stdout: BufReader<RunnerStdout>,
+    _child: RunnerChild,
     /// Every surface this instance holds, launch surface first (RFC-0087).
     ///
     /// Held so the daemon can close the *right* surfaces when the instance ends.
@@ -1578,7 +1578,11 @@ const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
 ///
 /// # What is granted, and what each line costs
 ///
-/// - the runner's own program, or the `execve` is the first thing denied;
+/// - the runner's own program, or the `execve` is the first thing denied.
+///   **Not on Windows**, where nothing is granted on it: the daemon opens the
+///   image as it creates the process, and the runner loads only the system's
+///   libraries after. A grant there is an entry written on the file, which a
+///   daemon run by an ordinary person cannot write on an installed program;
 /// - the component, read-only — the guest's code, which the runner maps;
 /// - the directory the app's SQLite database is in, because SQLite creates and
 ///   deletes `-wal` and `-journal` files beside it and a grant on the file
@@ -1612,6 +1616,9 @@ const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
 /// `Article VIII` says no app reaches the network directly, and
 /// `kotton_proc::Profile` cannot express it.
 ///
+/// **What a profile does not narrow.** On every system the runner's environment is the
+/// daemon's plus what the launch adds, and its working directory is the daemon's.
+///
 /// # Why this is public
 ///
 /// So a test can prove the confinement by running **this** function, not a copy
@@ -1622,9 +1629,9 @@ pub async fn runner_profile(
     runner: &Path,
     input: &RunnerInput,
 ) -> io::Result<kotton_proc::Profile> {
-    let mut profile = kotton_proc::Profile::nothing("kotton-runner")
-        .executing(runner)
-        .reading(&input.wasm_path);
+    let profile = kotton_proc::Profile::nothing("kotton-runner");
+    let profile = if cfg!(windows) { profile } else { profile.executing(runner) };
+    let mut profile = profile.reading(&input.wasm_path);
 
     // The host owns placement (RFC-0058), so the host makes the directory. The
     // runner's own `create_dir_all` still runs and is a no-op.
@@ -1678,29 +1685,28 @@ pub async fn runner_profile(
 
 /// Confine `cmd` to what a runner carrying `input` may reach, or refuse.
 ///
-/// Where `core/proc` has a provider — Linux today — there is no third answer:
-/// a kernel that will not enforce the profile, a grant that names nothing, or
-/// a refused rule is a refused launch, and the error says why.
+/// Where `core/proc` has a provider there is no third answer: a kernel that
+/// will not enforce the profile, a grant that names nothing, or a refused rule
+/// is a refused launch, and the error says why.
 ///
-/// **Where it has none, the answer depends on the operating system**
-/// ([`on_unsupported`]). On Linux it is a refusal: a Linux build on an
-/// architecture `core/proc` has no filter for (anything but x86-64 and
-/// aarch64) gets `SandboxError::Unsupported` from the provider `cfg` selects,
-/// and the escalation's default says every Linux spawn the kernel cannot
-/// confine is refused. Everywhere else the runner is spawned with wasmtime as
-/// its only layer, which is what every platform had before this function
-/// existed. That is a concession and it is on the record rather than in this
-/// comment alone: `DEC-0074` §1 rules that an *inference engine* Kotton cannot
-/// confine does not run, and `supervise_kinferd` holds that line on every
-/// platform. Whether the same refusal extends to every guest app — which on
-/// macOS and Windows means the desktop itself, since the shell is a guest — is
-/// a product decision nobody has made, escalated on
-/// `TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there`
-/// with this as its default. It is not a setting: `Unsupported` is only ever
-/// built by the provider for a platform with no sandbox.
+/// **Not compiled on Windows.** The sandbox there comes with the creation of
+/// the process, which a command cannot carry, so [`RunnerChild`] starts the
+/// runner with the same [`runner_profile`] through
+/// `kotton_proc::spawn_confined`. A runner starts inside the operating system's
+/// sandbox there or not at all: any error is a failed launch.
+///
+/// **Where `core/proc` has none, the answer depends on the operating system**
+/// ([`on_unsupported`]). A Linux build on an architecture with no filter
+/// (anything but x86-64 and aarch64) refuses. macOS has no provider, and the
+/// runner is spawned there with wasmtime as its only layer and a warning in the
+/// daemon's log. That is a concession, and whether it stands is undecided. It
+/// is not `kinferd`'s: `supervise_kinferd` refuses to start an inference engine
+/// it cannot confine on every platform. Nor is it a setting: `Unsupported` is
+/// only ever built by the provider for a platform with no sandbox.
 ///
 /// Public for the reason [`runner_profile`] is: the test spawns a process
 /// through this call rather than through a second copy of it.
+#[cfg(not(windows))]
 pub async fn confine_runner(
     cmd: &mut tokio::process::Command,
     runner: &Path,
@@ -1716,22 +1722,20 @@ pub async fn confine_runner(
 
 /// What [`confine_runner`] does when `core/proc` has no sandbox for `os`.
 ///
-/// On Linux, refuse: the escalation's default says every Linux spawn the
-/// kernel cannot confine is refused, and a Linux build reaches this only on an
-/// architecture the seccomp filter is not compiled for. Elsewhere, spawn with
-/// wasmtime as the only layer and say so, which is that same default's other
-/// half (`TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there`).
-/// Keyed on the error's `os` rather than on a `cfg`, so that both halves are
-/// something a test on any one machine can call.
+/// Refuse on Linux and on Windows, where a runner starts confined or not at
+/// all. Elsewhere, which is macOS, spawn with wasmtime as the only layer and
+/// say so. Nothing on Windows calls this; it answers for Windows so that the
+/// systems that run with a warning are listed in one place, and that one is not
+/// among them. Keyed on the error's `os` rather than on a `cfg`, so that each
+/// answer is something a test on any one machine can call.
+#[cfg(any(not(windows), test))]
 fn on_unsupported(os: &str, refusal: &kotton_proc::SandboxError) -> io::Result<()> {
-    if os == "linux" {
+    if matches!(os, "linux" | "windows") {
         return Err(io::Error::other(refusal.to_string()));
     }
     tracing::warn!(
         "kotton-runner is not confined by the operating system on {os}: core/proc has \
-         no sandbox for this platform, so this app runs with wasmtime as its only \
-         layer (escalated on \
-         TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there)"
+         no sandbox for this platform, so this app runs with wasmtime as its only layer"
     );
     Ok(())
 }
@@ -1750,21 +1754,12 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
     let input_json = serde_json::to_vec(&input)
         .map_err(|e| io::Error::other(format!("serialize runner input: {e}")))?;
 
-    let mut cmd = tokio::process::Command::new(runner);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // If the daemon task is dropped (e.g. connection closed), reap the child.
-        .kill_on_drop(true);
-    confine_runner(&mut cmd, runner, &input).await?;
-
-    let mut child = cmd.spawn().map_err(|e| {
-        io::Error::other(format!("spawn kotton-runner ({}): {e}", runner.display()))
-    })?;
+    // If the daemon task is dropped (e.g. connection closed), the child is killed and reaped.
+    let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp, None).await?;
+    let (stdin, mut stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Write input JSON to stdin, then close to signal EOF.
     {
-        let stdin = child.stdin.take().expect("stdin was piped");
         let mut writer = tokio::io::BufWriter::new(stdin);
         writer.write_all(&input_json).await?;
         writer.flush().await?;
@@ -1772,8 +1767,6 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 
     // Read stdout/stderr concurrently (avoids a pipe-buffer deadlock), each
     // capped, then reap the child — all under a single wall-clock deadline.
-    let mut stdout = child.stdout.take().expect("stdout was piped");
-    let mut stderr = child.stderr.take().expect("stderr was piped");
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let run = async {
@@ -3243,7 +3236,7 @@ async fn launch_instance(
 /// teardown ended and its spawn starts.
 ///
 /// Split from the spawn so that what the runner is handed can be read without
-/// running one. The runner is spawned confined (`confine_runner`), and a test
+/// running one. The runner is spawned confined (`RunnerChild`), and a test
 /// double that is a shell script cannot start there — its interpreter is
 /// outside the profile, as it should be — so the one test that read the init
 /// frame back off a script's stdin reads this instead. Same value, one step
@@ -4979,37 +4972,20 @@ async fn open_long_lived_runner(
     };
 
     let runner = host.runner();
-    let mut cmd = tokio::process::Command::new(runner);
-    cmd.arg("--long-lived")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Expose the user identity to the runner so its `files`/`schema` host functions
+    // The user is named to the runner so its `files`/`schema` host functions
     // resolve against the right user's VFS without an explicit --user flag.
-    if let Some(uid) = user_id {
-        cmd.env("KOTTON_USER", uid);
-    }
-    // Confined before it is spawned, and a refusal is a failed spawn: the
-    // launch surface goes back to the caller exactly as it would for a runner
-    // binary that is not there (DEC-0074 §1, `confine_runner`).
-    if let Err(e) = confine_runner(&mut cmd, runner, &init_input).await {
-        return Err((e, vec![surface]));
-    }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return Err((
-                io::Error::other(format!("spawn kotton-runner ({}): {e}", runner.display())),
-                vec![surface],
-            ))
-        }
-    };
-
-    let stdin = child.stdin.take().expect("stdin was piped");
-    let stdout = child.stdout.take().expect("stdout was piped");
+    //
+    // A runner that cannot be confined is a failed spawn: the launch surface
+    // goes back to the caller exactly as it would for a runner binary that is
+    // not there.
+    let mut child =
+        match RunnerChild::start(runner, &init_input, Lifetime::UntilClosed, user_id).await {
+            Ok(child) => child,
+            Err(e) => return Err((e, vec![surface])),
+        };
+    let (stdin, stdout, stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Drain the runner's stderr asynchronously, logging each line.
-    let stderr = child.stderr.take().expect("stderr was piped");
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt as _, BufReader};
         let mut lines = BufReader::new(stderr).lines();
@@ -9118,15 +9094,15 @@ desc    = "The folder this editor reads and saves files in."
             .arg("-c")
             .arg(r#"IFS= read -r frame; printf '%s\n' "$frame" > "$0"; echo '{}'"#)
             .arg(heard)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("a shell to stand for the first instance");
         LongLivedInstance {
             stdin: tokio::io::BufWriter::new(child.stdin.take().expect("piped")),
             stdout: BufReader::new(child.stdout.take().expect("piped")),
-            _child: child,
+            _child: RunnerChild::standing_in(child),
             surfaces,
             app_id: app_id.to_owned(),
             title: "Editor".to_owned(),
@@ -9582,7 +9558,7 @@ mod bound_from_record_tests {
 
 #[cfg(test)]
 mod unconfinable_runner_tests {
-    use super::on_unsupported;
+    use super::{on_unsupported, runner_profile, RunnerInput, RunnerOp};
     use kotton_proc::SandboxError;
 
     fn refusal(os: &'static str) -> SandboxError {
@@ -9603,13 +9579,48 @@ mod unconfinable_runner_tests {
         assert!(err.to_string().contains("cannot be confined on linux"), "{err}");
     }
 
-    /// Everywhere else the concession stands: wasmtime is the only layer, and
-    /// the launch goes ahead.
+    /// Windows is refused too: a runner there starts inside the operating
+    /// system's sandbox or not at all.
     #[test]
-    fn elsewhere_an_unconfinable_runner_still_launches() {
-        for os in ["windows", "macos"] {
-            assert!(on_unsupported(os, &refusal(os)).is_ok(), "{os}");
-        }
+    fn a_windows_runner_that_cannot_be_confined_is_refused() {
+        let err = on_unsupported("windows", &refusal("windows")).expect_err("refused on Windows");
+        assert!(err.to_string().contains("cannot be confined on windows"), "{err}");
+    }
+
+    /// The runner's own image is granted where the kernel checks it as the
+    /// runner starts, and on Windows, where the daemon opens it, not at all: a
+    /// grant there writes on a file an ordinary person's daemon may not change.
+    #[tokio::test]
+    async fn the_runners_image_is_granted_everywhere_but_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = RunnerInput {
+            manifest_toml: String::new(),
+            wasm_path: dir.path().join("app.wasm").to_string_lossy().into_owned(),
+            app_data_path: dir.path().join("data/app.db").to_string_lossy().into_owned(),
+            envelopes: vec![],
+            approved: vec![],
+            revoked_ids: vec![],
+            trusted_issuers: vec![],
+            kel_keys: vec![],
+            user_vfs_path: None,
+            occupant: false,
+            roots: None,
+            op: RunnerOp::Terminate,
+        };
+        let runner = dir.path().join("kotton-runner");
+        let profile = runner_profile(&runner, &input).await.unwrap();
+        let on_the_image: Vec<_> =
+            profile.grants().iter().filter(|g| g.path == runner).map(|g| g.reach).collect();
+        let expected = if cfg!(windows) { vec![] } else { vec![kotton_proc::Reach::Execute] };
+        assert_eq!(on_the_image, expected);
+        assert_eq!(profile.grants().len(), 2 + expected.len(), "the body, the data folder: {profile:?}");
+    }
+
+    /// On macOS, which has no provider, the concession stands: wasmtime is the
+    /// only layer, and the launch goes ahead.
+    #[test]
+    fn a_macos_runner_still_launches_with_one_layer() {
+        assert!(on_unsupported("macos", &refusal("macos")).is_ok());
     }
 }
 
