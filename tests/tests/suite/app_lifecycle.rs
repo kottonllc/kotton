@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration tests — app lifecycle
 //!
-//! Covers: install, list, reinstall (upsert), uninstall, and error cases for
+//! Covers: install, list, update, uninstall, and error cases for
 //! launch and message against an unknown app.
 //!
 //! Launch and message against a real WASM module (including long-lived mode)
@@ -88,43 +88,20 @@ async fn installed_app_appears_in_list() {
     assert_eq!(app.version, "0.1.0");
 }
 
-/// Installing the same app_id a second time replaces the existing row (upsert).
+/// The same publisher's install over an installed id is an update: one row, at the new version.
 #[tokio::test]
-async fn reinstall_same_id_replaces_existing() {
+async fn an_update_by_the_same_publisher_replaces_the_row() {
     let mut env = TestEnv::spawn_authed().await;
-
-    env.client
-        .app_install_approving_all(USER, SIMPLE_MANIFEST.to_string(), STUB_WASM.to_vec())
-        .await
-        .expect("first install");
-
-    let updated_manifest = r#"
-[app]
-id      = "sh.kotton.test-lifecycle"
-name    = "Lifecycle Test App v2"
-version = "0.2.0"
-"#;
-
-    env.client
-        .app_install_approving_all(USER, updated_manifest.to_string(), STUB_WASM.to_vec())
-        .await
-        .expect("second install (update)");
+    let updated = SIGNED_MANIFEST.replace("0.3.0", "0.4.0");
+    for manifest in [SIGNED_MANIFEST, &updated] {
+        let signed = kotton_app::app_signature::signed_manifest(manifest, STUB_WASM, &a_publisher(21)).unwrap();
+        env.client.app_install_approving_all(USER, signed, STUB_WASM.to_vec()).await.expect("app_install");
+    }
 
     let apps = env.client.app_list().await.expect("app_list");
-    let matching: Vec<_> = apps
-        .iter()
-        .filter(|a| a.app_id == "sh.kotton.test-lifecycle")
-        .collect();
-
-    assert_eq!(
-        matching.len(),
-        1,
-        "reinstall should not duplicate the entry; list: {apps:?}"
-    );
-    assert_eq!(
-        matching[0].version, "0.2.0",
-        "version should reflect the updated manifest"
-    );
+    let versions: Vec<_> =
+        apps.iter().filter(|a| a.app_id == "sh.kotton.test-signed").map(|a| a.version.as_str()).collect();
+    assert_eq!(versions, ["0.4.0"], "one entry, at the update's version; list: {apps:?}");
 }
 
 // ── uninstall ─────────────────────────────────────────────────────────────────

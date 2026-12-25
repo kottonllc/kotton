@@ -173,7 +173,7 @@ USAGE:
   app launch <id> [key=value …] launch an installed app with optional args
   app install <path>            install a web bundle (production)
   app dev <path>                register a live dev bundle (shows '(dev)' in list)
-  app rm <id>                   remove an installed app
+  app rm <id>                   remove an installed app and its data
   app build <path>              build logic/ (cargo component) and ui/ (pnpm build)
   app set-role <role> <id>      assign a named system role to an app id
   app verify <id>               re-hash the WASM binary and check integrity

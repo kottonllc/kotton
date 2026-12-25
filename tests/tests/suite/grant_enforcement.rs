@@ -131,10 +131,10 @@ async fn install_without_user_succeeds_gracefully() {
     assert!(apps.iter().any(|a| a.app_id == app_id));
 }
 
-/// Installing the same app twice succeeds (daemon upserts the registry row).
-/// The second call should return the same app_id without error.
+/// An unsigned app over an installed id is refused, telling the person to uninstall it first,
+/// and the one installed stays the only entry.
 #[tokio::test]
-async fn install_duplicate_app_idempotent() {
+async fn an_unsigned_install_over_an_installed_id_is_refused() {
     let mut env = TestEnv::spawn_authed().await;
 
     env.client
@@ -142,20 +142,20 @@ async fn install_duplicate_app_idempotent() {
         .await
         .expect("first install");
 
-    // Second install: daemon uses INSERT OR REPLACE, so this must also succeed.
-    env.client
+    let err = env
+        .client
         .app_install_approving_all("", NO_CAPS_MANIFEST.to_string(), STUB_WASM.to_vec())
         .await
-        .expect("second install of same app_id should succeed (upsert)");
+        .expect_err("an unsigned install over an installed id");
+    assert!(err.to_string().contains("app rm sh.kotton.test-nocaps"), "{err}");
 
-    // Only one app in the list after two installs.
     let apps = env.client.app_list().await.expect("app_list");
     assert_eq!(
         apps.iter()
             .filter(|a| a.app_id == "sh.kotton.test-nocaps")
             .count(),
         1,
-        "duplicate install should result in exactly one registry entry"
+        "the installed app stays the one entry"
     );
 }
 

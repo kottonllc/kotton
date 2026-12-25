@@ -1748,8 +1748,8 @@ pub enum UserRequest {
     },
     /// Uninstall a previously installed app.
     ///
-    /// Removes any `.wasm` file, the `app_registry` row, and all handler
-    /// registry entries for this app.
+    /// Removes the app's data, any `.wasm` file, the `app_registry` row, and all
+    /// handler registry entries and grants for this app.
     AppUninstall {
         app_id: String,
     },

@@ -727,6 +727,16 @@ async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
     }
 }
 
+/// End the live instance of `app_id`, if there is one, sending it on-terminate.
+async fn end_the_live_instance(
+    live_instances: &tokio::sync::Mutex<std::collections::HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>,
+    app_id: &str,
+) {
+    if let Some(mut instance) = live_instances.lock().await.remove(app_id) {
+        kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
+    }
+}
+
 /// What a verb does when the session it was passed on ends while it runs, the
 /// answer [`kind_of`] gives for each verb.
 ///
@@ -925,13 +935,13 @@ kinds! {
     GetHandlerFor => WritesNothing,
     ListHandlers => WritesNothing,
     SetDefaultHandler => RunsToItsEnd("clears the default, then names the new one"),
-    AppInstall => RunsToItsEnd("writes the app's files, its row, its handlers and its grants"),
+    AppInstall => RunsToItsEnd("removes the id's grants, writes the app's files, its row, its handlers and its grants, then stops the instance that is live"),
     AppGrants => WritesNothing,
     AppInstallPreview => WritesNothing,
-    AppUninstall => RunsToItsEnd("stops the app, then removes its row, its files, its handlers and its grants"),
+    AppUninstall => RunsToItsEnd("stops the app, then removes its data, its row, its files, its handlers and its grants"),
     AppVerify => WritesNothing,
     AppList => WritesNothing,
-    AppRegisterBundle => WritesOnce("one insert or replace; said again it writes the same row"),
+    AppRegisterBundle => RunsToItsEnd("removes the id's grants, writes its row, then stops the instance that is live"),
     AppGetBundlePath => WritesNothing,
     AppLaunch => RunsToItsEnd("starts an instance and enters it among the live ones, and the app writes through its host"),
     AppMessage => RunsToItsEnd("takes the instance out of the live ones and puts it back, and the app writes through its host"),
@@ -2553,7 +2563,7 @@ async fn answer_request(
                 )
                 .map_err(std::io::Error::other)?
             };
-            kotton_app::daemon::apps::app_install(
+            let installed = kotton_app::daemon::apps::app_install(
                 &user_db,
                 base,
                 &user_id,
@@ -2563,13 +2573,17 @@ async fn answer_request(
                 runtime.secrets(),
                 approved,
             )
-            .await
+            .await?;
+            // An app reaches what a person approved for it: an instance that is live holds the
+            // body and the reach it started with, so an update ends it, as an uninstall does.
+            if let UserResponse::AppInstalled { app_id, .. } = &installed {
+                end_the_live_instance(&live_instances, app_id).await;
+            }
+            Ok(installed)
         }
         UserRequest::AppUninstall { app_id } => {
             // If a long-lived runner is active, send on-terminate before uninstalling.
-            if let Some(mut instance) = live_instances.lock().await.remove(&app_id) {
-                kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
-            }
+            end_the_live_instance(&live_instances, &app_id).await;
             let user_db =
                 session_db().await?;
             kotton_app::daemon::apps::app_uninstall(&user_db, base, app_id).await
@@ -2597,7 +2611,7 @@ async fn answer_request(
         } => {
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_register_bundle(
+            let registered = kotton_app::daemon::apps::app_register_bundle(
                 &user_db,
                 app_id,
                 name,
@@ -2606,7 +2620,12 @@ async fn answer_request(
                 bundle_path,
                 dev,
             )
-            .await
+            .await?;
+            // A bundle that replaces its own row is an update, as in `AppInstall` above.
+            if let UserResponse::AppBundleRegistered { app_id } = &registered {
+                end_the_live_instance(&live_instances, app_id).await;
+            }
+            Ok(registered)
         }
         UserRequest::AppGetBundlePath { app_id } => {
             let user_db =
@@ -3783,7 +3802,7 @@ mod kinds_tests {
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
                 "WebShellSet", "BrowserDeviceRevoke", "RecordInsert", "RecordDelete", "Import",
                 "SchemaRegister", "UnregisterHandler", "SetDefaultHandler", "AppInstall",
-                "AppUninstall", "AppLaunch",
+                "AppUninstall", "AppRegisterBundle", "AppLaunch",
                 "AppMessage", "ContactAdd", "MessageSend", "MessageChannelSend",
                 "MessageChannelCreate", "MessageChannelGrantKey", "MessageChannelRemoveMember",
                 "MessageChannelLeave", "MessageMarkRead", "WindowOpened", "WindowClosed"
