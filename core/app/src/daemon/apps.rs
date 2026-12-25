@@ -19,7 +19,7 @@ use kotton_grant::daemon::db::grant_db;
 use kotton_schemas::{AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget};
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::did::Did;
-use kotton_wire::ipc::{unasked, SecretText, UserResponse};
+use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
@@ -238,63 +238,38 @@ pub trait PersonalTree: Send + Sync {
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
 }
 
-/// The pre-auth verbs, as the daemon's side of the occupant channel (DEC-0045).
+/// What the desk may ask, as the daemon's side of its channel (DEC-0045).
 ///
 /// **A separate trait from [`AppHost`] on purpose.** `AppHost` is handed to
-/// every app handler in this file; putting identity creation on it would make
-/// "who can mint a user" a question about which call site remembered to check,
+/// every app handler in this file; putting a person's name and devices on it would
+/// make "who may read them" a question about which call site remembered to check,
 /// across a dozen of them. This one is handed only where an occupant's host
 /// call is being serviced. [`app_input_event`] and friends are lent it for whichever
 /// app they reach, and the daemon answers a desk call from it only for the instance
 /// it started as the desk ([`drain_until_result`]).
 ///
 /// Errors are [`RunnerAuthError`] rather than `io::Error` because the guest
-/// branches on them: a wrong passphrase asks the person to retype, no identity
-/// routes to the welcome screen. Classification is the daemon's job — it is the
-/// only side that knows — and this is where it happens.
+/// branches on them: several identities is a case of the contract's and the rest are
+/// words. Classification is the daemon's job — it is the only side that knows — and
+/// this is where it happens.
 #[async_trait::async_trait]
 pub trait OccupantHost: Send + Sync {
-    /// Create an identity called `display_name` on this device and return its DID.
-    ///
-    /// The name is stored beside an id the daemon mints; the guest never
-    /// learns or picks the id (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    /// An empty name is no name.
-    ///
-    /// No phrase crosses this boundary any more, because creation mints none: an
-    /// identity starts with a random key and no recovery authority.
-    async fn create_identity(
-        &self,
-        passphrase: &str,
-        display_name: &str,
-    ) -> Result<String, RunnerAuthError>;
-
     /// Change what this device calls the one identity it holds. Empty clears
     /// it. The daemon refuses it unless that person is unlocked.
     async fn set_display_name(&self, name: &str) -> Result<(), RunnerAuthError>;
 
-    /// Unlock an existing identity, returning a session token.
-    async fn unlock(&self, passphrase: &str) -> Result<String, RunnerAuthError>;
-
-    /// A credential this device will accept. Infallible: it is a draw from a
-    /// fixed list, so there is nothing for it to fail at and nothing to refuse.
-    async fn suggest_credential(&self) -> String;
-
-    /// Which identity this device holds — readable before it is unlocked.
+    /// Which identity this device holds.
     ///
-    /// Fallible where `suggest_credential` is not, because there is something to
-    /// refuse: a device with no identity yet, and a device with several, where
-    /// answering would mean picking one for the person.
+    /// Fallible, because there is something to refuse: a device with no identity, and
+    /// one with several, where answering would mean picking one for the person.
     async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError>;
-
-    /// Unlock a named identity with a device PIN, returning a session token.
-    async fn unlock_with_pin(&self, user_id: &str, pin: &str) -> Result<String, RunnerAuthError>;
 
     /// Every device paired to this account.
     ///
-    /// On this trait rather than `AppHost` for the same reason identity creation
-    /// is: a device roster is the shape of the account — who may act as you —
-    /// and "who can read or revoke that" should be answered by which host was
-    /// handed over, not by which call site remembered to check.
+    /// On this trait rather than `AppHost` because a device roster is the shape
+    /// of the account — who may act as you — and "who can read that" should be
+    /// answered by which host was handed over, not by which call site
+    /// remembered to check.
     async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String>;
 
     /// Every browser admitted for this person, oldest first.
@@ -388,36 +363,14 @@ async fn service_host_call(
         }
     };
     let reply = match verb {
-        RunnerAuthVerb::SuggestCredential => RunnerHostReply::AuthCredentialSuggestion {
-            credential: SecretText::new(host.suggest_credential().await),
-        },
         RunnerAuthVerb::ReadIdentity => match host.read_identity().await {
             Ok(identity) => RunnerHostReply::AuthIdentityRead { identity },
-            Err(error) => RunnerHostReply::AuthFailed { error },
-        },
-        RunnerAuthVerb::CreateIdentity {
-            passphrase,
-            display_name,
-        } => match host.create_identity(passphrase.expose(), &display_name).await {
-            Ok(did) => RunnerHostReply::AuthIdentity { did },
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
         RunnerAuthVerb::SetDisplayName { name } => match host.set_display_name(&name).await {
             Ok(()) => RunnerHostReply::AuthDisplayNameSet,
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
-        // A passphrase and a PIN leave `SecretText` here, at the call that
-        // checks them, and the token that answers goes back in one.
-        RunnerAuthVerb::Unlock { passphrase } => match host.unlock(passphrase.expose()).await {
-            Ok(token) => RunnerHostReply::AuthSession { token: SecretText::new(token) },
-            Err(error) => RunnerHostReply::AuthFailed { error },
-        },
-        RunnerAuthVerb::UnlockWithPin { user_id, pin } => {
-            match host.unlock_with_pin(&user_id, pin.expose()).await {
-                Ok(token) => RunnerHostReply::AuthSession { token: SecretText::new(token) },
-                Err(error) => RunnerHostReply::AuthFailed { error },
-            }
-        }
     };
     Ok(reply)
 }
@@ -3528,8 +3481,8 @@ async fn open_long_lived_runner(
         surfaces: vec![surface],
         app_id: app_id.to_string(),
         title: title.to_string(),
-        // The person's own `app_roles` row, as the launch already read it. Not a
-        // second source: `input.occupant` is the same value the runner was told,
+        // Whether the daemon started this as the desk. Not a second source:
+        // `input.occupant` is the same value the runner was told,
         // so the daemon and the guest's world cannot disagree about it.
         designated: init_input.occupant,
         // Not a second source either: it is the same value the runner was told,
@@ -4279,22 +4232,10 @@ mod host_call_tests {
 
     #[async_trait::async_trait]
     impl OccupantHost for Spy {
-        async fn create_identity(&self, _p: &str, _n: &str) -> Result<String, RunnerAuthError> {
-            unreachable!("not exercised by these tests")
-        }
         async fn set_display_name(&self, _n: &str) -> Result<(), RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn unlock(&self, _p: &str) -> Result<String, RunnerAuthError> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn suggest_credential(&self) -> String {
-            unreachable!("not exercised by these tests")
-        }
         async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn unlock_with_pin(&self, _u: &str, _p: &str) -> Result<String, RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
         async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {

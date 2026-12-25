@@ -137,11 +137,8 @@ async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
         &ctx.sessions,
         &ctx.base,
         &ctx.db,
-        &ctx.record_stores,
         &ctx.ceremonies,
         &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
         &ctx.device_db,
         &ctx.connected_peers,
     );

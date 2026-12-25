@@ -142,7 +142,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_channel::test_daemon::{answering, names_only, created, CREATED};
+    use crate::host_channel::test_daemon::{answering, names_only, person, PERSON};
 
     /// A reply this port did not ask for is named, and nothing it holds is said. A
     /// surface handle is among what is not said: an app holds a surface as a resource
@@ -150,11 +150,11 @@ mod tests {
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
         let held = SurfaceHandle::mint();
-        let err = StdioSurfacePort::new(answering(created()))
+        let err = StdioSurfacePort::new(answering(person()))
             .close(held)
             .await
             .unwrap_err();
-        names_only(&err, "surface.close", "AuthIdentity", &[CREATED]);
+        names_only(&err, "surface.close", "AuthIdentityRead", &[PERSON]);
 
         let minted = SurfaceHandle::mint();
         let value = serde_json::to_string(&minted).unwrap();

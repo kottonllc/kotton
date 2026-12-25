@@ -214,11 +214,9 @@ under the desk's id is an app like any other. Where there is no desk there, the 
 - Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
   it is sent the person's public keys and the grants they signed, and both carry the person's
   identifier. The app inside it is told none of it.
-- The runner's wire carries the calls the two worlds have, and three no world has: making an
-  identity, unlocking one and suggesting a passphrase are still named on it, and the daemon
-  still answers them to the desk. No runner here makes them. They go before the switch is
-  turned on. A frame naming anything else is refused where it is
-  read.
+- The runner's wire carries the calls the two worlds have and no other: it has no frame that
+  makes an identity, unlocks one or suggests a passphrase. A frame naming anything else is
+  refused where it is read.
 - The daemon runs the `kotton-runner` beside its own executable, and nothing in its environment
   names another.
 - The compositor is in `kotton-compositor` and the app kit in `kotton-sdk`. The desk and Files

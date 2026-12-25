@@ -6,9 +6,8 @@
 //! that carries the rest of it, and each device's `display_name` is a copy of
 //! that record. So a device admitted to the identity after the name was set
 //! greets the person by it without asking, and a rename in Settings on one
-//! device is followed by the other. The assertion is the launch argument of the
-//! app the person designated `shell`: the desk is told who it is running for,
-//! and no other app is.
+//! device is followed by the other. The assertion is what the desk is answered when it
+//! asks who the person is (`identity.read-identity`), which no other app can ask.
 //!
 //! Two in-process daemons on loopback and the person's drive: E holds the
 //! identity and enrols a vault as the drive, N joins it through the real
@@ -25,7 +24,7 @@ use kotton_sys::secret::SecretsStore;
 use kuserd::DeviceDaemon;
 use std::sync::Arc;
 
-use crate::common::{connect_when_ready, enroll_streamed, unique_ipc, wait_for_daemon, InstallApprovingAll as _};
+use crate::common::{connect_when_ready, enroll_streamed, unique_ipc, wait_for_daemon};
 
 fn init_crypto() {
     use std::sync::Once;
@@ -35,37 +34,21 @@ fn init_crypto() {
     });
 }
 
-/// Minimal valid WASM magic bytes: the mock runner reports the launch without
-/// running anything. Long-lived, because that is the mode in which the mock's
-/// `report-input` paints the launch arguments back.
-const STUB_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-const PROBE_MANIFEST: &str = r#"
-[app]
-id      = "sh.kotton.test-name-travels"
-name    = "Name Travels Probe"
-version = "0.1.0"
-kind    = "long-lived"
-"#;
-
-/// The `display_name` a launch of the desk on `client` is handed, read off the mock
-/// runner's `report-input` frame.
-async fn launched_display_name(client: &mut kotton::KottonClient, app_id: &str) -> Option<String> {
-    let launched = client.app_launch(app_id, vec![]).await.expect("app_launch on N");
-    let patch = launched.patches.first().unwrap_or_else(|| panic!("the mock paints its launch frame: {launched:?}"));
-    let report: serde_json::Value =
-        serde_json::from_slice(&patch[1..]).expect("the mock paints raw JSON (format version 0x00)");
-    report["launch_args"]
-        .as_array()
-        .expect("launch args")
-        .iter()
-        .find(|pair| pair[0] == "display_name")
-        .and_then(|pair| pair[1].as_str())
-        .map(str::to_owned)
+/// What the desk on `daemon` is told the person is called, or `None` where it is told no name.
+///
+/// A device lists the person it joined in its registry when a sync first brings their name, so
+/// until then the answer is that it holds no identity.
+async fn the_desk_reads(daemon: &DeviceDaemon) -> Option<String> {
+    use kotton_app::daemon::apps::OccupantHost as _;
+    match daemon.occupant_host().read_identity().await {
+        Ok(identity) => identity.display_name,
+        Err(kotton_wire::runner::RunnerAuthError::NoIdentity) => None,
+        Err(e) => panic!("the desk was refused: {e:?}"),
+    }
 }
 
 /// Every file under `base` whose bytes hold `name`, other than the one copy
-/// that is meant to: `device/users.json`, which the lock screen reads before
+/// that is meant to: `device/users.json`, which the window reads before
 /// anything of the person's is unlocked and which holds the name exactly as it
 /// holds the id beside it. Everything else on the device — the store the
 /// record rests in and every blob sync brought — must hold it only sealed.
@@ -101,34 +84,16 @@ fn files_holding_in_the_clear(base: &std::path::Path, name: &str) -> Vec<std::pa
 ///
 /// E creates the identity, and the person sets their name in Settings. N joins
 /// the identity; nothing on N is told the name. N pulls from E — the sync that
-/// carries the person's members — and the launch that follows on N carries
-/// `display_name` = the name. Then the person renames themselves on E, N pulls
-/// again, and N's next launch carries the new name.
+/// carries the person's members — and the desk on N is then answered the name.
+/// Then the person renames themselves on E, N pulls again, and N's desk is
+/// answered the new one.
 ///
-/// Before the pull N's launch carries no name, which is what makes the pull the
+/// Before the pull N's desk is answered no name, which is what makes the pull the
 /// thing that brought it: nothing but the sealed record could have.
 #[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_has() {
     use kotton_app::daemon::apps::OccupantHost as _;
     init_crypto();
-
-    // SAFETY: `#[serial_test::serial]` means nothing else is running; removed
-    // before the assertions so a panic cannot leave it set.
-    unsafe {
-        std::env::set_var("MOCK_RUNNER_MODE", "report-input");
-    }
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: as above.
-            unsafe {
-                std::env::remove_var("MOCK_RUNNER_MODE");
-            }
-        }
-    }
-    let _restore = Restore;
 
     // ── E: the device that holds the identity, dialable for N's pull ─────────
     let base_e = tempfile::tempdir().expect("base_e");
@@ -147,8 +112,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
     let daemon_n = Arc::new(
         DeviceDaemon::new_with_base_and_secrets(base_n.path().to_owned(), ipc_n.clone(), secrets_n)
             .await
-            .expect("daemon N")
-            .with_runner(std::path::PathBuf::from(crate::common::mock_runner_bin())),
+            .expect("daemon N"),
     );
 
     let _serving_e = tokio::spawn({
@@ -189,13 +153,8 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
     let (mut client_e, mut client_n, _node_n) =
         enroll_streamed(client_e, client_n, "alice", "device-n", Posture::Full).await;
 
-    let (app_id, _, _) = client_n
-        .app_install_approving_all("", PROBE_MANIFEST.to_string(), STUB_WASM.to_vec())
-        .await
-        .expect("install the launch probe on N");
-    client_n.app_set_role("shell", &app_id).await.expect("the probe is N's desk");
     assert_eq!(
-        launched_display_name(&mut client_n, &app_id).await,
+        the_desk_reads(&daemon_n).await,
         None,
         "N was handed a name before anything of the person's reached it"
     );
@@ -212,7 +171,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
         .expect("N pulls from the drive");
 
     assert_eq!(
-        launched_display_name(&mut client_n, &app_id).await.as_deref(),
+        the_desk_reads(&daemon_n).await.as_deref(),
         Some("Quillon"),
         "the joined device greets the person by the name they already have"
     );
@@ -247,7 +206,7 @@ async fn a_second_device_admitted_to_an_identity_is_handed_the_name_it_already_h
         .await
         .expect("N pulls from the drive again");
     assert_eq!(
-        launched_display_name(&mut client_n, &app_id).await.as_deref(),
+        the_desk_reads(&daemon_n).await.as_deref(),
         Some("Quillon Ybarra"),
         "N follows the rename made on E"
     );

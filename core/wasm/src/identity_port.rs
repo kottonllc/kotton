@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Who this device belongs to, by name, asked of the daemon.
 //!
-//! The wire's `RunnerHostCall::Auth` has verbs that make an identity, unlock one and
-//! suggest a credential. No world of the contract has a function for any of them, so this
-//! port has none and the runner raises only the two below: what a person types to unlock
-//! does not pass through this process.
+//! What a person types to make an identity or to unlock one does not pass through this
+//! process: no world of the contract has a function for either, and the runner's wire has no
+//! verb.
 
 use std::sync::Arc;
 
@@ -77,18 +76,12 @@ where
     }
 }
 
-/// The daemon's failure in the contract's words. The contract has two cases, and the
-/// wire's failures of an unlock answer neither of these calls.
+/// The daemon's failure in the contract's words, which has two cases.
 fn from_wire(error: RunnerAuthError) -> IdentityError {
     let words = match error {
         RunnerAuthError::SeveralIdentities => return IdentityError::SeveralIdentities,
         RunnerAuthError::Daemon { message } => message,
         RunnerAuthError::NoIdentity => "This device holds no identity.".to_string(),
-        RunnerAuthError::WrongPassphrase
-        | RunnerAuthError::WrongPin
-        | RunnerAuthError::WeakCredential { .. } => {
-            "the daemon answered with the failure of an unlock, which this call is not".to_string()
-        }
     };
     IdentityError::DaemonError(words)
 }
@@ -97,7 +90,7 @@ fn from_wire(error: RunnerAuthError) -> IdentityError {
 mod tests {
     use super::*;
     use crate::host_channel::test_daemon::{
-        answering, line, names_only, created, session, writing, CREATED, TOKEN,
+        answering, line, names_only, person, surface_failed, writing, PERSON, SAID,
     };
     use kotton_wire::runner::RunnerOp;
 
@@ -147,23 +140,23 @@ mod tests {
     /// A reply this port did not ask for is named, and nothing it holds is said.
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
-        let err = StdioIdentityPort::new(answering(session()))
+        let err = StdioIdentityPort::new(answering(person()))
             .set_display_name("Ada".into())
             .await;
         names_only(
             &words(err.unwrap_err()),
             "identity.set-display-name",
-            "AuthSession",
-            &[TOKEN],
+            "AuthIdentityRead",
+            &[PERSON],
         );
-        let err = StdioIdentityPort::new(answering(created()))
+        let err = StdioIdentityPort::new(answering(surface_failed()))
             .read_identity()
             .await;
         names_only(
             &words(err.unwrap_err()),
             "identity.read-identity",
-            "AuthIdentity",
-            &[CREATED],
+            "SurfaceFailed",
+            &[SAID],
         );
     }
 }

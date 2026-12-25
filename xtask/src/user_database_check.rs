@@ -88,13 +88,6 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
          nobody else holds that pipe",
     ),
     (
-        "core/wire/src/runner.rs",
-        "RunnerAuthVerb",
-        "passphrase",
-        "the device's unlock secret, carried on the device's local channel to the daemon that \
-         seals the device's copy under it; the request is not one a remote caller can send",
-    ),
-    (
         "core/sys/src/net/address.rs",
         "HttpAuth",
         "password",

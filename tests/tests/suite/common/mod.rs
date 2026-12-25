@@ -1111,18 +1111,6 @@ pub struct NullOccupant;
 
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::OccupantHost for NullOccupant {
-    async fn create_identity(&self, _: &str, _: &str) -> Result<String, RunnerAuthError> {
-        unreachable!("no guest here asks")
-    }
-    async fn unlock(&self, _: &str) -> Result<String, RunnerAuthError> {
-        unreachable!("no guest here asks")
-    }
-    async fn suggest_credential(&self) -> String {
-        unreachable!("no guest here asks")
-    }
-    async fn unlock_with_pin(&self, _: &str, _: &str) -> Result<String, RunnerAuthError> {
-        unreachable!("no guest here asks")
-    }
     async fn set_display_name(&self, _: &str) -> Result<(), RunnerAuthError> {
         unreachable!("no guest here asks")
     }

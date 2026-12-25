@@ -207,10 +207,8 @@ pub fn is_live(sessions: &SessionMap, token: &str) -> bool {
 /// Whether some live session acts as `user_id` — that is, whether the person
 /// is unlocked on this daemon right now.
 ///
-/// The question a verb asks when it is offered to the occupant before and
-/// after unlock alike and must act only after: the occupant's `set-display-name`
-/// is reachable from the lock screen, since the locked shell holds the same
-/// world as the unlocked one, and a name is changed by the person it names.
+/// The question a desk's `set-display-name` asks: a desk is still up when its
+/// person locks, and a name is changed by the person it names.
 /// Expired tokens are not live; they are left for [`live_session`] to remove
 /// when next presented rather than swept here, so this stays a read.
 pub fn has_live_session_for(sessions: &SessionMap, user_id: &str) -> bool {

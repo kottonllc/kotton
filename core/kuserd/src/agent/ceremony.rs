@@ -43,7 +43,7 @@ use kotton_wire::UserResponse;
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
-use crate::residency::{RecordStores, UserRegistry};
+use crate::residency::UserRegistry;
 use crate::surface_proxy::SurfaceProxy;
 
 /// The desk's answer to work begun for a person with no live session acting as them:
@@ -71,26 +71,16 @@ pub struct Ceremonies {
     pub sessions: crate::agent::sessions::SessionMap,
     pub base: PathBuf,
     pub db: Arc<SqlitePool>,
-    pub record_stores: RecordStores,
-    /// How a person comes to stand, at an unlock
-    /// (`custody_window::open_person`).
-    pub stands: super::standing::Stands,
     pub pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
     pub live_instances: Arc<Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
     pub events: Arc<kotton_diag::service::EventBus>,
     pub surface: Arc<SurfaceProxy>,
     pub runner: PathBuf,
     pub secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync>,
-    /// The per-user databases, for the two things a push needs to read: which
-    /// app holds the `shell` designation, and the store `app_message` opens.
+    /// The per-user databases, carried for the host a push builds. Not used here.
     pub user_dbs: crate::db::user_db::UserDbMap,
-    /// The live per-account event-log tasks, carried for the one reason
-    /// `device_db` below is: an occupant host built here can take an unlock,
-    /// and an unlock starts the account's log again. Not used here.
-    pub event_log_tasks: crate::event_log::EventLogTasks,
-    /// Each person's lock, the daemon's, carried for the same reason: an unlock
-    /// at an occupant host built here is made under the person's. Not used here,
-    /// but for the holds a case sets on a ceremony's reads of its person.
+    /// Each person's lock, the daemon's, for the holds a case sets on a ceremony's reads of
+    /// its person.
     pub gates: crate::agent::custody_window::PersonGates,
     /// kdeviced's configuration pool and the live connected-peer set, carried
     /// for one reason: a pairing frame builds an occupant host to push to, and
@@ -127,8 +117,6 @@ impl Ceremonies {
         sessions: crate::agent::sessions::SessionMap,
         base: PathBuf,
         db: Arc<SqlitePool>,
-        record_stores: RecordStores,
-        stands: super::standing::Stands,
         pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
         live_instances: Arc<Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
         events: Arc<kotton_diag::service::EventBus>,
@@ -136,7 +124,6 @@ impl Ceremonies {
         runner: PathBuf,
         secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync>,
         user_dbs: crate::db::user_db::UserDbMap,
-        event_log_tasks: crate::event_log::EventLogTasks,
         gates: crate::agent::custody_window::PersonGates,
         device_db: Arc<SqlitePool>,
         connected_peers: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
@@ -148,8 +135,6 @@ impl Ceremonies {
             sessions,
             base,
             db,
-            record_stores,
-            stands,
             pending_confirms,
             live_instances,
             events,
@@ -157,7 +142,6 @@ impl Ceremonies {
             runner,
             secrets,
             user_dbs,
-            event_log_tasks,
             gates,
             device_db,
             connected_peers,
@@ -407,11 +391,8 @@ impl Ceremonies {
             &self.sessions,
             &self.base,
             &self.db,
-            &self.record_stores,
             self,
             &self.user_dbs,
-            &self.event_log_tasks,
-            &self.gates,
             &self.device_db,
             &self.connected_peers,
         );

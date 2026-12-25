@@ -238,11 +238,7 @@ impl DeviceDaemon {
 
     /// The pre-auth host a guest in `world occupant` calls into.
     ///
-    /// One builder, because two call sites in this file built the same eight
-    /// borrows and a third was about to. The host is deliberately *per call*:
-    /// it carries what the exchange it was lent to did — see
-    /// [`occupant_host::DaemonOccupantHost::unlocked_as`] — so sharing one
-    /// across calls would be sharing an answer.
+    /// One builder for every call that lends it.
     pub fn occupant_host(&self) -> super::occupant_host::DaemonOccupantHost<'_> {
         super::occupant_host::occupant_host(
             &self.runtime,
@@ -250,11 +246,8 @@ impl DeviceDaemon {
             &self.sessions,
             &self.base,
             &self.db,
-            &self.record_stores,
             &self.ceremonies,
             &self.user_dbs,
-            &self.event_log_tasks,
-            &self.gates,
             &self.device_db,
             &self.connected_peers,
         )

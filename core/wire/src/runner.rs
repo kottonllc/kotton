@@ -171,7 +171,7 @@ impl RunnerRoots {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RootsUnread {
-    /// The shell was launched for nobody: the welcome or the lock screen.
+    /// It was launched for nobody.
     Nobody,
     /// No KEL chain names this person, so the index cannot be opened under
     /// the right member (RFC-0038 8c).
@@ -283,17 +283,16 @@ variant_names!(RunnerOp { Launch, Message, Input, Terminate, SurfaceError, HostR
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum RunnerHostCall {
-    /// A pre-auth verb from the **occupant** — create an identity, unlock one
-    /// (DEC-0045).
+    /// A verb of the desk's about the person it is for: who they are, and what they are
+    /// called.
     ///
     /// The runner is blocked until it is answered, because the answer is a value
     /// the guest needs and not an effect it can queue.
     ///
     /// **The frame is not the authority.** A runner emits this only for a guest
-    /// that resolved the `auth` import, which only an occupant can do, because
-    /// the host adds that interface to the linker only for the app the user
-    /// designated `shell`. The daemon still refuses the frame from a runner it
-    /// did not spawn as the occupant — not as the security boundary, but
+    /// that resolved the `identity` import, which the host adds to the linker
+    /// only for the desk. The daemon still refuses the frame from a runner it
+    /// did not start as the desk — not as the security boundary, but
     /// because a runner emitting a call its world cannot make is a bug, and a
     /// bug in a confinement boundary must fail loudly rather than be serviced.
     Auth { verb: RunnerAuthVerb },
@@ -949,47 +948,20 @@ pub struct RunnerThisDevice {
     pub local_reach: bool,
 }
 
-/// The pre-auth verbs, mirroring `interface auth` in `world occupant`.
+/// What the desk may ask about identity, mirroring `interface identity`.
 ///
-/// A separate enum from [`RunnerHostCall`] so that the whole of what the occupant
-/// may ask about identity is one list a reader can finish.
-///
-/// **A passphrase and a PIN cross as [`crate::ipc::SecretText`]**, as they do
-/// on the user channel: the plain string on the wire, `<redacted>` in a `{:?}`.
-/// This enum derives `Debug`, and a mismatched reply is reported by formatting
-/// it, so a plain `String` here is a passphrase in an error a guest is shown.
+/// A separate enum from [`RunnerHostCall`] so that the whole of it is one list a reader can
+/// finish. **None makes an identity, unlocks one or suggests a passphrase**: the compositor
+/// asks for those on the daemon's behalf, before any runner is started.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum RunnerAuthVerb {
-    /// Unlock an existing identity with a passphrase.
-    Unlock { passphrase: crate::ipc::SecretText },
-    /// Create a new identity protected by a passphrase, called `display_name`
-    /// on this device. The answer carries the DID, which is why this cannot be
-    /// a queued effect.
-    ///
-    /// The name is what the person typed on the welcome and is stored beside an
-    /// id the daemon mints; the guest never learns or chooses the id
-    /// (`TASK-the-name-the-welcome-asks-for-goes-nowhere`). Empty means no
-    /// name, and the shell draws its fallbacks until one is set.
-    CreateIdentity {
-        passphrase: crate::ipc::SecretText,
-        display_name: String,
-    },
     /// Change what this device calls the one identity it holds. Empty clears
-    /// it. Refused unless that person is unlocked: the verb is reachable from
-    /// the lock screen, and a name is changed by the person it names.
+    /// it. Refused unless that person is unlocked.
     SetDisplayName { name: String },
-    /// Unlock using a device PIN shortcut.
-    UnlockWithPin {
-        user_id: String,
-        pin: crate::ipc::SecretText,
-    },
-    /// Ask for a credential this device will accept. Reads nothing and stores
-    /// nothing — it is a draw, so it needs no argument and grants no authority.
-    SuggestCredential,
-    /// Ask which identity this device holds. Takes no argument for the same
-    /// reason `unlock` does not: there is one answer, or the device has several
-    /// identities and naming one would be picking for the person.
+    /// Ask which identity this device holds. Takes no argument: there is one
+    /// answer, or the device has several identities and naming one would be
+    /// picking for the person.
     ReadIdentity,
 }
 
@@ -1001,10 +973,10 @@ pub enum RunnerAuthVerb {
 /// date.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerIdentity {
-    /// The local account id: the directory under `users/` and the value
-    /// `unlock-with-pin` names. **Carried, never drawn.** `owner` on a device
-    /// enrolled before 2026-09-24; a minted value the person has never seen on
-    /// one enrolled since (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
+    /// The local account id: the directory under `users/`. **Carried, never
+    /// drawn.** `owner` on a device enrolled before 2026-09-24; a minted value
+    /// the person has never seen on one enrolled since
+    /// (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
     pub user_id: String,
     /// What the desktop calls the person, if they have said. `None` on an
     /// older device and on an identity the CLI made, for which the surface
@@ -1021,30 +993,15 @@ pub struct RunnerIdentity {
 /// Why an auth verb failed, as the daemon classified it.
 ///
 /// Mirrors the WIT `auth-error` variant. It is spelled out on the wire rather
-/// than flattened to a string because the
-/// *guest* branches on it: "wrong passphrase" asks the person to retype,
-/// "no identity" routes to the welcome screen. A string would make the shell
-/// parse prose to decide which screen to show.
+/// than flattened to a string because the *guest* branches on it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum RunnerAuthError {
-    WrongPassphrase,
-    WrongPin,
     NoIdentity,
-    /// The credential was refused as too weak, carrying the reason.
-    ///
-    /// Distinct from `Daemon` for the reason this enum is typed at all: the
-    /// guest branches on it. This one means *ask again, here is why*; `Daemon`
-    /// means *stop*. Folded together — as they were until 2026-08-29 — first run
-    /// showed a person a dead end for a credential they could simply retype.
-    WeakCredential { message: String },
     /// The device holds several identities and the verb named none.
     ///
-    /// Typed on the same argument as `WeakCredential` above: the guest branches
-    /// on it. Before this existed the refusal arrived as `Daemon` carrying the
-    /// sentence "this device has N identities…", so a surface wanting to route
-    /// to a picker had to match on that prose — the exact failure this doc
-    /// comment says the enum is spelled out to avoid.
+    /// Typed so that a surface wanting to say so has a case to match and not a
+    /// sentence.
     SeveralIdentities,
     Daemon { message: String },
 }
@@ -1163,19 +1120,6 @@ pub enum RunnerSurfaceVerb {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum RunnerHostReply {
-    /// A new identity was minted.
-    ///
-    /// No mnemonic: creation does not produce one any more — an identity starts
-    /// with a random key and no recovery authority, and setting recovery up is a
-    /// later, separate act. This reply used to carry the phrase on the grounds that
-    /// it was the only time it could ever cross the wire, which was true and is why
-    /// it does not belong on the reply to a verb nobody asked a phrase of.
-    AuthIdentity { did: String },
-    /// An unlock succeeded; the token names the resulting session.
-    AuthSession { token: crate::ipc::SecretText },
-    /// A credential the device would accept, offered for the person to take —
-    /// the passphrase they are about to hold, so it prints `<redacted>`.
-    AuthCredentialSuggestion { credential: crate::ipc::SecretText },
     /// The identity this device holds.
     AuthIdentityRead { identity: RunnerIdentity },
     /// The display name was changed.
@@ -1272,7 +1216,7 @@ pub enum RunnerHostReply {
 // A reply that answers a call it was not sent for is named to the guest, never
 // printed: the runner's ports say which variant came and nothing of what it held.
 variant_names!(RunnerHostReply {
-    AuthIdentity, AuthSession, AuthCredentialSuggestion, AuthIdentityRead, AuthDisplayNameSet,
+    AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileKind,
     FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
@@ -1488,18 +1432,13 @@ mod secret_debug_tests {
     //! **No secret the runner wire carries prints through `Debug`.** Every
     //! enum here derives it, and the daemon formats a frame it could not
     //! service into the error that drops the instance, so every field that
-    //! holds a passphrase, a PIN, a session token, a suggested credential or a
-    //! code that admits is [`SecretText`]: the
+    //! holds a code that admits is [`SecretText`]: the
     //! plain string on the wire, `<redacted>` in a `{:?}`. What a guest is
     //! shown of a reply it was not owed is narrower still: its `name()`.
 
     use super::*;
     use crate::ipc::SecretText;
 
-    const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";
-    const PIN: &str = "86420975";
-    const TOKEN: &str = "session-7c1e9b0d4a62f835";
-    const SUGGESTED: &str = "harbour-lantern-trellis-9052";
     const WORDS: &str = "ember-tundra-sapphire";
 
     fn s(text: &str) -> SecretText {
@@ -1517,29 +1456,22 @@ mod secret_debug_tests {
         assert!(printed.contains("<redacted>"), "{printed}");
     }
 
+    /// **No frame on this wire makes an identity, unlocks one or suggests a passphrase**, and
+    /// what refuses one that asks says nothing it carried.
     #[test]
-    fn no_auth_verb_prints_the_passphrase_or_pin_it_carries() {
-        hides(&RunnerAuthVerb::Unlock { passphrase: s(PASSPHRASE) }, PASSPHRASE);
-        hides(
-            &RunnerAuthVerb::CreateIdentity { passphrase: s(PASSPHRASE), display_name: "Austin".into() },
-            PASSPHRASE,
-        );
-        hides(&RunnerAuthVerb::UnlockWithPin { user_id: "alice".into(), pin: s(PIN) }, PIN);
-        // As the runner frames it: the verb inside the call on its stdout.
-        hides(
-            &RunnerOutput::HostCall {
-                call: RunnerHostCall::Auth { verb: RunnerAuthVerb::Unlock { passphrase: s(PASSPHRASE) } },
-            },
-            PASSPHRASE,
-        );
-    }
-
-    #[test]
-    fn no_auth_reply_prints_the_token_or_credential_it_carries() {
-        hides(&RunnerHostReply::AuthSession { token: s(TOKEN) }, TOKEN);
-        hides(&RunnerHostReply::AuthCredentialSuggestion { credential: s(SUGGESTED) }, SUGGESTED);
-        // As the daemon frames it: the reply inside the op on the runner's stdin.
-        hides(&RunnerOp::HostReply { reply: RunnerHostReply::AuthSession { token: s(TOKEN) } }, TOKEN);
+    fn no_frame_makes_or_unlocks_an_identity() {
+        for verb in [
+            r#"{"verb":"unlock","passphrase":"velvet-orchard-4417"}"#,
+            r#"{"verb":"unlock_with_pin","user_id":"alice","pin":"velvet-orchard-4417"}"#,
+            r#"{"verb":"create_identity","passphrase":"velvet-orchard-4417","display_name":"Ana"}"#,
+            r#"{"verb":"suggest_credential"}"#,
+        ] {
+            let refused = serde_json::from_str::<RunnerHostCall>(&format!(r#"{{"call":"auth","verb":{verb}}}"#));
+            let refused = refused.expect_err(verb).to_string();
+            assert!(!refused.contains("4417"), "{refused}");
+        }
+        let kept = r#"{"call":"auth","verb":{"verb":"read_identity"}}"#;
+        assert!(serde_json::from_str::<RunnerHostCall>(kept).is_ok(), "or nothing above says anything");
     }
 
     #[test]
@@ -1553,7 +1485,8 @@ mod secret_debug_tests {
     fn a_reply_is_named_without_anything_it_holds() {
         let read = RunnerHostReply::FileContent { data: b"meet me at the harbour".to_vec() };
         assert_eq!(read.name(), "FileContent");
-        assert_eq!(RunnerHostReply::AuthSession { token: s(TOKEN) }.name(), "AuthSession");
+        let failed = RunnerAuthError::Daemon { message: "meet me at the harbour".into() };
+        assert_eq!(RunnerHostReply::AuthFailed { error: failed }.name(), "AuthFailed");
         assert_eq!(RunnerHostReply::FileDone.name(), "FileDone");
         assert_eq!(RunnerOp::Message { msg: "{\"secret\":1}".into() }.name(), "Message");
         assert_eq!(RunnerOp::Terminate.name(), "Terminate");
@@ -1564,9 +1497,6 @@ mod secret_debug_tests {
     /// the plain string it always was.
     #[test]
     fn a_secret_decodes_from_the_plain_string_it_always_was() {
-        let verb: RunnerAuthVerb =
-            serde_json::from_str(&format!(r#"{{"verb":"unlock_with_pin","user_id":"alice","pin":"{PIN}"}}"#)).unwrap();
-        assert_eq!(verb, RunnerAuthVerb::UnlockWithPin { user_id: "alice".into(), pin: s(PIN) });
         let state: RunnerPairingState =
             serde_json::from_str(&format!(r#"{{"state":"advertising","code":"{WORDS}"}}"#)).unwrap();
         assert_eq!(state, RunnerPairingState::Advertising { code: s(WORDS) });
@@ -1611,7 +1541,7 @@ mod secret_debug_tests {
                 }
             }
         }
-        assert_eq!(seen, 6, "the source names {seen} secret-named fields; a field added, renamed or removed changes this count, so change it here on purpose");
+        assert_eq!(seen, 1, "the source names {seen} secret-named fields; a field added, renamed or removed changes this count, so change it here on purpose");
         assert!(plain.is_empty(), "runner fields that print a secret through Debug: {plain:?}");
     }
 }

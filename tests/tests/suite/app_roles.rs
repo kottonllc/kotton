@@ -59,21 +59,11 @@ version = "0.1.0"
 
 // ── default state ─────────────────────────────────────────────────────────────
 
-/// A fresh daemon has the "shell" role pre-seeded to "sh.kotton.shell".
+/// A fresh daemon gives no app the "shell" role: the desk is no app's role to hold.
 #[tokio::test]
-async fn fresh_daemon_has_default_shell_role() {
+async fn a_fresh_daemon_gives_no_app_the_shell_role() {
     let mut env = TestEnv::spawn_authed().await;
-    let app_id = env
-        .client
-        .app_get_role("shell")
-        .await
-        .expect("app_get_role")
-        .expect("shell role should be set by default on a fresh daemon");
-
-    assert_eq!(
-        app_id, "sh.kotton.shell",
-        "default shell role should be sh.kotton.shell"
-    );
+    assert_eq!(env.client.app_get_role("shell").await.expect("app_get_role"), None);
 }
 
 /// get_role for a role that has never been assigned returns None.
