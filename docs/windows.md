@@ -105,8 +105,8 @@ which GitHub's runner is:
   here builds it on any platform, and no gate here exercises it.
 - **That a daemon-started runner is in the container, seen from inside.** No test on the job
   shows it; today it rests on the single start path and the refusal case.
-- **The output caps, the draining of standard error, and dropping a one-shot launch midway.**
-  On Windows none has a test of its own.
+- **The kill of a long-lived runner over its frame cap, the caps on what a one-op runner writes,
+  and dropping a one-op launch midway.** On Windows none has a test of its own.
 
 A thing not held here is a thing a pull request can break without a check going red. When
 one of these moves into the gate, this page and the workflow's header move with it.

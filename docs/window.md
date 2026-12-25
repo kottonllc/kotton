@@ -58,6 +58,46 @@ world names.
 What an app may read or change is shown, granted and taken back in Kotton's own screens,
 never in the app's.
 
+## What an app may cost
+
+An app's cost is to be bounded by what it was given, on the host's side of the contract as
+inside the engine. Beside the engine's limits on its memory, tables and time, there is a cap on
+what the host keeps and what the runner writes for an app within one call, and on what the
+daemon reads of a long-lived runner's frames and standard error. The numbers and the reason for
+each are constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
+`core/app/src/daemon/apps.rs`.
+
+| What is bounded | Cap | Past it |
+|---|---|---|
+| Patches one call commits | 4096, and 12 MiB | `commit` answers an error |
+| Raises one call asks for | 1024, and the bytes of as many handles | `raise` answers an error |
+| Launches one call asks for | 64, and 1 MiB | `launch` answers an error |
+| Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
+| One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
+| An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
+| One frame the daemon reads from a runner | 64 MiB | the runner is killed and its instance ends |
+| A long-lived runner's standard error, as the daemon logs it | 8 KiB a line, 1 MiB in all | a longer line is logged in pieces; past the total one line says so, and the rest is dropped |
+
+Each error names the cap it met. A file crosses to the daemon in base64, so the largest an app
+can write in one call is just under 48 MiB; a larger one is refused before it is encoded.
+
+A call that fails leaves nothing in a queue. What an app asks for in `on-surface-error` has no
+answer to go in, so it goes with the next call's and counts toward that call's caps.
+
+With every cap at its most, for one app and beside its own memory in the engine:
+
+| Process | While | Holds at most |
+|---|---|---|
+| The runner | the app calls the host | 205 MiB: 13 of queues, 128 of the call's arguments (the engine's own limit on one call), 64 of the frame |
+| The runner | a file write is sent | 189 MiB: 13 of queues, 48 of the file, 64 of its base64, 64 of the frame |
+| The runner | it answers | 77 MiB: 13 of queues, 64 of the frame |
+| The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
+| The daemon | it reads an answer with every queue full | 587 MiB: 55 of the frame, 532 while it is decoded |
+
+The daemon's are for the frames the runner writes: its cap is on a frame's bytes, and not on
+what they decode to. A file's name is bounded only as an argument, and the copies made while it
+is resolved are not counted.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
@@ -110,6 +150,11 @@ and the trust of the daemon's own executable, and from nowhere else.
   reads a file it was granted and is refused one it was not, with the files answered by the test
   and not by a store. A launch on a person's own PC, as an ordinary user, has not been run;
   [`windows.md`](windows.md) lists what that run is to hold.
+- The caps on what an app may cost (above) are each held by a test at its boundary, except that
+  the ending of a runner over its frame cap has a test on Unix only.
+- Owed before the switch is turned on: what the daemon sends a runner in answer to a call, a file
+  read or a listing, has no cap of its own, and one call carries a whole file until the contract
+  has ranged reads and writes.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
   wire are not yet cut to this page: the wire still names calls no world here has, and the

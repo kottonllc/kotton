@@ -20,7 +20,7 @@ use kotton_schemas::{AppManifest, CapabilitySet};
 use kotton_wasm::device_port::StdioDevicePort;
 use kotton_wasm::file_port::{FilePort, StdioFilePort};
 use kotton_wasm::grant_check::Grants;
-use kotton_wasm::host_channel::{ChannelError, RunnerChannel};
+use kotton_wasm::host_channel::{answer_frame, ChannelError, RunnerChannel};
 use kotton_wasm::identity_port::StdioIdentityPort;
 use kotton_wasm::network_port::StdioNetworkPort;
 use kotton_wasm::sandbox::{DeskPorts, Ports};
@@ -74,8 +74,10 @@ async fn run_oneshot(
             Err(why) => error(why),
         },
     };
-    let output = serde_json::to_vec(&output).map_err(|e| ChannelError::Fault(e.to_string()))?;
-    stdout.write_all(&output).await.map_err(fault)?;
+    stdout
+        .write_all(&answer_frame(&output)?)
+        .await
+        .map_err(fault)?;
     stdout.flush().await.map_err(fault)
 }
 
@@ -215,7 +217,8 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
                 }
             })
         }
-        // The answer has no place for a patch, so one committed here goes with the next op's.
+        // The answer has no place for a patch, so one committed here goes with the next op's,
+        // and counts toward that op's caps.
         RunnerOp::SurfaceError { reason } => match sandbox.on_surface_error(&reason).await {
             Ok(()) => RunnerOutput::SurfaceErrorHandled,
             Err(why) => error(format!("{name}: {why}")),

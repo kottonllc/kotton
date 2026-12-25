@@ -6,10 +6,10 @@ use std::sync::Arc;
 use kotton_wire::ipc::types::{InputEventPayload, PasteOrigin, PointerAction};
 use kotton_wire::runner::SurfacePatch;
 use kotton_wire::SurfaceHandle;
-use wasmtime::component::Resource;
+use wasmtime::component::{Resource, ResourceTableError};
 
 use super::kotton::app::{layer_surface, surface as wit};
-use super::AppState;
+use super::{no_handle, AppState};
 use crate::surface_port::SurfacePort;
 
 /// One surface, as an app holds it.
@@ -40,7 +40,7 @@ impl AppState {
     pub(super) fn hold(
         &mut self,
         handle: SurfaceHandle,
-    ) -> wasmtime::Result<Resource<SurfaceEntry>> {
+    ) -> Result<Resource<SurfaceEntry>, ResourceTableError> {
         let ordinal = self.surfaces.next;
         let resource = self.table.push(SurfaceEntry { handle, ordinal })?;
         self.surfaces.next += 1;
@@ -83,11 +83,18 @@ impl AppState {
         edge: Option<kotton_wire::PanelEdge>,
         size: wit::Size,
     ) -> Result<Resource<SurfaceEntry>, String> {
-        let handle = self
-            .surface_port()?
-            .create(role, edge, size.width, size.height)
-            .await?;
-        self.hold(handle).map_err(|e| e.to_string())
+        let port = self.surface_port()?;
+        let handle = port.create(role, edge, size.width, size.height).await?;
+        match self.hold(handle) {
+            Ok(held) => Ok(held),
+            // The app cannot name it, so it goes back rather than count against the app.
+            Err(why) => {
+                if let Err(said) = port.close(handle).await {
+                    tracing::warn!(%said, "a surface no handle was made for was not closed");
+                }
+                Err(no_handle(why))
+            }
+        }
     }
 }
 
@@ -108,10 +115,12 @@ impl wit::HostSurface for AppState {
     /// sends it on to the compositor.
     async fn commit(&mut self, this: Resource<SurfaceEntry>, patch: Vec<u8>) -> Result<(), String> {
         let surface = self.surface(&this)?;
-        if !patch.is_empty() {
-            self.pending_patches.push(SurfacePatch { surface, patch });
+        if patch.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let bytes = patch.len();
+        self.pending_patches
+            .push(SurfacePatch { surface, patch }, bytes)
     }
 
     async fn request_size(
@@ -147,8 +156,8 @@ impl wit::HostSurface for AppState {
     /// Queue a raise, which the daemon forwards and the compositor decides.
     async fn raise(&mut self, this: Resource<SurfaceEntry>) -> Result<(), String> {
         let surface = self.surface(&this)?;
-        self.pending_raises.push(surface);
-        Ok(())
+        self.pending_raises
+            .push(surface, std::mem::size_of::<SurfaceHandle>())
     }
 
     async fn ordinal(&mut self, this: Resource<SurfaceEntry>) -> u32 {

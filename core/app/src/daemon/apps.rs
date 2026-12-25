@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use uuid::Uuid;
 
 // ── What this domain needs from its host ──────────────────────────────────────
@@ -1411,7 +1411,7 @@ fn now_rfc3339() -> String {
 pub struct LongLivedInstance {
     pub stdin: tokio::io::BufWriter<RunnerStdin>,
     pub stdout: BufReader<RunnerStdout>,
-    _child: RunnerChild,
+    child: RunnerChild,
     /// Every surface this instance holds, launch surface first (RFC-0087).
     ///
     /// Held so the daemon can close the *right* surfaces when the instance ends.
@@ -1555,10 +1555,58 @@ fn runner_deadline() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(30))
 }
-/// Cap on bytes buffered from the runner's stdout/stderr, so a runaway guest
-/// cannot drive the daemon to buffer an unbounded (multi-GB) response.
+/// Cap on the bytes buffered from a runner's stdout for one answer: all a one-op
+/// runner writes, and one frame, its newline included, of a long-lived one. So
+/// what an app costs this process is bounded by what it was given.
+///
+/// It is no smaller than `FRAME_MAX` in `core/wasm/src/limits.rs`, the most a
+/// runner writes as one frame, so no frame a runner may write is refused here.
+/// Only a process that is not keeping to that writes a longer one.
 const MAX_RUNNER_STDOUT: u64 = 64 * 1024 * 1024;
+/// Cap on the bytes kept of a runner's stderr: all a one-op runner writes, and all
+/// a long-lived one writes over its life. The runner passes on at most a quarter
+/// of this from its app (`APP_STDERR_MAX`), which leaves room for its own lines.
 const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
+/// Cap on one logged line of a long-lived runner's stderr. A longer line is logged
+/// in pieces of this size. A backtrace's lines are well under it.
+const MAX_RUNNER_STDERR_LINE: u64 = 8 * 1024;
+
+/// Read one frame, a line of at most `most` bytes with its newline, from a runner's
+/// stdout. `Ok(None)` is a frame longer than that, of which one byte past `most` was
+/// read. The end of the stream is an empty frame.
+async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin), most: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let read = stdout.take(most + 1).read_until(b'\n', &mut line).await?;
+    Ok((read as u64 <= most).then_some(line))
+}
+
+/// Hand each line of a long-lived runner's stderr to `log`, up to
+/// [`MAX_RUNNER_STDERR_LINE`] a line and [`MAX_RUNNER_STDERR`] in all.
+///
+/// Past the total it says so once and reads on to the end, keeping nothing, because
+/// a runner whose stderr nobody reads stops when the pipe is full.
+async fn drain_stderr(stderr: impl AsyncRead + Unpin, mut log: impl FnMut(&str)) {
+    let mut stderr = BufReader::new(stderr);
+    let mut left = MAX_RUNNER_STDERR;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut stderr).take(MAX_RUNNER_STDERR_LINE).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) if read as u64 > left => break,
+            Ok(read) => left -= read as u64,
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if !text.is_empty() {
+            log(text);
+        }
+    }
+    log(&format!(
+        "[over the limit: this runner wrote more than {MAX_RUNNER_STDERR} bytes to its standard error, and the rest is dropped]"
+    ));
+    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+}
 
 /// The operating-system confinement a `kotton-runner` is spawned under.
 ///
@@ -4867,15 +4915,7 @@ pub async fn app_surface_error(
     instance.stdin.write_all(b"\n").await?;
     instance.stdin.flush().await?;
 
-    let mut resp_line = String::new();
-    let n = instance.stdout.read_line(&mut resp_line).await?;
-    if n == 0 {
-        return Err(io::Error::other("runner exited (EOF)"));
-    }
-    let runner_out: RunnerOutput = serde_json::from_str(resp_line.trim())
-        .map_err(|e| io::Error::other(format!("deserialize runner output: {e}")))?;
-
-    match runner_out {
+    match instance.next_frame().await? {
         RunnerOutput::SurfaceErrorHandled => {
             instances.insert(app_id, instance);
             Ok(UserResponse::SurfaceOk)
@@ -4986,18 +5026,14 @@ async fn open_long_lived_runner(
     let (stdin, stdout, stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Drain the runner's stderr asynchronously, logging each line.
-    tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt as _, BufReader};
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::warn!(runner = "kotton-runner", stderr = %line, "runner stderr");
-        }
-    });
+    tokio::spawn(drain_stderr(stderr, |line| {
+        tracing::warn!(runner = "kotton-runner", stderr = %line, "runner stderr");
+    }));
 
     let mut instance = LongLivedInstance {
         stdin: tokio::io::BufWriter::new(stdin),
         stdout: BufReader::new(stdout),
-        _child: child,
+        child,
         surfaces: vec![surface],
         app_id: app_id.to_string(),
         title: title.to_string(),
@@ -5068,6 +5104,28 @@ fn runner_failed(word: &str, message: &str) -> io::Error {
     io::Error::other(format!("{word}: {}", quoted_cut(message)))
 }
 
+impl LongLivedInstance {
+    /// The next frame the runner writes.
+    ///
+    /// A frame over [`MAX_RUNNER_STDOUT`] ends the instance: the rest of it is still
+    /// in the pipe and nothing after it can be told apart, so the runner is killed
+    /// here and every caller drops the instance on `Err`.
+    async fn next_frame(&mut self) -> io::Result<RunnerOutput> {
+        let Some(line) = read_frame(&mut self.stdout, MAX_RUNNER_STDOUT).await? else {
+            if let Err(e) = self.child.kill().await {
+                tracing::warn!(app_id = %self.app_id, "a runner over its frame limit was not killed: {e}");
+            }
+            return Err(io::Error::other(format!(
+                "over the limit: kotton-runner wrote a frame of more than {MAX_RUNNER_STDOUT} bytes and was ended"
+            )));
+        };
+        if line.is_empty() {
+            return Err(io::Error::other("runner exited (EOF)"));
+        }
+        serde_json::from_slice(&line).map_err(|e| io::Error::other(format!("deserialize runner output: {e}")))
+    }
+}
+
 /// Read frames from a running instance until a terminal result, servicing any
 /// host call raised along the way.
 ///
@@ -5091,14 +5149,7 @@ async fn drain_until_result(
     records: Option<&dyn RecordsHost>,
 ) -> io::Result<RunnerOutput> {
     loop {
-        let mut line = String::new();
-        let n = instance.stdout.read_line(&mut line).await?;
-        if n == 0 {
-            return Err(io::Error::other("runner exited (EOF)"));
-        }
-        let frame: RunnerOutput = serde_json::from_str(line.trim())
-            .map_err(|e| io::Error::other(format!("deserialize runner output: {e}")))?;
-
+        let frame = instance.next_frame().await?;
         let RunnerOutput::HostCall { call } = frame else {
             return Ok(frame);
         };
@@ -5450,7 +5501,7 @@ pub async fn app_closed(user_db: &SqlitePool, app_id: &str) {
 /// Send a `Terminate` op to a long-lived runner and wait for it to exit.
 ///
 /// Best-effort: if the runner is already dead or the send fails, we still
-/// drop the instance so the process is cleaned up via its `_child` field.
+/// drop the instance so the process is cleaned up via its `child` field.
 pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
     let frame = match serde_json::to_string(&RunnerMessage {
         op: RunnerOp::Terminate,
@@ -5463,10 +5514,9 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
     let _ = instance.stdin.flush().await;
 
     // Read one response line (the `on-terminate` result). We give it a short
-    // window; if the runner hangs it will be killed when `_child` is dropped.
-    let mut resp = String::new();
+    // window; if the runner hangs it will be killed when `child` is dropped.
     let timeout = tokio::time::Duration::from_secs(2);
-    let _ = tokio::time::timeout(timeout, instance.stdout.read_line(&mut resp)).await;
+    let _ = tokio::time::timeout(timeout, instance.next_frame()).await;
 }
 
 /// Register a pre-built web bundle as an installed app (no WASM).
@@ -9102,7 +9152,7 @@ desc    = "The folder this editor reads and saves files in."
         LongLivedInstance {
             stdin: tokio::io::BufWriter::new(child.stdin.take().expect("piped")),
             stdout: BufReader::new(child.stdout.take().expect("piped")),
-            _child: RunnerChild::standing_in(child),
+            child: RunnerChild::standing_in(child),
             surfaces,
             app_id: app_id.to_owned(),
             title: "Editor".to_owned(),
@@ -9192,6 +9242,113 @@ desc    = "The folder this editor reads and saves files in."
             live.lock().await.get(EDITOR).is_none(),
             "the first instance is gone from the map, not left behind the failed launch"
         );
+    }
+
+    // ── What a runner may write ───────────────────────────────────────────────
+
+    /// A frame of exactly the cap is read whole and the next one after it; one byte
+    /// more is not a frame.
+    #[tokio::test]
+    async fn a_frame_is_read_up_to_its_cap_and_no_further() {
+        let mut frames: &[u8] = b"1234567\nnext\n12345678\n";
+        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"1234567\n");
+        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"next\n");
+        assert_eq!(read_frame(&mut frames, 8).await.unwrap(), None);
+        assert_eq!(read_frame(&mut &b""[..], 8).await.unwrap().unwrap(), b"", "the end of the stream");
+    }
+
+    /// **The daemon reads every frame the runner may write.** The runner's cap is in a
+    /// crate this one does not build with, so it is read from its source.
+    #[test]
+    fn the_daemon_reads_as_long_a_frame_as_the_runner_writes() {
+        let limits = include_str!("../../../wasm/src/limits.rs");
+        let of = |name: &str| -> u64 {
+            let (_, rest) = limits.split_once(&format!("const {name}: usize = ")).expect(name);
+            let (product, _) = rest.split_once(';').expect(name);
+            product.split('*').map(|n| n.trim().parse::<u64>().expect(name)).product()
+        };
+        assert!(MAX_RUNNER_STDOUT >= of("FRAME_MAX"));
+        assert!(MAX_RUNNER_STDERR > of("APP_STDERR_MAX"));
+    }
+
+    /// An instance whose process runs `script` under `/bin/sh`.
+    #[cfg(unix)]
+    fn an_instance_running(script: &str) -> LongLivedInstance {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("a shell to stand for the runner");
+        LongLivedInstance {
+            stdin: tokio::io::BufWriter::new(child.stdin.take().expect("piped")),
+            stdout: BufReader::new(child.stdout.take().expect("piped")),
+            child: RunnerChild::standing_in(child),
+            surfaces: vec![],
+            app_id: EDITOR.to_owned(),
+            title: "Editor".to_owned(),
+            designated: false,
+            user_vfs_path: None,
+            personal: None,
+            windows_shown: Vec::new(),
+        }
+    }
+
+    /// A runner that writes a frame of exactly the cap is answered. One that writes a
+    /// byte more is killed, and the error names the cap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_frame_over_the_cap_ends_the_instance_and_its_runner() {
+        use std::os::unix::process::ExitStatusExt as _;
+        // A frame of `len` bytes: a whole one, and spaces before its newline.
+        let writes = |len: u64| {
+            let frame = r#"{"result":"surface_error_handled"}"#;
+            let spaces = len - frame.len() as u64 - 1;
+            format!("printf '%s' '{frame}'; head -c {spaces} /dev/zero | tr '\\0' ' '; echo; exec sleep 600")
+        };
+        let mut kept = an_instance_running(&writes(MAX_RUNNER_STDOUT));
+        let frame = kept.next_frame().await.expect("a frame of exactly the cap");
+        assert!(matches!(frame, RunnerOutput::SurfaceErrorHandled));
+
+        let mut ended = an_instance_running(&writes(MAX_RUNNER_STDOUT + 1));
+        let why = ended.next_frame().await.expect_err("a frame over the cap").to_string();
+        assert!(
+            why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDOUT.to_string()),
+            "{why}"
+        );
+        let status = ended.child.wait().await.expect("it has ended");
+        assert_eq!(status.signal(), Some(9), "the runner was killed: {status}");
+    }
+
+    /// A runner's stderr is logged up to its total and then said to be cut, and it is
+    /// read to its end, so the runner is never left waiting to write.
+    #[tokio::test]
+    async fn a_runners_stderr_is_logged_up_to_its_total_and_read_to_its_end() {
+        let line = MAX_RUNNER_STDERR_LINE as usize;
+        let logged = |bytes: Vec<u8>| async move {
+            let (mut runner, daemon) = tokio::io::duplex(4096);
+            let mut lines = Vec::new();
+            let writes = async move {
+                runner.write_all(&bytes).await.expect("the pipe is read to its end");
+            };
+            tokio::join!(writes, drain_stderr(daemon, |l| lines.push(l.to_owned())));
+            lines
+        };
+        // A line of exactly the cap is one, and a longer one is logged in pieces.
+        let mut text = vec![b'a'; line - 1];
+        text.push(b'\n');
+        text.extend(vec![b'b'; line + 1]);
+        let lines = logged(text).await;
+        assert_eq!(lines.iter().map(String::len).collect::<Vec<_>>(), [line - 1, line, 1]);
+
+        let most = MAX_RUNNER_STDERR as usize;
+        let lines = logged(vec![b'a'; most]).await;
+        assert_eq!(lines.iter().map(String::len).sum::<usize>(), most, "exactly the total, and no marker");
+        let mut lines = logged(vec![b'a'; most + 100_000]).await;
+        let last = lines.pop().unwrap();
+        assert!(last.starts_with("[over the limit: ") && last.contains(&most.to_string()), "{last}");
+        assert_eq!(lines.iter().map(String::len).sum::<usize>(), most);
     }
 
     // ── Installing over an id, and uninstalling ──────────────────────────────

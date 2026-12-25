@@ -10,7 +10,7 @@ use kotton_wire::runner::{RunnerKeeping, RunnerResidency, RunnerRoot, RunnerRoot
 use wasmtime::component::Resource;
 
 use super::kotton::app::{devices, identity, network, roots};
-use super::{AppState, DeskPorts};
+use super::{no_handle, AppState, DeskPorts};
 
 /// One of the person's roots, as the desk holds it: made by the host, so the desk can
 /// name no root but those it was shown.
@@ -136,10 +136,8 @@ impl roots::Host for AppState {
             RunnerRoots::Read(roots) => roots.clone(),
             RunnerRoots::Unread(why) => return Err(why.words().to_string()),
         };
-        roots
-            .into_iter()
-            .map(|root| self.table.push(RootHandle(root)).map_err(|e| e.to_string()))
-            .collect()
+        self.hand_over(roots.into_iter().map(RootHandle).collect())
+            .map_err(no_handle)
     }
 }
 

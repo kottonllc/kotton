@@ -37,7 +37,8 @@ pub fn whole_world(name: &str) -> Vec<u8> {
 
 /// An app that tells the test what it was handed, by committing patches.
 ///
-/// - Launched, it commits `launched`. With launch arguments it answers `err("no")`.
+/// - Launched, it commits `launched`. With launch arguments it runs `extra` on that word and
+///   then answers `err("no")`.
 /// - On an input event it commits two bytes on the event's surface: which of its surfaces
 ///   that is, and which case of `input-event` it was.
 /// - A message is committed as it came, unless it is one of these. `loop` never returns.
@@ -48,6 +49,44 @@ pub fn whole_world(name: &str) -> Vec<u8> {
 /// `(func $extra (param $ptr i32) (param $len i32))`. `$say` commits bytes on the first
 /// surface, and `$ret` is 16 bytes a call can answer into.
 pub fn app(imports: &str, extra: &str) -> Vec<u8> {
+    let (resolve, world) = world("desk");
+    app_of(&resolve, world, imports, extra)
+}
+
+/// [`app`], with a standard error besides: `$stderr` is a stream on it once `$open` is
+/// called, and `$complain` writes at most 4096 bytes to it, answering into its third value.
+#[allow(dead_code)] // `sandbox/tests.rs` builds this file too, and has no stream to read.
+pub fn app_with_stderr(extra: &str) -> Vec<u8> {
+    let (mut resolve, _) = world("desk");
+    let text = r#"
+        package test:stderr;
+        world app { include kotton:app/desk; import wasi:cli/stderr@0.2.12; }
+        package wasi:cli@0.2.12 {
+          interface stderr { use wasi:io/streams@0.2.12.{output-stream}; get-stderr: func() -> output-stream; }
+        }
+        package wasi:io@0.2.12 {
+          interface error { resource error; }
+          interface streams {
+            use error.{error};
+            variant stream-error { last-operation-failed(error), closed }
+            resource output-stream {
+              blocking-write-and-flush: func(contents: list<u8>) -> result<_, stream-error>;
+            }
+          }
+        }"#;
+    let package = resolve.push_str("stderr.wit", text).unwrap();
+    let world = resolve.select_world(&[package], Some("app")).unwrap();
+    let imports = r#"
+  (import "wasi:cli/stderr@0.2.12" "get-stderr" (func $get-stderr (result i32)))
+  (import "wasi:io/streams@0.2.12" "[method]output-stream.blocking-write-and-flush" (func $write (param i32 i32 i32 i32)))
+  (global $stderr (mut i32) (i32.const 0))
+  (func $open (global.set $stderr (call $get-stderr)))
+  (func $complain (param $ptr i32) (param $len i32) (param $into i32)
+    (call $write (global.get $stderr) (local.get $ptr) (local.get $len) (local.get $into)))"#;
+    app_of(&resolve, world, imports, extra)
+}
+
+fn app_of(resolve: &Resolve, world: WorldId, imports: &str, extra: &str) -> Vec<u8> {
     let module = format!(
         r#"(module
   (import "kotton:app/surface" "[method]surface.commit" (func $commit (param i32 i32 i32 i32)))
@@ -80,6 +119,7 @@ pub fn app(imports: &str, extra: &str) -> Vec<u8> {
     (call $say (i32.const 64) (i32.const 8))
     (if (result i32) (local.get $count)
       (then
+        (call $extra (i32.const 64) (i32.const 8))
         (i32.store8 (global.get $answer) (i32.const 1))
         (i32.store offset=4 (global.get $answer) (i32.const 80))
         (i32.store offset=8 (global.get $answer) (i32.const 2))
@@ -121,6 +161,5 @@ pub fn app(imports: &str, extra: &str) -> Vec<u8> {
 
   (func (export "on-terminate") (result i32) (call $ok)))"#
     );
-    let (resolve, world) = world("desk");
-    encode(wat::parse_str(module).unwrap(), &resolve, world)
+    encode(wat::parse_str(module).unwrap(), resolve, world)
 }

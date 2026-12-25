@@ -10,6 +10,7 @@ use wasmtime::component::Resource;
 use super::kotton::app::files::{DirEntry, Host, HostDirectory};
 use super::AppState;
 use crate::file_port::FilePort;
+use crate::limits::OVER_FRAME;
 
 /// A directory an app holds, made from a grant the host checked.
 ///
@@ -80,11 +81,12 @@ impl DirHandle {
 
 /// What the app is told when the daemon could not do `verb` on `name`.
 ///
-/// `promised` is what the contract says the verb answers, and passes as it came. Any
-/// other words are the store's and can hold the path the handle does not tell, so they
-/// go to the log and the app is told which of its own names failed.
+/// `promised` is what the contract says the verb answers, and passes as it came. So does
+/// [`OVER_FRAME`], which the host says of a call it did not make. Any other words are the
+/// store's and can hold the path the handle does not tell, so they go to the log and the app
+/// is told which of its own names failed.
 fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
-    if promised.contains(&words.as_str()) {
+    if words == OVER_FRAME || promised.contains(&words.as_str()) {
         return words;
     }
     tracing::warn!(%verb, %words, "a files call failed");
@@ -164,12 +166,9 @@ impl AppState {
 }
 
 impl Host for AppState {
-    async fn preopens(&mut self) -> Vec<Resource<DirHandle>> {
+    async fn preopens(&mut self) -> wasmtime::Result<Vec<Resource<DirHandle>>> {
         let handles = self.granted_vfs_roots().await;
-        handles
-            .into_iter()
-            .filter_map(|h| self.table.push(h).ok())
-            .collect()
+        Ok(self.hand_over(handles)?)
     }
 }
 

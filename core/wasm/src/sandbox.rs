@@ -17,6 +17,7 @@
 
 mod desk;
 mod files;
+mod stderr;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -28,9 +29,12 @@ use kotton_schemas::{
     AppManifest, CapabilityKind, CapabilitySet, CapabilityShape, CapabilityTarget,
 };
 use kotton_wire::ipc::types::InputEventPayload;
+use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{LaunchRequest, RunnerRoots, SurfacePatch};
 use kotton_wire::SurfaceHandle;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::component::{
+    Component, HasSelf, Linker, Resource, ResourceTable, ResourceTableError,
+};
 use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -39,10 +43,11 @@ use crate::error::SandboxError;
 use crate::file_port::FilePort;
 use crate::grant_check::{GrantDenied, Grants};
 use crate::identity_port::IdentityPort;
-use crate::limits::{self, EpochTicker};
+use crate::limits::{self, EpochTicker, Queue};
 use crate::network_port::NetworkPort;
 use crate::surface_port::SurfacePort;
 
+use stderr::AppStderr;
 use surface::Surfaces;
 
 // `desk` is `app` and five interfaces more, so generating for it gives the host's side of
@@ -50,7 +55,11 @@ use surface::Surfaces;
 wasmtime::component::bindgen!({
     path: "wit",
     world: "desk",
-    imports: { default: async },
+    imports: {
+        // Its answer has no place for an error, so past the handle cap it traps.
+        "kotton:app/files.preopens": async | trappable,
+        default: async,
+    },
     exports: { default: async },
     // The contract's resources. An app holds a handle into the host's table and has no
     // constructor for one, so it can name only what the host handed it.
@@ -98,28 +107,54 @@ struct AppState {
     grants: Grants,
     ports: Ports,
     surfaces: Surfaces,
-    pending_patches: Vec<SurfacePatch>,
-    pending_raises: Vec<SurfaceHandle>,
-    pending_launches: Vec<LaunchRequest>,
+    pending_patches: Queue<SurfacePatch>,
+    pending_raises: Queue<SurfaceHandle>,
+    pending_launches: Queue<LaunchRequest>,
 }
 
 impl AppState {
     fn new(manifest: &AppManifest, grants: Grants, ports: Ports) -> Self {
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(limits::HANDLES_MAX);
         Self {
-            // The app's stderr is the runner's own. It is given no directory, no argument,
-            // no environment and no other stream: the runner's stdout is the daemon's wire.
-            wasi: WasiCtxBuilder::new().inherit_stderr().build(),
-            table: ResourceTable::new(),
+            // The app's stderr is the runner's own, up to a cap. It is given no directory, no
+            // argument, no environment and no other stream: the runner's stdout is the
+            // daemon's wire.
+            wasi: WasiCtxBuilder::new()
+                .stderr(AppStderr::new(std::io::stderr()))
+                .build(),
+            table,
             limits: limits::store_limits(),
             app_id: manifest.app_id().to_owned(),
             shapes: manifest.vfs_shapes(),
             grants,
             ports,
             surfaces: Surfaces::default(),
-            pending_patches: Vec::new(),
-            pending_raises: Vec::new(),
-            pending_launches: Vec::new(),
+            pending_patches: Queue::new(limits::PATCHES),
+            pending_raises: Queue::new(limits::RAISES),
+            pending_launches: Queue::new(limits::LAUNCHES),
         }
+    }
+
+    /// Hand the app a handle on each of `entries`, or on none of them: an app told no holds
+    /// no more than it did.
+    fn hand_over<T: Send + 'static>(
+        &mut self,
+        entries: Vec<T>,
+    ) -> Result<Vec<Resource<T>>, ResourceTableError> {
+        let mut handles = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match self.table.push(entry) {
+                Ok(handle) => handles.push(handle),
+                Err(full) => {
+                    for handle in handles {
+                        self.table.delete(handle)?;
+                    }
+                    return Err(full);
+                }
+            }
+        }
+        Ok(handles)
     }
 
     /// Whether this app holds `(kind, target)` now.
@@ -134,6 +169,14 @@ impl AppState {
             target,
             i64::try_from(now).unwrap_or(i64::MAX),
         )
+    }
+}
+
+/// Why the app has no handle, in the words it is told.
+fn no_handle(why: ResourceTableError) -> String {
+    match why {
+        ResourceTableError::Full => limits::handles_full(),
+        why => why.to_string(),
     }
 }
 
@@ -266,12 +309,19 @@ impl kotton::app::apps::Host for AppState {
             tracing::warn!(app_id = %self.app_id, %why, "a launch was refused");
             return Err("permission denied: this app does not hold 'apps.launch'".to_string());
         }
-        self.pending_launches.push(LaunchRequest {
+        // An argument is counted with the room it takes, so that empty ones are not free.
+        let bytes = app_nsid.len()
+            + name.as_ref().map_or(0, String::len)
+            + args
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + std::mem::size_of::<(String, String)>())
+                .sum::<usize>();
+        let launch = LaunchRequest {
             app_nsid,
             name,
             args,
-        });
-        Ok(())
+        };
+        self.pending_launches.push(launch, bytes)
     }
 }
 
@@ -323,6 +373,18 @@ impl WasmSandbox {
         self.store.set_epoch_deadline(limits::call_deadline_ticks());
     }
 
+    /// How a call went, once nothing it asked for is left behind it. A call that failed is
+    /// answered with an error and no more, so what is held is dropped: none of it goes out
+    /// with the next call or counts toward that call's caps.
+    fn settled<T>(&mut self, ran: Result<T, SandboxError>) -> Result<T, SandboxError> {
+        if ran.is_err() {
+            self.take_patches();
+            self.take_launches();
+            self.take_raises();
+        }
+        ran
+    }
+
     /// Start the app on `surface`, the first it draws on.
     ///
     /// An `err` from the app is a launch that failed, in its own words
@@ -332,12 +394,16 @@ impl WasmSandbox {
         surface: SurfaceHandle,
         args: Vec<(String, String)>,
     ) -> Result<(), SandboxError> {
-        let first = self.store.data_mut().hold(surface)?;
+        let held = self.store.data_mut().hold(surface);
+        let first = held.map_err(wasmtime::Error::from)?;
         self.arm();
-        self.exports
+        let ran = self
+            .exports
             .call_on_launch(&mut self.store, first, &args)
-            .await?
-            .map_err(SandboxError::LaunchFailed)
+            .await
+            .map_err(SandboxError::from)
+            .and_then(|answered| answered.map_err(SandboxError::LaunchFailed));
+        self.settled(ran)
     }
 
     /// Give the app an input event on the surface it happened on.
@@ -355,34 +421,43 @@ impl WasmSandbox {
         };
         self.arm();
         let event = surface::input_event(event);
-        Ok(self
+        let ran = self
             .exports
             .call_on_input(&mut self.store, lent, &event)
-            .await?)
+            .await;
+        self.settled(ran.map_err(SandboxError::from))
     }
 
     /// Give the app a string. An `err` from the app is logged, and its sender not told.
     pub async fn on_message(&mut self, msg: &str) -> Result<(), SandboxError> {
         self.arm();
-        if let Err(said) = self.exports.call_on_message(&mut self.store, msg).await? {
+        let ran = self.exports.call_on_message(&mut self.store, msg).await;
+        if let Err(said) = self.settled(ran.map_err(SandboxError::from))? {
+            let said = quoted_cut(&said);
             tracing::warn!(app_id = %self.store.data().app_id, %said, "on-message answered an error");
         }
         Ok(())
     }
 
     /// Tell the app the compositor rejected a patch.
+    ///
+    /// The daemon is not answered with what the app asks for here, so that stays held, counts
+    /// toward the next call's caps, and goes with that call's answer.
     pub async fn on_surface_error(&mut self, reason: &str) -> Result<(), SandboxError> {
         self.arm();
-        Ok(self
+        let ran = self
             .exports
             .call_on_surface_error(&mut self.store, reason)
-            .await?)
+            .await;
+        self.settled(ran.map_err(SandboxError::from))
     }
 
     /// Tell the app it is about to end. An `err` from the app is logged.
     pub async fn on_terminate(&mut self) -> Result<(), SandboxError> {
         self.arm();
-        if let Err(said) = self.exports.call_on_terminate(&mut self.store).await? {
+        let ran = self.exports.call_on_terminate(&mut self.store).await;
+        if let Err(said) = self.settled(ran.map_err(SandboxError::from))? {
+            let said = quoted_cut(&said);
             tracing::warn!(app_id = %self.store.data().app_id, %said, "on-terminate answered an error");
         }
         Ok(())
@@ -390,16 +465,16 @@ impl WasmSandbox {
 
     /// The patches the app committed since this was last asked, each with its surface.
     pub fn take_patches(&mut self) -> Vec<SurfacePatch> {
-        std::mem::take(&mut self.store.data_mut().pending_patches)
+        self.store.data_mut().pending_patches.take()
     }
 
     /// The launches the app asked for since this was last asked.
     pub fn take_launches(&mut self) -> Vec<LaunchRequest> {
-        std::mem::take(&mut self.store.data_mut().pending_launches)
+        self.store.data_mut().pending_launches.take()
     }
 
     /// The surfaces the app asked to raise since this was last asked.
     pub fn take_raises(&mut self) -> Vec<SurfaceHandle> {
-        std::mem::take(&mut self.store.data_mut().pending_raises)
+        self.store.data_mut().pending_raises.take()
     }
 }
