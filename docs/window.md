@@ -25,14 +25,14 @@ tree only what the preview uses, without that tree's history, which stays where 
 depends on this tree by a pinned commit, so a change here reaches one of them only through a
 pull request there that moves the pin.
 
-Three lines of this differ from the protocol's decision as it reads: it cuts a repository as a
+Four lines of this differ from the protocol's decision as it reads: it cuts a repository as a
 move with its history, it gives the desk and the first-party apps a repository of their own,
-and it has no row for `kotton-files`. A change to its wording is proposed there and is a
+it has no row for `kotton-files`, and it keeps the app contract in `kotton-protocol`. A change to its wording is proposed there and is a
 maintainer's to merge; this page follows whatever that settles. The desk's directory is laid
 out so that moving it to a repository of its own is a move and nothing else.
 
 Not settled here: whether, on Windows, the preview runs any app but the desk and Files.
-[`windows.md`](windows.md) says what confines an app there today.
+[`windows.md`](windows.md) says how far confinement reaches there today.
 
 ## What an app may ask
 
@@ -54,6 +54,9 @@ the app kit together; nothing is carried for later.
 - **The contract is defined once.** The WIT file is the authority for what each world holds,
   and this page does not restate it.
 
+This holds the clause *never weaken capability confinement*: an app reaches only what its
+world names.
+
 What an app may read or change is shown, granted and taken back in Kotton's own screens,
 never in the app's.
 
@@ -63,13 +66,15 @@ never in the app's.
 drawn by the compositor itself, on its prompt layer, when the daemon asks. That layer is above
 every window and takes every key and click while it is up, and no verb an app has reaches it.
 
-**What a person types to unlock, and the words they keep for recovery, pass between the
-compositor and the daemon and through nothing else:** not the sandbox host, not its runner,
-not an app. No other key leaves the daemon. What a person types to unlock opens a key and is
-not one; it crosses one boundary, the compositor's, which cannot be removed while the
-compositor owns the keyboard. The words for recovery are shown by the same path. This is the
-clause *never carry a key across a process boundary*, conceded at the one program that must
-draw and read, and at no other. The compositor keeps neither past the answer.
+**What a person types to unlock passes between the compositor and the daemon and through
+nothing else:** not the sandbox host, not its runner, not an app. It opens a key and is not
+one, and it crosses the one boundary that cannot be removed while the compositor owns the
+keyboard. The compositor does not keep it past the answer. No key leaves the daemon for this,
+which is the clause *never carry a key across a process boundary*.
+
+Not settled here: how the words a person keeps for recovery reach the screen. They are key
+material, the clause above is in it, and the answer is a maintainer's. No app is in that path
+whatever is answered.
 
 The reason is reach, not concealment. An app that ran before unlock would have to be handed
 the authority to make and unlock identities. The compositor is already trusted with the
@@ -91,8 +96,8 @@ and the trust of the daemon's own executable, and from nowhere else.
   identity or for unlocking.
 - `display-server.enabled` is off unless set, and nothing here sets it. It is turned on by
   the change that lands the screens above, and not before.
-- The daemon's verb that starts an app, and the runner's wire, are not yet cut to this page;
-  nothing that ships calls what they still carry, and both are cut before the switch is
-  turned on.
+- The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
+  wire are not yet cut to this page. No runner is built or packed here. Both are cut before
+  the switch is turned on.
 - The sandbox host, the runner and the app contract are not in this tree yet; the compositor,
   the app kit, the desk and Files are in no repository but the reference tree.
