@@ -1,0 +1,103 @@
+# The window
+
+Where the parts of Kotton's window live, what an app may ask of the system, and what is on the
+screen before anyone is unlocked. Of the window, this tree holds the daemon's half and nothing
+else today; this page is what the other parts are held to as they arrive. "Built today", at the
+end, says how far each line is true.
+
+## The parts and their homes
+
+A boundary between two of these is a boundary of authority, which is why they are separate
+programs, and the protocol's decision *The product is repositories along process boundaries,
+joined by the protocol* is why most are separate repositories.
+
+| Part | What it is | Home |
+|---|---|---|
+| The compositor, `kuid` | owns the display and routes input; draws the frame around each app's window, the prompts an app must never draw, and everything shown before unlock | `kotton-compositor` |
+| The sandbox host and its runner | run an app's WebAssembly body behind the app contract; hold no key and no store | this tree: they are the system's, so that an app can be untrusted at all |
+| The app contract | everything an app may ask, as one WIT package, `kotton:app` | this tree, beside the sandbox host that answers it, until the contract's crates are cut to `kotton-protocol` |
+| The app kit, package `kotton-sdk` | the Rust bindings of the app contract, and the renderer that turns a Dioxus tree into what the compositor draws | `kotton-sdk`, with a copy of the contract held to this tree's byte for byte |
+| The desk (the protocol's *reference desktop*) | the dock and what stands behind the windows once a person is unlocked; an app | `kotton-compositor`, in a directory of its own that links the app kit and nothing of the compositor |
+| Files | the first app: a plain file explorer over what a person keeps | `kotton-files` |
+
+`kotton-compositor`, `kotton-sdk` and `kotton-files` start empty and take from the reference
+tree only what the preview uses, without that tree's history, which stays where it is. Each
+depends on this tree by a pinned commit, so a change here reaches one of them only through a
+pull request there that moves the pin.
+
+Four lines of this differ from the protocol's decision as it reads: it cuts a repository as a
+move with its history, it gives the desk and the first-party apps a repository of their own,
+it has no row for `kotton-files`, and it keeps the app contract in `kotton-protocol`. A change to its wording is proposed there and is a
+maintainer's to merge; this page follows whatever that settles. The desk's directory is laid
+out so that moving it to a repository of its own is a move and nothing else.
+
+Not settled here: whether, on Windows, the preview runs any app but the desk and Files.
+[`windows.md`](windows.md) says how far confinement reaches there today.
+
+## What an app may ask
+
+The contract is cut to what the preview's screens use. An interface comes over from the
+reference tree when a step of the preview calls it, in a change that moves the contract and
+the app kit together; nothing is carried for later.
+
+- **Two worlds.** `app` is what any app is given: surfaces to draw on, the directories a
+  person granted it, and a way to ask that another app be opened. `desk` is `app` and what
+  only a desk needs: panels and the list of windows, a person's name as they set it, the list
+  of their devices, the roots of what they keep, and where it is kept. The desk reads these;
+  admitting or removing a device is asked of the person on the compositor's prompt layer.
+- **An app is not told who the person is.** Nothing an app is handed at launch names them;
+  only the desk may ask.
+- **Left in the reference tree:** calls, media, messages, contacts, records, inference,
+  joining and running a host, and the world an extension fetched through.
+- **No world can create an identity, unlock one, take what a person types to unlock, or read
+  the words they keep for recovery.** These are not an app's to ask, the desk included.
+- **The contract is defined once.** The WIT file is the authority for what each world holds,
+  and this page does not restate it.
+
+This holds the clause *never weaken capability confinement*: an app reaches only what its
+world names.
+
+What an app may read or change is shown, granted and taken back in Kotton's own screens,
+never in the app's.
+
+## Before unlock
+
+**Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
+drawn by the compositor itself, on its prompt layer, when the daemon asks. That layer is above
+every window and takes every key and click while it is up, and no verb an app has reaches it.
+
+**What a person types to unlock passes between the compositor and the daemon and through
+nothing else:** not the sandbox host, not its runner, not an app. It opens a key and is not
+one, and it crosses the one boundary that cannot be removed while the compositor owns the
+keyboard. The compositor does not keep it past the answer. No key leaves the daemon for this,
+which is the clause *never carry a key across a process boundary*.
+
+Not settled here: how the words a person keeps for recovery reach the screen. They are key
+material, the clause above is in it, and the answer is a maintainer's. No app is in that path
+whatever is answered.
+
+The reason is reach, not concealment. An app that ran before unlock would have to be handed
+the authority to make and unlock identities. The compositor is already trusted with the
+display and must be, so the screens that need that trust are its own, and the second trusted
+thing does not exist.
+
+**After unlock the desk is an app,** run behind the sandbox like any other, and a person may
+come to prefer another desk as they may another compositor. The `desk` world is given to the
+app that holds the desk's role, and a role is never given by a name an app chose for itself.
+In the preview the desk Kotton ships holds it.
+
+**What the system runs by default it reads from where the system is installed,** the place
+and the trust of the daemon's own executable, and from nowhere else.
+
+## Built today
+
+- The daemon's half of the compositor's channel and of the prompt layer, and their wire
+  types, are in this tree. The prompt layer has no variant yet for the welcome, for making an
+  identity or for unlocking.
+- `display-server.enabled` is off unless set, and nothing here sets it. It is turned on by
+  the change that lands the screens above, and not before.
+- The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
+  wire are not yet cut to this page. No runner is built or packed here. Both are cut before
+  the switch is turned on.
+- The sandbox host, the runner and the app contract are not in this tree yet; the compositor,
+  the app kit, the desk and Files are in no repository but the reference tree.
