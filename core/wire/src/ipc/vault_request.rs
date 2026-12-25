@@ -498,7 +498,7 @@ impl OperatorVerb {
 /// Text that carries a secret on a request or an answer that otherwise derives
 /// `Debug`: an operator credential's file, whose `operator=` line is the key the
 /// desktop speaks under; the daily credential, passphrase or PIN; a recovery
-/// phrase; a FROST key share or signature share; a code that admits; a
+/// phrase; a code that admits; a
 /// session token or a ceremony's token, either of which is the authority. On the
 /// wire it is the plain string (`serde(transparent)`, so the bytes are what they
 /// were); in a `{:?}` log or error it is `<redacted>`, as `DataKeys` and

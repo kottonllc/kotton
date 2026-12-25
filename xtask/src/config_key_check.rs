@@ -673,14 +673,13 @@ mod tests {
         assert!(scan.writes.is_empty(), "{:?}", scan.writes);
     }
 
-    /// `get_key_package` and `get_key_health` are different functions that this
-    /// check must not read as device config. Both exist in the tree.
+    /// `get_key_health` is a different function that this check must not read as
+    /// device config. It exists in the tree.
     #[test]
     fn a_longer_name_is_a_different_function() {
         let scan = scan(&src(&[(
             "a.rs",
-            "frost_db::get_key_package(user_db, &org_did)\n\
-             kotton_crypto::key_health::get_key_health(a, b)",
+            "kotton_crypto::key_health::get_key_health(a, b)",
         )]));
         assert!(scan.reads.is_empty(), "{:?}", scan.reads);
     }

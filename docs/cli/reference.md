@@ -41,8 +41,6 @@ This document contains the help content for the `Kotton` command-line program.
 * [`Kotton record`↴](#Kotton-record)
 * [`Kotton secret`↴](#Kotton-secret)
 * [`Kotton records`↴](#Kotton-records)
-* [`Kotton records init`↴](#Kotton-records-init)
-* [`Kotton records invite`↴](#Kotton-records-invite)
 * [`Kotton records import`↴](#Kotton-records-import)
 * [`Kotton records export`↴](#Kotton-records-export)
 * [`Kotton sync`↴](#Kotton-sync)
@@ -75,20 +73,6 @@ This document contains the help content for the `Kotton` command-line program.
 * [`Kotton message channel admit`↴](#Kotton-message-channel-admit)
 * [`Kotton message channel remove`↴](#Kotton-message-channel-remove)
 * [`Kotton message channel leave`↴](#Kotton-message-channel-leave)
-* [`Kotton org`↴](#Kotton-org)
-* [`Kotton org new`↴](#Kotton-org-new)
-* [`Kotton org show`↴](#Kotton-org-show)
-* [`Kotton org list`↴](#Kotton-org-list)
-* [`Kotton org grant`↴](#Kotton-org-grant)
-* [`Kotton org grant issue`↴](#Kotton-org-grant-issue)
-* [`Kotton org grant list`↴](#Kotton-org-grant-list)
-* [`Kotton org member`↴](#Kotton-org-member)
-* [`Kotton org member remove`↴](#Kotton-org-member-remove)
-* [`Kotton org frost`↴](#Kotton-org-frost)
-* [`Kotton org frost new`↴](#Kotton-org-frost-new)
-* [`Kotton org frost join`↴](#Kotton-org-frost-join)
-* [`Kotton org frost sign-contribute`↴](#Kotton-org-frost-sign-contribute)
-* [`Kotton org frost sign-finalize`↴](#Kotton-org-frost-sign-finalize)
 * [`Kotton config`↴](#Kotton-config)
 * [`Kotton config paths`↴](#Kotton-config-paths)
 * [`Kotton config status`↴](#Kotton-config-status)
@@ -131,7 +115,7 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `handler` — Handler registry (register, unregister, get, list, set-default)
 * `record` — Your records — list, get, put, rm, import, export, each by `--schema <schema>` — the REPL's `record`, one parser for both
 * `secret` — Your keychain — set, get, list, rm, generate: passwords and tokens as records in `personal`, kept from every app — the REPL's `secret`, one parser for both
-* `records` — The project's records in a root its org owns — init, invite, import, export
+* `records` — The project's records, in a root you are in — import, export
 * `sync` — Sync this device's drives, now — the REPL's `sync`, one parser for both
 * `drive` — Your drives — create, list, show, move, enrol — the REPL's `drive`, one parser for both
 * `pin` — What this device keeps of your drives — default, a drive or folder, list — the REPL's `pin`, one parser for both
@@ -148,7 +132,6 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `grant` — Grant management (revoke, import)
 * `contact` — The people you can message — pair, join, list
 * `message` — Messaging (send, inbox, channels)
-* `org` — Org identity management (new, show, list, grant, member)
 * `config` — Device configuration — relay, inference
 * `model` — The models you have installed — add, ls, rm, use
 * `net` — Network status snapshot (peers, gateways, sync, rendezvous)
@@ -680,8 +663,7 @@ characters, and it holds no control, bidirectional-formatting or invisible
 character (one that reorders, breaks or hides part of a line).
 
 These are your own records, in Personal: a record in another root you are a
-member of, such as an organisation's project, is not listed, read, written or
-removed here.
+member of is not listed, read, written or removed here.
 
 `put` with an `id` among the fields writes that record again; without one it
 makes a new record and prints the id it was given. `rm` removes it on every
@@ -802,49 +784,14 @@ EXAMPLES:
 
 ## `Kotton records`
 
-The project's records in a root its org owns — init, invite, import, export
+The project's records, in a root you are in — import, export
 
 **Usage:** `Kotton records <COMMAND>`
 
 ###### **Subcommands:**
 
-* `init` — Create the project's root under an org's identity, with you as its first member and `org.invite` on it delegated to you; register the record schema; and grant the converter read and write on it
-* `invite` — Let someone into the project's root, under the `org.invite` you hold on it. Name them as `kotton contact list` shows them, or by their AID; the AID invited is printed, with their membership grant, for them to hold
 * `import` — Read every record file in a directory into the project's root, inserting or replacing each by its name. A second import of the same files changes nothing
 * `export` — Write every row of the project's root back to a directory, one file per record
-
-
-
-## `Kotton records init`
-
-Create the project's root under an org's identity, with you as its first member and `org.invite` on it delegated to you; register the record schema; and grant the converter read and write on it
-
-**Usage:** `Kotton records init [OPTIONS] --org <ORG> --user <USER>`
-
-###### **Options:**
-
-* `--org <ORG>` — The org's identity (`did:key:…`), from `kotton org create`
-* `--name <NAME>` — The root's name — the project's
-
-  Default value: `kotton`
-* `--user <USER>` — Identity to act as (defaults to the active identity / KOTTON_USER)
-
-
-
-## `Kotton records invite`
-
-Let someone into the project's root, under the `org.invite` you hold on it. Name them as `kotton contact list` shows them, or by their AID; the AID invited is printed, with their membership grant, for them to hold
-
-**Usage:** `Kotton records invite --root <ROOT> --user <USER> <CONTACT>`
-
-###### **Arguments:**
-
-* `<CONTACT>` — A contact's name, as `kotton contact list` shows it, or their AID (`did:kel:…`)
-
-###### **Options:**
-
-* `--root <ROOT>` — The project's root (defaults to KOTTON_RECORDS_ROOT)
-* `--user <USER>` — Identity to act as (defaults to the active identity / KOTTON_USER)
 
 
 
@@ -1612,238 +1559,6 @@ Nothing said in it after this opens for you. Files shared with you stay yours; t
 ###### **Options:**
 
 * `--user <USER>`
-
-
-
-## `Kotton org`
-
-Org identity management (new, show, list, grant, member)
-
-**Usage:** `Kotton org <COMMAND>`
-
-###### **Subcommands:**
-
-* `new` — Create a new single-key org identity. `create` names the same verb
-* `show` — Show metadata for an org DID
-* `list` — List all org identities owned by the user
-* `grant` — Grant management for an org
-* `member` — Member management for an org
-* `frost` — FROST multi-sig key management and signing ceremonies
-
-
-
-## `Kotton org new`
-
-Create a new single-key org identity. `create` names the same verb
-
-**Usage:** `Kotton org new --user <USER> <NAME>`
-
-###### **Arguments:**
-
-* `<NAME>` — Human-readable name for the org
-
-###### **Options:**
-
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org show`
-
-Show metadata for an org DID
-
-**Usage:** `Kotton org show --user <USER> <ORG_DID>`
-
-###### **Arguments:**
-
-* `<ORG_DID>` — The org DID (`did:key:…`)
-
-###### **Options:**
-
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org list`
-
-List all org identities owned by the user
-
-**Usage:** `Kotton org list --user <USER>`
-
-###### **Options:**
-
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org grant`
-
-Grant management for an org
-
-**Usage:** `Kotton org grant <COMMAND>`
-
-###### **Subcommands:**
-
-* `issue` — Issue a GrantEnvelope from an org DID to a member DID
-* `list` — List all grants issued by an org
-
-
-
-## `Kotton org grant issue`
-
-Issue a GrantEnvelope from an org DID to a member DID.
-
-Prints the envelope JSON to stdout so you can share it out-of-band.
-
-**Usage:** `Kotton org grant issue [OPTIONS] --org <ORG> --to <TO> --cap <CAPS> --user <USER>`
-
-###### **Options:**
-
-* `--org <ORG>` — The org DID (`did:key:…`) that issues the grant
-* `--to <TO>` — The member DID (`did:key:…`) that receives the grant
-* `--cap <CAPS>` — Capabilities to grant, e.g. `schema.read:<publisher>/<name>`. Repeat for multiple capabilities
-* `--ttl <TTL>` — Optional time-to-live in seconds
-* `--node <NODE>` — Optional node DID to restrict scope to a specific node
-* `--user <USER>` — User ID who owns the org key
-
-
-
-## `Kotton org grant list`
-
-List all grants issued by an org
-
-**Usage:** `Kotton org grant list --org <ORG> --user <USER>`
-
-###### **Options:**
-
-* `--org <ORG>` — The org DID (`did:key:…`)
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org member`
-
-Member management for an org
-
-**Usage:** `Kotton org member <COMMAND>`
-
-###### **Subcommands:**
-
-* `remove` — Revoke all grants issued to a member DID and remove them from the org
-
-
-
-## `Kotton org member remove`
-
-Revoke all grants issued to a member DID and remove them from the org
-
-**Usage:** `Kotton org member remove --org <ORG> --user <USER> <MEMBER_DID>`
-
-###### **Arguments:**
-
-* `<MEMBER_DID>` — The member DID (`did:key:…`) to remove
-
-###### **Options:**
-
-* `--org <ORG>` — The org DID (`did:key:…`)
-* `--user <USER>` — User ID who owns the org key
-
-
-
-## `Kotton org frost`
-
-FROST multi-sig key management and signing ceremonies
-
-**Usage:** `Kotton org frost <COMMAND>`
-
-###### **Subcommands:**
-
-* `new` — Create a new FROST multi-sig org (trusted-dealer key generation)
-* `join` — Join a FROST org by importing the key share sent by the initiator
-* `sign-contribute` — Co-signer: contribute to an in-progress signing ceremony
-* `sign-finalize` — Coordinator: finalize the signing ceremony and issue the GrantEnvelope
-
-
-
-## `Kotton org frost new`
-
-Create a new FROST multi-sig org (trusted-dealer key generation).
-
-The initiator generates all key shares. Shares for other participants are printed and must be sent to each participant over a secure channel. Each participant imports their share with `kotton org frost join`.
-
-**Usage:** `Kotton org frost new --threshold <THRESHOLD> --total <TOTAL> --user <USER> <NAME>`
-
-###### **Arguments:**
-
-* `<NAME>` — Human-readable org name
-
-###### **Options:**
-
-* `--threshold <THRESHOLD>` — Minimum co-signers required for a valid signature (t in t-of-n)
-* `--total <TOTAL>` — Total number of participants (n in t-of-n)
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org frost join`
-
-Join a FROST org by importing the key share sent by the initiator
-
-**Usage:** `Kotton org frost join --org-did <ORG_DID> --share <SHARE> --index <INDEX> --user <USER> <NAME>`
-
-###### **Arguments:**
-
-* `<NAME>` — Human-readable org name (used locally for display)
-
-###### **Options:**
-
-* `--org-did <ORG_DID>` — Org DID (`did:key:…`) as printed by `kotton org frost new`
-* `--share <SHARE>` — Key share blob (hex) assigned to this participant by the initiator
-* `--index <INDEX>` — Participant index assigned to this share (printed by the initiator)
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org frost sign-contribute`
-
-Co-signer: contribute to an in-progress signing ceremony.
-
-Run this on the co-signer's device.  The coordinator starts the ceremony with `kotton org grant issue --org <name>` and shares the session ID, message, and their commitment.  This command prints the arguments to paste back to the coordinator's `sign-finalize` command.
-
-**Usage:** `Kotton org frost sign-contribute --org <ORG> --message-hex <MESSAGE_HEX> --coordinator-id <COORDINATOR_ID> --coordinator-commitment <COORDINATOR_COMMITMENT> --user <USER> <SESSION_ID>`
-
-###### **Arguments:**
-
-* `<SESSION_ID>` — Session ID printed by `kotton org grant issue` on the coordinator
-
-###### **Options:**
-
-* `--org <ORG>` — Org DID (`did:key:…`)
-* `--message-hex <MESSAGE_HEX>` — Message bytes to sign (hex), as printed by the coordinator
-* `--coordinator-id <COORDINATOR_ID>` — Coordinator's FROST Identifier (hex), as printed by the coordinator
-* `--coordinator-commitment <COORDINATOR_COMMITMENT>` — Coordinator's round-1 commitment (hex), as printed by the coordinator
-* `--user <USER>` — User ID to act on behalf of
-
-
-
-## `Kotton org frost sign-finalize`
-
-Coordinator: finalize the signing ceremony and issue the GrantEnvelope.
-
-Paste the three values printed by the co-signer's `sign-contribute` here.
-
-**Usage:** `Kotton org frost sign-finalize --cosigner-id <COSIGNER_ID> --cosigner-commitment <COSIGNER_COMMITMENT> --cosigner-share <COSIGNER_SHARE> --user <USER> <SESSION_ID>`
-
-###### **Arguments:**
-
-* `<SESSION_ID>` — Session ID from `kotton org grant issue`
-
-###### **Options:**
-
-* `--cosigner-id <COSIGNER_ID>` — Co-signer's FROST Identifier (hex), as printed by `sign-contribute`
-* `--cosigner-commitment <COSIGNER_COMMITMENT>` — Co-signer's round-1 commitment (hex), as printed by `sign-contribute`
-* `--cosigner-share <COSIGNER_SHARE>` — Co-signer's signature share (hex), as printed by `sign-contribute`
-* `--user <USER>` — User ID to act on behalf of
 
 
 

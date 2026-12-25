@@ -33,15 +33,13 @@ pub mod recovery;
 pub mod retired_keys;
 
 /// The DID derived from a user's identity signing key in the keychain — the
-/// value org rows record as `owner_did`. `None` when the key is absent (a locked
+/// value a stored org row records as `owner_did`. `None` when the key is absent (a locked
 /// user, or a dev reset).
 ///
 /// *Moved here from `kuserd`'s `db/user_db.rs` 2026-08-20.* It lived in a
 /// database module and **touched no database** — it reads the keychain and
 /// derives a DID, which is this domain's whole job. Its own doc there said "one
-/// home for a helper that lived in two"; this is the home that was meant. Found
-/// by RFC-0080 step 8's edge measurement, which listed it as one of exactly two
-/// cross-domain calls standing between `org`'s handlers and their crate.
+/// home for a helper that lived in two"; this is the home that was meant.
 pub fn owner_did_for(
     user_id: &str,
     secrets: &dyn kotton_sys::secret::SecretsStore,
@@ -52,10 +50,6 @@ pub fn owner_did_for(
 
 /// The user's identity signing key from the keychain — the key [`owner_did_for`] names.
 /// `None` when it is absent (a locked user, or a dev reset).
-///
-/// What a person signs with when they act under authority someone delegated to that DID:
-/// admitting a member to a root under the org's `org.invite` (RFC-0088) signs the
-/// membership grant with it, so the grant walks back to the delegation by key.
 pub fn identity_signing_key_for(
     user_id: &str,
     secrets: &dyn kotton_sys::secret::SecretsStore,

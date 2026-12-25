@@ -31,7 +31,7 @@ use crate::state::ShellState;
 /// daemon already answers (`RecordQuery`, `get` by the id, `RecordInsert`, `RecordDelete`,
 /// and `Import` for an `.ics`), so the noun adds no reach. **Each names
 /// Personal** ([`PERSONAL_ROOT`]): it reads, writes and removes the person's own records in
-/// Personal and none in another root they are a member of, such as an organisation's. Those
+/// Personal and none in another root they are a member of. Those
 /// ride sealed in the record log of the tree this device keeps of `personal`
 /// (`kotton_record::replication`). A record put here
 /// is read on another device after a `sync` on each, wherever `personal` lives. A schema is
@@ -755,8 +755,7 @@ characters, and it holds no control, bidirectional-formatting or invisible
 character (one that reorders, breaks or hides part of a line).
 
 These are your own records, in Personal: a record in another root you are a
-member of, such as an organisation's project, is not listed, read, written or
-removed here.
+member of is not listed, read, written or removed here.
 
 `put` with an `id` among the fields writes that record again; without one it
 makes a new record and prints the id it was given. `rm` removes it on every

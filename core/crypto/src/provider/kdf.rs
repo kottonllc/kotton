@@ -191,8 +191,8 @@ pub fn derive_cek_recovery_kek(seed32: &[u8; 32]) -> [u8; 32] {
 /// fixed-size container — so its key lives in the object key domain and derives
 /// from the CEK, exactly as the path-blinding key does. Deriving it from
 /// `master_secret` would leak every pack on a record-database compromise and
-/// would leave a FROST-joined device (which receives the CEK but not
-/// `master_secret`) unable to open any pack; see [`kdf_labels::PACK`].
+/// would leave a device that holds the CEK but not `master_secret` unable to
+/// open any pack; see [`kdf_labels::PACK`].
 ///
 /// ```text
 /// CEK → HKDF-SHA256(info="kotton:pack:v1") → K_pack

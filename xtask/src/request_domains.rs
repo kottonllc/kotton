@@ -277,24 +277,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "org",
-        &[
-            "OrgNew",
-            "OrgShow",
-            "OrgList",
-            "OrgGrantIssue",
-            "OrgGrantList",
-            "OrgMemberRemove",
-            "OrgRootCreate",
-            "OrgRootInvite",
-            "OrgFrostNew",
-            "OrgFrostJoin",
-            "OrgFrostSignBegin",
-            "OrgFrostSignContribute",
-            "OrgFrostSignFinalize",
-        ],
-    ),
-    (
         "msg",
         &[
             "MessageSend",

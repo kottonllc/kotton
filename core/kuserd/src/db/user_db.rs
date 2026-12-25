@@ -346,8 +346,8 @@ const DRAINED_TABLES: &[(&str, &str, DrainScope)] = &[
         "id, app_id, envelope_json, stored_at",
         DrainScope::Whole,
     ),
-    // The caller's own revocations only; org-issued revocations live in the
-    // machine-wide list deliberately (the org-to-member channel) and never drain.
+    // The caller's own revocations only; the ones an earlier build recorded for an org live
+    // in the machine-wide list deliberately, which an import still reads, and never drain.
     (
         "revocation_list",
         "envelope_id, revoked_at",
@@ -359,7 +359,9 @@ const DRAINED_TABLES: &[(&str, &str, DrainScope)] = &[
         "id, issuer_did, subject_did, envelope_json, imported_at",
         DrainScope::Whole,
     ),
-    // 3b-iv — orgs and FROST (owner/participant bookkeeping; parent-first)
+    // 3b-iv — orgs and FROST (owner/participant bookkeeping; parent-first). Nothing but this
+    // reads or writes these tables. Their rows here are kept so that what is still in the
+    // machine-wide file moves to the person it belongs to, as the rest do.
     (
         "org_identities",
         "org_did, name, owner_did, created_at",

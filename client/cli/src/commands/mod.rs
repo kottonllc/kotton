@@ -4,7 +4,6 @@ use clap::Subcommand;
 mod config;
 mod contact;
 pub mod device;
-mod frost_org;
 mod grant;
 mod handler;
 pub mod id;
@@ -14,7 +13,6 @@ mod login;
 mod message;
 mod model;
 mod net;
-mod org;
 mod records;
 mod repl;
 mod schema;
@@ -23,7 +21,6 @@ mod vfs;
 pub mod whoami;
 pub use config::ConfigCommand;
 pub use contact::ContactCommand;
-pub use frost_org::FrostOrgCommand;
 pub use grant::GrantCommand;
 pub use handler::HandlerCommand;
 pub use id::IdCommand;
@@ -32,7 +29,6 @@ pub use login::LoginCommand;
 pub use message::MessageCommand;
 pub use model::ModelCommand;
 pub use net::NetCommand;
-pub use org::OrgCommand;
 pub use records::RecordsCommand;
 pub use repl::ReplCommand;
 pub use schema::SchemaCommand;
@@ -163,7 +159,7 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_parser = verb_word)]
         args: Vec<String>,
     },
-    /// The project's records in a root its org owns — init, invite, import, export
+    /// The project's records, in a root you are in — import, export
     #[command(subcommand)]
     Records(RecordsCommand),
     /// Gone for `record import`: refused, with the line that reads an `.ics` now — the REPL's
@@ -332,9 +328,6 @@ pub enum Commands {
     /// Messaging (send, inbox, channels)
     #[command(subcommand)]
     Message(MessageCommand),
-    /// Org identity management (new, show, list, grant, member)
-    #[command(subcommand)]
-    Org(OrgCommand),
     /// Device configuration — relay, inference
     #[command(subcommand)]
     Config(ConfigCommand),

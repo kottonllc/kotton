@@ -1908,199 +1908,6 @@ pub enum UserRequest {
         envelope_json: String,
     },
 
-    // -- Org identity - single-key (Step 9 / identity_model) ----------------
-    /// Create a new org identity.
-    ///
-    /// Generates a fresh Ed25519 keypair, stores the private scalar in the OS
-    /// keychain (`kotton:org_key:{org_did}`), inserts a row in `org_identities`,
-    /// and returns the new org DID.
-    OrgNew {
-        user_id: String,
-        /// Human-readable org name, e.g. `"kotton-core"`.
-        name: String,
-    },
-    /// Return metadata for an org DID owned by this user.
-    OrgShow {
-        user_id: String,
-        /// Fully-qualified `did:key:...` of the org.
-        org_did: String,
-    },
-    /// List all org identities owned by this user.
-    OrgList {
-        user_id: String,
-    },
-    /// Issue a `GrantEnvelope` from an org to a member DID.
-    ///
-    /// Signs with the org's Ed25519 key from the OS keychain. Records the
-    /// issued envelope in `org_members` for later revocation. The caller
-    /// is responsible for delivering the envelope JSON to the member
-    /// (out-of-band, e.g. via `kotton msg` or a shared file).
-    OrgGrantIssue {
-        user_id: String,
-        /// DID of the org issuing the grant.
-        org_did: String,
-        /// DID of the member receiving the grant.
-        member_did: String,
-        /// Capability strings in display form, e.g. `["schema.read:<publisher>/<name>"]`.
-        caps: Vec<String>,
-        /// Optional TTL in seconds. `None` means no expiry (not recommended
-        /// for cross-DID grants).
-        ttl_secs: Option<i64>,
-        /// Optional node DID to scope the envelope to a specific device.
-        node_did: Option<String>,
-    },
-    /// List all grants issued by an org.
-    OrgGrantList {
-        user_id: String,
-        /// DID of the org to query.
-        org_did: String,
-    },
-    /// Revoke all outstanding `GrantEnvelope`s issued by an org to a member.
-    ///
-    /// Adds every tracked envelope ID for `member_did` to the local revocation
-    /// list and deletes the corresponding `org_members` rows.
-    OrgMemberRemove {
-        user_id: String,
-        /// DID of the org.
-        org_did: String,
-        /// DID of the member whose envelopes should be revoked.
-        member_did: String,
-    },
-    /// Create a root **owned by an org** this person holds, with the person as its first
-    /// member, and delegate `org.invite` on it to them (RFC-0088, "Ownership and membership").
-    ///
-    /// The one production path to a second root (`RootSet::add`). Refused when `org_did` is
-    /// not an org this person holds on this device, or names the person themselves: the
-    /// project root's owner is an identity that is not any person's (RFC-0088 rule 5).
-    /// Answered with `OrgRootCreated`.
-    OrgRootCreate {
-        user_id: String,
-        /// The org identity (`did:key:…`) the root is created under.
-        org_did: String,
-        /// The person's word for the root, e.g. the project's name.
-        name: String,
-    },
-    /// Admit `member` to a root an org owns, and issue their membership grant — **under the
-    /// caller's `org.invite` on that root**, issued by the root's owner, and refused without
-    /// it. The capability is checked, never a role name (DEC-0080). Answered with
-    /// `OrgRootInvited`.
-    OrgRootInvite {
-        user_id: String,
-        /// The root's id, as `OrgRootCreated` gave it.
-        root: String,
-        /// The identity being let in — their AID (`did:kel:…`), as a root's members are.
-        member: String,
-    },
-
-    // -- Org identity - FROST multi-sig (Step 10 / identity_model) ----------
-    /// Create a new FROST-keyed org identity using the trusted-dealer path.
-    ///
-    /// The daemon calls `frost::generate_key_shares`, derives the org DID from
-    /// the group verifying key, stores the initiator's `KeyPackage` +
-    /// `PublicKeyPackage` in SQLite, and returns the share blobs for all other
-    /// participants. Each share blob must be delivered to its participant over a
-    /// confidential channel; the participant imports it with `OrgFrostJoin`.
-    ///
-    /// Answered with `OrgFrostCreated`.
-    OrgFrostNew {
-        user_id: String,
-        /// Human-readable org name.
-        name: String,
-        /// Minimum number of co-signers required to produce a valid signature.
-        threshold: u16,
-        /// Total number of participants.
-        total: u16,
-    },
-    /// A non-initiator participant imports their FROST key share for an org.
-    ///
-    /// The `share_hex` blob was printed by the initiator's `OrgFrostNew`
-    /// response and delivered out-of-band.  The daemon validates the share,
-    /// converts it to a `KeyPackage`, stores it in `frost_key_packages`, and
-    /// also inserts a row in `org_identities` (so the org is visible in
-    /// `OrgList`).
-    ///
-    /// Answered with `OrgFrostJoined`.
-    OrgFrostJoin {
-        user_id: String,
-        /// Human-readable name for the org (used in `org_identities`).
-        name: String,
-        /// The org DID (`did:key:...`), as printed by the initiator.
-        org_did: String,
-        /// The hex-encoded `KeyPackage` blob assigned to this participant.
-        share_hex: crate::ipc::vault_request::SecretText,
-        /// 1-based participant index that was assigned to this share.
-        participant_idx: u16,
-    },
-    /// Initiate a FROST signing ceremony for a grant, round 1.
-    ///
-    /// The daemon generates a `GrantEnvelope` with all fields populated except
-    /// the signature, serialises it as the message, runs FROST round-1
-    /// (`signing_commit`), persists the session, and returns the session ID +
-    /// round-1 commitment to be shared with co-signers.
-    ///
-    /// Called internally from `OrgGrantIssue` when `is_frost_org` returns true;
-    /// also callable directly.
-    ///
-    /// Answered with `OrgFrostSignSession`.
-    OrgFrostSignBegin {
-        user_id: String,
-        /// DID of the FROST org issuing the grant.
-        org_did: String,
-        /// DID of the member receiving the grant.
-        member_did: String,
-        /// Capability strings in display form.
-        caps: Vec<String>,
-        /// Optional TTL in seconds.
-        ttl_secs: Option<i64>,
-        /// Optional node DID to scope the envelope to a specific device.
-        node_did: Option<String>,
-    },
-    /// A co-signer contributes their round-1 commitment and round-2 share.
-    ///
-    /// The co-signer runs both FROST rounds atomically:
-    /// 1. `signing_commit` -> their commitment.
-    /// 2. `create_signing_package(message, [coordinator_commitment, my_commitment])`.
-    /// 3. `signing_sign` -> their share.
-    ///
-    /// The result (commitment + share) is sent back to the coordinator, who
-    /// calls `OrgFrostSignFinalize`.
-    ///
-    /// Answered with `OrgFrostContributed`.
-    OrgFrostSignContribute {
-        user_id: String,
-        /// Session ID printed by `OrgFrostSignBegin`.
-        session_id: String,
-        /// Org DID, so the daemon can look up this device's `KeyPackage`.
-        org_did: String,
-        /// The raw message bytes (hex) to be signed, as printed by `OrgFrostSignBegin`.
-        message_hex: String,
-        /// The coordinator's FROST `Identifier` (hex), as printed by `OrgFrostSignBegin`.
-        coordinator_id_hex: String,
-        /// The coordinator's round-1 commitment (hex), as printed by `OrgFrostSignBegin`.
-        coordinator_commitment_hex: String,
-    },
-    /// Coordinator finalises the FROST signing ceremony.
-    ///
-    /// Called after receiving one co-signer's contribution. The daemon:
-    /// 1. Builds the `SigningPackage` from both commitments.
-    /// 2. Signs with its own key share -> own `SignatureShare`.
-    /// 3. Calls `frost::aggregate` with both shares.
-    /// 4. Embeds the resulting Ed25519 signature into the `GrantEnvelope`.
-    /// 5. Stores the envelope in `org_members` (same as single-key path).
-    ///
-    /// Answered with `OrgFrostSigned`.
-    OrgFrostSignFinalize {
-        user_id: String,
-        /// Session ID from `OrgFrostSignBegin`.
-        session_id: String,
-        /// Co-signer's FROST `Identifier` (hex), as returned by `OrgFrostSignContribute`.
-        cosigner_id_hex: String,
-        /// Co-signer's round-1 commitment (hex), as returned by `OrgFrostSignContribute`.
-        cosigner_commitment_hex: String,
-        /// Co-signer's round-2 signature share (hex), as returned by `OrgFrostSignContribute`.
-        cosigner_share_hex: crate::ipc::vault_request::SecretText,
-    },
-
     // -- Event log (v0.7) -------------------------------------------------
     /// Query persisted daemon events.
     ///
@@ -2458,7 +2265,7 @@ pub enum UserRequest {
 
     /// Encrypt and store a channel message as `message.v1`.
     ///
-    /// `channel_did` identifies the channel (typically the org DID). The daemon
+    /// `channel_did` identifies the channel. The daemon
     /// looks up the channel's symmetric key from a `channel.key-grant`
     /// record stored for this user and encrypts the plaintext with it.
     MessageChannelSend {
@@ -2890,21 +2697,6 @@ impl UserRequest {
             Self::TrustList { user_id } => Some(user_id),
             Self::GrantRevoke { user_id, .. } => Some(user_id),
             Self::GrantImport { user_id, .. } => Some(user_id),
-            // Org identity - all require an authenticated session.
-            Self::OrgNew { user_id, .. } => Some(user_id),
-            Self::OrgShow { user_id, .. } => Some(user_id),
-            Self::OrgList { user_id } => Some(user_id),
-            Self::OrgGrantIssue { user_id, .. } => Some(user_id),
-            Self::OrgGrantList { user_id, .. } => Some(user_id),
-            Self::OrgMemberRemove { user_id, .. } => Some(user_id),
-            Self::OrgRootCreate { user_id, .. } => Some(user_id),
-            Self::OrgRootInvite { user_id, .. } => Some(user_id),
-            // FROST multi-sig - all require an authenticated session.
-            Self::OrgFrostNew { user_id, .. } => Some(user_id),
-            Self::OrgFrostJoin { user_id, .. } => Some(user_id),
-            Self::OrgFrostSignBegin { user_id, .. } => Some(user_id),
-            Self::OrgFrostSignContribute { user_id, .. } => Some(user_id),
-            Self::OrgFrostSignFinalize { user_id, .. } => Some(user_id),
             // Peer messaging - all require an authenticated session.
             Self::MessageChannelCreate { user_id, .. } => Some(user_id),
             Self::MessageChannelGrantKey { user_id, .. } => Some(user_id),
@@ -3251,19 +3043,6 @@ impl UserRequest {
             Self::TrustList { .. } => "TrustList",
             Self::GrantRevoke { .. } => "GrantRevoke",
             Self::GrantImport { .. } => "GrantImport",
-            Self::OrgNew { .. } => "OrgNew",
-            Self::OrgShow { .. } => "OrgShow",
-            Self::OrgList { .. } => "OrgList",
-            Self::OrgGrantIssue { .. } => "OrgGrantIssue",
-            Self::OrgGrantList { .. } => "OrgGrantList",
-            Self::OrgMemberRemove { .. } => "OrgMemberRemove",
-            Self::OrgRootCreate { .. } => "OrgRootCreate",
-            Self::OrgRootInvite { .. } => "OrgRootInvite",
-            Self::OrgFrostNew { .. } => "OrgFrostNew",
-            Self::OrgFrostJoin { .. } => "OrgFrostJoin",
-            Self::OrgFrostSignBegin { .. } => "OrgFrostSignBegin",
-            Self::OrgFrostSignContribute { .. } => "OrgFrostSignContribute",
-            Self::OrgFrostSignFinalize { .. } => "OrgFrostSignFinalize",
             Self::MessageChannelCreate { .. } => "MessageChannelCreate",
             Self::MessageChannelGrantKey { .. } => "MessageChannelGrantKey",
             Self::MessageChannelRemoveMember { .. } => "MessageChannelRemoveMember",
@@ -3362,17 +3141,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "NodeList",
     "NodeRelay",
     "NodeRevoke",
-    "OrgFrostJoin",
-    "OrgFrostNew",
-    "OrgFrostSignBegin",
-    "OrgFrostSignContribute",
-    "OrgFrostSignFinalize",
-    "OrgGrantIssue",
-    "OrgGrantList",
-    "OrgList",
-    "OrgMemberRemove",
-    "OrgNew",
-    "OrgShow",
     "PairNodeEphemeral",
     "QueryEvents",
     "ReachStatus",
@@ -3654,12 +3422,6 @@ impl UserRequest {
             // PeerAdd puts a node's key on the allowlist the peer listener's
             // handshake reads; only callable locally.
             Self::PeerAdd { .. } => Local,
-
-            // A root an org owns, and who is in it (RFC-0088). Creating one and admitting a
-            // member change the person's sealed root index and sign with keys on this
-            // device; nothing remote needs either yet, and the browser phase is what would
-            // widen them, if it does.
-            Self::OrgRootCreate { .. } | Self::OrgRootInvite { .. } => Local,
 
             // Gateway configuration: whether it listens, where, and from which addresses.
             // A gateway must not be able to reconfigure or re-authorise itself.
@@ -3976,17 +3738,6 @@ impl UserRequest {
             | Self::TrustList { .. }
             | Self::GrantRevoke { .. }
             | Self::GrantImport { .. }
-            | Self::OrgNew { .. }
-            | Self::OrgShow { .. }
-            | Self::OrgList { .. }
-            | Self::OrgGrantIssue { .. }
-            | Self::OrgGrantList { .. }
-            | Self::OrgMemberRemove { .. }
-            | Self::OrgFrostNew { .. }
-            | Self::OrgFrostJoin { .. }
-            | Self::OrgFrostSignBegin { .. }
-            | Self::OrgFrostSignContribute { .. }
-            | Self::OrgFrostSignFinalize { .. }
             | Self::MessageChannelCreate { .. }
             | Self::MessageChannelGrantKey { .. }
             | Self::MessageChannelRemoveMember { .. }
@@ -4583,7 +4334,7 @@ mod trust_origin_tests {
 mod secret_debug_tests {
     //! **No secret a request carries prints through `Debug`.** `UserRequest`
     //! and `RemoteRequest` derive it, so every field that holds a passphrase,
-    //! a PIN, a recovery phrase, a FROST share, a session or ceremony token or
+    //! a PIN, a recovery phrase, a session or ceremony token or
     //! a code that admits is `SecretText`, and a backend's credentials are
     //! `SecretValue`: what it was on the wire, `<redacted>` in a `{:?}`.
 
@@ -4619,14 +4370,6 @@ mod secret_debug_tests {
         SecretText::new(text)
     }
 
-    fn share() -> String {
-        "5ec2e75a".repeat(8)
-    }
-
-    fn cosigner_share() -> String {
-        "c05e1a7e".repeat(8)
-    }
-
     /// `value` prints `<redacted>` and none of `secrets`, and its JSON still
     /// carries every one of them as it was written.
     fn hides<T: std::fmt::Debug + serde::Serialize>(value: &T, secrets: &[&str]) {
@@ -4660,26 +4403,6 @@ mod secret_debug_tests {
                 vault_line: "kotton-instance:vault:00@127.0.0.1:1".into(),
             },
             &[PHRASE, NEW_PASSPHRASE],
-        );
-        hides(
-            &UserRequest::OrgFrostJoin {
-                user_id: user(),
-                name: "org".into(),
-                org_did: "did:key:z6Mk".into(),
-                share_hex: s(share()),
-                participant_idx: 2,
-            },
-            &[&share()],
-        );
-        hides(
-            &UserRequest::OrgFrostSignFinalize {
-                user_id: user(),
-                session_id: "session".into(),
-                cosigner_id_hex: "02".into(),
-                cosigner_commitment_hex: "ab".into(),
-                cosigner_share_hex: s(cosigner_share()),
-            },
-            &[&cosigner_share()],
         );
         hides(
             &UserRequest::SetLockPolicy {
@@ -4739,26 +4462,6 @@ mod secret_debug_tests {
             &[PHRASE],
         );
         hides(
-            &RemoteRequest::OrgFrostJoin {
-                user_id: user(),
-                name: "org".into(),
-                org_did: "did:key:z6Mk".into(),
-                share_hex: s(share()),
-                participant_idx: 2,
-            },
-            &[&share()],
-        );
-        hides(
-            &RemoteRequest::OrgFrostSignFinalize {
-                user_id: user(),
-                session_id: "session".into(),
-                cosigner_id_hex: "02".into(),
-                cosigner_commitment_hex: "ab".into(),
-                cosigner_share_hex: s(cosigner_share()),
-            },
-            &[&cosigner_share()],
-        );
-        hides(
             &RemoteRequest::SetLockPolicy {
                 user_id: user(),
                 mode: LockMode::Passphrase,
@@ -4784,12 +4487,10 @@ mod secret_debug_tests {
     /// whether one is set, or the surface says otherwise and this names it.
     #[test]
     fn every_field_named_for_a_secret_is_secret_text_on_the_recorded_surface() {
-        const SECRET_NAMES: [&str; 10] = [
+        const SECRET_NAMES: [&str; 8] = [
             "passphrase",
             "pin",
             "recovery_key",
-            "share_hex",
-            "cosigner_share_hex",
             "credential",
             "token",
             "code",
@@ -4799,7 +4500,7 @@ mod secret_debug_tests {
         const SECRET_TYPES: [&str; 3] = ["SecretText", "SecretValue", "SecretBytes"];
         let surfaces = [
             ("request", include_str!("../../wire-surface.txt"), 22),
-            ("response", include_str!("../../response-surface.txt"), 10),
+            ("response", include_str!("../../response-surface.txt"), 9),
             ("peer request", include_str!("../../peer-request-surface.txt"), 1),
             // No field of the vault's peer wire is named for a secret today;
             // the rule still holds for one written tomorrow.
@@ -4977,19 +4678,6 @@ mod target_user_id_tests {
             UserRequest::TrustList { user_id: u() },
             UserRequest::GrantRevoke { user_id: u(), envelope_id: s() },
             UserRequest::GrantImport { user_id: u(), envelope_json: s() },
-            UserRequest::OrgNew { user_id: u(), name: s() },
-            UserRequest::OrgShow { user_id: u(), org_did: s() },
-            UserRequest::OrgList { user_id: u() },
-            UserRequest::OrgGrantIssue { user_id: u(), org_did: s(), member_did: s(), caps: vec![], ttl_secs: None, node_did: None },
-            UserRequest::OrgGrantList { user_id: u(), org_did: s() },
-            UserRequest::OrgMemberRemove { user_id: u(), org_did: s(), member_did: s() },
-            UserRequest::OrgRootCreate { user_id: u(), org_did: s(), name: s() },
-            UserRequest::OrgRootInvite { user_id: u(), root: s(), member: s() },
-            UserRequest::OrgFrostNew { user_id: u(), name: s(), threshold: 0, total: 0 },
-            UserRequest::OrgFrostJoin { user_id: u(), name: s(), org_did: s(), share_hex: secret(), participant_idx: 0 },
-            UserRequest::OrgFrostSignBegin { user_id: u(), org_did: s(), member_did: s(), caps: vec![], ttl_secs: None, node_did: None },
-            UserRequest::OrgFrostSignContribute { user_id: u(), session_id: s(), org_did: s(), message_hex: s(), coordinator_id_hex: s(), coordinator_commitment_hex: s() },
-            UserRequest::OrgFrostSignFinalize { user_id: u(), session_id: s(), cosigner_id_hex: s(), cosigner_commitment_hex: s(), cosigner_share_hex: secret() },
             UserRequest::VerifyEventLog { user_id: u() },
             UserRequest::VfsWatch { user_id: u(), paths: vec![] },
             UserRequest::SyncStatus { user_id: u() },

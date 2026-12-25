@@ -42,7 +42,6 @@ mod infer_host;
 mod liveness;
 mod mailbox;
 mod message_host;
-mod org_roots;
 pub(crate) mod network_readout;
 /// **`pub` so the suite can drive an unlock through the host the guest calls.**
 /// The interface the desktop's lock screen uses is `auth.unlock-with-pin`, and

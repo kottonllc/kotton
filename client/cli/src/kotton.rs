@@ -66,7 +66,6 @@ async fn run() -> io::Result<()> {
         Commands::Grant(cmd) => cmd.execute().await,
         Commands::Contact(cmd) => cmd.execute().await,
         Commands::Message(cmd) => cmd.execute().await,
-        Commands::Org(cmd) => cmd.execute().await,
         Commands::Config(cmd) => cmd.execute().await,
         Commands::Model(cmd) => cmd.execute().await,
         Commands::Sidecars(cmd) => cmd.execute().await,

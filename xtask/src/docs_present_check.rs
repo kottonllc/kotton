@@ -130,7 +130,7 @@ pub const COMMENT_TREES: &[&str] = crate::host_word_check::RUST_TREES;
 /// How many paths [`COMMENTS_NOT_READ`] holds. The check refuses a list whose length is not
 /// this, so the list does not grow in length unnoticed; a stage that sweeps files lowers it by
 /// as many. It does not catch a swap: one path off and another on leaves the length as it was.
-pub const UNSWEPT_FILES: usize = 240;
+pub const UNSWEPT_FILES: usize = 233;
 
 /// Files under [`COMMENT_TREES`] whose comments still cite a record or narrate a date, and are
 /// not read in them until they are swept. A path joins the list only as a line in the diff,
@@ -185,7 +185,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/crypto/src/lib.rs",
     "core/crypto/src/provider/cek_recovery.rs",
     "core/crypto/src/provider/daily_credential.rs",
-    "core/crypto/src/provider/frost.rs",
     "core/crypto/src/provider/kdf.rs",
     "core/crypto/src/provider/kel_verify.rs",
     "core/crypto/src/provider/mod.rs",
@@ -207,7 +206,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/grant/src/daemon/db/mod.rs",
     "core/grant/src/daemon/db/schema_grants_db.rs",
     "core/grant/src/daemon/grants.rs",
-    "core/grant/src/daemon/membership.rs",
     "core/grant/src/daemon/mod.rs",
     "core/grant/src/daemon/schema_grants.rs",
     "core/grant/src/lib.rs",
@@ -270,11 +268,6 @@ pub const COMMENTS_NOT_READ: &[&str] = &[
     "core/net/src/provider/transport/quic/introduced.rs",
     "core/net/src/provider/transport/quic/knocked.rs",
     "core/net/src/provider/transport/relayed.rs",
-    "core/org/src/daemon/db/mod.rs",
-    "core/org/src/daemon/frost_orgs.rs",
-    "core/org/src/daemon/mod.rs",
-    "core/org/src/daemon/orgs.rs",
-    "core/org/src/lib.rs",
     "core/pair/src/browser.rs",
     "core/pair/src/channel.rs",
     "core/pair/src/handshake.rs",

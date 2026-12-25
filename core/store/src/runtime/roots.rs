@@ -251,18 +251,17 @@ pub struct Root {
     ///
     /// `None` is **the person** — every root a person makes for themselves, Personal and the
     /// core root included, and every root recorded without an owner. `Some` is another
-    /// identity, and the one case today is an org: the project root is
-    /// created under the org's identity so that its truth lives with the project and no
-    /// member's leaving takes it. The person is in it the way anyone is, by being in
+    /// identity, and the one case is a root an earlier build created under an org's identity,
+    /// so that its truth lives with the project and no member's leaving takes it. Kept for the
+    /// stored set: nothing here creates one. The person is in it the way anyone is, by being in
     /// [`members`](Self::members). Ownership is whose signature can delegate authority over
-    /// the root — admitting a member takes `org.invite` from this identity; membership is who
-    /// may read it. They are two facts, and neither is derived from the other.
+    /// the root; membership is who may read it. They are two facts, and neither is derived
+    /// from the other.
     ///
-    /// **What an owner changes today, and what it does not.** It changes who may admit people.
-    /// It does not change reads, writes, or where the root is kept: the person's copy is sealed
-    /// under the person's keys like any root in their set, and its targets are whatever this
-    /// set records — none, at creation. An org's root is meant to have the targets the org
-    /// rents; who may retarget, rename or remove a root an org owns is not decided.
+    /// An owner does not change reads, writes, or where the root is kept: the person's copy is
+    /// sealed under the person's keys like any root in their set, and its targets are whatever
+    /// this set records — none, at creation. Who may retarget, rename or remove a root another
+    /// identity owns is not decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 }
@@ -273,7 +272,7 @@ pub enum Owner {
     /// The person whose set this is.
     ThePerson,
     /// Another identity — for a project, the org's (`did:key:…`) — which the person holds
-    /// the root on behalf of.
+    /// the root on behalf of. Kept for the stored set ([`Root::owner`]): nothing here makes one.
     Identity(String),
 }
 
@@ -1356,9 +1355,8 @@ impl RootSet {
 
     /// Record a root the person has named, whose it is, and its members and targets.
     ///
-    /// **The one door to a second root.** Its first production caller is the project root
-    /// (the project's records, imported into a root), which is owned by an org's
-    /// identity: [`Owner::Identity`]. Every root a person makes for themselves is
+    /// **The one door to a second root**, and no verb goes through it today. A root owned by
+    /// another identity is [`Owner::Identity`]. Every root a person makes for themselves is
     /// [`Owner::ThePerson`], and is recorded with no owner at all, as every root was before.
     ///
     /// Nothing in this module replicates it, and [`Root::kept`] says so
@@ -1394,8 +1392,8 @@ impl RootSet {
     ///
     /// Refused for the core root, whose one member is the person by rule, and for an
     /// id this set does not hold. **Who may call this is not this function's question**: the
-    /// caller holds the authority to admit someone — for a root an org owns, the org's
-    /// `org.invite` delegated to the person — and this records the result.
+    /// caller holds the authority to admit someone, and this records the result. No verb
+    /// calls it today.
     pub fn add_member(&mut self, root_id: &str, member: &str) -> Result<bool> {
         let root = self
             .roots

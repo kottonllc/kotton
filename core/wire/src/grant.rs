@@ -256,6 +256,8 @@ impl GrantEnvelope {
 /// to the owner with no call to anybody: the member's signature chain is two envelopes and
 /// both are here. That is what lets a person who holds `org.invite` admit someone without
 /// holding the org's key — and what makes a membership nobody delegated verify as nothing.
+///
+/// Kept for the signed format alone: nothing here issues one or verifies one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MembershipGrant {
     /// The envelope admitting the member.

@@ -15,7 +15,6 @@ pub mod cek_recovery;
 pub mod daily_credential;
 pub mod did;
 pub mod ed25519;
-pub mod frost;
 pub mod kdf;
 pub mod kel_verify;
 pub mod kept_pair;

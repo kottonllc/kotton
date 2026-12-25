@@ -6,13 +6,21 @@
 //! path it is given is read and written by the process it was typed at, and never by a
 //! daemon. The second device is a second daemon with its own store, not paired with the
 //! first: what reaches it is the file, and nothing else.
+//!
+//! And `kotton records import` and `export`, the converter of record files (RFC-0088): both
+//! run as the converter's principal, under a grant on the schema, against a root the person
+//! is in, and are refused without the grant.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::common::cli::{said, Cli};
 use crate::common::TestEnv;
+use kotton::{records_export, records_import, ImportReport, KottonClient};
 use kotton_common::namespace::{NSID_CALENDAR, NSID_IMPORTED_CALENDAR, NSID_NOTES};
 use kotton_record::record_store::RecordStore as _;
+use kotton_record_file::row::NSID;
+use kotton_record_file::schema::PRINCIPAL;
 
 const USER: &str = "bob";
 
@@ -211,4 +219,92 @@ async fn an_ics_imports_at_the_terminal_and_the_old_word_names_the_new_one() {
     let want = format!("record import --schema {NSID_IMPORTED_CALENDAR} <path>");
     assert!(String::from_utf8_lossy(&old.stderr).contains(&want), "{}", said(&old));
     drop(env);
+}
+
+// ── the record-file converter ────────────────────────────────────────────────
+
+/// Bob's daemon, with a project's root he is in, by its id, and the converter granted the
+/// record schema, which is core and on every device already.
+async fn project() -> (TestEnv, String) {
+    let mut env = TestEnv::spawn().await;
+    env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let root = crate::common::a_root_another_identity_owns(&env, USER);
+    env.client.schema_grant_set(PRINCIPAL, NSID, true, true, false).await.expect("the converter is granted the schema");
+    (env, root)
+}
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../client/record-file/tests/fixtures/records")
+}
+
+/// Every `*.md` in `dir`, by name, as bytes.
+fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .map(|p| (p.file_name().unwrap().to_str().unwrap().to_owned(), std::fs::read(&p).unwrap()))
+        .collect()
+}
+
+/// Each row's `updated_at`, by id, as the daemon holds it.
+async fn stamps(client: &mut KottonClient) -> BTreeMap<String, i64> {
+    client
+        .record_search(USER, Some(NSID), None, Some(100_000))
+        .await
+        .expect("search the schema")
+        .into_iter()
+        .map(|r| (r["id"].as_str().unwrap().to_owned(), r["updated_at"].as_i64().unwrap()))
+        .collect()
+}
+
+/// **Import and export run under a grant on the schema, and refuse without one.**
+#[tokio::test]
+async fn import_and_export_are_refused_without_the_grant_on_the_schema() {
+    let (mut env, root) = project().await;
+    let out = tempfile::tempdir().unwrap();
+    env.client.schema_grant_revoke(PRINCIPAL, NSID).await.expect("revoke the converter's grant");
+
+    let import = records_import(&mut env.client, USER, &root, &fixture_dir()).await;
+    assert!(import.is_err(), "imported with no grant on the schema: {import:?}");
+    let export = records_export(&mut env.client, USER, &root, out.path()).await;
+    assert!(export.is_err(), "exported with no grant on the schema: {export:?}");
+
+    env.client.schema_grant_set(PRINCIPAL, NSID, true, true, false).await.unwrap();
+    assert_eq!(records_import(&mut env.client, USER, &root, &fixture_dir()).await.unwrap().inserted, 10);
+    assert_eq!(records_export(&mut env.client, USER, &root, out.path()).await.unwrap(), 10);
+}
+
+/// **Ten fixture records, every field and every kind, go into the root and come back byte
+/// for byte — and a second import changes no row.** The second import is compared by each
+/// row's `updated_at` as well as by the report, a second later, so a rewrite of identical
+/// content could not pass as a no-op.
+#[tokio::test]
+async fn ten_fixture_records_round_trip_through_a_projects_root() {
+    let (mut env, root) = project().await;
+
+    let first = records_import(&mut env.client, USER, &root, &fixture_dir()).await.expect("import");
+    assert_eq!(first, ImportReport { inserted: 10, replaced: 0, unchanged: 0 });
+
+    let out = tempfile::tempdir().unwrap();
+    assert_eq!(records_export(&mut env.client, USER, &root, out.path()).await.expect("export"), 10);
+    assert_eq!(files_in(out.path()), files_in(&fixture_dir()), "the export is not the fixture, byte for byte");
+
+    let before = stamps(&mut env.client).await;
+    assert_eq!(before.len(), 10);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let second = records_import(&mut env.client, USER, &root, &fixture_dir()).await.expect("import again");
+    assert_eq!(second, ImportReport { inserted: 0, replaced: 0, unchanged: 10 });
+    assert_eq!(stamps(&mut env.client).await, before, "a second import rewrote a row");
+
+    // A file changed on disk is replaced by name, and only that one.
+    let edited = tempfile::tempdir().unwrap();
+    for (name, bytes) in files_in(&fixture_dir()) {
+        std::fs::write(edited.path().join(&name), bytes).unwrap();
+    }
+    let role = edited.path().join("ROLE-a-fixture-role.md");
+    let text = std::fs::read_to_string(&role).unwrap().replace("**Status:**  decided", "**Status:**  superseded");
+    std::fs::write(&role, text).unwrap();
+    let third = records_import(&mut env.client, USER, &root, edited.path()).await.expect("import an edit");
+    assert_eq!(third, ImportReport { inserted: 0, replaced: 1, unchanged: 9 });
 }

@@ -4,7 +4,7 @@ members = [
     # core/ — internal node implementation (all publish = false)
     #
     # Grouped by authority — "on whose authority does this act?" — rather than by
-    # tier number. The old grouping filed `identity`, `peer`, `org` and `store` as "concrete
+    # tier number. The old grouping filed `identity`, `peer` and `store` as "concrete
     # provider backends" alongside `crypto` and `net`, which flattened the one distinction
     # that decides where new code goes. A crate's group here is the answer to that question.
 
@@ -54,7 +54,6 @@ members = [
     "core/sealed",
     "core/store",
     "core/sync",
-    "core/org",
     "core/grant",
     "core/msg",
     "core/app",
@@ -131,7 +130,6 @@ thiserror = "2.0"
 aes-kw = "0.2"  # AES-256-KW (RFC 3394) — per-object DEK wrapping
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-frost-ed25519 = { version = "2.2", features = ["serde"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 curve25519-dalek = { version = "4.1", features = ["digest"] }
 sha2 = "0.10"

@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 197
+# variants: 184
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -333,67 +333,6 @@ OperatorMint
     rule: Option<crate::rendezvous::AdmissionRule>
 OperatorMints
     user_id: String
-OrgFrostJoin
-    user_id: String
-    name: String
-    org_did: String
-    share_hex: crate::ipc::vault_request::SecretText
-    participant_idx: u16
-OrgFrostNew
-    user_id: String
-    name: String
-    threshold: u16
-    total: u16
-OrgFrostSignBegin
-    user_id: String
-    org_did: String
-    member_did: String
-    caps: Vec<String>
-    ttl_secs: Option<i64>
-    node_did: Option<String>
-OrgFrostSignContribute
-    user_id: String
-    session_id: String
-    org_did: String
-    message_hex: String
-    coordinator_id_hex: String
-    coordinator_commitment_hex: String
-OrgFrostSignFinalize
-    user_id: String
-    session_id: String
-    cosigner_id_hex: String
-    cosigner_commitment_hex: String
-    cosigner_share_hex: crate::ipc::vault_request::SecretText
-OrgGrantIssue
-    user_id: String
-    org_did: String
-    member_did: String
-    caps: Vec<String>
-    ttl_secs: Option<i64>
-    node_did: Option<String>
-OrgGrantList
-    user_id: String
-    org_did: String
-OrgList
-    user_id: String
-OrgMemberRemove
-    user_id: String
-    org_did: String
-    member_did: String
-OrgNew
-    user_id: String
-    name: String
-OrgRootCreate
-    user_id: String
-    org_did: String
-    name: String
-OrgRootInvite
-    user_id: String
-    root: String
-    member: String
-OrgShow
-    user_id: String
-    org_did: String
 PairConfirmCode
     user_id: String
     token: crate::ipc::SecretText

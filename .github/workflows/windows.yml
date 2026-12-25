@@ -180,7 +180,7 @@ jobs:
           -p kotton-version -p kotton-context -p kotton-wire -p kotton-schemas -p kotton-crypto
           -p kotton-net -p kotton-fs -p kotton-diag -p kotton-ipc -p kotton-identity
           -p kotton-peer -p kotton-record -p kotton-sealed -p kotton-store -p kotton-sync
-          -p kotton-org -p kotton-grant -p kotton-msg -p kotton-app
+          -p kotton-grant -p kotton-msg -p kotton-app
           -p kotton-surface -p kotton-secret -p kotton-device -p kotton-session -p kotton
           -p kotton-operator -p kotton-shell -p kotton-cli -p kotton-record-file
           -p kotton-pty-drive

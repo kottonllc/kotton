@@ -359,7 +359,7 @@ pub mod kdf_labels {
     /// (lowercase-hex 32 bytes).
     ///
     /// Distinct from the `seed32`-derived [`CEK`]: an enrolled device that joins
-    /// via FROST never receives `seed32`, so it holds the CEK directly. The VFS
+    /// never receives `seed32`, so it holds the CEK directly. The VFS
     /// reading this stored CEK rather than deriving it is the CEK→VFS slice.
     pub fn operational_cek(user_id: &str) -> String {
         format!("kotton:cek_operational:{user_id}")
@@ -581,10 +581,9 @@ pub mod kdf_labels {
     /// OS keychain entry name under which an org's Ed25519 private key scalar
     /// is stored.
     ///
-    /// The value is a lowercase-hex 32-byte scalar generated fresh at org
-    /// creation (`kotton org new`).  Stored once; never rotated without an
-    /// explicit key-rotation migration.  Absence means the org key is
-    /// unavailable on this device (e.g. after a `kctl user remove`).
+    /// Kept for the key store's naming rules alone: an earlier build kept an org's key under
+    /// this name, and those rules read it as neither the device's own entry nor a person's
+    /// root. Nothing here writes one or signs with one.
     pub fn org_signing_key(org_did: &str) -> String {
         format!("kotton:org_key:{org_did}")
     }
