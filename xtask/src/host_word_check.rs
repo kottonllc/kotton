@@ -99,6 +99,8 @@ pub const RUST_TREES: &[&str] = &[
     "core/sync/src",
     "core/sys/src",
     "core/version/src",
+    "core/wasm/src",
+    "core/wasm/tests",
     "core/wire/src",
 ];
 

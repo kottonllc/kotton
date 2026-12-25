@@ -3335,10 +3335,10 @@ async fn prepare_launch(
     let manifest = AppManifest::from_toml(&manifest_toml)
         .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
 
-    // Per-app data DB path (runner opens it).
+    // Per-app data DB path. The runner of this tree opens no database.
     // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. Not encrypted at rest —
-    // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
+    // app id it resolved, and the guest never names it. That path is
+    // the whole of the isolation: a database there has no key of its own.
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     // What the user approved at install. Not `manifest.capabilities` — that is
@@ -4324,8 +4324,8 @@ pub async fn app_message(
         .map_err(|e| io::Error::other(format!("manifest parse: {e}")))?;
 
     // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. Not encrypted at rest —
-    // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
+    // app id it resolved, and the guest never names it. That path is
+    // the whole of the isolation: a database there has no key of its own.
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     let approved = approved_for(user_db, &app_id).await;

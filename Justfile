@@ -112,12 +112,13 @@ terminal user:
 # command name.
 
 # The binaries are built first because the suite runs them as processes, and `cargo test`
-# builds none of them: each belongs to a crate that is not the one under test.
+# builds none of them: each belongs to a crate that is not the one under test. `kotton-runner`
+# is the one no suite case runs, since the suite's apps run in the mock.
 #
 # Run all tests
 [env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test:
-    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
     # The relay is its own workspace; the relay tests spawn this binary, from `out/relay`.
     cargo xtask build-relay
     cargo test --workspace --locked

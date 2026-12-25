@@ -32,7 +32,7 @@
 # What it holds, by test rather than by crate:
 #   - Every target in the workspace compiles, under `-D warnings` (`--all-targets`): the
 #     integration suite's, xtask's and the daemons' included, run or not.
-#   - Every test of the 35 library crates named in their step below runs.
+#   - Every test of the 34 library crates named in their step below runs.
 #   - The daemons' own unit tests run (`--lib --bins` on kuserd, kdeviced, kvaultd, kquicd and
 #     ksyncd): in-process, no daemon started.
 # What it does not run, and why each:
@@ -183,7 +183,7 @@ jobs:
           -p kotton-grant -p kotton-msg -p kotton-app
           -p kotton-surface -p kotton-secret -p kotton-device -p kotton-session -p kotton
           -p kotton-operator -p kotton-shell -p kotton-cli -p kotton-record-file
-          -p kotton-pty-drive
+          -p kotton-pty-drive -p kotton-wasm
 
       - name: The daemons' own unit tests, in-process
         if: ${{ !cancelled() && steps.scope.outputs.long != 'false' && github.event_name != 'push' }}

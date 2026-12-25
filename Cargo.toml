@@ -71,11 +71,10 @@ members = [
     "core/kquicd",
     "core/ksyncd",
 
-    # dissolving — the move to domains; does not exist in the target
-
-    # `wasm` acts on the app principal's authority — `grant_check.rs` is the 8-step
-    # `check_grant`, that principal's whole enforcement path. It is not a consumer: it is
-    # a crate that *decides whether a guest may act*, which is authority of its own.
+    # `wasm` acts on the app principal's authority — `grant_check.rs` is that principal's
+    # whole enforcement path. It is not a consumer: it is a crate that *decides whether a
+    # guest may act*, which is authority of its own. It holds no key and opens no store.
+    "core/wasm",
 
     # client/ — host, unprivileged. No authority of its own; it asks.
     # The region is the rule: nothing in core/ may depend on anything here.

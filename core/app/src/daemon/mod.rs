@@ -27,7 +27,7 @@
 //! part was a *false security claim*, not a stale comment: the module said
 //! isolation survived a bypassed capability check because "the key would be
 //! wrong", and there was no key. `TASK-app-data-db-is-unreferenced` carries the
-//! resolution; the corrected caveat lives on `open_app_data_pool`.
+//! resolution; the corrected caveat is where `apps.rs` builds the path.
 pub mod apps;
 pub mod db;
 /// Which app handles which nsid. Its table moved here with the crate; the

@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The contract between the sandbox host and an installed Kotton app.
+///
+/// Every call in either direction is declared here. `wit-bindgen` generates the
+/// app's side from this file.
+///
+/// The host links an interface into an app only when that app may call it, so a
+/// component importing one it was not given fails to instantiate rather than
+/// being refused at the call. `surface` is linked for every app. `files` and
+/// `apps` are each linked when the person approved a grant for it. The
+/// interfaces `world desk` adds are linked only for the app the person
+/// designated as their desk.
+
+package kotton:app;
+
+/// File access inside a directory the host handed over.
+///
+/// `preopens` returns the roots the host resolved from what this app was
+/// granted, each as a `directory` handle, and every read or write is relative to
+/// one of those handles. An app holding no handle can name no file, and an app
+/// holding one cannot name past its root.
+interface files {
+  /// One immediate child of a listed directory.
+  record dir-entry {
+    /// The child's path relative to this handle's root, so it can be passed
+    /// straight back to the verbs below. A directory has no trailing slash.
+    name: string,
+    /// Whether this child is itself a directory.
+    is-dir: bool,
+    /// Length in bytes, as the filesystem reports it. For a directory this is
+    /// the size of the entry itself, not of what is inside it.
+    size: u64,
+    /// When this was last modified, in seconds since the Unix epoch, or `none`
+    /// where the filesystem has no answer.
+    modified: option<u64>,
+  }
+
+  /// A rooted subtree this app may address.
+  ///
+  /// The host mints it from a grant and there is no constructor here: the
+  /// authority is held, not re-established per call. No function returns the
+  /// handle's absolute path, because the path a person chose is an identifier
+  /// two apps could join on.
+  resource directory {
+    /// A short name for what this handle is for, e.g. `"Notes storage"`: the
+    /// `label` from the app's manifest. It names the shape, never the path.
+    label: func() -> string;
+
+    /// Whether this handle carries write authority.
+    ///
+    /// A read-only handle rejects `write`, `delete-file` and `create-dir` with
+    /// `err("permission denied: ...")`. Ask before offering a save button.
+    writable: func() -> bool;
+
+    /// Read the full contents of a file.
+    read: func(path: string) -> result<list<u8>, string>;
+
+    /// Create or overwrite a file.
+    write: func(path: string, data: list<u8>) -> result<_, string>;
+
+    /// Delete a file. `err("not found")` if no file was there.
+    delete-file: func(path: string) -> result<_, string>;
+
+    /// Make an empty folder, and any missing parents.
+    ///
+    /// The folder is listed while it is empty, and stays when its last file is
+    /// deleted. `err("already exists")` if a file or a folder is at the path.
+    create-dir: func(path: string) -> result<_, string>;
+
+    /// List the immediate children of `path`, in no particular order.
+    list-entries: func(path: string) -> result<list<dir-entry>, string>;
+  }
+
+  /// The roots this app holds, one handle each. Empty means the app was granted
+  /// no file access.
+  preopens: func() -> list<directory>;
+}
+
+/// The surface an app draws on.
+///
+/// An app commits patches to a `surface` it holds, and hears about input through
+/// the exports its world declares. Every running app may draw; it draws on the
+/// surface it was handed and has no way to name another.
+interface surface {
+  /// An incremental patch to the element tree. The first byte is the format.
+  type patch = list<u8>;
+
+  /// An event the compositor has resolved to an element by hit-testing.
+  ///
+  /// The compositor walks up from the hit node to the nearest element with a
+  /// listener for `event-type`, then sends this record to the app.
+  record dom-event {
+    /// The Dioxus `ElementId`, widened to `u64`.
+    element-id: u64,
+    /// The event name, e.g. `"click"`.
+    event-type: string,
+    /// X coordinate in logical pixels.
+    x: f32,
+    /// Y coordinate in logical pixels.
+    y: f32,
+    /// For an `"input"` event on a text field, the field's value after the edit.
+    /// `none` for every other event.
+    value: option<string>,
+  }
+
+  /// An input event delivered by the compositor.
+  variant input-event {
+    /// A key press or release.
+    key(key-event),
+    /// A pointer move, press, release or scroll.
+    pointer(pointer-event),
+    /// The compositor resized the surface.
+    resize(size),
+    /// The surface lost focus.
+    blur,
+    /// The surface gained focus.
+    focus,
+    /// The host asks the app to close. The app may call `close`, or confirm with
+    /// the person first.
+    close-request,
+    /// An event resolved to an element.
+    dom(dom-event),
+    /// A paste, delivered as data. Pasted newlines are characters, not Enter.
+    paste(paste-event),
+  }
+
+  /// A paste. The compositor owns the clipboard; an app never reads it itself.
+  record paste-event {
+    /// The pasted text.
+    text: string,
+    /// Where the content came from.
+    origin: paste-origin,
+  }
+
+  /// The source of a paste.
+  enum paste-origin {
+    /// The clipboard of the operating system Kotton runs on.
+    host-clipboard,
+    /// Kotton's own clipboard slot. Not yet produced: the compositor sends only
+    /// `host-clipboard`.
+    kotton-slot,
+  }
+
+  record key-event {
+    /// `true` when pressed, `false` when released.
+    pressed: bool,
+    /// The key's name on every platform: `"KeyA"`, `"Enter"`, `"ArrowLeft"`.
+    code: string,
+    /// The character it resolves to, if any.
+    character: option<string>,
+    modifiers: modifier-flags,
+  }
+
+  record pointer-event {
+    kind: pointer-kind,
+    /// Position in logical pixels from the surface origin.
+    x: f32,
+    y: f32,
+    /// Touch identifier; 0 for a mouse.
+    id: u32,
+    modifiers: modifier-flags,
+  }
+
+  enum pointer-kind {
+    move,
+    press,
+    release,
+    scroll-x,
+    scroll-y,
+  }
+
+  record modifier-flags {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+  }
+
+  record size {
+    width: u32,
+    height: u32,
+  }
+
+  /// What an ordinary app may ask a new surface to be. The background and the
+  /// panels are in `layer-surface`, which `world app` does not import.
+  enum surface-role {
+    window,
+  }
+
+  /// Ask the host for an additional surface.
+  ///
+  /// `requested-size` is a maximum; the compositor owns geometry. `err` means the
+  /// instance already holds as many surfaces as it may.
+  create-surface: func(role: surface-role, requested-size: size) -> result<surface, string>;
+
+  /// One surface this app draws on.
+  ///
+  /// The host mints it and there is no constructor here, so an app refers to a
+  /// surface by holding it. The first arrives as an argument to `on-launch`;
+  /// `create-surface` asks for another.
+  resource surface {
+    /// Push a patch to the compositor. An empty patch is a no-op.
+    commit: func(patch: patch) -> result<_, string>;
+
+    /// Ask for a size. The compositor decides.
+    request-size: func(width: u32, height: u32) -> result<_, string>;
+
+    /// Say what this window is about, for the host to draw in its frame.
+    ///
+    /// The app supplies characters. Font, colour, position, escaping and the
+    /// length limit are the host's, and the host keeps drawing the app's own name
+    /// in the menubar. Calling it again replaces the title; an untitled surface
+    /// wears the app's name.
+    set-title: func(title: string) -> result<_, string>;
+
+    /// Give this surface back, in answer to a `close-request` or unprompted.
+    close: func() -> result<_, string>;
+
+    /// Ask that this surface be brought to the front.
+    ///
+    /// The host holds the stacking order and decides. A pinned surface is not in
+    /// that order, so nothing happening is not an error.
+    raise: func() -> result<_, string>;
+
+    /// Which of this instance's surfaces this one is.
+    ///
+    /// The surface `on-launch` was handed is 0, and each surface asked for takes
+    /// the next number. `on-input` lends the surface back as a fresh handle, and
+    /// two handles cannot be compared on this side, so this is how an app tells
+    /// them apart. No function takes it as an argument, and it counts only the
+    /// caller's own surfaces.
+    ordinal: func() -> u32;
+  }
+}
+
+/// Launching another installed app. The launched app runs in its own sandbox,
+/// under its own grants.
+interface apps {
+  /// Open an installed app, or focus it if it is open. `name` titles a newly
+  /// opened window.
+  launch: func(app-nsid: string, name: option<string>) -> result<_, string>;
+
+  /// Open an installed app on something in particular.
+  ///
+  /// `args` reaches the launched app as its `on-launch` arguments. The host writes
+  /// `"name"` from this call's `name`, and drops a `"name"` found in `args`.
+  ///
+  /// `"path"` names a file in the person's own tree, and the host hands it on
+  /// only from the desk, where the person picked the file. `on-launch` says what
+  /// the launched app then receives. Beyond that one file, no authority moves
+  /// from the caller to the launched app.
+  launch-with-args: func(
+    app-nsid: string,
+    name: option<string>,
+    args: list<tuple<string, string>>,
+  ) -> result<_, string>;
+}
+
+/// The layers only the desk may draw: the background and the panels.
+///
+/// Holding these grants two positions on the screen and no data.
+interface layer-surface {
+  use surface.{size, surface};
+
+  /// Which screen edge a panel hangs from. The host decides how far it spans and
+  /// where it starts.
+  enum panel-edge {
+    /// The top of the output, as for a menubar.
+    top,
+    /// The bottom of the output, as for a dock.
+    bottom,
+  }
+
+  /// Ask for the screen's base, below every window. It has no frame.
+  create-background: func(requested-size: size) -> result<surface, string>;
+
+  /// Ask for a strip along one screen edge, above every window. The host reserves
+  /// the band, so a maximised window does not cover it.
+  create-panel: func(edge: panel-edge, requested-size: size) -> result<surface, string>;
+
+  /// This instance's number for one window.
+  ///
+  /// The host counts from 1 in the order it showed the windows to this instance.
+  /// A number means nothing to any other app, is never reused, and ends with the
+  /// instance.
+  type window-id = u64;
+
+  /// One open window.
+  record window {
+    id: window-id,
+    /// The app's name as the person approved it at install.
+    name: string,
+    /// What the app calls this window, bounded by the host, or absent where it
+    /// has not said. These are the app's own words: read `name` to say whose
+    /// window it is.
+    title: option<string>,
+    /// Whether the person has minimised it.
+    minimised: bool,
+  }
+
+  /// Every open window, front-most last.
+  ///
+  /// The answer is built when asked. When the list changes, the host sends the
+  /// desk one `on-message` frame, `{"kind":"kotton:windows-changed","body":null}`,
+  /// the same bytes every time; it says only that asking again is worthwhile.
+  list-windows: func() -> list<window>;
+
+  /// Ask that a window be restored if it is minimised, and raised. The host
+  /// decides. `err` names an id this instance was never given.
+  raise-window: func(window: window-id) -> result<_, string>;
+}
+
+/// Who this device belongs to, by name.
+interface identity {
+  /// Why a verb below was refused.
+  variant identity-error {
+    /// This device holds more than one identity, so a verb that names none
+    /// cannot tell which is meant.
+    several-identities,
+    /// The daemon reported an error, with its message.
+    daemon-error(string),
+  }
+
+  /// The identity this device holds.
+  record identity {
+    /// What this device calls the person, or absent when no name is set.
+    display-name: option<string>,
+    /// The person's `did:kel`, the name other people's devices know this account
+    /// by. Shown as a fingerprint.
+    did: string,
+    /// Unix seconds when this identity was registered on this device.
+    registered-at: s64,
+  }
+
+  /// Which identity this device holds.
+  read-identity: func() -> result<identity, identity-error>;
+
+  /// Change what this device calls the person. Empty clears the name.
+  ///
+  /// A name is trimmed, is at most 64 characters and holds no control character.
+  /// One that does not fit is refused as `daemon-error`, and so is any call when
+  /// the session is locked.
+  set-display-name: func(name: string) -> result<_, identity-error>;
+}
+
+/// The devices and browsers paired to this account: who may act as the person.
+/// Every function here reads and none writes.
+interface devices {
+  /// A device paired to this account.
+  record paired-device {
+    /// The label chosen when it was paired, e.g. "Work laptop", where there is
+    /// one.
+    name: option<string>,
+    /// The device's `did:key`. Shown as a fingerprint, never in full.
+    did: string,
+    /// Unix seconds when pairing completed.
+    paired-at: s64,
+    /// Whether this is the device the app is running on.
+    is-this-device: bool,
+    /// Whether it opens the person's files. A vault is paired and is on this
+    /// list, and it cannot read what it keeps.
+    opens-your-files: bool,
+  }
+
+  /// Every device paired to this account, oldest first.
+  list-devices: func() -> result<list<paired-device>, string>;
+
+  /// A browser admitted for this person.
+  record admitted-browser {
+    /// The label given at admission, unique per person, e.g. "kitchen laptop".
+    name: string,
+    /// Unix seconds when a person admitted it on this device's screen.
+    admitted-at: s64,
+    /// Unix seconds of its most recent visit; absent until it returns.
+    last-visit: option<s64>,
+  }
+
+  /// Every browser admitted for this person, oldest first.
+  list-browsers: func() -> result<list<admitted-browser>, string>;
+}
+
+/// The person's roots: what their data is divided into.
+///
+/// The set of a person's roots, their members and the vaults each is kept at is
+/// the map of where their data lives, so only the desk reads it. An app addresses
+/// files through `files`.
+interface roots {
+  /// How much of a root this device holds.
+  enum residency {
+    /// Every byte is on this device.
+    full,
+    /// Bytes are fetched from a target when opened.
+    on-demand,
+  }
+
+  /// Where a root is kept.
+  enum keeping {
+    /// No targets: the person chose this device and nothing else.
+    this-device-only,
+    /// Targets are recorded, and the root is carried to them.
+    replicated,
+    /// Targets are recorded and nothing carries the root to them yet. Say so to
+    /// the person: this is still their only copy.
+    not-yet-kept-anywhere-but-here,
+  }
+
+  /// A vault a root is kept at.
+  record target {
+    /// This device's own handle for the vault. It is not the identifier the vault
+    /// sees.
+    handle: string,
+    /// The word the person saw when they enrolled it, where there was one.
+    label: option<string>,
+  }
+
+  /// One member of a root.
+  record target-member {
+    /// Whether this is the person whose device this is.
+    is-you: bool,
+  }
+
+  /// One of the person's roots. The host mints it, so a root is held rather than
+  /// named by a string.
+  resource root {
+    /// The person's own word for this root, e.g. *Personal* or *Family*.
+    name: func() -> string;
+
+    /// Who may read or write it, the person first. Membership belongs to the
+    /// root; no path inside it carries its own.
+    members: func() -> list<target-member>;
+
+    /// Where this root is kept off the device. Empty when it is kept only here.
+    targets: func() -> list<target>;
+
+    /// How much of it this device holds.
+    held: func() -> residency;
+
+    /// Whether it is carried to those targets.
+    kept: func() -> keeping;
+  }
+
+  /// Every root this person has, in the order their index holds them.
+  ///
+  /// An empty list means the index opened and holds no roots. `err` means it could
+  /// not be read, with one sentence to show the person.
+  list-roots: func() -> result<list<root>, string>;
+}
+
+/// The network this device is on: its relay, its vaults and what it answers to.
+/// Every function here reads and none writes.
+interface network {
+  /// The relay this device is paired with. A relay carries traffic and keeps
+  /// nothing past delivery.
+  record relay {
+    /// The address it is reached by, without the scheme.
+    name: string,
+    /// Whether this device holds a live reservation on it.
+    reachable: bool,
+    /// How many of this person's devices are known to reserve there, counting
+    /// this one.
+    relays-for: u32,
+  }
+
+  /// A vault: it keeps an encrypted copy it cannot read.
+  record vault {
+    /// The word the person saw when they enrolled it, where there was one.
+    label: option<string>,
+    /// The relay this vault reserves at, as this device last learned it.
+    through: option<string>,
+    /// What it holds, in words to show the person.
+    holds: string,
+    /// Bytes it is holding, as the vault last told this device; `none` when it
+    /// has told it nothing.
+    held-bytes: option<u64>,
+    /// Bytes bought, on the same terms.
+    bought-bytes: option<u64>,
+    /// Whether this device has a live connection to it now.
+    answering: bool,
+    /// Whether this person runs the vault.
+    yours: bool,
+    /// The person's own name for a vault they run; `some` exactly when `yours` is
+    /// true.
+    vault-name: option<string>,
+    /// The name of the relay this person runs that the vault was told to stand
+    /// at, or `none` when they run no such relay.
+    relay-name: option<string>,
+    /// The address the vault was told to stand at, or `none` when it was told
+    /// nothing or is not theirs.
+    stands-at: option<string>,
+    /// When it was told, in Unix seconds.
+    told-at: option<u64>,
+  }
+
+  /// A relay this person runs.
+  record operated-relay {
+    /// The person's own name for it.
+    name: string,
+    /// Where it was last found.
+    address: string,
+    /// The person's vaults and devices told to stand there, by name.
+    standing: list<string>,
+    /// Whether this device reserves here.
+    here: bool,
+  }
+
+  /// What this device is called, and how it is reached.
+  record device-readout {
+    /// The name this device answers to on the person's own network.
+    name: string,
+    /// Whether another of their devices can reach this one directly when both are
+    /// on the same network.
+    local-reach: bool,
+  }
+
+  /// The relay this device is paired with, or `none` when there is none.
+  paired-relay: func() -> result<option<relay>, string>;
+
+  /// Every vault this device has enrolled, in handle order.
+  enrolled-vaults: func() -> result<list<vault>, string>;
+
+  /// This device's own name and local reachability.
+  this-device: func() -> result<device-readout, string>;
+
+  /// Every relay this person runs, from what this device has recorded. No relay
+  /// is contacted.
+  operated-relays: func() -> result<list<operated-relay>, string>;
+}
+
+/// An ordinary app.
+///
+/// `on-input`, `on-surface-error` and `on-terminate` reach only an instance the
+/// daemon keeps running between calls, which is what `kind = "long-lived"` in the
+/// manifest asks for.
+world app {
+  import surface;
+  import files;
+  import apps;
+
+  use surface.{input-event, surface};
+
+  /// The app is starting. `first-surface` is the one it draws on.
+  ///
+  /// `args` are the launch arguments:
+  ///   `"path"`         : a file the app was opened on, by name. The host grants
+  ///                      read and write on that one file until the person closes
+  ///                      the app's last window, and when the person has approved a
+  ///                      file grant for the app, `files.preopens` holds a handle
+  ///                      for it under that name. Absent when there is no file or
+  ///                      the grant could not be made
+  ///   `"name"`         : the name the launching app passed, when it passed one
+  /// Ignore a key you do not know. `err(message)` reports a failed launch.
+  export on-launch: func(first-surface: surface, args: list<tuple<string, string>>) -> result<_, string>;
+
+  /// An input event on one of the app's surfaces. `surface` is lent back so the
+  /// app can tell which one, by `ordinal`.
+  export on-input: func(surface: borrow<surface>, event: input-event);
+
+  /// A string for the app, from a client on the person's session, in whatever
+  /// form the app defines. The desk also receives the host's
+  /// `kotton:windows-changed` frame here; see `layer-surface.list-windows`.
+  ///
+  /// The host logs `err(message)` and does not tell the sender.
+  export on-message: func(msg: string) -> result<_, string>;
+
+  /// The compositor rejected a patch, and rejected it again on one retry.
+  export on-surface-error: func(reason: string);
+
+  /// The app is about to end. It saves what it holds here; the host waits a
+  /// bounded time for the answer, then ends the app. The host logs `err(message)`.
+  export on-terminate: func() -> result<_, string>;
+}
+
+/// The desk: the one app the person designated to draw their screen. It is an app
+/// with the interfaces that draw the system layer and show the person their own
+/// account.
+///
+/// The host links the interfaces below only for the designated app, so any other
+/// component importing one does not instantiate. An app cannot ask to be the
+/// desk; the person designates it.
+world desk {
+  include app;
+  import layer-surface;
+  import identity;
+  import devices;
+  import roots;
+  import network;
+}

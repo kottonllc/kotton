@@ -23,9 +23,11 @@ with the table below.
       ui/
 
   Apache License, version 2.0 — SPDX: Apache-2.0 — for the seam other people
-  build on: the guest SDK and its WIT, the worked examples, and the extensions:
+  build on: the guest SDK and its WIT, the worked examples, the extensions, and
+  the app contract, which stands in a directory of its own inside the sandbox
+  host's crate:
 
-      guest/sdk/  guest/examples/  guest/extensions/
+      guest/sdk/  guest/examples/  guest/extensions/  core/wasm/wit/
 
   The AGPL text below is followed by an additional permission under its
   section 7: a guest component that reaches Kotton only through the WIT is not
@@ -727,7 +729,7 @@ This additional permission applies to every part of Kotton that is licensed
 under the GNU Affero General Public License above (the "Program").
 
 A "guest component" is a WebAssembly component that reaches the Program only
-through the interfaces defined in the file guest/sdk/kotton-app/wit/kotton-app.wit
+through the interfaces defined in the file core/wasm/wit/kotton-app.wit
 (the "WIT"), including any bindings generated from the WIT that the component
 carries, and that the Program's sandbox host loads, instantiates or links for
 that purpose.

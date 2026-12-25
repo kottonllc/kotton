@@ -1556,11 +1556,12 @@ pub struct RunnerRoot {
     pub kept: RunnerKeeping,
     /// Where this root's tree resolves on disk.
     ///
-    /// **Host-side only.** There is no guest accessor for it, for the reason
-    /// `DirHandle::abs_root` has none: a path the person chose is a durable
-    /// identifier two guests could join on (RFC-0021, and
-    /// `TASK-the-root-path-is-handed-to-the-guest`). It is here so the host can
-    /// mint a `directory` on the tree, and it goes no further.
+    /// **Host-side only.** There is no guest accessor for it, for the reason a
+    /// `directory` answers its label and never its path: a path the person
+    /// chose is a durable identifier two guests could join on (RFC-0021, and
+    /// `TASK-the-root-path-is-handed-to-the-guest`). It is here so the daemon
+    /// can say, when it confines the runner, which trees the runner may open;
+    /// `kotton-wasm` opens none of them.
     pub tree_path: String,
     /// Whether this root's tree is the one the occupant was handed at launch
     /// through its `files` grant (`files.preopens`) — the person's files on
