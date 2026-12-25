@@ -17,9 +17,10 @@
 //! daemon, the QUIC acceptor and the sync watcher. The archive packs those four and the CLI,
 //! `kotton`, which moves to a repository of its own; it is packed here until the distribution
 //! (`kotton-dist`) composes the CLI's archive with this one, because the lines a person runs
-//! to install and start Kotton need it. No window, no inference runtime, no web gateway, no
-//! sandbox runner and no guest app: none of them is built here, and `cargo xtask ship-check`
-//! holds what each packed binary links to this repository's crates.
+//! to install and start Kotton need it. No window, no inference runtime, no web gateway and no
+//! guest app: none of them is built here. The sandbox runner, `kotton-runner`, is built here
+//! (`core/wasm`) and not packed. `cargo xtask ship-check` holds what each packed binary links
+//! to this repository's crates.
 //!
 //! ## The layout, and why it is the whole design
 //!
@@ -81,19 +82,20 @@ use std::time::{Duration, Instant};
 /// daemon's source, and `cargo xtask ship-check` holds what each of them links.
 pub const BINS: &[&str] = &["kuserd", "kdeviced", "kquicd", "ksyncd", "kotton"];
 
-/// Binaries `kuserd` still starts by name from beside itself, none of which this repository
-/// builds or the archive carries, each with the switch that starts it and the repository
-/// kotton-protocol RFC 0001 gives it. With the switch off the daemon never reaches for it;
-/// with it on, the daemon's supervisor finds no file and says so. Every switch is off while
-/// nothing is recorded for it, so an installed daemon looks for none of them unasked.
-/// The cut is the daemon's: its code that starts them goes with them, and this list shrinks
-/// to nothing as it does. `the_pack_carries_every_sidecar_the_daemon_starts_by_name` holds
+/// Binaries `kuserd` still starts by name from beside itself that the archive does not carry,
+/// each with the switch that starts it and, for one this repository does not build, the
+/// repository kotton-protocol RFC 0001 gives it. `kotton-runner` is built here (`core/wasm`)
+/// and no archive packs it yet; the others are not built here. With a switch off the daemon
+/// never reaches for its binary; with it on, the daemon's supervisor finds no file and says
+/// so. Every switch is off while nothing is recorded for it, so an installed daemon looks for
+/// none of them unasked. An entry leaves this list when the archive carries it or the daemon
+/// no longer starts it. `the_pack_carries_every_sidecar_the_daemon_starts_by_name` holds
 /// it to exactly the names the daemon's source still starts and the archive does not carry.
-pub(crate) const STARTED_BUT_NOT_BUILT_HERE: &[(&str, &str)] = &[
+pub(crate) const STARTED_BUT_NOT_PACKED_HERE: &[(&str, &str)] = &[
     ("kinferd", "`inference.enabled`; the inference runtime is kotton-infer's"),
     ("khttpd", "the web shell's switch; the gateway is kotton-web's"),
     ("kuid", "`display-server.enabled`, off with nothing recorded and on for any recorded value but `false`; the window is kotton-compositor's"),
-    ("kotton-runner", "an app launch (`resolve_runner`); the sandbox host is still to be cut as a process of the system's"),
+    ("kotton-runner", "an app launch (`resolve_runner`); the runner is built here (`core/wasm`) and no archive packs it yet"),
 ];
 
 /// Where every archive — the desktop's and both servers' — carries its own installer: at its
@@ -867,14 +869,14 @@ mod tests {
 
     /// Every name the daemon starts by name from beside itself — through `sidecar_bin("…")`,
     /// and the runner through `resolve_runner` — is in the archive, or is on
-    /// [`STARTED_BUT_NOT_BUILT_HERE`], and not both; and every name on that list is one the
+    /// [`STARTED_BUT_NOT_PACKED_HERE`], and not both; and every name on that list is one the
     /// daemon still starts.
     ///
     /// The list in [`BINS`] is a second statement of which processes the daemon reaches for,
     /// and a second statement is only safe while something compares them: a sidecar added to
     /// the daemon and to neither list is a friend's install that retries it three times and
-    /// gives up. The second list is the cut still owed: an entry the daemon no longer starts
-    /// fails here, so it is deleted when the cut lands rather than outliving it.
+    /// gives up. The second list is what is still owed: an entry the daemon no longer starts
+    /// fails here, so it is deleted rather than outliving its use.
     #[test]
     fn the_pack_carries_every_sidecar_the_daemon_starts_by_name() {
         let src =
@@ -892,20 +894,20 @@ mod tests {
         if src.contains("fn resolve_runner(") {
             named.push("kotton-runner".to_string());
         }
-        let not_built: Vec<&str> = STARTED_BUT_NOT_BUILT_HERE.iter().map(|(n, _)| *n).collect();
+        let not_packed: Vec<&str> = STARTED_BUT_NOT_PACKED_HERE.iter().map(|(n, _)| *n).collect();
         for n in &named {
             let packed = BINS.contains(&n.as_str());
-            let owed = not_built.contains(&n.as_str());
+            let owed = not_packed.contains(&n.as_str());
             assert!(
                 packed || owed,
-                "the daemon starts `{n}` by name, the archive does not carry it, and STARTED_BUT_NOT_BUILT_HERE does not name it"
+                "the daemon starts `{n}` by name, the archive does not carry it, and STARTED_BUT_NOT_PACKED_HERE does not name it"
             );
-            assert!(!(packed && owed), "`{n}` is packed and also listed as not built here");
+            assert!(!(packed && owed), "`{n}` is packed and also listed as not packed");
         }
-        for n in &not_built {
+        for n in &not_packed {
             assert!(
                 named.iter().any(|m| m == n),
-                "the daemon no longer starts `{n}`: delete it from STARTED_BUT_NOT_BUILT_HERE"
+                "the daemon no longer starts `{n}`: delete it from STARTED_BUT_NOT_PACKED_HERE"
             );
         }
     }

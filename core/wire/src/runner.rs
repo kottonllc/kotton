@@ -942,11 +942,10 @@ pub enum RunnerInferVerb {
 ///
 /// **Wire-local mirrors rather than `kotton_infer`'s own types, and that is the
 /// boundary rather than a convenience.** `core/wasm` does not link
-/// `kotton-infer` — the crate that owns a `Backend` is mechanism-tier and the
-/// sandbox says in as many words that it does not name it, so the translation
-/// between the guest's shapes and the backend's belongs to whoever implements
-/// the port. Putting `kotton_infer` types on this wire would have forced that
-/// crate into every process holding a frame, including the one that runs
+/// `kotton-infer` — the crate that owns a `Backend` is mechanism-tier — so the
+/// translation between the guest's shapes and the backend's belongs to whoever
+/// implements the port. Putting `kotton_infer` types on this wire would have forced
+/// that crate into every process holding a frame, including the one that runs
 /// untrusted WASM. `RunnerPairedDevice` is here for the same reason.
 ///
 /// The daemon, which links both, is where these become `kotton_infer`'s.
