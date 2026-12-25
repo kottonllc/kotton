@@ -46,6 +46,8 @@
 #   - xtask's tests: the gate's own tooling, written for the Linux it runs on. `lint.yml`
 #     runs them on Linux, in `just lint`; here they compile above and do not run.
 #   - kotton-mock-runner (`tests/fixtures/mock-runner`): a fixture binary with no tests.
+#   - The files probe (`tests/fixtures/files-probe`): an app, a workspace of its own built for
+#     `wasm32-wasip2`. Only the integration suite installs it, so it is not built here.
 #
 # `KOTTON_PAIR_LOCAL_ONLY` declares the run same-machine, as `just test` does on
 # Linux: every inbound socket binds loopback and no mDNS advertise is made, so no test raises

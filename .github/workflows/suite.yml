@@ -4,12 +4,13 @@
 # It is not yet a required check while four `vault::` cases are red on this runner (#218, #1022);
 # it becomes one when it is green.
 #
-# The suite starts kuserd, kvaultd, kquicd, the CLI, the mock runner and the relay as
+# The suite starts kuserd, kvaultd, kquicd, the CLI, both runners and the relay as
 # processes, so it is the gate's slowest part and was run by hand before a pull request
 # opened. It runs here instead, split so the whole finishes well under an hour:
 #
-#   - `build`: one Linux job builds the five binaries the suite runs, the relay, and the suite's
-#     one test binary, once. It asks that binary for its own cases (`--list --format terse`)
+#   - `build`: one Linux job builds the six binaries the suite runs, the relay, the app the
+#     suite installs (`tests/fixtures/files-probe`) and the suite's one test binary, once. It
+#     asks that binary for its own cases (`--list --format terse`)
 #     and `cargo xtask suite-shards` splits them into `SUITE_SHARDS` shards of whole modules,
 #     refusing a split that leaves a module `tests/tests/suite/main.rs` declares in no shard,
 #     a case in two, or a shard empty. Nobody writes a module's name here: a module added to
@@ -144,13 +145,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config build-essential libssl-dev
 
-      # The binaries the suite runs as processes, as `just test_suite` builds them, then the
-      # suite's binary, whose path cargo reports.
+      # The binaries the suite runs as processes and the app it installs, as `just test_suite`
+      # builds them, then the suite's binary, whose path cargo reports.
       - name: Build the suite and what it runs
         if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           set -euo pipefail
-          cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+          cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+          cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
           cargo xtask build-relay --locked
           suite=$(cargo test --locked -p kotton-integration-tests --test suite --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "suite") | .executable')
@@ -174,8 +176,10 @@ jobs:
           relay=out/relay/debug/kotton-relay
           test -x "$relay"
           tar -cf "$RUNNER_TEMP/suite.tar" \
-            out/target/debug/kotton out/target/debug/kotton-mock-runner out/target/debug/kuserd \
-            out/target/debug/kquicd out/target/debug/kvaultd "$relay" out/xtask/debug/xtask \
+            out/target/debug/kotton out/target/debug/kotton-mock-runner \
+            out/target/debug/kotton-runner out/target/debug/kuserd out/target/debug/kquicd \
+            out/target/debug/kvaultd "$relay" out/xtask/debug/xtask \
+            out/target/wasm32-wasip2/release/kotton_files_probe.wasm \
             out/suite/suite out/suite/list.txt out/suite/shard-*.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

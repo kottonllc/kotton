@@ -1,0 +1,11 @@
+[app]
+id      = "sh.kotton.test-files-probe"
+name    = "Files Probe"
+version = "0.1.0"
+# A file is read by asking the daemon, and only an instance the daemon keeps running has a
+# channel to ask on.
+kind    = "long-lived"
+
+# One folder of the person's, to read.
+[capabilities]
+"files.read" = ["/Notebook"]

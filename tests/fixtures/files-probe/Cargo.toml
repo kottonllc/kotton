@@ -1,0 +1,21 @@
+[package]
+name = "kotton-files-probe"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "An app with no window to look at: it reads the files it is told to and reports what each read answered."
+
+# Written against the app contract itself, with no app kit between: what it calls is what
+# `core/wasm/wit/kotton-app.wit` says. `just test` builds it for `wasm32-wasip2`, a target
+# `rust-toolchain.toml` names, and `tests/tests/suite/guest_files.rs` installs and runs it.
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.57"
+
+# Its own workspace: it is built for the sandbox and for nothing else, so no build of the
+# system's crates reaches it.
+[workspace]

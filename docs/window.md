@@ -96,8 +96,12 @@ and the trust of the daemon's own executable, and from nowhere else.
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. The host links an interface into
   an app only when a grant or the daemon's word that it is the desk gives it, so one it was not
-  given is absent. The crate's tests hold that with small components written for them. No app
-  built with an app kit has run in it, and none has been started in it by a daemon.
+  given is absent. The crate's tests hold that with small components written for them.
+- A component built from Rust runs through a real daemon and the real runner, with no window,
+  and reads what a person keeps: the integration suite keeps a folder with `kotton keep`,
+  installs an app granted that folder, and holds that the bytes the app reads are the bytes
+  kept, that it reads no file outside the folder, and that on Linux its runner is confined by
+  the kernel. The app is written against the contract; none built with an app kit has run here.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
   wire are not yet cut to this page: the wire still names calls no world here has, and the

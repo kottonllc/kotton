@@ -4,3 +4,5 @@
 # compiler is a pull request that bumps this line and sweeps what the new clippy says.
 channel = "1.97.0"
 components = ["clippy", "rustfmt"]
+# What an app is built for. The suite runs one, `tests/fixtures/files-probe`.
+targets = ["wasm32-wasip2"]

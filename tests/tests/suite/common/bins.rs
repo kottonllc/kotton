@@ -4,8 +4,8 @@
 //! **No suite test returns green on an input that is not there**: a test that cannot run
 //! says so and fails, by name, beside whatever else is missing, with the command that
 //! makes it, because a skip prints to a stream nobody reads and reports as a pass. Every
-//! input is one this tree builds: no guest app, no wasm component, no binary from a tree
-//! that is not here.
+//! input is one this tree builds: no binary from a tree that is not here. The one input that
+//! is not a binary, the component `guest_files` installs, is checked there.
 //!
 //! Each is bin-only, so none can be a dev-dependency of this package, and Cargo has no
 //! way on stable to say "this test needs that binary" (artifact dependencies are
@@ -31,8 +31,10 @@ use std::sync::OnceLock;
 pub enum Bin {
     /// The CLI, which `cli_identity` and its neighbours run as a person does.
     Kotton,
-    /// The fixture runner every `TestEnv` launches apps in.
+    /// The fixture runner a `TestEnv` launches apps in unless it asks for the real one.
     MockRunner,
+    /// The sandbox's runner, which `guest_files` runs a real component in.
+    Runner,
     /// The daemon `two_node_transfer` spawns.
     Kuserd,
     /// The QUIC gateway `did_transport` runs as a second door.
@@ -44,7 +46,8 @@ pub enum Bin {
 }
 
 /// Every binary the suite runs, in the order a failure lists them.
-pub const ALL: [Bin; 6] = [Bin::Kotton, Bin::MockRunner, Bin::Kuserd, Bin::Kquicd, Bin::Kvaultd, Bin::Relay];
+pub const ALL: [Bin; 7] =
+    [Bin::Kotton, Bin::MockRunner, Bin::Runner, Bin::Kuserd, Bin::Kquicd, Bin::Kvaultd, Bin::Relay];
 
 impl Bin {
     /// Cargo's name for it: what `--bin` takes.
@@ -52,6 +55,7 @@ impl Bin {
         match self {
             Bin::Kotton => "kotton",
             Bin::MockRunner => "kotton-mock-runner",
+            Bin::Runner => "kotton-runner",
             Bin::Kuserd => "kuserd",
             Bin::Kquicd => "kquicd",
             Bin::Kvaultd => "kvaultd",
@@ -78,6 +82,7 @@ impl Bin {
         let path = match self {
             Bin::Kotton => PathBuf::from(env!("KOTTON_BIN")),
             Bin::MockRunner => PathBuf::from(env!("MOCK_RUNNER_BIN")),
+            Bin::Runner => PathBuf::from(env!("RUNNER_BIN")),
             Bin::Kuserd => PathBuf::from(env!("KUSERD_BIN")),
             Bin::Kquicd => PathBuf::from(env!("KQUICD_BIN")),
             Bin::Kvaultd => PathBuf::from(env!("KVAULTD_BIN")),
@@ -208,7 +213,7 @@ mod tests {
             .collect();
         let report = missing_report(Bin::Kvaultd, &all);
         assert!(report.starts_with("kvaultd is not built"), "{report}");
-        assert!(report.contains("The suite runs 6 binaries as processes, and 3 of them are not built"), "{report}");
+        assert!(report.contains("The suite runs 7 binaries as processes, and 3 of them are not built"), "{report}");
         for name in ["kotton-mock-runner", "kuserd", "kvaultd"] {
             assert!(report.contains(&format!("/t/debug/{name}")), "{name} unlisted:\n{report}");
         }
