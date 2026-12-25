@@ -123,7 +123,8 @@ pub const VENDORED: &[(&str, &str, &str)] = &[
 /// lockfile. Every package each resolves is held to [`ALLOWED`], dev-dependencies too:
 /// a test dependency is one `[dependencies]` line from a shipped one.
 ///
-/// The reference adds its three guest apps' workspaces; this tree holds no guest app.
+/// `tests/fixtures/files-probe` is a workspace too, with a lockfile of its own, and is not
+/// here: it is an app the integration suite installs, and no archive carries it.
 pub const WORKSPACES: &[&str] = &[".", "infra/relay"];
 
 /// The source trees whose files carry an SPDX header, and what counts as a source file.

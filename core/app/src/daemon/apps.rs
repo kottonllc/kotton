@@ -6281,10 +6281,11 @@ mod host_call_tests {
     }
 
     /// **An app that is not the occupant cannot ask what another app holds.**
-    /// Its linker has no `kotton:app/grants` (the sandbox's half, held in
-    /// `kotton-wasm`), and this is the daemon's half: a grants frame from a
-    /// runner not spawned as the occupant is a bug in the boundary, so it
-    /// drops the instance and reaches no host at all.
+    /// The contract has no interface for it, in either world, so no app can ask and
+    /// `kotton-runner` sends no such frame. The wire still names the call, and
+    /// this is the daemon's answer to it: a grants frame from a runner not
+    /// spawned as the occupant is a bug in the boundary, so it drops the
+    /// instance and reaches no host at all.
     #[tokio::test]
     async fn a_grants_frame_from_a_non_occupant_drops_the_instance() {
         for verb in [

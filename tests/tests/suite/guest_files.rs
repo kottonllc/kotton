@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An app reads what a person keeps, and nothing beside what it was granted.
 //!
-//! Nothing here is stood in for: `kotton keep` puts the folders in the person's tree as a
-//! process of its own, the daemon starts the real `kotton-runner`, and the runner runs a
-//! component built from Rust (`tests/fixtures/files-probe`). The display server is off, as it
-//! is unless a person sets it, so the app has no window: what it commits to its surface comes
-//! back in the launch's answer.
+//! What is real: `kotton keep`, a process of its own; the person's store, sealed on disk; the
+//! `kotton-runner` the daemon starts, a process of its own; and the component it runs, built
+//! from Rust (`tests/fixtures/files-probe`). What is not: the daemon is the real code run
+//! inside this process and not as `kuserd`, it keeps its secrets in memory and not in the
+//! platform's store, and the person is made, and the app installed and launched, through the
+//! client library.
+//!
+//! The display server is off, as it is unless a person sets it, so the app has no window: what
+//! it commits to its surface comes back in the launch's answer.
 //!
 //! These hold the clause *never weaken capability confinement*.
 
@@ -113,6 +117,13 @@ async fn an_app_reads_the_bytes_a_person_kept() {
 
 /// **A file outside the granted folder is not an app's to read**, by a name that climbs out of
 /// the folder or by its place in the person's tree. The file is there, and the person reads it.
+///
+/// The sandbox resolves each of these names beneath the folder's handle, so what the daemon is
+/// asked for is a path inside the folder, and nothing is found there. The daemon's own check of
+/// a path against the grant is therefore not reached here. `files_call_tests` in
+/// `core/app/src/daemon/apps.rs` holds it, in
+/// `a_files_call_reaches_the_tree_only_inside_the_instances_grant` and
+/// `a_read_grant_does_not_write`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_reads_no_file_outside_the_folder_it_was_granted() {
     let (mut env, app_id) = a_person_who_keeps_two_folders().await;
@@ -121,7 +132,7 @@ async fn an_app_reads_no_file_outside_the_folder_it_was_granted() {
 
     let climbing = format!("..{secret}");
     let nested = format!("2026/../..{secret}");
-    // The last name is inside the grant, so a refusal before it is not an app that reads nothing.
+    // The last name is inside the grant, so an error before it is not an app that reads nothing.
     let report = asked_to_read(&mut env, &app_id, &[&climbing, &nested, &secret, NESTED]).await;
     for i in 0..3 {
         assert!(report["reads"][i]["error"].is_string(), "read a file it was not granted: {report}");

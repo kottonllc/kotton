@@ -333,9 +333,10 @@ fn shell_manifest() -> std::path::PathBuf {
 ///
 /// The wasm is a placeholder: the mock runner never loads a component, so what
 /// is under test here is the **daemon's** half of `create-surface` — minting,
-/// opening, the cap, and which surface each patch reaches. The guest half needs a
-/// real component in the real runner, neither of which this repository builds;
-/// mixing the two would mean a wasm build inside a test that is about a wire.
+/// opening, the cap, and which surface each patch reaches. The runner's half
+/// is held in `core/wasm`'s tests, at the function a component's call lands on. The real
+/// runner and a real component are built here, and `guest_files` runs them; this test is
+/// about a wire and needs neither.
 fn stage_a_shell_for_the_mock() -> tempfile::TempDir {
     use kotton_app::daemon::apps::system_shell_dir;
     let manifest = shell_manifest();

@@ -134,7 +134,7 @@ jobs:
             out/target
             out/relay
             out/xtask
-          key: suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'infra/relay/Cargo.lock', '.github/workflows/suite.yml') }}
+          key: suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'infra/relay/Cargo.lock', 'tests/fixtures/files-probe/Cargo.lock', '.github/workflows/suite.yml') }}
           restore-keys: |
             suite-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 

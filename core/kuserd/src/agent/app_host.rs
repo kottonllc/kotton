@@ -591,20 +591,16 @@ mod tests {
         assert!(core_tree.join(RoutingIndex::FILE).exists());
     }
 
-    /// **The occupant is handed no tree for *This PC*, so a read grant on its
-    /// files cannot be written around through `roots.tree`** — **and it is
-    /// handed the word that this is the granted root**, so the sidebar draws it
-    /// once without matching a name.
+    /// **The runner is handed no path to *This PC*'s tree, so its files have one door, the
+    /// `files` grant** — **and it is handed the word that this is the granted root**, so
+    /// the sidebar draws it once without matching a name.
     ///
-    /// An occupant the person approved only to *read* its files —
-    /// `files.read = ["/"]` — holds a granted handle that refuses writes; if
-    /// `runner_roots` handed *Personal* over with its tree, the VFS mount
-    /// itself, it could ask `roots.tree` for *Personal* and write through that,
-    /// because `roots.tree` mints every tree writable. So the host does not
-    /// hand that tree over: the adopting root is still listed —
-    /// the sidebar draws it and the details column reads its members — but its
-    /// `tree_path` is empty, which `roots.tree` answers with *no tree* and
-    /// `runner_profile` grants nothing for.
+    /// The contract's `roots` tells an app a root's name, members, targets, and how it is
+    /// held and kept; it has no function that opens a root's tree. `tree_path` is on the
+    /// runner's wire, and `runner_profile` reads it: a tree named there is one the kernel
+    /// lets the runner reach. *This PC*'s tree is the VFS mount, which the daemon answers
+    /// for call by call against the grant. So the adopting root is listed with an empty
+    /// `tree_path`, and `runner_profile` grants nothing for it.
     ///
     /// A root the person made is still handed its own tree, which is the
     /// control: a projection that handed nothing would pass the rest.
