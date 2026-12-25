@@ -2014,9 +2014,9 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
     })
 }
 
-/// Held by an install, a bundle's and an uninstall from the first read of the registry to the last
-/// write, so what one read of an id is still so when it writes. One for every id: each is
-/// a person's own rare act.
+/// Held by an install, the registering of a bundle and an uninstall from the first read of
+/// the registry to the last write, so what one read of an id is still so when it writes. One
+/// for every id: each is a person's own rare act.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Install a WASM app from manifest TOML + compiled bytes.

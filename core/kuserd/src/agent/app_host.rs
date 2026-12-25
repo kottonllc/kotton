@@ -604,9 +604,7 @@ mod tests {
     /// hand that tree over: the adopting root is still listed —
     /// the sidebar draws it and the details column reads its members — but its
     /// `tree_path` is empty, which `roots.tree` answers with *no tree* and
-    /// `runner_profile` grants nothing for. The sandbox half of that sentence is
-    /// `a_read_only_occupant_cannot_write_its_files_through_the_personal_root`
-    /// in `core/wasm`.
+    /// `runner_profile` grants nothing for.
     ///
     /// A root the person made is still handed its own tree, which is the
     /// control: a projection that handed nothing would pass the rest.

@@ -636,9 +636,9 @@ struct Inspection {
 ///
 /// This is the only list: the check runs exactly these. The reference also holds this list to
 /// the principles page's table of what is enforced; this tree holds no such page, so that
-/// comparison is not made here, and the inspections whose subject is absent from this tree —
-/// Principle VIII's, which read the sandbox in `core/wasm` and the apps under `guest/` — are
-/// not run here.
+/// comparison is not made here. Principle VIII's inspections, which read the sandbox in
+/// `core/wasm` and the apps under `guest/`, are not run yet: the sandbox host is here,
+/// `guest/` is not, and kottonllc/kotton#1125 is where they are owed.
 const INSPECTIONS: [Inspection; 5] = [
     Inspection {
         principle: "II",

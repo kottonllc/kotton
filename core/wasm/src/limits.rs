@@ -98,7 +98,7 @@ impl Drop for EpochTicker {
 }
 
 // These drive what `WasmSandbox::load` composes (the configuration, the ticker, the store
-// limits and a call's deadline) below any world. `sandbox/tests.rs` holds the same two
+// limits and a call's deadline) below any world. `tests/runner.rs` holds the same two
 // limits against an app loaded whole.
 #[cfg(test)]
 mod tests {
