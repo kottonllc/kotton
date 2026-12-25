@@ -2014,6 +2014,11 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
     })
 }
 
+/// Held by an install, the registering of a bundle and an uninstall from the first read of
+/// the registry to the last write, so what one read of an id is still so when it writes. One
+/// for every id: each is a person's own rare act.
+static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Install a WASM app from manifest TOML + compiled bytes.
 ///
 /// 1. Parse `manifest_toml` → `AppManifest`
@@ -2106,6 +2111,7 @@ pub async fn app_install(
         }
     }
 
+    let _installing = INSTALLING.lock().await;
     // Over an installed id this is an update, and only the publisher that signed the
     // installed app may make one. The new manifest's signature is checked above, so what is
     // left is that the installed one is signed by the same key.
@@ -2979,6 +2985,7 @@ pub async fn app_uninstall(
     base: &Path,
     app_id: String,
 ) -> io::Result<UserResponse> {
+    let _installing = INSTALLING.lock().await;
     if ardb::get_wasm_hash(user_db, &app_id).await?.is_none() {
         return Ok(UserResponse::AppNotFound { app_id });
     }
@@ -3335,10 +3342,10 @@ async fn prepare_launch(
     let manifest = AppManifest::from_toml(&manifest_toml)
         .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
 
-    // Per-app data DB path (runner opens it).
+    // Per-app data DB path. The runner of this tree opens no database.
     // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. Not encrypted at rest —
-    // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
+    // app id it resolved, and the guest never names it. That path is
+    // the whole of the isolation: a database there has no key of its own.
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     // What the user approved at install. Not `manifest.capabilities` — that is
@@ -4324,8 +4331,8 @@ pub async fn app_message(
         .map_err(|e| io::Error::other(format!("manifest parse: {e}")))?;
 
     // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. Not encrypted at rest —
-    // `open_app_data_pool` in `kotton-wasm` carries the full caveat.
+    // app id it resolved, and the guest never names it. That path is
+    // the whole of the isolation: a database there has no key of its own.
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     let approved = approved_for(user_db, &app_id).await;
@@ -5511,6 +5518,7 @@ pub async fn app_register_bundle(
     }
 
     let kind = if dev { "dev" } else { "production" };
+    let _installing = INSTALLING.lock().await;
     if let Some(installed) = ardb::get_app(user_db, &app_id).await? {
         if installed.bundle_path.is_none() || installed.dev != dev {
             return Err(io::Error::other(format!(
@@ -9327,6 +9335,22 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn an_unsigned_install_over_an_unsigned_app_is_refused() {
         refused_over(None, None).await;
+    }
+
+    /// Two first installs of one id, asked for at once: one is installed whole, and the other
+    /// is an install over it.
+    #[tokio::test]
+    async fn of_two_installs_of_an_id_at_once_one_is_refused() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let (one, two) = tokio::join!(
+            install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes"),
+            install_at(tmp.path(), &db, ledger("2.0.0", b"two", Some(2)), b"two", "/journal"),
+        );
+        assert!(one.is_ok() != two.is_ok(), "one of the two is installed");
+        let (version, code) = if one.is_ok() { ("1.0.0", b"one") } else { ("2.0.0", b"two") };
+        let (rows, grants) = recorded(&db).await;
+        assert_eq!((rows.len(), grants.len(), rows[0].1.as_str()), (1, 1, version));
+        assert_eq!(std::fs::read(wasm_path_for(tmp.path(), LEDGER)).unwrap(), code);
     }
 
     /// **The installed app's signature is checked, not only the key it names**: over a body

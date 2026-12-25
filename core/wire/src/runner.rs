@@ -942,11 +942,10 @@ pub enum RunnerInferVerb {
 ///
 /// **Wire-local mirrors rather than `kotton_infer`'s own types, and that is the
 /// boundary rather than a convenience.** `core/wasm` does not link
-/// `kotton-infer` — the crate that owns a `Backend` is mechanism-tier and the
-/// sandbox says in as many words that it does not name it, so the translation
-/// between the guest's shapes and the backend's belongs to whoever implements
-/// the port. Putting `kotton_infer` types on this wire would have forced that
-/// crate into every process holding a frame, including the one that runs
+/// `kotton-infer` — the crate that owns a `Backend` is mechanism-tier — so the
+/// translation between the guest's shapes and the backend's belongs to whoever
+/// implements the port. Putting `kotton_infer` types on this wire would have forced
+/// that crate into every process holding a frame, including the one that runs
 /// untrusted WASM. `RunnerPairedDevice` is here for the same reason.
 ///
 /// The daemon, which links both, is where these become `kotton_infer`'s.
@@ -1556,11 +1555,12 @@ pub struct RunnerRoot {
     pub kept: RunnerKeeping,
     /// Where this root's tree resolves on disk.
     ///
-    /// **Host-side only.** There is no guest accessor for it, for the reason
-    /// `DirHandle::abs_root` has none: a path the person chose is a durable
-    /// identifier two guests could join on (RFC-0021, and
-    /// `TASK-the-root-path-is-handed-to-the-guest`). It is here so the host can
-    /// mint a `directory` on the tree, and it goes no further.
+    /// **Host-side only.** There is no guest accessor for it, for the reason a
+    /// `directory` answers its label and never its path: a path the person
+    /// chose is a durable identifier two guests could join on (RFC-0021, and
+    /// `TASK-the-root-path-is-handed-to-the-guest`). It is here so the daemon
+    /// can say, when it confines the runner, which trees the runner may open;
+    /// `kotton-wasm` opens none of them.
     pub tree_path: String,
     /// Whether this root's tree is the one the occupant was handed at launch
     /// through its `files` grant (`files.preopens`) — the person's files on

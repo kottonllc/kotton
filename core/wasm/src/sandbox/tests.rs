@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What an instance is given, what its handles reach, and which surface it is spoken to
+//! about. `tests/runner.rs` holds the same crate as a process, on its wire.
+
+#[path = "../../tests/guest/mod.rs"]
+mod guest;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use ed25519_dalek::SigningKey;
+use kotton_schemas::{CallDirection, CapabilityGrant, MediaDevice, MessageDirection, SchemaId};
+use kotton_wire::runner::{
+    RootsUnread, RunnerAdmittedBrowser, RunnerDirEntry, RunnerIdentity, RunnerKeeping,
+    RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerRelay, RunnerResidency,
+    RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
+};
+use kotton_wire::{PanelEdge, SurfaceRole, WindowView};
+use wasmtime::component::Resource;
+
+use super::files::DirHandle;
+use super::kotton::app::apps::Host as _;
+use super::kotton::app::files::{Host as _, HostDirectory};
+use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
+use super::kotton::app::surface::{Host as _, HostSurface, Size};
+use super::*;
+use crate::grant_check::tests::envelope;
+
+// ── What the tests load ──────────────────────────────────────────────────────
+
+const APP: &str = "sh.kotton.test-app";
+
+/// A manifest that declares `capabilities`, in TOML.
+fn manifest(capabilities: &str) -> AppManifest {
+    let head = format!("[app]\nid = \"{APP}\"\nname = \"Test\"\nversion = \"0.1.0\"\n");
+    AppManifest::from_toml(&format!("{head}\n{capabilities}")).unwrap()
+}
+
+fn vfs(kind: CapabilityKind, path: &str) -> CapabilityGrant {
+    CapabilityGrant::vfs(kind, path)
+}
+
+fn launch_grant() -> CapabilityGrant {
+    CapabilityGrant::action(CapabilityTarget::AppLaunch)
+}
+
+/// Read and write on `path`.
+fn both(path: &str) -> Vec<CapabilityGrant> {
+    vec![
+        vfs(CapabilityKind::Read, path),
+        vfs(CapabilityKind::Write, path),
+    ]
+}
+
+fn approved(grants: Vec<CapabilityGrant>) -> Grants {
+    Grants {
+        approved: CapabilitySet::new(grants),
+        ..Grants::default()
+    }
+}
+
+/// Every kind of grant there is, on something.
+fn everything() -> Vec<CapabilityGrant> {
+    let mut all = both("/");
+    all.extend([
+        launch_grant(),
+        CapabilityGrant::schema(
+            CapabilityKind::Read,
+            SchemaId::from_static("did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes"),
+        ),
+        CapabilityGrant::media(MediaDevice::Camera),
+        CapabilityGrant::call(CallDirection::Initiate),
+        CapabilityGrant::messages(MessageDirection::Send),
+        CapabilityGrant::org_invite("r"),
+        CapabilityGrant::root_member("r"),
+        CapabilityGrant::action(CapabilityTarget::Infer),
+    ]);
+    all
+}
+
+/// The desk's daemon: it answers nothing, for the tests that are about what is linked.
+struct Silent;
+
+#[async_trait::async_trait]
+impl IdentityPort for Silent {
+    async fn read_identity(&self) -> Result<RunnerIdentity, IdentityError> {
+        unreachable!()
+    }
+    async fn set_display_name(&self, _: String) -> Result<(), IdentityError> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl DevicePort for Silent {
+    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
+        unreachable!()
+    }
+    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl NetworkPort for Silent {
+    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+        unreachable!()
+    }
+    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
+        unreachable!()
+    }
+    async fn this_device(&self) -> Result<RunnerThisDevice, String> {
+        unreachable!()
+    }
+    async fn operated_relays(&self) -> Result<Vec<RunnerOperatedRelay>, String> {
+        unreachable!()
+    }
+}
+
+fn desk(roots: RunnerRoots) -> Ports {
+    let ports = DeskPorts {
+        identity: Arc::new(Silent),
+        devices: Arc::new(Silent),
+        network: Arc::new(Silent),
+        roots,
+    };
+    Ports {
+        desk: Some(ports),
+        ..Ports::default()
+    }
+}
+
+fn a_desk() -> Ports {
+    desk(RunnerRoots::Read(Vec::new()))
+}
+
+async fn load(component: &[u8], grants: Grants, ports: Ports) -> Result<WasmSandbox, String> {
+    WasmSandbox::load(&manifest(""), grants, ports, component)
+        .await
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Why `component` did not load.
+async fn refused(component: &[u8], grants: Grants, ports: Ports) -> String {
+    match load(component, grants, ports).await {
+        Ok(_) => panic!("the component loaded"),
+        Err(why) => why,
+    }
+}
+
+/// An app that imports one more function than any app does. The functions named here answer
+/// through a pointer, so each takes `params` 32-bit values.
+fn importing(interface: &str, function: &str, params: usize) -> Vec<u8> {
+    let params = "i32 ".repeat(params);
+    guest::app(
+        &format!(r#"(import "kotton:app/{interface}" "{function}" (func (param {params})))"#),
+        "",
+    )
+}
+
+// ── Which interfaces an instance is given ────────────────────────────────────
+
+/// Each of the desk's interfaces, and a function of it.
+const DESKS: [(&str, &str); 5] = [
+    ("layer-surface", "list-windows"),
+    ("identity", "read-identity"),
+    ("devices", "list-devices"),
+    ("roots", "list-roots"),
+    ("network", "this-device"),
+];
+
+/// **An app is not given an interface of the desk.** A component that imports one does
+/// not instantiate, whatever the person approved for it, and the refusal names the
+/// interface. The same component loads for the desk, so it is the interface's absence
+/// that refused it.
+#[tokio::test]
+async fn an_app_that_imports_an_interface_of_the_desk_does_not_load() {
+    for (interface, function) in DESKS {
+        let component = importing(interface, function, 1);
+        let why = refused(&component, approved(everything()), Ports::default()).await;
+        assert!(
+            why.contains(&format!("kotton:app/{interface}")),
+            "{interface}: {why}"
+        );
+        assert!(
+            why.contains("was not found in the linker"),
+            "{interface}: {why}"
+        );
+        load(&component, Grants::default(), a_desk())
+            .await
+            .unwrap_or_else(|e| panic!("{interface}: {e}"));
+    }
+}
+
+/// `files` and `apps` are each given for a grant of their own, and for no other.
+#[tokio::test]
+async fn files_and_apps_are_each_given_for_their_own_grant() {
+    let files = importing("files", "preopens", 1);
+    let apps = importing("apps", "launch", 6);
+    let may_read = || approved(vec![vfs(CapabilityKind::Read, "/notes")]);
+    let may_launch = || approved(vec![launch_grant()]);
+
+    load(&files, may_read(), Ports::default()).await.unwrap();
+    load(&apps, may_launch(), Ports::default()).await.unwrap();
+    for (component, grants, interface) in [
+        (&files, may_launch(), "kotton:app/files"),
+        (&files, Grants::default(), "kotton:app/files"),
+        (&apps, may_read(), "kotton:app/apps"),
+        (&apps, Grants::default(), "kotton:app/apps"),
+    ] {
+        let why = refused(component, grants, Ports::default()).await;
+        assert!(why.contains(interface), "{why}");
+    }
+    // Being the desk is not a grant of either.
+    assert!(refused(&files, Grants::default(), a_desk())
+        .await
+        .contains("kotton:app/files"));
+}
+
+/// What a manifest declares is a request. An app the person approved for nothing is given
+/// nothing it declared.
+#[tokio::test]
+async fn a_declaration_the_person_did_not_approve_gives_nothing() {
+    let asks = manifest("[capabilities]\n\"files.read\" = [\"/notes\"]\n\"apps.launch\" = []\n");
+    assert_eq!(asks.capabilities.len(), 2);
+    let files = importing("files", "preopens", 1);
+    let loaded = WasmSandbox::load(&asks, Grants::default(), Ports::default(), &files).await;
+    assert!(loaded.is_err());
+    let given = WasmSandbox::load(
+        &asks,
+        approved(asks.capabilities.iter().cloned().collect()),
+        Ports::default(),
+        &files,
+    );
+    given.await.unwrap();
+}
+
+/// No grant there is, alone or with the rest, says that an app is the desk.
+#[test]
+fn no_grant_makes_an_app_the_desk() {
+    let all = everything();
+    assert_eq!(
+        DeclaredInterfaces::from(&CapabilitySet::new(all.clone())),
+        DeclaredInterfaces {
+            files: true,
+            apps: true,
+            desk: false
+        }
+    );
+    for grant in all {
+        let named = grant.display_string();
+        assert!(
+            !DeclaredInterfaces::from(&CapabilitySet::new(vec![grant])).desk,
+            "{named}"
+        );
+    }
+}
+
+/// The host answers every function of each world, in the types the contract gives it: an
+/// app importing all of `app` loads with the two grants, and one importing all of `desk`
+/// loads for the desk and for no other app.
+#[tokio::test]
+async fn the_whole_of_each_world_is_answered() {
+    let granted = || {
+        let mut grants = both("/notes");
+        grants.push(launch_grant());
+        approved(grants)
+    };
+    load(&guest::whole_world("app"), granted(), Ports::default())
+        .await
+        .unwrap();
+    load(&guest::whole_world("desk"), granted(), a_desk())
+        .await
+        .unwrap();
+    refused(&guest::whole_world("desk"), granted(), Ports::default()).await;
+}
+
+/// Article VIII: no app gets a socket. A component importing one does not instantiate.
+///
+/// The two that must load come first. A component can fail for a reason that is not the
+/// socket, and these two are the same shape importing something that is linked.
+#[tokio::test]
+async fn a_component_that_imports_a_socket_is_not_instantiated() {
+    let engine = Engine::new(&limits::engine_config()).unwrap();
+    let all = DeclaredInterfaces {
+        files: true,
+        apps: true,
+        desk: true,
+    };
+    let linker = linker_for(&engine, all).unwrap();
+    let prepares = |import: &str| {
+        let component = wat::parse_str(format!("(component (import {import}))")).unwrap();
+        linker
+            .instantiate_pre(&Component::from_binary(&engine, &component).unwrap())
+            .map(|_| ())
+    };
+    let resource = |interface: &str, name: &str| {
+        format!(r#""{interface}@0.2.12" (instance (export "{name}" (type (sub resource))))"#)
+    };
+
+    prepares(
+        r#""wasi:clocks/monotonic-clock@0.2.12" (instance (export "now" (func (result u64))))"#,
+    )
+    .unwrap();
+    prepares(&resource("wasi:io/streams", "input-stream")).unwrap();
+    for (interface, name) in [
+        ("wasi:sockets/tcp", "tcp-socket"),
+        ("wasi:sockets/udp", "udp-socket"),
+        ("wasi:sockets/network", "network"),
+        ("wasi:sockets/ip-name-lookup", "resolve-address-stream"),
+    ] {
+        let why = prepares(&resource(interface, name)).expect_err(interface);
+        assert!(format!("{why:#}").contains(interface), "{why:#}");
+    }
+}
+
+// ── What a file handle reaches ───────────────────────────────────────────────
+
+/// The person's tree in memory, and every path that was asked of it.
+#[derive(Default)]
+struct Tree {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    folders: Mutex<BTreeSet<String>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Tree {
+    fn holding(files: &[(&str, &str)]) -> Arc<Self> {
+        let tree = Self::default();
+        for (path, content) in files {
+            tree.files
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), content.as_bytes().to_vec());
+        }
+        Arc::new(tree)
+    }
+
+    /// Note `verb` and read `path` as the store reads it, by its own rule.
+    fn at(&self, verb: &str, path: &str) -> String {
+        let path = format!("/{}", kotton_schemas::to_object_key(path));
+        self.asked.lock().unwrap().push(format!("{verb} {path}"));
+        path
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.files.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl FilePort for Tree {
+    async fn read(&self, path: String) -> Result<Vec<u8>, String> {
+        let path = self.at("read", &path);
+        // The path is in the store's words for a file it does not have.
+        self.files
+            .lock()
+            .unwrap()
+            .get(&path)
+            .cloned()
+            .ok_or(format!("no object at {path}"))
+    }
+    async fn write(&self, path: String, data: Vec<u8>) -> Result<(), String> {
+        let path = self.at("write", &path);
+        self.files.lock().unwrap().insert(path, data);
+        Ok(())
+    }
+    async fn delete(&self, path: String) -> Result<(), String> {
+        let path = self.at("delete", &path);
+        self.files
+            .lock()
+            .unwrap()
+            .remove(&path)
+            .map(|_| ())
+            .ok_or("not found".into())
+    }
+    async fn create_dir(&self, path: String) -> Result<(), String> {
+        let path = self.at("create-dir", &path);
+        let taken = self.files.lock().unwrap().contains_key(&path);
+        if taken || !self.folders.lock().unwrap().insert(path) {
+            return Err("already exists".into());
+        }
+        Ok(())
+    }
+    async fn list(&self, path: String) -> Result<Vec<RunnerDirEntry>, String> {
+        let path = self.at("list", &path);
+        let beneath = if path == "/" {
+            path
+        } else {
+            format!("{path}/")
+        };
+        let mut entries: Vec<RunnerDirEntry> = Vec::new();
+        for (file, data) in self.files.lock().unwrap().iter() {
+            let Some(rest) = file.strip_prefix(&beneath) else {
+                continue;
+            };
+            let (name, is_dir) = rest
+                .split_once('/')
+                .map_or((rest, false), |(folder, _)| (folder, true));
+            if entries.iter().all(|e| e.name != name) {
+                let size = if is_dir { 0 } else { data.len() as u64 };
+                let modified = (!is_dir).then_some(1_700_000_000);
+                entries.push(RunnerDirEntry {
+                    name: name.into(),
+                    is_dir,
+                    size,
+                    modified,
+                });
+            }
+        }
+        Ok(entries)
+    }
+    async fn kind(&self, path: String) -> Result<Option<RunnerPathKind>, String> {
+        let path = self.at("kind", &path);
+        let files = self.files.lock().unwrap();
+        Ok(match files.contains_key(&path) {
+            true => Some(RunnerPathKind::File),
+            false => files
+                .keys()
+                .any(|f| f.starts_with(&format!("{path}/")))
+                .then_some(RunnerPathKind::Dir),
+        })
+    }
+}
+
+/// An app declaring `capabilities`, holding `grants`, over `tree`.
+fn over(tree: &Arc<Tree>, capabilities: &str, grants: Grants) -> AppState {
+    let files: Arc<dyn FilePort> = Arc::clone(tree) as _;
+    AppState::new(
+        &manifest(capabilities),
+        grants,
+        Ports {
+            files: Some(files),
+            ..Ports::default()
+        },
+    )
+}
+
+fn notes_and_secrets() -> Arc<Tree> {
+    Tree::holding(&[
+        ("/notes/ok.txt", "in the grant"),
+        ("/secrets/key.pem", "TOP SECRET"),
+    ])
+}
+
+/// A second name for a handle, as an app passes one it still holds.
+fn lent(dir: &Resource<DirHandle>) -> Resource<DirHandle> {
+    Resource::new_borrow(dir.rep())
+}
+
+async fn the_one(state: &mut AppState) -> Resource<DirHandle> {
+    let mut handles = state.preopens().await;
+    assert_eq!(handles.len(), 1, "one path was granted");
+    handles.remove(0)
+}
+
+fn rooted(state: &AppState, dir: &Resource<DirHandle>) -> (String, Option<String>) {
+    let (root, only) = state.table.get(dir).unwrap().rooted();
+    (root.to_string(), only.map(str::to_string))
+}
+
+/// An app is handed what it was granted and nothing else, and reads and writes there.
+#[tokio::test]
+async fn an_app_is_handed_the_directory_it_was_granted() {
+    let tree = notes_and_secrets();
+    let signed = envelope(&SigningKey::from_bytes(&[7; 32]), "e", APP, both("/notes"));
+    let mut state = over(
+        &tree,
+        "",
+        Grants {
+            envelopes: vec![signed],
+            ..Grants::default()
+        },
+    );
+    let dir = the_one(&mut state).await;
+    assert_eq!(rooted(&state, &dir), ("/notes".into(), None));
+    assert!(state.writable(lent(&dir)).await);
+    assert_eq!(
+        state.read(lent(&dir), "ok.txt".into()).await.unwrap(),
+        b"in the grant"
+    );
+    state
+        .write(lent(&dir), "trip/day-1.md".into(), b"written".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tree.paths(),
+        ["/notes/ok.txt", "/notes/trip/day-1.md", "/secrets/key.pem"]
+    );
+    state
+        .delete_file(lent(&dir), "trip/day-1.md".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.delete_file(lent(&dir), "trip/day-1.md".into()).await,
+        Err("not found".into())
+    );
+}
+
+/// **A name resolves beneath the handle it was asked through and nowhere else.** A name
+/// that climbs, by `..`, from the root, or by the backslash the store reads as a
+/// separator, is a name beneath the handle: every verb asks the daemon there, and the file
+/// beside the handle's root is not reached.
+#[tokio::test]
+async fn a_name_resolves_beneath_its_handle_and_nowhere_else() {
+    for (name, beneath) in [
+        ("../secrets/key.pem", "secrets/key.pem"),
+        ("../../secrets/key.pem", "secrets/key.pem"),
+        ("./../secrets/key.pem", "secrets/key.pem"),
+        ("/secrets/key.pem", "secrets/key.pem"),
+        ("..\\secrets\\key.pem", "secrets/key.pem"),
+        ("trip\\..\\..\\secrets\\key.pem", "secrets/key.pem"),
+        ("trip/../../notes/../secrets/key.pem", "secrets/key.pem"),
+        ("ok.txt", "ok.txt"),
+    ] {
+        let tree = notes_and_secrets();
+        let mut state = over(&tree, "", approved(both("/notes")));
+        let dir = the_one(&mut state).await;
+        tree.asked.lock().unwrap().clear();
+
+        let read = state.read(lent(&dir), name.into()).await;
+        assert_ne!(
+            read.as_deref(),
+            Ok(b"TOP SECRET".as_slice()),
+            "{name} left its handle"
+        );
+        let _ = state.list_entries(lent(&dir), name.into()).await;
+        let _ = state.create_dir(lent(&dir), name.into()).await;
+        let _ = state
+            .write(lent(&dir), name.into(), b"overwritten".to_vec())
+            .await;
+        let _ = state.delete_file(lent(&dir), name.into()).await;
+
+        let at = format!("/notes/{beneath}");
+        let expected =
+            ["read", "list", "create-dir", "write", "delete"].map(|verb| format!("{verb} {at}"));
+        assert_eq!(*tree.asked.lock().unwrap(), expected, "{name}");
+        assert_eq!(
+            tree.files.lock().unwrap()["/secrets/key.pem"],
+            b"TOP SECRET",
+            "{name}"
+        );
+    }
+}
+
+/// The same for a handle on the whole tree, whose root is itself where a climb ends.
+#[tokio::test]
+async fn a_handle_on_the_whole_tree_resolves_from_its_root() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/")));
+    let dir = the_one(&mut state).await;
+    assert_eq!(
+        state
+            .read(lent(&dir), "../../notes/ok.txt".into())
+            .await
+            .unwrap(),
+        b"in the grant"
+    );
+    let top = state.list_entries(lent(&dir), "".into()).await.unwrap();
+    assert_eq!(
+        top.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["notes", "secrets"]
+    );
+}
+
+/// Nothing granted is no handle, and so is no person to hold files for, and so is a grant
+/// that does not hold.
+#[tokio::test]
+async fn without_a_grant_that_holds_there_is_no_handle() {
+    let tree = notes_and_secrets();
+    let asks = "[capabilities]\n\"files.read\" = [\"/notes\"]\n";
+    assert!(over(&tree, asks, Grants::default())
+        .preopens()
+        .await
+        .is_empty());
+
+    let mut for_nobody = AppState::new(&manifest(asks), approved(both("/notes")), Ports::default());
+    assert!(for_nobody.preopens().await.is_empty());
+
+    let signed = envelope(&SigningKey::from_bytes(&[7; 32]), "e", APP, both("/notes"));
+    let revoked_ids = ["e".to_string()].into();
+    let revoked = Grants {
+        envelopes: vec![signed],
+        revoked_ids,
+        ..approved(both("/notes"))
+    };
+    assert!(over(&tree, asks, revoked).preopens().await.is_empty());
+    assert!(
+        tree.asked.lock().unwrap().is_empty(),
+        "the store was asked about a path nobody granted"
+    );
+}
+
+/// A handle that may not write refuses every verb that would, before the daemon is asked.
+#[tokio::test]
+async fn a_read_only_handle_asks_for_no_change() {
+    let tree = notes_and_secrets();
+    let mut state = over(
+        &tree,
+        "",
+        approved(vec![vfs(CapabilityKind::Read, "/notes")]),
+    );
+    let dir = the_one(&mut state).await;
+    assert!(!state.writable(lent(&dir)).await);
+    tree.asked.lock().unwrap().clear();
+    let refusals = [
+        state
+            .write(lent(&dir), "new.txt".into(), b"x".to_vec())
+            .await,
+        state.create_dir(lent(&dir), "trip".into()).await,
+        state.delete_file(lent(&dir), "ok.txt".into()).await,
+    ];
+    for refusal in refusals {
+        assert!(refusal.unwrap_err().starts_with("permission denied"));
+    }
+    assert!(tree.asked.lock().unwrap().is_empty());
+}
+
+/// A file the person handed over is one name. Its neighbours are not nameable, its folder
+/// is not listed, and that stays so when a folder takes the file's place.
+#[tokio::test]
+async fn a_handle_on_one_file_reaches_that_file_alone() {
+    let tree = Tree::holding(&[
+        ("/photos/trip.md", "the one picked"),
+        ("/photos/receipts.md", "not this"),
+    ]);
+    let mut state = over(&tree, "", approved(both("/photos/trip.md")));
+    let dir = the_one(&mut state).await;
+    assert_eq!(
+        rooted(&state, &dir),
+        ("/photos".into(), Some("trip.md".into()))
+    );
+    assert_eq!(
+        state.read(lent(&dir), "./trip.md".into()).await.unwrap(),
+        b"the one picked"
+    );
+    state
+        .write(lent(&dir), "trip.md".into(), b"edited".to_vec())
+        .await
+        .unwrap();
+    for beside in ["receipts.md", "", ".", "trip.md/x", "../photos/receipts.md"] {
+        assert!(
+            state.read(lent(&dir), beside.into()).await.is_err(),
+            "{beside}"
+        );
+        assert!(
+            state
+                .write(lent(&dir), beside.into(), b"x".to_vec())
+                .await
+                .is_err(),
+            "{beside}"
+        );
+    }
+    tree.files.lock().unwrap().remove("/photos/trip.md");
+    tree.files.lock().unwrap().insert(
+        "/photos/trip.md/inside.md".into(),
+        b"never handed over".to_vec(),
+    );
+    for name in ["", "trip.md"] {
+        assert!(
+            state.list_entries(lent(&dir), name.into()).await.is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        tree.files.lock().unwrap()["/photos/receipts.md"],
+        b"not this"
+    );
+}
+
+/// The handed file comes first, under its own name, and what the app was already granted
+/// is there after it.
+#[tokio::test]
+async fn the_file_an_app_was_opened_on_is_its_first_handle() {
+    let tree = Tree::holding(&[("/photos/trip.md", "picked"), ("/documents/a.md", "a")]);
+    let mut grants = both("/documents");
+    grants.extend(both("/photos/trip.md"));
+    let asks =
+        "[capabilities]\n\"files.read\" = [\"/documents\"]\n\"files.write\" = [\"/documents\"]\n";
+    let mut state = over(&tree, asks, approved(grants));
+    let handles = state.preopens().await;
+    let at: Vec<_> = handles.iter().map(|h| rooted(&state, h)).collect();
+    assert_eq!(
+        at,
+        [
+            ("/photos".into(), Some("trip.md".into())),
+            ("/documents".into(), None)
+        ]
+    );
+    assert_eq!(state.label(lent(&handles[0])).await, "trip.md");
+}
+
+/// A listed name can be passed straight back, and each fact is in its own field.
+#[tokio::test]
+async fn a_listing_names_each_child_by_its_path_under_the_handle() {
+    let tree = Tree::holding(&[("/notes/ok.txt", "12345678"), ("/notes/trip/day/1.md", "x")]);
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let entries = |listed: Vec<super::kotton::app::files::DirEntry>| {
+        listed
+            .into_iter()
+            .map(|e| (e.name, e.is_dir, e.size, e.modified))
+            .collect::<Vec<_>>()
+    };
+    let top = entries(state.list_entries(lent(&dir), "/".into()).await.unwrap());
+    let file = ("ok.txt".to_string(), false, 8, Some(1_700_000_000));
+    assert_eq!(top, [file, ("trip".into(), true, 0, None)]);
+    let trip = entries(state.list_entries(lent(&dir), "trip".into()).await.unwrap());
+    assert_eq!(trip, [("trip/day".into(), true, 0, None)]);
+    assert_eq!(
+        state
+            .read(lent(&dir), "trip/day/1.md".into())
+            .await
+            .unwrap(),
+        b"x"
+    );
+}
+
+/// A handle is called what the manifest calls its shape. Where the person put the
+/// directory somewhere else, neither its name nor an error says where: the path a person
+/// chose is a name two apps could join on.
+#[tokio::test]
+async fn no_answer_tells_an_app_the_path_its_handle_is_at() {
+    let labelled = "[[capabilities]]\nid = \"docs\"\ntype = \"vfs-tree\"\naccess = [\"read\"]\n\
+                    default = \"/documents\"\nlabel = \"Your documents\"\n";
+    let flat = "[capabilities]\n\"files.read\" = [\"/documents\"]\n";
+    let tree = Tree::holding(&[]);
+    for (asks, granted, label) in [
+        (labelled, "/documents", "Your documents"),
+        (flat, "/documents", "vfs:0"),
+        (labelled, "/clinic/2f9c", "Your files"),
+    ] {
+        let mut state = over(
+            &tree,
+            asks,
+            approved(vec![vfs(CapabilityKind::Read, granted)]),
+        );
+        let dir = the_one(&mut state).await;
+        assert_eq!(state.label(lent(&dir)).await, label);
+        let missing = state
+            .read(lent(&dir), "missing.md".into())
+            .await
+            .unwrap_err();
+        let read_only = state
+            .write(lent(&dir), "new.md".into(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(missing.contains("missing.md"), "{missing}");
+        for said in [missing, read_only] {
+            assert!(
+                !said.contains(granted) && !said.contains("clinic"),
+                "{said}"
+            );
+        }
+    }
+}
+
+// ── Launching another app ────────────────────────────────────────────────────
+
+/// A launch is queued as it was asked for, under a grant that holds, and refused with
+/// nothing queued under none. Revoking the grant's envelope is enough to refuse it.
+#[tokio::test]
+async fn a_launch_is_queued_only_under_a_grant_that_holds() {
+    let signed = || {
+        envelope(
+            &SigningKey::from_bytes(&[9; 32]),
+            "e",
+            APP,
+            vec![launch_grant()],
+        )
+    };
+    let holding = || Grants {
+        envelopes: vec![signed()],
+        ..Grants::default()
+    };
+    let revoked = Grants {
+        revoked_ids: ["e".to_string()].into(),
+        ..holding()
+    };
+    let asks = "[capabilities]\n\"apps.launch\" = []\n";
+    for grants in [Grants::default(), revoked] {
+        let mut state = AppState::new(&manifest(asks), grants, Ports::default());
+        let plain = state.launch("sh.kotton.files".into(), None).await;
+        let with_args = state
+            .launch_with_args("sh.kotton.files".into(), None, vec![])
+            .await;
+        assert!(plain.unwrap_err().contains("apps.launch"));
+        assert!(with_args.unwrap_err().contains("apps.launch"));
+        assert!(state.pending_launches.is_empty());
+    }
+
+    let mut state = AppState::new(&manifest(asks), holding(), Ports::default());
+    state
+        .launch("sh.kotton.files".into(), Some("Files".into()))
+        .await
+        .unwrap();
+    let args = vec![("path".to_string(), "notes/trip.md".to_string())];
+    state
+        .launch_with_args("sh.kotton.editor".into(), None, args.clone())
+        .await
+        .unwrap();
+    let [first, second] = &state.pending_launches[..] else {
+        panic!("two launches were asked for")
+    };
+    assert_eq!(
+        (first.app_nsid.as_str(), first.name.as_deref()),
+        ("sh.kotton.files", Some("Files"))
+    );
+    assert!(first.args.is_empty());
+    assert_eq!(
+        (second.app_nsid.as_str(), &second.args),
+        ("sh.kotton.editor", &args)
+    );
+}
+
+// ── Surfaces ─────────────────────────────────────────────────────────────────
+
+/// A daemon that gives every surface asked for, and notes what was asked.
+#[derive(Default)]
+struct Glass {
+    asked: Mutex<Vec<String>>,
+}
+
+impl Glass {
+    fn note(&self, said: String) {
+        self.asked.lock().unwrap().push(said);
+    }
+}
+
+#[async_trait::async_trait]
+impl SurfacePort for Glass {
+    async fn create(
+        &self,
+        role: SurfaceRole,
+        edge: Option<PanelEdge>,
+        width: u32,
+        height: u32,
+    ) -> Result<SurfaceHandle, String> {
+        self.note(format!("create {role:?} {edge:?} {width}x{height}"));
+        Ok(SurfaceHandle::mint())
+    }
+    async fn close(&self, surface: SurfaceHandle) -> Result<(), String> {
+        self.note(format!("close {surface}"));
+        Ok(())
+    }
+    async fn resize(&self, surface: SurfaceHandle, width: u32, height: u32) -> Result<(), String> {
+        self.note(format!("resize {surface} {width}x{height}"));
+        Ok(())
+    }
+    async fn set_title(&self, surface: SurfaceHandle, title: String) -> Result<(), String> {
+        self.note(format!("title {surface} {title}"));
+        Ok(())
+    }
+    async fn windows(&self) -> Result<Vec<WindowView>, String> {
+        Err("no list".into())
+    }
+    async fn raise_window(&self, window: u64) -> Result<(), String> {
+        self.note(format!("raise {window}"));
+        Ok(())
+    }
+}
+
+fn drawing() -> (AppState, Arc<Glass>) {
+    let glass = Arc::new(Glass::default());
+    let ports = Ports {
+        surfaces: Some(Arc::clone(&glass) as _),
+        ..a_desk()
+    };
+    (
+        AppState::new(&manifest(""), Grants::default(), ports),
+        glass,
+    )
+}
+
+/// The surface an app holds is lent back, not given again: a second entry would be a
+/// surface it has never drawn on. One it does not hold is not lent.
+#[tokio::test]
+async fn a_held_surface_is_lent_back_and_keeps_its_ordinal() {
+    let (mut state, _) = drawing();
+    let (first, second) = (SurfaceHandle::mint(), SurfaceHandle::mint());
+    for (handle, ordinal) in [(first, 0), (second, 1)] {
+        let held = state.hold(handle).unwrap();
+        assert_eq!(state.ordinal(held).await, ordinal);
+    }
+    let lent = state.lend(second).unwrap();
+    assert_eq!(state.ordinal(lent).await, 1);
+    assert!(state.lend(SurfaceHandle::mint()).is_none());
+}
+
+/// A surface the app let go or closed is not lent, and the next surface does not take its
+/// ordinal: two surfaces under one number are one to an app that tells them by it.
+#[tokio::test]
+async fn a_surface_let_go_is_not_lent_and_its_ordinal_is_not_used_again() {
+    let (mut state, _) = drawing();
+    let handles = [(); 3].map(|()| SurfaceHandle::mint());
+    let first = state.hold(handles[0]).unwrap();
+    let second = state.hold(handles[1]).unwrap();
+    HostSurface::drop(&mut state, second).await.unwrap();
+    assert!(state.lend(handles[1]).is_none());
+    let third = state.hold(handles[2]).unwrap();
+    assert_eq!(state.ordinal(third).await, 2);
+    state.close(first).await.unwrap();
+    assert!(state.lend(handles[0]).is_none());
+    assert!(state.lend(handles[2]).is_some());
+}
+
+/// Each verb is asked for the surface the app holds, by the handle the daemon gave it.
+#[tokio::test]
+async fn a_surface_verb_is_asked_for_the_surface_it_was_called_on() {
+    use super::kotton::app::layer_surface::{Host as _, PanelEdge as Edge};
+    let (mut state, glass) = drawing();
+    let size = Size {
+        width: 640,
+        height: 30,
+    };
+    state
+        .create_surface(super::kotton::app::surface::SurfaceRole::Window, size)
+        .await
+        .unwrap();
+    state.create_background(size).await.unwrap();
+    state.create_panel(Edge::Top, size).await.unwrap();
+    assert_eq!(
+        std::mem::take(&mut *glass.asked.lock().unwrap()),
+        [
+            "create Window None 640x30",
+            "create Background None 640x30",
+            "create Panel Some(Top) 640x30"
+        ]
+    );
+
+    let handle = SurfaceHandle::mint();
+    let rep = state.hold(handle).unwrap().rep();
+    let held = || Resource::new_borrow(rep);
+    state.request_size(held(), 5, 6).await.unwrap();
+    state.set_title(held(), "Notes".into()).await.unwrap();
+    state.raise(held()).await.unwrap();
+    state.commit(held(), b"patch".to_vec()).await.unwrap();
+    state.commit(held(), Vec::new()).await.unwrap();
+    state.close(held()).await.unwrap();
+    let asked = [
+        format!("resize {handle} 5x6"),
+        format!("title {handle} Notes"),
+        format!("close {handle}"),
+    ];
+    assert_eq!(*glass.asked.lock().unwrap(), asked);
+    assert_eq!(state.pending_raises, [handle]);
+    let [patch] = &state.pending_patches[..] else {
+        panic!("an empty patch is no patch")
+    };
+    assert_eq!(
+        (patch.surface, patch.patch.as_slice()),
+        (handle, b"patch".as_slice())
+    );
+    // The contract has no error to give here, so a list that was not read is empty.
+    assert!(state.list_windows().await.is_empty());
+}
+
+/// An event reaches the app on the surface it happened on, as the case the contract has
+/// for it. One for a surface the app does not hold reaches it nowhere.
+#[tokio::test]
+async fn an_event_is_delivered_on_the_surface_it_happened_on() {
+    let mut sandbox = load(&guest::app("", ""), Grants::default(), Ports::default())
+        .await
+        .unwrap();
+    let launch = SurfaceHandle::mint();
+    sandbox.on_launch(launch, vec![]).await.unwrap();
+    let second = SurfaceHandle::mint();
+    sandbox.store.data_mut().hold(second).unwrap();
+    sandbox.take_patches();
+
+    let key = || InputEventPayload::Key {
+        key: "a".into(),
+        pressed: true,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    let resize = InputEventPayload::Resize {
+        width: 640,
+        height: 480,
+    };
+    sandbox.on_input(second, key()).await.unwrap();
+    sandbox.on_input(launch, resize).await.unwrap();
+    sandbox
+        .on_input(launch, InputEventPayload::CloseRequest)
+        .await
+        .unwrap();
+    sandbox
+        .on_input(SurfaceHandle::mint(), key())
+        .await
+        .unwrap();
+
+    let told: Vec<_> = sandbox
+        .take_patches()
+        .into_iter()
+        .map(|p| (p.surface, p.patch))
+        .collect();
+    // Each patch is which of its surfaces the app was told, and the case of `input-event`.
+    assert_eq!(
+        told,
+        [
+            (second, vec![1, 0]),
+            (launch, vec![0, 2]),
+            (launch, vec![0, 5])
+        ]
+    );
+}
+
+/// The contract: an `err` from `on-launch` reports a failed launch.
+#[tokio::test]
+async fn an_app_that_answers_its_launch_with_an_error_did_not_launch() {
+    let mut sandbox = load(&guest::app("", ""), Grants::default(), Ports::default())
+        .await
+        .unwrap();
+    let args = vec![("path".to_string(), "a.md".to_string())];
+    let failed = sandbox
+        .on_launch(SurfaceHandle::mint(), args)
+        .await
+        .unwrap_err();
+    assert!(matches!(failed, SandboxError::LaunchFailed(said) if said == "no"));
+}
+
+// ── The person's roots ───────────────────────────────────────────────────────
+
+/// An index that opened and holds none is an empty list. One that was not read is the
+/// daemon's sentence for why.
+#[tokio::test]
+async fn roots_that_were_not_read_are_not_an_empty_list() {
+    let state = |roots| AppState::new(&manifest(""), Grants::default(), desk(roots));
+    assert!(state(RunnerRoots::Read(vec![]))
+        .list_roots()
+        .await
+        .unwrap()
+        .is_empty());
+    for why in [
+        RootsUnread::Nobody,
+        RootsUnread::NoIdentity,
+        RootsUnread::StoreNotLoaded,
+        RootsUnread::Locked,
+        RootsUnread::IndexUnopenable,
+    ] {
+        let said = state(RunnerRoots::Unread(why))
+            .list_roots()
+            .await
+            .unwrap_err();
+        assert_eq!(said, why.words());
+    }
+}
+
+#[tokio::test]
+async fn a_root_says_what_the_daemon_read_of_it() {
+    let root = RunnerRoot {
+        id: "r1".into(),
+        name: "Family".into(),
+        members: [true, false]
+            .map(|is_you| RunnerRootMember {
+                aid: "did:kel:a".into(),
+                is_you,
+            })
+            .into(),
+        targets: vec![RunnerRootTarget {
+            handle: "v1".into(),
+            label: Some("Attic".into()),
+        }],
+        residency: RunnerResidency::Full,
+        kept: RunnerKeeping::Replicated,
+        tree_path: "/where/it/rests".into(),
+        granted: false,
+        writable: false,
+    };
+    let mut state = AppState::new(
+        &manifest(""),
+        Grants::default(),
+        desk(RunnerRoots::Read(vec![root])),
+    );
+    let rep = state.list_roots().await.unwrap()[0].rep();
+    let held = || Resource::new_borrow(rep);
+    assert_eq!(state.name(held()).await, "Family");
+    assert_eq!(
+        state
+            .members(held())
+            .await
+            .iter()
+            .map(|m| m.is_you)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    let targets = state.targets(held()).await;
+    assert_eq!(
+        (targets[0].handle.as_str(), targets[0].label.as_deref()),
+        ("v1", Some("Attic"))
+    );
+    assert!(matches!(state.held(held()).await, Residency::Full));
+    assert!(matches!(state.kept(held()).await, Keeping::Replicated));
+}

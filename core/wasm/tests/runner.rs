@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `kotton-runner` as the daemon meets it: a process, its stdin and its stdout.
+
+mod guest;
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use kotton_schemas::{CapabilityGrant, CapabilityKind};
+use kotton_wire::ipc::types::InputEventPayload;
+use kotton_wire::ipc::SecretText;
+use kotton_wire::runner::{
+    RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerNetworkVerb,
+    RunnerPathKind, RunnerRoots, RunnerThisDevice,
+};
+use kotton_wire::{RunnerInput, RunnerOp, RunnerOutput, SurfaceHandle};
+
+/// An app that reads `today.md` through its first directory when it is sent `!read`, and
+/// commits what it was answered: the file, or the error.
+fn reads_a_file() -> Vec<u8> {
+    guest::app(
+        r#"(import "kotton:app/files" "preopens" (func $preopens (param i32)))
+           (import "kotton:app/files" "[method]directory.read" (func $read (param i32 i32 i32 i32)))
+           (data (i32.const 96) "today.md")"#,
+        r#"(call $preopens (global.get $ret))
+           (call $read (i32.load (i32.load (global.get $ret))) (i32.const 96) (i32.const 8) (global.get $ret))
+           (call $say (i32.load offset=4 (global.get $ret)) (i32.load offset=8 (global.get $ret)))"#,
+    )
+}
+
+/// An app that asks what this device is called when it is sent `!`, and commits the name.
+fn names_this_device() -> Vec<u8> {
+    guest::app(
+        r#"(import "kotton:app/network" "this-device" (func $this-device (param i32)))"#,
+        r#"(call $this-device (global.get $ret))
+           (call $say (i32.load offset=4 (global.get $ret)) (i32.load offset=8 (global.get $ret)))"#,
+    )
+}
+
+/// A runner and the app it was started with.
+struct Runner {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    _files: tempfile::TempDir,
+}
+
+/// The init frame for `component`, launched on a new surface, and where the component is.
+fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = dir.path().join("app.wasm");
+    std::fs::write(&wasm, component).unwrap();
+    let input = RunnerInput {
+        manifest_toml: "[app]\nid = \"sh.kotton.test-app\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
+            .into(),
+        wasm_path: wasm.to_str().unwrap().into(),
+        app_data_path: dir.path().join("app.db").to_str().unwrap().into(),
+        envelopes: vec![],
+        approved: vec![],
+        revoked_ids: vec![],
+        trusted_issuers: vec![],
+        kel_keys: vec![],
+        user_vfs_path: None,
+        occupant: false,
+        roots: None,
+        op: RunnerOp::Launch {
+            launch_args: vec![],
+            surface: SurfaceHandle::mint(),
+        },
+    };
+    (input, dir)
+}
+
+fn spawn(args: &[&str], env: &[(&str, &str)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_kotton-runner"))
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+impl Runner {
+    /// Start `component` with what `change` makes of its init frame.
+    fn start(
+        component: &[u8],
+        env: &[(&str, &str)],
+        change: impl FnOnce(&mut RunnerInput),
+    ) -> Self {
+        let (mut input, files) = init(component);
+        change(&mut input);
+        let mut child = spawn(&["--long-lived"], env);
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut runner = Self {
+            child,
+            stdin,
+            stdout,
+            _files: files,
+        };
+        runner.write(&serde_json::to_string(&input).unwrap());
+        runner
+    }
+
+    /// [`Self::start`], through a launch that went well.
+    fn launched(
+        component: &[u8],
+        env: &[(&str, &str)],
+        change: impl FnOnce(&mut RunnerInput),
+    ) -> Self {
+        let mut runner = Self::start(component, env, change);
+        let RunnerOutput::Launched { patches, .. } = runner.answer() else {
+            panic!("the app did not launch")
+        };
+        assert_eq!(patches[0].patch, b"launched");
+        runner
+    }
+
+    fn write(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, op: RunnerOp) {
+        self.write(&serde_json::to_string(&RunnerMessage { op }).unwrap());
+    }
+
+    fn answer(&mut self) -> RunnerOutput {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("the runner answered a frame")
+    }
+
+    /// The error the runner answered.
+    fn error(&mut self) -> String {
+        match self.answer() {
+            RunnerOutput::Error { message } => message,
+            _ => panic!("the runner did not answer an error"),
+        }
+    }
+
+    /// What the app committed while it handled the message it was last sent.
+    fn said(&mut self) -> Vec<u8> {
+        match self.answer() {
+            RunnerOutput::MessageHandled { patches, .. } => {
+                patches.into_iter().flat_map(|p| p.patch).collect()
+            }
+            _ => panic!("the message was not handled"),
+        }
+    }
+
+    fn message(&mut self, msg: &str) {
+        self.send(RunnerOp::Message { msg: msg.into() });
+    }
+
+    /// The host call the runner is waiting on.
+    fn call(&mut self) -> RunnerHostCall {
+        match self.answer() {
+            RunnerOutput::HostCall { call } => call,
+            _ => panic!("the runner asked for nothing"),
+        }
+    }
+
+    fn reply(&mut self, reply: RunnerHostReply) {
+        self.send(RunnerOp::HostReply { reply });
+    }
+
+    /// Close the wire and wait for the process, which is how the daemon ends one.
+    fn ended(mut self) -> bool {
+        self.stdin = None;
+        self.child.wait().unwrap().success()
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Read on `/notes`, for a person.
+fn may_read_notes(input: &mut RunnerInput) {
+    input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+    input.user_vfs_path = Some("/not/opened/by/the/runner".into());
+}
+
+#[test]
+fn an_app_is_launched_spoken_to_and_ended() {
+    let mut runner = Runner::launched(&guest::app("", ""), &[], |_| {});
+    runner.message("hello");
+    assert_eq!(runner.said(), b"hello");
+    runner.send(RunnerOp::Input {
+        surface: SurfaceHandle::mint(),
+        event: InputEventPayload::CloseRequest,
+    });
+    assert!(
+        matches!(runner.answer(), RunnerOutput::InputHandled { patches, .. } if patches.is_empty())
+    );
+    // What is committed here has no place in the answer, and goes with the next one.
+    runner.send(RunnerOp::SurfaceError {
+        reason: "bad patch".into(),
+    });
+    assert!(matches!(runner.answer(), RunnerOutput::SurfaceErrorHandled));
+    runner.message(" then");
+    assert_eq!(runner.said(), b"bad patch then");
+    runner.send(RunnerOp::Terminate);
+    assert!(matches!(
+        runner.answer(),
+        RunnerOutput::MessageHandled { .. }
+    ));
+    assert!(runner.ended());
+}
+
+/// An op this runner does not serve, and a reply to no call, are answered by name and with
+/// nothing they held. The app is still there after.
+#[test]
+fn what_the_runner_has_no_use_for_is_named_and_not_shown() {
+    let mut runner = Runner::launched(&guest::app("", ""), &[], |_| {});
+    runner.send(RunnerOp::Fetch {
+        config: vec![("token".into(), "hunter2".into())],
+    });
+    let said = runner.error();
+    assert!(
+        said.contains("Fetch") && !said.contains("hunter2") && !said.contains("token"),
+        "{said}"
+    );
+    runner.reply(RunnerHostReply::AuthSession {
+        token: SecretText::new("hunter2"),
+    });
+    let said = runner.error();
+    assert!(
+        said.contains("AuthSession") && !said.contains("hunter2"),
+        "{said}"
+    );
+    runner.message("still here");
+    assert_eq!(runner.said(), b"still here");
+    runner.write(r#"{"op":"message","msg":7700417}"#);
+    let said = runner.error();
+    assert!(
+        said.contains("could not be decoded") && !said.contains("7700417"),
+        "{said}"
+    );
+}
+
+/// The limit on time, through the process: the call ends and the runner answers.
+#[test]
+fn an_app_that_never_returns_is_stopped_at_the_deadline() {
+    let mut runner = Runner::launched(
+        &guest::app("", ""),
+        &[("KOTTON_GUEST_CALL_DEADLINE_MS", "2000")],
+        |_| {},
+    );
+    let asked = std::time::Instant::now();
+    runner.message("loop");
+    let said = runner.error();
+    assert!(said.starts_with("Message: "), "{said}");
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(25),
+        "the call outlived its deadline"
+    );
+}
+
+/// The limit on memory, through the process: growth is refused at the cap.
+#[test]
+fn an_app_that_grows_without_end_is_refused_at_the_cap() {
+    let mut runner = Runner::launched(
+        &guest::app("", ""),
+        &[("KOTTON_GUEST_MEMORY_MAX_MB", "4")],
+        |_| {},
+    );
+    runner.message("grow");
+    let pages = u32::from_le_bytes(runner.said().try_into().unwrap());
+    assert_eq!(pages, 4 * 1024 * 1024 / 65_536);
+}
+
+/// A file is read by asking the daemon, at the path beneath the handle, and by nothing
+/// else: the person's directory is a path the runner was sent and does not open.
+#[test]
+fn a_file_is_read_by_asking_the_daemon() {
+    let mut runner = Runner::launched(&reads_a_file(), &[], may_read_notes);
+    runner.message("!read");
+    let kind = RunnerFileVerb::Kind {
+        path: "/notes".into(),
+    };
+    assert_eq!(runner.call(), RunnerHostCall::Files { verb: kind });
+    runner.reply(RunnerHostReply::FileKind {
+        kind: Some(RunnerPathKind::Dir),
+    });
+    let read = RunnerFileVerb::Read {
+        path: "/notes/today.md".into(),
+    };
+    assert_eq!(runner.call(), RunnerHostCall::Files { verb: read });
+    runner.reply(RunnerHostReply::FileContent {
+        data: b"what I wrote".to_vec(),
+    });
+    assert_eq!(runner.said(), b"what I wrote");
+}
+
+/// A reply that answers another call reaches the app as an error that holds none of it.
+#[test]
+fn an_app_is_not_shown_a_reply_to_another_call() {
+    let mut runner = Runner::launched(&reads_a_file(), &[], may_read_notes);
+    runner.message("!read");
+    runner.call();
+    runner.reply(RunnerHostReply::FileKind { kind: None });
+    runner.call();
+    runner.reply(RunnerHostReply::MessageOpened {
+        text: "the harbour gate code is 4417".into(),
+    });
+    let said = String::from_utf8(runner.said()).unwrap();
+    assert!(
+        said.contains("today.md") && !said.contains("4417"),
+        "{said}"
+    );
+}
+
+/// The daemon's word that an app is the desk is what gives it the desk's interfaces. The
+/// same component without that word does not start.
+#[test]
+fn only_the_designated_app_is_given_the_desks_interfaces() {
+    let component = names_this_device();
+    let mut runner = Runner::launched(&component, &[], |input| {
+        input.occupant = true;
+        input.roots = Some(RunnerRoots::Read(vec![]));
+    });
+    runner.message("!");
+    assert_eq!(
+        runner.call(),
+        RunnerHostCall::Network {
+            verb: RunnerNetworkVerb::ThisDevice
+        }
+    );
+    runner.reply(RunnerHostReply::NetworkDevice {
+        device: RunnerThisDevice {
+            name: "kitchen".into(),
+            local_reach: true,
+        },
+    });
+    assert_eq!(runner.said(), b"kitchen");
+
+    // Roots alone do not make an app the desk, and the desk is not started without them.
+    for component in [&component, &guest::whole_world("desk")] {
+        let said = Runner::start(component, &[], |i| {
+            i.roots = Some(RunnerRoots::Read(vec![]))
+        })
+        .error();
+        assert!(said.contains("load: "), "{said}");
+    }
+    let said = Runner::start(&component, &[], |i| i.occupant = true).error();
+    assert!(said.contains("no roots"), "{said}");
+}
+
+/// Run `input` in a runner that answers one op and ends.
+fn once(input: &[u8]) -> RunnerOutput {
+    let mut child = spawn(&[], &[]);
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// With no live channel an app runs one op. The desk is refused, and so is a frame that
+/// does not decode, which is not quoted.
+#[test]
+fn one_op_is_run_without_a_channel_and_the_desk_is_refused() {
+    let (mut input, _files) = init(&guest::app("", ""));
+    let run = |input: &RunnerInput| once(&serde_json::to_vec(input).unwrap());
+    assert!(
+        matches!(run(&input), RunnerOutput::Launched { patches, .. } if patches[0].patch == b"launched")
+    );
+    input.occupant = true;
+    assert!(
+        matches!(run(&input), RunnerOutput::Error { message } if message.contains("--long-lived"))
+    );
+    let RunnerOutput::Error { message } = once(br#"{"manifest_toml":7700417}"#) else {
+        panic!("it ran")
+    };
+    assert!(!message.contains("7700417"), "{message}");
+}

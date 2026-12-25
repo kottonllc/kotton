@@ -1,0 +1,55 @@
+[package]
+name = "kotton-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The sandbox host: runs an app's WebAssembly component behind the app contract."
+publish = false
+
+[[bin]]
+name = "kotton-runner"
+path = "src/runner.rs"
+
+[dependencies]
+# The manifest, the capability set and the store's own path canonicalisation.
+kotton-schemas = { path = "../schemas" }
+# The runner's wire, and `GrantEnvelope`.
+kotton-wire = { path = "../wire" }
+# The verifying key and the one Ed25519 check a grant's signature goes through.
+kotton-crypto = { path = "../crypto" }
+
+# The engine. 38 is the floor: below it a trap on a Windows fiber stack ends the process
+# instead of the call (bytecodealliance/wasmtime#11592).
+wasmtime = { version = "47", features = ["component-model", "async"] }
+wasmtime-wasi = "47"
+# The three `wasi:io` interfaces, which `sandbox.rs` links by name so that `wasi:sockets`
+# is left out. Released in step with wasmtime.
+wasmtime-wasi-io = "47"
+
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# wasmtime logs through `log`; this hands its records to the one subscriber.
+tracing-log = "0.2"
+
+[dev-dependencies]
+workspace-hack = { path = "../../tools/workspace-hack" }
+# The keys and signatures a strict check refuses.
+kotton-crypto = { path = "../crypto", features = ["test-utils"] }
+ed25519-dalek = { workspace = true }
+# The tests' guests: core modules written in the text format, made components of the
+# contract's own worlds. In step with the `wit-parser` wasmtime reads the contract with.
+wat = "1"
+wit-component = { version = "0.252", features = ["dummy-module"] }
+wit-parser = "0.252"
+tempfile = "3.8"
+
+[lints]
+workspace = true

@@ -93,11 +93,7 @@ pub struct ModelManifest {
     /// How many tokens this model can be shown at once — the budget a host
     /// trims its passages to before asking.
     ///
-    /// Here because the guest world already asks for it
-    /// (`model-info.context-window` in `core/wasm/wit/kotton-app.wit`) and the
-    /// manifest is the only truthful source: until a model was a record, the
-    /// one value in the tree was a fixture's literal `4096`. `u32` is the WIT's
-    /// width, so the two cannot disagree.
+    /// Here because the manifest is the only truthful source of it.
     pub context_window: u32,
     /// The prompt shape the model expects; copied into a [`crate::Context`] by
     /// the host that composes one.

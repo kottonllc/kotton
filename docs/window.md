@@ -1,9 +1,9 @@
 # The window
 
 Where the parts of Kotton's window live, what an app may ask of the system, and what is on the
-screen before anyone is unlocked. Of the window, this tree holds the daemon's half and nothing
-else today; this page is what the other parts are held to as they arrive. "Built today", at the
-end, says how far each line is true.
+screen before anyone is unlocked. Of the window, this tree holds the daemon's half, the sandbox
+host and its runner, and the app contract; this page is what the other parts are held to as they
+arrive. "Built today", at the end, says how far each line is true.
 
 ## The parts and their homes
 
@@ -39,8 +39,9 @@ the app kit together; nothing is carried for later.
 
 - **Two worlds.** `app` is what any app is given: surfaces to draw on, the directories a
   person granted it, and a way to ask that another app be opened. `desk` is `app` and what
-  only a desk needs: panels and the list of windows, a person's name as they set it, the list
-  of their devices, the roots of what they keep, and where it is kept. The desk reads these;
+  only a desk needs: panels and the list of windows, a person's name as they set it and the
+  identifier it stands for, the list of their devices with each one's identifier, the roots of
+  what they keep, and where it is kept. The desk reads these and may change that name;
   admitting or removing a device is asked of the person on the compositor's prompt layer.
 - **An app is not told who the person is.** Nothing an app is handed at launch names them;
   only the desk may ask.
@@ -93,8 +94,14 @@ and the trust of the daemon's own executable, and from nowhere else.
   identity or for unlocking.
 - `display-server.enabled` is off unless set, and nothing here sets it. It is turned on by
   the change that lands the screens above, and not before.
+- The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
+  `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
+  app has, the host links an interface into an app only when a grant or the daemon's word that
+  it is the desk gives it, so one it was not given is absent. The crate's tests hold that with
+  small components written for them. No app built with an app kit has run in it, and none has
+  been started in it by a daemon.
+- No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
-  wire are not yet cut to this page. No runner is built or packed here. Both are cut before
-  the switch is turned on.
-- The sandbox host, the runner and the app contract are not in this tree yet; the compositor,
-  the app kit, the desk and Files are in no repository but the reference tree.
+  wire are not yet cut to this page: the wire still names calls no world here has, and the
+  runner makes none of them. Both are cut before the switch is turned on.
+- The compositor, the app kit, the desk and Files are in no repository but the reference tree.

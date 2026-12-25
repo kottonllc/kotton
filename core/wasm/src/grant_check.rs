@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Whether an app holds a capability.
+//!
+//! An instance is loaded with the [`Grants`] the daemon sent: the signed envelopes issued
+//! to the app, what was revoked, whose envelopes are believed, and what the person
+//! approved at install. Where there are envelopes they decide. Where there is none, the
+//! recorded approval does.
+//!
+//! One envelope grants a capability when all of these hold, and the first envelope that
+//! passes them all is enough:
+//!
+//! 1. its grants cover the capability;
+//! 2. it has not expired;
+//! 3. it is not revoked;
+//! 4. it was issued to this app, by the `app_id` inside what was signed;
+//! 5. its issuer's key signed it;
+//! 6. it is not scoped to one device: the runner is not told which device it is on, so it
+//!    cannot say that a scoped envelope is for this one;
+//! 7. its issuer is its subject, or an issuer the person trusts.
+//!
+//! What a manifest declares is a request and is read nowhere here.
+
+use std::collections::{HashMap, HashSet};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use kotton_crypto::ed25519::{Signature, VerifyingKey};
+use kotton_crypto::DidKeyMethod;
+use kotton_schemas::{CapabilityKind, CapabilitySet, CapabilityTarget};
+use kotton_wire::GrantEnvelope;
+
+/// Why a capability is not held. Where envelopes covered it, this is the last one's reason.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GrantDenied {
+    /// Nothing the app was granted covers the capability.
+    #[error("no grant covers the requested capability")]
+    NoMatchingGrant,
+    #[error("grant envelope {envelope_id} has expired")]
+    Expired { envelope_id: String },
+    #[error("grant envelope {envelope_id} has been revoked")]
+    Revoked { envelope_id: String },
+    #[error("grant envelope {envelope_id} was issued to another app")]
+    WrongApp { envelope_id: String },
+    /// The envelope names no app. That is not any app.
+    #[error("grant envelope {envelope_id} names no app")]
+    NotBoundToApp { envelope_id: String },
+    #[error("bad signature on grant envelope {envelope_id}")]
+    BadSignature { envelope_id: String },
+    #[error("grant envelope {envelope_id} is scoped to one device, and this process is not told which it is on")]
+    ScopedToADevice { envelope_id: String },
+    #[error("the issuer of grant envelope {envelope_id} is not its subject and is not trusted")]
+    UntrustedIssuer { envelope_id: String },
+}
+
+/// What one instance was granted, as the daemon sent it when the instance was started.
+///
+/// It is a snapshot: a revocation made while the instance runs reaches it when it is
+/// started again.
+#[derive(Default)]
+pub struct Grants {
+    /// The signed envelopes issued to this app.
+    pub envelopes: Vec<GrantEnvelope>,
+    /// What the person approved at install.
+    pub approved: CapabilitySet,
+    /// The ids of revoked envelopes.
+    pub revoked_ids: HashSet<String>,
+    /// Issuers whose envelopes are believed for a subject that is not themselves.
+    pub trusted_issuers: HashSet<String>,
+    /// The current key of each `did:kel` issuer, which the daemon read from its log. An
+    /// issuer that is not here has signed nothing this can check.
+    pub kel_keys: HashMap<String, [u8; 32]>,
+}
+
+impl Grants {
+    /// Every target these grants name: the envelopes' where there are any, else the
+    /// approval's, as [`Self::check`] decides.
+    pub fn targets(&self) -> Vec<&CapabilityTarget> {
+        if self.envelopes.is_empty() {
+            self.approved.iter().map(|g| &g.target).collect()
+        } else {
+            self.envelopes
+                .iter()
+                .flat_map(|e| &e.grants)
+                .map(|g| &g.target)
+                .collect()
+        }
+    }
+
+    /// Whether `app_id` holds `(kind, target)` at `now`, in Unix seconds.
+    pub fn check(
+        &self,
+        app_id: &str,
+        kind: &CapabilityKind,
+        target: &CapabilityTarget,
+        now: i64,
+    ) -> Result<(), GrantDenied> {
+        if self.envelopes.is_empty() {
+            return match self.approved.allows(kind, target) {
+                true => Ok(()),
+                false => Err(GrantDenied::NoMatchingGrant),
+            };
+        }
+        let mut denied = GrantDenied::NoMatchingGrant;
+        for envelope in &self.envelopes {
+            if !CapabilitySet::new(envelope.grants.clone()).allows(kind, target) {
+                continue;
+            }
+            match self.check_envelope(envelope, app_id, now) {
+                Ok(()) => return Ok(()),
+                Err(why) => denied = why,
+            }
+        }
+        Err(denied)
+    }
+
+    /// The conditions on the envelope itself, 2 to 7 above.
+    fn check_envelope(
+        &self,
+        envelope: &GrantEnvelope,
+        app_id: &str,
+        now: i64,
+    ) -> Result<(), GrantDenied> {
+        let envelope_id = envelope.id.clone();
+        if envelope.expires_at.is_some_and(|at| now > at) {
+            return Err(GrantDenied::Expired { envelope_id });
+        }
+        if self.revoked_ids.contains(&envelope.id) {
+            return Err(GrantDenied::Revoked { envelope_id });
+        }
+        match envelope.app_id.as_deref() {
+            Some(issued_to) if issued_to == app_id => {}
+            Some(_) => return Err(GrantDenied::WrongApp { envelope_id }),
+            None => return Err(GrantDenied::NotBoundToApp { envelope_id }),
+        }
+        if !self.signature_holds(envelope) {
+            return Err(GrantDenied::BadSignature { envelope_id });
+        }
+        if envelope.node_did.is_some() {
+            return Err(GrantDenied::ScopedToADevice { envelope_id });
+        }
+        if envelope.issuer_did != envelope.subject_did
+            && !self
+                .trusted_issuers
+                .contains(&envelope.issuer_did.to_string())
+        {
+            return Err(GrantDenied::UntrustedIssuer { envelope_id });
+        }
+        Ok(())
+    }
+
+    /// Whether the issuer's key signed the envelope. Anything that does not decode is no
+    /// signature.
+    fn signature_holds(&self, envelope: &GrantEnvelope) -> bool {
+        let Some(key) = self.issuer_key(envelope) else {
+            return false;
+        };
+        let Some(signature) = URL_SAFE_NO_PAD
+            .decode(&envelope.issuer_signature)
+            .ok()
+            .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+        else {
+            return false;
+        };
+        let Ok(signed) = envelope.canonical_json() else {
+            return false;
+        };
+        key.verify(signed.as_bytes(), &Signature::from_bytes(&signature))
+            .is_ok()
+    }
+
+    /// The issuer's key: the one a `did:key` names, or the one the daemon resolved for a
+    /// `did:kel`. A DID of any other method names none.
+    fn issuer_key(&self, envelope: &GrantEnvelope) -> Option<VerifyingKey> {
+        let issuer = envelope.issuer_did.to_string();
+        if issuer.starts_with("did:key:") {
+            DidKeyMethod::to_public_key(&envelope.issuer_did).ok()
+        } else if issuer.starts_with("did:kel:") {
+            VerifyingKey::from_bytes(self.kel_keys.get(&issuer)?).ok()
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use kotton_crypto::ed25519::{refused, refused_keys, verifying_key};
+    use kotton_crypto::kel_verify::{
+        build_mnemonic_rotation, build_user_inception, kel_recovery_pubkey, resolve_current_key,
+        LocalArbiter,
+    };
+    use kotton_schemas::CapabilityGrant;
+    use kotton_wire::did::Did;
+
+    const APP: &str = "sh.kotton.notes-app";
+    const NOW: i64 = 1_000;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn did(key: &SigningKey) -> Did {
+        DidKeyMethod::from_public_key(&verifying_key(key))
+    }
+
+    fn sign(envelope: &mut GrantEnvelope, key: &SigningKey) {
+        let signed = envelope.canonical_json().unwrap();
+        envelope.issuer_signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+    }
+
+    /// An envelope `key` issued to itself for `app`, holding `grants`.
+    pub(crate) fn envelope(
+        key: &SigningKey,
+        id: &str,
+        app: &str,
+        grants: Vec<CapabilityGrant>,
+    ) -> GrantEnvelope {
+        let mut envelope = GrantEnvelope {
+            id: id.into(),
+            issuer_did: did(key),
+            subject_did: did(key),
+            node_did: None,
+            grants,
+            issued_at: 0,
+            expires_at: None,
+            app_id: Some(app.into()),
+            issuer_signature: String::new(),
+        };
+        sign(&mut envelope, key);
+        envelope
+    }
+
+    fn read_notes() -> Vec<CapabilityGrant> {
+        vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]
+    }
+
+    /// `notes` with `change` made to it before it is signed.
+    fn changed(key: &SigningKey, change: impl FnOnce(&mut GrantEnvelope)) -> GrantEnvelope {
+        let mut envelope = envelope(key, "e", APP, read_notes());
+        change(&mut envelope);
+        sign(&mut envelope, key);
+        envelope
+    }
+
+    fn holding(envelopes: Vec<GrantEnvelope>) -> Grants {
+        Grants {
+            envelopes,
+            ..Grants::default()
+        }
+    }
+
+    fn read(path: &str) -> (CapabilityKind, CapabilityTarget) {
+        (
+            CapabilityKind::Read,
+            CapabilityTarget::Vfs { path: path.into() },
+        )
+    }
+
+    /// Whether these grants let [`APP`] read `/notes` at [`NOW`].
+    fn asked(grants: &Grants) -> Result<(), GrantDenied> {
+        let (kind, target) = read("/notes");
+        grants.check(APP, &kind, &target, NOW)
+    }
+
+    fn e() -> String {
+        "e".into()
+    }
+
+    #[test]
+    fn a_self_issued_envelope_grants_what_it_covers_and_nothing_else() {
+        let grants = holding(vec![envelope(&key(1), "e", APP, read_notes())]);
+        assert_eq!(asked(&grants), Ok(()));
+        let check = |(kind, target): (CapabilityKind, CapabilityTarget)| {
+            grants.check(APP, &kind, &target, NOW)
+        };
+        assert_eq!(
+            check(read("/notes/todo.md")),
+            Ok(()),
+            "what is beneath the path is covered"
+        );
+        assert_eq!(
+            check(read("/secrets/key.pem")),
+            Err(GrantDenied::NoMatchingGrant)
+        );
+        let write = (
+            CapabilityKind::Write,
+            CapabilityTarget::Vfs {
+                path: "/notes".into(),
+            },
+        );
+        assert_eq!(check(write), Err(GrantDenied::NoMatchingGrant));
+        assert_eq!(
+            check((CapabilityKind::Use, CapabilityTarget::AppLaunch)),
+            Err(GrantDenied::NoMatchingGrant)
+        );
+    }
+
+    /// Article IV: a grant names the app it was issued to. Another app is refused, and an
+    /// envelope that names no app is not an envelope for every app.
+    #[test]
+    fn an_envelope_is_for_the_app_it_names_and_no_other() {
+        let grants = holding(vec![envelope(&key(1), "e", APP, read_notes())]);
+        let (kind, target) = read("/notes");
+        let other = grants.check("sh.kotton.some-other-app", &kind, &target, NOW);
+        assert_eq!(other, Err(GrantDenied::WrongApp { envelope_id: e() }));
+        let unnamed = holding(vec![changed(&key(1), |e| e.app_id = None)]);
+        assert_eq!(
+            asked(&unnamed),
+            Err(GrantDenied::NotBoundToApp { envelope_id: e() })
+        );
+    }
+
+    /// And the name is inside what was signed, so changing it breaks the signature.
+    #[test]
+    fn an_envelope_moved_to_another_app_is_not_signed() {
+        let mut moved = envelope(&key(1), "e", "sh.kotton.some-other-app", read_notes());
+        moved.app_id = Some(APP.into());
+        assert_eq!(
+            asked(&holding(vec![moved])),
+            Err(GrantDenied::BadSignature { envelope_id: e() })
+        );
+    }
+
+    #[test]
+    fn an_envelope_expires_and_one_with_no_expiry_does_not() {
+        let expired = holding(vec![changed(&key(1), |e| e.expires_at = Some(NOW - 1))]);
+        assert_eq!(
+            asked(&expired),
+            Err(GrantDenied::Expired { envelope_id: e() })
+        );
+        let last_second = holding(vec![changed(&key(1), |e| e.expires_at = Some(NOW))]);
+        assert_eq!(asked(&last_second), Ok(()));
+        let (kind, target) = read("/notes");
+        let lasting = holding(vec![envelope(&key(1), "e", APP, read_notes())]);
+        assert_eq!(lasting.check(APP, &kind, &target, i64::MAX), Ok(()));
+    }
+
+    #[test]
+    fn a_revoked_envelope_grants_nothing() {
+        let mut grants = holding(vec![envelope(&key(1), "e", APP, read_notes())]);
+        grants.revoked_ids.insert("e".into());
+        assert_eq!(
+            asked(&grants),
+            Err(GrantDenied::Revoked { envelope_id: e() })
+        );
+    }
+
+    /// Every signature the one Ed25519 check refuses is refused here, and so is every
+    /// issuer whose DID names no key.
+    #[test]
+    fn a_signature_the_strict_check_refuses_is_refused() {
+        let bad = Err(GrantDenied::BadSignature { envelope_id: e() });
+        let issuer = key(1);
+        let signed = envelope(&issuer, "e", APP, read_notes());
+        let message = signed.canonical_json().unwrap();
+        let mut forms = vec![
+            URL_SAFE_NO_PAD.encode([0u8; 64]),
+            "not base64!".into(),
+            String::new(),
+        ];
+        for signature in refused::non_canonical(&issuer, message.as_bytes()) {
+            forms.push(URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+        }
+        for form in forms {
+            let altered = GrantEnvelope {
+                issuer_signature: form,
+                ..signed.clone()
+            };
+            assert_eq!(asked(&holding(vec![altered])), bad);
+        }
+        for (name, bytes) in refused_keys() {
+            let mut unnamed = signed.clone();
+            unnamed.issuer_did = DidKeyMethod::spelled_over(&bytes);
+            unnamed.subject_did = unnamed.issuer_did.clone();
+            unnamed.issuer_signature =
+                URL_SAFE_NO_PAD.encode(refused::under_small_order_key_bytes());
+            assert_eq!(asked(&holding(vec![unnamed])), bad, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_envelope_scoped_to_a_device_is_refused() {
+        let scoped = holding(vec![changed(&key(1), |e| e.node_did = Some(did(&key(9))))]);
+        assert_eq!(
+            asked(&scoped),
+            Err(GrantDenied::ScopedToADevice { envelope_id: e() })
+        );
+    }
+
+    #[test]
+    fn an_issuer_that_is_not_the_subject_must_be_trusted() {
+        let issuer = key(1);
+        let mut grants = holding(vec![changed(&issuer, |e| e.subject_did = did(&key(2)))]);
+        assert_eq!(
+            asked(&grants),
+            Err(GrantDenied::UntrustedIssuer { envelope_id: e() })
+        );
+        grants.trusted_issuers.insert(did(&issuer).to_string());
+        assert_eq!(asked(&grants), Ok(()));
+    }
+
+    #[test]
+    fn an_envelope_that_fails_does_not_hide_one_that_holds() {
+        let expired = changed(&key(1), |e| e.expires_at = Some(1));
+        let grants = holding(vec![expired, envelope(&key(1), "held", APP, read_notes())]);
+        assert_eq!(asked(&grants), Ok(()));
+    }
+
+    /// The approval decides only where there is no envelope: beside one it adds nothing.
+    #[test]
+    fn the_approval_is_read_only_where_there_is_no_envelope() {
+        let approved = CapabilitySet::new(read_notes());
+        let mut grants = Grants {
+            approved,
+            ..Grants::default()
+        };
+        assert_eq!(asked(&grants), Ok(()));
+        grants.envelopes = vec![envelope(
+            &key(1),
+            "e",
+            APP,
+            vec![CapabilityGrant::vfs(CapabilityKind::Read, "/other")],
+        )];
+        assert_eq!(asked(&grants), Err(GrantDenied::NoMatchingGrant));
+        assert_eq!(asked(&Grants::default()), Err(GrantDenied::NoMatchingGrant));
+    }
+
+    /// A `did:kel` issuer is checked under the key its log says is current. After a
+    /// rotation the identifier is the same, the new key speaks for it and the old one no
+    /// longer does; an issuer the daemon resolved no key for speaks for nothing.
+    #[test]
+    fn a_did_kel_issuer_is_checked_under_its_current_key() {
+        let seed = [3u8; 32];
+        let inception = build_user_inception(&seed);
+        let aid = Did::parse(&inception.aid.0).unwrap();
+        let first = SigningKey::from_bytes(&kotton_crypto::kdf::derive_identity_key(&seed));
+        let second = key(9);
+        let signed_by = |signer: &SigningKey| {
+            changed(signer, |e| {
+                e.issuer_did = aid.clone();
+                e.subject_did = aid.clone();
+            })
+        };
+        let under = |signer: &SigningKey, current: Option<[u8; 32]>| {
+            let mut grants = holding(vec![signed_by(signer)]);
+            grants
+                .kel_keys
+                .extend(current.map(|k| (aid.to_string(), k)));
+            asked(&grants)
+        };
+        let bad = Err(GrantDenied::BadSignature { envelope_id: e() });
+
+        let at_first = *resolve_current_key(std::slice::from_ref(&inception), &LocalArbiter, false)
+            .unwrap()
+            .as_bytes();
+        assert_eq!(under(&first, Some(at_first)), Ok(()));
+        assert_eq!(under(&first, None), bad);
+
+        let reserve = kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+        let rotation = build_mnemonic_rotation(&inception, &seed, 0, &second, 3600, &[reserve]);
+        let rotated = *resolve_current_key(&[inception, rotation], &LocalArbiter, false)
+            .unwrap()
+            .as_bytes();
+        assert_eq!(under(&second, Some(rotated)), Ok(()));
+        assert_eq!(under(&first, Some(rotated)), bad);
+    }
+}

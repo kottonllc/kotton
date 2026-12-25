@@ -428,7 +428,7 @@ pub(crate) fn ship_check(repo: &Path) {
         }
     }
     println!("\nship-check: the daemon still starts by name, and the archive does not carry:");
-    for (name, why) in crate::release::STARTED_BUT_NOT_BUILT_HERE {
+    for (name, why) in crate::release::STARTED_BUT_NOT_PACKED_HERE {
         println!("  {name}: {why}");
     }
 

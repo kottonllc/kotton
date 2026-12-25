@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `kotton:app/files`: directories the host handed over.
+
+use std::sync::Arc;
+
+use kotton_schemas::{to_object_key, CapabilityKind, CapabilityTarget};
+use kotton_wire::runner::RunnerPathKind;
+use wasmtime::component::Resource;
+
+use super::kotton::app::files::{DirEntry, Host, HostDirectory};
+use super::AppState;
+use crate::file_port::FilePort;
+
+/// A directory an app holds, made from a grant the host checked.
+///
+/// The handle is the authority. An app's name for a file is resolved beneath the
+/// handle's root, so a handle on `/notes` cannot name anything beside it.
+///
+/// No function hands the root to the app, and no error says it: the path a person chose
+/// is a name two apps could join on. An app is told the label.
+pub struct DirHandle {
+    port: Arc<dyn FilePort>,
+    /// Where the handle is rooted, absolute in the person's tree: `/notes`, or `/`.
+    root: String,
+    /// The one name this handle resolves, when what was granted is a file. The root is
+    /// then the file's folder, which holds other files the grant does not cover.
+    only: Option<String>,
+    label: String,
+    readable: bool,
+    writable: bool,
+}
+
+/// `path` as the store reads it: absolute, with `\` a separator and `..` resolved. The
+/// store's own rule, so that the name resolved here is the name the store resolves.
+fn in_tree(path: &str) -> String {
+    format!("/{}", to_object_key(path))
+}
+
+impl DirHandle {
+    /// The path in the person's tree that `name` is, through this handle.
+    ///
+    /// `..` is resolved in the name before the root is put before it, so a name that
+    /// climbs is a name beneath the root and no other.
+    fn resolve(&self, name: &str) -> Result<String, String> {
+        let name = in_tree(name);
+        if let Some(only) = &self.only {
+            if name[1..] != *only {
+                return Err(format!(
+                    "permission denied: '{}' is one file, and this names another",
+                    self.label
+                ));
+            }
+        }
+        Ok(match (self.root.as_str(), name.as_str()) {
+            ("/", _) => name,
+            (root, "/") => root.to_string(),
+            (root, _) => format!("{root}{name}"),
+        })
+    }
+
+    /// [`Self::resolve`], for a read.
+    fn to_read(&self, name: &str) -> Result<String, String> {
+        if !self.readable {
+            return Err(format!(
+                "permission denied: '{}' is not readable",
+                self.label
+            ));
+        }
+        self.resolve(name)
+    }
+
+    /// [`Self::resolve`], for a write, a delete or a new folder.
+    fn to_write(&self, name: &str) -> Result<String, String> {
+        if !self.writable {
+            return Err(format!("permission denied: '{}' is read-only", self.label));
+        }
+        self.resolve(name)
+    }
+}
+
+/// What the app is told when the daemon could not do `verb` on `name`.
+///
+/// `promised` is what the contract says the verb answers, and passes as it came. Any
+/// other words are the store's and can hold the path the handle does not tell, so they
+/// go to the log and the app is told which of its own names failed.
+fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
+    if promised.contains(&words.as_str()) {
+        return words;
+    }
+    tracing::warn!(%verb, %words, "a files call failed");
+    format!("files.{verb} '{name}': the host could not do this")
+}
+
+impl AppState {
+    /// One handle for each path this app was granted, read from what granted it.
+    ///
+    /// Each is put through the grant check for reading and for writing, and a path that
+    /// passes neither makes no handle.
+    async fn granted_vfs_roots(&mut self) -> Vec<DirHandle> {
+        let Some(port) = &self.ports.files else {
+            return Vec::new();
+        };
+        let mut granted: Vec<String> = Vec::new();
+        for target in self.grants.targets() {
+            if let CapabilityTarget::Vfs { path } = target {
+                let path = in_tree(path);
+                if !granted.contains(&path) {
+                    granted.push(path);
+                }
+            }
+        }
+
+        let mut handles = Vec::new();
+        for path in granted {
+            let target = CapabilityTarget::Vfs { path: path.clone() };
+            let readable = self.granted(&CapabilityKind::Read, &target);
+            let writable = self.granted(&CapabilityKind::Write, &target);
+            if let (Err(why), Err(_)) = (&readable, &writable) {
+                tracing::warn!(app_id = %self.app_id, %why, "a file grant that does not hold made no handle");
+                continue;
+            }
+            // A grant names a path and not whether it is a folder or a file, so the store
+            // is asked. The answer shapes the handle and widens nothing: with no answer it
+            // is a directory rooted at the path that was granted.
+            let is_file = matches!(
+                port.kind(path.clone()).await,
+                Ok(Some(RunnerPathKind::File))
+            );
+            let (root, only) = match path.rsplit_once('/') {
+                Some((folder, file)) if is_file => {
+                    let folder = if folder.is_empty() { "/" } else { folder };
+                    (folder.to_string(), Some(file.to_string()))
+                }
+                _ => (path.clone(), None),
+            };
+            handles.push(DirHandle {
+                port: Arc::clone(port),
+                label: only.clone().unwrap_or_else(|| self.label_for(&path)),
+                root,
+                only,
+                readable: readable.is_ok(),
+                writable: writable.is_ok(),
+            });
+        }
+        // An app opened on a file is about that file, so its handle comes first.
+        handles.sort_by_key(|h| h.only.is_none());
+        handles
+    }
+
+    /// What the directory at `path` is called: the label its shape has in the manifest,
+    /// or the shape's id. A directory the person put somewhere else matches no shape's
+    /// default, and is not called by the path they chose.
+    fn label_for(&self, path: &str) -> String {
+        self.shapes
+            .iter()
+            .find(|shape| in_tree(&shape.default_target) == path)
+            .map(|shape| shape.label.clone().unwrap_or_else(|| shape.id.clone()))
+            .unwrap_or_else(|| "Your files".to_string())
+    }
+
+    fn directory(&self, this: &Resource<DirHandle>) -> Result<&DirHandle, String> {
+        self.table.get(this).map_err(|e| e.to_string())
+    }
+}
+
+impl Host for AppState {
+    async fn preopens(&mut self) -> Vec<Resource<DirHandle>> {
+        let handles = self.granted_vfs_roots().await;
+        handles
+            .into_iter()
+            .filter_map(|h| self.table.push(h).ok())
+            .collect()
+    }
+}
+
+impl HostDirectory for AppState {
+    async fn label(&mut self, this: Resource<DirHandle>) -> String {
+        self.directory(&this)
+            .map(|h| h.label.clone())
+            .unwrap_or_default()
+    }
+
+    async fn writable(&mut self, this: Resource<DirHandle>) -> bool {
+        self.directory(&this).is_ok_and(|h| h.writable)
+    }
+
+    async fn read(&mut self, this: Resource<DirHandle>, path: String) -> Result<Vec<u8>, String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_read(&path)?;
+        handle
+            .port
+            .read(at)
+            .await
+            .map_err(|e| failed("read", &path, &["not found"], e))
+    }
+
+    async fn write(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&path)?;
+        handle
+            .port
+            .write(at, data)
+            .await
+            .map_err(|e| failed("write", &path, &[], e))
+    }
+
+    async fn delete_file(&mut self, this: Resource<DirHandle>, path: String) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&path)?;
+        handle
+            .port
+            .delete(at)
+            .await
+            .map_err(|e| failed("delete-file", &path, &["not found"], e))
+    }
+
+    async fn create_dir(&mut self, this: Resource<DirHandle>, path: String) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&path)?;
+        handle
+            .port
+            .create_dir(at)
+            .await
+            .map_err(|e| failed("create-dir", &path, &["already exists"], e))
+    }
+
+    async fn list_entries(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+    ) -> Result<Vec<DirEntry>, String> {
+        let handle = self.directory(&this)?;
+        // A handle on one file has nothing beneath it to list, whatever is at that name.
+        if handle.only.is_some() {
+            return Err(format!("permission denied: '{}' is a file", handle.label));
+        }
+        let at = handle.to_read(&path)?;
+        let children = handle
+            .port
+            .list(at)
+            .await
+            .map_err(|e| failed("list-entries", &path, &[], e))?;
+        // The store names a child by itself. The app gets a name it can pass back.
+        let folder = to_object_key(&path);
+        Ok(children
+            .into_iter()
+            .map(|child| DirEntry {
+                name: if folder.is_empty() {
+                    child.name
+                } else {
+                    format!("{folder}/{}", child.name)
+                },
+                is_dir: child.is_dir,
+                size: child.size,
+                modified: child.modified,
+            })
+            .collect())
+    }
+
+    async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {
+        self.table.delete(this)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl DirHandle {
+    /// Where the handle is rooted and the one name it resolves, which only the host knows.
+    pub(super) fn rooted(&self) -> (&str, Option<&str>) {
+        (&self.root, self.only.as_deref())
+    }
+}

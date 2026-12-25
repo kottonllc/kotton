@@ -20,7 +20,7 @@
 //!    moves licence by moving, never by editing a line.
 //! 4. **Every source file under [`HEADER_TREES`] opens with an `SPDX-License-Identifier:`
 //!    line** (the second line, after a `#!`) naming its own crate's license — its
-//!    directory's, for a file in no crate.
+//!    directory's, for a file in no crate or under a directory [`BOUNDARY`] draws inside one.
 //! 5. **`LICENSE` states the same boundary**: the text of every [`FIRST_PARTY`] id is in it,
 //!    and so is every directory [`BOUNDARY`] names — so the table a reader sees and the one
 //!    this gate applies cannot drift apart.
@@ -151,18 +151,19 @@ pub const BOUNDARY: &[(&str, &str)] = &[
     ("guest/sdk/", "Apache-2.0"),
     ("guest/examples/", "Apache-2.0"),
     ("guest/extensions/", "Apache-2.0"),
+    // The app contract, inside the crate of the host that answers it.
+    ("core/wasm/wit/", "Apache-2.0"),
 ];
 pub const DEFAULT: &str = "AGPL-3.0-or-later";
 
 /// The licence [`BOUNDARY`] gives `path`.
 pub fn boundary_license(path: &str) -> &'static str {
-    let mut best: Option<(&str, &str)> = None;
-    for (dir, l) in BOUNDARY {
-        if path.starts_with(dir) && best.is_none_or(|(d, _)| dir.len() > d.len()) {
-            best = Some((dir, l));
-        }
-    }
-    best.map(|(_, l)| l).unwrap_or(DEFAULT)
+    boundary_entry(path).map(|(_, l)| l).unwrap_or(DEFAULT)
+}
+
+/// The entry of [`BOUNDARY`] that `path` is under: its directory and its licence.
+fn boundary_entry(path: &str) -> Option<(&'static str, &'static str)> {
+    BOUNDARY.iter().copied().filter(|(dir, _)| path.starts_with(dir)).max_by_key(|(dir, _)| dir.len())
 }
 
 /// Trees the header rule does not reach yet, each with the record that holds it. Printed
@@ -909,14 +910,15 @@ fn git_files(repo: &Path, pathspecs: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The license of the crate `file` sits in — the deepest crate directory holding it —
-/// from `crates`, sorted deepest first. `None` for a file in no crate (a script, a web
-/// asset), which takes the workspace's.
-fn crate_license<'a>(crates: &'a [(String, String)], file: &str) -> Option<&'a str> {
-    crates
-        .iter()
-        .find(|(dir, _)| !dir.is_empty() && file.starts_with(dir.as_str()))
-        .map(|(_, l)| l.as_str())
+/// The license `file`'s header must name: its own crate's, or its directory's for a file in
+/// no crate, or [`BOUNDARY`]'s where that names a directory inside the crate.
+fn header_license<'a>(crates: &'a [(String, String)], file: &str) -> &'a str {
+    let own = crates.iter().find(|(dir, _)| !dir.is_empty() && file.starts_with(dir.as_str()));
+    match (own, boundary_entry(file)) {
+        (Some((dir, _)), Some((drawn, l))) if drawn.len() > dir.len() => l,
+        (Some((_, l)), _) => l,
+        (None, _) => boundary_license(file),
+    }
 }
 
 /// Each crate's directory and its license, workspace inheritance resolved, sorted deepest
@@ -993,7 +995,7 @@ fn license_text_findings(text: &str) -> Vec<String> {
 pub fn file_license(repo: &Path, file: &str) -> Result<String, String> {
     let license = workspace_license(repo)?;
     let crates = crate_licenses(repo, &license, &mut Vec::new());
-    Ok(crate_license(&crates, file).unwrap_or(boundary_license(file)).to_string())
+    Ok(header_license(&crates, file).to_string())
 }
 
 /// Whether a path under [`HEADER_TREES`] is source the header rule reads.
@@ -1142,10 +1144,10 @@ pub fn run(repo: &Path) {
         if !is_source(&f, text.lines().next().unwrap_or("")) {
             continue;
         }
-        let expected = crate_license(&crates, &f).unwrap_or(boundary_license(&f));
+        let expected = header_license(&crates, &f);
         match spdx_header(&text) {
             Some(id) if id == expected => headed += 1,
-            Some(id) => failures.push(format!("{f}: SPDX-License-Identifier `{id}` is not its crate's license, `{expected}`")),
+            Some(id) => failures.push(format!("{f}: SPDX-License-Identifier `{id}` is not its license, `{expected}`")),
             None => match HEADERS_NOT_YET.iter().find(|(tree, _)| f.starts_with(tree)) {
                 Some((tree, _)) => *not_yet.entry(tree).or_default() += 1,
                 None => failures.push(format!("{f}: opens with no `SPDX-License-Identifier: {expected}` line")),
@@ -1345,6 +1347,8 @@ mod tests {
         assert_eq!(boundary_license("core/kuserd/src/main.rs"), "AGPL-3.0-or-later");
         assert_eq!(boundary_license("guest/apps/kotton-shell/logic/src/lib.rs"), "AGPL-3.0-or-later");
         assert_eq!(boundary_license("guest/sdk/kotton-app/wit/kotton-app.wit"), "Apache-2.0");
+        assert_eq!(boundary_license("core/wasm/wit/kotton-app.wit"), "Apache-2.0");
+        assert_eq!(boundary_license("core/wasm/src/lib.rs"), "AGPL-3.0-or-later");
         assert_eq!(boundary_license("guest/examples/notes/src/lib.rs"), "Apache-2.0");
         assert_eq!(boundary_license("guest/extensions/feed-reader/Cargo.toml"), "Apache-2.0");
         assert_eq!(boundary_license("xtask/src/main.rs"), "AGPL-3.0-or-later");
@@ -1398,10 +1402,14 @@ mod tests {
             ("guest/sdk/kotton-app/".to_string(), "Apache-2.0".to_string()),
         ];
         crates.sort_by_key(|(d, _)| std::cmp::Reverse(d.len()));
-        assert_eq!(crate_license(&crates, "core/kuserd/src/main.rs"), Some("AGPL-3.0-or-later"));
-        assert_eq!(crate_license(&crates, "core/kuserdx/src/main.rs"), Some("X"));
-        assert_eq!(crate_license(&crates, "guest/sdk/kotton-app/src/lib.rs"), Some("Apache-2.0"));
-        assert_eq!(crate_license(&crates, "infra/release/install.sh"), None);
+        assert_eq!(header_license(&crates, "core/kuserd/src/main.rs"), "AGPL-3.0-or-later");
+        assert_eq!(header_license(&crates, "core/kuserdx/src/main.rs"), "X");
+        assert_eq!(header_license(&crates, "guest/sdk/kotton-app/src/lib.rs"), "Apache-2.0");
+        assert_eq!(header_license(&crates, "infra/release/install.sh"), DEFAULT);
+        // A directory the boundary draws inside a crate, and the rest of that crate.
+        let host = [("core/wasm/".to_string(), DEFAULT.to_string())];
+        assert_eq!(header_license(&host, "core/wasm/wit/kotton-app.wit"), "Apache-2.0");
+        assert_eq!(header_license(&host, "core/wasm/src/lib.rs"), DEFAULT);
     }
 
     /// ring 0.16.20's OpenSSL terms, as [`FIXTURE`] clarifies them, are tolerated in a
