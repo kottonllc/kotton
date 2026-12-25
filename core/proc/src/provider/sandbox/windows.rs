@@ -918,6 +918,9 @@ mod tests {
     /// A failure that was not a refusal, with the OS error in the low bits so
     /// the parent can print it — most probes are given no stderr.
     const EXIT_UNCLEAR: u32 = 0x1000_0000;
+    /// The status a confined child was ended with on using a value that is no
+    /// handle in it, where an error was not returned.
+    const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
 
     const PROBE_VAR: &str = "KOTTON_SANDBOX_PROBE";
     const PROBE_TEST: &str = "provider::sandbox::windows::tests::sandbox_probe";
@@ -1205,10 +1208,12 @@ mod tests {
         unsafe { GetProcessId(raw(&child.confined.process)) }
     }
 
-    /// The child inherits the three handles the list names. Another the parent
-    /// holds inheritable is not at its value in the child, and the same probe
-    /// started by `Command`, which names no list, finds it there: so the
-    /// refusal is the list's and not the probe's.
+    /// A value the parent holds inheritable, open on a file and not named in
+    /// the list, is not that file in the confined child: the child either gets
+    /// an error there or is ended with `STATUS_INVALID_HANDLE`. The same probe
+    /// started by plain `Command` finds the file, which shows only that the
+    /// probe can find an inherited handle: that control differs from the
+    /// confined child by both the container and the list.
     #[test]
     fn a_handle_the_parent_did_not_name_does_not_reach_the_child() {
         use windows_sys::Win32::Foundation::GetHandleInformation;
@@ -1242,7 +1247,11 @@ mod tests {
             assert!(ok != 0);
             assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "the parent's end is inheritable");
         }
-        assert_eq!(child.wait().unwrap(), EXIT_REFUSED);
+        let code = child.wait().unwrap();
+        assert!(
+            code == EXIT_REFUSED || code == STATUS_INVALID_HANDLE,
+            "the confined child exited {code:#x}"
+        );
     }
 
     /// A child ended while it runs, by [`ConfinedChild::kill`] and by dropping
@@ -1293,6 +1302,14 @@ mod tests {
         let file = scratch("ungranted").join("file");
         assert!(std::fs::read(&file).is_ok());
         assert_eq!(probe(bare(), &format!("read:{}", file.display())), EXIT_REFUSED);
+    }
+
+    #[test]
+    fn a_child_with_pipes_is_still_refused_a_path_outside_every_grant() {
+        let file = scratch("ungranted-piped").join("file");
+        assert!(std::fs::read(&file).is_ok());
+        let mut child = spawn_piped(&bare(), &format!("read:{}", file.display()));
+        assert_eq!(child.wait().unwrap(), EXIT_REFUSED);
     }
 
     #[test]

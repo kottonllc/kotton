@@ -52,7 +52,11 @@ record below, and that is its default.
 **On Windows the sandbox comes with the spawn.** An AppContainer is attached as a process is
 created, which a `Command` cannot carry on stable Rust, so `confine` refuses there and
 `spawn_confined`, which exists on Windows alone, creates the child confined and returns it
-with its three pipes. The gaps are macOS, which has no provider, and the daemon's own launch
+with its three pipes. The program starts whether or not the profile grants its image, since
+the image is opened by the caller at creation; the running child can open only what the
+profile grants. The child's three pipe ends are inheritable for the length of one process
+creation, so a caller that starts other processes at the same time by other means must
+serialise them with this call. The gaps are macOS, which has no provider, and the daemon's own launch
 on Windows, which does not call `spawn_confined` yet (kottonllc/kotton#1128).
 
 What it does **not** do: isolate GPU memory (`DEC-0074` §3 says so, and says it is a second

@@ -270,6 +270,9 @@ impl std::error::Error for SandboxError {
 ///
 /// Returns [`Err`] rather than confining partially. A caller's only correct
 /// response is to not spawn.
+///
+/// On Windows this refuses, and `spawn_confined` is the call to use, because a
+/// command cannot carry the container.
 pub fn confine(
     cmd: &mut tokio::process::Command,
     profile: &Profile,
@@ -283,6 +286,14 @@ pub fn confine(
 /// The child inherits its ends of three pipes, its standard input, output and
 /// error, and no other handle of this process. It is confined before it runs an
 /// instruction, as [`confine`]'s child is on Linux.
+///
+/// The program starts whether or not the profile grants its image, since the
+/// image is opened by the caller at creation; the running child can open only
+/// what the profile grants.
+///
+/// The child's three pipe ends are inheritable for the length of one process
+/// creation, so a caller that starts other processes at the same time by other
+/// means must serialise them with this call.
 ///
 /// The call blocks: a grant on a folder writes an entry on every file beneath
 /// it. Returns [`Err`] rather than starting a child that is not confined.
