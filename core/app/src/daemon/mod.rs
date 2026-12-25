@@ -33,3 +33,5 @@ pub mod db;
 /// Which app handles which nsid. Its table moved here with the crate; the
 /// handler followed once it was the only thing left naming it from `kuserd`.
 pub mod handlers_registry;
+/// One started `kotton-runner`, confined, on every operating system.
+pub mod runner_child;

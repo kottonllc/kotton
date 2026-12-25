@@ -294,12 +294,13 @@ fn spawn_user_daemon(
     user_did: &str,
 ) -> io::Result<(String, u32)> {
     let socket_name = socket_name_for_did(user_did);
-    let child = tokio::process::Command::new(kuserd_bin)
+    let mut command = tokio::process::Command::new(kuserd_bin);
+    command
         .env("KOTTON_BASE_DIR", base)
         .env("KOTTON_USER_DID", user_did)
         .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
+        .stderr(std::process::Stdio::inherit());
+    let child = kotton_proc::spawn_serialised(&mut command)
         .map_err(|e| io::Error::other(format!("failed to spawn kuserd for {user_did}: {e}")))?;
 
     let pid = child.id().unwrap_or(0);

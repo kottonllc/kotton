@@ -16,7 +16,10 @@ pub mod provider;
 /// launch of every app.
 pub mod sandbox;
 
+mod spawn;
+
 pub use provider::*;
 pub use sandbox::{confine, Grant, Profile, Reach, SandboxError};
 #[cfg(windows)]
 pub use sandbox::{spawn_confined, ConfinedChild, ConfinedWaiter};
+pub use spawn::spawn_serialised;

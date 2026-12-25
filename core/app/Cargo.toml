@@ -43,5 +43,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 kotton-identity = { path = "../identity", features = ["test-support"] }
 tempfile = "3.8"
 
+# What the daemon logs of a runner, for a failure of `tests/windows_launch.rs` to print.
+[target.'cfg(windows)'.dev-dependencies]
+tracing-subscriber = { workspace = true }
+
 [lints]
 workspace = true

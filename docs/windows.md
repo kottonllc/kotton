@@ -42,6 +42,42 @@ the network; no test raises the Windows firewall dialog. The workflow's header s
 holds and why, by test rather than by crate; it is the authority, and this page does not
 restate its list.
 
+## How an app is confined
+
+The daemon starts each app's runner inside an AppContainer with no capabilities, in a job
+object, with an access entry for that container alone on each path the app's profile names. The
+container is attached as the process is created, so the runner runs no instruction outside it.
+**A runner that cannot be confined is not started**: the launch fails and says why, and there is
+no setting that starts it otherwise. This holds the clause *never weaken capability
+confinement*. `core/proc/src/provider/sandbox/windows.rs`'s module doc says what the container
+holds and what it does not.
+
+- **What a profile names:** the app's body to read, the app data folder to write, and for the
+  desk each root tree it is handed. A person's own files are on no profile: an app asks the
+  daemon for each one, and the daemon checks the grant and answers from the store.
+- **The runner's own image is not on it.** The daemon opens the image as it creates the process
+  and the runner loads only the system's libraries after, so a launch writes nothing on an
+  installed program and does not need to be able to.
+- **What a launch costs.** Creating the container, the job and the process, and removing them,
+  takes about 15 ms with no folder granted. A folder grant writes an entry on every file beneath
+  it, and removes it after: for 10,000 files, 0.7 to 1.1 s to grant and 0.7 to 0.9 s to revoke,
+  measured on GitHub's Windows runner. So a launch names no folder of a person's files. The
+  desk's root trees are the one folder grant that can be large, and a large one pays per file.
+- **Every other process the daemon starts** goes through `kotton_proc::spawn_serialised`, so none
+  is created in the moment a runner's pipes can be inherited. `cargo xtask spawn-check` holds it.
+
+The Windows job holds this with the daemon's own launch code, the real runner and a component
+built from Rust (`core/app/tests/windows_launch.rs`): the app reads a file it was granted byte
+for byte, and is refused one outside its grant. The files in that test are answered by the test
+and not by a person's store; the store's half is the suite's, on Linux.
+
+**What still needs a run on a person's own PC**, as an ordinary user and not an administrator,
+which GitHub's runner is:
+
+- a launch by a standard user;
+- a launch with Kotton installed where that user cannot write;
+- the whole `guest_files` case, with files kept by `kotton keep` and read from the store.
+
 ## What it does not hold
 
 - **The integration suite** (`tests/`), which starts the daemons and the relay as processes,
@@ -57,14 +93,6 @@ restate its list.
 - **A release archive.** The release workflow produces no Windows archive today; the
   PowerShell installer kotton-dist will ship has nothing to install until it does
   (kotton #59). A Windows build of the tree has been run by hand and is not a release.
-- **Confinement reaching a guest.** The Windows sandbox, an AppContainer with no
-  capabilities, an access entry per grant and a job object attached at process creation, is
-  written, compiled and measured by `core/proc`'s own probes on every pull request. It is not
-  reached by `confine`, which still refuses on Windows: stable Rust gives a `Command` no way to
-  carry the attribute list the container rides on. `core/proc/src/provider/sandbox/mod.rs`'s
-  platform table and `windows.rs`'s module doc say exactly what is measured and what is not.
-  A guest launched on Windows today runs unconfined, and the daemon says so in its log
-  (`core/app`'s `on_unsupported`) rather than pretending otherwise.
 - **The window.** This repository ships no window: the desktop is built elsewhere, nothing
   here builds it on any platform, and no gate here exercises it.
 

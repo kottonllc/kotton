@@ -3286,10 +3286,11 @@ async fn supervise_ksyncd(
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
-        let result = tokio::process::Command::new(&ksyncd_bin)
-            .env("KSYNCD_BOOTSTRAP_TOKEN", &bootstrap_token)
-            .env(ipc_var, &ipc_value)
-            .spawn();
+        let result = kotton_proc::spawn_serialised(
+            tokio::process::Command::new(&ksyncd_bin)
+                .env("KSYNCD_BOOTSTRAP_TOKEN", &bootstrap_token)
+                .env(ipc_var, &ipc_value),
+        );
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.
         let result = match result {
@@ -3399,7 +3400,13 @@ async fn supervise_kquicd(
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
-        let result = kquicd_command(&kquicd_bin, &bootstrap_token, ipc_var, &ipc_value, gateway.as_ref().ok()).spawn();
+        let result = kotton_proc::spawn_serialised(&mut kquicd_command(
+            &kquicd_bin,
+            &bootstrap_token,
+            ipc_var,
+            &ipc_value,
+            gateway.as_ref().ok(),
+        ));
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.
         let result = match result {
@@ -3710,11 +3717,12 @@ async fn supervise_khttpd(
         // A token per start: the one before is bound to a pid that is gone.
         let bootstrap_token = token.mint();
         let started = std::time::Instant::now();
-        let result = tokio::process::Command::new(&khttpd_bin)
-            .env("KHTTPD_BOOTSTRAP_TOKEN", &bootstrap_token)
-            .env(ipc_var, &ipc_value)
-            .envs(web_shell.spawn_env())
-            .spawn();
+        let result = kotton_proc::spawn_serialised(
+            tokio::process::Command::new(&khttpd_bin)
+                .env("KHTTPD_BOOTSTRAP_TOKEN", &bootstrap_token)
+                .env(ipc_var, &ipc_value)
+                .envs(web_shell.spawn_env()),
+        );
         // The child's pid, for the readout: `kotton sidecars` showed a dash here
         // while the process it described was running.
         let result = match result {
@@ -3901,7 +3909,8 @@ async fn supervise_kuid(
         // descriptor. Every security property is unchanged, because they all
         // came from *handing the child its ends at spawn*, not from the socket.
 
-        let result = tokio::process::Command::new(&kuid_bin)
+        let mut command = tokio::process::Command::new(&kuid_bin);
+        command
             // Nothing is *added* to the environment here. A bootstrap token and an
             // endpoint used to go in, and between them they were kuid's entire
             // ability to act as a client of this daemon. Deleting the two variables
@@ -3916,8 +3925,8 @@ async fn supervise_kuid(
             // lets the compositor do.
             //
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn();
+            .stdout(std::process::Stdio::piped());
+        let result = kotton_proc::spawn_serialised(&mut command);
 
         let mut child = match result {
             Ok(c) => c,
@@ -4106,7 +4115,7 @@ pub async fn supervise_kinferd(
             return;
         }
 
-        let result = command.spawn();
+        let result = kotton_proc::spawn_serialised(&mut command);
 
         let mut child = match result {
             Ok(c) => c,

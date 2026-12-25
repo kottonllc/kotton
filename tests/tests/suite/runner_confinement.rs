@@ -23,10 +23,9 @@
 //! everything a confined one does, so no other app test in the suite holds this half by
 //! passing: deleting a `confine_runner` call leaves them green.
 //!
-//! On a platform `core/proc` has no provider for, the runner keeps wasmtime as
+//! On macOS, which `core/proc` has no provider for, the runner keeps wasmtime as
 //! its only layer and these tests fail — which is the true answer for that
-//! platform, and the question escalated on
-//! `TASK-windows-cannot-confine-a-guest-so-kotton-will-not-run-one-there`.
+//! platform.
 
 /// Launch an installed app through the daemon's own `app_launch`, with the
 /// mock runner told to try a socket and paint what the kernel said.

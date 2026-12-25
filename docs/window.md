@@ -29,7 +29,7 @@ This is the protocol's decision as it reads. The desk's directory is laid
 out so that moving it to a repository of its own is a move and nothing else.
 
 Not settled here: whether, on Windows, the preview runs any app but the desk and Files.
-[`windows.md`](windows.md) says how far confinement reaches there today.
+[`windows.md`](windows.md) says how an app is confined there.
 
 ## What an app may ask
 
@@ -105,6 +105,11 @@ and the trust of the daemon's own executable, and from nowhere else.
   kept; that the names it tries for a file in the other folder, climbing or absolute, resolve
   inside its own and are not found; and that on Linux its runner is confined by the kernel. The
   app is written against the contract; none built with an app kit has run here.
+- On Windows the daemon starts the runner inside the operating system's sandbox or not at all.
+  The Windows job holds that the same app, launched by the daemon's own code in the real runner,
+  reads a file it was granted and is refused one it was not, with the files answered by the test
+  and not by a store. A launch on a person's own PC, as an ordinary user, has not been run;
+  [`windows.md`](windows.md) lists what that run is to hold.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, and the runner's
   wire are not yet cut to this page: the wire still names calls no world here has, and the

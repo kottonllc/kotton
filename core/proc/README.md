@@ -17,7 +17,7 @@ one. Two callers, and neither shaped the profile:
 | Caller | Runs | Granted |
 |---|---|---|
 | `kinferd` | a weights file a stranger wrote | its own program. Nothing else — the weights arrive as frames on the pipe it was handed |
-| `kotton-runner` | third-party WASM, on every launch of every app | its own program, the component, the app's data directory, the user's VFS mount, and — for the occupant — read on each root tree it is handed |
+| `kotton-runner` | third-party WASM, on every launch of every app | its own program (nothing on it on Windows), the component, the app's data directory, and — for the occupant — read on each root tree it is handed. Not the person's files, which it asks the daemon for |
 
 `Profile` is built by addition from `Profile::nothing`, so a spawn's reach is the list of
 lines at its call site. **There is no way to ask for the network** — not a default that is
@@ -43,21 +43,24 @@ a confined probe sent a datagram through it (`DEC-0074`, "io_uring was a second 
 is the routes known to make an endpoint, each measured in `tests/sandbox.rs`, not a proof that
 there is no other. Everywhere else returns `SandboxError::Unsupported`, and `kinferd`'s caller
 does not spawn, which is `DEC-0074` §1: *where Kotton cannot confine, it does not run a
-stranger's weights.* The runner's caller refuses too on Linux (an architecture the filter is
-not compiled for); on every other platform it does spawn, with wasmtime as the only layer, which is what every
-platform had before this crate had a sandbox: whether §1 reaches every guest app — and so
-the desktop itself, since the shell is a guest — is escalated to the owner on the Windows
-record below, and that is its default.
+stranger's weights.* The runner's caller refuses too, on Linux (an architecture the filter is
+not compiled for) and on Windows (a container that could not be made). On macOS, which has no
+provider, it does spawn, with wasmtime as the only layer; whether §1 reaches every guest app
+there is undecided.
 
 **On Windows the sandbox comes with the spawn.** An AppContainer is attached as a process is
 created, which a `Command` cannot carry on stable Rust, so `confine` refuses there and
 `spawn_confined`, which exists on Windows alone, creates the child confined and returns it
 with its three pipes. The program starts whether or not the profile grants its image, since
 the image is opened by the caller at creation; the running child can open only what the
-profile grants. The child's three pipe ends are inheritable for the length of one process
-creation, so a caller that starts other processes at the same time by other means must
-serialise them with this call. The gaps are macOS, which has no provider, and the daemon's own launch
-on Windows, which does not call `spawn_confined` yet (kottonllc/kotton#1128).
+profile grants. Its environment is the caller's with what the call adds, as on Linux.
+`kuserd` starts every runner this way on Windows. The gap is macOS, which has no provider.
+
+**Every process a daemon starts goes through one door.** The confined child's three pipe ends
+are inheritable for the length of one process creation, and a process started in that moment by
+a plain `Command` would inherit them. `spawn_serialised` is `Command::spawn` that never overlaps
+a confined creation, and `cargo xtask spawn-check` holds that nothing under `core/` starts a
+process past it.
 
 What it does **not** do: isolate GPU memory (`DEC-0074` §3 says so, and says it is a second
 mechanism), or close a descriptor the parent leaked.
