@@ -112,13 +112,14 @@ terminal user:
 # command name.
 
 # The binaries are built first because the suite runs them as processes, and `cargo test`
-# builds none of them: each belongs to a crate that is not the one under test. `kotton-runner`
-# is the one no suite case runs, since the suite's apps run in the mock.
+# builds none of them: each belongs to a crate that is not the one under test. The files probe
+# is an app, a workspace of its own built for `wasm32-wasip2`, which `guest_files` installs.
 #
 # Run all tests
 [env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test:
     cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
     # The relay is its own workspace; the relay tests spawn this binary, from `out/relay`.
     cargo xtask build-relay
     cargo test --workspace --locked
@@ -131,14 +132,14 @@ test:
 # The relay is built by `cargo xtask build-relay`, the one command for it, into the directory
 # the suite's `relay_bin` reads back.
 #
-# Every input a suite case needs is one of these five binaries, built from this tree: no guest
-# app and no wasm toolchain. A test whose binary is not built fails naming it; none returns
-# green without running.
+# Every input a suite case needs is one of these binaries or the files probe, all built from
+# this tree. A test whose input is not built fails naming it; none returns green without running.
 #
 # Build every input the integration suite needs, then run the suite tests named, exactly.
 [env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test_suite +tests:
-    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
     cargo xtask build-relay
     cargo test --locked -p kotton-integration-tests --test suite -- --exact {{tests}}
 

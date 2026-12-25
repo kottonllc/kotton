@@ -37,6 +37,7 @@ mod device_operators;
 mod did_transport;
 mod joined_device;
 mod grant_enforcement;
+mod guest_files;
 mod handler_registry;
 mod household_channel;
 mod http_gateway;

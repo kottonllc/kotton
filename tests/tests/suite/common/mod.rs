@@ -456,6 +456,17 @@ impl TestEnv {
         .await
     }
 
+    /// [`Self::spawn_cli_reachable`], with apps run in the real `kotton-runner`, for a test
+    /// that installs a real component. `display-server.enabled` is as the daemon has it, off.
+    pub async fn spawn_with_real_runner() -> Self {
+        Self::spawn_placed(
+            bins::require(bins::Bin::Runner).to_path_buf(),
+            Placement::CliDiscoverable,
+            RelayChoice::Configured,
+        )
+        .await
+    }
+
     async fn spawn_placed(runner: PathBuf, placement: Placement, relay: RelayChoice) -> Self {
         Self::spawn_placed_over(runner, placement, relay, Arc::new(MemorySecrets::new())).await
     }

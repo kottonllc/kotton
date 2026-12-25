@@ -53,6 +53,16 @@ fn main() {
     println!("cargo:rustc-env=MOCK_RUNNER_BIN={}", binary.display());
     println!("cargo:rerun-if-changed=fixtures/mock-runner/src/main.rs");
 
+    // The real runner, which `guest_files` runs a component in, and that component: a crate of
+    // its own workspace, built for wasm into the same target directory, always in release.
+    #[cfg(windows)]
+    let runner = target_dir.join(&profile).join("kotton-runner.exe");
+    #[cfg(not(windows))]
+    let runner = target_dir.join(&profile).join("kotton-runner");
+    println!("cargo:rustc-env=RUNNER_BIN={}", runner.display());
+    let probe = target_dir.join("wasm32-wasip2/release/kotton_files_probe.wasm");
+    println!("cargo:rustc-env=FILES_PROBE_WASM={}", probe.display());
+
     // Same for `kuserd`: emitted as a path, built only by a workspace build.
     // `two_node_transfer` spawns it and fails the same way when it is absent.
     #[cfg(windows)]

@@ -102,6 +102,8 @@ exclude = [
     # says why it has this shape; `cargo xtask workspace-hack` writes it and
     # `workspace-hack-check` in `just lint` holds it.
     "tools/workspace-hack",
+    # An app the suite runs in the sandbox, built for `wasm32-wasip2` and no other target.
+    "tests/fixtures/files-probe",
 ]
 
 [workspace.package]
