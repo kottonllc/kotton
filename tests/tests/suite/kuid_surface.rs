@@ -1034,17 +1034,9 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
     let report: serde_json::Value = serde_json::from_slice(&patches[0][1..])
         .expect("the mock paints its launch frame as raw JSON (format version 0x00)");
 
-    let expected = env
-        .base_dir
-        .join("users")
-        .join("owner")
-        .join("data")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        report["user_vfs_path"].as_str(),
-        Some(expected.as_str()),
-        "the shell that follows the ceremony must carry the user's data mount: {report}"
+        report["for_a_person"], true,
+        "the shell that follows the ceremony must be launched for the person: {report}"
     );
 
     // And it is the *resident* launch, not the occupant one wearing a mount: the
@@ -1084,7 +1076,7 @@ async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
 /// applications I get grant issues: the terminal for example says `ls: no file
 /// capability was granted to this app`. also noticing that my did is not
 /// displayed in the top status bar."* Both are one defect. The instance drawing
-/// the lock screen was launched for nobody, so it holds no `user_vfs_path` — no
+/// the lock screen was launched for nobody, so it is not `for_a_person` — no
 /// app it raises can be granted a file capability — and no `did`, which is why
 /// the menubar draws an empty fingerprint. `handle_lock_input` then set
 /// `AppMode::Authenticated` on that same instance, and neither field can be
@@ -1152,17 +1144,9 @@ async fn the_shell_that_follows_an_unlock_carries_the_users_data_mount_and_did()
         .expect("an accepted credential must be followed by a resident launch");
     let report = launch_report(resp);
 
-    let expected = env
-        .base_dir
-        .join("users")
-        .join("owner")
-        .join("data")
-        .to_string_lossy()
-        .into_owned();
     assert_eq!(
-        report["user_vfs_path"].as_str(),
-        Some(expected.as_str()),
-        "the shell that follows an unlock must carry the person's data mount, \
+        report["for_a_person"], true,
+        "the shell that follows an unlock must be launched for the person, \
          or every app it opens says no file capability was granted: {report}"
     );
 
@@ -1618,7 +1602,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         arg(&report, "mode"),
         arg(&report, "users"),
         arg(&report, "notice"),
-        report["user_vfs_path"].clone(),
+        report["for_a_person"].clone(),
     );
 
     // **The cause, fixed.** With the keyed store resident the same launch is
@@ -1629,7 +1613,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         .await
         .expect("a launch for a person with keys launches their desk");
     let report = launch_report(resp);
-    let over_keyed = (arg(&report, "mode"), arg(&report, "notice"), report["user_vfs_path"].clone());
+    let over_keyed = (arg(&report, "mode"), arg(&report, "notice"), report["for_a_person"].clone());
 
     unsafe {
         std::env::remove_var("MOCK_RUNNER_MODE");
@@ -1639,7 +1623,7 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
         }
     }
 
-    let (mode, users, notice, mount) = over_keyless;
+    let (mode, users, notice, for_a_person) = over_keyless;
     assert_eq!(
         mode.as_deref(),
         Some("locked"),
@@ -1654,26 +1638,12 @@ async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_a
     let notice = notice.unwrap_or_default();
     assert_eq!(notice.matches('.').count(), 1, "{notice}");
     assert!(notice.ends_with('.'), "{notice}");
-    assert!(
-        mount.is_null(),
-        "a launch demoted to nobody carries no mount, so the unlock door can replace it: {mount}"
-    );
+    assert_eq!(for_a_person, false, "a launch demoted to nobody says so, so the unlock door can replace it");
 
-    let (mode, notice, mount) = over_keyed;
+    let (mode, notice, for_a_person) = over_keyed;
     assert_eq!(mode.as_deref(), Some("authenticated"), "with keys loaded, the desk");
     assert_eq!(notice, None, "and nothing to explain");
-    assert_eq!(
-        mount.as_str(),
-        Some(
-            base.path()
-                .join("users")
-                .join("owner")
-                .join("data")
-                .to_string_lossy()
-                .as_ref()
-        ),
-        "with their mount"
-    );
+    assert_eq!(for_a_person, true, "and it is launched for them");
 }
 
 /// And the welcome is still what a boot with nobody registered gets.

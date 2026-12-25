@@ -266,9 +266,10 @@ impl Prepared {
         program: &Path,
         args: &[&str],
         envs: &[(&str, &str)],
+        without: &[&str],
     ) -> io::Result<(Confined, ParentEnds)> {
         let (ours, theirs) = pipes()?;
-        let confined = self.create(program, args, envs, Some(theirs))?;
+        let confined = self.create(program, args, envs, without, Some(theirs))?;
         Ok((confined, ours))
     }
 
@@ -281,11 +282,11 @@ impl Prepared {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> io::Result<Confined> {
-        self.create(program, args, envs, None)
+        self.create(program, args, envs, &[], None)
     }
 
-    /// Create `program` confined, run `args`, with `envs` added to this
-    /// process's environment. The child inherits `stdio` and no other handle,
+    /// Create `program` confined, run `args`, in this process's environment
+    /// less the names in `without`, with `envs` added. The child inherits `stdio` and no other handle,
     /// and none at all without it; this process's copies are closed on every
     /// path out.
     ///
@@ -297,6 +298,7 @@ impl Prepared {
         program: &Path,
         args: &[&str],
         envs: &[(&str, &str)],
+        without: &[&str],
         stdio: Option<ChildEnds>,
     ) -> io::Result<Confined> {
         let program_str = program.to_str().ok_or_else(|| {
@@ -313,7 +315,7 @@ impl Prepared {
             program_str,
             args.iter().copied(),
         )))?;
-        let environment = environment_block(envs)?;
+        let environment = environment_block(std::env::vars_os(), envs, without)?;
 
         let attributes = AttributeList::new(
             self.container.sid,
@@ -559,11 +561,17 @@ fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
     Ok(w)
 }
 
-/// This process's environment with `envs` laid over it, as the
+/// `inherited` less the names in `without`, with `envs` laid over it, as the
 /// `CREATE_UNICODE_ENVIRONMENT` block: `KEY=VALUE\0` each, sorted by key
-/// without case as the documentation asks, and a final `\0`.
-fn environment_block(envs: &[(&str, &str)]) -> io::Result<Vec<u16>> {
-    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+/// without case as the documentation asks, and a final `\0`. A name is matched
+/// without case, as Windows looks one up.
+fn environment_block(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+    envs: &[(&str, &str)],
+    without: &[&str],
+) -> io::Result<Vec<u16>> {
+    let mut vars: Vec<(OsString, OsString)> = inherited
+        .filter(|(k, _)| !without.iter().any(|name| k.eq_ignore_ascii_case(name)))
         .filter(|(k, _)| !envs.iter().any(|(o, _)| k.eq_ignore_ascii_case(o)))
         .collect();
     vars.extend(envs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
@@ -1059,6 +1067,26 @@ mod tests {
         }
     }
 
+    /// **A name left out is not in the child's environment**, however it is
+    /// spelled, and nothing else inherited goes with it.
+    #[test]
+    fn a_name_left_out_is_not_in_the_environment() {
+        let var = |k: &str, v: &str| (OsString::from(k), OsString::from(v));
+        let inherited = [
+            var("Path", r"C:\Windows"),
+            var("KOTTON_USER", "ana"),
+            var("Kotton_User_Did", "did:key:ana"),
+            var("KOTTON_USER_AGENT", "kept"),
+        ];
+        let block =
+            environment_block(inherited.into_iter(), &[("RUST_LOG", "info")], &["KOTTON_USER", "KOTTON_USER_DID"])
+                .unwrap();
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "KOTTON_USER_AGENT=kept\0Path=C:\\Windows\0RUST_LOG=info\0\0"
+        );
+    }
+
     fn test_binary() -> PathBuf {
         std::env::current_exe().expect("a test binary knows its own path")
     }
@@ -1076,7 +1104,7 @@ mod tests {
 
     /// The probe through the public call, with its three pipes.
     fn spawn_piped(profile: &Profile, op: &str) -> ConfinedChild {
-        spawn_confined(profile, &test_binary(), &PROBE_ARGS, &[(PROBE_VAR, op)])
+        spawn_confined(profile, &test_binary(), &PROBE_ARGS, &[(PROBE_VAR, op)], &[])
             .expect("the confined child started")
     }
 

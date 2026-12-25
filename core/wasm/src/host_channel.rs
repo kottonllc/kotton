@@ -562,7 +562,7 @@ mod tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
-            user_vfs_path: None,
+            for_a_person: false,
             occupant: true,
             roots: None,
             op: RunnerOp::Launch {

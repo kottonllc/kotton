@@ -2949,6 +2949,9 @@ async fn the_display_server_is_off_until_it_is_switched_on() {
 /// executable is has nothing to look beside, and that is an error rather than a
 /// bare name for a search to resolve.
 ///
+/// Where the executable is, and not where a link to it is: the path is resolved
+/// first, so a daemon started through a symlink looks beside its own file.
+///
 /// The platform's executable suffix is appended: `CreateProcess` adds none to a
 /// full path.
 fn beside_the_daemon(name: &str) -> io::Result<PathBuf> {
@@ -2959,9 +2962,14 @@ fn beside_the_daemon(name: &str) -> io::Result<PathBuf> {
 fn beside(exe: io::Result<PathBuf>, name: &str) -> io::Result<PathBuf> {
     let unknown = |why: String| io::Error::other(format!("cannot look for {name} beside this daemon: {why}"));
     let exe = exe.map_err(|e| unknown(format!("where its executable is cannot be read: {e}")))?;
-    match exe.parent() {
-        Some(dir) if dir.is_absolute() => Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))),
-        _ => Err(unknown(format!("{} is not an absolute path to a file", exe.display()))),
+    if !exe.is_absolute() {
+        return Err(unknown(format!("{} is not an absolute path", exe.display())));
+    }
+    let resolved = std::fs::canonicalize(&exe)
+        .map_err(|e| unknown(format!("{} does not resolve to a file: {e}", exe.display())))?;
+    match resolved.parent() {
+        Some(dir) => Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))),
+        None => Err(unknown(format!("{} is not a path to a file", resolved.display()))),
     }
 }
 
@@ -4260,11 +4268,30 @@ mod what_the_daemon_starts {
     #[test]
     fn a_binary_is_looked_for_beside_the_daemon() {
         let dir = tempfile::tempdir().unwrap();
+        let resolved = dir.path().canonicalize().unwrap();
         let file = format!("kotton-runner{}", std::env::consts::EXE_SUFFIX);
-        assert_eq!(beside(Ok(dir.path().join("kuserd")), "kotton-runner").unwrap(), dir.path().join(&file));
+        let kuserd = dir.path().join("kuserd");
+        std::fs::write(&kuserd, b"").unwrap();
+        assert_eq!(beside(Ok(kuserd), "kotton-runner").unwrap(), resolved.join(&file));
 
-        let here = std::env::current_exe().unwrap();
+        let here = std::env::current_exe().unwrap().canonicalize().unwrap();
         assert_eq!(beside_the_daemon("kotton-runner").unwrap(), here.parent().unwrap().join(file));
+    }
+
+    /// A daemon started through a symlink looks beside its own file, not beside
+    /// the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_started_through_a_link_looks_beside_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (installed, linked) = (dir.path().join("installed"), dir.path().join("bin"));
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(installed.join("kuserd"), b"").unwrap();
+        std::os::unix::fs::symlink(installed.join("kuserd"), linked.join("kuserd")).unwrap();
+
+        let found = beside(Ok(linked.join("kuserd")), "kotton-runner").unwrap();
+        assert_eq!(found, installed.canonicalize().unwrap().join("kotton-runner"));
     }
 
     /// A daemon that cannot say where it is gets an error naming what it looked
@@ -4275,6 +4302,8 @@ mod what_the_daemon_starts {
         assert!(unread.contains("kotton-runner") && unread.contains("no /proc"), "{unread}");
         assert!(beside(Ok("kuserd".into()), "kotton-runner").is_err(), "a bare name was looked beside");
         assert!(beside(Ok("bin/kuserd".into()), "kotton-runner").is_err(), "a relative path was looked beside");
+        let gone = tempfile::tempdir().unwrap().path().join("kuserd");
+        assert!(beside(Ok(gone), "kotton-runner").is_err(), "a file that is not there was looked beside");
     }
 
     /// A compositor that could not be spawned is not running, and its state says

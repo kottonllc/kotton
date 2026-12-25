@@ -58,9 +58,10 @@ holds and what it does not.
   the others; for the shell before an identity exists it is `system\shell\`, which also holds
   the shell's own body and manifest. A person's own files are on no profile: an app asks the
   daemon for each one, and the daemon checks the grant and answers from the store.
-- **What a profile does not narrow.** On every system the runner's environment is the daemon's
-  and its working directory is the daemon's. The launch adds nothing to that environment; on
-  Linux and macOS it takes `KOTTON_USER` out, and on Windows nothing.
+- **What a profile does not narrow.** On every system the runner's working directory is the
+  daemon's, and its environment is the daemon's less `KOTTON_USER` and `KOTTON_USER_DID`, the
+  two variables of Kotton's that say who the person is. The launch adds nothing to it, and
+  takes nothing else out.
 - **What a hard-stopped daemon leaves.** Its sandbox's container profiles and access entries
   are not yet cleared at the next start
   ([kotton#1130](https://github.com/kottonllc/kotton/issues/1130)).

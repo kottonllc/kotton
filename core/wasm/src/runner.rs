@@ -134,8 +134,7 @@ where
         }),
         (true, None) => return Err("the desk was sent no roots, and no reason why".to_string()),
     };
-    // The path says that the instance was started for a person. It is not opened here.
-    let files = input.user_vfs_path.is_some().then(|| {
+    let files = input.for_a_person.then(|| {
         let port: Arc<dyn FilePort> = Arc::new(StdioFilePort::new(Arc::clone(channel)));
         port
     });
@@ -158,7 +157,7 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
         revoked_ids,
         trusted_issuers,
         kel_keys,
-        user_vfs_path: _,
+        for_a_person: _,
         occupant: _,
         roots: _,
         op,

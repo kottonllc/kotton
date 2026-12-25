@@ -219,18 +219,19 @@ impl DaemonOccupantHost<'_> {
         }
         // **This person's own operator key, made known to this machine.**
         // Minted into their sealed store if they have none, and proved to
-        // `kdeviced`, which keeps it as theirs and grants it nothing — so that an
-        // operator can make them one by naming them, never a key. Off the unlock's
-        // path: a machine with no `kdeviced` running (a desktop nobody supervises)
-        // costs a line in the log, never the unlock.
+        // `kdeviced`, which keeps it as theirs and grants it nothing: `kdeviced`
+        // makes a person an operator by their name, and the key that then stands is
+        // the one kept here. Off the unlock's path: a machine with no `kdeviced`
+        // running (a desktop nobody supervises) costs a line in the log, never the
+        // unlock.
         //
-        // **Only a daemon that was told its supervisor does this unasked.** One
-        // `kdeviced` spawned (a principal) or one handed a `kdeviced` socket knows
-        // there is a machine to speak to; a daemon told neither — a desktop nobody
-        // supervises, a test harness — would be reaching for the machine's default
-        // socket on its own, and on a machine whose `kdeviced` runs with nobody
-        // enrolled its key would become the first operator. Such a daemon speaks
-        // to `kdeviced` only when the person opens *This device* and asks.
+        // **Only a daemon that was told its supervisor does this.** One `kdeviced`
+        // spawned (a principal) or one handed a `kdeviced` socket knows there is a
+        // machine to speak to; a daemon told neither — a desktop nobody supervises,
+        // a test harness — would be reaching for the machine's default socket on its
+        // own, and on a machine whose `kdeviced` runs with nobody enrolled its key
+        // would become the first operator. Such a daemon does not speak to
+        // `kdeviced`.
         let supervised = self.runtime.config().principal.is_some() || self.runtime.config().kdeviced.is_some();
         let known = device_users::load(self.base)
             .ok()
@@ -272,8 +273,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
 
         // This device's own DID, so the surface can mark the row the person is
         // holding. Resolved here because the guest has no other way to
-        // recognise it, and offering to revoke your own device without saying
-        // so is the kind of surprise Article IV exists to prevent.
+        // recognise it.
         //
         // The DID of the person's device key here: it is what the ceremony
         // recorded on the other device, so it is the string a row in `nodes`
@@ -302,10 +302,8 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             // Whether it opens the person's files is the member record's
             // posture and nothing else: a vault and the gateway are
             // paired, so they are rows here, and none of them holds a root a
-            // person reads. The share sheet lists only the rows this is true
-            // of: *a device of your own*. A record that cannot
-            // be read, or names no posture, answers `false` — the side that
-            // offers nothing.
+            // person reads. A record that cannot be read, or names no posture,
+            // answers `false`.
             let opens_your_files = member.as_ref().is_some_and(|m| {
                 m.role == kotton_schemas::membership::Role::OwnDevice
                     && m.posture == Some(kotton_schemas::membership::Posture::Full)

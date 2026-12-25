@@ -271,9 +271,9 @@ pub trait PersonalTree: Send + Sync {
 /// every app handler in this file; putting identity creation on it would make
 /// "who can mint a user" a question about which call site remembered to check,
 /// across a dozen of them. This one is handed only where an occupant's host
-/// call is being serviced, so the answer is "whoever was given the host" — and
-/// [`app_input_event`] and friends take it as `Option`, `None` for every
-/// ordinary app.
+/// call is being serviced. [`app_input_event`] and friends are lent it for whichever
+/// app they reach, and the daemon answers a desk call from it only for the instance
+/// it started as the desk ([`drain_until_result`]).
 ///
 /// Errors are [`RunnerAuthError`] rather than `io::Error` because the guest
 /// branches on them: a wrong passphrase asks the person to retype, no identity
@@ -368,10 +368,10 @@ async fn is_occupant(user_db: &Arc<SqlitePool>, app_id: &str) -> bool {
 ///
 /// The surface and files calls are any app's and are answered where the instance is
 /// ([`drain_until_result`]). Every other call on this wire is the occupant's: who the person
-/// is, their devices and their network. One of those from a guest that is not the occupant
-/// reaches here only if a runner emitted a frame its guest's world cannot produce. That is a
-/// bug in the confinement boundary, so it returns `Err`, which drops the instance, rather
-/// than a reply that lets it continue.
+/// is, their devices and their network. `occupant` is `None` for an instance the daemon did
+/// not start as the desk. One of those calls from it is a frame its guest's world cannot
+/// produce, so it returns `Err`, which drops the instance, rather than a reply that lets it
+/// continue.
 async fn service_host_call(
     call: RunnerHostCall,
     occupant: Option<&dyn OccupantHost>,
@@ -489,7 +489,9 @@ impl PersonalReach {
     /// The reach an instance of `app_id` launched with `input` holds, or `None`
     /// for an instance launched for nobody.
     pub(crate) fn of(app_id: &str, user_id: Option<&str>, input: &RunnerInput) -> Option<Self> {
-        input.user_vfs_path.as_ref()?;
+        if !input.for_a_person {
+            return None;
+        }
         let user_id = user_id?.to_string();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -786,20 +788,19 @@ pub struct LongLivedInstance {
     /// the confinement boundary and must fail loudly rather than be serviced —
     /// the rule `RunnerHostCall::Auth` already states.
     pub designated: bool,
-    /// The user's data mount this instance was launched with, or `None` for an
-    /// instance launched for nobody (`RunnerInput::user_vfs_path`).
+    /// Whether this instance was launched for a person, so that its `files` calls
+    /// have a tree to be answered from (`RunnerInput::for_a_person`).
     ///
     /// **What it is for: telling the screen a person is looking at from the
-    /// screen they should be.** A shell launched with `None` can open no file,
+    /// screen they should be.** A shell launched for nobody can open no file,
     /// was told no `did`, and draws the lock screen — so when the person
-    /// unlocks at it, *this instance has no mount* is the fact that says the
-    /// world they are in is the wrong one. Read by
+    /// unlocks at it, *this instance was launched for nobody* is the fact that
+    /// says the world they are in is the wrong one. Read by
     /// [`instance_world`]; see `DeviceDaemon::replace_the_screen`.
     ///
-    /// Held rather than re-derived: the mount is a function of who the launch
-    /// was for, and the instance is the only place that answer survives the
-    /// launch — nothing else in the daemon records what an instance was handed.
-    pub user_vfs_path: Option<String>,
+    /// Held rather than re-derived: the instance is the only place that answer
+    /// survives the launch.
+    pub for_a_person: bool,
     /// Whose tree this instance's `files` calls are answered from, and the
     /// grant they are checked against — `None` for an instance launched for
     /// nobody. Recorded at spawn from the same input the runner was sent; see
@@ -1045,7 +1046,9 @@ async fn drain_stderr(stderr: impl AsyncRead + Unpin, mut log: impl FnMut(&str))
 /// `kotton_proc::Profile` cannot express it.
 ///
 /// **What a profile does not narrow.** On every system the runner's environment is the
-/// daemon's plus what the launch adds, and its working directory is the daemon's.
+/// daemon's less the two names that say who the person is
+/// ([`NAMES_THE_PERSON`](super::runner_child::NAMES_THE_PERSON)), and its working
+/// directory is the daemon's. The launch adds nothing to either.
 ///
 /// # Why this is public
 ///
@@ -1070,7 +1073,7 @@ pub async fn runner_profile(
     kotton_common::fs::create_dir_all_owner_only(&app_data_dir)?;
     profile = profile.writing(app_data_dir);
 
-    // `input.user_vfs_path` is deliberately not granted: see the list above.
+    // The person's own tree is deliberately not granted: see the list above.
 
     // Each root the occupant is handed, because `roots.tree` turns a
     // `RunnerRoot` into a directory handle on its `tree_path` and a root other
@@ -2597,18 +2600,6 @@ async fn prepare_launch(
             .into_iter()
             .collect();
 
-    // Whose tree this launch is for. It names the person; the runner opens
-    // nothing there — its files are asked of the daemon, which answers from
-    // the sealed store (`service_files_call`) — and its kernel profile does not
-    // reach it (`runner_profile`).
-    let user_vfs_path = user_id.as_deref().map(|uid| {
-        base.join("users")
-            .join(uid)
-            .join("data")
-            .to_string_lossy()
-            .into_owned()
-    });
-
     // **Who the person is, for their desk and for no other app.** The desk draws
     // their name; an ordinary app is told neither the name nor the identifier.
     //
@@ -2664,7 +2655,7 @@ async fn prepare_launch(
         revoked_ids: revoked_ids.into_iter().collect(),
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
-        user_vfs_path,
+        for_a_person: user_id.is_some(),
         // The person's roots (RFC-0071 R11–R16), for the occupant alone —
         // `kotton:app/roots` is in no other world, and the set of a person's
         // roots with their members and their vaults is the map R14 keeps from
@@ -2930,9 +2921,9 @@ pub async fn app_launch_system_shell(
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        // No user, so no user data mount. The shell cannot read files here, and
-        // there are none of anybody's to read.
-        user_vfs_path: None,
+        // Launched for nobody. The shell cannot read files here, and there are
+        // none of anybody's to read.
+        for_a_person: false,
         // **Unread, for nobody — not `None`, and not an empty set.** A root is
         // a person's and there is no person loaded, so there is no index to
         // read — but the *interface* is the occupant world's promise, and this
@@ -3244,7 +3235,7 @@ pub struct InstanceWorld {
     /// `world occupant`: the app the person designated `shell`, the only one
     /// whose linker carries the `auth` interface. [`LongLivedInstance::designated`].
     pub occupant: bool,
-    /// Whether the launch handed it the person's data mount.
+    /// Whether it was launched for a person, whose files it may ask for.
     pub mounted: bool,
 }
 
@@ -3266,7 +3257,7 @@ pub async fn instance_world(
         .get(app_id)
         .map(|instance| InstanceWorld {
             occupant: instance.designated,
-            mounted: instance.user_vfs_path.is_some(),
+            mounted: instance.for_a_person,
         })
 }
 
@@ -3504,14 +3495,6 @@ pub async fn app_message(
             .into_iter()
             .collect();
 
-    let user_vfs_path = user_id.as_deref().map(|uid| {
-        base.join("users")
-            .join(uid)
-            .join("data")
-            .to_string_lossy()
-            .into_owned()
-    });
-
     // ── Long-lived mode ───────────────────────────────────────────────────────
     if manifest.kind == AppKind::LongLived {
         // The name the host draws in the frame of every surface this instance
@@ -3542,7 +3525,7 @@ pub async fn app_message(
                 revoked_ids: revoked_ids.clone().into_iter().collect(),
                 trusted_issuers: trusted_issuers.clone().into_iter().collect(),
                 kel_keys: own_kel_keys(base, user_id.as_deref()),
-                user_vfs_path: user_vfs_path.clone(),
+                for_a_person: user_id.is_some(),
                 roots: if designated {
                     // `Some` for the occupant, always: the interface is the
                     // world's promise, an empty set is the answer when the
@@ -3666,7 +3649,7 @@ pub async fn app_message(
         revoked_ids: revoked_ids.into_iter().collect(),
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
-        user_vfs_path,
+        for_a_person: user_id.is_some(),
         // One-shot refuses the occupant below, and `kotton:app/roots` is the
         // occupant's alone, so there is nothing to send.
         roots: None,
@@ -4114,11 +4097,10 @@ async fn open_long_lived_runner(
         // second source: `input.occupant` is the same value the runner was told,
         // so the daemon and the guest's world cannot disagree about it.
         designated: init_input.occupant,
-        // The mount this instance was launched with, as the launch computed it.
-        // Not a second source either: it is the same string the runner was told,
+        // Not a second source either: it is the same value the runner was told,
         // so *does this screen have the person's files* is answered from what
         // the guest actually holds rather than from a guess about who it is.
-        user_vfs_path: init_input.user_vfs_path.clone(),
+        for_a_person: init_input.for_a_person,
         // The grant this instance's file calls are checked against, from the
         // input the runner was just sent — so the daemon and the sandbox mint
         // from one snapshot.
@@ -4242,7 +4224,8 @@ async fn drain_until_result(
                 service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
                     .await?
             }
-            call => service_host_call(call, occupant).await?,
+            // The daemon answers a desk call only for the instance it started as the desk.
+            call => service_host_call(call, occupant.filter(|_| instance.designated)).await?,
         };
         let what = reply.name();
         let reply = match runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } })? {
@@ -4925,12 +4908,12 @@ mod host_call_tests {
     /// real implementation through the same `msg_host` the IPC arms use. What
     /// is new here, and therefore what is tested here, is that each verb lands
     /// on its own method and that each answer becomes the right reply.
-    struct Spy {
+    pub(super) struct Spy {
         asked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Spy {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 asked: std::sync::Mutex::new(Vec::new()),
             }
@@ -4938,7 +4921,7 @@ mod host_call_tests {
         fn note(&self, what: &str) {
             self.asked.lock().unwrap().push(what.to_string());
         }
-        fn asked(&self) -> Vec<String> {
+        pub(super) fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
         }
     }
@@ -6208,6 +6191,22 @@ mod one_shell_tests {
         keys_loaded: bool,
         name: Option<&'static str>,
     ) -> Vec<(String, String)> {
+        let input = input_on_launch(base, db, app_id, user_id, keys_loaded, name).await;
+        let RunnerOp::Launch { launch_args, .. } = input.op else {
+            panic!("a launch is a launch op");
+        };
+        launch_args
+    }
+
+    /// The whole of what the runner is sent for that launch.
+    async fn input_on_launch(
+        base: &Path,
+        db: &Arc<SqlitePool>,
+        app_id: &str,
+        user_id: Option<&str>,
+        keys_loaded: bool,
+        name: Option<&'static str>,
+    ) -> RunnerInput {
         let host = LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
@@ -6230,11 +6229,11 @@ mod one_shell_tests {
         let PreparedLaunch::Run { input, launch_args, .. } = prepared else {
             panic!("{app_id} has a body, so its launch is a runner and not a bare event");
         };
-        let RunnerOp::Launch { launch_args: told, .. } = input.op else {
+        let RunnerOp::Launch { launch_args: told, .. } = &input.op else {
             panic!("a launch is a launch op");
         };
-        assert_eq!(told, launch_args, "the runner and the presenter are told the same list");
-        told
+        assert_eq!(told, &launch_args, "the runner and the presenter are told the same list");
+        *input
     }
 
     fn value<'a>(args: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -6281,7 +6280,9 @@ mod one_shell_tests {
 
     /// **An app that is not the desk is not told who the person is.** Launched for the same
     /// person, with their keys loaded and a name and an identifier on this device, the desk is
-    /// handed both and the editor neither: no key, and no argument that holds one.
+    /// handed both and the editor neither: no key, and no argument that holds one. Nothing
+    /// else the editor's runner is sent holds the person's id or name either, `kel_keys`
+    /// excepted, which the runner verifies grants with.
     #[tokio::test]
     async fn only_the_desk_is_handed_the_persons_name_and_identifier() {
         const NAME: &str = "Quillon Ybarra";
@@ -6299,6 +6300,16 @@ mod one_shell_tests {
                 !editor.iter().any(|(k, v)| k == word || v.contains(word)),
                 "an app that is not the desk was handed `{word}`: {editor:?}"
             );
+        }
+
+        let mut sent = input_on_launch(tmp.path(), &db, EDITOR, Some(OWNER), true, Some(NAME)).await;
+        assert!(sent.for_a_person, "the runner is told that it is for a person, and not which");
+        // Excepted: the runner verifies the app's grants with the person's public keys, and
+        // each is sent beside their identifier.
+        sent.kel_keys.clear();
+        let sent = serde_json::to_string(&sent).unwrap();
+        for word in [OWNER, NAME, did.as_str()] {
+            assert!(!sent.contains(word), "an ordinary app's runner was sent `{word}`: {sent}");
         }
     }
 
@@ -6867,7 +6878,7 @@ desc    = "The folder this editor reads and saves files in."
             app_id: app_id.to_owned(),
             title: "Editor".to_owned(),
             designated: false,
-            user_vfs_path: None,
+            for_a_person: false,
             personal: None,
             windows_shown: Vec::new(),
         }
@@ -7005,7 +7016,7 @@ desc    = "The folder this editor reads and saves files in."
             app_id: EDITOR.to_owned(),
             title: "Editor".to_owned(),
             designated: false,
-            user_vfs_path: None,
+            for_a_person: false,
             personal: None,
             windows_shown: Vec::new(),
         }
@@ -7146,6 +7157,47 @@ desc    = "The folder this editor reads and saves files in."
         names_the_frame_cap(&message);
     }
 
+    /// **The daemon answers a desk call only for the instance it started as the desk.** With
+    /// the desk's host at hand, each such call from any other instance is an error, which drops
+    /// the instance, and the host is asked nothing. The desk's own is answered.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desk_call_is_answered_only_for_the_instance_started_as_the_desk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let heard = tmp.path().join("heard");
+        let raising = |call: RunnerHostCall| {
+            an_instance_running(&format!(
+                "echo '{}'; head -n 1 > '{}'; echo '{}'; exec sleep 600",
+                serde_json::to_string(&RunnerOutput::HostCall { call }).unwrap(),
+                heard.display(),
+                serde_json::to_string(&RunnerOutput::SurfaceErrorHandled).unwrap()
+            ))
+        };
+        let host = a_host_with(None);
+        let spy = super::host_call_tests::Spy::new();
+        let browsers = || RunnerHostCall::Devices { verb: RunnerDeviceVerb::ListBrowsers };
+
+        for call in [
+            RunnerHostCall::Auth { verb: RunnerAuthVerb::ReadIdentity },
+            browsers(),
+            RunnerHostCall::Network { verb: RunnerNetworkVerb::ThisDevice },
+        ] {
+            let mut other = raising(call.clone());
+            let refused = drain_until_result(&mut other, &host, Some(&spy)).await;
+            let why = refused.err().unwrap_or_else(|| panic!("{call:?} was answered")).to_string();
+            assert!(why.contains("not the occupant"), "{call:?}: {why}");
+        }
+        assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
+
+        let mut desk = raising(browsers());
+        desk.designated = true;
+        let ended = drain_until_result(&mut desk, &host, Some(&spy)).await.expect("the desk is answered");
+        assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
+        assert_eq!(spy.asked(), ["list-browsers"]);
+        let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
+        assert!(matches!(heard.op, RunnerOp::HostReply { reply: RunnerHostReply::Browsers { .. } }));
+    }
+
     /// A host with `tree` for the person's files, that starts no runner.
     #[cfg(unix)]
     fn a_host_with(tree: Option<Arc<dyn PersonalTree>>) -> LaunchHost {
@@ -7267,7 +7319,7 @@ desc    = "The folder this editor reads and saves files in."
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
-            user_vfs_path: Some("/base/users/owner/data".into()),
+            for_a_person: true,
             occupant: false,
             roots: None,
             op: RunnerOp::Message { msg: String::new() },
@@ -7598,7 +7650,7 @@ mod unconfinable_runner_tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
-            user_vfs_path: None,
+            for_a_person: false,
             occupant: false,
             roots: None,
             op: RunnerOp::Terminate,
@@ -7692,7 +7744,7 @@ mod files_call_tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
-            user_vfs_path: Some("/base/users/owner/data".to_string()),
+            for_a_person: true,
             occupant: false,
             roots: None,
             op: RunnerOp::Message { msg: String::new() },
@@ -8085,7 +8137,7 @@ mod files_call_tests {
     #[tokio::test]
     async fn a_files_call_from_an_instance_for_nobody_is_a_fault() {
         let mut nobody = input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]);
-        nobody.user_vfs_path = None;
+        nobody.for_a_person = false;
         assert!(PersonalReach::of(APP, None, &nobody).is_none());
         let spy = Arc::new(Spy::default());
         assert!(ask(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, None, &spy).await.is_err());

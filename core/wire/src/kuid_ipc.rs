@@ -206,13 +206,10 @@ pub enum KuidRequest {
     /// **Not a surface, and addressed by no [`SurfaceHandle`].** A surface is
     /// something a guest holds and draws into; this is a question only the
     /// platform asks, drawn by the compositor from the facts it names, in words
-    /// and in a layer no guest reaches. No guest verb *is* this request: it is
-    /// sent by the daemon's own door for a verb that needs the person's answer —
-    /// today the landlord's drop, which asks for the pool's name typed back, and
-    /// only once the door has checked that the person runs the vault and the vault
-    /// keeps the pool, so a guest cannot put a question of its own invention on
-    /// the desk (`dropped_once_typed_back`) — and the answer comes back up as
-    /// [`CompositorEvent::PromptAnswered`] carrying the same `id`.
+    /// and in a layer no guest reaches. No app's call is this request: only the
+    /// daemon sends it, for an act of its own that needs the person's answer, and
+    /// the answer comes back up as [`CompositorEvent::PromptAnswered`] carrying
+    /// the same `id`. No act asks one today.
     ///
     /// One prompt at a time. A raise while another is up answers the older one
     /// as declined and shows the newer, so no question is ever left asked on a
@@ -228,8 +225,8 @@ pub enum KuidRequest {
 /// The facts and not the sentences: the compositor writes the question, in its
 /// own document, escaped where each fact lands — so nothing that reaches a
 /// prompt can bring markup or a look with it, including a name a guest chose.
-/// The consent grant and the unlock take variants here when their units come
-/// (`TASK-the-platforms-prompts-are-a-compositor-layer-over-a-dimmed-desk`).
+/// No act of the daemon asks either of these two today. The consent grant and
+/// the unlock have no variant yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformPrompt {
     /// Drop `pool` from the vault this person operates as `vault` — their

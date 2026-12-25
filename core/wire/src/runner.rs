@@ -75,12 +75,20 @@ pub struct RunnerInput {
     /// signature verification (RFC-0038 8c). The daemon replays the local KEL to
     /// populate own-identity; a `did:kel` issuer absent from this map fails closed.
     /// Empty for a legacy `did:key` user (whose key is carried in the DID itself).
+    ///
+    /// The runner verifies the app's grants with these, so its process holds the
+    /// person's identifier here, and in each grant they signed (`envelopes`),
+    /// whichever app it runs. The app is not told it. That the daemon alone verifies
+    /// them, and sends neither, is not built.
     #[serde(default)]
     pub kel_keys: Vec<(String, [u8; 32])>,
-    /// Root directory of the user's local VFS mount. `None` only if the user
-    /// context is unavailable (should not occur in normal operation).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_vfs_path: Option<String>,
+    /// Whether this instance was started for a person, so that the daemon has files
+    /// of theirs to answer its `files` calls from. It does not say which person: the
+    /// daemon keeps that beside the instance. `false` for the shell shown before
+    /// anybody is unlocked, and where the field is absent, and then the app has no
+    /// file port.
+    #[serde(default)]
+    pub for_a_person: bool,
     /// Instantiate into `world occupant` rather than `world app` — i.e. add the
     /// pre-auth `auth` interface to this guest's linker (DEC-0045).
     ///

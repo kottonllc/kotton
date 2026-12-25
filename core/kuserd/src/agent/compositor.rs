@@ -504,8 +504,8 @@ impl DeviceDaemon {
     /// user threaded from the call that knows.
     ///
     /// **Why the relaunch and not a message to the running shell.** The
-    /// instance drawing the lock screen was launched for nobody: no
-    /// `user_vfs_path`, so no app it raises can be granted a file capability,
+    /// instance drawing the lock screen was launched for nobody: not
+    /// `for_a_person`, so no app it raises can be granted a file capability,
     /// and no `did`/`display_name`, so the menubar has no fingerprint to draw.
     /// Those three are launch arguments, read once at `init` by design — the
     /// shell learns who it runs as from its launch — so the only thing that

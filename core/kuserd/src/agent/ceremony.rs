@@ -109,15 +109,13 @@ pub struct Ceremonies {
     /// One *join* per user, in its own map beside the one above.
     ///
     /// Two maps and not one, because a join and a contact pairing are two
-    /// ceremonies with two screens: sharing a slot would make opening
-    /// Settings › Networking cancel the pairing somebody was halfway through,
-    /// and `confirm` would answer whichever of the two wrote the slot last.
-    /// See [`super::joining`].
+    /// ceremonies: sharing a slot would make beginning one cancel the other
+    /// halfway through, and a confirm would answer whichever of the two wrote
+    /// the slot last. No app's call begins either. See [`super::joining`].
     pub(super) joining: Arc<Mutex<HashMap<String, super::joining::RunningJoin>>>,
     /// The relay an admitted invite offered each user's device, by its line,
-    /// awaiting their yes (`joining.take-relay`). Kept here and never handed
-    /// to the guest as anything it could send back: the yes names nothing.
-    /// See [`super::joining`].
+    /// awaiting their yes ([`Ceremonies::take_relay`]). Kept here, so the yes
+    /// names nothing. See [`super::joining`].
     pub(super) offered: Arc<Mutex<HashMap<String, kotton_wire::line::InstanceLine>>>,
 }
 

@@ -16,6 +16,7 @@ kotton-pty-drive = { path = "../tools/pty-drive" }
 # `DeviceDaemon::with_runner`, the runner each daemon here is handed.
 kuserd         = { path = "../core/kuserd", features = ["test-support"] }
 kvaultd        = { path = "../core/kvaultd" }
+kdeviced       = { path = "../core/kdeviced" }
 kotton     = { path = "../client/kotton-client" }
 # The REPL's registry, as the REPL builds it, and the shapes it answers in
 # (`repl_verbs`): the shell verbs are tested where they are dispatched.

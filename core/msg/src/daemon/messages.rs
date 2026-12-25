@@ -1945,8 +1945,8 @@ impl ChannelSealer {
 
 // ── The groups a person holds a key for ──────────────────────────────────────
 
-/// A channel this person holds a key for, as the share sheet offers it: its
-/// DID and how many people hold its current key (RFC-0090, *The surface*).
+/// A channel this person holds a key for: its DID and how many people hold its
+/// current key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub channel_did: String,
@@ -1960,12 +1960,10 @@ pub struct Group {
 /// to them opens under their own key, each with its member count — read from
 /// their own grants and nothing else (RFC-0090 SH4: membership is a key).
 ///
-/// A channel has no name yet
-/// (`IDEA-a-channel-has-no-name-and-nothing-lists-the-channels-a-person-is-in`),
-/// so this answers its DID and its count, which is what the sheet draws until
-/// one does. A person removed from a channel still holds the epoch before
-/// their removal and still reads it here: nothing tells a removed member, and a
-/// share they send to it is refused at every remaining member's door
+/// A channel has no name yet, so this answers its DID and its count. A person
+/// removed from a channel still holds the epoch before their removal and still
+/// reads it here: nothing tells a removed member, and a share they send to it
+/// is refused at every remaining member's door
 /// (`delivery::in_current_epoch`).
 pub async fn message_groups(host: &dyn MessageHost, user_id: &str) -> Result<Vec<Group>, String> {
     let sk = load_user_signing_key(user_id, host.secrets())

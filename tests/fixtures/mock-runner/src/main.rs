@@ -614,7 +614,7 @@ fn main() {
             };
             let input: Option<RunnerInput> = serde_json::from_str(&init_line).ok();
             let report = serde_json::json!({
-                "user_vfs_path": input.as_ref().and_then(|i| i.user_vfs_path.clone()),
+                "for_a_person": input.as_ref().map(|i| i.for_a_person),
                 "occupant": input.as_ref().map(|i| i.occupant),
                 "approved": input.as_ref().map(|i| i.approved.len()),
                 "launch_args": launch_args,

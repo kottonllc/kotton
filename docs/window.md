@@ -186,9 +186,15 @@ and the trust of the daemon's own executable, and from nowhere else.
   it decodes it by kind.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, tells an app that is
-  not the desk neither the person's name nor their identifier, and adds nothing to the
-  environment its runner inherits. A test at each holds it, the second on Unix only.
-  [`windows.md`](windows.md) says what that environment is.
+  not the desk neither the person's name nor their identifier. The runner's process is given
+  neither `KOTTON_USER` nor `KOTTON_USER_DID`, on every system, and what it is sent says that
+  it was started for a person and not which. A test at each holds it.
+  [`windows.md`](windows.md) says what the rest of that environment is.
+- The daemon answers a desk call only for the instance it started as the desk. The same call
+  from any other instance ends that instance, and a test holds it.
+- Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
+  it is sent the person's public keys and the grants they signed, and both carry the person's
+  identifier. The app inside it is told none of it.
 - The runner's wire carries the calls the two worlds have, and no other but the pre-unlock
   shell's: making an identity, unlocking one and suggesting a passphrase are still named on it,
   and the daemon still answers them to the desk's app and to the shell it starts before unlock.

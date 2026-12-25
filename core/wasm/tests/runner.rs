@@ -60,7 +60,7 @@ fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        user_vfs_path: None,
+        for_a_person: false,
         occupant: false,
         roots: None,
         op: RunnerOp::Launch {
@@ -195,7 +195,7 @@ impl Drop for Runner {
 /// Read on `/notes`, for a person.
 fn may_read_notes(input: &mut RunnerInput) {
     input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
-    input.user_vfs_path = Some("/not/opened/by/the/runner".into());
+    input.for_a_person = true;
 }
 
 #[test]

@@ -103,9 +103,9 @@ use std::path::{Path, PathBuf};
 
 /// The directory, relative to the user's directory, that today's VFS addresses.
 ///
-/// `base/users/<uid>/data` is what `apps.rs` hands the sandbox as
-/// `user_vfs_path`, so it is the one tree a guest can name a path in and the one
-/// tree the sync pass moves. The migration makes it *Personal*'s, in place.
+/// `base/users/<uid>/data` is the tree the daemon answers an app's `files` calls
+/// from, so it is the one tree a guest can name a path in and the one tree the
+/// sync pass moves. The migration makes it *Personal*'s, in place.
 pub const VFS_TREE: &str = "data";
 
 /// The core root's tree. Holds both halves of the index —

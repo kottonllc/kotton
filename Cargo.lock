@@ -3233,6 +3233,7 @@ dependencies = [
  "hkdf",
  "hyper",
  "hyper-util",
+ "kdeviced",
  "kotton",
  "kotton-app",
  "kotton-cli",

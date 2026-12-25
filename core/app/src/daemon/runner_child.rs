@@ -38,10 +38,12 @@ impl Lifetime {
     }
 }
 
-/// The variable a person's own shell may name them in. A runner is not told who the person
-/// is, so it does not take this one from the daemon's environment either.
-#[cfg(not(windows))]
-const USER_VAR: &str = "KOTTON_USER";
+/// The variables that say who the person is: the name their own shell may set, and the
+/// identifier a daemon started for one person is told. The daemon starts every runner without
+/// them. An app that is not the desk is told nothing of the person; the runner's process still
+/// holds the public keys and signed grants of theirs that it verifies the app's grants with
+/// ([`RunnerInput::kel_keys`]).
+pub(crate) const NAMES_THE_PERSON: [&str; 2] = ["KOTTON_USER", "KOTTON_USER_DID"];
 
 fn not_started(runner: &Path, why: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("spawn kotton-runner ({}): {why}", runner.display()))
@@ -68,8 +70,10 @@ mod platform {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_remove(USER_VAR);
+            .kill_on_drop(true);
+        for name in NAMES_THE_PERSON {
+            cmd.env_remove(name);
+        }
         cmd
     }
 
@@ -140,7 +144,7 @@ mod platform {
             // The closure returns `Self`, not the bare child, so that a launch abandoned while
             // this runs still removes the grants off the runtime's workers.
             let started = spawn_blocking(move || {
-                kotton_proc::spawn_confined(&profile, &program, lifetime.args(), &[])
+                kotton_proc::spawn_confined(&profile, &program, lifetime.args(), &[], &NAMES_THE_PERSON)
                     .map(|child| Self { child: Some(child) })
             })
             .await
@@ -209,13 +213,15 @@ mod tests {
     use super::*;
 
     /// **A runner's environment does not name the person.** The command the daemon starts one
-    /// with adds nothing to its environment and takes `KOTTON_USER` out of what it inherits.
+    /// with adds nothing to its environment and takes `KOTTON_USER` and `KOTTON_USER_DID` out
+    /// of what it inherits.
     #[test]
     fn a_runners_environment_does_not_name_the_person() {
         for lifetime in [Lifetime::OneOp, Lifetime::UntilClosed] {
             let command = command(Path::new("kotton-runner"), lifetime);
             let changed: Vec<_> = command.as_std().get_envs().collect();
-            assert_eq!(changed, [("KOTTON_USER".as_ref(), None)], "{lifetime:?}");
+            let taken_out = [("KOTTON_USER".as_ref(), None), ("KOTTON_USER_DID".as_ref(), None)];
+            assert_eq!(changed, taken_out, "{lifetime:?}");
         }
     }
 

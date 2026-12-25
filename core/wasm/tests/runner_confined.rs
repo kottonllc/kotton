@@ -55,7 +55,7 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        user_vfs_path: None,
+        for_a_person: false,
         occupant: false,
         roots: None,
         op: RunnerOp::Launch {
@@ -65,7 +65,7 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
     };
 
     let profile = on_the_image(runner).reading(&wasm).writing(&app_data);
-    let mut child = spawn_confined(&profile, runner, &["--long-lived"], &[("RUST_LOG", "info")])
+    let mut child = spawn_confined(&profile, runner, &["--long-lived"], &[("RUST_LOG", "info")], &[])
         .unwrap_or_else(|e| panic!("the confined runner did not start: {e}"));
 
     let mut stderr = child.stderr.take().unwrap();
