@@ -44,6 +44,16 @@ use anyhow::Context;
 #[cfg(feature = "test-support")]
 use std::path::Path;
 
+/// Why `dir` was not listed. A refusal past a bound goes on as the store's own
+/// ([`ObjectStorageError::OverTheLimit`](kotton_sys::store::ObjectStorageError::OverTheLimit)),
+/// with nothing before its words, because an app is told it.
+fn not_listed(dir: &str, e: kotton_sys::store::ObjectStorageError) -> anyhow::Error {
+    match e {
+        over @ kotton_sys::store::ObjectStorageError::OverTheLimit(_) => over.into(),
+        e => anyhow!("Failed to list '{dir}': {e}"),
+    }
+}
+
 /// One immediate child of a directory in a person's tree, as
 /// [`UserStore::list_children`] answers it.
 ///
@@ -361,7 +371,7 @@ impl UserStore {
             .storage()
             .list(std::path::Path::new(&key))
             .await
-            .map_err(|e| anyhow!("Failed to list '{dir}': {e}"))?;
+            .map_err(|e| not_listed(dir, e))?;
         // Never empty where the store holds keys: the person's own root is
         // `PERSON_TREE_ROOT`, so every row this folds lies beneath it and
         // nothing of the daemon's does. Through a naming door (a peer) the far
@@ -386,7 +396,7 @@ impl UserStore {
             .storage()
             .list_page(std::path::Path::new(&key), after, limit.saturating_add(1))
             .await
-            .map_err(|e| anyhow!("Failed to list '{dir}': {e}"))?;
+            .map_err(|e| not_listed(dir, e))?;
         page.retain(|child| child.key != crate::fs_view::FOLDER_ENTRY);
         page.truncate(limit);
         Ok(page.into_iter().map(DirChild::from).collect())
